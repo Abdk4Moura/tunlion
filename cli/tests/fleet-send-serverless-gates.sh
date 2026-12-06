@@ -21,9 +21,8 @@
 #       is then killed. `send --to charlie --json` from bravo rides bravo's
 #       daemon link: rc 0, the file lands byte-exact, and --json reports ok
 #       with the receiver's verified sha256. charlie admitted it through the
-#       same transfer gate a brokered sibling send meets, recorded under
-#       bravo's proven name: `transfer-gate: from=bravo allowed=true ...
-#       trusted=false binding=Proven` (a sibling link, never a paired one).
+#       same transfer gate a brokered sibling send meets, on its files grant:
+#       `transfer-gate: from=bravo allowed=true reason=GRANT`.
 #   D2  CONTROL: the same send with daemon reuse switched off
 #       (TUNLION_NO_WARM_REUSE=1, which also turns off the brokered meeting
 #       place) delivers nothing. The success in D1 came from riding the
@@ -120,6 +119,9 @@ start_acceptor "$DA"
 ALPHA_PID=${FIX_PIDS[-1]}
 enroll_delegate bravo --allow transfer
 enroll_delegate charlie --allow transfer
+# bravo sends to charlie's daemon on a files grant in charlie's access store.
+HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" files >"$WORK/grant-charlie.log" 2>&1 \
+  || fixture_die "setup: files grant on charlie failed: $(tail -3 "$WORK/grant-charlie.log" | tr '\n' ' ')"
 
 say "setup: bravo and charlie daemons, direct link"
 start_sibling bravo
@@ -138,7 +140,7 @@ echo "## rc=$rc"
 if [ "$rc" = 0 ] && landed charlie d1.bin "$WORK/d1.bin" \
    && grep -q "riding the local daemon's warm link to 'charlie'" "$WORK/d1.err" \
    && json_ok "$WORK/d1.json" "$(sha "$WORK/d1.bin")" \
-   && grep -qE "transfer-gate: from=bravo allowed=true .*trusted=false binding=Proven" "$WORK/up-charlie.log"; then
+   && grep -qE "transfer-gate: from=bravo allowed=true reason=GRANT" "$WORK/up-charlie.log"; then
   ok "D1: server down, the fleet send rode the daemon's direct link (rc 0, byte-exact, --json ok with the verified sha256, admitted as sibling bravo)"
 else
   echo "-- d1.json --"; cat "$WORK/d1.json"; echo "-- d1.err --"; tail -30 "$WORK/d1.err"

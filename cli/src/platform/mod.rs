@@ -5,7 +5,10 @@ pub(crate) mod recv_signals;
 #[cfg(feature = "forward-server")]
 pub(crate) mod panel_term;
 mod control;
+mod hosts_grant;
+pub(crate) use hosts_grant::remove_old_hosts_grant;
 mod install_source;
+pub(crate) mod names_facts;
 mod locks;
 mod process;
 mod service;
@@ -1260,6 +1263,19 @@ pub fn win_pty_smoke(mode: &str) -> anyhow::Result<()> {
     }
 }
 
+/// This process is root: uid 0 for both the real and the effective user.
+/// Never true off Unix, where a temporary shell is not served.
+pub(crate) fn process_is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Can this build serve a temporary-access SHELL (a real interactive PTY on the
 /// host's account)? Unix builds with the PTY server only, today.
 pub fn temporary_shell_supported() -> bool {
@@ -1924,11 +1940,11 @@ pub fn network_helper_note() -> Option<String> {
     None
 }
 
-/// After `tunlion update` replaced the binary: the macOS network helper
-/// still runs the previous build. Say how to refresh it.
+/// After `tunlion update` replaced the binary: say how to refresh the macOS
+/// network helper, only when it speaks another protocol than this build.
 pub fn network_helper_after_update() {
     #[cfg(target_os = "macos")]
-    if filament_peerloop::l3::tun::utun_helper::installed() {
-        crate::ui::say("the network helper still runs the previous build; refresh it: tunlion up --install");
+    if let Some(note) = utun_helper::stale_note() {
+        crate::ui::say(&note);
     }
 }

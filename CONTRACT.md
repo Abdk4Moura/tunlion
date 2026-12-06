@@ -434,11 +434,69 @@ may carry direct candidates, but it never supplies that secret.
   possession proof remains a failure. A browser that predates the marker (an
   older cached page) sends no kind, so it keeps the old native classification
   and warning until it reloads; `direct:false` is never used as a substitute.
-- A browser has no device key, so it cannot join a fleet. A CLI `add` that asked
-  for "another device I own" and completes with a browser is a successful
-  pairing for files and shell, not a failed enrolment: it exits 0 and says that
-  a browser cannot join the fleet. A native peer that offers no key, or offers
-  one that does not prove possession, still fails.
+- A browser is a device with a key (below, "Browser device keys"), but it
+  cannot join a fleet. A CLI `add` that asked for "another device I own" and
+  completes with a browser is a successful pairing, not a failed enrolment: it
+  exits 0 and says that a browser cannot join the fleet. A native peer that
+  offers no key, or offers one that does not prove possession, still fails.
+
+### Browser device keys
+
+- A browser holds one Ed25519 device key, made with WebCrypto as
+  non-extractable and kept in IndexedDB (`frontend/src/lib/deviceKey.js`). It
+  travels as a self-certificate (`userPub == devicePub`), which names the key
+  and grants nothing: what the browser may do on a device is that device's
+  engine decision, from the `Pair` and grants a pairing by code made for the
+  key. Clearing site data makes a new key, a new device that starts with
+  nothing. Ed25519 only (Chrome and Edge 137+, Firefox 129+, Safari 17+); a
+  browser without it holds no key, answers `identity-unavailable`, and is
+  refused by every device.
+- **Proof on every link, bound to the link.** To `identity-nonce-challenge`
+  `{nonce, receiver_device_pub}` the browser answers `identity-expose`
+  `{v:2, binding_type:3, nonce, cert, possession_sig}`: a signature over
+  `filament_id::possession_msg(0x03, link_binding, scope User, caps "transfer",
+  cert hash, its key, receiver key)`, where `link_binding =
+  SHA-256("filament-identity-link-binding-v1\0" || u32be len(lo) || lo ||
+  u32be len(hi) || hi || nonce)` over both DTLS fingerprints of the link
+  (uppercased, sorted, as the SDP gives them, algorithm prefix included). A
+  proof verifies on no other link and for no other challenge. Vectors:
+  `proofs/browser_key_vectors.json`. The DEVICE end anchors the binding: it
+  takes exactly one fingerprint per description and checks the peer's DTLS
+  certificate against it, so the fingerprint it binds is the certificate of
+  whoever ran DTLS with it. The browser binds nothing when a description
+  carries more than one distinct fingerprint (it answers
+  `identity-unavailable`).
+- **Every identity proof is bound to its link.** Devices answer the same
+  way (`binding_type:3`), under their owner's or joined certificate, or a
+  self-certificate when they have no owner. The binding is the link's DTLS
+  fingerprints, or on a direct link `EXPORTER <HEX>` (twice), where HEX is
+  SHA-256("tunlion-identity-link-v1\0" || the RFC 5705 exporter both ends
+  derive). A frame with any other binding type is refused. A proof holds only
+  while the link rides the transport it was made on: an adoption onto another
+  transport proves again, and on a link a pair record authenticates, a proof
+  of a key other than the record's is refused.
+- **Sending to a browser.** A send to a record marked `provesKey` challenges
+  the link the same way and offers only on a link that proved the recorded
+  key; a link that holds the pair secret but not the key receives nothing.
+- **Linkability, accepted.** The browser proves the same key to every device
+  that challenges it, so those devices can tell its visits apart from other
+  browsers'. They already can by the pair secret; the key adds no new reach.
+- **Pairing.** After the PAKE confirmation (which binds the same two
+  fingerprints), `add`/`pair` challenges its browser partner over signaling and
+  does not complete until the key is proven (15 s), else it fails and stores
+  nothing. It then records the browser's certificate with `provesKey: true`
+  and signs a `Pair` for the key and, made under it, a grant for each verb of
+  `--allow` (default files; any other value is refused before a code is
+  shown), all ending together: `--expires`, else 24 h. Pairing the same key
+  again revokes what earlier pairings of it granted, so the new pairing
+  starts with only its own grants. A native outsider pair is recorded the
+  same way (default 24 h). An owner-proof grant names no pair, so `pending
+  add grant --from device:K` is refused unless K is a member of the mesh (or
+  its enrolment is queued in the same batch); an approved request is made
+  under the asker's live pair, and refused when it has none.
+- **Never inferred.** A record marked `provesKey` is never resolved from its
+  stored certificate after a pair proof: the pair secret is readable by the
+  page and the key is not, so only a link that proved the key has it.
 
 Thus "first contact rides WebRTC" is correct for first contact with an unknown
 peer, and is required by the authentication order. It is not a statement that
@@ -818,64 +876,6 @@ Invariants:
 - `way` is a field on the op and part of the signed blob. It is never inferred
   from the verb, the transport, or which side opened the connection.
 
-### Resource-scoped capabilities and the lattice
-
-Today a capability is `action` or, for `route` alone, `action:resource`; every
-other action resolves to the fixed resource `self`. Resource scoping generalizes
-that. The wire form is a canonical string in `CapOp.resource`.
-
-```
-capability := action [ ":" target [ ":" detail ] ]
-
-target     := device-key | "tag" ":" tag-id | "fleet" ":" owner-key | "*"
-detail     := port | port-range | path-prefix | cidr | "*"
-```
-
-| example (as the CLI renders it) | action | target | detail |
-|---|---|---|---|
-| `shell` | shell | self | — |
-| `forward:ws:8080` | forward | device `ws` | port 8080 |
-| `forward:ws:8000-8099` | forward | device `ws` | port range |
-| `receive:nas:~/share` | receive | device `nas` | path prefix |
-| `see:tag:lab` | see | tag `lab` | — |
-| `route:10.0.0.0/24` | route | self | CIDR (existing, unchanged) |
-| `shell:fleet:<owner>` | shell | every live-certified device of that owner | — |
-
-**Keys on the wire, names in the CLI.** A `device` target is the device's
-32-byte public key, and a `fleet` target is the owner's. Petnames appear only in
-the CLI's rendering. This is ledger law L2: renaming a device must change no
-verdict, and re-pairing one must change every verdict about it.
-
-**The lattice.** `covers(claim, pattern)` is supplied by the caller, never by
-the ledger (L8). It is component-wise, with `*` as top at each level:
-
-- action: exact, or `*`.
-- target: exact key, or `*`. `tag:X` covers every principal or resource bearing
-  a live binding for `X`; `fleet:O` covers every device with a live cert
-  chaining to `O`. A tag or fleet pattern NEVER covers another tag or fleet.
-- port: exact, a closed range, or `*`.
-- path: prefix match, boundary-aligned on `/`. `~/share` covers `~/share` and
-  `~/share/a`, and does NOT cover `~/shared`. A pattern containing `..` is
-  refused at ingest, not normalized.
-- cidr: containment, as today.
-
-A claim with a component the pattern does not mention is NOT covered: a pattern
-of `forward:ws` does not cover `forward:ws:8080`. Widening to "unspecified means
-any" is the single most attractive shortcut here and it is forbidden, because it
-turns every under-specified grant into a wildcard.
-
-Invariants:
-
-- **The request is daemon-derived, never peer-supplied.** The resource in a
-  `Request` is named by the receiving daemon from the connection it actually
-  accepted — the port it is listening on, the path the open named after
-  canonicalization. A peer asking for `forward:ws:8080` does not get to say what
-  it is asking for.
-- **A ceiling can only narrow.** An allow must lie within every live `Ceiling`
-  on that subject, and no wildcard in a grant can escape one (L4).
-- Unknown actions and unknown target forms are REFUSED at ingest. A capability
-  string the boundary cannot parse is not a capability it may store and skip.
-
 ## Exec streams (`tunlion exec`)
 
 Remote command execution over an established link, as a session-stream kind
@@ -971,16 +971,15 @@ stream kinds are refused, never misinterpreted.
   whole group at once. The initiator's `l2-close` follows and ends whatever
   ignores it. Unknown signal names are ignored. Both frames are routed only
   through the sending peer's own streams, by sid.
-- SHELL GATE: an exec stream is allowed exactly where a shell is allowed.
-  The receiver enforces the same gate as `up --shell`, and `--shell-only
-a,b` scopes it to the listed peers/devices identically: a peer outside the
-  scope gets the open refused, the same verdict an out-of-scope shell
-  attempt receives. Exec adds no new trust -- it rides the shell grant.
+- SHELL GATE: an exec stream is allowed exactly where a shell is allowed:
+  the receiver asks the access engine `Use(Shell)` for the link's
+  authenticated device key, and a peer the engine refuses gets the open
+  refused, the same verdict a shell attempt receives. Exec adds no new trust
+  -- it rides the shell grant.
 - WARM EXEC (initiator side, Unix): a CLI process MAY ask a local `up` daemon
   to carry the exec over a link it already holds, via the control socket's
   `exec` op. The daemon sends the SAME `exec-open` over that link, so every
-  receiving-side rule above (serving switch, shell gate, ceiling, revocation,
-  identity) runs unchanged at request time. The daemon MUST use the existing
+  receiving-side rule above (shell gate, revocation, identity) runs unchanged at request time. The daemon MUST use the existing
   link and its existing per-peer mux: opening a second link defeats the point
   and is non-conformant. If no live, identity-proven link exists, the daemon
   answers `no warm path`; that is the ONLY answer that lets the client
@@ -1023,234 +1022,31 @@ a,b` scopes it to the listed peers/devices identically: a peer outside the
   transfer id from the same proven device over a different link replaces a
   lingering stream for that file, resume or not.
 
-## Capability ledger (append-only signed ops)
+## Access decisions
 
-Authorization is a **log**, not a mutable store. Every authorization fact is an
-append-only signed operation; the decision is a **pure function** of the log,
-the request, and the current instant. This replaces today's destructive model
-(`CapOpKind::Revoke` deletes the grant row, `apply_cap_op` -> `store.remove`),
-where the reason an action is refused stops existing the moment it takes
-effect. The ops below (`Deny`, `Pause`, `Accept`) are new primitives, not
-renamings of anything in `crates/filament-cap`: there is no deny object, no
-pause, and no subject counter-signature in the engine today.
+Every daemon access decision (shell, exec, ssh-sign, folders and mount, files
+and sync, forwards, installing an advertised route) is one question to the
+access engine (`tunlion-access`) over the verified objects this device holds
+(docs/design-access.md sections 3, 17 and 18). The daemon's adapter is
+`filament_peerloop::access_gate`. The peer is named only by the device key its
+link authenticated; a user id is never a device key. No capability file, grant
+set, pair secret, launch flag or setting allows anything. A device with no
+access store refuses every daemon open. A terminal, an exec, a forwarded
+stream, a mount and a sync each ask the same question again on every recheck
+(the shared revoke-recheck cadence) and end when the answer turns to no: a
+revoked grant, a grant whose end has passed, a freeze or the never switch ends
+them. Sending files asks `files`; mounting asks `folders`; a sync asks `files`,
+or `folders` when it may delete on the receiver.
 
-```
-Op      { id, author: key, subject: key, capability: (action, resource),
-          interval: [not_before, not_after),   // half-open, UTC seconds
-          kind: Grant | Deny | Ceiling | Pass | Pause | Accept,
-          min_binding: Proven | Inferred,       // author-signed, like kind
-          version: u64,                        // per author, monotone
-          sig }
-Facts   { now, subject: key, binding: None|Inferred|Proven,
-          cert: Option<{ device_pub, user_pub, expires, revoked }>,
-          held_author_key: Option<key>, ops: verified ops }
-Request { action, resource }                   // DAEMON-derived, never peer-supplied
-// Facts.subject is DAEMON-derived too: the daemon resolves it from the verified
-// link identity, never from a frame field, so a peer cannot name its own subject.
-Verdict { decision: Allow | Deny(reason), valid_until: Option<u64>,
-          because: [op id] }
-```
+A link is not authority. A frozen or removed peer's fleet hello is refused
+from a cut snapshot refreshed on the overlay input cadence (seconds); a hello
+inside that window is admitted to the link only, and every open on it still
+asks the engine, which already counts the freeze.
 
-`decide(facts, request) -> Verdict`. A `ResourceLattice::covers(claim, pattern)`
-supplied by the caller decides "within" for device / port / path / tag
-patterns; the library itself knows no verbs. **Forget is a STORAGE action** --
-it removes a record and every op about it from the log, and it is not an op:
-nothing in the log can describe its own erasure.
+An access request is filed under the asker's authenticated device key, and an
+approval grants exactly that key; the name the owner is shown is never
+resolved again.
 
-### The laws
-
-**L1 -- Pure and deterministic.** `decide` reads no clock, no store, no
-network, no environment. `now` is an argument; UTC seconds at the boundary.
-Two calls with equal arguments return equal verdicts, byte for byte. A
-`decide` that consults `SystemTime::now()`, a file, or an env var is
-non-conformant however correct its answer.
-
-**L2 -- Keys are identity, names are presentation.** The library never sees a
-name: every op, fact and request is keyed by public key, and display names move
-no verdict. Facts the DECISION does read -- `binding`, `cert` and
-`held_author_key` -- are read by name here on purpose (L15-L17 depend on them),
-so this law says what it means: a name is never an input, and the facts that are
-inputs are listed rather than implied.
-
-**L3 -- Time is first-class.** Every op carries a half-open interval
-`[not_before, not_after)`; an op is live at `t` iff `not_before <= t <
-not_after`. Every verdict returns `valid_until`: the next instant at which the
-verdict could change if nothing else does. ONE generic re-evaluation scheduled
-at `valid_until` replaces every per-path revoke ticker; a subsystem that wants
-its own expiry timer is duplicating this and will drift from it.
-
-**L4 -- Composition.** `Deny` is absolute over any overlapping `Grant` /
-`Pass` / `Accept`. `Ceiling` only ever narrows: an allow must lie within EVERY
-live ceiling on that subject, and a ceiling can never make an otherwise-denied
-request allowed. Newest version per author wins -- for a given op id, only the
-highest version is effective and older versions by the same author are
-ignored entirely, never merged. A widening op **never** erases an earlier
-`Deny`.
-
-**L5 -- Widening needs two signatures.** A `Grant` (and a `Pass`) is effective
-only while a subject-signed `Accept` naming that op's id is itself live.
-Narrowing needs only the author's signature: `Deny`, `Pause`, a `Ceiling` that
-narrows, and a newer version of the author's own op with a shorter interval
-all take effect unilaterally. The asymmetry is the point -- you can always
-reduce what you have handed out, and you can never hand out more alone.
-
-**L6 -- Verification at the boundary.** Ops enter the log only after signature
-and version checks. Ingest refuses an op whose signature does not verify,
-whose id is already held under a DIFFERENT author, or whose version is not
-strictly greater than the highest version already recorded for that author.
-A refused op is refused, not silently sorted to the back of the log: the
-evaluator trusts the log completely and has no second line of defence.
-Revisions SHARE an op id, and the highest version recorded for an id is the
-one that decides. An id names one author for its whole life: a revision whose
-author differs from the id's first author is refused, because otherwise a
-foreign author could take over an id whose interval the subject already
-accepted.
-
-**L7 -- Explainable.** `because` is a MINIMAL SUFFICIENT CAUSE of the decision
-and its reason: evaluating the request against only the ops in `because`
-yields the same decision and reason, and removing any one of them does not.
-It explains the decision, not `valid_until`, which is derived from the whole
-log. The selection is canonical, so the same log always produces the same
-`because`.
-
-**L8 -- Verb-agnostic, with a lattice.** Capabilities are opaque
-`(action, resource)` pairs. Containment is `covers(claim, pattern)`, supplied
-by the caller: exact match, `*`, and prefix patterns for paths and ports.
-Mapping a verb onto another (exec riding the shell grant, `ssh-sign` riding
-the same gate -- see `cli/src/shell_gate.rs`) happens at the BOUNDARY, before
-`decide` is called. The ledger does not know that `exec` and `pty` are the
-same thing; the gate does.
-
-**L9 -- `valid_until` soundness.** Given unchanged facts, the verdict for the
-same request cannot change at any instant strictly between `now` and
-`valid_until`. At `valid_until` it may. `None` means it can never change
-again for those facts. A `valid_until` later than the first instant of change
-is a correctness bug, not a performance tuning knob.
-
-**L10 -- No widening by combination.** No combination of ops other than a
-`Grant` with its referenced `Accept` (L5) may turn denials into an allow.
-`Deny` is a TOMBSTONE: only its own author can lift it, and only by
-publishing a newer version of that same op with a shorter interval. No other
-author, no accumulation of grants, and no ceiling can retire someone else's
-deny. The single deliberate exception is the L5 pair: a `Grant` alone denies
-(unaccepted) and its `Accept` alone denies (nothing to accept), and together
-they allow. That pair is the ONLY combination of individually-denying ops
-that may allow, and an implementation that admits a second one is
-non-conformant. The model enumerates every pair of individually-denying ops
-that allows together and fails unless each one is a grant or pass together
-with its own accept.
-
-**L11 -- Idempotence and order independence.** Replaying the same op set in
-any arrival order, with any duplicates, yields the same verdict and the same
-`because`. The log is a set with versions, not a sequence: nothing about a
-decision may depend on which op arrived first.
-
-**L12 -- Pause.** Author-only, subject is the counterpart key,
-interval-bounded. A live `Pause` suppresses every allow its author would
-otherwise give for that subject during its interval, and the refusal carries
-reason `paused`, DISTINCT from `denied`. A pause is not a deny: it needs no
-lifting op, it expires on its own, and it leaves the author's grants intact
-underneath. A pause is PATTERN-SCOPED: its capability pattern is matched with
-the same `covers` rule as everything else, so the lattice top is the wholesale
-form ("pause everything I could otherwise allow") and a narrower pattern
-pauses exactly what it covers. Narrower pauses compose by intersection: an
-allow survives only while no live pause covers the request.
-
-**L13 -- Accept.** An `Accept` references exactly one `Grant` or `Pass` op id,
-is signed by that op's subject, and is meaningful only while both it and the
-referenced op are live. An `Accept` naming an op that does not exist, or
-signed by anyone but the subject, authorizes nothing.
-
-**L14 -- `Pass` is attenuated delegation.** A `Pass` is a `Grant` whose
-SUBJECT is a person key with a device budget: the subject may re-issue it, for
-its own device keys, strictly within what the author's own ceiling toward that
-resource allows. Attenuation-only is the whole law -- a `Pass` wider than its
-author's ceiling is inert, it can never be narrowed back into a widening, and
-it is governed by the same L5 pair rule as any other widening op. WHO may pass
-is anyone who already holds the capability being passed, so no separate
-authority is required and none can be manufactured: you cannot pass what you
-do not hold.
-
-**L15 -- Certificate facts are absolute.** A `Facts.cert` whose `revoked` is
-set, or whose `expires` is not after `now`, denies every request about that
-subject: like a tombstone, no grant, ceiling, pass, or combination outranks it.
-The reasons are DISTINCT -- `revoked` and `expired` -- because an operator
-debugging a lockout must be able to tell a deliberate revocation from a lapse.
-`Certify` is NOT an op kind: minting a certificate is an identity-lifecycle
-event whose only ledger-visible result is this `Facts.cert`.
-
-**L16 -- Binding is a precondition of every allow.** Every allow requires
-`Facts.binding` to be at least the op's `min_binding`, which is `Proven` by
-default; `None` and `Inferred` are below it. `Inferred` is accepted for exactly
-one population -- a `Grant` over a pair secret, which is today's legacy path --
-so the migration has a home and nothing else silently inherits the weaker bar.
-An `Inferred` binding is never enough on its own: `unproven` is a distinct
-denial reason, so a caller can tell "no proof yet" from "refused".
-
-**L17 -- The held author key is the trust root.** Ops authored by
-`Facts.held_author_key` ARE the subject's own policy and decide on their own.
-WIDENING ops by any other author (a `Grant` or a `Pass`) are effective only
-within a ceiling that the held key granted them: a delegated op can never
-exceed the local policy that admitted its author, and no chain of foreign
-authors can walk the boundary outward. `Accept`, `Deny`, `Pause` and a
-narrowing `Ceiling` are exempt from that filtering: L13 defines an `Accept` as
-the countersignature of the referenced op's subject, a `Deny` and a `Pause`
-refuse (L4, L12) and a `Ceiling` only narrows (L4, L8), so none of them asserts
-new authority and each takes effect on its author's signature alone. Filtering
-is therefore never allowed to turn a `Deny` into an `Allow`. The model keys
-this as `own-policy-is-trust-root`, `delegated-ops-need-ceiling` and
-`filter-never-turns-deny-into-allow`.
-
-**L18 -- Compaction preserves verdicts.** Compaction may drop ops that cannot
-affect any verdict, and nothing else: for every request and instant, `decide`
-on the compacted log returns the same decision, the same reason, and the same
-`because` as on the full log. This is what makes the migration from today's
-store safe. `Revoke` currently DELETES the grant row (`store.remove`), so the
-reason a device lost access stops existing the moment it takes effect; in the
-ledger the same act is a `Deny` tombstone (or a shorter-interval revision of
-the `Grant` by its author), and the reason survives the operation that removed
-the access. Compaction must not be allowed to quietly recreate the old
-behaviour by discarding it.
-
-### Tiers are views, not state
-
-`external` / `paired` / `fleet` / `dormant` / `paused` are **computed by the
-CLI** from verdicts plus `Facts` (binding, cert, whether any op exists at
-all). They are never stored, never signed, and never an input to `decide`. A
-tier is a way of describing the answer to a human; a change in vocabulary is a
-change to the CLI, never a migration of the log. This matches the engine today
-(`PrincipalKind`, `BindingStrength` and `same_owner` are all derived per call
-and nothing persists a tier field) and the ledger must not regress it.
-
-### Deliberately unresolved
-
-Three points are recorded here rather than resolved, because resolving them
-silently would be worse than naming them:
-
-- `Pass`'s device budget is NAMED but not pinned. L14 fixes the shape
-  (person-key subject, re-issuable to its own device keys, attenuation-only,
-  never wider than the author's ceiling) and fixes who may pass (anyone holding
-  what is passed). Whether the budget is a count, an explicit list of device
-  keys, or a scope, and how it is decremented, is a product decision that must
-  be made before `Pass` is implemented -- resolving it silently here would
-  invent policy.
-- L10's plain-English form ("ops that each deny never combine into an allow")
-  is contradicted by L5, whose whole mechanism is two individually-denying ops
-  combining into an allow. L10 above states the restriction WITH its single
-  exception named, and the model enforces the enumeration rather than the
-  prose.
-- `Facts.binding` for a foreign author is not pinned: L17 says a foreign op is
-  effective only inside a ceiling the held key granted it, and L16 says every
-  allow needs binding >= `min_binding`, but whether a FOREIGN grant may carry
-  `Inferred` (a pair secret the subject's own key never proved) is left to the
-  migration, because today's fleet links reach `Proven` only on direct-link
-  adoption and a hard `Proven`-only rule for foreign ops would be a behaviour
-  change smuggled in by a contract.
-
-The model checker for all eighteen laws (L14-L18 are the review rulings above; the
-model implements them and keys each check against these numbers) is
-`proofs/capability_ledger_model.py`,
-a required gate in `.github/workflows/proof.yml`.
 ## Bootstrap card (fc1)
 
 A bootstrap card is a short self-describing string that says "this key,
@@ -1451,71 +1247,31 @@ Stated so nobody implements a guess and calls it the contract:
   bare card read from a file claims nothing, so there is nothing to
   mismatch. Whether such a card is refused, or accepted as a
   first-contact TOFU pin, is undecided.
-- ROTATION: expiry is the only revocation mechanism (as with SSH
-  certificates above). There is no revocation list and no rotation
+- ROTATION: expiry is the only revocation mechanism. There is no revocation list and no rotation
   signal inside the card, so a compromised device key is reachable
   until every published card expires.
 
-## SSH certificates (`tunlion shell --ssh` via local CA)
+## ssh (`tunlion shell --ssh`): no system ssh changes
 
-Passwordless ssh between fleet devices without installed keys: the
-initiator A mints a fresh ephemeral ed25519 key per invocation, asks the
-target daemon B to sign it, and logs into B's sshd with the returned
-certificate. The CA key is B's own permanent key (0600 beside the
-identity key, passed by path); v1 shells out to `ssh-keygen -s`. Both
-frames ride L2 control on the established link (request/response, no
-bulk -- the Bootstrap precedent); all lifetimes are seconds on the wire.
+tunlion never modifies the system ssh setup on any device: no write under
+`/etc/ssh`, no `sshd_config`, `TrustedUserCAKeys` or principals edit, no
+line in any `authorized_keys`, and no sshd reload or restart.
 
-- `ssh-sign-request` `{ type: "ssh-sign-request", sid, device_id,
-  ephemeral_pubkey, ttl_secs }` -- A asks B to certify a key.
-  `device_id` is A's device id (verified name); `ephemeral_pubkey` is the
-  OpenSSH wire form of an ed25519 key; `ttl_secs` is A's requested
-  lifetime (may be clamped down, never up).
-- `ssh-sign-response` `{ type: "ssh-sign-response", sid, cert }` -- B's
-  answer: the OpenSSH certificate string, or (on refusal) an `l2-close`
-  carrying the reason instead of a cert. No cert, clear error, and NEVER
-  an authorized_keys fallback: a failed signing reports failure, it does
-  not silently downgrade the auth.
-- INVARIANT: a certificate is B's statement about A, issued ONLY against
-  B's LOCAL grant store; no capability crosses the wire. The request
-  carries no grant, no ceiling, no role -- B resolves everything from its
-  own store at sign time, through the same shell gate as pty/exec.
-- REFUSAL WITHOUT GRANT: no shell grant for A on B means no cert, with
-  the gate's reason on the wire. A grievance-free `ssh` that falls back
-  to installed keys on refusal is non-conformant.
-- REVOCATION WINDOW: revoke stops NEW issuance immediately, but already-
-  issued certs stay valid until their expiry (bounded above by 24h, in
-  practice by the grant window they were clamped to). There is no live
-  revocation list; expiry IS the revocation mechanism, which is why the
-  clamp keeps lifetimes short.
-- EXPIRY CLAMP: validity `-V` is `min(grant expiry, requested ttl,
-  ssh.cert_ttl)` where `ssh.cert_ttl` comes through the settings
-  registry (default 1h, hard max 24h). No expiry source may extend
-  another: the cert always dies with the first of them.
-- PINNING (passed to `ssh-keygen -s` verbatim): `-I` A's device id and
-  nothing else; `-n` B's daemon user and nothing else; `-z` a monotonic
-  serial (reused serials are refused); `-O clear` plus `-O permit-pty`
-  and no other options; ed25519 keys only. A pubkey already signed for a
-  DIFFERENT device id is refused, never re-signed.
-- ISSUANCE LOG: B logs one line per signing (who/device id, principal,
-  serial, expiry) so cert issuance is auditable without sniffing the link.
-- CLIENT HYGIENE: the ephemeral key lives in a 0700 tmpdir, fresh per
-  invocation, removed by a scope guard on exit AND on signal. A reused
-  or surviving ephemeral key is non-conformant.
-- DAEMON SSHD: B's sshd trusts the CA via `TrustedUserCAKeys` plus
-  `AuthorizedPrincipalsFile`/`AuthorizedPrincipalsCommand` restricted to
-  the daemon user. When those lines are unwritable the daemon prints
-  both lines plus the reload step instead of silently serving plaintext
-  auth; `tunlion doctor` checks their presence. sshd integration (config
-  lines, `sshd -t` validation, reload) targets unix OpenSSH: a bad config
-  rolls back before any reload, and on Windows the writer prints the lines
-  for manual application (no system sshd to drive there).
+- `shell-bootstrap` `{ type: "shell-bootstrap", v: 1, ssh_port }` -- A asks
+  B, through the shell gate, for B's PUBLIC ssh host keys, the account B
+  serves as, and whether an sshd listens on `ssh_port`. B answers
+  `shell-bootstrap-ack { hostkeys, user, sshd, ssh_port }` or
+  `shell-bootstrap-deny { reason }`. B writes nothing.
+- A pins the host keys in its own tunlion known_hosts and runs the user's
+  own ssh client over the tunnel, with the user's own keys. A key must
+  already be authorized on B; tunlion does not put one there.
+- `ssh-sign-request` is retired: B refuses it with an `l2-close` naming the
+  removal. No ssh certificate is issued.
 
 ## Warm forward + ssh session reuse (`forward --stdio`, `shell --ssh`)
 
-Every `shell --ssh` invocation today pays the full price: fresh ephemeral
-key, fresh cert issuance over a fresh link, fresh ssh handshake. These rules
-make the second invocation cost milliseconds. Additive: a peer that does not
+Every `shell --ssh` invocation pays for a link and an ssh handshake. These
+rules make the second invocation cheaper. Additive: a peer that does not
 implement them behaves exactly as before, only slower.
 
 - WARM FIRST: `forward --stdio` (the ssh ProxyCommand shape) asks the local
@@ -1525,32 +1281,8 @@ implement them behaves exactly as before, only slower.
   errors. The fallback order (warm, then fresh) is load-bearing: callers
   must never skip the warm attempt, and a warm miss must never read as a
   refusal.
-- CERT REUSE (amends the "fresh per invocation" rule in SSH certificates
-  above, deliberately): the issued cert plus its ephemeral key are cached
-  per peer in a 0700 dir and reused while the cert is valid (bounds read
-  from the cert itself via `ssh-keygen -L`, never from wall-clock
-  arithmetic on issuance time). Reissue happens only when no cached cert
-  exists or the cached one is expired or within 5 minutes of expiry. The
-  cache dir is wiped on `revoke`, on `--ssh` refusal, and when the shell
-  grant disappears. Rationale for the amendment: a cached key is usable
-  exactly as long as the cert the CA already bounded, so reuse adds no
-  window theft of a live session does not already have; minting a fresh
-  key per keystroke-typing human is ceremony, minting one per daemon
-  restart or expiry is hygiene. A surviving cache past cert expiry, or a
-  cache shared between peers, is non-conformant.
-- MULTIPLEXING: `shell --ssh` passes `-o ControlMaster=auto`,
-  `-o ControlPath=<sockdir>/cm-%C`, `-o ControlPersist=<min(cert ttl,
-  10m)>` (`%C` hashes the connection parameters so long or odd peer
-  names cannot break socket paths). The first invocation establishes and
-  later ones ride the same connection. The control socket lives beside
-  the cert cache (0700) and dies with it: on expiry, revoke, or grant
-  loss the master is stopped (`ssh -O exit`) before the cache is wiped,
-  so no multiplexed session outlives its authorization.
-  `TUNLION_NO_SSH_MUX=1` opts out to one-connection-per-invocation for
-  debugging.
-- B-SIDE ENFORCEMENT, as implemented (the security property; A's cleanup
-  above is hygiene, not enforcement). Revocation happens in B's store and
-  A may never learn of it, so the guarantee lives on B. What ends an
+- B-SIDE ENFORCEMENT, as implemented (the security property). Revocation
+  happens in B's store and A may never learn of it, so the guarantee lives on B. What ends an
   established `shell --ssh` session:
   - Forgetting A, revoking A's device certificate, and A's delegated
     deadline passing all close it. B's L2 revoke ticker calls
@@ -1564,31 +1296,12 @@ implement them behaves exactly as before, only slower.
   - Live PTY and exec sessions end through their own rechecks.
   - `shell --ssh` prefers L3, so this L2 ticker governs only the tunnel
     fallback.
-  The MULTIPLEXING and cert-cache bullets in this section describe a
-  design that is not implemented: there is no ControlMaster or
-  ControlPersist use and no cert cache, so no multiplexed session exists
-  to outlive its authorization.
-- CACHE KEYS: by peer IDENTITY (device_pub fingerprint), never by name;
-  a re-paired or renamed device gets a cold cache. Also keyed by B's CA
-  public key: a rotated CA deadens the cached cert and the miss reads as
-  "reissue", never as refusal.
-- CACHE LIFECYCLE, explicit: one dir per peer identity, 0600 files
-  inside the 0700 dir; wiped on daemon start (per-restart minting is
-  hygiene), on `revoke`, on refusal, on grant loss, and on `reset`.
-  Setting `ssh.cert_cache` (registry, `on`|`off`, default on) and
-  `--fresh` on `shell --ssh` force reissue.
-- REUSE VALIDATION: before offering a cached cert, check its `-I`
-  equals our device id and its principal equals the expected user. A
-  cache poisoned or swapped by another local process must never be
-  used.
+  There is no ControlMaster or ControlPersist use, so no multiplexed
+  session exists to outlive its authorization.
 - WARM IDENTITY: a warm hit must reach the same verified peer identity
   a fresh establish would reach -- no reuse of a warm link to a device
   re-paired under the same name. The peer-side gate on a warm-opened
   stream is identical to the gate on a fresh one.
-- HONEST WIDENING: caching extends A-local credential lifetime from
-  "while the session is open" to "until cert expiry" against a
-  same-user attacker on A. The bound is `ssh.cert_ttl`, and the cache
-  lifecycle plus B-side teardown above exist to hold it.
 
 ## Capability ceilings (who may write them)
 
@@ -1612,74 +1325,6 @@ gate time and on every revoke tick (never cached at link open), keyed by
 the peer's verified device identity, and checks the requested action
 against it (`ceiling_covers_action`). Anything outside the ceiling needs
 an explicit grant exactly as before.
-
-## Pair grants count in both modes (pairwise-first)
-
-Any device may pair with any other, and the only restrictions on a pair come
-from fleet-wide rules. A grant one device gives its pair (`tunlion grant <peer>
-<cap>` on THIS device, written into its own `devices.json` record, no owner key
-involved) is an explicit grant for that action in shadow AND in authoritative
-mode (`TUNLION_CAP_AUTHORITATIVE=1`). Authoritative mode does not additionally
-require an owner-signed grant for a pair peer.
-
-- A pair is a link that proved the pair secret and carries no delegated
-  ceiling. A delegated or invited device is not a pair for this rule: its
-  record caps are its ceiling, and the ceiling stays its bound.
-- The record's STORED caps are what count, including the pairing default
-  `["transfer"]` and a v1 record with no `caps` key, which reads as
-  `["transfer"]`: a pairing itself grants transfer, so in authoritative mode a
-  trusted, Proven, unexpired pair with default caps is admitted for
-  file-offer and sync, as shadow mode already admits it. That default grants
-  no other action (shell, forward, mount each need their own grant).
-  `device_allows`' implied transfer answer is NOT used: a record with
-  `caps: []`, or whose `capExpires` entry for the action has lapsed, grants
-  nothing.
-- A record revoked on disk (`certRevoked` or a terminal `principalState`)
-  never counts as a pair grant, even before the revocation sweep reaches the
-  live link.
-- A local deny for the action, a revoked device, a delegated ceiling that
-  lacks the action, an expired certificate and a non-Proven binding each
-  refuse it exactly as they refuse an owner-signed grant, and the shell
-  identity requirement (a resolved device identity) is unchanged.
-- Fleet siblings keep their own rule (`fleet_sibling_inputs` below); this rule
-  neither widens nor narrows it. Shadow decisions are unchanged: shadow
-  already decides on the legacy fold, which read the record grant.
-
-The rule is `filament_cap::capability::pair_grant_inputs`, applied by every
-gate that reads a record grant: shell, pty, exec, ssh-sign and forward
-(`gather_shell_gate_inputs`, and the terminal recheck), mount, file-offer
-transfer and sync. Both hosts answer the record grant from the caps their own
-device views read: the CLI daemon from `device_caps`, Core from
-`devices::record_caps` (Core serves the transfer gate only).
-
-## Owner-signed fleet grant sets (`fleet-grants`) and `fleet.owner_grants`
-
-`{"type": "fleet-grants", owner_pub, target_pub, epoch, valid_until, grants:
-[{subject_pub, cap, expires}], sig}`, pushed by the owner daemon to one target
-over an authenticated link (domain `tunlion/fleet-grants/v1`). The target
-accepts it only if the signature verifies against the owner key it already
-holds, `target_pub` is its own device key, it is unexpired, and it is strictly
-newer in `(epoch, valid_until)` than the held set. It is kept whole in
-`fleet-grants-held.json`, never merged into the capability store. A peer that
-does not know the type (0.9.1) ignores it.
-
-What applies is capped by the TARGET's local setting `fleet.owner_grants`
-(`config` key `fleet_owner_grants`):
-
-- `off`: the set is refused and not kept; a fleet sibling gets only what its
-  kind implies (file transfer into the inbox).
-- `files` (default): only `transfer` and `mount` entries apply; `shell` is held
-  but not applied.
-- `all`: `transfer`, `mount` and `shell` apply.
-
-The setting is read at accept time and at every gate decision, so narrowing it
-applies at once to a set already held (new sessions are refused; a session
-already open is not re-judged). No frame sets or widens it: extra fields on a
-`fleet-grants` message are ignored and outside the signature, and `fleet-policy`
-carries revocations only. Local deny, revocation and certificate expiry outrank
-every mode. Threat statement: under the default a stolen owner key can grant
-transfer and mount, which it could already reach by enrolling a device; shell
-only on devices whose own owner chose `all`.
 
 ## Access model (design for, not yet implemented)
 
@@ -1706,8 +1351,19 @@ device's local settings or switches.
   phrase, else the first passkey. A credential's rank is capped at its adder's;
   only rank 2 adds rank 2, and only rank 2 removes any credential; ranks are
   evaluated rank 2 first; the phrase is removable only while another passkey
-  remains. A rank-1 key is cut when its device, or its adder or the adder's
-  device, is cut, back to rank 2. Rank-2 freezes and removals never lapse; a
+  remains. A rank-1 key is cut when its device is cut, or when no live key
+  that declared it remains, back to rank 2. A credential's kind and holder
+  come from its declarations (genesis or credential add): those signed at
+  rank 2 decide, else the key's own, which count only where a live rank-1
+  key's declaration of it agrees with them in kind and holder. A key declared
+  only by other rank-1 keys counts once it declares itself: enrolment records
+  that declaration, and a device holding such a key from before records it
+  when it next opens its access store (`owner list` shows the key as waiting
+  for its own declaration until then). If the deciding declarations disagree
+  in kind or holder, the key counts for nothing (at rank 2 only another
+  rank-2 key's declaration can cause that, and it is a removal, so the phrase
+  and last-credential rules still apply). Owner devices are the holders those
+  live declarations name (model: KEYDECL, OWNERDEV). Rank-2 freezes and removals never lapse; a
   rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
   Credential changes are never batched.
 - A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
@@ -1723,7 +1379,13 @@ device's local settings or switches.
   owner proof.
 - A5 **Lifetimes cascade.** A grant ends with the introduction or enrolment it
   rests on; owner-proof objects end with the mesh; a device's own pairs and
-  grants do not end with the mesh.
+  grants do not end with the mesh. A grant belongs to the introduction it was
+  made under: a `Grant` names that `Pair` by hash (`intro`) and ends with it,
+  and an outsider is allowed by a grant only when the grant names a live pair,
+  signed by the target, of that subject. A new introduction (pairing again,
+  same key or new) starts with only the grants made under it and never revives
+  an older one; a grant naming a pair the store does not hold is not a grant
+  (model: INTRO, mutant `grant-any-intro`).
 - A6 **No automatic chaining.** An outsider reaches a device only through a
   pair that device signed (direct or `introduced_by`), or a mesh link made with
   owner proof.
@@ -1779,34 +1441,6 @@ device's local settings or switches.
   its own engine enrols. Key-joined devices are not auto-meshed. Model:
   `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
   `self-lapsed-refuses`).
-
-## Shadow accounting classes
-
-Shadow mode decides on the legacy fold and records what the flip WOULD do, so
-the classes must be separated or a stricter flip reads as a broken one. Four,
-each with its own counter and its own verdict text:
-
-- **BREAKAGE** -- legacy ALLOWED, the capability layer DENIES, and the subject
-  IS covered (ceiling or explicit grant). Counted `la_denied`, logged
-  `CAP-SHADOW CRITICAL`, and it is the only class that blocks the flip. A
-  CRITICAL means "a covered, legitimate population would lose access".
-- **cap-narrows-legacy** -- legacy ALLOWED, the capability layer DENIES, and the
-  subject is NOT covered by anything (no ceiling, no grant). Counted
-  `la_narrowed` (never `la_denied`), logged at Info. This is the flip CLOSING a
-  legacy hole where mere pairing sufficed -- e.g. a peer that hellos as a
-  ceilinged device's name -- so it is intended, and it must not pollute the
-  breakage signal. Deliberately excluded from `flip_ready`.
-- **pending-proof** -- legacy ALLOWED, the layer DENIES, and the only obstacle is
-  that the link's possession proof has not settled. Logged at Info. The flip
-  admits the open once the link is Proven, so a transient reconnect is not
-  breakage; the settle path above exists to wait exactly that transient out.
-- **WIDENING** -- legacy DENIED, the layer AUTHORIZES: opens the flip will newly
-  permit. Counted `ld_authorized`, never gated (a hard zero would forbid the
-  point of the migration), but it MUST be enumerated in the flip commit.
-
-`ceiling_admitted` is informational alongside them: opens admitted by the
-enrolment ceiling without an explicit grant, i.e. the population the flip newly
-permits. Reviewed, not gated.
 
 ## Settle-then-evaluate for shell-class opens
 
@@ -1904,8 +1538,18 @@ command that mentions one now carries the LIVE endpoint state:
   nonzero with the bind failure or the missing-endpoint reason. `expose --list`
   marks each port `[bound]` or `[NOT bound: ...]`.
 - The userspace path binds through the same `MeshTunnel::bind` and needs no TUN.
-  It has NO kernel route: native tools reach `<peer>.mesh` only via
-  `tunlion forward <peer>:<port> --socks` or `L3::dial`.
+  It has NO kernel route: native tools reach a device by name only via
+  `tunlion forward <device>:<port> --socks` or `L3::dial`.
+- Device names (kernel overlay): a device answers to its bare name and to
+  `<device>.<mesh label>` (the mesh root's 10-character base32 label, for
+  local resolution only), and `<device>.<local mesh name>` when the owner set
+  one (`tunlion set mesh-name`). The daemon answers them at
+  `fdf1:1af7:c30d::53` from the TUN loop, and the OS routes only those domains
+  there, searching `b.<mesh label>` (Linux: systemd-resolved per link, from a
+  root daemon only; Windows: NRPT rules and the adapter suffix; macOS: the
+  network helper's key). A name two devices share resolves to nothing; a bare
+  name that resolves elsewhere on the host (hosts file, upstream DNS) is not
+  served bare. Nothing is written to /etc/hosts or resolv.conf.
 - The daemon reconciles `expose.json` on a short tick even where there is no
   unix control socket (Windows), so `expose` is verified on every platform.
 

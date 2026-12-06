@@ -530,7 +530,12 @@ fn install_source_classify_self_installed() {
 fn install_source_upgrade_hints() {
     assert_eq!(InstallSource::Homebrew.upgrade_hint(), "brew upgrade tunlion");
     assert_eq!(InstallSource::Winget.upgrade_hint(), "winget upgrade Abdk4Moura.Tunlion");
-    assert_eq!(InstallSource::Cargo.upgrade_hint(), "cargo install --locked tunlion");
+    let cargo_hint = if cfg!(windows) {
+        "cargo uninstall tunlion; irm https://tunlion.autumated.com/install.ps1 | iex"
+    } else {
+        "cargo uninstall tunlion && curl -fsSL https://tunlion.autumated.com/install | sh"
+    };
+    assert_eq!(InstallSource::Cargo.upgrade_hint(), cargo_hint);
     assert_eq!(InstallSource::SelfInstalled.upgrade_hint(), "");
 }
 

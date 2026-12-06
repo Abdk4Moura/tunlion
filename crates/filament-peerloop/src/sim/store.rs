@@ -261,28 +261,6 @@ impl RecvStore for SimStore {
         Ok(())
     }
 
-    fn mark_bounded_cap_source(
-        &self,
-        _name: &str,
-        _capability: &str,
-        _source: &str,
-    ) -> anyhow::Result<()> {
-        self.disk.durable_write("mark_bounded_cap_source");
-        Ok(())
-    }
-
-    fn merge_owner_cap_ops(&self, ops: &[Value]) -> usize {
-        // The real merge returns before taking the lock on an empty batch.
-        if !ops.is_empty() {
-            self.disk.durable_write("merge_owner_cap_ops");
-        }
-        0
-    }
-
-    fn owner_signed_cap_ops(&self) -> Vec<Value> {
-        Vec::new()
-    }
-
     fn mark_lapsed_now(&self, _device_pub: &[u8; 32]) -> Option<String> {
         self.disk.durable_write("mark_lapsed_now");
         None
@@ -296,9 +274,6 @@ impl RecvStore for SimStore {
         None
     }
 
-    fn any_shell_grant(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]

@@ -6,18 +6,14 @@
 //! `recv::roster` and `recv::membership`.
 //!
 //! A Core profile here serves the receive/transfer path and explicitly refuses
-//! every absent server/daemon endpoint. Capability-gated shell/forward opens
-//! deny by default because the capability policy site is not composed in this
-//! profile; that is a refusal, never an allow.
+//! every absent server/daemon endpoint. Shell, folder and forward opens are
+//! decided by the access engine like everywhere else.
 
 use async_trait::async_trait;
-use filament_cap::capability::{
-    BindingStrength, GateDecision, TransferGateInput, CAP_TRANSFER, transfer_decision,
-};
 use filament_id::{now_secs, DeviceCert, UserKey};
 use filament_peerloop::conn::Conn;
 use filament_peerloop::host::{
-    CapGate, DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
+    DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
 };
 use filament_peerloop::l2::Mux;
 use filament_peerloop::recv::enrollment::EnrollmentService;
@@ -32,7 +28,6 @@ use filament_peerloop::recv::store::{
     PRINCIPAL_STATE_REVOKED,
 };
 use filament_peerloop::recv::MeshTunnel;
-use filament_peerloop::shell_gate::ShellPolicy;
 use filament_transport::net::{Ev, Transport};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -152,20 +147,6 @@ fn delegated_access_for(store: &DeviceStore, device_pub: &[u8; 32]) -> Option<De
     Some(DelegatedAccess { ceiling, deadline })
 }
 
-fn ceiling_covers(store: &DeviceStore, device_pub: &[u8; 32], action: &str) -> bool {
-    let Some(record) = store.devices_find_by_device_pub(device_pub) else {
-        return false;
-    };
-    if record["principalKind"].as_str() != Some("delegated") {
-        return false;
-    }
-    record["principalCeiling"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .filter_map(|v| v.as_str())
-            .any(|c| c.eq_ignore_ascii_case(action))
-    })
-}
 
 /// The host facts for one Core instance.
 #[derive(Clone)]
@@ -174,6 +155,14 @@ pub struct CoreHost {
     store: DeviceStore,
     settings: CoreSettings,
     overlay: OverlayKey,
+}
+
+/// This device's key at `path`, only when the file exists: asking for the
+/// key never creates the identity. The one reader for the host's access
+/// decisions (`device_pubkey_bytes`, `device_sign_bytes`) and the device view
+/// (`devices::engine_grants`), so the two never disagree.
+pub(crate) fn existing_device_key(path: &Path) -> Option<OverlayKey> {
+    path.is_file().then(|| OverlayKey::new(path))
 }
 
 impl CoreHost {
@@ -209,6 +198,10 @@ impl HostServices for CoreHost {
         self.store.device_cert_for(name)
     }
 
+    fn device_proves_key(&self, name: &str) -> bool {
+        self.store.device_proves_key(name)
+    }
+
     fn principal_ceiling_for(&self, name: &str) -> Option<Vec<String>> {
         let record = self
             .store
@@ -231,9 +224,6 @@ impl HostServices for CoreHost {
         )
     }
 
-    fn device_ceiling(&self, name: &str) -> Vec<String> {
-        self.store.device_caps(name)
-    }
 
     fn persisted_principal_for_cert(&self, cert: &DeviceCert) -> PersistedPrincipal {
         let owner = self.store.owner_pub_from_keystore();
@@ -348,59 +338,18 @@ impl HostServices for CoreHost {
         }
     }
 
-    fn cap_store(&self) -> Vec<Value> {
-        self.store.cap_store()
+
+
+
+    fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+        existing_device_key(self.overlay.path())?.public_key_bytes().ok()
     }
 
-    fn cap_authoritative(&self) -> bool {
-        self.settings.bool("cap-authoritative")
-    }
-
-    fn cap_gate_effective(&self, gate: CapGate<'_>) -> GateDecision {
-        // The reduced Core composes exactly one capability decision: the
-        // default (shadow) transfer gate. Shell/exec/mount/forward are not
-        // served by this profile. Transfer itself calls the SAME pure policy
-        // as the CLI; this adapter only renders its structured denial.
-        if gate.action != CAP_TRANSFER {
-            return GateDecision::Deny {
-                cap_reason: Some(format!(
-                    "{} opens are not served by this core profile",
-                    gate.action
-                )),
-            };
-        }
-        let same_owner = matches!(
-            (gate.own_user_pub, gate.user_pub),
-            (Some(own), Some(peer)) if own == peer && *peer != [0u8; 32]
-        );
-        let decision = transfer_decision(&TransferGateInput {
-            authoritative: self.cap_authoritative(),
-            legacy_allowed: gate.legacy_allowed,
-            outcome: gate.outcome,
-            cert_revoked: gate.cert_revoked,
-            denied: gate.denied,
-            auth_key_caps: gate.auth_key_caps,
-            cert_expires: gate.cert_expires,
-            now: now_secs(),
-            same_owner,
-            binding: gate.binding,
-            scoped_in_bounds: gate.scoped_in_bounds,
-            has_explicit_grant: gate.has_explicit_grant,
-            ceiling_authorizes: gate.ceiling_authorizes,
-            identity_state: gate.identity_state,
-        });
-        if decision.allowed {
-            GateDecision::Allow
-        } else {
-            GateDecision::Deny {
-                cap_reason: decision.deny_reason().or_else(|| {
-                    Some(
-                        "transfer needs legacy consent or a proven same-owner fleet link"
-                            .to_string(),
-                    )
-                }),
-            }
-        }
+    fn device_sign_bytes(&self, msg: &[u8]) -> Result<[u8; 64], String> {
+        existing_device_key(self.overlay.path())
+            .ok_or_else(|| "no device key".to_string())?
+            .sign(msg)
+            .map_err(|e| e.to_string())
     }
 
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
@@ -419,52 +368,11 @@ impl HostServices for CoreHost {
         delegated_access_for(&self.store, device_pub)
     }
 
-    fn device_capability_denied(&self, name: &str, capability: &str) -> bool {
-        self.store.device_capability_denied(name, capability)
-    }
 
-    fn device_allows(&self, _name: &str, _capability: &str) -> bool {
-        false
-    }
 
-    /// The record's own stored caps, as the device projection reads them
-    /// (`devices::record_caps`: the pairing default, v1 baseline and lapsed
-    /// `capExpires` applied). The pair rule (`pair_grant_inputs`) reads this,
-    /// so a grant this phone gave its pair counts under cap-authoritative too.
-    fn device_record_grants(&self, name: &str, capability: &str) -> bool {
-        self.store
-            .devices_records()
-            .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))
-            .is_some_and(|record| {
-                crate::devices::record_caps(&record, now_secs())
-                    .iter()
-                    .any(|c| c == capability)
-            })
-    }
 
-    fn ceiling_covers_action(&self, device_pub: Option<&[u8; 32]>, action: &str) -> bool {
-        device_pub.is_some_and(|p| ceiling_covers(&self.store, p, action))
-    }
 
-    fn device_set_cap(
-        &self,
-        _name: &str,
-        _capability: &str,
-        _grant: bool,
-        _expires: Option<u64>,
-    ) -> Result<(), String> {
-        Err("capability writes are not composed in this core profile".to_string())
-    }
 
-    fn issue_signed_bounded_grant(
-        &self,
-        _device: &str,
-        _capability: &str,
-        _expires: u64,
-    ) -> Result<bool, String> {
-        Err("capability writes are not composed in this core profile".to_string())
-    }
 
     fn control_sock_path(&self) -> Option<PathBuf> {
         None
@@ -611,8 +519,13 @@ impl RecvIdentity for CoreIdentity {
             .issue_proven_challenge_and_hold(conn, pid, t, pending_proven, identity_nonces)
             .await
     }
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
-        self.identity.respond_to_identity_challenge(t, v).await
+    async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    ) {
+        self.identity.respond_to_identity_challenge(t, v, link_fps).await
     }
     fn verify_identity_expose(
         &self,
@@ -620,17 +533,13 @@ impl RecvIdentity for CoreIdentity {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<DeviceCert> {
         self.identity
-            .verify_identity_expose(conn, pid, v, identity_nonces)
+            .verify_identity_expose(conn, pid, v, identity_nonces, link_fps)
     }
-    fn record_exposed_identity(
-        &self,
-        pid: &str,
-        petname: &str,
-        cert: &DeviceCert,
-    ) -> ExposeRecord {
-        self.identity.record_exposed_identity(pid, petname, cert)
+    fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord {
+        self.identity.record_exposed_identity(pid, cert)
     }
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()> {
         self.identity.store().store_provisional_identity(name, cert)
@@ -729,20 +638,6 @@ impl RecvIdentity for CoreIdentity {
             anyhow::bail!("this device holds no trusted owner key for roster verification");
         };
         filament_peerloop::recv::roster::verify_and_store_roster(&self.store, blob, &trusted, now)
-    }
-    fn verify_and_store_fleet_grants(
-        &self,
-        blob: &Value,
-        _owner_pub: &[u8; 32],
-        device_pub: &[u8; 32],
-        now: u64,
-    ) -> anyhow::Result<filament_cap::fleet_grants::GrantSetJudgement> {
-        // Same owner source as the roster: the key this Core trusts, never the
-        // one the caller passes.
-        let Some(trusted) = self.trusted_owner() else {
-            anyhow::bail!("this device holds no trusted owner key for fleet grants");
-        };
-        self.store.verify_and_store_fleet_grants(blob, &trusted, device_pub, now)
     }
     fn verify_depart(
         &self,
@@ -844,7 +739,6 @@ impl RecvServers for CoreServers {
         conn: &mut Conn,
         pid: String,
         v: &Value,
-        _policy: &ShellPolicy,
         _shell_user: &Option<String>,
         _muxes: &mut HashMap<String, Arc<Mux>>,
         _l2_enabled: bool,
@@ -859,13 +753,9 @@ impl RecvServers for CoreServers {
         pid: &str,
         _t: Arc<dyn Transport>,
         v: &Value,
-        _policy: &ShellPolicy,
         _parked: &mut Vec<filament_peerloop::recv::dispatch::ParkedOpen>,
     ) {
         refuse_control(conn, pid, v, "ssh-sign-request").await;
-    }
-    fn is_exposed(&self, _port: u16) -> bool {
-        false
     }
     fn forward_target_allowed(&self, _name: &str, _host: &str, _port: u16) -> bool {
         false
@@ -882,9 +772,7 @@ impl RecvServers for CoreServers {
         &mut self,
         _key: &str,
         _dir: &mut PathBuf,
-        _shell_policy: &mut ShellPolicy,
         _shell_user: &mut Option<String>,
-        _l2_enabled: bool,
         _sess: &mut filament_peerloop::session::Session,
         _sio: &filament_signal::Client,
         _my_uid: &str,
@@ -1034,10 +922,12 @@ impl RecvDaemon for CoreDaemon {
     fn wg_usable(&self) -> bool {
         false
     }
-    fn wg_claim_attempt(&self, _addr: &str) -> bool {
+    fn wg_peer_configured(&self, _peer_overlay: &str) -> bool {
         false
     }
-    fn wg_release_attempt(&self, _addr: &str) {}
+    fn wg_withdraw_stale(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn wg_local_offer(&self) -> anyhow::Result<(String, u16)> {
         anyhow::bail!("wireguard is not served by this core profile")
     }
@@ -1049,6 +939,7 @@ impl RecvDaemon for CoreDaemon {
         _mtu: u32,
         _peer_underlay: std::net::IpAddr,
         _peer_wg_port: u16,
+        _psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> anyhow::Result<()> {
         anyhow::bail!("wireguard is not served by this core profile")
     }
@@ -1059,9 +950,6 @@ impl RecvDaemon for CoreDaemon {
         _snat: bool,
     ) -> anyhow::Result<()> {
         anyhow::bail!("subnet forwarding is not served by this core profile")
-    }
-    fn configure_sshd_overlay(&mut self, _v6: &str, _v4: &str) -> anyhow::Result<()> {
-        anyhow::bail!("sshd overlay is not served by this core profile")
     }
     async fn start_overlay_servers(&mut self, _host: &dyn HostServices) -> Vec<String> {
         Vec::new()
@@ -1112,7 +1000,7 @@ impl RecvPrompt for CorePrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use filament_cap::capability::{CapOutcome, IdentityState};
+
 
     fn host() -> CoreHost {
         let dir = tempfile::tempdir().unwrap().keep();
@@ -1124,25 +1012,27 @@ mod tests {
         )
     }
 
-    fn cap_gate<'a>(outcome: &'a CapOutcome, action: &'a str, legacy: bool) -> CapGate<'a> {
-        CapGate {
-            legacy_allowed: legacy,
-            outcome,
-            action,
-            resource: "self",
-            device_pub: None,
-            user_pub: None,
-            binding: BindingStrength::None,
-            cert_expires: None,
-            auth_key_caps: None,
-            own_user_pub: None,
-            scoped_in_bounds: true,
-            has_explicit_grant: false,
-            cert_revoked: false,
-            identity_state: IdentityState::Pending,
-            denied: false,
-            ceiling_authorizes: false,
-        }
+
+    /// The host answers the access engine with the same key the device view
+    /// reads, and asking never creates one.
+    #[test]
+    fn the_core_host_signs_and_names_itself_with_the_device_key() {
+        let h = host();
+        let path = h.config_dir().join("overlay.ed25519");
+        assert_eq!(h.device_pubkey_bytes(), None);
+        assert!(h.device_sign_bytes(b"m").is_err());
+        assert!(!path.exists(), "asking for the key must not create it");
+        let key = OverlayKey::new(&path).public_key_bytes().unwrap();
+        assert_eq!(h.device_pubkey_bytes(), Some(key));
+        let sig = h.device_sign_bytes(b"msg").unwrap();
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+            .verify(b"msg", &sig)
+            .expect("a signature by the device key");
+        assert_eq!(
+            existing_device_key(&path).and_then(|k| k.public_key_bytes().ok()),
+            Some(key),
+            "the device view reads the same key"
+        );
     }
 
     #[test]
@@ -1184,56 +1074,7 @@ mod tests {
         assert_eq!(held, vec![("a".to_string(), "s-a".to_string())]);
     }
 
-    #[test]
-    fn the_reduced_core_composes_the_shadow_transfer_gate_only() {
-        let host = host();
-        let unauthorized = CapOutcome::Unprovisioned;
-        assert!(host
-            .cap_gate_effective(cap_gate(&unauthorized, CAP_TRANSFER, true))
-            .allowed());
-        assert!(!host
-            .cap_gate_effective(cap_gate(&unauthorized, CAP_TRANSFER, false))
-            .allowed());
-        // A shell open is refused by name even when legacy trust would allow it.
-        let denial = host.cap_gate_effective(cap_gate(&unauthorized, "shell", true));
-        assert!(!denial.allowed());
-        assert!(denial
-            .deny_reason("")
-            .contains("shell opens are not served by this core profile"));
-    }
 
-    /// Pairwise-first: Core answers the literal record grant from the same
-    /// caps its device projection reads. The pairing default (and a v1 record
-    /// with no `caps`) is a transfer grant and nothing else; `caps: []` and a
-    /// lapsed `capExpires` entry grant nothing; an unknown name grants nothing.
-    #[test]
-    fn core_record_grants_read_the_records_stored_caps() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-        std::fs::write(
-            root.join("devices.json"),
-            r#"[{"name":"v1","secret":"s"},
-                {"name":"paired","secret":"s","v":2,"caps":["transfer","mount"]},
-                {"name":"none","secret":"s","v":2,"caps":[]},
-                {"name":"lapsed","secret":"s","v":2,"caps":["mount"],"capExpires":{"mount":1}}]"#,
-        )
-        .unwrap();
-        let host = CoreHost::new(
-            root.clone(),
-            DeviceStore::open(&root),
-            CoreSettings::default(),
-            OverlayKey::new(root.join("overlay.ed25519")),
-        );
-        assert!(host.device_record_grants("v1", CAP_TRANSFER));
-        for action in ["shell", "forward", "mount"] {
-            assert!(!host.device_record_grants("v1", action), "{action}");
-        }
-        assert!(host.device_record_grants("paired", "mount"));
-        assert!(!host.device_record_grants("paired", "shell"));
-        assert!(!host.device_record_grants("none", CAP_TRANSFER));
-        assert!(!host.device_record_grants("lapsed", "mount"));
-        assert!(!host.device_record_grants("stranger", CAP_TRANSFER));
-    }
 
     #[test]
     fn core_server_and_daemon_refusals_are_named_frames() {
@@ -1260,23 +1101,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_transfer_gate_still_honors_revocation_and_delegated_ceilings() {
-        let host = host();
-        let authorized = CapOutcome::Authorized;
-        let mut g = cap_gate(&authorized, CAP_TRANSFER, true);
-        g.cert_revoked = true;
-        assert!(!host.cap_gate_effective(g).allowed());
-
-        let caps = vec!["shell".to_string()];
-        let mut g = cap_gate(&authorized, CAP_TRANSFER, true);
-        g.auth_key_caps = Some(&caps);
-        assert!(!host.cap_gate_effective(g).allowed());
-
-        let caps = vec!["transfer".to_string()];
-        let mut g = cap_gate(&authorized, CAP_TRANSFER, true);
-        g.auth_key_caps = Some(&caps);
-        g.cert_expires = Some(now_secs().saturating_sub(1));
-        assert!(!host.cap_gate_effective(g).allowed());
-    }
 }

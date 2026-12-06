@@ -4,10 +4,6 @@
 # WHY THEY ARE WIRED HERE RATHER THAN MARKED DIAGNOSTIC. Every script below was
 # measured green against the exact commit that wires it, and each one asserts a
 # user-visible property rather than describing one:
-#   cap-verbs-gates.sh         a delegated device's authority is its enrolment
-#                              ceiling, so grant/revoke cannot bind for it
-#   devices-write-race-gates.sh a revoke that reports success must persist
-#                              (the sidecar-lock race, #238)
 #   roster-gates.sh            a spoke can SEE the mesh from the owner-signed
 #                              roster, and roster presence never authorises
 #   shell-gates.sh             a shell refusal reaches the initiator as a
@@ -36,8 +32,6 @@
 #   hostile-env-gates.sh       full disk, umask 0000, a deep HOME, a stopped
 #                              daemon and concurrent starts behave as stated
 #                              (mounts small tmpfs disks, so it uses sudo)
-#   reenrol-advice-gates.sh    the advice for widening a joined device's ceiling
-#                              is run exactly as printed, and it works
 #   daemon-stop-gates.sh       `down` on a suspended daemon returns only once
 #                              it is gone, the next `up` starts one instead of
 #                              "already running (starting)", a suspended lock
@@ -165,8 +159,6 @@ on:
       - 'cli/tests/fixture-cleanup-gates.sh'
       - 'cli/tests/reach-until-direct-gates.sh'
       - 'cli/tests/exec-stream-gates.sh'
-      - 'cli/tests/cap-verbs-gates.sh'
-      - 'cli/tests/devices-write-race-gates.sh'
       - 'cli/tests/roster-gates.sh'
       - 'cli/tests/shell-gates.sh'
       - 'cli/tests/whoami-candidate-gates.sh'
@@ -174,7 +166,6 @@ on:
       - 'cli/tests/lan-discovery-gates.sh'
       - 'cli/tests/doctor_shape.py'
       - 'cli/tests/hostile-env-gates.sh'
-      - 'cli/tests/reenrol-advice-gates.sh'
       - 'cli/tests/daemon-stop-gates.sh'
       - 'cli/tests/signaling-freeze-gates.sh'
       - 'cli/tests/config-scope-gates.sh'
@@ -215,8 +206,94 @@ jobs:
   changes:
     uses: ./.github/workflows/changes.yml
 
-  gate-suite:
+  # BUILD ONCE. Every shard used to run its own `cargo build --profile ci-test`
+  # of the same tree with the same flags (and core-web built the Core E2E
+  # helpers on top). This job builds them once and uploads them; the shards
+  # download the artifact (.github/actions/gate-suite) and never run cargo. It
+  # runs whenever ANY shard would (core-web's condition is the wider one).
+  build:
     needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false') }}
+    name: gate suite (build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        run: |
+          # The Actions cache backend can refuse service ("Egress is over the
+          # account limit"), and with RUSTC_WRAPPER=sccache every compile then
+          # fails. A slower uncached build beats a red job that tested nothing.
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          else
+            {
+              echo "CMAKE_C_COMPILER_LAUNCHER=sccache"
+              echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache"
+              echo "CC=sccache cc"
+              echo "CXX=sccache c++"
+            } >> "$GITHUB_ENV"
+          fi
+
+      # mold+clang accelerate linking the binaries.
+      - name: Install fast linker (mold)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache target dir (ci-test deps + fingerprints)
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+
+      - name: Build tunlion
+        working-directory: cli
+        run: cargo build --profile ci-test --locked
+
+      # The library receiver, sender and joiner arms of the core E2E gates
+      # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`);
+      # the core-web shard runs them.
+      - name: Build Core E2E helpers
+        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation
+
+      - name: Stage
+        run: |
+          mkdir -p gate-bins
+          for b in tunlion receive-code send-code join-invitation; do
+            cp "target/ci-test/$b" "gate-bins/$b"
+          done
+          sha256sum gate-bins/*
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-suite-bins
+          path: gate-bins/
+          if-no-files-found: error
+          retention-days: 3
+
+  gate-suite:
+    needs: [changes, build]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: gate suite (ubuntu, ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -235,7 +312,7 @@ jobs:
           shard: ${{ matrix.shard }}
 
   gate-suite-core-web:
-    needs: changes
+    needs: [changes, build]
     if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false') }}
     name: gate suite (ubuntu, core-web)
     runs-on: ubuntu-latest

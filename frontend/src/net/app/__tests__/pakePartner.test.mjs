@@ -1,5 +1,5 @@
 // node frontend/src/net/app/__tests__/pakePartner.test.mjs
-import { pakePartnerFor } from '../pakePartner.js'
+import { pakePartnerFor, versionMismatchAction } from '../pakePartner.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -14,5 +14,10 @@ eq("another code's ceremony: ignore", pakePartnerFor({ ...base, bound: 'cli', fr
 eq('after K the ceremony is committed', pakePartnerFor({ ...base, bound: 'cli', from: 'desk', haveK: true }), 'ignore')
 eq('a confirm from someone else never switches', pakePartnerFor({ ...base, bound: 'cli', from: 'desk', isMsg: false }), 'ignore')
 eq('an untagged element from someone else does not switch', pakePartnerFor({ ...base, bound: 'cli', from: 'desk', np: undefined }), 'ignore')
+// A version mismatch stops only this browser's code partner.
+eq('the running ceremony partner: stop', versionMismatchAction({ peerId: 'cli', ceremonyPeer: 'cli', finishedPeer: null }), 'stop')
+eq('the just-finished ceremony partner: stop', versionMismatchAction({ peerId: 'cli', ceremonyPeer: null, finishedPeer: 'cli' }), 'stop')
+eq('a room bystander: ignore (no close, no message, ceremony intact)', versionMismatchAction({ peerId: 'desk', ceremonyPeer: 'cli', finishedPeer: null }), 'ignore')
+eq('a remembered device with no ceremony: ignore', versionMismatchAction({ peerId: 'nas', ceremonyPeer: null, finishedPeer: null }), 'ignore')
 if (!ok) { console.log('FAIL'); process.exit(1) }
 console.log('PASS')

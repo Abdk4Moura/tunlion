@@ -81,6 +81,20 @@ pub struct Grant {
     pub verb: GrantVerb,
     pub target: Target,
     pub until: Time,
+    /// The introduction this grant was made under. A grant belongs to it: it
+    /// ends with it, and a later introduction of the same subject never
+    /// revives it. An outsider's grant that names none rests on nothing.
+    pub intro: Option<Pair>,
+    pub signer: Signer,
+}
+
+/// An introduction, device layer: `target` paired `subject`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Pair {
+    pub target: Id,
+    pub subject: Id,
+    pub until: Time,
+    pub introduced_by: Option<Id>,
     pub signer: Signer,
 }
 
@@ -92,9 +106,14 @@ pub struct Freeze {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Object {
-    /// The first credential(s) of an identity; signed by nobody.
-    Genesis { cred: Id, rank: u8, phrase: bool },
-    CredAdd { cred: Id, rank: u8, phrase: bool, signer: Signer },
+    /// The first credential(s) of an identity; signed by nobody. `held_on`:
+    /// the device holding an owner-device key (rank 1), as this declaration
+    /// says.
+    Genesis { cred: Id, rank: u8, phrase: bool, held_on: Option<Id> },
+    /// A declaration of credential `cred`: its kind (rank, phrase) and holder.
+    /// A key may be declared more than once; the engine decides which
+    /// declarations count (KEYDECL).
+    CredAdd { cred: Id, rank: u8, phrase: bool, held_on: Option<Id>, signer: Signer },
     CredRm { cred: Id, signer: Signer },
     Mesh { until: Time, signer: Signer },
     Enrol { device: Id, until: Time, signer: Signer },
@@ -111,8 +130,7 @@ pub enum Object {
     LinkMember { device: Id, mesh: Id },
     /// Our `device` is itself enrolled in the linked mesh `mesh`.
     LinkEnrol { device: Id, mesh: Id },
-    /// An introduction, device layer: `target` paired `subject`.
-    Pair { target: Id, subject: Id, until: Time, introduced_by: Option<Id>, signer: Signer },
+    Pair(Pair),
     Publish { device: Id, service: Id, port: u16, signer: Signer },
     Grant(Grant),
     /// Names the grant it revokes.
@@ -155,7 +173,6 @@ impl Object {
             | Object::Tag { signer, .. }
             | Object::SvcTag { signer, .. }
             | Object::Link { signer, .. }
-            | Object::Pair { signer, .. }
             | Object::Publish { signer, .. }
             | Object::Revoke { signer, .. }
             | Object::Never { signer, .. }
@@ -164,6 +181,7 @@ impl Object {
             | Object::KeyRevoke { signer, .. }
             | Object::Batch { signer, .. } => *signer = s,
             Object::Freeze(f) => f.signer = s,
+            Object::Pair(p) => p.signer = s,
             Object::Grant(g) => g.signer = s,
             Object::Genesis { .. } | Object::LinkMember { .. } | Object::LinkEnrol { .. } => {}
             Object::Left { signer, .. } => {
@@ -213,6 +231,10 @@ pub struct Local {
     pub admin_shell_open: bool,
     /// "Only accept decisions made on this device".
     pub local_only: bool,
+    /// When this device left its mesh (`tunlion down` on a device that joined
+    /// with an ephemeral auth key). Its own engine ends its key membership
+    /// then, without waiting for a member's signed record of the departure.
+    pub left: Option<Time>,
 }
 
 /// Which ports are listening on a device.
@@ -245,10 +267,6 @@ pub struct Interfaces {
 pub struct World {
     /// Our own mesh's id (`Grantee::Mesh` of it means Everyone).
     pub own_mesh: Id,
-    /// Devices holding an owner key: closed to shell and explicit-only by default.
-    pub owner_devices: BTreeSet<Id>,
-    /// Which device holds each device-held credential.
-    pub held_on: BTreeMap<Id, Id>,
     /// Groups whose members are devices (a service group never matches a device).
     pub device_groups: BTreeSet<Id>,
     /// Listening ports per device; a device not listed listens on nothing.

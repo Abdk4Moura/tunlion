@@ -97,9 +97,10 @@ DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
 trap fixture_cleanup EXIT
 start_backend
 
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+# Paired; boxa may sync to boxb by owner grants on boxb: files, and folders
+# for a sync that deletes (gate G).
+access_pair "$DA" boxa "$DB" boxb || fixture_die "setup: pairing boxa and boxb failed"
+access_allow "$DB" "$DA" files folders >"$WORK/grant.log" 2>&1 || fixture_die "setup: files grant failed: $(tail -3 "$WORK/grant.log")"
 DROP="$WORK/Bdrop"; mkdir -p "$DROP"
 env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" up --dir "$DROP" --server "$SERVER" >"$WORK/up.log" 2>&1 &
 FIX_PIDS+=($!)
@@ -254,51 +255,40 @@ else cat "$WORK/H.err"; jstates "$WORK/H.jsonl"; bad "gateH: resume moved the wr
 
 
 # ===================================================================== GATE I ==
-# Criterion (a): a peer that cannot send/receive cannot sync, and one that CAN
-# still does. THIS IS THE ONLY ARM IN THIS GATE THAT USES THE ENROLLED PAIRING
-# STYLE, and it has to be: the capability check is keyed on IDENTITY, while the
-# boxa/boxb pair above is secret-paired and therefore resolves no identity at all
-# (the same reason fleet-cert-gates.sh exists). Asserting a capability refusal on
-# a secret-paired link would pass for the wrong reason, which is the disease, not
-# the cure.
-#
-# The enrol commands are inlined rather than calling enroll_delegate, because
-# that helper reads `$DA` as the owner directory and this arm's owner is a fresh
-# one; the COMMANDS are the same ones the helper issues.
+# Criterion (a): a peer that holds no files grant cannot sync, and one that
+# does still can. Both join the owner by invitation (each link proves an
+# identity); nosend's invitation carries no transfer, so only cansend holds
+# files in the owner's access store.
 say I
 DO="$WORK/owner"
 init_owner "$DO"
+access_root "$DO" >"$WORK/owner-access.log" 2>&1 || fixture_die "setup: owner access store failed: $(tail -3 "$WORK/owner-access.log")"
 env TUNLION_CONFIG_DIR="$DO" TUNLION_NAME=alpha "$BIN" --server "$SERVER" up --dir "$WORK/owner-drop" >"$WORK/up-owner.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 3
+# A join grants what its invitation carries (files by default), so nosend's
+# invitation carries shell and no transfer: it ends up with no files grant.
 for d in nosend cansend; do
-  case "$d" in
-    nosend) ALLOW="shell" ;;      # NO transfer in the ceiling
-    cansend) ALLOW="transfer" ;;  # transfer IS in the ceiling
-  esac
   DDC="$WORK/$d"
   mkdir -p "$DDC"
-  env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for "$d" --allow "$ALLOW" \
+  allow=(); [ "$d" = nosend ] && allow=(--allow shell)
+  env TUNLION_CONFIG_DIR="$DO" "$BIN" --server "$SERVER" add --for "$d" "${allow[@]}" \
     --out "$WORK/$d-inv.txt" --yes >/dev/null 2>&1
   env TUNLION_CONFIG_DIR="$DDC" "$BIN" --server "$SERVER" join \
     --invite-file "$WORK/$d-inv.txt" --name "$d" --no-interactive >"$WORK/$d-join.log" 2>&1
 done
+access_allow "$DO" "$WORK/cansend" files >>"$WORK/owner-access.log" 2>&1 \
+  || fixture_die "setup: files grant to cansend failed: $(tail -3 "$WORK/owner-access.log")"
 sleep 2
 mkdir -p "$WORK/itree"; head -c 100 /dev/urandom > "$WORK/itree/f"
 
-# NEGATIVE: no transfer in the ceiling -> refused, exit 4, with a reason.
+# NEGATIVE: no files grant -> refused, exit 4, and the owner's log carries the
+# engine's decision for the files verb.
 env TUNLION_CONFIG_DIR="$WORK/nosend" TUNLION_NAME=nosend timeout 120 "$BIN" \
   --server "$SERVER" sync "$WORK/itree" alpha:inbox >"$WORK/I-neg.out" 2>&1; rcI=$?
-# The refusal is asserted in TWO places, because they say different things:
-#   * the OWNER'S LOG carries the decision, and it names the ceiling: "this
-#     capability is outside the device's invitation ceiling";
-#   * the CLIENT is told "identity not proven within 2000 ms; retry", because the
-#     open is parked for identity proof and the settle window expires first. That
-#     surfaced reason is a FINDING about the message (it names the settle timeout
-#     rather than the capability, and its "retry" invites a loop for a capability
-#     that will never be granted) and is reported rather than asserted here.
-if [ "$rcI" = 4 ] && grep -qi "outside the device's invitation ceiling" "$WORK/up-owner.log"; then
-  ok "gateI: a peer without transfer in its ceiling is refused (exit 4, owner names the ceiling)"
+if [ "$rcI" = 4 ] && grep -qE "(sync: refused|gate said): (.*: )?files refused" "$WORK/up-owner.log" \
+   && [ ! -e "$WORK/owner-drop/inbox/f" ]; then
+  ok "gateI: a peer without a files grant is refused (exit 4, owner logs the files refusal)"
 else
   cat "$WORK/I-neg.out"; tail -20 "$WORK/up-owner.log"
   bad "gateI: peer without transfer not refused (rc=$rcI)"
@@ -309,7 +299,7 @@ fi
 env TUNLION_CONFIG_DIR="$WORK/cansend" TUNLION_NAME=cansend timeout 120 "$BIN" \
   --server "$SERVER" sync "$WORK/itree" alpha:inbox >"$WORK/I-pos.out" 2>&1; rcI2=$?
 if [ "$rcI2" = 0 ] && [ -f "$WORK/owner-drop/inbox/f" ]; then
-  ok "gateI: a peer WITH transfer in its ceiling syncs (exit 0, file landed)"
+  ok "gateI: a peer WITH a files grant syncs (exit 0, file landed)"
 else
   cat "$WORK/I-pos.out"; tail -20 "$WORK/up-owner.log"; ls -la "$WORK/owner-drop" 2>/dev/null
   bad "gateI: covered peer did not sync (rc=$rcI2)"
@@ -336,7 +326,7 @@ else
   fi
 fi
 echo
-echo "== sync gates: PASS=$PASS FAIL=$FAIL${FAILED:+ (failed:$FAILED)} =="
+echo "== sync gates: PASS=$PASS FAIL=$FAIL PENDING=$ACCESS_PENDING${FAILED:+ (failed:$FAILED)} =="
 [ "$FAIL" = 0 ]
 #
 # 5. A BOUND WHOSE OWN RESULT TRAVELS THROUGH A PIPE THE BOUNDED PROCESS CAN HOLD IS NOT A

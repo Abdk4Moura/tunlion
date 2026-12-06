@@ -242,7 +242,7 @@ function NativePane({ T, accent, font }) {
             </div>
           ))}
           <div style={{ marginTop: 'auto', fontSize: 10.5, color: T.faint, lineHeight: 1.5 }}>
-            devices running <span style={{ color: T.dim }}>tunlion up --shell</span> show a terminal.
+            devices that grant this one shell show a terminal.
           </div>
         </div>
         {/* right: transfers + on-demand terminal tabs */}

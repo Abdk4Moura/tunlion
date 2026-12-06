@@ -28,9 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use filament_cap::capability::{
-    ActionCounts, BindingStrength, CapOutcome, GateDecision, PrincipalKind, ShadowCounts,
-};
+use filament_cap::capability::PrincipalKind;
 use filament_id::{DeviceCert, UserKey};
 #[cfg(feature = "mesh")]
 use filament_overlay::Identity;
@@ -234,17 +232,17 @@ pub enum StorageFailure {
     Permission,
 }
 
-/// How to reach a peer with sshfs, as the host resolved it: managed key paths,
-/// the bootstrap result and the optional L3 destination. The mount handler owns
+/// How to reach a peer with sshfs, as the host resolved it: the pinned host
+/// keys, the bootstrap result and the optional L3 destination. sshfs
+/// authenticates with the user's own ssh keys; tunlion installs none. The mount handler owns
 /// the argv; this is only the machine's answer about where the peer is.
 #[derive(Clone, Debug)]
 pub struct MountTransport {
     pub login: String,
     pub host: String,
     pub rport: u16,
-    pub key_path: PathBuf,
     pub known_hosts_path: PathBuf,
-    /// `login@peer.mesh` when an L3 path is proven reachable; `None` falls back
+    /// `login@<device>.<mesh>` when an L3 path is proven reachable; `None` falls back
     /// to the L2 ProxyCommand.
     pub direct_dest: Option<String>,
 }
@@ -276,6 +274,11 @@ pub trait HostServices: Send + Sync + 'static {
     /// runs `verify` itself so the expiry rule stays in one place.
     fn device_cert_for(&self, _name: &str) -> Option<DeviceCert> {
         None
+    }
+    /// Whether the device recorded as `name` proves its key on every link,
+    /// so its record's certificate is never inferred for a link (a browser).
+    fn device_proves_key(&self, _name: &str) -> bool {
+        false
     }
     /// The persisted auth-key ceiling for `name`, when that record is a
     /// delegated (joined) device.
@@ -398,15 +401,9 @@ pub trait HostServices: Send + Sync + 'static {
     /// The owner-signed roster blob, serialized, or `None` when this device has
     /// no owner key or minting fails.
     fn roster_snapshot_json(&self) -> Option<String>;
-    /// Owner-only: the owner-signed fleet grant set about the fleet device
-    /// `target_pub`, freshly minted. `None` on a device that holds no owner key,
-    /// or when `target_pub` is not a certified, unrevoked device of this owner.
-    fn fleet_grants_snapshot_json(&self, _target_pub: &[u8; 32]) -> Option<String> {
-        None
-    }
     /// Is there a fleet rendezvous value on this machine at all?
     fn fleet_rv_present(&self) -> bool;
-    /// This machine's short host label, as the mesh uses it for `<name>.mesh`.
+    /// This machine's short host label, as the mesh uses it for its device name.
     ///
     /// A host with no mesh endpoint may leave the empty default: the loop only
     /// asks once an overlay is up, and an empty label is a true "no name"
@@ -473,15 +470,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn ssh_host_pubkeys(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Install the tunlion-managed block for `device` in this user's
-    /// authorized_keys.
-    ///
-    /// HOST-BOUND: it writes `$HOME/.ssh`. A host that does not implement it
-    /// REFUSES, and the receiving loop sends the peer an install-failed refusal
-    /// instead of an ack.
-    fn install_authorized_key(&self, _device: &str, _pubkey: &str) -> Result<(), String> {
-        Err("this host does not manage ssh authorized_keys".to_string())
-    }
     /// Restore the auto-restore mounts this host recorded.
     ///
     /// HOST-BOUND: each mount is a FUSE/WinFsp device the host creates. A host
@@ -505,7 +493,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn remove_mount(&self, _local: &str) -> Result<(), String> {
         Err("this host does not support mounts".to_string())
     }
-    /// Resolve everything sshfs needs to reach `peer` (managed key, pinned host
+    /// Resolve everything sshfs needs to reach `peer` (pinned host
     /// key, bootstrap/cache, optional L3 destination).
     ///
     /// HOST-BOUND: this establishes/uses a peer link and reads the key store.
@@ -530,11 +518,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn write_private_file(&self, path: &Path, data: &[u8]) -> std::io::Result<()> {
         std::fs::write(path, data)
     }
-    /// The legacy `capExpires.<capability>` deadline for a device record, if
-    /// any. Used by the ssh-certificate validity clamp.
-    fn device_cap_expiry(&self, _name: &str, _capability: &str) -> Option<u64> {
-        None
-    }
     /// Is this device public key present in the device store? The settle-hold
     /// decision needs it to know whether a proof could ever bind.
     fn device_known(&self, _device_pub: &[u8; 32]) -> bool {
@@ -547,40 +530,6 @@ pub trait HostServices: Send + Sync + 'static {
     /// Sign `msg` with this device's Ed25519 private key.
     fn device_sign_bytes(&self, _msg: &[u8]) -> Result<[u8; 64], String> {
         Err("no device key".into())
-    }
-    /// Seed the owner's self genesis capability header and its ratchet when
-    /// this machine has an owner key and the store lacks them. A store WRITE,
-    /// so it belongs here; returns whether anything was written.
-    fn ensure_self_genesis_header(&self, _user_key: &UserKey) -> bool {
-        false
-    }
-    /// The capability store this host holds, already parsed: the `caps.json`
-    /// array exactly as its loader returns it (empty when the file is missing
-    /// or unreadable). The peer loop never joins a path or opens the file; it
-    /// hands this slice to `filament-cap`'s pure evaluators.
-    fn cap_store(&self) -> Vec<serde_json::Value> {
-        Vec::new()
-    }
-    /// Is capability enforcement authoritative (live-gating) rather than the
-    /// legacy shadow mode? The host owns the switch and its default.
-    fn cap_authoritative(&self) -> bool {
-        false
-    }
-    /// This process's shadow gate counters, as `cap-status` reports them.
-    fn cap_shadow_counts(&self) -> ShadowCounts {
-        ShadowCounts::default()
-    }
-    /// This process's per-action shadow gate counters, sorted by action.
-    fn cap_action_counts(&self) -> Vec<ActionCounts> {
-        Vec::new()
-    }
-    /// Record one gate evaluation (counters, shadow diagnostics, the mode
-    /// switch) and return the effective decision. The host owns the policy
-    /// site: its counters live in its process and its diagnostics go to its
-    /// log, so the peer loop asks for the verdict instead of re-deriving it.
-    /// An inert host has no policy site and fails closed.
-    fn cap_gate_effective(&self, _gate: CapGate<'_>) -> GateDecision {
-        GateDecision::Deny { cap_reason: None }
     }
     /// Is this device's certificate revoked in the host's own store? Keyed by
     /// the resolved device key, never by a display name. An inert host records
@@ -603,17 +552,6 @@ pub trait HostServices: Send + Sync + 'static {
     fn delegated_access_for(&self, _device_pub: &[u8; 32]) -> Option<DelegatedAccess> {
         None
     }
-    /// Has the owner explicitly denied this capability to `name`? A revoke is a
-    /// decision, so the gate reads it before any policy default. An inert host
-    /// records no denies.
-    fn device_capability_denied(&self, _name: &str, _capability: &str) -> bool {
-        false
-    }
-    /// Does this device's store record grant `capability` to `name`? An inert
-    /// host records no devices, so it grants nothing.
-    fn device_allows(&self, _name: &str, _capability: &str) -> bool {
-        false
-    }
     /// Is this device's store record REVOKED (the durable `certRevoked` /
     /// terminal `principalState` decision), even though the record may retain
     /// its pair secret? `devices_load` deliberately keeps such rows so the
@@ -634,54 +572,6 @@ pub trait HostServices: Send + Sync + 'static {
             .map(|(n, _)| n.clone())
             .collect()
     }
-    /// The capability CEILING of this device's live store record, for a LAN
-    /// delegated principal. The v1 baseline is `["transfer"]`; an unknown record
-    /// is empty. An inert host grants nothing, so it answers empty.
-    fn device_ceiling(&self, _name: &str) -> Vec<String> {
-        Vec::new()
-    }
-    /// Does this device's store record LITERALLY list `capability` for `name`?
-    /// Unlike `device_allows`, no baseline is implied (`device_allows` answers
-    /// "transfer" with yes for every record). Used where a record grant is the
-    /// only thing that may authorize, such as a fleet sibling's transfer. An
-    /// inert host grants nothing.
-    fn device_record_grants(&self, _name: &str, _capability: &str) -> bool {
-        false
-    }
-    /// Does an owner-signed fleet grant set held by this device grant the
-    /// sibling `device_pub` the `capability`, right now, AND does this device's
-    /// local `fleet.owner_grants` let an owner grant of that kind apply? Read at
-    /// every use. Inert hosts hold none.
-    fn fleet_grant_applies(&self, _device_pub: &[u8; 32], _capability: &str) -> bool {
-        false
-    }
-    /// When the grant this device's store holds for device `name` and
-    /// `capability` reached its own end on schedule (a bounded grant, such as
-    /// an approved ask, whose end passed), that end. None while it lasts, when
-    /// none was bounded, and when the capability was revoked (a revoke is a
-    /// decision, never "it ended"). Read when a refusal or a live session's
-    /// close says why: an end must never read as a revoked certificate (#881).
-    fn cap_ended_at(&self, _name: &str, _capability: &str) -> Option<u64> {
-        None
-    }
-    /// The bounded grants whose end passed since the last call, as (device
-    /// name, capability, end), for the daemon log's "dovm shell ended" line.
-    /// The first call only starts the clock. Inert hosts hold none.
-    fn grant_ends_passed(&self, _now: u64) -> Vec<(String, String, u64)> {
-        Vec::new()
-    }
-    /// When the owner's grant held here for `device_pub` and `capability` has
-    /// reached its own end, that end; None while it lasts or when none is
-    /// held. Read by a live session's re-check to say why it closed. Inert
-    /// hosts hold no sets.
-    fn owner_grant_ended_at(&self, _device_pub: &[u8; 32], _capability: &str) -> Option<u64> {
-        None
-    }
-    /// This device's local `fleet.owner_grants` (for logging what a held set
-    /// does not apply). Inert hosts answer the default; they hold no sets.
-    fn fleet_owner_grant_policy(&self) -> filament_cap::fleet_grants::OwnerGrantPolicy {
-        filament_cap::fleet_grants::OwnerGrantPolicy::default()
-    }
     /// Is this device key present in the host's device store at all? Used by
     /// the settle-then-evaluate park: a key with no record can never become
     /// Proven and must not occupy hold budget.
@@ -696,12 +586,6 @@ pub trait HostServices: Send + Sync + 'static {
     /// host's identity store knows it. A denial or expiry frame carries it.
     fn reinvite_for(&self, _device_pub: &[u8; 32]) -> Option<crate::refusal::Reinvite> {
         None
-    }
-    /// Does the persisted, owner-signed enrolment ceiling cover `action` for
-    /// this device key? Read fresh, never cached; an inert host has no ceiling
-    /// and so covers nothing.
-    fn ceiling_covers_action(&self, _device_pub: Option<&[u8; 32]>, _action: &str) -> bool {
-        false
     }
     /// Every pending consent request this host holds, parsed from its own
     /// store. A refused action from an identified peer lands here until the
@@ -744,46 +628,11 @@ pub trait HostServices: Send + Sync + 'static {
     /// eviction, persistence and any notify hook. This is the missing WRITE
     /// side of the queue the library already reads; it is deliberately one
     /// method, not a sector-hooks trait. An inert host records nothing.
-    fn enqueue_request_if_requestable(&self, _peer: &str, _capability: &str) {}
-    /// Record a capability grant (`grant == true`) or revoke in this host's
-    /// device store, bounded by `expires` when given.
     ///
-    /// HOST-BOUND: a store write. A host with no device store REFUSES with a
-    /// reason, so the loop rejects the approval instead of reporting a grant it
-    /// did not record.
-    fn device_set_cap(
-        &self,
-        _name: &str,
-        _capability: &str,
-        _grant: bool,
-        _expires: Option<u64>,
-    ) -> Result<(), String> {
-        Err("this host has no device store to record a grant in".to_string())
-    }
-    /// The end of the access `name` holds for `capability` right now, as the
-    /// gates read it: None when it holds none, Some(None) when it has no end,
-    /// Some(Some(t)) until `t`. An approval reads it so it never shortens.
-    ///
-    /// HOST-BOUND: it reads the device record and the capability store. An
-    /// inert host holds no access, so it answers None.
-    fn existing_cap_end(&self, _name: &str, _capability: &str) -> Option<Option<u64>> {
-        None
-    }
-    /// Issue the owner-signed bounded grant for `device`, returning whether one
-    /// was written. An uncertified device or a host with no owner key writes
-    /// nothing and returns `Ok(false)` in the CLI, which is why the result is
-    /// not merely success.
-    ///
-    /// HOST-BOUND: it signs with this machine's owner key and appends to the
-    /// capability store. A host with neither REFUSES with a reason.
-    fn issue_signed_bounded_grant(
-        &self,
-        _device: &str,
-        _capability: &str,
-        _expires: u64,
-    ) -> Result<bool, String> {
-        Err("this host has no owner-signed grant store".to_string())
-    }
+    /// `device` is the asker's AUTHENTICATED key: the request records it and
+    /// an approval grants exactly that key. `peer` is only what the owner is
+    /// shown. A caller with no authenticated key files nothing.
+    fn enqueue_request_if_requestable(&self, _peer: &str, _device: [u8; 32], _capability: &str) {}
     /// The local control socket's path, when this host serves one.
     ///
     /// HOST-BOUND: the path is derived from the host's config directory (and
@@ -832,22 +681,6 @@ pub trait HostServices: Send + Sync + 'static {
     /// An inert host has no device store and no invitation deadlines, so it has
     /// no opinion: silence is the honest answer, not a fabricated "still fine".
     fn live_session_cut(&self, _idev: Option<&[u8; 32]>) -> Option<LiveCut> {
-        None
-    }
-    /// Why a live session must lose `action` now, if it must. The capability
-    /// half of [`live_session_cut`](Self::live_session_cut): a session that
-    /// survived forget, certificate revocation and the delegated deadline is
-    /// re-asked whether its authorization was WITHDRAWN. `None` means either
-    /// nothing was withdrawn or the host cannot see a withdrawal, so an inert
-    /// host never cuts.
-    ///
-    /// Only a positive withdrawal belongs here. The mere absence of a local
-    /// grant is not one: a daemon may have admitted the stream under its
-    /// blanket shell policy, and a store-level answer cannot see that policy.
-    ///
-    /// The answer is a close reason (the same wire vocabulary a refusal at open
-    /// uses), so the initiator maps it to the same exit code and remedy.
-    fn live_capability_cut(&self, _idev: Option<&[u8; 32]>, _action: &str) -> Option<String> {
         None
     }
     /// Is this peer's composed access deadline still ahead? `None` means the
@@ -907,31 +740,6 @@ impl DelegatedAccess {
     pub fn expired(&self, now: u64) -> bool {
         now >= self.deadline
     }
-}
-
-/// One capability gate query, as the peer loop shapes it. A struct rather than
-/// fifteen positional arguments, so the crate and the host cannot disagree
-/// about ordering, and a new input is a named field at every call site.
-pub struct CapGate<'a> {
-    pub legacy_allowed: bool,
-    pub outcome: &'a CapOutcome,
-    pub action: &'a str,
-    pub resource: &'a str,
-    pub device_pub: Option<&'a [u8; 32]>,
-    pub user_pub: Option<&'a [u8; 32]>,
-    pub binding: BindingStrength,
-    pub cert_expires: Option<u64>,
-    pub auth_key_caps: Option<&'a [String]>,
-    pub own_user_pub: Option<&'a [u8; 32]>,
-    pub scoped_in_bounds: bool,
-    pub has_explicit_grant: bool,
-    pub cert_revoked: bool,
-    /// Whether the link's identity is Pending, Resolved, or explicitly absent
-    /// after a code ceremony. The policy site uses this to keep the ordering
-    /// probe strict while allowing the one anonymous-transfer class.
-    pub identity_state: filament_cap::capability::IdentityState,
-    pub denied: bool,
-    pub ceiling_authorizes: bool,
 }
 
 /// The persisted principal record behind a device certificate: the kind plus
@@ -1109,19 +917,12 @@ mod tests {
         assert!(!host.relay_forbidden());
         assert!(!host.fleet_rv_present());
         assert_eq!(host.roster_snapshot_json(), None);
-        assert!(host.cap_store().is_empty());
-        assert!(!host.cap_authoritative());
-        assert_eq!(host.cap_shadow_counts().la_authorized, 0);
-        assert!(host.cap_action_counts().is_empty());
-        // The gate's store reads answer inertly: no revocation, no delegated
-        // guest, no deny, no grant, no ceiling. None of them can turn a
-        // refusal into an allow.
+        // The store reads answer inertly: no revocation, no delegated guest,
+        // no device key and no store. None of them can turn a refusal into an
+        // allow.
         assert!(!host.cert_revoked_for(Some(&[0u8; 32])));
         assert!(host.delegated_access_for(&[0u8; 32]).is_none());
-        assert!(!host.device_capability_denied("alpha", "shell"));
-        assert!(!host.device_allows("alpha", "shell"));
-        assert!(!host.ceiling_covers_action(Some(&[0u8; 32]), "shell"));
-        assert!(!host.ceiling_covers_action(None, "shell"));
+        assert!(host.device_pubkey_bytes().is_none());
     }
 
     #[tokio::test]
@@ -1130,9 +931,6 @@ mod tests {
         // Not permissive: every feature hook that could claim success refuses
         // with a reason a caller can print, and the yes/no questions answer no.
         assert!(host.ssh_host_pubkeys().is_empty());
-        assert!(host
-            .install_authorized_key("dev", "ssh-ed25519 AAAA")
-            .is_err());
         assert!(!host.is_mount_point("/tmp/m"));
         assert!(host.remove_mount("/tmp/m").is_err());
         let restored = host.restore_mounts("srv", false).await;
@@ -1141,7 +939,6 @@ mod tests {
         // refuses it instead of opening a socket the peer named.
         assert!(host.connect_local_stream("127.0.0.1", 22).await.is_err());
         assert!(host.live_session_cut(Some(&[0u8; 32])).is_none());
-        assert!(host.live_capability_cut(Some(&[0u8; 32]), "shell").is_none());
         assert_eq!(host.revoke_recheck_interval(), Duration::from_secs(5));
     }
 
@@ -1169,12 +966,10 @@ mod tests {
         host.requests_expire(&mut requests);
         assert!(requests.is_empty());
         assert_eq!(host.request_bar("alpha"), None);
-        // Device-store writes are refused with a reason, never reported as a
-        // grant that was not recorded.
-        let set = host.device_set_cap("alpha", "shell", true, Some(1));
-        assert!(set.is_err(), "{set:?}");
-        let signed = host.issue_signed_bounded_grant("alpha", "shell", 1);
-        assert!(signed.is_err(), "{signed:?}");
+        // A grant is never recorded on a host with no device key or store.
+        let cache = crate::access_store::SharedAccessStore::new();
+        let granted = crate::access_gate::grant_here(&host, &cache, [1; 32], tunlion_access::Verb::Shell, Some(1));
+        assert!(granted.is_err(), "{granted:?}");
         // No Unix-socket server and no path it would pretend to bind.
         assert_eq!(host.control_sock_path(), None);
         let (tx, _rx) = mpsc::unbounded_channel();

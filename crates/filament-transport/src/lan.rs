@@ -719,7 +719,7 @@ pub fn spawn_accept(
                     s.child_gate.notified().await;
                 }
                 let r = tokio::time::timeout(ACCEPT_AUTH_BUDGET, async {
-                    let conn = incoming.await.context("lan accept handshake")?;
+                    let conn = incoming.await.map_err(|e| direct::handshake_error(e, "lan accept handshake"))?;
                     let alpn = negotiated_alpn(&conn);
                     if alpn.as_deref() == Some(direct::PAIR_ALPN) {
                         // Pairing is fail-closed until interfaces are known and
@@ -818,7 +818,7 @@ pub async fn pair_dial(ep: &Endpoint, addrs: Vec<SocketAddr>) -> Result<PairLink
             tokio::time::sleep(DIAL_STAGGER).await;
         }
         let r = tokio::time::timeout(Duration::from_secs(5), async {
-            let conn = ep.connect_with(cfg.clone(), to_dial(a), "filament-pair")?.await.context("pair dial handshake")?;
+            let conn = ep.connect_with(cfg.clone(), to_dial(a), "filament-pair")?.await.map_err(|e| direct::handshake_error(e, "pair dial handshake"))?;
             let (send, recv) = conn.open_bi().await.context("open pairing stream")?;
             let keying_material = direct::pairing_keying_material(&conn)?;
             let remote = canonical(conn.remote_address());
@@ -895,7 +895,7 @@ pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: Unbound
             let ep = ep.clone();
             async move {
                 tokio::time::sleep(DIAL_STAGGER * i as u32).await;
-                let conn = ep.connect(to_dial(a), "filament-direct")?.await.context("lan dial handshake")?;
+                let conn = ep.connect(to_dial(a), "filament-direct")?.await.map_err(|e| direct::handshake_error(e, "lan dial handshake"))?;
                 let (s, r) = direct::authenticate(&conn, &tkey, true).await?;
                 Ok::<_, anyhow::Error>((a, conn, s, r))
             }

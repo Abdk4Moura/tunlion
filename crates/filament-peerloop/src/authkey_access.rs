@@ -388,7 +388,7 @@ impl AuthKeySummary {
     }
 }
 
-fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeMap<String, String>) -> Vec<AuthKeySummary> {
+fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySummary> {
     let mut out = Vec::new();
     for (_, s) in store.of_kind(Kind::AuthKey) {
         let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = &s.object else {
@@ -425,7 +425,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
-            created_on: held_on.get(&creator_id).cloned(),
+            created_on: engine.credential(&creator_id).1.and_then(|(_, h)| h),
         });
     }
     out
@@ -451,7 +451,7 @@ pub fn list_auth_keys(
         now,
     );
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    summarize_keys(store, &engine, now, &b.world.held_on)
+    summarize_keys(store, &engine, now)
 }
 
 /// Channels this device listens on to admit auth-key joiners, or to tell them
@@ -583,7 +583,7 @@ fn key_refusal(
             return Some("this device cannot admit auth keys");
         }
         let kid = key_id_str(key_id);
-        let summary = summarize_keys(store, engine, now, &BTreeMap::new())
+        let summary = summarize_keys(store, engine, now)
             .into_iter()
             .filter(|k| k.key_id == kid)
             .find(|k| k.signer_live);
@@ -938,6 +938,98 @@ pub fn due_ephemeral_departures(
     })
 }
 
+/// Why a key-joined device's membership ended: a surplus use settled by
+/// recorder time.
+pub const KEY_USED_UP: &str = "this key was used up";
+/// Why a key-joined device's membership ended: it left, its key expired or
+/// was revoked, or its admission lapsed.
+pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its auth key ended";
+
+/// A device that is a member of this mesh through an auth key right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyMember {
+    pub device: DeviceKey,
+    /// The auth key (16 hex) whose redemption admitted it.
+    pub key_id: String,
+    /// The groups the key named: the only groups it is in (design section 9).
+    pub groups: Vec<String>,
+    /// When its membership ends (engine time; i64::MAX-like for no end).
+    pub until: i64,
+    pub ephemeral: bool,
+}
+
+/// The engine's view of `device` as a key-joined member: live, not cut, not
+/// enrolled with owner proof, admitted by a key. `None` otherwise.
+fn key_member_in(e: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) -> Option<KeyMember> {
+    let did = device_id(device);
+    if e.owner_enrolled(&did) || !e.device_ok(&did) {
+        return None;
+    }
+    let (until, groups) = e.key_join(&did).filter(|(until, _)| *until > now as i64)?;
+    let (key_id, ephemeral) = store.of_kind(Kind::AuthKey).find_map(|(_, s)| match &s.object {
+        Object::AuthKey { key_id, ephemeral, .. } => e
+            .key_admitted(&key_id_str(key_id))
+            .is_some_and(|a| a.iter().any(|(d, _)| *d == did))
+            .then(|| (key_id_str(key_id), *ephemeral)),
+        _ => None,
+    })?;
+    Some(KeyMember { device: *device, key_id, groups: groups.into_iter().collect(), until, ephemeral })
+}
+
+/// Every device that is a member of this mesh through an auth key right now,
+/// in device-key order. What `devices` lists and what a key name addresses.
+pub fn key_members(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<KeyMember> {
+    let redeemed: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Redeem)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect();
+    with_engine(store, local_device, local_state, clock_now, |e, now| {
+        redeemed.iter().filter_map(|d| key_member_in(e, store, d, now)).collect()
+    })
+}
+
+/// This device as a member of its mesh: `Owner` when enrolled with owner
+/// proof, `Key` when admitted by an auth key, `None` when it is not a member
+/// (no store, removed, frozen, lapsed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelfMembership {
+    Owner { until: i64 },
+    Key(KeyMember),
+}
+
+pub fn self_membership(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Option<SelfMembership> {
+    with_engine(store, Some(self_key), local_state, clock_now, |e, now| {
+        let did = device_id(self_key);
+        if e.owner_enrolled(&did) && e.in_mesh(&did) {
+            return Some(SelfMembership::Owner { until: e.member_until(&did) });
+        }
+        key_member_in(e, store, self_key, now).map(SelfMembership::Key)
+    })
+}
+
+/// Was this device ever a member of a mesh in its own store: enrolled with
+/// owner proof, admitted by an auth key, or departed? True even after that
+/// membership ended; false for a device admitted only by an invitation or a
+/// pairing. Pure.
+pub fn ever_a_member(store: &Store, self_key: &DeviceKey, local_state: &LocalState) -> bool {
+    local_state.departed_at.is_some()
+        || store.of_kind(Kind::Redeem).any(|(_, s)| matches!(&s.object, Object::Redeem { device, .. } if device == self_key))
+        || store.of_kind(Kind::Enrol).any(|(_, s)| matches!(&s.object, Object::Enrol { device, .. } if device == self_key))
+}
+
 /// Connected key-joined peers whose membership has ended: a surplus use
 /// settled by recorder time, an ephemeral departure, or a cut recorder or
 /// key signer. Owner-enrolled devices and devices that never redeemed are
@@ -977,7 +1069,7 @@ pub fn lapsed_key_joined_devices(
             });
             out.push((
                 *dk,
-                if surplus { "this key was used up" } else { "this device's membership through its auth key ended" },
+                if surplus { KEY_USED_UP } else { KEY_MEMBERSHIP_ENDED },
             ));
         }
         out
@@ -1225,6 +1317,38 @@ mod tests {
         });
         assert!(is_self_ephemeral_key_joined(j1s.store(), &j1, j1s.local_state(), 1001));
         assert!(!is_self_ephemeral_key_joined(ps.store(), &adm, ps.local_state(), 1001));
+        // The joined device knows itself as a key member, and the admitting
+        // member lists it (and only it) as one; the admitter is an owner member.
+        let me = KeyMember {
+            device: j1,
+            key_id: key_id_str(&tok.key_id),
+            groups: vec!["ci".to_string()],
+            until: match self_membership(j1s.store(), &j1, j1s.local_state(), 1001) {
+                Some(SelfMembership::Key(k)) => k.until,
+                other => panic!("expected a key membership, got {other:?}"),
+            },
+            ephemeral: true,
+        };
+        assert_eq!(self_membership(j1s.store(), &j1, j1s.local_state(), 1001), Some(SelfMembership::Key(me.clone())));
+        assert!(matches!(self_membership(ps.store(), &adm, ps.local_state(), 1001), Some(SelfMembership::Owner { .. })));
+        assert_eq!(key_members(ps.store(), Some(&adm), ps.local_state(), 1001), vec![me.clone()]);
+        assert_eq!(self_membership(ps.store(), &j2, ps.local_state(), 1001), None, "never joined");
+        // Ever a member: the key-joined device (its redemption), the enrolled
+        // admitter (its enrolment), never a device that holds neither.
+        assert!(ever_a_member(j1s.store(), &j1, j1s.local_state()));
+        assert!(ever_a_member(ps.store(), &adm, ps.local_state()));
+        assert!(!ever_a_member(ps.store(), &j2, ps.local_state()), "never joined");
+        // `down` records the departure in the device's own store: from then on
+        // its own engine holds no membership, though no member's signed
+        // record of the departure has reached it.
+        let mut gone = PersistentAccessStore::open(&d_j1.0).unwrap();
+        gone.update_local_settings(|l| l.departed_at = Some(1002)).unwrap();
+        assert!(self_membership(gone.store(), &j1, gone.local_state(), 1001).is_some(), "before it left");
+        assert_eq!(self_membership(gone.store(), &j1, gone.local_state(), 1003), None, "after it left");
+        assert!(ever_a_member(gone.store(), &j1, gone.local_state()), "a departed device was a member");
+        assert!(!is_self_ephemeral_key_joined(gone.store(), &j1, gone.local_state(), 1003));
+        assert_eq!(PersistentAccessStore::open(&d_j1.0).unwrap().local_state().departed_at, Some(1002), "kept on disk");
+        gone.update_local_settings(|l| l.departed_at = None).unwrap();
 
         // One use: the next device is refused, and the channel closes.
         let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j2_kp, &j2), "p2", 1010);

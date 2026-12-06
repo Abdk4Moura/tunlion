@@ -193,7 +193,7 @@ def make(kind, body, sk, pub):
 # sig64, groups (sorted unique text array), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
-OWNER = {"mesh", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
+OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
          "never", "exception", "authkey", "keyrevoke", "batch"}
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem"}
 EITHER = {"grant", "revoke", "answer"}
@@ -203,6 +203,7 @@ GRANT_FIELDS = [("from", "grantee", 1), ("verb", "gverb", 1), ("target", "target
 SCHEMA = {
     "genesis": [("cred", "cred", 1)],
     "mesh": [("window", "uint", 1), ("until", "uint", 0)],
+    "meshname": [("name", "text", 1), ("at", "uint", 1)],
     "cred_add": [("cred", "cred", 1)],
     "cred_rm": [("key", "pk", 1)],
     "enrol": [("device", "dev", 1), ("until", "uint", 0)],
@@ -214,7 +215,8 @@ SCHEMA = {
     "link": [("mesh", "hash", 1), ("petname", "text", 1), ("until", "uint", 0)],
     "pair": [("subject", "dev", 1), ("until", "uint", 0), ("introduced_by", "dev", 0)],
     "publish": [("service", "text", 1), ("port", "port", 1)],
-    "grant": GRANT_FIELDS,
+    # a grant made under a pair names it; a request's proposal never does
+    "grant": GRANT_FIELDS + [("intro", "hash", 0)],
     "revoke": [("grant", "hash", 1)],
     "never": [("device", "dev", 1), ("verb", "verb", 1)],
     "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 1)],
@@ -226,7 +228,8 @@ SCHEMA = {
     "left": [("device", "dev", 1), ("at", "uint", 1)],
     "batch": [("items", "items", 1)],
     "request": [("grant", "grantbody", 1), ("at", "uint", 1), ("note", "text", 0)],
-    "answer": [("request", "hash", 1), ("scope", "grantbody", 0)],
+    # an answer's scope is the grant it makes, so it names the pair it is made under
+    "answer": [("request", "hash", 1), ("scope", "grantmade", 0)],
     "history": [("seq", "uint", 1), ("at", "uint", 1), ("subject", "dev", 1), ("verb", "text", 1),
                 ("outcome", "text", 1), ("prev", "hash", 1)],
 }
@@ -300,6 +303,8 @@ def check_type(v, ty):
             ok = bits & host == 0
     elif ty == "grantbody":
         check_fields(v, GRANT_FIELDS)
+    elif ty == "grantmade":
+        check_fields(v, GRANT_FIELDS + [("intro", "hash", 0)])
     elif ty == "items":
         if not isinstance(v, list) or not v:
             raise Refused("malformed")
@@ -412,6 +417,7 @@ X1, X1_PUB = key(13)
 CI1, CI1_PUB = key(14)
 ANA, ANA_PUB = key(20)
 _, BOB_OWNER_PUB = key(30)
+_, SPARE_PUB = key(40)     # named only by the second batch
 KEY_ID = bytes.fromhex("0102030405060708")
 KEY_SECRET = bytes(range(16))
 AK, AK_PUB = None, None
@@ -439,6 +445,7 @@ def samples():
     add("cred-add-device-key", "cred_add",
         {"cred": {"kind": "device", "key": ed(OKMAC_PUB), "label": "mac", "held_on": MAC_PUB}}, P)
     add("mesh", "mesh", {"window": DAY}, P)
+    add("meshname", "meshname", {"name": "home", "at": NOW}, P)
     add("enrol-forever", "enrol", {"device": POP_PUB}, P)
     add("enrol-until", "enrol", {"device": X1_PUB, "until": NOW + 30 * DAY}, (OKMAC, OKMAC_PUB))
     add("remove", "remove", {"device": X1_PUB}, (PK1, PK1_PUB))
@@ -447,9 +454,11 @@ def samples():
     add("tag", "tag", {"device": POP_PUB, "group": "servers"}, P)
     add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": "media"}, P)
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
-    add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
+    pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
         (POP, POP_PUB))
     add("publish", "publish", {"service": "jellyfin", "port": 8096}, (POP, POP_PUB))
+    add("grant-under-pair", "grant", {"from": ["device", ANA_PUB], "verb": ["files"], "target": ["device", POP_PUB],
+                                      "until": NOW + DAY, "intro": pr}, (POP, POP_PUB))
     g = add("grant-route-v4", "grant", {"from": ["device", MAC_PUB], "verb": ["route", bytes([192, 168, 1, 0]), 24],
                                         "target": ["device", POP_PUB]}, (POP, POP_PUB))
     add("grant-exit-v6", "grant", {"from": ["group", "laptops"], "verb": ["route", bytes(16), 0],
@@ -473,12 +482,25 @@ def samples():
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
                                      ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
                                                          "target": ["device", POP_PUB]}]]}, P)
+    # A second batch by the same signer. It carries the first batch's grant
+    # again (the same signed value, so the same name), and a grant and a
+    # freeze for a device nothing else uses, which its revoke and unfreeze
+    # name by item name. No other vector's outcome changes.
+    bgrant = {"from": ["group", "laptops"], "verb": ["files"], "target": ["device", POP_PUB]}
+    sgrant = {"from": ["device", SPARE_PUB], "verb": ["files"], "target": ["device", POP_PUB]}
+    sfreeze = {"device": SPARE_PUB}
+    add("batch-names-items", "batch", {"items": [
+        ["grant", POP_PUB, bgrant],
+        ["grant", MAC_PUB, sgrant],
+        ["revoke", MAC_PUB, {"grant": obj_hash("grant", sgrant, ed(P[1]))}],
+        ["freeze", MAC_PUB, sfreeze],
+        ["unfreeze", MAC_PUB, {"freeze": obj_hash("freeze", sfreeze, ed(P[1]))}]]}, P)
     rq = add("request", "request", {"grant": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                               "target": ["service", POP_PUB, "jellyfin"], "until": NOW + 4 * DAY},
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
     add("answer-allow", "answer", {"request": rq, "scope": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                                            "target": ["service", POP_PUB, "jellyfin"],
-                                                           "until": NOW + 2 * DAY}}, (POP, POP_PUB))
+                                                           "until": NOW + 2 * DAY, "intro": pr}}, (POP, POP_PUB))
     add("answer-decline", "answer", {"request": rq}, (PK1, PK1_PUB))
     prev = ZERO
     for i, (subj, verb, outcome) in enumerate([(MAC_PUB, "shell", "allowed"), (ANA_PUB, "files", "allowed"),
@@ -538,6 +560,9 @@ def refusals():
     bad("batch-carries-credential", make("batch", {"items": [["cred_add", MAC_PUB, {"cred": {
         "kind": "passkey", "key": ed(ANA_PUB), "label": "x"}}]]}, *P), "batch-credential")
     bad("batch-item-without-queuer", make("batch", {"items": [["freeze", {"device": X1_PUB}]]}, *P), "malformed")
+    bad("request-names-intro", make("request", {"grant": {"from": ["device", ANA_PUB], "verb": ["files"],
+                                                          "target": ["device", POP_PUB], "intro": bytes(32)},
+                                                "at": NOW}, ANA, ANA_PUB), "malformed")
     bad("route-v6-zero-host-bits", make("grant", {"from": ["all"], "verb": ["route", bytes(15) + b"\x01", 0],
                                                   "target": ["all"]}, *P), "malformed")
     return out
@@ -567,6 +592,15 @@ def build():
             assert e.reason == r["reason"], (r["name"], e.reason)
     hashes = [bytes.fromhex(o["hash"]) for o in objs]
     hist = [o for o in objs if o["kind"] == "history"]
+    # A batch item's name: the hash it would have signed on its own by the
+    # batch's signer. Revoke and Unfreeze name batch items by it.
+    item_names = []
+    for o in objs:
+        env = dec(bytes.fromhex(o["bytes"]))[0]
+        if env["kind"] == "batch":
+            for i, (kind, _queued_by, body) in enumerate(env["body"]["items"]):
+                item_names.append({"batch": o["name"], "index": i, "kind": kind,
+                                   "name": obj_hash(kind, body, env["signer"]).hex()})
     return {
         "generator": "proofs/object_vectors.py",
         "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18",
@@ -579,6 +613,7 @@ def build():
         "objects": objs,
         "refusals": refs,
         "history_heads": [{"len": i + 1, "hash": h["hash"]} for i, h in enumerate(hist)],
+        "item_names": item_names,
         "set_fingerprint": set_fingerprint(hashes).hex(),
         "buckets": [b.hex() for b in buckets(hashes)],
     }

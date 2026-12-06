@@ -37,7 +37,7 @@ fn ips(v: &[&str]) -> Vec<IpAddr> {
     v.iter().map(|s| s.parse().unwrap()).collect()
 }
 
-/// The model's constants: OWNER_DEVICES, HELD_ON, GROUP_KIND, LISTENING,
+/// The model's constants: GROUP_KIND, LISTENING,
 /// IFACE_ADDRS (falling back to a device's v4 overlay address), LAN_NETS,
 /// OVERLAYS and WINDOW.
 fn world() -> World {
@@ -60,11 +60,6 @@ fn world() -> World {
     );
     World {
         own_mesh: "M".into(),
-        owner_devices: s(&["mac", "phone"]),
-        held_on: [("okmac", "mac"), ("okphone", "phone"), ("okT", "eve")]
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect(),
         device_groups: s(&["laptops", "servers", "ci"]),
         listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
@@ -143,7 +138,20 @@ fn grant(a: &[Value]) -> Grant {
         _ if v.starts_with("route:") => GrantVerb::Route(v["route:".len()..].parse().unwrap()),
         _ => GrantVerb::Use(verb(v)),
     };
-    Grant { from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), signer: signer(&a[5]) }
+    // ("grant", frm, verb, tgt, until, s) or, made under a pair,
+    // ("grant", frm, verb, tgt, until, intro, s)
+    let intro = (a.len() == 7).then(|| pair(a[5].as_array().unwrap()));
+    Grant { from: grantee(&a[1]), verb, target: target(&a[3]), until: time(&a[4]), intro, signer: signer(a.last().unwrap()) }
+}
+
+fn pair(a: &[Value]) -> Pair {
+    Pair {
+        target: st(&a[1]),
+        subject: st(&a[2]),
+        until: time(&a[3]),
+        introduced_by: a[4].as_str().map(String::from),
+        signer: signer(a.last().unwrap()),
+    }
 }
 
 /// `H(items)` in the model: sha256 of `json.dumps(items, sort_keys=True)`,
@@ -161,6 +169,16 @@ fn digest_ok(items: &Value, digest: &Value) -> bool {
     h[..16] == *digest.as_str().unwrap()
 }
 
+/// A declared kind: (rank, phrase).
+fn kind(v: &Value) -> (u8, bool) {
+    match v.as_str().unwrap() {
+        "passkey" => (2, false),
+        "phrase" => (2, true),
+        "device" => (1, false),
+        k => panic!("unknown credential kind {k}"),
+    }
+}
+
 /// One model tuple as an engine object. `None`: an object that does not
 /// verify (a batch whose digest is not what was signed) never reaches the
 /// engine.
@@ -169,13 +187,20 @@ fn object(v: &Value) -> Option<Object> {
     let k = a[0].as_str().unwrap();
     let last = a.last().unwrap();
     Some(match k {
-        "genesis" => Object::Genesis { cred: st(&a[1]), rank: a[2].as_u64().unwrap() as u8, phrase: a[1] == "phrase" },
-        "cred_add" => Object::CredAdd {
-            cred: st(&a[1]),
-            rank: a[2].as_u64().unwrap() as u8,
-            phrase: a[1] == "phrase",
-            signer: signer(last),
-        },
+        "genesis" => {
+            let (rank, phrase) = kind(&a[2]);
+            Object::Genesis { cred: st(&a[1]), rank, phrase, held_on: a[3].as_str().map(str::to_string) }
+        }
+        "cred_add" => {
+            let (rank, phrase) = kind(&a[2]);
+            Object::CredAdd {
+                cred: st(&a[1]),
+                rank,
+                phrase,
+                held_on: a[3].as_str().map(str::to_string),
+                signer: signer(last),
+            }
+        }
         "cred_rm" => Object::CredRm { cred: st(&a[1]), signer: signer(last) },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },
@@ -190,13 +215,7 @@ fn object(v: &Value) -> Option<Object> {
         "link" => Object::Link { mesh: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "lmember" => Object::LinkMember { device: st(&a[1]), mesh: st(&a[2]) },
         "lenrol" => Object::LinkEnrol { device: st(&a[1]), mesh: st(&a[2]) },
-        "pair" => Object::Pair {
-            target: st(&a[1]),
-            subject: st(&a[2]),
-            until: time(&a[3]),
-            introduced_by: a[4].as_str().map(String::from),
-            signer: signer(last),
-        },
+        "pair" => Object::Pair(pair(a)),
         "publish" => {
             let (d, svc) = (st(&a[1]), st(&a[2]));
             let port = service_port(&d, &svc);
@@ -255,6 +274,7 @@ fn locals(v: &Value) -> BTreeMap<Id, Local> {
                 explicit_only: b("explicit_only"),
                 admin_shell_open: b("admin_shell_open").unwrap_or(false),
                 local_only: b("local_only").unwrap_or(false),
+                left: l.get("left").map(time),
             };
             (d.clone(), local)
         })
@@ -266,6 +286,10 @@ fn ask(verb_v: &str, arg: &Value) -> Ask {
         "connect" => Ask::Connect(match arg {
             Value::String(s) => Service::Named(s.clone()),
             Value::Number(n) => Service::Port(n.as_u64().unwrap() as u16),
+            // ["lo", port]: a port on the target's loopback.
+            Value::Array(a) if a.first().and_then(Value::as_str) == Some("lo") => {
+                Service::Loopback(a[1].as_u64().unwrap() as u16)
+            }
             _ => panic!("connect arg {arg}"),
         }),
         "route" => Ask::Route(arg.as_str().unwrap().parse().unwrap()),
@@ -280,23 +304,68 @@ fn every_decision_row_matches_the_model() {
     let w = world();
     let mut reasons = BTreeMap::new();
     let mut failures = Vec::new();
+    let mut ends = 0;
+    let mut ended_rows = 0;
     for (i, r) in rows.iter().enumerate() {
         let objs: Vec<Object> = r["objects"].as_array().unwrap().iter().filter_map(object).collect();
         let local = locals(&r["local"]);
         let e = Engine::new(&objs, &local, &w, time(&r["now"]));
         let q = r["query"].as_array().unwrap();
-        let (allow, reason) = e.decide(&st(&q[0]), &st(&q[1]), &ask(q[2].as_str().unwrap(), &q[3]));
+        let (t, s, a) = (st(&q[0]), st(&q[1]), ask(q[2].as_str().unwrap(), &q[3]));
+        let (allow, reason) = e.decide(&t, &s, &a);
         let want = (r["allow"].as_bool().unwrap(), r["reason"].as_str().unwrap());
         if (allow, reason.as_str()) != want {
             failures.push(format!("row {i} {q:?}: got ({allow}, {}), model ({}, {})", reason.as_str(), want.0, want.1));
         }
+        // The model's FOREVER is 1_000_000 hours; an end at or past it reads as
+        // FOREVER on both sides.
+        let until = e.grant_until(&t, &s, &a).map(|u| u.min(MODEL_FOREVER));
+        let want_until = r["until"].as_i64();
+        if until != want_until {
+            failures.push(format!("row {i} {q:?}: ends {until:?}, model {want_until:?}"));
+        }
+        ends += usize::from(until.is_some());
+        let ended = e.ended_at(&t, &s, &a);
+        let want_ended = r["ended"].as_i64();
+        if ended != want_ended {
+            failures.push(format!("row {i} {q:?}: ended {ended:?}, model {want_ended:?}"));
+        }
+        ended_rows += usize::from(ended.is_some());
         *reasons.entry(reason.as_str()).or_insert(0) += 1;
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 217, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 351, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
-    println!("replayed {} decision rows: {reasons:?}", rows.len());
+    assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
+    assert!(ended_rows > 0, "an ended grant must occur in the vectors");
+    println!("replayed {} decision rows ({ends} with an end, {ended_rows} ended): {reasons:?}", rows.len());
+}
+
+const MODEL_FOREVER: Time = 1_000_000;
+
+#[test]
+fn every_route_prefix_row_matches_the_model() {
+    let v = vectors();
+    let rows = v["route_prefix"].as_array().unwrap();
+    let w = world();
+    let mut failures = Vec::new();
+    let mut allowed = 0;
+    for (i, r) in rows.iter().enumerate() {
+        let objs: Vec<Object> = r["objects"].as_array().unwrap().iter().filter_map(object).collect();
+        let local = locals(&r["local"]);
+        let e = Engine::new(&objs, &local, &w, time(&r["now"]));
+        let prefix: Prefix = st(&r["prefix"]).parse().unwrap();
+        let got = e.route_prefix_allowed(&st(&r["via"]), &st(&r["subject"]), prefix);
+        if got != r["allowed"].as_bool().unwrap() {
+            failures.push(format!("row {i} {} via {} for {}: got {got}", prefix, st(&r["via"]), st(&r["subject"])));
+        }
+        allowed += usize::from(got);
+    }
+    assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
+    assert_eq!(rows.len(), 54, "route-prefix row count changed; regenerate and update");
+    assert!(allowed > 0 && allowed < rows.len(), "both answers must occur ({allowed} of {})", rows.len());
+    println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
 }
 
 struct FilterRig {
@@ -310,7 +379,8 @@ fn rig(v: &Value) -> FilterRig {
     let setup = &v["filter_setup"];
     let world = world();
     let me = st(&setup["me"]);
-    let own = Own { addrs: world.interfaces[&me].addrs.clone(), overlays: world.overlays.clone() };
+    let relayed = setup["relayed"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap() as u16).collect();
+    let own = Own { addrs: world.interfaces[&me].addrs.clone(), overlays: world.overlays.clone(), relayed };
     let states = setup["states"]
         .as_object()
         .unwrap()
@@ -381,7 +451,7 @@ fn every_filter_packet_case_matches_the_model() {
                 &ct,
                 &rig.own,
                 1,
-                |port| e.port_allowed(&rig.me, &peer, port).0,
+                |port, localhost| e.port_allowed_on(&rig.me, &peer, port, localhost).0,
                 |a| e.decide(&rig.me, &peer, &Ask::Route(a)).0,
             )
             .is_ok()

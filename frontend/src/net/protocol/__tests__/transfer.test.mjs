@@ -7,6 +7,7 @@
 import {
   offerMsg, acceptMsg, declineMsg, endMsg, deliveryAckMsg,
   decideOnOffer, decideAfterVerify, decideAckFallback, sendsToResume,
+  placeChunk, decideOnEnd,
 } from '../transfer.js'
 
 let ok = true
@@ -85,6 +86,36 @@ eq('ack healthy already-reprobed → fail/resumable',
   eq('sendsToResume picks only short complete sends', sendsToResume(peer, local), ['a'])
   eq('sendsToResume empty peer digest → []', sendsToResume(undefined, local), [])
 }
+
+// --- placeChunk: a chunk lands at its offset, never blindly appended ---
+eq('in order → append whole', placeChunk({ received: 100, offset: 100, length: 50 }), { action: 'append', skip: 0 })
+eq('overlapping resume → append only the new tail', placeChunk({ received: 120, offset: 100, length: 50 }), { action: 'append', skip: 20 })
+eq('duplicate frame → drop', placeChunk({ received: 150, offset: 100, length: 50 }), { action: 'drop' })
+eq('duplicate ending exactly at received → drop', placeChunk({ received: 150, offset: 120, length: 30 }), { action: 'drop' })
+eq('gap → refuse', placeChunk({ received: 100, offset: 160, length: 50 }), { action: 'gap' })
+{
+  // A same-link resume: old stream in flight up to 300, the new stream restarts
+  // at 200 (where the receiver was when it answered). Every byte lands once.
+  const file = Array.from({ length: 400 }, (_, i) => i % 251)
+  const frames = []
+  for (let o = 0; o < 300; o += 50) frames.push(o) // old stream (incl. in-flight 200..300)
+  for (let o = 200; o < 400; o += 50) frames.push(o) // new stream from 200
+  const held = []
+  for (const o of frames) {
+    const p = placeChunk({ received: held.length, offset: o, length: 50 })
+    if (p.action === 'append') held.push(...file.slice(o + p.skip, o + 50))
+  }
+  eq('resume overlap reassembles the exact file', held.length === 400 && held.every((b, i) => b === file[i]), true)
+}
+
+// --- decideOnEnd: a stale or short file-end never burns a verify attempt ---
+eq('file-end of the old stream after a re-request → ignore',
+  decideOnEnd({ received: 0, size: 100, awaitingRestream: true, lastShortEnd: null }), { action: 'ignore' })
+eq('short file-end with progress → re-request the rest, no verify',
+  decideOnEnd({ received: 60, size: 100, awaitingRestream: false, lastShortEnd: null }), { action: 'rerequest', offset: 60 })
+eq('short file-end with no progress since the last one → verify (counts)',
+  decideOnEnd({ received: 60, size: 100, awaitingRestream: false, lastShortEnd: 60 }), { action: 'verify' })
+eq('complete → verify', decideOnEnd({ received: 100, size: 100, awaitingRestream: false, lastShortEnd: null }), { action: 'verify' })
 
 console.log(ok ? 'TRANSFER TESTS PASS' : 'TRANSFER TESTS FAIL')
 process.exit(ok ? 0 : 1)

@@ -402,9 +402,6 @@ pub fn l3_blocker() -> Option<String> {
     None
 }
 
-/// The Windows daemon runs elevated (Wintun requires it), so the hosts file is
-/// writable for MagicDNS. Nothing to grant.
-pub fn ensure_hosts_writable() {}
 
 fn netsh(args: &[&str]) -> Result<()> {
     let out = crate::l3::command("netsh").args(args).output().context("exec netsh")?;

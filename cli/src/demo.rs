@@ -129,10 +129,12 @@ pub(crate) static STEPS: &[Step] = &[
     Step {
         title: "Open a shell on your server",
         acts: &[
-            Say("Remote shell is off until you allow it, one device at a time. On the server, let your laptop in:"),
-            Run { on: "web-vps", cmd: "tunlion grant laptop shell" },
-            Out("granted 'shell' to 'laptop'. OWNER-EQUIVALENT: they can act as you"),
-            Out("through `tunlion shell`, `tunlion exec` and `tunlion shell --ssh`."),
+            Say("Remote shell is off until you allow it. With owner proof, let your laptops in:"),
+            Run { on: "laptop", cmd: "tunlion grant group:laptops shell --on all --yes" },
+            Out("ok grant: from group laptops may open a shell on all devices until revoked"),
+            Out("  queued: a person confirms with `tunlion pending confirm`"),
+            Run { on: "laptop", cmd: "tunlion pending confirm" },
+            Out("ok Applied batch (1 items, hash 3f9a1c2e7b40)"),
             Say("Now from the laptop. No sshd and no open port needed:"),
             Run { on: "laptop", cmd: "tunlion shell web-vps" },
             Out("~tunlion: tunnel up to 'web-vps' {.} direct"),
@@ -186,11 +188,9 @@ pub(crate) static STEPS: &[Step] = &[
         title: "Cut a device off",
         acts: &[
             Say("Lost a phone? Cut it off. It is refused from that moment, and its open sessions close within seconds."),
-            Run { on: "laptop", cmd: "tunlion demote old-phone --to cut" },
-            Out("cut off old-phone (refused on every connection until you promote it) [y/N] y"),
-            Out("OK Revoked old-phone · applies when `tunlion up` next starts"),
-            Out("OK old-phone is now cut off  (was paired)"),
-            Out("   undo: tunlion promote old-phone --to paired"),
+            Run { on: "laptop", cmd: "tunlion devices forget old-phone" },
+            Out("forget old-phone (its key is refused until you pair it again) [y/N] y"),
+            Out("OK old-phone forgotten · its key is refused here"),
         ],
     },
     Step {

@@ -18,6 +18,24 @@ export function decideProbeResult(measuredRoute) {
     : { action: 'backoff' }
 }
 
+// Whether a due probe may restartIce() now. An ICE restart rebuilds the path
+// under the link: the remote end (webrtc-rs) clears its selected pair and closes
+// every candidate, so packets sent during the swap fail, and a transfer or an
+// open shell rides through a gap it may not survive. So, like the CLI (whose
+// probe dials a standby alongside and never touches the serving path), the
+// probe waits for idle: no transfer offered or moving, no shell open, and no
+// file bytes moved since the previous check. So a link that keeps a shell open
+// stays on the relay for as long as the shell is open; it upgrades once the
+// shell closes and the link is idle.
+//   busyTransfers  transfers offered or in flight on this link
+//   ptyOpen        a web shell is open on this link
+//   bytesMoved     file bytes moved since the previous check
+// Returns { action: 'probe' } or { action: 'defer' } (re-check later, the
+// backoff cadence untouched).
+export function decideProbeGate({ busyTransfers, ptyOpen, bytesMoved }) {
+  return busyTransfers > 0 || ptyOpen || bytesMoved ? { action: 'defer' } : { action: 'probe' }
+}
+
 // One tick of the verify-before-commit window. Pure decision; the caller tracks
 // the moved-bytes bookkeeping and refreshes `idleMs` (ms since bytes last moved)
 // and `elapsedMs` (ms since the window opened).

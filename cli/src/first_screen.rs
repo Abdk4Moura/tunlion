@@ -1,7 +1,7 @@
 //! The bare-argument comfort router and the first-screen action list.
 //!
 //! `classify_bare_token` decides what a bare `tunlion <word>` means (help, a
-//! path to send, a nameplate, `device:port`, `device.mesh`, a known device name,
+//! path to send, a nameplate, `device:port`, `device.<mesh name>`, a known device name,
 //! or nothing it recognises), and `first_screen_actions` is the list the no-args
 //! screen offers. They travel together because both decide what a bare launch
 //! does.
@@ -84,7 +84,6 @@ fn rarer_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
         vec![
             ("Open files on another device", "mount"),
             ("See my devices", "devices"),
-            ("Change what a device can do", "promote"),
             ("Invite with a file they claim later", "add --for"),
             // An unattended runner is a THIRD thing, not pairing: nobody is there
             // to consent live, so it gets a temporary key.
@@ -99,7 +98,6 @@ fn rarer_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
     } else {
         vec![
             ("Open files on another device", "mount"),
-            ("Change what a device can do", "promote"),
             ("Change settings", "set"),
             ("Show this device's identity", "id"),
         ]
@@ -113,6 +111,7 @@ pub(crate) fn classify_bare_token(
     token: &str,
     file_exists: &dyn Fn(&str) -> bool,
     is_known_device: &dyn Fn(&str) -> bool,
+    mesh: Option<&str>,
 ) -> BareTarget {
     if token == "help" {
         return BareTarget::Help;
@@ -149,15 +148,15 @@ pub(crate) fn classify_bare_token(
             };
         }
     }
-    // `device.mesh` or `device.mesh:port` -> reach. The reach command validates
-    // the address and reports unknown peers, so do not require a local petname
-    // here. Mesh addresses are not limited to the current device index.
-    if token.ends_with(".mesh")
-        || token
-            .split_once(".mesh:")
-            .is_some_and(|(dev, port)| !dev.is_empty() && !port.is_empty())
-    {
-        return BareTarget::Reach(token.to_string());
+    // `<device>.<mesh name>` or `<device>.<mesh name>:port` -> reach. The reach
+    // command validates the address and reports unknown peers, so do not
+    // require a local petname here.
+    if let Some(mesh) = mesh {
+        let host = token.split_once(':').map_or(token, |(h, port)| if port.is_empty() { "" } else { h });
+        let label = host.strip_suffix(mesh).and_then(|l| l.strip_suffix('.'));
+        if label.is_some_and(|l| !l.is_empty() && !l.contains('.')) {
+            return BareTarget::Reach(token.to_string());
+        }
     }
     // A non-file known device opens a PTY. The router never escalates privilege,
     // so the command path remains responsible for capability checks.

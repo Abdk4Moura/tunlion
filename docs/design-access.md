@@ -60,7 +60,9 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
 - **Lifetimes are first-class.** Every introduction, grant, mesh, service and
   key has one: a duration, an absolute date and time (stored absolutely, shown
   in local time), or "until revoked". When something ends, what rests on it
-  ends. A grant ends with the introduction or enrolment it rests on. Anything
+  ends. A grant ends with the introduction or enrolment it rests on. A grant
+  belongs to the introduction it was made under: a new introduction starts
+  with nothing and never revives an older grant. Anything
   signed with owner proof ends with the mesh. A mesh ending does not end a
   device's own pairs and grants (device layer).
 
@@ -89,7 +91,19 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
    your mesh it works like a home LAN: anything listening on `tunlion0` is
-   reachable by a device you **enrolled with owner proof**. A key-joined device
+   reachable by a device you **enrolled with owner proof**. That covers
+   listeners on the device's overlay address or on all interfaces, **never
+   localhost**: a service bound only to `127.0.0.1` or `::1` is reached only
+   when it is explicitly shared (a published service and a grant naming it),
+   and that includes a `forward` to a loopback target. A port the device
+   relays from its overlay address to such a service (`tl expose`) is the same
+   question: `expose <port> --peer a,b` publishes the port and grants exactly
+   the devices it names (every member when it names none), and `unexpose`
+   revokes those grants. The one exception: a
+   device that may open a shell there (a shell grant, or a passkey exception
+   for shell, with the same end) may also connect to its localhost ports,
+   since a shell already reaches every one of them; a frozen device, or one
+   the never switch shuts out of shell, gets nothing. A key-joined device
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
    device can switch to "only what I explicitly expose", and **owner devices
    default to it** (so even ssh to an owner device over the mesh needs
@@ -381,11 +395,52 @@ Connect with Ana's laptop
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
   port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
   - **Device names.** A device answers to its bare name (`ssh dovm`) and to
-    `<device>.<mesh name>`. The mesh name is an owner-signed, local-only
-    choice (`MeshName`, section 14); there is no fixed `.mesh`. The daemon
-    answers these names from a DNS stub, and the OS sends it only the mesh
-    domain (split DNS) with the mesh name added as a search domain, which is
-    what resolves a bare name. Nothing is written to `/etc/hosts`.
+    the local name `<device>.<mesh label>` (`ssh dovm.aerukz4jvp`). The mesh
+    label is the first 50 bits of the mesh root (the genesis credential's
+    fingerprint) in base32, derived as section 20 derives its label. It is
+    for local resolution only: it is not the public tunlion.net name, which
+    is only what the publish service confirms (longer on a collision).
+    Every member's store is built on that root, so every device of the mesh
+    computes the same label with nothing to set up, and it changes only with
+    a new genesis. Before `tunlion setup` (or a join) there is no root, no
+    label and no OS registration on any system: bare names then work only in
+    tunlion's own commands, and `status` and `doctor` say that device names
+    start after `tunlion setup`. The owner may add a local mesh name (`tunlion
+    set mesh-name lion`, an owner-signed `MeshName`, section 14, gossiped in
+    the mesh and never published): `dovm.lion` then resolves alongside
+    `dovm.aerukz4jvp`, never instead of it. It is not the public friendly
+    alias of section 20, which is a separate claim at the service. The
+    daemon answers these names from a DNS stub. The OS sends it only the
+    label and local-name domains (split DNS, routing only) and searches
+    `b.<mesh label>`: a bare `printer` reaches the stub as
+    `printer.b.<mesh label>`. No device may be named `b`.
+    Nothing is written to `/etc/hosts` or `resolv.conf`, on any system.
+    - **Linux** registers through systemd-resolved, per link, and only from
+      a daemon running as root: resolved takes link DNS settings from root
+      alone. A non-root daemon registers nothing; its names work through
+      tunlion's own commands, and `tunlion status` says so in its names line.
+    - **Linux without systemd-resolved** registers nothing. Names work through
+      tunlion's own commands (the proxy, `tunlion shell`), and `tunlion doctor`
+      says why and how to get them system-wide.
+    - **macOS** uses one volatile dynamic-store key, through the network
+      helper when not root. The helper takes at most two domains (the label
+      and the local mesh name), each checked as the helper checks any domain.
+    - **Windows** adds one NRPT rule per domain (the label and the local mesh name, to the stub) and sets
+      `b.<mesh label>` as the adapter's connection-specific suffix. This needs
+      administrator rights (the service). Stop and `tunlion uninstall` remove
+      the rule, and a start removes one a crashed run left.
+    - **Android** gives the VPN builder the stub as its DNS server and
+      `b.<mesh label>` as a search domain. Android has no split DNS for a VPN,
+      so there the stub forwards names outside the mesh to the underlying
+      network's resolvers, over a socket the VPN does not capture.
+  - **Choosing a local mesh name online.** A local mesh name is refused when the upstream
+    DNS says it exists. Some home routers drop queries for unknown top-level
+    domains while answering real ones. When the host's resolver gives no
+    answer for the candidate but does answer a control query, the public
+    resolvers 1.1.1.1 and 9.9.9.9 are asked instead. Both must say NXDOMAIN;
+    any positive answer refuses. When neither answers, the name is refused,
+    and `--unchecked` accepts it. A name a resolver says exists is never
+    accepted.
   - **Where names come from:** proofs, the owner's petnames, or the device's
     key (an unproved member is named by 20 hex characters of its key). Never a
     name a peer chose for itself.
@@ -394,16 +449,31 @@ Connect with Ana's laptop
     (above: `jellyfin.home-nas`).
   - **The mesh name** is one DNS label that is neither a public top-level
     domain (`com`, `dev`, ...) nor a special-use name (`local`, `localhost`,
-    `arpa`, `onion`, `test`, `invalid`, `example`, `home`); it is refused
-    when set otherwise.
+    `arpa`, `onion`, `test`, `invalid`, `example`, `home`, `alt`,
+    `internal`), nor a domain this host already resolves (a search or
+    routing domain of its own, or the last label of one, such as a LAN's
+    `lan`). It is refused when set otherwise, and every device skips a
+    stored name that breaks these rules or is dated more than ten minutes
+    ahead.
   - **Shadowing.** `<device>.<mesh name>` is ours to answer and is always
-    served (unless two devices share the name). A **bare** device name is
-    served only while it resolves nowhere else on the host: not `localhost`
-    or another loopback name, not in the hosts file, and no upstream DNS
-    answer (A or AAAA) for the name or for the name under one of the host's
-    own search domains (the mesh name excluded). The last settled upstream
-    answer is reused while offline; a bare name never yet checked is not
-    served until it can be, and its qualified form still resolves.
+    served (unless two devices share the name). A **bare** device name
+    (asked bare, or as `<name>.b.<mesh name>`) is served only while it
+    resolves nowhere else on the host: not `localhost` or another loopback
+    name, not in the hosts file, and no answer from the host's own resolver
+    for the name or for the name under one of the host's own search domains.
+    Then only the host's answer is positive, so the host's name wins without
+    depending on the order the OS asks its resolvers in (systemd-resolved
+    does not order them). The last settled answer is kept across restarts
+    and reused while offline; a bare name never yet checked is not served
+    until it can be, and its full form still resolves.
+  - **Offline.** A device keeps resolving with no server. Every verified
+    link's device and name are remembered on disk, and a remembered device is
+    served while the local store lists it as a member and no live link holds
+    its address. A live link always wins. A removed or cut device is never
+    served from memory. Model: `proofs/names_model.py`. A name that resolved
+    elsewhere is checked again within a minute. These checks send device
+    names to the host's DNS servers. Not checked: a single-label name a LAN
+    host answers only over LLMNR or mDNS; there, both may answer.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
 ## 9. Auth keys
@@ -440,6 +510,10 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   - Only a device enrolled with owner proof, and not cut, may record a
     redemption. Its membership is checked, not assumed. Records from a recorder
     that is later cut stop counting.
+  - So freezing or removing a device that recorded redemptions cuts every
+    device whose redemption it recorded, for example the device that records
+    the CI leases' redemptions. Recovery is enrolling those devices again with
+    a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
 - **Use counts** are settled by recorder time, never by an order an attacker
@@ -570,8 +644,9 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - `tl skill install` writes an agent skill generated from the same source, so
   it never drifts.
 - Every error names the next command to run.
-- Owner actions: an agent queues them (`tl pending add …`, or any owner command
-  with `--queue`), and the human confirms with one passkey tap. Agents never
+- Owner actions: an agent queues them (any owner command run with `--json`,
+  `--yes` or no terminal queues instead of signing, and exits 17), and the
+  human confirms with one passkey tap (`tl pending confirm`). Agents never
   hold owner proof.
 
 ## 12. Hubs, local data, browser, self-hosting
@@ -583,8 +658,12 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - **Local data:** keys in the OS key store where free (Keychain, DPAPI, Secret
   Service), otherwise owner-only files. The phrase is never stored. History is
   metadata only. No telemetry. Disk encryption is the OS's job.
-- **Browser:** pairs, sends and receives files, opens a shell into devices that
-  allow it, approves requests, performs owner actions with a passkey, and opens
+- **Browser:** a device with a key (a non-extractable WebCrypto key, proven on
+  every link; CONTRACT.md "Browser device keys"). Non-extractable means the key
+  cannot be copied out, not that it cannot be used: any script running on the
+  app's origin can sign with it while a tab is open, so that origin serves no
+  user content and no third-party scripts. It pairs, sends and receives
+  files, opens a shell into devices that allow it, approves requests, performs owner actions with a passkey, and opens
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
 - **Self-hosting:** passkeys on the self-hoster's own domain.
@@ -640,7 +719,7 @@ verify path.
 | `KeyRevoke` | owner proof | key ID |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
-| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until |
+| `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
 | `Revoke` | grant signer, target, or owner proof | grant hash |
 | `Never` | owner proof (remote, on only) | device, service |
 | `Exception` | passkey or phrase | device, subject, verb, until |
@@ -680,7 +759,10 @@ engine:
     use counts settled by recorder time);
   - batches;
   - requests (3,656 states);
-  - history chains;
+  - history chains, and the local history view (what of a device's history
+    counts here: a chain walked by `prev` with the held head on it; on a fork,
+    a break or a lost head, nothing counts), replayed from
+    `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
     address, including loopback, a Docker bridge and a public address;
@@ -852,14 +934,14 @@ simpler.
   - **Label.** Derived from the mesh root (the genesis credential's
     fingerprint), in base32. It changes only with a new identity (a new
     genesis, section 16); adding or removing credentials does not change it.
-  - **Length and collisions.** At least 10 characters (50 bits), at most the
-    whole fingerprint. The first mesh to publish a prefix keeps it; a later
+  - **Length and collisions.** 10 characters (50 bits), owner-decided,
+    lengthened only on a collision, up to the whole fingerprint. The first mesh to publish a prefix keeps it; a later
     collider gets the next length. The label users see is the one the service
     confirmed, never one computed locally from a fingerprint. Residual: the
     fingerprint is public (join codes, mesh IDs), so squatting a chosen
     10-character prefix costs about 2^50 key generations, roughly 13 GPU-days.
-    The squatter gains the short label (confusion), never access. Whether to
-    start at 16 characters (80 bits) is with the owner.
+    The squatter gains the short label (confusion or denial of service), never
+    access. The owner accepts this residual.
   - **Who may publish.** A request signed by any live owner credential,
     carrying the chain from the genesis (Genesis plus the CredAdd and CredRm
     objects that make that credential live). The service verifies the chain

@@ -15,35 +15,28 @@
 #      after equal the modes before (the terminal is restored).
 #   C  NEIGHBOUR `-- true` — a legitimately fast-exiting remote command stays
 #      exit 0 with no output; it must NOT be reported as a denial.
-#   D  NEGATIVE revoked — after `revoke <peer> shell`, the shell is refused
-#      (nonzero, reason).
-#   A1 PRECISE no-cap — that refusal names the real cause (no grant there) and
-#      the exact fix to run on the other device (`tunlion grant boxa shell`),
-#      and never claims serving is off (it is on).
-#   E  NEGATIVE acceptor off — peer runs plain `up` (no --shell) with NO shell
-#      grant; the initiator is told the acceptor is not serving, nonzero.
-#   E2 LIVE grant — the grant is issued AFTER the daemon is already up (#219
-#      repro order) and takes effect WITHOUT a restart: the same shell now runs.
-#      (This used to be asserted the other way round, "still refused", which
-#      pinned the very defect: a grant the running daemon never applied.)
-#   F  `up --detach --shell --i-know` while a plain daemon runs: returns at once
-#      (never follows the log), exits 10 (DAEMON_CONFLICT in the exit-code
-#      taxonomy; 3 is "unknown device"), and says the flags were not applied and
-#      the exact restart command, --server included.
+#   D  NEGATIVE revoked: after the grant is revoked, the shell is refused
+#      (nonzero, reason). PENDING: waits on batch-item revoke.
+#   A1 PRECISE no-cap: that refusal names the real cause (no grant there) and
+#      the grant fix (`tunlion grant`), and never claims
+#      serving is off.
+#   E2 LIVE grant: a device that held nothing (boxc) is granted AFTER the daemon
+#      is up (#219 repro order) and is served WITHOUT a restart.
 #   F2 `up --detach` with matching settings while it runs: returns at once, 0.
 #   F3 `up --detach --userspace` while it runs with the SAME shell posture: the
 #      daemon reports its launch flags, so the unapplied --userspace is named
 #      (exit 10) instead of passing as "same settings".
 #
-# Topology: side B = acceptor, side A = initiator, reciprocal pair secret
-# (same-owner fleet, not a delegated device) so B trusts A. Gate E restarts the
-# acceptor on plain `up`.
+# Topology: side B = acceptor with an access store; A and C are paired
+# identities. What each may do on B is a grant in B's store (lib/access.sh).
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8103
 SERVER="http://127.0.0.1:$PORT"
@@ -73,18 +66,20 @@ for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
 
-DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+DA="$WORK/A"; DB="$WORK/B"; DC="$WORK/C"; mkdir -p "$DA" "$DB" "$DC"
+# Paired identities (the link knows each key); what boxa may do on boxb is a
+# grant in boxb's access store, made below.
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
+access_pair "$DC" boxc "$DB" boxb || { echo "setup: pairing boxc and boxb failed"; exit 2; }
+access_root "$DB" || { echo "setup: access store on boxb failed"; exit 2; }
+# boxa is enrolled in boxb's mesh (a member it knows), with no grant yet.
+access_allow "$DB" "$DA" >"$WORK/enrol.log" 2>&1 || { echo "setup: enrolling boxa failed"; cat "$WORK/enrol.log"; exit 2; }
 
 A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_NAME=boxa)
 
-start_acceptor() {  # $1 = 1 (serve shell, grant-required) | 0 (plain up)
-  local l2_env=""
-  [ "$1" = "1" ] && l2_env="TUNLION_L2=1"
+start_acceptor() {
   local drop="$WORK/Bdrop"; mkdir -p "$drop"
-  env $l2_env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
+  env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
     "$BIN" up --dir "$drop" --server "$SERVER" >"$WORK/up.log" 2>&1 &
   pids+=($!)
   sleep 3
@@ -94,7 +89,7 @@ start_acceptor() {  # $1 = 1 (serve shell, grant-required) | 0 (plain up)
 # NEGATIVE: no shell grant yet, acceptor serving shell. Refused, nonzero, reason
 # names the capability.
 say A
-start_acceptor 1
+start_acceptor
 OUTA=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo SHOULD-NOT-RUN' 2>"$WORK/A.err" </dev/null)
 rcA=$?
 echo "## (no-cap) rc=$rcA out='$OUTA'"
@@ -108,21 +103,20 @@ else
 fi
 
 # ==================================================================== GATE A1 ==
-# The SAME refusal, read for what it tells the user: the acceptor IS serving
-# (TUNLION_L2=1), so "serving is off" would be false; the cause is the missing
-# grant and the fix is one command on boxb, naming boxa as boxb knows it.
+# The SAME refusal, read for what it tells the user: the cause is the missing
+# grant and the fix is a grant made with owner proof, not "serving is off".
 say A1
-if grep -q "tunlion grant boxa shell" "$WORK/A.err" \
+if grep -q "refused a shell: .*no grant allows it" "$WORK/A.err" \
+   && grep -q "tunlion grant " "$WORK/A.err" \
    && ! grep -qi "serving is off" "$WORK/A.err"; then
-  ok "gateA1: no-cap refusal names the grant fix (tunlion grant boxa shell), not 'serving is off'"
+  ok "gateA1: no-cap refusal names the missing grant and the owner-proof fix, not 'serving is off'"
 else
   echo "-- A.err --"; cat "$WORK/A.err"
   bad "gateA1: no-cap refusal did not name the precise cause and fix"
 fi
 
 # ===================================================================== grant ===
-env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grant.log" 2>&1
-grep -q '"shell"' "$DB/devices.json" || { echo "## grant did not persist"; cat "$DB/devices.json"; }
+access_allow "$DB" "$DA" shell >"$WORK/grant.log" 2>&1 || { echo "## grant failed"; cat "$WORK/grant.log"; }
 
 # ===================================================================== GATE B ==
 # POSITIVE: granted, one-shot exec returns the command output, rc=0.
@@ -249,75 +243,25 @@ fi
 # ===================================================================== GATE D ==
 # NEGATIVE: revoke the grant, then the same shell is refused.
 say D
-env TUNLION_CONFIG_DIR="$DB" "$BIN" revoke boxa shell -y >"$WORK/revoke.log" 2>&1
-OUTD=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo AFTER' 2>"$WORK/D.err" </dev/null)
-rcD=$?
-echo "## (revoked) rc=$rcD out='$OUTD'"
-if [ "$rcD" != "0" ] \
-   && ! echo "$OUTD" | grep -q "AFTER" \
-   && grep -qi "refused\|not granted\|no shell cap" "$WORK/D.err"; then
-  ok "gateD: revoked shell REFUSED (nonzero + reason)"
-else
-  echo "-- D.err --"; cat "$WORK/D.err"; tail -5 "$WORK/up.log"
-  bad "gateD: revoked shell NOT refused (rc=$rcD)"
-fi
-
-# ===================================================================== GATE E ==
-# NEGATIVE: acceptor OFF (plain `up`, no --shell) and NO shell grant on it (gate D
-# revoked the only one). The initiator is told the acceptor is not serving.
-say E
-kill "${pids[-1]}" 2>/dev/null; sleep 1   # stop the --shell acceptor
-start_acceptor 0                           # plain up
-OUTE=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo X' 2>"$WORK/E.err" </dev/null)
-rcE=$?
-echo "## (acceptor off) rc=$rcE out='$OUTE'"
-# Message is "shell serving is off there..." since the acceptor wording change;
-# match it alongside the older variants.
-if [ "$rcE" != "0" ] && ! echo "$OUTE" | grep -q "^X$" \
-   && grep -qi "acceptor off\|not serving\|serving is off" "$WORK/E.err"; then
-  ok "gateE: acceptor-off shell REFUSED with 'acceptor off' reason (nonzero)"
-else
-  echo "-- E.err --"; cat "$WORK/E.err"; tail -5 "$WORK/up.log"
-  bad "gateE: acceptor-off refusal NOT clean (rc=$rcE)"
-fi
+access_pending_arm "gateD: revoked shell REFUSED (nonzero + reason)"
 
 # ==================================================================== GATE E2 ==
-# LIVE: grant on the RUNNING plain daemon (#219 repro order), no restart. The
-# grant must apply at once, and the grant command must say no restart is needed.
+# LIVE: grant on the RUNNING daemon (#219 repro order), no restart. A device
+# that held nothing (boxc) is granted while boxb runs and is served at once.
 say E2
-env TUNLION_CONFIG_DIR="$DB" "$BIN" grant boxa shell >"$WORK/grant2.log" 2>&1
-OUTE2=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo LIVE-GRANT-OK' 2>"$WORK/E2.err" </dev/null)
+OUTE2P=$(timeout 30 env TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc "$BIN" --server "$SERVER" shell boxb -- 'echo BEFORE-GRANT' 2>"$WORK/E2p.err" </dev/null)
+rcE2P=$?
+access_allow "$DB" "$DC" shell >"$WORK/grant2.log" 2>&1; rcG2=$?
+OUTE2=$(timeout 30 env TUNLION_CONFIG_DIR="$DC" TUNLION_NAME=boxc "$BIN" --server "$SERVER" shell boxb -- 'echo LIVE-GRANT-OK' 2>"$WORK/E2.err" </dev/null)
 rcE2=$?
 echo "## (granted live, no restart) rc=$rcE2 out='$OUTE2'"
-if [ "$rcE2" = "0" ] && echo "$OUTE2" | grep -q "LIVE-GRANT-OK" \
-   && grep -q "no restart needed" "$WORK/grant2.log"; then
+if [ "$rcE2P" != "0" ] && ! echo "$OUTE2P" | grep -q BEFORE-GRANT && [ "$rcG2" = "0" ] \
+   && [ "$rcE2" = "0" ] && echo "$OUTE2" | grep -q "LIVE-GRANT-OK"; then
   ok "gateE2: a grant on the running daemon applied without a restart (rc=0, output)"
 else
   echo "-- grant2.log --"; cat "$WORK/grant2.log"
   echo "-- E2.err --"; cat "$WORK/E2.err"; tail -5 "$WORK/up.log"
   bad "gateE2: grant did not apply to the running daemon (rc=$rcE2)"
-fi
-
-# ===================================================================== GATE F ==
-# `up --detach` with DIFFERENT flags while a daemon runs: must not block, must
-# not claim success, must name the restart. The plain daemon above is running.
-# The restart must carry EVERY daemon flag, --server included (#391's argv):
-# without it the restarted daemon would go to the default server.
-say F
-t0=$(date +%s)
-timeout 20 env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" --server "$SERVER" \
-  up --detach --shell --i-know >"$WORK/F.out" 2>&1 </dev/null
-rcF=$?
-tF=$(( $(date +%s) - t0 ))
-echo "## (up --detach --shell over a plain daemon) rc=$rcF in ${tF}s"
-if [ "$rcF" = "10" ] \
-   && grep -q "different settings" "$WORK/F.out" \
-   && grep -qF "tunlion down --yes && tunlion up --detach --server=$SERVER --shell --i-know" "$WORK/F.out" \
-   && ! grep -q "following its log" "$WORK/F.out"; then
-  ok "gateF: up --detach with new flags returned at once (exit 10) and named the restart"
-else
-  echo "-- F.out --"; cat "$WORK/F.out"
-  bad "gateF: up --detach with new flags blocked or misreported (rc=$rcF)"
 fi
 
 # ==================================================================== GATE F2 ==
@@ -355,6 +299,6 @@ fi
 # ========================================================================= sum =
 echo
 echo "==========================================="
-echo "shell gates: $PASS passed, $FAIL failed${FAILED:+ — failed:$FAILED}"
+echo "shell gates: $PASS passed, $FAIL failed, $ACCESS_PENDING pending${FAILED:+ — failed:$FAILED}"
 echo "work: $WORK"
 [ "$FAIL" = "0" ]

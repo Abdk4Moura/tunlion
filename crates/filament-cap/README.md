@@ -1,5 +1,9 @@
 # filament-cap
 
+> SUPERSEDED: access decisions are the access engine's, over signed objects
+> ([docs/design-access.md](../../docs/design-access.md)). The mechanism this file describes was deleted; it
+> is kept as history only.
+
 Edge-local capability tokens: signed grants, delegation ceilings, and fully
 offline authorization — no server, no CA, no callback.
 

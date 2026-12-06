@@ -18,14 +18,12 @@ impl RecvLoop<'_> {
             ref sync_tasks,
             ref writer_tasks,
             ref mut loop_budget,
-            ref mut l2_enabled,
             run: RunArgs {
                 ref mut dir,
                 keep_open,
                 timeout,
                 daemon,
                 ref report,
-                l2_launch,
                 receive_started,
                 ..
             },
@@ -78,27 +76,6 @@ impl RecvLoop<'_> {
         // owned until their write lands, but a long-lived daemon must not keep
         // one per chunk for its whole life.
         writer_tasks.reap(log.as_ref()).await;
-        // Live posture: a `tunlion grant <dev> shell` (or the revoke of the last
-        // shell grant) applies to the RUNNING daemon on the next open. Computed once at startup, it silently required a
-        // restart and refused every granted device with "shell serving is off".
-        let was_l2 = *l2_enabled;
-        *l2_enabled = l2_launch || ports.store.any_shell_grant();
-        // A grant (or the revoke of the last one) changed what this machine
-        // serves: say so on the links that are already up. The `caps` message
-        // went out only at ChannelReady, so a browser that was connected when
-        // the owner ran `grant` showed no Shell button until it reconnected.
-        // Spawned: a send must never block this loop on a dead peer.
-        if let Some(caps) = caps_reannounce(was_l2, *l2_enabled, daemon) {
-            for l in conn.links.values() {
-                if let Some(t) = l.transport.clone() {
-                    let caps = caps.clone();
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), t.send_control(&caps))
-                            .await;
-                    });
-                }
-            }
-        }
         // systemd liveness watchdog: ping on a throttle (well under WatchdogSec).
         // If this loop WEDGES on an await, the pings stop and systemd restarts us
         // - the backstop for the stall that also freezes the reconnect code.
@@ -135,6 +112,24 @@ impl RecvLoop<'_> {
         // no, and then blame it: "the sender is unreachable ... Nothing was
         // received", exit 6, for a receiver whose own disk was full. It waits
         // only for the sender to leave, or a few seconds for another offer.
+        // A sender cut at bind (frozen or removed here) is a refusal of
+        // everything it would have offered: recorded so the exit below ends
+        // the receive with it, instead of waiting for a sender that was told
+        // no and left.
+        // Its offers that were waiting on the link are gone with it.
+        for (pid, shown, why) in std::mem::take(&mut conn.version_refusals) {
+            st.recv_pending_offers.remove(&pid);
+            if !daemon {
+                note_version_refusal(&report, &shown, why);
+            }
+        }
+        for (pid, sender) in std::mem::take(&mut conn.cut_senders) {
+            st.recv_pending_offers.remove(&pid);
+            if !daemon {
+                let msg = cut_sender_refusal(&sender);
+                report.note_refused(&sender, 0, "device-revoked", &msg, crate::recv::report::RefusalClass::Denied);
+            }
+        }
         if !daemon
             && !keep_open
             && st.completed == 0

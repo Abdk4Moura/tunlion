@@ -48,6 +48,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8153
@@ -102,8 +104,8 @@ for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
 # ================================================================ fixture ======
-# Owner A serves exec (TUNLION_L2=1 + a grant); B joins A's fleet with shell
-# in its ceiling and runs its daemon on a 2 MiB disk.
+# Owner A serves exec (TUNLION_L2=1 + an owner grant of shell to B in A's
+# access store); B joins A's fleet and runs its daemon on a 2 MiB disk.
 DA="$WORK/cfg-A"; DB="$WORK/cfg-B"; mkdir -p "$DA" "$DB"
 env TUNLION_CONFIG_DIR="$DA" "$BIN" init --name boxa --recovery-file "$DA/rec.txt" --yes >/dev/null 2>&1
 start_a() {
@@ -117,8 +119,11 @@ env TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
-env TUNLION_CONFIG_DIR="$DA" "$BIN" grant boxb shell -y >"$WORK/grant.log" 2>&1 \
+access_allow "$DA" "$DB" shell >"$WORK/grant.log" 2>&1 \
   || { echo "setup: grant failed"; cat "$WORK/grant.log"; exit 2; }
+# boxa sends to boxb's daemon on a files grant in boxb's own access store.
+access_allow "$DB" "$DA" files >>"$WORK/grant.log" 2>&1 \
+  || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 TINY="$WORK/tiny"; mkdir -p "$TINY"
 sudo -n mount -t tmpfs -o "size=2m,uid=$(id -u),gid=$(id -g),mode=0700" tmpfs "$TINY" \
   || { echo "REFUSED: cannot mount a tmpfs at $TINY"; exit 2; }
@@ -312,7 +317,7 @@ BUDGET_MS="${TUNLION_TEST_REFUSAL_BUDGET_MS:-2000}"
 DC="$WORK/cfg-C"; mkdir -p "$DC" "$WORK/C-drop"
 env TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for boxc --allow shell --out "$WORK/invc.txt" --yes >"$WORK/addc.log" 2>&1
 env TUNLION_CONFIG_DIR="$DC" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$WORK/invc.txt" --name boxc --no-interactive >"$WORK/joinc.log" 2>&1
-env TUNLION_CONFIG_DIR="$DA" "$BIN" grant boxc shell -y >"$WORK/grantc.log" 2>&1
+access_allow "$DA" "$DC" shell >"$WORK/grantc.log" 2>&1
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxc; then
   bad "F1b: setup: boxc did not join"; tail -5 "$WORK/addc.log" "$WORK/joinc.log" "$WORK/grantc.log"
 else

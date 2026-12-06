@@ -13,6 +13,7 @@ impl RecvLoop<'_> {
             ref log,
             ref mut conn,
             ref mut st,
+            ref tx,
             run: RunArgs {
                 yes,
                 daemon,
@@ -62,7 +63,14 @@ impl RecvLoop<'_> {
                 .is_some_and(|l| l.identity_state != cap::IdentityState::Resolved);
             if ours {
                 identity_nonces.remove(&pid);
-                st.pending_proven.lock().unwrap().remove(&pid);
+                // The answer settles the challenge: release a ChannelReady
+                // held for it (a direct link holds it until Proven or the
+                // deadline). Dropping the hold without releasing it left the
+                // link with no ChannelReady at all, so nothing that runs on
+                // it (the fleet hello, the overlay announce) ever started.
+                if let Some(held_t) = settle_proven_hold(&st.pending_proven, &st.ready_withheld, &pid) {
+                    let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), held_t));
+                }
             }
             if anonymous {
                 if let Some(l) = conn.link_mut(&pid) {
@@ -102,7 +110,10 @@ impl RecvLoop<'_> {
         // then times out while we look idle, which is exactly the
         // asymmetry that made an unprovable link invisible.
         match conn.transport_of(&pid) {
-            Some(t) => ports.identity.respond_to_identity_challenge(&t, &v).await,
+            Some(t) => {
+                let fps = conn.proof_fps(&pid).await;
+                ports.identity.respond_to_identity_challenge(&t, &v, fps).await
+            }
             None => log.say(&format!(
                 "l2: identity challenge received for {pid} but that link has no transport; not answered"
             )),
@@ -110,7 +121,7 @@ impl RecvLoop<'_> {
     }
 
     /// `Some("identity-expose")`.
-    pub(in crate::recv::dispatch) fn on_identity_expose(
+    pub(in crate::recv::dispatch) async fn on_identity_expose(
         &mut self,
         pid: String,
         v: Value,
@@ -146,20 +157,34 @@ impl RecvLoop<'_> {
         }
         // The check is on the loop and writes nothing. The
         // provisional identity record (a tmp write, an fsync and
-        // a rename) and the first-identity pin are durable
-        // writes: off the loop, in order (StoreLane). The link is
+        // a rename) is a durable
+        // write: off the loop, in order (StoreLane). The link is
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
+        // A link-bound (0x03) proof signs this link's DTLS fingerprints.
+        // Another version's proof: no proof of ours can come from it. A
+        // one-shot receive ends with this as a refusal (prelude).
+        if let Some(why) = crate::recv::identity::proof_version_mismatch(&v) {
+            if identity_nonces.contains_key(&pid) && !conn.version_refusals.iter().any(|(p, _, _)| *p == pid) {
+                let shown = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_else(|| pid.clone());
+                log.say(&format!("  {shown}: {why}"));
+                conn.version_refusals.push((pid.clone(), shown, why));
+            }
+            return Ok(Step::Proceed);
+        }
+        let fps = conn.proof_fps(&pid).await;
+        let link_fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
         if let Some(cert) =
-            ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces)
+            ports.identity.verify_identity_expose(&conn, &pid, &v, &identity_nonces, link_fps)
         {
             let nonce = identity_nonces.get(&pid).map(|(n, _, _)| *n);
-            let petname = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
             exposing.insert(pid.clone());
             let (identity, pid) = (ports.identity.clone(), pid.clone());
+            // A link-bound proof holds only on these fingerprints.
+            let proven_fps = if v["binding_type"].as_u64() == Some(0x03) { fps.clone() } else { None };
             store_lane.write(move || {
-                let record = identity.record_exposed_identity(&pid, &petname, &cert);
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record }
+                let record = identity.record_exposed_identity(&pid, &cert);
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps: proven_fps }
             });
         }
         Ok(Step::Proceed)
@@ -194,7 +219,10 @@ impl RecvLoop<'_> {
         }
     }
 
-    /// `Some("wg-key")`.
+    /// `Some("wg-key")`: an offer, handled by the responder (the end whose
+    /// overlay address is higher). Installs the key of the connection the
+    /// offer names, only if that is this end's current connection and the
+    /// offer is newer than the last one installed, then answers.
     pub(in crate::recv::dispatch) async fn on_wg_key(
         &mut self,
         pid: String,
@@ -207,6 +235,7 @@ impl RecvLoop<'_> {
             ref mut conn,
             mesh: MeshState {
                 ref l3,
+                ref mut wg,
                 ..
             },
             ..
@@ -216,70 +245,149 @@ impl RecvLoop<'_> {
             .settings_get_str("wireguard")
             .map(|x| x == "on" || x == "true")
             .unwrap_or(false);
-        if enabled && ports.daemon.wg_usable() {
-            let peer_pub = v["pubkey"].as_str().unwrap_or_default().to_string();
-            let peer_port = v["port"].as_u64().unwrap_or(0) as u16;
-            let underlay = conn.transport_of(&pid).and_then(|t| t.remote_addr());
-            let peer_overlay = match l3.as_ref() {
-                Some(l) => l.peer_overlay_of(&pid).await,
-                None => None,
-            };
-            let ours = l3
-                .as_ref()
-                .and_then(|l| l.my_addr())
-                .map(|a| a.to_string())
-                .unwrap_or_default();
-            match (underlay, peer_overlay) {
-                (Some(sa), Some(po)) if !peer_pub.is_empty() && peer_port != 0 => {
-                    match ports.daemon.wg_local_offer() {
-                        Ok((our_pub, our_port)) => {
-                            // The peer's real endpoint and port are
-                            // no longer needed: WireGuard talks to a
-                            // loopback stand-in and tunlion carries
-                            // the frames, so NAT never sees a
-                            // WireGuard packet.
-                            if let Err(e) = ports.daemon.wg_adopt_peer(
-                                &peer_pub,
-                                &po.to_string(),
-                                &ours,
-                                1380,
-                                sa.ip(),
-                                peer_port,
-                            )
-                            .await
-                            {
-                                log.debug(&format!("  wg: could not adopt peer ({e})"));
-                            } else {
-                                log.say(&format!(
-                                    "  {} WireGuard tunnel to {}",
-                                    log.paint(Tone::Ok, log.glyph_ok()),
-                                    conn.link(&pid)
-                                        .map(|l| l.shown())
-                                        .unwrap_or_default()
-                                ));
-                            }
-                            // Answer once, so the other end can
-                            // adopt us too. claim_attempt makes this
-                            // idempotent across repeats.
-                            if ports.daemon.wg_claim_attempt(&po.to_string()) {
-                                if let Some(t) = conn.transport_of(&pid) {
-                                    let _ = t
-                                        .send_control(&json!({
-                                            "type": "wg-key",
-                                            "pubkey": our_pub,
-                                            "port": our_port,
-                                        }))
-                                        .await;
-                                }
-                            }
-                        }
-                        Err(e) => log.debug(&format!("  wg: no local interface ({e})")),
-                    }
-                }
-                _ => log.debug(
-                    "  wg: key announcement ignored (no direct endpoint or overlay address yet)",
-                ),
+        if !enabled || !ports.daemon.wg_usable() {
+            return;
+        }
+        // The one gate: only a direct QUIC link can derive the key.
+        let Some((qc, underlay)) = conn.transport_of(&pid).and_then(|t| crate::wg_exchange::wg_link(&*t)) else {
+            log.debug("  wg: offer ignored (the link is not direct QUIC)");
+            return;
+        };
+        let Some(l3) = l3.as_ref() else { return };
+        let (Some(peer), Some(ours)) = (l3.peer_overlay_of(&pid).await, l3.my_addr().map(std::net::IpAddr::V6)) else {
+            log.debug("  wg: offer ignored (no overlay address yet)");
+            return;
+        };
+        if !crate::wg_exchange::initiator(peer, ours) {
+            log.debug("  wg: offer ignored (this end initiates with that peer)");
+            return;
+        }
+        let Some(offer) = crate::wg_exchange::Message::parse(&v) else {
+            log.debug("  wg: malformed offer ignored");
+            return;
+        };
+        if filament_transport::direct::wg_psk::link_id(&qc).ok() != Some(offer.link) {
+            log.debug("  wg: offer ignored (it names another connection)");
+            return;
+        }
+        if !wg.offer_is_newer(peer, &offer.pubkey, offer.seq) {
+            return;
+        }
+        let (our_pub, our_port) = match ports.daemon.wg_local_offer() {
+            Ok(v) => v,
+            Err(e) => {
+                log.debug(&format!("  wg: no local interface ({e})"));
+                return;
             }
+        };
+        let Some(our_key) = crate::wg_exchange::key_bytes(&our_pub) else { return };
+        let psk = match filament_transport::direct::wg_psk::WgPsk::export(&qc, &our_key, &offer.key) {
+            Ok(k) => k,
+            Err(e) => {
+                log.debug(&format!("  wg: {e}"));
+                return;
+            }
+        };
+        // The endpoint is the address this QUIC connection is pinned to: the
+        // peer's post-hole-punch address, not anything it claimed. WireGuard's
+        // own UDP goes there; its frames never ride tunlion's transport.
+        if let Err(e) = ports
+            .daemon
+            .wg_adopt_peer(&offer.pubkey, &peer.to_string(), &ours.to_string(), 1380, underlay.ip(), offer.port, &psk)
+            .await
+        {
+            log.debug(&format!("  wg: could not adopt peer ({e})"));
+            return;
+        }
+        wg.offer_installed(peer, &offer.pubkey, offer.seq);
+        if let Some(t) = conn.transport_of(&pid) {
+            let _ = t
+                .send_control(&crate::wg_exchange::message("wg-key-ack", &our_pub, our_port, offer.seq, &offer.link))
+                .await;
+        }
+        log.debug(&format!(
+            "  wg: answered {} (seq {})",
+            conn.link(&pid).map(|l| l.shown()).unwrap_or_default(),
+            offer.seq
+        ));
+    }
+
+    /// `Some("wg-key-ack")`: the answer to our offer, handled by the
+    /// initiator. Installs the key of the connection the answered offer was
+    /// made on (kept with the offer), only if newer than what is installed.
+    pub(in crate::recv::dispatch) async fn on_wg_key_ack(
+        &mut self,
+        pid: String,
+        v: Value,
+    ) {
+        let RecvLoop {
+            ref log,
+            ref host,
+            ref mut ports,
+            ref mut conn,
+            mesh: MeshState {
+                ref l3,
+                ref mut wg,
+                ..
+            },
+            ..
+        } = *self;
+        let conn = &mut **conn;
+        let enabled = host
+            .settings_get_str("wireguard")
+            .map(|x| x == "on" || x == "true")
+            .unwrap_or(false);
+        if !enabled || !ports.daemon.wg_usable() {
+            return;
+        }
+        let Some(l3) = l3.as_ref() else { return };
+        let (Some(peer), Some(ours)) = (l3.peer_overlay_of(&pid).await, l3.my_addr().map(std::net::IpAddr::V6)) else {
+            return;
+        };
+        if !crate::wg_exchange::initiator(ours, peer) {
+            log.debug("  wg: answer ignored (that peer initiates)");
+            return;
+        }
+        let Some(ack) = crate::wg_exchange::Message::parse(&v) else {
+            log.debug("  wg: malformed answer ignored");
+            return;
+        };
+        // The connection the answered offer was made on: never this end's
+        // current one, which may have moved on since.
+        let Some(qc) = wg.answer(peer, ack.seq, ack.link) else {
+            log.debug(&format!("  wg: stale answer ignored (seq {})", ack.seq));
+            return;
+        };
+        let (our_pub, _) = match ports.daemon.wg_local_offer() {
+            Ok(v) => v,
+            Err(e) => {
+                log.debug(&format!("  wg: no local interface ({e})"));
+                return;
+            }
+        };
+        let Some(our_key) = crate::wg_exchange::key_bytes(&our_pub) else { return };
+        let psk = match filament_transport::direct::wg_psk::WgPsk::export(&qc, &our_key, &ack.key) {
+            Ok(k) => k,
+            Err(e) => {
+                log.debug(&format!("  wg: {e}"));
+                return;
+            }
+        };
+        let underlay = qc.remote_address().ip().to_canonical();
+        match ports
+            .daemon
+            .wg_adopt_peer(&ack.pubkey, &peer.to_string(), &ours.to_string(), 1380, underlay, ack.port, &psk)
+            .await
+        {
+            Ok(()) => {
+                wg.answered(peer, ack.seq, ack.link);
+                log.debug(&format!(
+                    "  wg: key installed for {} (seq {})",
+                    conn.link(&pid).map(|l| l.shown()).unwrap_or_default(),
+                    ack.seq
+                ));
+            }
+            Err(e) => log.debug(&format!("  wg: could not adopt peer ({e})")),
         }
     }
 
@@ -306,7 +414,7 @@ impl RecvLoop<'_> {
         // OWNER SIDE. Only a requester proven on this link: the
         // certificate is re-signed for the key the link proved.
         if let Some(link) = conn.link(&pid) {
-            let proven = (link.identity_binding == cap::BindingStrength::Proven)
+            let proven = (crate::identity::gate_binding(link) == cap::BindingStrength::Proven)
                 .then_some(link.identity_device_pub)
                 .flatten();
             match proven {
@@ -415,7 +523,7 @@ impl RecvLoop<'_> {
                 .handle_auth_key_enroll_response(&mut *conn, pid.clone(), v.clone())
                 .await;
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
+        if let Some(dk) = self.cut_key(&pid) {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return;
             }
@@ -447,218 +555,5 @@ impl RecvLoop<'_> {
         );
         sess.invalidate();
     }
-
-    /// `Some("identity-nonce-challenge")`.
-    #[cfg(feature = "mesh")]
-    pub(in crate::recv::dispatch) async fn on_identity_nonce_challenge_overlay(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) {
-        let RecvLoop {
-            ref host,
-            ref mut ports,
-            ref mut conn,
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Received challenge as sender: peer wants to learn our identity, we must respond with sealed cert + possession sig
-        // Challenge carries ONLY {nonce, receiver_device_pub} per correction A, no scope/caps/user data
-        let nonce_hex = v["nonce"].as_str().unwrap_or_default();
-        let recv_dpub_hex = v["receiver_device_pub"].as_str().unwrap_or_default();
-        if let (Ok(nonce_bytes), Ok(recv_dpub_bytes)) =
-            (hex::decode(nonce_hex), hex::decode(recv_dpub_hex))
-        {
-            if nonce_bytes.len() == 32 && recv_dpub_bytes.len() == 32 {
-                let mut nonce_arr = [0u8; 32];
-                nonce_arr.copy_from_slice(&nonce_bytes);
-                let mut recv_dpub_arr = [0u8; 32];
-                recv_dpub_arr.copy_from_slice(&recv_dpub_bytes);
-                // Build possession_msg with 0x02 binding_type, binding_value=nonce, scope own, caps_digest own, cert_hash own, sender=own, receiver=challenger's
-                // For minimal, try to get local device cert for this machine
-                if let Some(local_cert) = ports.identity.local_device_cert() {
-                    let scope = filament_id::IntroScope::User.to_byte(); // User-scope for introduce, from own token
-                    let caps = "transfer";
-                    let caps_d = filament_id::caps_digest(caps);
-                    let chash = filament_id::cert_hash(&local_cert);
-                    let sender_dpub = local_cert.device_pub;
-                    // Possession_msg 8-field: tag, type 0x02, nonce, scope, caps_digest, cert_hash, sender, receiver
-                    let msg = filament_id::possession_msg(
-                        0x02,
-                        &nonce_arr,
-                        scope,
-                        &caps_d,
-                        &chash,
-                        &sender_dpub,
-                        &recv_dpub_arr,
-                    );
-                    if let Ok(sig) = host.overlay_sign_possession(&msg) {
-                        // For introduce path, identity-expose goes over DIRECT A-B DTLS data channel (the introduced pair's OWN transport,
-                        // whose DTLS keys the introducer/hub does NOT know). This is E2E encrypted, so unsealed is actually FINE and BETTER than
-                        // sealing with HKDF(fresh_secret) (which introducer CAN open, since it minted fresh_secret). DTLS gives true A-B E2E,
-                        // introducer is BLIND (cannot read cert), which is stronger. No sealing needed for introduce when sent over direct A-B transport.
-                        // For pair path (0x01), we DO seal via signal path with HKDF(K) because signal goes via server.
-                        let _inner = json!({
-                            "cert": local_cert.to_json(),
-                            "possession_sig": hex::encode(sig)
-                        });
-                        if let Some(t) = conn.transport_of(&pid) {
-                            let payload = json!({
-                                "type": "identity-expose",
-                                "v": 2,
-                                "binding_type": 0x02,
-                                "nonce": hex::encode(nonce_arr),
-                                "cert": local_cert.to_json(),
-                                "possession_sig": hex::encode(sig)
-                            });
-                            let _ = t.send_control(&payload).await;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// `Some("identity-expose")`.
-    #[cfg(feature = "mesh")]
-    pub(in crate::recv::dispatch) async fn on_identity_expose_overlay(
-        &mut self,
-        pid: String,
-        v: Value,
-    ) -> Result<()> {
-        let RecvLoop {
-            ref log,
-            ref host,
-            ref mut ports,
-            ref mut conn,
-            run: RunArgs {
-                daemon,
-                ..
-            },
-            claim: CodeClaim {
-                ref mut identity_nonces,
-                ..
-            },
-            reads: StoreReads {
-                ref access_cache,
-                ..
-            },
-            ..
-        } = *self;
-        let conn = &mut **conn;
-        // Received sealed or unsealed identity-expose for introduce path (0x02)
-        // For PAKE path we already handle sealed with possession in pair_cmd, this is for introduce path
-        // Verify against held nonce, own scope/caps, cert_hash locally rebuilt, etc.
-        // For minimal, if we have pending nonce for this peer, verify and store
-        // This is the receiver side (we generated nonce, now receiving expose)
-        let nonce_hex = v["nonce"].as_str().unwrap_or_default();
-        if let Ok(nonce_bytes) = hex::decode(nonce_hex) {
-            if nonce_bytes.len() == 32 {
-                let mut nonce_arr = [0u8; 32];
-                nonce_arr.copy_from_slice(&nonce_bytes);
-                // Check held nonce matches and is single-use
-                if let Some((held_nonce, _ts, _held_recv_dpub)) =
-                    identity_nonces.get(&pid)
-                {
-                    if held_nonce == &nonce_arr {
-                        // Nonce matches, now verify cert and possession sig
-                        if let Some(cert_json) = v.get("cert") {
-                            if let Some(cert) =
-                                identity::DeviceCert::from_json(cert_json)
-                            {
-                                if cert.verify(identity::now_secs()).is_ok() {
-                                    // Verify possession sig
-                                    if let Some(sig_hex) =
-                                        v.get("possession_sig").and_then(|x| x.as_str())
-                                    {
-                                        if let Ok(sig_bytes) = hex::decode(sig_hex) {
-                                            if sig_bytes.len() == 64 {
-                                                let mut sig_arr = [0u8; 64];
-                                                sig_arr.copy_from_slice(&sig_bytes);
-                                                // Recompute possession_msg with held nonce, own scope/caps, etc.
-                                                let scope =
-                                                    filament_id::IntroScope::User
-                                                        .to_byte(); // from own token, not echoed
-                                                let caps_d = filament_id::caps_digest(
-                                                    "transfer",
-                                                ); // own caps
-                                                let chash =
-                                                    filament_id::cert_hash(&cert);
-                                                if let Ok(own_dpub) =
-                                                    host.overlay_pubkey()
-                                                {
-                                                    let sender_dpub = cert.device_pub;
-                                                    let receiver_dpub = own_dpub; // our own device_pub as receiver
-                                                    let msg =
-                                                        filament_id::possession_msg(
-                                                            0x02,
-                                                            &nonce_arr,
-                                                            scope,
-                                                            &caps_d,
-                                                            &chash,
-                                                            &sender_dpub,
-                                                            &receiver_dpub,
-                                                        );
-                                                    if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_ok() {
-                                                        // Anti-reflection, narrowed to device_pub (#41). The outer `if let` is kept
-                                                        // only to preserve the if/else-if chain with the enrollment branch below;
-                                                        // the reflection test itself now compares cert.device_pub against own_dpub
-                                                        // (this machine's LOCAL device pubkey, from the enclosing
-                                                        // overlay_pubkey_bytes()), so a same-owner fleet device (different device_pub,
-                                                        // same user key) is admitted instead of refused. This 0x02 path also binds
-                                                        // receiver_dpub in the possession_msg, so device_pub here is defense-in-depth.
-                                                        if host.user_key().is_some() {
-                                                            if cert.device_pub == own_dpub {
-                                                                // self, refuse
-                                                            } else {
-                                                                // Store as provisional, then promote at overlay after check
-                                                                let _ = ports.identity.store_provisional_identity(&format!("peer-{}", pid), &cert);
-                                                                // Store identity on the link for capability authorization
-                                                                if let Some(l) = conn.link_mut(&pid) {
-                                                                    l.identity_device_pub = Some(cert.device_pub);
-                                                                    l.identity_user_pub = Some(cert.user_pub);
-                                                                    l.identity_binding = cap::BindingStrength::Proven;
-                                                                    l.identity_state = cap::IdentityState::Resolved;
-                                                                    l.identity_cert_expires = Some(cert.expires);
-                                                                }
-                                                                if super::control_links::check_peer_cut(access_cache, &cert.device_pub) {
-                                                                    super::control_links::drop_cut_link_on_bind(conn, &pid, log.as_ref());
-                                                                    identity_nonces.remove(&pid);
-                                                                    return Ok(());
-                                                                }
-                                                                // The peer by name, not its raw signaling id.
-                                                                let who = conn.link(&pid).map(|l| l.label().to_string()).unwrap_or_else(|| pid.to_string());
-                                                                let line = format!("  {} identity verified for peer {}", log.paint(Tone::Ok, log.glyph_ok()), who);
-                                                                // A raw id is an internal: -v only.
-                                                                if who.as_str() == &pid[..] { log.debug(&line) } else { log.say(&line) }
-                                                                // Erase held nonce single-use
-                                                                identity_nonces.remove(&pid);
-        }
-    } else if let Some(uk) = host.user_key() {
-        // Enrollment channel: an ephemeral device is trying to enroll.
-        // Recognize peers on enroll_channel(own_owner_pub) and dial them.
-        let ek = ports.identity.enroll_channel(&uk.public_key_bytes());
-        if v["channel"].as_str() == Some(&ek) {
-            let pid = v["id"].as_str().unwrap_or_default().to_string();
-            if !conn.links.contains_key(&pid) && !conn.direct_pending.contains_key(&pid) {
-                log.debug(&format!("enrollment peer appeared on channel, dialing"));
-            }
-            let r = conn.maybe_adopt(&v, true).await;
-            peer_step(daemon, &pid, "enrollment adoption", r, log.as_ref())?;
-        }
-    }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
 }
+

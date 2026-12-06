@@ -36,57 +36,6 @@ pub(crate) fn persisted_principal_for_cert(
     crate::devices_store::store().persisted_principal_for_cert(cert, own_user_pub.as_ref())
 }
 
-/// Our own signed `cap_header` for resource "self", if this device has one.
-///
-/// Only an owner device does: the header is signed with the UserKey. This is what
-/// gets handed to a joining device so its capability store can resolve which
-/// owner it answers to.
-/// Every capability OP this device holds that the FLEET owner signed.
-///
-/// A grant is a `CapOp` with `resource: "self"`, and the self-resource id is
-/// derived from the OWNER's key, not the machine's. So an owner-signed op means
-/// the same thing on every device in the fleet, which is what makes distributing
-/// them coherent rather than a category error.
-pub(crate) fn owner_signed_cap_ops() -> Vec<Value> {
-    crate::devices_store::store_with_owner().owner_signed_cap_ops()
-}
-
-/// Merge fleet policy received from a peer, keeping only what the OWNER signed.
-///
-/// Every op is verified against the owner key THIS device already trusts (from
-/// its own cap header), so a peer cannot inject policy: it can only relay ops the
-/// owner authored. Unverifiable or foreign-grantor entries are dropped silently,
-/// and duplicates are skipped so repeated pushes are idempotent. Returns how many
-/// were newly stored.
-pub(crate) fn merge_owner_cap_ops(ops: &[Value]) -> usize {
-    match crate::devices_store::store_with_owner().merge_owner_cap_ops_outcome(ops) {
-        Ok(added) => {
-            if added > 0 {
-                // The CLI keeps a process-local cap-store read cache; the library
-                // writes the same `caps.json` through the same atomic writer, so
-                // drop the cache exactly where `save_cap_store` used to.
-                crate::capability::invalidate_cap_cache();
-            }
-            added
-        }
-        Err(e) => {
-            // The library has no terminal sink; the adapter keeps the old debug
-            // line for a fleet policy that could not be stored.
-            ui::debug(&format!("{e}"));
-            0
-        }
-    }
-}
-
-pub(crate) fn owner_cap_header() -> Option<Value> {
-    crate::capability::load_cap_store(&crate::settings::config_dir())
-        .into_iter()
-        .find(|e| {
-            e.get("type").and_then(|v| v.as_str()) == Some("cap_header")
-                && e["resource"].as_str() == Some("self")
-        })
-}
-
 /// Reject a peer name that is not in the device store, and say what IS.
 ///
 /// #241: `reach DGMFA` on a name that had never been paired reported
@@ -111,6 +60,14 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // resolve, and `devices` shows them), but they carry no reconnect secret, so
     // they are recognised, not reachable: a connection to them is not in v1.
     for n in crate::roster::roster_device_names() {
+        if !known.iter().any(|k| k == &n) {
+            known.push(n);
+        }
+    }
+    // Members through an auth key, by petname or key name: reached over the
+    // link the daemon holds with them (what they may do is the engine's call).
+    for m in crate::device_names::key_members_here() {
+        let n = filament_peerloop::petname::key_name(&m.device);
         if !known.iter().any(|k| k == &n) {
             known.push(n);
         }
@@ -229,7 +186,7 @@ pub(crate) fn set_device_revoked(name: &str, revoked: bool) -> Result<()> {
         (None, true) => bail!("device '{name}' is not in the device store"),
         (None, false) => bail!("device '{name}' is not in the device store"),
     };
-    store.apply_removal(&plan, None, |_| Ok(())).map(|_| ())
+    store.apply_removal(&plan).map(|_| ())
 }
 
 pub(crate) fn certify_local_device(
@@ -324,38 +281,6 @@ pub(crate) fn principal_ceiling_for(name: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Gate input: does the peer's persisted, owner-signed enrolment ceiling
-/// cover `action`? Keyed by the peer's VERIFIED device identity, never by
-/// display name (a name is a label; the key is what the certificate proved).
-/// None identity, unknown device, non-delegated record, or missing ceiling
-/// all mean "not covered" -- fail closed. Read fresh at every call:
-/// ceiling narrowing (re-enrolment, certify --scope) must take effect on
-/// the next gate evaluation, never at link-open time.
-pub(crate) fn ceiling_covers_action(idev: Option<&[u8; 32]>, action: &str) -> bool {
-    let hex = idev.map(hex::encode).unwrap_or_default();
-    let covered = std::fs::read_to_string(devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|arr| {
-            arr.as_array()?
-                .iter()
-                .find(|d| d["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
-                .cloned()
-        })
-        .filter(|record| record["principalKind"].as_str() == Some("delegated"))
-        .and_then(|record| record["principalCeiling"].as_array().cloned())
-        // Case-insensitive, matching the auth-key ceiling check in
-        // cap_gate_effective: two spellings of one capability must agree.
-        .map(|items| {
-            let want = action.to_lowercase();
-            items
-                .iter()
-                .filter_map(|item| item.as_str())
-                .any(|item| item.to_lowercase() == want)
-        })
-        .unwrap_or(false);
-    idev.is_some() && covered
-}
 
 /// What a delegated (invitation-admitted) device may still do, read fresh from
 /// its record: the ceiling it was admitted with and the single moment its access
@@ -752,16 +677,8 @@ mod forgotten_admission_tests {
         let revoked = super::cert_revoked_for(Some(&key));
         assert!(forgotten, "the key block names the device");
         assert!(revoked, "the open is still denied: the block folds into revoked");
-        let r = Refusal::from_shell_gate(forgotten, revoked, false, None, Some("guest".into()));
-        assert_eq!(
-            r.code,
-            Code::Unrecognized,
-            "a forget must not read as a revocation: {}",
-            r.reason
-        );
-        assert!(r.reason.contains("not recognized"), "{}", r.reason);
 
-        // Ordinary `devices revoke` / `demote --to cut`: the record stays,
+        // A device revoked in place: the record stays,
         // marked certRevoked, and no key block is written.
         std::fs::remove_file(dir.join(crate::fleet_support::KEY_REVOCATIONS_FILE)).unwrap();
         std::fs::write(
@@ -781,9 +698,6 @@ mod forgotten_admission_tests {
         let revoked = super::cert_revoked_for(Some(&key));
         assert!(!forgotten, "no block was written");
         assert!(revoked, "the kept record is marked revoked");
-        let r = Refusal::from_shell_gate(forgotten, revoked, false, None, Some("guest".into()));
-        assert_eq!(r.code, Code::CertRevoked);
-        assert_eq!(r.reason, "device revoked");
 
         match prior {
             Some(v) => unsafe { std::env::set_var("TUNLION_CONFIG_DIR", v) },

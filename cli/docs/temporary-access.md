@@ -20,6 +20,17 @@ validated. The historical `81919a30` result does not validate those later edits.
 
 ## Implemented code paths
 
+The short form is flags: `tunlion add --allow shell --expires 10m` (or `tunlion
+add guest --allow shell --expires 10m`, where `guest` only labels the guest)
+prints the review and a one-time code. It is the same scope the picker builds,
+with a time limit bound into the code: the shell ends at the limit (1 hour when
+`--expires` is omitted) or when this window closes, whichever is first. Only
+`shell` can be named this way; folders and ports need the picker, and files are
+not part of temporary access. The guest is a terminal (`tunlion join <code>`) or
+a browser that enters the code on the web app: it reviews the same signed scope
+and the time left, accepts, and gets the shell. The bytes both guests reproduce
+are pinned by `proofs/temporary_access_vectors.json`.
+
 Run `tunlion add` in a terminal and choose **Temporary access**:
 
 - Add multiple existing folders, initially read-only, with explicit read/write
@@ -30,6 +41,11 @@ Run `tunlion add` in a terminal and choose **Temporary access**:
 - Add an interactive shell scope. The host row toggles `spec.shell`; review states
   that it is a real terminal on this machine's existing nonroot account, with no
   resume/reattach. The recipient reviews the same shell line before accepting.
+  When root itself runs `tunlion add` at a terminal, the shell is root's: the
+  signed `spec.shell_as_root` makes both the host's review and the guest's
+  card say "as root". A root `add` without a terminal (a service or a script)
+  is refused before any code. A revision that adds root is a widening: it
+  never applies in place and needs the guest's fresh Accept.
 - Select services with arrows, Space and Enter. IDs are indices, never labels
   split on commas. Review the complete scope once or cancel without mutation.
 - Create a real one-claim code through the existing signaling and shared PAKE
@@ -53,7 +69,7 @@ multi-resource narrowing, revision, expiry and decline scenarios need their own
 real CLI tests, not just the shared engine fixtures.
 
 Until-ended is the default; claim expiry is separate. Background persistence,
-device networking, mount-ready paths and `.mesh` DNS are not offered as working
+device networking, mount-ready paths and device-name DNS are not offered as working
 features. Full transport-loss resume is currently explicitly unavailable; the
 adapter does not create a replacement claim or permanent contact. The current
 foreground implementation cleans up the host agreement on exit, including a
@@ -64,8 +80,9 @@ The interactive shell is served by `AgreementEngine::serve_pty` with the exact
 accepted revision and proven peer; the host adapter composes the CLI's existing
 `CliExecProcess` and `CliPty` into `ShellRuntime` and never enters standing shell
 admission. `serve_pty` re-checks `spec.shell`, resolves/revalidates
-`StandardLocalAccount`, and refuses root/service identity, UID changes and account
-switching. The recipient terminal forwards input/output over the agreement Mux,
+`StandardLocalAccount`, and refuses root/service identity (unless the accepted
+revision says `shell_as_root` and this host opted in as root at a terminal),
+UID changes and account switching. The recipient terminal forwards input/output over the agreement Mux,
 sends `pty-resize`, and detaches locally with Ctrl-]. End, a removing revision,
 expiry or drop ends the host PTY, forgets its session record and releases the mux
 stream/resizer. Sessions are one-shot: resume/reattach is refused. This is Unix

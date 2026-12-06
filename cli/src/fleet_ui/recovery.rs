@@ -119,14 +119,16 @@ pub fn render_stolen_response() -> String {
         line2 = "    already holds. There is no server to phone; no global kill-switch exists (by design).",
         what_do = ui::paint(Tone::Bold, "    What you CAN do right now:"),
         revoke = format!(
-            "      • tunlion revoke <device>   tell your OTHER devices to stop trusting the stolen one\n\
+            "      • tunlion freeze <device>   (owner proof; if it was queued: tunlion pending confirm)\n\
+             {}\n\
              {}",
-            ui::paint(Tone::Dim, "                                   (takes effect as each one is reached; bounded by cert expiry)")
+            ui::paint(Tone::Dim, "                                   tells your OTHER devices to stop trusting the stolen one"),
+            ui::paint(Tone::Dim, "                                   (takes effect as each one receives it)")
         ),
         rotate = "      • tunlion identity rotate   move to a new key; devices re-verify on next contact".to_string(),
         guardians = format!(
             "{}",
-            ui::paint(Tone::Dim, "    What actually closes the door: guardians. If you'd set 3-of-5 guardians, they\n    could co-sign a revocation the thief can't stop. Without them, revoke + rotate\n    is best-effort and races the thief until the old certs expire.")
+            ui::paint(Tone::Dim, "    What actually closes the door: guardians. If you'd set 3-of-5 guardians, they\n    could co-sign a revocation the thief can't stop. Without them, freeze + rotate\n    is best-effort and races the thief until the old certs expire.")
         ),
     )
 }
@@ -241,7 +243,8 @@ mod tests {
         let s = render_stolen_response();
         assert!(s.contains("recovers you from LOSS, not from THEFT"), "must contain the load-bearing honesty line");
         assert!(s.contains("no server to phone"), "must explain no central kill-switch");
-        assert!(s.contains("tunlion revoke"), "must suggest revoke");
+        assert!(s.contains("tunlion freeze <device>"), "must suggest a freeze");
+        assert!(s.contains("tunlion pending confirm"), "the freeze needs owner proof");
         assert!(s.contains("tunlion identity rotate"), "must suggest rotate");
         assert!(s.contains("guardians"), "must mention guardians");
     }

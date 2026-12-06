@@ -46,7 +46,7 @@ fn until(what: &str, f: impl Fn() -> bool) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
-        i_slint_backend_testing::mock_elapsed_time(20);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
     }
     panic!("timed out waiting for {what}");
 }

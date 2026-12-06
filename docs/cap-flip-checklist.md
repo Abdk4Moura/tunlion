@@ -1,5 +1,9 @@
 # Capability authoritative-flip checklist
 
+> SUPERSEDED: access decisions are the access engine's, over signed objects
+> ([docs/design-access.md](design-access.md)). The mechanism this file describes was deleted; it
+> is kept as history only.
+
 > **FLIP REVERTED — 0.7.1.** The 0.7.0 default-on throw was premature. Real
 > same-owner fleets show `flip_ready=false`: paired daemons aren't provisioned,
 > so authoritative-by-default denied the owner's OWN ssh/transfer/mount until

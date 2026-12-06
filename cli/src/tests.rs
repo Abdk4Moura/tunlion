@@ -33,21 +33,33 @@ pub(crate) fn lock_test_config() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// Both locks that guard writers of `TUNLION_CAP_AUTHORITATIVE`: the config
-/// lock and the capability-gate counter lock. A test whose verdict depends on
-/// that mode holds both, always in this order, so no writer under either lock
-/// can flip the mode under it. Nothing else takes both, so the order cannot
-/// deadlock.
-pub(crate) fn lock_cap_mode() -> (
-    std::sync::MutexGuard<'static, ()>,
-    std::sync::MutexGuard<'static, ()>,
-) {
-    let config = lock_test_config();
-    let gate = crate::capability::tests::CAP_GATE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    (config, gate)
+/// Holds TEST_CONFIG_LOCK and points TUNLION_CONFIG_DIR at a fresh, empty
+/// temp dir until dropped, so a test neither reads nor writes the config of
+/// the machine running it (its mesh name, devices, the daemon's requests).
+pub(crate) struct ScratchConfigDir {
+    previous: Option<std::ffi::OsString>,
+    dir: std::path::PathBuf,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
+pub(crate) fn scratch_config_dir(tag: &str) -> ScratchConfigDir {
+    let lock = lock_test_config();
+    let dir = std::env::temp_dir().join(format!("tunlion-scratch-config-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch config dir");
+    let previous = std::env::var_os("TUNLION_CONFIG_DIR");
+    unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+    ScratchConfigDir { previous, dir, _lock: lock }
+}
+impl Drop for ScratchConfigDir {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(v) => unsafe { std::env::set_var("TUNLION_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") },
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 
 #[test]
 fn send_outcome_refuses_success_for_any_declined_file() {
@@ -444,162 +456,6 @@ fn mount_root_symlink_refused() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[test]
-fn capability_deny_by_default() {
-    // GATE 5: deny-by-default. A device with empty caps is refused any gated
-    // action; "transfer" is the always-allowed L0 baseline; a v1 record
-    // (no caps) reads as ["transfer"]; future caps must be explicitly
-    // granted (i.e. agreed under K at re-enrollment), not escalatable.
-    let dir = std::env::temp_dir().join(format!("fil-caps-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let p = dir.join("devices.json");
-    let sec = "a".repeat(64);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
-            {"name": "empty",   "secret": sec, "v": 2, "caps": []},
-            {"name": "xfer",    "secret": sec, "v": 2, "caps": ["transfer"]},
-            {"name": "execcap", "secret": sec, "v": 2, "caps": ["transfer", "remote-exec"]},
-            {"name": "legacy-inbox", "secret": sec, "v": 2, "caps": ["inbox"]},
-            {"name": "legacy",  "secret": sec}  // v1 record: reads as ["transfer"]
-        ]))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // transfer is the L0 baseline, allowed even for empty caps.
-    assert!(
-        device_allows_at(&p, "empty", "transfer"),
-        "transfer is the L0 baseline"
-    );
-    assert!(device_allows_at(&p, "xfer", "transfer"));
-    // A v1 record reads as caps:["transfer"] (back-compat, spec §8).
-    assert_eq!(
-        device_caps_at(&p, "legacy"),
-        Some(vec!["transfer".to_string()])
-    );
-    assert!(device_allows_at(&p, "legacy", "transfer"));
-    // Legacy UX labels remain readable; validation only applies at writes.
-    assert_eq!(
-        device_caps_at(&p, "legacy-inbox"),
-        Some(vec!["inbox".to_string()])
-    );
-    for capability in crate::capability::CANONICAL_CAPABILITIES {
-        assert_eq!(
-            device_allows_at(&p, "legacy-inbox", capability),
-            device_allows_at(&p, "empty", capability),
-            "stale label 'inbox' must confer nothing beyond an empty record"
-        );
-    }
-    assert!(
-        !device_allows_at(&p, "legacy-inbox", "shell"),
-        "legacy inbox label must not authorize shell"
-    );
-    // Deny-by-default: a gated future cap is REFUSED unless explicitly granted.
-    assert!(
-        !device_allows_at(&p, "empty", "remote-exec"),
-        "empty caps must deny remote-exec"
-    );
-    assert!(
-        !device_allows_at(&p, "xfer", "remote-exec"),
-        "transfer-only must deny remote-exec"
-    );
-    assert!(
-        !device_allows_at(&p, "legacy", "remote-exec"),
-        "v1 record must deny remote-exec"
-    );
-    // Only a device explicitly granted the cap (under K, at enrollment) is allowed.
-    assert!(
-        device_allows_at(&p, "execcap", "remote-exec"),
-        "explicitly granted cap is allowed"
-    );
-    // An unknown device grants no GATED cap (but transfer is the universal
-    // L0 baseline, so it is allowed regardless, never regresses send/recv).
-    assert!(!device_allows_at(&p, "ghost", "remote-exec"));
-    assert!(
-        device_allows_at(&p, "ghost", "transfer"),
-        "transfer baseline is universal"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn any_shell_grant_detects_a_shell_cap() {
-    let dir = std::env::temp_dir().join(format!("fil-anyshell-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let p = dir.join("devices.json");
-    let sec = "b".repeat(64);
-    // No shell grant anywhere -> false (a plain `up` stays L2-off).
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
-            {"name": "xfer",   "secret": sec, "v": 2, "caps": ["transfer"]},
-            {"name": "legacy", "secret": sec}
-        ]))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(!any_shell_grant_at(&p), "no shell cap -> L2 stays off");
-    // One device granted shell -> true (the daemon turns L2 on).
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
-            {"name": "xfer",  "secret": sec, "v": 2, "caps": ["transfer"]},
-            {"name": "popos", "secret": sec, "v": 2, "caps": ["transfer", "shell"]}
-        ]))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(any_shell_grant_at(&p), "a shell grant enables L2");
-    assert_eq!(shell_grant_names_at(&p), vec!["popos"]);
-    // A missing/garbage file is false, never a panic.
-    assert!(!any_shell_grant_at(&dir.join("nope.json")));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn shell_owner_ack_is_required_without_user_drop() {
-    let denied = require_shell_owner_ack(true, None, true, false)
-        .unwrap_err()
-        .to_string();
-    assert!(denied.contains("owner's authority"));
-    assert!(require_shell_owner_ack(true, None, true, true).is_ok());
-    assert!(require_shell_owner_ack(true, Some("tunlion-shell"), true, false).is_ok());
-    assert!(require_shell_owner_ack(false, None, false, false).is_ok());
-}
-
-/// The refusal states the risk once and offers `--i-know` as the explicit
-/// choice, as a command the CLI accepts. Both postures, since a non-root user
-/// has no other way to serve a shell.
-#[test]
-fn owner_shell_refusal_offers_i_know_as_a_parseable_choice() {
-    use clap::Parser;
-    for root in [false, true] {
-        let msg = crate::shell_support::owner_shell_refusal(root);
-        assert!(msg.contains("owner's authority"), "{msg}");
-        let line = msg
-            .lines()
-            .find(|l| l.contains("--i-know"))
-            .expect("names --i-know");
-        let cmd = line[line.find("tunlion ").unwrap()..].trim();
-        let argv: Vec<&str> = cmd.split_whitespace().collect();
-        assert!(
-            crate::Cli::try_parse_from(&argv).is_ok(),
-            "does not parse: {cmd}"
-        );
-    }
-}
-
-#[test]
-fn shell_user_unsupported_requires_owner_ack() {
-    let denied = require_shell_owner_ack(true, Some("alice"), false, false)
-        .unwrap_err()
-        .to_string();
-    assert!(denied.contains("--shell-user is unsupported"));
-    assert!(denied.contains("owner-equivalent shell"));
-    assert!(require_shell_owner_ack(true, Some("alice"), false, true).is_ok());
-}
 
 #[test]
 fn direct_ok_for_covers_daemon_and_l2_acceptors() {
@@ -839,8 +695,7 @@ fn upsert_refuses_cert_reanchor_under_existing_name() {
 fn a_delegated_principal_that_is_not_alive_loses_its_whole_ceiling() {
     use crate::capability::PrincipalKind;
     // The bug (#272): the resolver's early return left the link at its
-    // constructed default, PrincipalKind::OwnerDevice, whose auth_key_caps()
-    // is None, so the ceiling check was skipped and an EXPIRED guest was
+    // constructed default, PrincipalKind::OwnerDevice, which carried no ceiling,
     // authorized for more than the same guest with a live certificate.
     let live = PrincipalKind::Delegated {
         caps: vec!["transfer".to_string()],
@@ -853,18 +708,6 @@ fn a_delegated_principal_that_is_not_alive_loses_its_whole_ceiling() {
         ),
         other => panic!("must stay delegated, never widen to {other:?}"),
     }
-    // An empty ceiling is what the gate consumes to deny: Some(&[]) matches
-    // no action, where None (an owner device) skips the check entirely.
-    assert_eq!(
-        dead.auth_key_caps(),
-        Some(&[][..]),
-        "the gate must see an empty ceiling, not None"
-    );
-    assert_eq!(
-        live.auth_key_caps(),
-        Some(&["transfer".to_string()][..]),
-        "a live delegated principal keeps its ceiling"
-    );
     // Alive is a pass-through, and an owner device is never touched here.
     assert_eq!(principal_after_liveness(live.clone(), true), live);
     assert_eq!(
@@ -1070,7 +913,6 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     match canonicalize_cmd(Cmd::Devices {
         action: Some(DevicesAction::Rename { old: "pop-os".into(), new: "Pop OS 2".into() }),
         json: false,
-        caps: None,
     }).unwrap() {
         Cmd::Devices { action: Some(DevicesAction::Rename { old, new }), .. } => {
             assert_eq!(old, "pop-os");
@@ -1257,78 +1099,6 @@ fn roster_snapshot_filters_revoked_devices() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn forget_and_store_preserve_other_devices_caps() {
-    // Regression: forgetting/pairing a device must NOT wipe the `shell`
-    // (or any v2) caps of the OTHER devices. The old (name, secret) tuple
-    // round-trip rewrote every survivor as bare {name, secret}, silently
-    // dropping their grants, a remembered device lost its shell on the
-    // next `forget`/`pair`.
-    let _guard = lock_test_config();
-    let dir = std::env::temp_dir().join(format!("fil-store-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    // Serialize: these tests mutate the process-global TUNLION_CONFIG_DIR.
-    unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
-    let p = dir.join("devices.json");
-    let sec = "b".repeat(64);
-    std::fs::write(
-        &p,
-        serde_json::to_string(&json!([
-            {"name": "shellbox", "secret": sec, "v": 2, "caps": ["transfer", "shell"]},
-            {"name": "dupe",     "secret": sec, "v": 2, "caps": ["transfer"]},
-        ]))
-        .unwrap(),
-    )
-    .unwrap();
-
-    // Forgetting 'dupe' must leave 'shellbox' with its shell cap intact.
-    devices_remove("dupe").unwrap();
-    assert!(
-        device_allows_at(&p, "shellbox", "shell"),
-        "forget wiped a survivor's shell cap"
-    );
-    assert!(device_caps_at(&p, "dupe").is_none(), "dupe should be gone");
-
-    // Storing a NEW pairing must also preserve 'shellbox''s caps.
-    // (Its own secret: a secret another record already holds is now refused,
-    // since two records answering one pair-proof make identity order-dependent.)
-    devices_store("newpeer", &"d".repeat(64)).unwrap();
-    assert!(
-        devices_store("dupe-again", &sec).is_err(),
-        "a secret shellbox already holds must not be stored a second time"
-    );
-    assert!(
-        device_allows_at(&p, "shellbox", "shell"),
-        "store wiped a survivor's shell cap"
-    );
-    // A network-supplied secret under an existing name must NOT re-key that
-    // record (it used to rotate the secret in place and keep the caps, which
-    // handed the record's grants to whoever sent the secret). It becomes a
-    // NEW, capless record, and the original keeps both its caps and secret.
-    let stored = devices_store("shellbox", &"c".repeat(64)).unwrap();
-    assert_eq!(
-        stored, "shellbox-2",
-        "a clashing name is suffixed, never overwritten"
-    );
-    assert!(
-        device_allows_at(&p, "shellbox", "shell"),
-        "re-store dropped the device's own caps"
-    );
-    assert!(
-        !device_allows_at(&p, "shellbox-2", "shell"),
-        "the new record must not inherit the existing device's grants"
-    );
-    let arr: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
-    let orig = arr.iter().find(|d| d["name"] == "shellbox").unwrap();
-    assert_eq!(
-        orig["secret"].as_str(),
-        Some(sec.as_str()),
-        "original secret untouched"
-    );
-
-    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 #[test]
 fn revoked_reader_absent_field_is_not_revoked_but_missing_record_is() {
@@ -2181,28 +1951,6 @@ fn fresh_join_bounds_win_over_revived_record() {
     assert!(
         arr[0]["principalState"].is_null(),
         "revival clears the lapsed marker"
-    );
-    // mount must be refused under the new narrower ceiling.
-    let decision = crate::capability::cap_gate_effective(
-        true,
-        &crate::capability::CapOutcome::Authorized,
-        crate::capability::CAP_MOUNT,
-        "self",
-        Some(&cert.device_pub),
-        Some(&cert.user_pub),
-        crate::capability::BindingStrength::Proven,
-        Some(5_500_000_000u64),
-        Some(&narrow),
-        Some(&cert.user_pub),
-        false,
-        true,
-        false,
-        false,
-        false,
-    );
-    assert!(
-        matches!(decision, crate::capability::GateDecision::Deny { .. }),
-        "mount must be refused after the narrower re-join"
     );
 }
 
@@ -3475,7 +3223,7 @@ fn internal_subcommand_invocations_name_real_verbs() {
     let crate_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../crates/filament-peerloop/src");
     let mut sources = product_sources();
-    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs", "ssh_ca.rs"] {
+    for rel in ["daemon_ctl.rs", "l2/warm.rs", "mount/daemon.rs"] {
         let path = crate_src.join(rel);
         if let Ok(text) = std::fs::read_to_string(&path) {
             sources.push((format!("peerloop/{rel}"), text));
@@ -3691,29 +3439,8 @@ fn revoked_device_survives_cert_renewal() {
         device_cert_revoked(&cert_b.device_pub),
         "a cert renewal must NOT clear a durable revoke"
     );
-    // The gate still refuses the renewed device on reconnect, and a
-    // standing explicit grant does NOT override the revocation.
-    let decision = crate::capability::cap_gate_effective(
-        true,
-        &crate::capability::CapOutcome::Authorized,
-        crate::capability::CAP_TRANSFER,
-        "self",
-        Some(&cert_b.device_pub),
-        Some(&cert_b.user_pub),
-        crate::capability::BindingStrength::Proven,
-        Some(cert_b.expires),
-        Some(&["transfer".to_string()]),
-        Some(&cert_b.user_pub),
-        true,
-        true, // has_explicit_grant: revocation must still win
-        true, // cert_revoked
-        false,
-        false,
-    );
-    assert!(
-        matches!(decision, crate::capability::GateDecision::Deny { .. }),
-        "a revoked device must stay refused after a cert renewal, even with a grant"
-    );
+    // Who may do what after the renewal is the access engine's decision;
+    // the durable marker above is what this test pins.
 }
 
 #[test]
@@ -3842,20 +3569,22 @@ fn effective_deadline_names_the_binding_clock() {
 /// add_pending_request appends and deduplicates by id.
 #[test]
 fn consent_add_pending_enqueues() {
+    let _config = scratch_config_dir("consent_add_pending_enqueues");
     let mut reqs = Vec::new();
-    add_pending_request("alice", "shell", &mut reqs);
+    add_pending_request("alice", [1; 32], "shell", &mut reqs);
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].peer, "alice");
     assert_eq!(reqs[0].capability, "shell");
     assert_eq!(reqs[0].status, "pending");
     // id auto-increments
-    add_pending_request("bob", "mount", &mut reqs);
+    add_pending_request("bob", [2; 32], "mount", &mut reqs);
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[1].id, reqs[0].id + 1);
 }
 
 #[test]
 fn consent_enqueue_skips_unidentified() {
+    let _config = scratch_config_dir("consent_enqueue_skips_unidentified");
     // The pure function enqueue_if_requestable bails on empty/<unverified>.
     // It reads from disk — test via its guard clauses: empty returns early.
     // For a pure test, verify the add_pending_request guard handles it:
@@ -3863,7 +3592,7 @@ fn consent_enqueue_skips_unidentified() {
     // enqueue_if_requestable skips "" and "<unverified>" at the caller level;
     // test that add_pending_request would still enqueue them (guard lives
     // in enqueue_if_requestable, not add_pending_request).
-    add_pending_request("<unverified>", "shell", &mut reqs);
+    add_pending_request("<unverified>", [3; 32], "shell", &mut reqs);
     assert_eq!(reqs.len(), 1); // add_pending_request itself doesn't filter
                                // The guard is in enqueue_if_requestable, tested next.
 }
@@ -3881,6 +3610,7 @@ fn consent_enqueue_dedup_same_peer_cap_pending() {
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: None,
     }];
     let dup = reqs
         .iter()
@@ -3898,6 +3628,7 @@ fn consent_enqueue_dedup_same_peer_cap_pending() {
 
 #[test]
 fn consent_expiry_is_terminal() {
+    let _config = scratch_config_dir("consent_expiry_is_terminal");
     let old_ts = crate::capability::now_secs().saturating_sub(REQUEST_TTL_SECS + 1);
     let mut reqs = vec![PendingRequest {
         id: 1,
@@ -3908,6 +3639,7 @@ fn consent_expiry_is_terminal() {
         granted_at: None,
         wants_secs: None,
         wants_no_end: None,
+        device: None,
     }];
     expire_requests(&mut reqs);
     assert_eq!(
@@ -3966,54 +3698,10 @@ fn delegated_ceiling_survives_record_roundtrip() {
         crate::capability::PrincipalKind::Delegated { caps: ceiling },
     );
     assert_eq!(expires, Some(u64::MAX));
-    assert!(!principal
-        .auth_key_caps()
-        .unwrap()
-        .contains(&"shell".to_string()));
-    let decision = crate::capability::cap_gate_effective(
-        true,
-        &crate::capability::CapOutcome::Authorized,
-        crate::capability::CAP_SHELL,
-        "self",
-        Some(&cert.device_pub),
-        Some(&cert.user_pub),
-        crate::capability::BindingStrength::Proven,
-        expires,
-        principal.auth_key_caps(),
-        Some(&cert.user_pub),
-        false,
-        true,
-        false,
-        false,
-        false,
-    );
-    assert!(matches!(
-        decision,
-        crate::capability::GateDecision::Deny { .. }
-    ));
+    // What the device may do here is the access engine's decision, not the
+    // ceiling's; the record round trip is what this test pins.
 }
 
-#[test]
-fn legacy_bounded_cap_is_denied_after_expiry() {
-    let path =
-        std::env::temp_dir().join(format!("filament-bounded-cap-{}.json", std::process::id()));
-    std::fs::write(
-        &path,
-        serde_json::to_vec(&serde_json::json!([{
-            "name": "peer", "caps": ["transfer", "shell"],
-            "capExpires": {"shell": 10}
-        }]))
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(device_caps_at_time(&path, "peer", 9)
-        .unwrap()
-        .contains(&"shell".to_string()));
-    assert!(!device_caps_at_time(&path, "peer", 10)
-        .unwrap()
-        .contains(&"shell".to_string()));
-    let _ = std::fs::remove_file(path);
-}
 
 // ------------------------------------------------- bare-arg router tests --
 
@@ -4023,7 +3711,7 @@ fn bare_existing_path_is_send() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("report.pdf", &|_| true, &|t| known.contains(t),),
+        classify_bare_token("report.pdf", &|_| true, &|t| known.contains(t), None),
         BareTarget::Send
     );
 }
@@ -4132,7 +3820,7 @@ fn replay_arguments_quote_spaces_and_single_quotes() {
 fn code_shaped_existing_path_stays_send() {
     let known = std::collections::HashSet::<String>::new();
     assert_eq!(
-        classify_bare_token("clever-lynx-1234", &|_| true, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-1234", &|_| true, &|t| known.contains(t), None),
         BareTarget::Send
     );
 }
@@ -4143,15 +3831,15 @@ fn code_shaped_existing_path_stays_send() {
 fn bare_code_width_decides_pair_vs_recv() {
     let known: std::collections::HashSet<String> = std::collections::HashSet::new();
     assert_eq!(
-        classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t), None),
         BareTarget::Add
     );
     assert_eq!(
-        classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t), None),
         BareTarget::Receive
     );
     assert_eq!(
-        classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t), None),
         BareTarget::Receive
     );
 }
@@ -4161,7 +3849,7 @@ fn bare_code_width_decides_pair_vs_recv() {
 fn bare_known_device_is_shell() {
     let known: std::collections::HashSet<String> = ["dovm"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("dovm", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("dovm", &|_| false, &|t| known.contains(t), None),
         BareTarget::Shell
     );
 }
@@ -4172,7 +3860,7 @@ fn device_colon_port_is_forward() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("laptop:5432", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("laptop:5432", &|_| false, &|t| known.contains(t), None),
         BareTarget::Forward {
             lport: "5432".into(),
             peer: "laptop".into(),
@@ -4199,25 +3887,28 @@ fn forward_rewrite_argv_shape() {
 fn device_colon_notaport_is_not_forward() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
-    let t = classify_bare_token("laptop:notaport", &|_| false, &|t| known.contains(t));
+    let t = classify_bare_token("laptop:notaport", &|_| false, &|t| known.contains(t), None);
     assert!(
         !matches!(t, BareTarget::Forward { .. }),
         "laptop:notaport must not classify as forward, got {t:?}"
     );
 }
 
-/// `device.mesh:port` routes to reach.
+/// `<device>.<mesh name>[:port]` routes to reach; the retired fixed `.mesh`
+/// suffix means nothing.
 #[test]
-fn device_mesh_port_is_reach() {
+fn device_under_the_mesh_name_is_reach() {
     let known = std::collections::HashSet::<String>::new();
     assert_eq!(
-        classify_bare_token("gpu.mesh:8080", &|_| false, &|t| known.contains(t)),
-        BareTarget::Reach("gpu.mesh:8080".into())
+        classify_bare_token("gpu.home:8080", &|_| false, &|t| known.contains(t), Some("home")),
+        BareTarget::Reach("gpu.home:8080".into())
     );
     assert_eq!(
-        classify_bare_token("gpu.mesh", &|_| false, &|t| known.contains(t)),
-        BareTarget::Reach("gpu.mesh".into())
+        classify_bare_token("gpu.home", &|_| false, &|t| known.contains(t), Some("home")),
+        BareTarget::Reach("gpu.home".into())
     );
+    assert_eq!(classify_bare_token("gpu.mesh", &|_| false, &|t| known.contains(t), Some("home")), BareTarget::Unknown);
+    assert_eq!(classify_bare_token("gpu.home", &|_| false, &|t| known.contains(t), None), BareTarget::Unknown);
 }
 
 /// A bare token that is BOTH a file and a known device is ambiguous. The
@@ -4227,7 +3918,7 @@ fn file_and_device_is_ambiguous() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("laptop", &|_| true, &|t| known.contains(t)),
+        classify_bare_token("laptop", &|_| true, &|t| known.contains(t), None),
         BareTarget::AmbiguousFileDevice
     );
 }
@@ -4238,25 +3929,9 @@ fn unknown_token_is_unknown() {
     let known: std::collections::HashSet<String> =
         ["laptop"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("xyzpdq", &|_| false, &|t| known.contains(t)),
+        classify_bare_token("xyzpdq", &|_| false, &|t| known.contains(t), None),
         BareTarget::Unknown
     );
-}
-#[test]
-fn capability_revoke_warning_only_live_same_owner_cert() {
-    let cert = identity::DeviceCert::from_json(&serde_json::json!({
-        "devicePub": hex::encode([0x11u8; 32]),
-        "userPub": hex::encode([0x22u8; 32]),
-        "expires": 200,
-        "issued": 100,
-        "sig": hex::encode([0u8; 64]),
-    }))
-    .unwrap();
-    let warning = fleet_certificate_warning_for("laptop", &cert, [0x22; 32], 150).unwrap();
-    assert!(warning.contains("laptop still has fleet access via its certificate"));
-    assert!(warning.contains("tunlion demote laptop --to cut"));
-    assert!(fleet_certificate_warning_for("laptop", &cert, [0x33; 32], 150).is_none());
-    assert!(fleet_certificate_warning_for("laptop", &cert, [0x22; 32], 200).is_none());
 }
 // `devices forget` on a device holding a live fleet certificate used to print
 // "it can no longer find or auto-connect to this machine" while fleet-hello
@@ -4640,7 +4315,7 @@ fn the_default_device_name_is_the_short_hostname() {
     assert_eq!(l("Kabir-MacBook-Pro.local"), "kabir-macbook-pro");
     assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
     assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
-    // Characters a `.mesh` label cannot carry become single dashes, never
+    // Characters a DNS label cannot carry become single dashes, never
     // leading or trailing ones.
     assert_eq!(l("my_box  two"), "my-box-two");
     assert_eq!(l("-edge-"), "edge");
@@ -4742,11 +4417,6 @@ fn c1_new_name_is_accepted() {
     )
     .unwrap();
     assert_eq!(stored, "phone");
-    assert!(!device_allows_at(
-        &dir.join("devices.json"),
-        "phone",
-        "shell"
-    ));
 }
 
 #[test]
@@ -4817,243 +4487,6 @@ fn fleet_pair_fixture(
     (dir, uk, laptop, desktop)
 }
 
-/// `has_explicit_grant` as the authoritative gate computes it (no owner shortcut).
-fn explicit_shell(dir: &std::path::Path, c: &identity::DeviceCert) -> bool {
-    crate::capability::cap_fleet_inputs(
-        dir,
-        "self",
-        "shell",
-        Some(&c.device_pub),
-        Some(&c.user_pub),
-        None,
-    )
-    .1
-}
-
-fn apply_and_save(dir: &std::path::Path, ops: &[crate::capability::CapOp]) {
-    let mut store = crate::capability::load_cap_store(dir);
-    let hdr = store
-        .iter()
-        .find(|e| {
-            e["type"].as_str() == Some("cap_header") && e["resource"].as_str() == Some("self")
-        })
-        .and_then(crate::capability::CapHeader::from_json)
-        .expect("self header");
-    for op in ops {
-        crate::capability::apply_cap_op(&mut store, &hdr, op, crate::capability::now_secs())
-            .unwrap();
-    }
-    crate::capability::save_and_list_revoked(&store, dir).unwrap();
-}
-
-#[test]
-fn grant_to_one_fleet_device_does_not_authorize_its_sibling() {
-    let _guard = lock_test_config();
-    let (dir, _uk, laptop, desktop) = fleet_pair_fixture("grant-dev-target");
-    let expires = crate::capability::now_secs() + 3600;
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "shell", expires).unwrap());
-
-    // The op names laptop's DEVICE key, not the user key both devices share.
-    let store = crate::capability::load_cap_store(&dir);
-    let grant = store
-        .iter()
-        .find(|e| e["type"].as_str() == Some("cap_grant"))
-        .expect("grant stored");
-    assert_eq!(grant["targetKind"].as_u64(), Some(0x01));
-    assert_eq!(
-        grant["target"].as_str(),
-        Some(hex::encode(laptop.device_pub).as_str())
-    );
-
-    assert!(
-        explicit_shell(&dir, &laptop),
-        "the granted device holds shell"
-    );
-    assert!(
-        !explicit_shell(&dir, &desktop),
-        "granting laptop must not grant its same-owner sibling"
-    );
-    let revoked = crate::capability::devices_with_shell_revoked(&dir);
-    assert!(revoked.contains(&"desktop".to_string()));
-    assert!(!revoked.contains(&"laptop".to_string()));
-    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn revoking_one_fleet_device_leaves_its_sibling_granted() {
-    let _guard = lock_test_config();
-    let (dir, uk, laptop, desktop) = fleet_pair_fixture("revoke-dev-target");
-    let expires = crate::capability::now_secs() + 3600;
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "shell", expires).unwrap());
-    assert!(crate::device_caps::issue_signed_bounded_grant("desktop", "shell", expires).unwrap());
-    assert!(explicit_shell(&dir, &laptop) && explicit_shell(&dir, &desktop));
-
-    let store = crate::capability::load_cap_store(&dir);
-    let (ops, also_user_wide) = crate::device_caps::signed_revoke_ops(
-        &store,
-        &uk,
-        &laptop,
-        "shell",
-        crate::device_caps::GrantScope::Device,
-    );
-    assert!(!also_user_wide, "no user-wide grant exists here");
-    assert_eq!(ops.len(), 1);
-    apply_and_save(&dir, &ops);
-
-    assert!(!explicit_shell(&dir, &laptop), "laptop's grant is revoked");
-    assert!(
-        explicit_shell(&dir, &desktop),
-        "revoking laptop must leave desktop untouched"
-    );
-
-    // Regrant after the revoke lands above the tombstone instead of being
-    // refused by it.
-    let store = crate::capability::load_cap_store(&dir);
-    let regrant = crate::device_caps::sign_next_cap_op(
-        &store,
-        &uk,
-        crate::capability::CapOpKind::Grant,
-        crate::device_caps::GrantScope::Device.target(&laptop),
-        "self",
-        vec!["shell".to_string()],
-        expires,
-    );
-    apply_and_save(&dir, &[regrant]);
-    assert!(explicit_shell(&dir, &laptop), "a newer grant re-grants");
-    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `devices forget` takes the forgotten key's grants with it. They live in
-/// caps.json keyed by the device KEY, so removing the record alone left that
-/// key holding shell. A sibling's grant is untouched, and the old grant op
-/// cannot be replayed back in over the tombstone the forget left.
-#[test]
-fn forget_revokes_the_forgotten_keys_grants_and_only_those() {
-    let _guard = lock_test_config();
-    let (dir, _uk, laptop, desktop) = fleet_pair_fixture("forget-grants");
-    let expires = crate::capability::now_secs() + 3600;
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "shell", expires).unwrap());
-    assert!(crate::device_caps::issue_signed_bounded_grant("desktop", "shell", expires).unwrap());
-    assert!(explicit_shell(&dir, &laptop) && explicit_shell(&dir, &desktop));
-    let old_grant = crate::capability::load_cap_store(&dir)
-        .into_iter()
-        .find(|e| {
-            e["type"].as_str() == Some("cap_grant")
-                && e["target"].as_str() == Some(hex::encode(laptop.device_pub).as_str())
-        })
-        .expect("laptop's grant is stored");
-
-    crate::fleet_support::forget_device("laptop", crate::identity::now_secs()).unwrap();
-
-    assert!(
-        !explicit_shell(&dir, &laptop),
-        "a forgotten key keeps no grant"
-    );
-    assert!(
-        explicit_shell(&dir, &desktop),
-        "forgetting laptop leaves desktop's grant"
-    );
-    // Replaying the grant op it held is refused by the tombstone's version.
-    let mut store = crate::capability::load_cap_store(&dir);
-    let hdr = store
-        .iter()
-        .find(|e| {
-            e["type"].as_str() == Some("cap_header") && e["resource"].as_str() == Some("self")
-        })
-        .and_then(crate::capability::CapHeader::from_json)
-        .expect("self header");
-    let replay =
-        crate::capability::CapOp::from_json(&old_grant).expect("the stored grant parses as an op");
-    assert!(
-        crate::capability::apply_cap_op(&mut store, &hdr, &replay, crate::capability::now_secs())
-            .is_err(),
-        "the forgotten key's old grant must not apply again"
-    );
-    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn user_wide_grant_is_explicit_and_a_device_revoke_takes_it() {
-    let _guard = lock_test_config();
-    let (dir, uk, laptop, desktop) = fleet_pair_fixture("grant-user-wide");
-    let mut store = crate::capability::load_cap_store(&dir);
-    crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
-    crate::capability::save_and_list_revoked(&store, &dir).unwrap();
-    // `grant laptop shell --user`: the documented per-person wildcard.
-    let user_wide = crate::device_caps::sign_next_cap_op(
-        &store,
-        &uk,
-        crate::capability::CapOpKind::Grant,
-        crate::device_caps::GrantScope::User.target(&laptop),
-        "self",
-        vec!["shell".to_string()],
-        crate::capability::now_secs() + 3600,
-    );
-    assert_eq!(user_wide.target_kind, 0x00);
-    apply_and_save(&dir, &[user_wide]);
-    assert!(explicit_shell(&dir, &laptop) && explicit_shell(&dir, &desktop));
-
-    // A per-device revoke must not report success while the user-wide grant
-    // keeps laptop authorized: it takes the user-wide grant too, and says so.
-    let store = crate::capability::load_cap_store(&dir);
-    let (ops, also_user_wide) = crate::device_caps::signed_revoke_ops(
-        &store,
-        &uk,
-        &laptop,
-        "shell",
-        crate::device_caps::GrantScope::Device,
-    );
-    assert!(also_user_wide);
-    assert_eq!(ops.len(), 2);
-    apply_and_save(&dir, &ops);
-    assert!(!explicit_shell(&dir, &laptop), "revoke must actually bite");
-    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn fleet_merge_refuses_a_grant_beaten_by_a_local_tombstone() {
-    let _guard = lock_test_config();
-    let (dir, uk, laptop, _desktop) = fleet_pair_fixture("merge-tombstone");
-    // This device trusts the owner through its own header.
-    assert!(crate::fleet::my_owner_pub().is_some());
-    let mut store = crate::capability::load_cap_store(&dir);
-    crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
-    crate::capability::save_and_list_revoked(&store, &dir).unwrap();
-    let grant = crate::device_caps::sign_next_cap_op(
-        &store,
-        &uk,
-        crate::capability::CapOpKind::Grant,
-        crate::device_caps::GrantScope::Device.target(&laptop),
-        "self",
-        vec!["shell".to_string()],
-        crate::capability::now_secs() + 3600,
-    );
-    let mut grant_json = grant.to_json();
-    grant_json["type"] = json!("cap_grant");
-    apply_and_save(&dir, &[grant]);
-    let store = crate::capability::load_cap_store(&dir);
-    let (ops, _) = crate::device_caps::signed_revoke_ops(
-        &store,
-        &uk,
-        &laptop,
-        "shell",
-        crate::device_caps::GrantScope::Device,
-    );
-    apply_and_save(&dir, &ops);
-    // The tombstone is not handed out as fleet policy.
-    assert!(crate::owner_signed_cap_ops()
-        .iter()
-        .all(|e| e["type"].as_str() != Some(crate::capability::CAP_TOMBSTONE_TYPE)));
-    // A peer relaying the OLD (still validly signed) grant cannot restore it.
-    assert_eq!(crate::merge_owner_cap_ops(&[grant_json]), 0);
-    assert!(!explicit_shell(&dir, &laptop));
-    unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
-    let _ = std::fs::remove_dir_all(&dir);
-}
 
 // --- Join must not re-key a record that is not provably the owner -------------
 
@@ -5536,7 +4969,6 @@ fn every_reenrolment_recipe_runs_as_printed_in_a_script() {
                 Some(crate::Cmd::Down)
                     | Some(crate::Cmd::Reset)
                     | Some(crate::Cmd::Add { .. })
-                    | Some(crate::Cmd::Demote { .. })
                     | Some(crate::Cmd::Devices {
                         action: Some(crate::DevicesAction::Forget { .. }),
                         ..
@@ -5703,7 +5135,9 @@ fn a_barred_device_is_named_for_why_and_live_devices_are_not_barred() {
 
     let r = request_bar_refusal(2, "guest2", RequestBar::Revoked);
     assert!(
-        r.contains("revoked") && r.contains("tunlion promote guest2"),
+        r.contains("revoked")
+            && r.contains("tunlion devices forget guest2 -y")
+            && r.contains("tunlion add --for guest2"),
         "{r}"
     );
     let e = request_bar_refusal(2, "guest2", RequestBar::Expired(10));
@@ -5869,492 +5303,16 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
 // earlier. The peer is certified by ANOTHER owner key so `mount` is an
 // ordinary granted capability here (not a default of my own devices).
 
-fn end_fixture(tag: &str, record: serde_json::Value) -> (std::path::PathBuf, identity::UserKey, identity::DeviceCert) {
-    let dir = td(tag);
-    let uk = identity::UserKey::generate(&crate::platform::PlatformKeyStore).unwrap();
-    let other = identity::UserKey::from_seed(&[0x5a; 32]).unwrap();
-    let now = identity::now_secs();
-    let cert = identity::DeviceCert::certify(&other, [0x11u8; 32], now, 86400).unwrap();
-    let mut rec = record;
-    rec["name"] = json!("laptop");
-    rec["secret"] = json!("a".repeat(64));
-    rec["v"] = json!(2);
-    rec["userKey"] = json!(hex::encode(other.public_key_bytes()));
-    rec["deviceCert"] = cert.to_json();
-    std::fs::write(dir.join("devices.json"), serde_json::to_string(&json!([rec])).unwrap()).unwrap();
-    (dir, uk, cert)
-}
 
-fn signed_grant(dir: &std::path::Path, uk: &identity::UserKey, cert: &identity::DeviceCert, perms: &[&str], end: u64) {
-    let now = identity::now_secs();
-    let mut store = crate::capability::load_cap_store(dir);
-    let hdr = crate::device_caps::ensure_self_header(&mut store, uk).unwrap();
-    let op = crate::device_caps::sign_next_cap_op(
-        &store, uk, crate::capability::CapOpKind::Grant, crate::device_caps::GrantScope::Device.target(cert),
-        "self", perms.iter().map(|p| p.to_string()).collect(), end,
-    );
-    crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
-    crate::capability::save_and_list_revoked(&store, dir).unwrap();
-}
-
-/// (the record allows `mount`, the signed store as gates evaluate it does)
-fn mount_gates(dir: &std::path::Path, cert: &identity::DeviceCert, at: u64) -> (bool, bool) {
-    let record = crate::device_caps::device_caps_at_time(&dir.join("devices.json"), "laptop", at)
-        .is_some_and(|c| c.iter().any(|g| g == "mount"));
-    let eval = crate::capability::evaluation_cap_store(dir);
-    let signed = crate::capability::fleet_inputs_in(&eval, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None, at).1;
-    (record, signed)
-}
-
-#[test]
-fn the_earlier_of_the_record_and_signed_ends_is_in_force() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let signed_backed = |end: u64| json!({"caps": ["transfer", "mount"], "capExpires": {"mount": end}, "capSources": {"mount": "signed"}});
-
-    // The signed end is the earlier one.
-    let (dir, uk, cert) = end_fixture("end-min-a", signed_backed(now + 3600));
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 60);
-    assert_eq!(mount_gates(&dir, &cert, now + 30), (true, true));
-    assert_eq!(mount_gates(&dir, &cert, now + 120), (false, false), "the signed end is earlier: both gates stop there");
-
-    // The record end is the earlier one.
-    let (dir, uk, cert) = end_fixture("end-min-b", signed_backed(now + 60));
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
-    assert_eq!(mount_gates(&dir, &cert, now + 30), (true, true));
-    assert_eq!(mount_gates(&dir, &cert, now + 120), (false, false), "the record end is earlier: both gates stop there");
-    let raw = crate::capability::load_cap_store(&dir);
-    assert!(
-        crate::capability::fleet_inputs_in(&raw, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None, now + 120).1,
-        "premise: the stored grant by itself still allows it"
-    );
-
-    // A record end with no signed backing claimed still clamps the signed
-    // store (the store half reads any record end).
-    let (dir, uk, cert) = end_fixture(
-        "end-min-c",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 60}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
-    assert_eq!(mount_gates(&dir, &cert, now + 120), (false, false));
-}
-
-/// The clamp touches only that device and capability.
-#[test]
-fn a_record_end_clamps_only_its_own_device_and_capability() {
-    let uk = identity::UserKey::from_seed(&[7u8; 32]).unwrap();
-    let now = identity::now_secs();
-    let (dev, other, user) = ([0x11; 32], [0x22; 32], uk.public_key_bytes());
-    let mut store = Vec::new();
-    let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
-    for (key, perms) in [(dev, vec!["shell", "mount"]), (other, vec!["shell"])] {
-        let t = crate::capability::CapTarget::Device(key);
-        let op = crate::device_caps::sign_next_cap_op(
-            &store, &uk, crate::capability::CapOpKind::Grant, (t.kind_byte(), t.target_bytes()), "self",
-            perms.iter().map(|p| p.to_string()).collect(), now + 3600,
-        );
-        crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
-    }
-    let allowed = |s: &[serde_json::Value], d: [u8; 32], cap: &str, at: u64| {
-        crate::capability::fleet_inputs_in(s, "self", cap, Some(&d), Some(&user), None, at).1
-    };
-    let view = crate::capability::clamp_to_record_ends(&store, &[(dev, "shell".to_string(), now + 60)]);
-    assert!(allowed(&view, dev, "shell", now + 30));
-    assert!(!allowed(&view, dev, "shell", now + 61));
-    assert!(allowed(&view, dev, "mount", now + 600), "the other capability on the same entry keeps its end");
-    assert!(allowed(&view, other, "shell", now + 600), "another device is untouched");
-    let later = crate::capability::clamp_to_record_ends(&store, &[(dev, "shell".to_string(), now + 7200)]);
-    assert!(allowed(&later, dev, "shell", now + 3599));
-    assert!(!allowed(&later, dev, "shell", now + 3601), "a later record end never extends the signed one");
-}
-
-/// A record end claimed as backed by a signed grant is dropped only when the
-/// store HOLDS such a grant for that key and capability and it has ended.
-/// Every benign way the grant can be missing keeps the record's own end.
-#[test]
-fn a_signed_backed_record_end_is_dropped_only_when_its_grant_ended() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let rec = json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 3600}, "capSources": {"mount": "signed"}});
-    let has = |dir: &std::path::Path, at: u64| {
-        crate::device_caps::device_caps_at_time(&dir.join("devices.json"), "laptop", at)
-            .is_some_and(|c| c.iter().any(|g| g == "mount"))
-    };
-
-    // The grant is there and has ended: dropped (the earliest end).
-    let (dir, uk, cert) = end_fixture("end-benign-ended", rec.clone());
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 30);
-    assert!(has(&dir, now + 10));
-    assert!(!has(&dir, now + 60));
-
-    // No capability store at all: kept.
-    let (dir, _uk, _cert) = end_fixture("end-benign-nostore", rec.clone());
-    assert!(has(&dir, now), "absence is not an end");
-
-    // The entry for the device was replaced by a grant for another capability
-    // (one op per device key): kept.
-    let (dir, uk, cert) = end_fixture("end-benign-replaced", rec.clone());
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
-    signed_grant(&dir, &uk, &cert, &["shell"], now + 3600);
-    assert!(has(&dir, now + 120), "a grant replaced by another one is not an ended grant");
-
-    // The device's key changed (re-paired): the old key's grants do not name
-    // this record's key. Kept.
-    let (dir, uk, cert) = end_fixture("end-benign-rekey", rec.clone());
-    let other = identity::UserKey::from_seed(&[0x5a; 32]).unwrap();
-    let old = identity::DeviceCert::certify(&other, [0x99u8; 32], now, 86400).unwrap();
-    signed_grant(&dir, &uk, &old, &["mount"], now + 30);
-    assert!(has(&dir, now + 60), "an ended grant for another key does not end this one");
-    let _ = cert;
-
-    // A revoke of another capability tombstones the device key: kept.
-    let (dir, uk, cert) = end_fixture("end-benign-tomb", rec);
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
-    let mut store = crate::capability::load_cap_store(&dir);
-    let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
-    let op = crate::device_caps::sign_next_cap_op(
-        &store, &uk, crate::capability::CapOpKind::Revoke, crate::device_caps::GrantScope::Device.target(&cert),
-        "self", vec!["shell".into()], now + 3600,
-    );
-    crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
-    crate::capability::save_and_list_revoked(&store, &dir).unwrap();
-    assert!(has(&dir, now + 120));
-}
-
-/// The dry run reads and never writes: both stores hash the same before and
-/// after, and it reports the one device capability whose answer changes.
-#[test]
-fn gate_diff_is_read_only_and_reports_the_change() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let (dir, uk, cert) = end_fixture(
-        "end-gate-diff",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 60}, "capSources": {"mount": "signed"}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
-    let hash = |f: &str| {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(std::fs::read(dir.join(f)).unwrap_or_default()))
-    };
-    let before = (hash("devices.json"), hash("caps.json"));
-    let rows = crate::gate_diff::rows_at(&dir, now + 120);
-    let out = crate::gate_diff::render(&rows);
-    assert_eq!((hash("devices.json"), hash("caps.json")), before, "the dry run wrote to a store");
-    let mount: Vec<_> = rows.iter().filter(|r| r.cap == "mount").collect();
-    assert_eq!(mount.len(), 1);
-    assert_eq!(mount[0].record, (false, false), "the record end had already passed under both rules");
-    assert_eq!(mount[0].signed, (true, false), "the signed store now stops at the record end");
-    assert!(out.contains("laptop mount: record refused -> refused; signed allowed -> refused"), "{out}");
-    assert!(out.ends_with("differ\n"), "{out}");
-    // Before either end the answers agree, and the signed end it reports
-    // has moved to the record's.
-    let early = crate::gate_diff::rows_at(&dir, now + 10);
-    assert!(early.iter().all(|r| r.record.0 == r.record.1 && r.signed.0 == r.signed.1), "{early:?}");
-    let m = early.iter().find(|r| r.cap == "mount").unwrap();
-    assert_eq!(m.signed_end, (Some(now + 3600), Some(now + 60)));
-    assert!(early.iter().filter(|r| r.cap != "mount").all(|r| !r.differs()));
-}
-
-/// `requests approve` only widens. An open-ended grant stays open-ended in
-/// both stores and at every gate reader; a shorter end is extended in both.
-#[test]
-fn an_approval_never_shortens_and_extends_a_shorter_end() {
-    use filament_peerloop::consent::{approval_end, ApprovalEnd};
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let day = 86400;
-
-    // Open-ended: a plain grant (record without an end, the signed 90 days).
-    let (dir, uk, cert) = end_fixture("approve-open", json!({"caps": ["transfer", "mount"]}));
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * day);
-    let before = (std::fs::read(dir.join("devices.json")).unwrap(), std::fs::read(dir.join("caps.json")).unwrap());
-    let held = crate::device_caps::existing_cap_end("laptop", "mount", now);
-    assert_eq!(held, Some(None), "the record holds it with no end");
-    assert_eq!(approval_end(held, now + day), ApprovalEnd::Unchanged(None), "approve 1d changes nothing");
-    assert_eq!(
-        (std::fs::read(dir.join("devices.json")).unwrap(), std::fs::read(dir.join("caps.json")).unwrap()),
-        before
-    );
-    assert_eq!(mount_gates(&dir, &cert, now + 30 * day), (true, true), "still open past the approval's end");
-    assert!(
-        crate::capability::cap_fleet_inputs(&dir, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None).1,
-        "the live re-check's reader still allows it"
-    );
-
-    // A shorter bounded end, then a 1d approval: both stores move out.
-    let (dir, uk, cert) = end_fixture(
-        "approve-extend",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 3600}, "capSources": {"mount": "signed"}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 3600);
-    let held = crate::device_caps::existing_cap_end("laptop", "mount", now);
-    assert_eq!(held, Some(Some(now + 3600)));
-    let ApprovalEnd::Write(end) = approval_end(held, now + day) else { panic!("a longer approval must write") };
-    // What the daemon's approval writes (phases/ctl.rs), in its order.
-    crate::device_caps::device_set_cap("laptop", "mount", true, Some(end)).unwrap();
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", end).unwrap());
-    crate::device_caps::mark_bounded_cap_source("laptop", "mount", "signed").unwrap();
-    assert_eq!(mount_gates(&dir, &cert, now + 7200), (true, true), "extended past the old end at both");
-    assert_eq!(mount_gates(&dir, &cert, now + day + 1), (false, false), "and ends at the approval's end");
-    assert_eq!(crate::device_caps::existing_cap_end("laptop", "mount", now), Some(Some(now + day)));
-    // A shorter approval after that changes nothing.
-    assert_eq!(approval_end(Some(Some(now + day)), now + 1800), ApprovalEnd::Unchanged(Some(now + day)));
-}
-
-/// A record end counts only while the record lists the capability and does
-/// not deny it. An end left behind by an older grant (the capability no
-/// longer listed), or under a deny, clamps nothing; a plain grant clears the
-/// end it replaces, so it clamps nothing either.
-#[test]
-fn a_stale_record_end_does_not_clamp_a_signed_grant() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let signed_at = |dir: &std::path::Path, cert: &identity::DeviceCert, at: u64| {
-        let eval = crate::capability::evaluation_cap_store(dir);
-        crate::capability::fleet_inputs_in(&eval, "self", "mount", Some(&cert.device_pub), Some(&cert.user_pub), None, at).1
-    };
-
-    // The record no longer lists mount; its old end is still there.
-    let (dir, uk, cert) = end_fixture(
-        "stale-unlisted",
-        json!({"caps": ["transfer"], "capExpires": {"mount": now + 60}, "capSources": {"mount": "signed"}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * 86400);
-    assert!(signed_at(&dir, &cert, now + 3600), "an end on a capability the record does not list must not clamp");
-
-    // Denied on the record: the deny decides at the record, the end clamps nothing.
-    let (dir, uk, cert) = end_fixture(
-        "stale-denied",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 60}, "deniedCaps": ["mount"]}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * 86400);
-    assert!(crate::capability::record_ends(&dir).is_empty());
-
-    // Bounded for a day, then granted with no end through `grant` (record
-    // and signed): the old end is cleared and nothing is clamped after it.
-    let (dir, uk, cert) = end_fixture(
-        "stale-regrant",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 86400}, "capSources": {"mount": "signed"}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 86400);
-    crate::device_caps::device_set_cap("laptop", "mount", true, None).unwrap();
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * 86400);
-    assert!(crate::capability::record_ends(&dir).is_empty(), "the plain grant cleared the old end");
-    assert_eq!(mount_gates(&dir, &cert, now + 2 * 86400), (true, true), "open-ended after the old end, at both");
-}
-
-/// Two records with the same device key: both ends count, so the earlier
-/// one is in force. Intentional.
-#[test]
-fn two_records_with_one_device_key_both_count() {
-    let key = hex::encode([0x11u8; 32]);
-    let rec = |end: u64| json!({"caps": ["mount"], "capExpires": {"mount": end}, "deviceCert": {"devicePub": key}});
-    let mut ends = crate::capability::record_ends_in(&[rec(100), rec(50)]);
-    ends.sort_by_key(|e| e.2);
-    assert_eq!(ends.iter().map(|e| e.2).collect::<Vec<_>>(), vec![50, 100]);
-}
-
-/// The end an approval compares against is the one the gates enforce: a
-/// signed-backed record capability with no end of its own ends with its
-/// signed grant, so a longer approval extends it and says so.
-#[test]
-fn an_approval_compares_against_the_signed_end_of_a_signed_backed_record() {
-    use filament_peerloop::consent::{approval_end, ApprovalEnd};
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let day = 86400;
-    let (dir, uk, cert) = end_fixture(
-        "approve-signed-backed",
-        json!({"caps": ["transfer", "mount"], "capSources": {"mount": "signed"}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 2 * day);
-    assert_eq!(mount_gates(&dir, &cert, now + 3 * day), (false, false), "premise: access stops at the signed 2d");
-    let held = crate::device_caps::existing_cap_end("laptop", "mount", now);
-    assert_eq!(held, Some(Some(now + 2 * day)), "not 'no end': the signed end is the one in force");
-    let ApprovalEnd::Write(end) = approval_end(held, now + 7 * day) else { panic!("approving 7d must extend") };
-    assert_eq!(end, now + 7 * day);
-    crate::device_caps::device_set_cap("laptop", "mount", true, Some(end)).unwrap();
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", end).unwrap());
-    crate::device_caps::mark_bounded_cap_source("laptop", "mount", "signed").unwrap();
-    assert_eq!(mount_gates(&dir, &cert, now + 3 * day), (true, true), "extended to 7d at both");
-    assert_eq!(crate::device_caps::existing_cap_end("laptop", "mount", now), Some(Some(now + 7 * day)));
-}
-
-/// Re-enrolling a device that lists a capability again drops the end an
-/// older grant left on it, so access past that old end is allowed at both
-/// gates; an end the new enrolment carries (its invitation's) is kept.
-#[test]
-fn a_re_enrolment_clears_a_leftover_end_and_keeps_its_own() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let day = 86400;
-    let (dir, uk, cert) = end_fixture(
-        "reenrol-open",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + day}, "capSources": {"mount": "signed"}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 90 * day);
-    assert_eq!(mount_gates(&dir, &cert, now + 2 * day), (false, false), "premise: the old end binds");
-    let path = dir.join("devices.json");
-    let mut arr: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    let caps = vec!["transfer".to_string(), "mount".to_string()];
-    filament_peerloop::recv::store::upsert_peer_record(&mut arr, "laptop", None, Some(&cert), Some(&caps), None, None, None);
-    crate::platform::SecretFile::write_str(&path, &serde_json::to_string(&arr).unwrap()).unwrap();
-    assert!(arr[0]["capExpires"].get("mount").is_none() && arr[0]["capSources"].get("mount").is_none());
-    assert_eq!(mount_gates(&dir, &cert, now + 2 * day), (true, true), "past the old end, allowed at both");
-
-    // The enrolment carries its own end (an invitation): that end is kept.
-    let (dir, _uk, cert) = end_fixture(
-        "reenrol-bounded",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + day}}),
-    );
-    let path = dir.join("devices.json");
-    let mut arr: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    filament_peerloop::recv::store::upsert_peer_record(
-        &mut arr, "laptop", None, Some(&cert), Some(&caps), None, None, Some((&caps, now + 3 * day, 0, 0)),
-    );
-    assert_eq!(arr[0]["principalExpires"].as_u64(), Some(now + 3 * day), "the incoming bound is kept");
-    let access = crate::identity_state::delegated_access_from_record(&arr[0]).unwrap();
-    assert!(access.deadline <= now + 3 * day, "and it bounds the access");
-}
-
-/// Both read caches see a same-size rewrite inside one clock tick: every
-/// writer replaces the file (a new inode), and the key includes the inode.
-#[test]
-fn a_same_size_rewrite_is_seen_by_both_caches() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let (dir, uk, cert) = end_fixture(
-        "cache-key",
-        json!({"caps": ["transfer", "mount"], "capExpires": {"mount": now + 1000}}),
-    );
-    signed_grant(&dir, &uk, &cert, &["mount"], now + 5000);
-    let devices = dir.join("devices.json");
-    let caps = dir.join("caps.json");
-    assert_eq!(crate::capability::record_ends(&dir)[0].2, now + 1000);
-    // Same length, new end; through the product writer.
-    let raw = std::fs::read_to_string(&devices).unwrap();
-    let swapped = raw.replace(&(now + 1000).to_string(), &(now + 2000).to_string());
-    assert_eq!(raw.len(), swapped.len());
-    crate::platform::SecretFile::write_str(&devices, &swapped).unwrap();
-    assert_eq!(crate::capability::record_ends(&dir)[0].2, now + 2000, "the record cache missed a same-size rewrite");
-
-    let first = crate::capability::load_cap_store(&dir);
-    let raw = std::fs::read_to_string(&caps).unwrap();
-    let swapped = raw.replace(&(now + 5000).to_string(), &(now + 6000).to_string());
-    assert_eq!(raw.len(), swapped.len());
-    crate::platform::SecretFile::write_str(&caps, &swapped).unwrap();
-    let second = crate::capability::load_cap_store(&dir);
-    assert_ne!(first, second, "the cap store cache missed a same-size rewrite");
-}
 
 // ---------------------------------------------------------------------------
 // `grant --for`, driven through the command against real stores on disk.
 // The peer is certified by ANOTHER owner key, so `mount` is an ordinary
 // granted capability here (not a scoped default of my own devices), and no
-// test below touches `shell` (which would arm the ssh CA).
+// test below touches `shell`.
 
-/// An owner key in the config dir, and `laptop` certified by someone else.
-fn grant_end_fixture(tag: &str, record: serde_json::Value) -> (std::path::PathBuf, identity::UserKey, identity::DeviceCert) {
-    end_fixture(tag, record)
-}
 
-fn file_bytes(dir: &std::path::Path) -> (Vec<u8>, Vec<u8>) {
-    (
-        std::fs::read(dir.join("devices.json")).unwrap_or_default(),
-        std::fs::read(dir.join("caps.json")).unwrap_or_default(),
-    )
-}
 
-fn run_grant_end(cap: &str, end: crate::grant_end::End) -> anyhow::Result<()> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(crate::grant_end::grant_end_cmd("laptop", cap, end))
-}
-
-fn mount_allowed(dir: &std::path::Path, c: &identity::DeviceCert, at: u64) -> bool {
-    let store = crate::capability::load_cap_store(dir);
-    crate::capability::fleet_inputs_in(&store, "self", "mount", Some(&c.device_pub), Some(&c.user_pub), None, at).1
-}
-
-/// A revoke is a decision: `--for` (and the dashboard's extend) must not
-/// undo it, and must not grant what is not there. Nothing is written.
-#[test]
-fn grant_for_never_undoes_a_deny_or_grants_new_access() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let (dir, _uk, _c) = grant_end_fixture("gfor-deny", json!({"caps": ["transfer"], "deniedCaps": ["mount"]}));
-    crate::capability::save_and_list_revoked(&crate::capability::load_cap_store(&dir), &dir).unwrap();
-    let before = file_bytes(&dir);
-    for end in [crate::grant_end::End::At(now + 1800), crate::grant_end::End::Never] {
-        let e = run_grant_end("mount", end).unwrap_err().to_string();
-        assert!(e.contains("laptop has no mount access to extend; grant it first"), "{e}");
-    }
-    assert_eq!(file_bytes(&dir), before, "a refused end wrote something");
-    assert!(crate::device_caps::device_capability_denied("laptop", "mount"), "the deny must stand");
-
-    // Not denied, just never granted: the same refusal.
-    let (dir, _uk, _c) = grant_end_fixture("gfor-none", json!({"caps": ["transfer"]}));
-    let before = file_bytes(&dir);
-    let e = run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap_err().to_string();
-    assert!(e.contains("laptop has no mount access to extend; grant it first"), "{e}");
-    assert_eq!(file_bytes(&dir), before);
-}
-
-/// An earlier end that a user-wide grant would outlive is refused, and both
-/// stores are left byte for byte as they were.
-#[test]
-fn grant_for_refused_by_a_user_wide_grant_changes_neither_store() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let (dir, uk, cert) = grant_end_fixture("gfor-userwide", json!({"caps": ["transfer", "mount"]}));
-    let mut store = crate::capability::load_cap_store(&dir);
-    let hdr = crate::device_caps::ensure_self_header(&mut store, &uk).unwrap();
-    for scope in [crate::device_caps::GrantScope::Device, crate::device_caps::GrantScope::User] {
-        let op = crate::device_caps::sign_next_cap_op(
-            &store, &uk, crate::capability::CapOpKind::Grant, scope.target(&cert), "self", vec!["mount".into()], now + 90 * 86400,
-        );
-        crate::capability::apply_cap_op(&mut store, &hdr, &op, now).unwrap();
-    }
-    crate::capability::save_and_list_revoked(&store, &dir).unwrap();
-    let before = file_bytes(&dir);
-    let e = run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap_err().to_string();
-    assert!(e.contains("another grant"), "{e}");
-    assert_eq!(file_bytes(&dir), before, "a refused end changed a store");
-}
-
-/// The signed re-issue: the capability set gets the new end in both stores,
-/// and another capability the device holds keeps its own end.
-#[test]
-fn grant_for_moves_one_end_and_keeps_the_others() {
-    let _guard = lock_test_config();
-    let now = identity::now_secs();
-    let (dir, _uk, cert) = grant_end_fixture(
-        "gfor-keep",
-        json!({"caps": ["transfer", "mount", "shell"], "capExpires": {"shell": now + 1000}, "deniedCaps": []}),
-    );
-    // Two signed entries for the device: mount for 90 days, and shell bounded
-    // (the approve writer appends its own entry). Only mount is ended,
-    // so nothing arms the ssh CA.
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "mount", now + 90 * 86400).unwrap());
-    assert!(crate::device_caps::issue_signed_bounded_grant("laptop", "shell", now + 1000).unwrap());
-    run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap();
-    assert!(mount_allowed(&dir, &cert, now + 30));
-    assert!(!mount_allowed(&dir, &cert, now + 61), "the 90-day signed mount outlived the new end");
-    let store = crate::capability::load_cap_store(&dir);
-    let shell_at = |at| crate::capability::fleet_inputs_in(&store, "self", "shell", Some(&cert.device_pub), Some(&cert.user_pub), None, at).1;
-    assert!(shell_at(now + 500), "shell lost its own end");
-    assert!(!shell_at(now + 1001));
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("devices.json")).unwrap()).unwrap();
-    assert_eq!(arr[0]["capExpires"]["mount"].as_u64(), Some(now + 60));
-    assert_eq!(arr[0]["capExpires"]["shell"].as_u64(), Some(now + 1000));
-    assert_eq!(arr[0]["capSources"]["mount"].as_str(), Some("signed"));
-    assert_eq!(arr[0]["deniedCaps"], json!([]), "the deny list is never written");
-    // Running it again changes nothing that matters: same ends.
-    run_grant_end("mount", crate::grant_end::End::At(now + 60)).unwrap();
-    assert!(!mount_allowed(&dir, &cert, now + 61));
-}
 
 /// #209 after "More…" went away: the home screen is ONE scrolling list, and
 /// every action the two pages offered is still on it, once, in today's order
@@ -6368,12 +5326,12 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     assert_eq!(
         owner,
         vec![
-            "send", "receive", "add", "mount", "devices", "promote", "add --for", "add --for runner",
+            "send", "receive", "add", "mount", "devices", "add --for", "add --for runner",
             "add --withdraw", "up --install", "set", "id",
         ]
     );
     let joined = verbs(false, true);
-    assert_eq!(joined, vec!["send", "receive", "devices", "mount", "promote", "set", "id"]);
+    assert_eq!(joined, vec!["send", "receive", "devices", "mount", "set", "id"]);
     for list in [&owner, &joined] {
         assert!(!list.contains(&"more"), "no page entry: {list:?}");
         let mut seen = std::collections::HashSet::new();
@@ -6414,4 +5372,142 @@ fn devices_json_route_names_lan_direct_and_relay() {
     assert_eq!(warm_route_kind(None, "nas"), None);
     assert_eq!(warm_device_route(v, "nas").as_deref(), Some("lan"));
     assert_eq!(warm_device_route(v, "pop-os"), None, "the human row is unchanged");
+}
+
+/// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
+/// `negotiated_group`) puts an `expect` on the key exchange group inside
+/// `handshake_data()`. On an ESTABLISHED connection the group is always
+/// there; on a server mid-handshake (after a HelloRetryRequest) it is not, so
+/// a `Connecting::handshake_data` call would let a hostile client panic the
+/// endpoint task. Feature unification applies it to every quinn connection
+/// in the binary, so every call site is pinned here: a new one fails this
+/// test until someone checks it runs on an established `quinn::Connection`
+/// only. It lives in the CLI's tests so no library crate's tests read files
+/// outside that crate.
+#[test]
+fn handshake_data_is_read_only_on_established_connections() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let needle = [".handshake", "_data("].concat();
+    let mut sites = Vec::new();
+    let mut stack = vec![root.join("crates"), root.join("cli/src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if p.file_name().is_some_and(|n| n != "target") {
+                    stack.push(p);
+                }
+                continue;
+            }
+            if p.extension().is_some_and(|e| e == "rs") && !p.ends_with("cli/src/tests.rs") {
+                let text = std::fs::read_to_string(&p).unwrap();
+                for (i, line) in text.lines().enumerate() {
+                    if line.contains(&needle) && !line.trim_start().starts_with("//") {
+                        // `/` on every platform, so the list below matches on Windows.
+                        let rel: Vec<String> = p
+                            .strip_prefix(&root)
+                            .unwrap()
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect();
+                        sites.push(format!("{}:{}", rel.join("/"), i + 1));
+                    }
+                }
+            }
+        }
+    }
+    sites.sort();
+    let files: Vec<&str> = sites.iter().map(|s| s.rsplit_once(':').unwrap().0).collect();
+    assert_eq!(
+        files,
+        ["crates/filament-transport/src/direct/handshake.rs", "crates/filament-transport/src/lan.rs"],
+        "every handshake_data() call must be on an established quinn::Connection: {sites:?}"
+    );
+}
+
+/// ML-KEM is always libcrux's `portable` instantiation: its formal
+/// verification covers that code on every target, while the crate's default
+/// entry points (`mlkem768::encapsulate` and friends) pick NEON on aarch64 at
+/// run time. A build-time setting cannot pin this (`cargo install` ignores the
+/// repository's cargo config), so the calls themselves are pinned here.
+#[test]
+fn ml_kem_calls_are_the_portable_instantiation() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let entry = ["generate_key_pair", "encapsulate", "decapsulate", "validate_public_key", "validate_private_key"];
+    let prefix = ["mlkem", "768::"].concat();
+    let mut bad = Vec::new();
+    let mut portable = 0;
+    let mut stack = vec![root.join("crates"), root.join("cli/src"), root.join("pake/src")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry_path in entries.flatten().map(|e| e.path()) {
+            if entry_path.is_dir() {
+                if entry_path.file_name().is_some_and(|n| n != "target") {
+                    stack.push(entry_path);
+                }
+                continue;
+            }
+            if !entry_path.extension().is_some_and(|e| e == "rs") || entry_path.ends_with("cli/src/tests.rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&entry_path).unwrap();
+            for (i, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for f in entry {
+                    if line.contains(&format!("{prefix}{f}(")) {
+                        bad.push(format!("{}:{}", entry_path.display(), i + 1));
+                    }
+                    if line.contains(&format!("{prefix}portable::{f}(")) {
+                        portable += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "ML-KEM must be called through mlkem768::portable: {bad:?}");
+    assert!(portable >= 4, "the check found the portable calls it pins ({portable})");
+}
+
+/// `tunlion init` certifies the device key this device already holds: it never
+/// replaces `overlay.ed25519`, so every Pair and grant naming that key holds.
+#[test]
+fn init_keeps_the_device_key_its_pairings_name() {
+    let _g = lock_test_config();
+    let dir = td("init-keeps-key");
+    let key = crate::overlay::overlay_pubkey_bytes().unwrap();
+    let bytes = std::fs::read(crate::overlay::key_path()).unwrap();
+    let store = filament_peerloop::recv::store::DeviceStore::open(&dir);
+    let owner = identity::UserKey::generate(&store.keystore()).unwrap();
+    let cert = crate::identity_state::certify_local_device(&owner, "me").unwrap();
+    assert_eq!(cert.device_pub, key, "the certificate names the key this device held");
+    assert_eq!(std::fs::read(crate::overlay::key_path()).unwrap(), bytes, "the key file is untouched");
+    assert_eq!(crate::overlay::overlay_pubkey_bytes().unwrap(), key);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R2-N1: a device that left its mesh is refused by `up_cmd` itself, before
+/// anything starts, so every way into it (the verb, the first-run offer that
+/// runs `init` and then serves, a service) meets the same check. The verb's
+/// own arm holds no second copy.
+#[test]
+fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
+    let cut = |s: &str| -> String {
+        let s = s.replace("\r\n", "\n");
+        match s.find("#[cfg(test)]\nmod") {
+            Some(i) => s[..i].to_string(),
+            None => s,
+        }
+    };
+    let up = cut(include_str!("up_logs.rs"));
+    let body = &up[up.find("pub(crate) async fn up_cmd").expect("up_cmd")..];
+    let check = body.find(concat!("departed_", "refusal(")).expect("up_cmd checks the departure");
+    let first_work = body.find("let UpMode {").expect("the body");
+    assert!(check < first_work, "the departure is checked before anything else in up_cmd");
+    let dispatch = cut(include_str!("dispatch.rs"));
+    assert!(!dispatch.contains(concat!("departed_", "refusal(")), "one check, in up_cmd");
+    // The first-run offer reaches serving through up_cmd.
+    let flow = cut(include_str!("identity_flow.rs"));
+    assert!(flow.contains("up_cmd("), "the offer serves through up_cmd");
 }

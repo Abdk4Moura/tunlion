@@ -30,7 +30,7 @@ pub enum ReqKind {
     Open { peer: String, rport: u16 },
     /// Dial `peer`'s OVERLAY address:`port` over L3 (reaches an `expose`d overlay
     /// service; the daemon resolves the peer to its verified overlay addr). The
-    /// proxy `.mesh` path uses this as a FALLBACK after the L2 `Open`.
+    /// proxy device path uses this as a FALLBACK after the L2 `Open`.
     Dial { peer: String, port: u16 },
     /// Open a PTY shell on `peer` (the warm pty fast path). `session` keys the
     /// peer's persistent PTY so a later reconnect reattaches the same shell.
@@ -78,13 +78,13 @@ pub enum ReqKind {
     /// link is what reaches the device now.
     SendLink { peer: String, ids: Vec<String>, any: bool },
     /// Run the ssh `shell-bootstrap` over the daemon's warm link instead of a
-    /// fresh cold establish: install our managed `pubkey` on `peer` and return
-    /// the peer's host keys + login. The reply is deferred (it awaits the
+    /// fresh cold establish: return `peer`'s ssh host keys + login. Nothing is
+    /// installed on the peer. The reply is deferred (it awaits the
     /// peer's ack via the event loop), so the daemon stashes the socket rather
     /// than answering inline. `ssh_port` is the port `tunlion ssh` will dial
     /// on the peer's loopback, so the peer can report whether an sshd is
     /// actually listening there (else ssh would fail blindly).
-    Bootstrap { peer: String, pubkey: String, ssh_port: u16 },
+    Bootstrap { peer: String, ssh_port: u16 },
     /// Report the daemon's live link to `peer` for `tunlion ping`: route,
     /// remote address, RTT, verified name. Answered INLINE (synchronous): all
     /// the facts are local to the daemon (quinn's RTT/addr, the link table), so

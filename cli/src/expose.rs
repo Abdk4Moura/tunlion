@@ -1,5 +1,5 @@
 //! `tunlion expose <port>`: publish a local service on this device's L3 overlay
-//! address so paired peers reach it at `<this-device>.mesh:<port>`, like a
+//! address so paired peers reach it at `<this-device>:<port>`, like a
 //! Tailscale-served port. The daemon binds the overlay address (a ULA reachable
 //! only over tunlion0) and splices each connection to a local target; nothing is
 //! exposed on any public or LAN interface. Config lives in `expose.json` next to
@@ -8,9 +8,13 @@
 //!
 //! Access control is the overlay's inbound gate (`filament_peerloop::l3::gate`,
 //! deciding with `tunlion-access`): an exposed port is a published service,
-//! granted to the peers `--peer` names (every peer when it names none). The gate
-//! checks each packet's source against the sending peer's own overlay address,
-//! so the allowlist holds at the packet layer, in kernel and userspace mode.
+//! granted to the peers `--peer` names (every member when it names none),
+//! signed into the access store by this device (by `setup` for a port exposed
+//! before it). The listener relays to a target off the overlay, so the gate
+//! asks the port as a localhost port: the share's grant or a shell, never the
+//! LAN rule (design rule 6). The gate checks each packet's source against the
+//! sending peer's own overlay address, so the allowlist holds at the packet
+//! layer, in kernel and userspace mode.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -159,6 +163,22 @@ pub async fn expose_cmd(
     let peers = (!peers.is_empty()).then_some(peers);
 
     let binding = Binding { port, target: target.clone(), peers: peers.clone() };
+    // With an access store the port is a share: this device publishes it and
+    // grants connect to exactly the peers named (every member when none),
+    // before any listener exists. A name with no known key refuses the whole
+    // command rather than widening or silently narrowing the share.
+    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
+        let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
+        crate::owner_proof::share_port_in_store(
+            &mut ps,
+            id.public_key_bytes(),
+            |m| id.sign(m).to_vec(),
+            port,
+            &grantees,
+        )?;
+        drop(ps);
+        let _ = crate::ctl::try_access_sync().await;
+    }
     let mut cfg = load();
     cfg.retain(|b| b.port != port);
     cfg.push(binding.clone());
@@ -191,7 +211,7 @@ pub async fn expose_cmd(
                 scope_str(&peers),
                 ui::paint(ui::Tone::Dim, &format!("[bound on the overlay, daemon pid {daemon}]")),
             ));
-            // Without a TUN, peers reach this port as <this-device>.mesh through
+            // Without a TUN, peers reach this port as <this-device> through
             // their SOCKS proxy, and this side reaches theirs the same way; say how.
             if let Some(p) = crate::proxy_state::current() {
                 ui::say(&crate::proxy_state::mesh_hint(&p));
@@ -282,6 +302,11 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
         return Ok(());
     }
     save(&cfg)?;
+    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
+        crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
+        drop(ps);
+        let _ = crate::ctl::try_access_sync().await;
+    }
     ui::say(&format!("  {} stopped exposing :{port}", ui::paint(ui::Tone::Ok, ui::glyph_ok())));
     notify_daemon().await;
     Ok(())
@@ -297,7 +322,7 @@ async fn print_list() -> Result<()> {
     let state = bound_state(daemon);
     let l3 = crate::l3_state::current().await;
     let l3_ready = crate::l3_state::is_ready(&l3);
-    ui::say("  exposed on this device's .mesh address:");
+    ui::say("  exposed on this device's overlay address:");
     for b in cfg {
         // Distinguish REQUESTED from SERVED. Printing "exposed" for a port that
         // never bound is what let addr+expose look trustworthy with no endpoint.
@@ -424,6 +449,14 @@ mod imp {
         pub async fn reconcile(self: &Arc<Self>) -> usize {
             let want: HashMap<u16, Binding> = load().into_iter().map(|b| (b.port, b)).collect();
             let mut active = self.active.lock().await;
+            // Every exposed port relays to a target off the overlay, so the
+            // gate asks it as a localhost port (a share or shell), never by the
+            // LAN rule. Record a port before its listener binds; clear it only
+            // after its listener is gone.
+            let relayed = |active: &HashMap<u16, (Binding, JoinHandle<()>)>| {
+                want.keys().chain(active.keys()).copied().collect::<Vec<u16>>()
+            };
+            filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
             // Drop listeners that are gone or whose binding changed. AWAIT the task
             // after abort so the listening socket is fully closed before we might
             // rebind the same overlay addr:port below (abort alone is async, so an
@@ -442,7 +475,7 @@ mod imp {
             // Bind the ports that are new or changed (unchanged ones are still in
             // `active` and were skipped above).
             let mut errors: HashMap<u16, String> = HashMap::new();
-            for (port, b) in want {
+            for (port, b) in want.clone() {
                 if active.contains_key(&port) {
                     continue;
                 }
@@ -460,6 +493,7 @@ mod imp {
                     }
                 }
             }
+            filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
             let mut ports: Vec<u16> = active.keys().copied().collect();
             ports.sort_unstable();
             let bindings: HashMap<u16, Binding> =

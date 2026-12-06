@@ -31,7 +31,6 @@ impl RecvLoop<'_> {
                 #[cfg(unix)]
                 relay,
                 #[cfg(unix)]
-                ref mut shell_policy,
                 #[cfg(unix)]
                 ref mut shell_user,
                 #[cfg(unix)]
@@ -93,8 +92,8 @@ impl RecvLoop<'_> {
                 if let ReqKind::Reconfigure { key } = &req.kind {
                     let key = key.clone();
                     let live = ports.servers.apply_reconfigure(
-                        &key, &mut *dir, &mut *shell_policy, &mut *shell_user,
-                        *l2_enabled, &mut *sess, &sio, &my_uid,
+                        &key, &mut *dir, &mut *shell_user,
+                        &mut *sess, &sio, &my_uid,
                     ).await;
                     req.reply(&json!({ "ok": true, "live": live })).await;
                 } else if matches!(&req.kind, ReqKind::RevocationSync) {
@@ -112,9 +111,7 @@ impl RecvLoop<'_> {
                         if !l.transport.as_ref().is_some_and(|t| t.is_alive()) {
                             continue;
                         }
-                        let dk = l.identity_device_pub;
-                        #[cfg(feature = "mesh")]
-                        let dk = dk.or_else(|| l3_verified.get(pid).copied());
+                        let dk = crate::access_gate::peer_device_key(l);
                         if let Some(dk) = dk {
                             connected.push((pid.clone(), dk));
                         }
@@ -328,7 +325,7 @@ impl RecvLoop<'_> {
                         ports.daemon.request_reload();
                     }
                 } else if matches!(&req.kind, ReqKind::Dial { .. }) {
-                    // Overlay dial (proxy `.mesh` fallback): resolve the peer
+                    // Overlay dial (proxy device fallback): resolve the peer
                     // to its VERIFIED overlay address ourselves, dial it over
                     // L3, and bridge the ctl socket to it. Spawned so the
                     // long-lived splice never blocks the event loop.
@@ -403,23 +400,8 @@ impl RecvLoop<'_> {
                 } else if matches!(&req.kind, ReqKind::MountHealth { .. }) {
                     ports.daemon.mount_health(req).await;
                 } else if matches!(&req.kind, ReqKind::CapStatus) {
-                    let counts = host.cap_shadow_counts();
-                    let action_counts = host.cap_action_counts();
                     req.reply(&json!({
                         "ok": true,
-                        "counts": {
-                            "la_authorized": counts.la_authorized,
-                            "la_denied": counts.la_denied,
-                            "la_narrowed": counts.la_narrowed,
-                            "la_no_header": counts.la_no_header,
-                            "ld_authorized": counts.ld_authorized,
-                            "ld_denied": counts.ld_denied,
-                            "ld_no_header": counts.ld_no_header,
-                            "ceiling_denied": counts.ceiling_denied,
-                            "ceiling_admitted": counts.ceiling_admitted,
-                        },
-                        "by_action": action_counts,
-                        "flip_ready": counts.flip_ready(),
                         // The signaling link as the serving loop sees it, so
                         // `status` and `doctor` can tell a daemon that answers
                         // here but is off the server (or keeps dropping) from a
@@ -436,15 +418,9 @@ impl RecvLoop<'_> {
                             &read_losses,
                             held.len(),
                         ),
-                        "summary": counts.summary(),
-                        // #244: the LIVE shell posture. `revoke <dev> shell`
-                        // reads this so it can say when the shell it just
-                        // revoked is still being handed out by the policy.
-                        "shell_policy": shell_policy.label(),
-                        "shell_auto": shell_policy.auto_names(),
-                        // Every other daemon flag, so `up` over this
-                        // daemon can tell whether the flags it was
-                        // given are already in effect.
+                        // Every daemon flag, so `up` over this daemon can
+                        // tell whether the flags it was given are already in
+                        // effect.
                         "launch": host.launch_report(
                             server,
                             &dir,
@@ -485,30 +461,43 @@ impl RecvLoop<'_> {
                             req.reject(&crate::consent::request_bar_refusal(id, &peer, bar)).await;
                         } else if cap != allow {
                             req.reject(&format!("request {id} is for '{cap}', not '{allow}'")).await;
-                        } else if expires.is_some_and(|e| !cap::grant_active(e, cap::now_secs())) {
+                        } else if expires.is_some_and(|e| e <= filament_id::now_secs()) {
                             req.reject("grant expiry must be in the future").await;
-                        } else if let crate::consent::ApprovalEnd2::Unchanged(held) =
-                            crate::consent::approval_end_opt(host.existing_cap_end(&peer, &cap), expires)
-                        {
-                            // An approval only widens: what the device holds
-                            // already lasts at least as long. Nothing is written.
-                            r.status = "approved".to_string();
-                            r.granted_at = Some(cap::now_secs());
-                            host.requests_save(&requests);
-                            log.say(&crate::consent::approval_log_line(&peer, &cap, expires, Some(held), cap::now_secs()));
-                            req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": held, "unchanged": true })).await;
-                        } else if let Err(e) = host.device_set_cap(&peer, &cap, true, expires) {
-                            req.reject(&format!("grant failed: {e}")).await;
-                        } else if let Err(e) = expires.map_or(Ok(()), |expires| host.issue_signed_bounded_grant(&peer, &cap, expires).and_then(|signed| {
-                            if signed { ports.store.mark_bounded_cap_source(&peer, &cap, "signed").map_err(|e| e.to_string()) } else { Ok(()) }
-                        })) {
-                            req.reject(&format!("signed grant failed: {e}")).await;
                         } else {
-                            r.status = "approved".to_string();
-                            r.granted_at = Some(cap::now_secs());
-                            host.requests_save(&requests);
-                            log.say(&crate::consent::approval_log_line(&peer, &cap, expires, None, cap::now_secs()));
-                            req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": expires })).await;
+                            // The approval is a grant on this device, signed by
+                            // this device, to the AUTHENTICATED key the request
+                            // recorded when it was filed. The name is only what
+                            // the owner was shown; it is never resolved again.
+                            let now = filament_id::now_secs();
+                            let subject = r.device_key();
+                            let verb = crate::access_gate::verb_of_request(&cap);
+                            let cache = conn.access_cache().clone();
+                            match (subject, verb) {
+                                (Some(subject), Some(verb)) => {
+                                    let held = crate::access_gate::held_until(host.as_ref(), &cache, subject, verb);
+                                    if let crate::consent::ApprovalEnd2::Unchanged(held) =
+                                        crate::consent::approval_end_opt(held, expires)
+                                    {
+                                        // An approval only widens: what the device holds
+                                        // already lasts at least as long. Nothing is written.
+                                        r.status = "approved".to_string();
+                                        r.granted_at = Some(now);
+                                        host.requests_save(&requests);
+                                        log.say(&crate::consent::approval_log_line(&peer, &cap, expires, Some(held), now));
+                                        req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": held, "unchanged": true })).await;
+                                    } else if let Err(e) = crate::access_gate::grant_here(host.as_ref(), &cache, subject, verb, expires) {
+                                        req.reject(&format!("grant failed: {e}")).await;
+                                    } else {
+                                        r.status = "approved".to_string();
+                                        r.granted_at = Some(now);
+                                        host.requests_save(&requests);
+                                        log.say(&crate::consent::approval_log_line(&peer, &cap, expires, None, now));
+                                        req.reply(&json!({ "ok": true, "id": id, "peer": peer, "capability": cap, "expires": expires })).await;
+                                    }
+                                }
+                                (None, _) => req.reject(&format!("grant failed: request {id} recorded no authenticated device key; '{peer}' must ask again")).await,
+                                (_, None) => req.reject(&format!("grant failed: '{cap}' is not something a device can be granted")).await,
+                            }
                         }
                     } else {
                         req.reject(&format!("request {id} not found or not pending")).await;

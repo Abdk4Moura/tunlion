@@ -13,6 +13,21 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- tunlion no longer touches the system ssh setup on any device. It never
+  writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`
+  block, no `TrustedUserCAKeys` or principals lines), never adds a line to
+  any `authorized_keys`, and never reloads or restarts sshd. `grant <device>
+  shell`, `up --shell`, `revoke`, `devices forget` and `reset` no longer
+  install or strip ssh keys. `tunlion shell --ssh`, `mount` and `backup` now
+  run your own ssh client with your own keys, agent and `~/.ssh/config`;
+  tunlion only fetches the device's host keys over its own authenticated link
+  and pins them in its own known_hosts. If your key is not authorized on the
+  device, they say so and point at `tunlion shell <device>` or the browser
+  shell, which need no ssh setup. tunlion no longer issues ssh certificates,
+  and the `ssh.cert_ttl` and `sshd-overlay` settings and the `sshd-ca` row
+  of `tunlion doctor` are gone. Lines an earlier build wrote are left in
+  place for now.
+
 - `tunlion forward` is a status view, not a log. At a terminal it draws a
   small panel that updates in place: whether the far side is reachable
   (green), being tried (amber, with the attempt and the wait) or refusing

@@ -61,7 +61,6 @@ use filament_peerloop::recv::store::{CoreLease, DeviceStore, OverlayKey};
 use filament_peerloop::send::engine::{
     CodeInfo, SendFailure, SendFailureKind, SendMode, SendPorts, SendRequest, SendSummary,
 };
-use filament_peerloop::shell_gate::ShellPolicy;
 use filament_transport::TransportContext;
 use host::{CoreDaemon, CoreHost, CoreIdentity, CorePrompt, CoreServers, CoreSettings};
 use secret_write::SecretFile;
@@ -777,7 +776,6 @@ impl Core {
                 None,
                 true,
                 None,
-                ShellPolicy::Granted,
                 None,
                 true,
                 transport_context,
@@ -869,7 +867,6 @@ impl Core {
                 None,
                 args.daemon,
                 args.output,
-                ShellPolicy::Granted,
                 None,
                 true,
                 transport_context,

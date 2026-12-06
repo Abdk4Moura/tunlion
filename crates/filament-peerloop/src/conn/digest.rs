@@ -5,7 +5,7 @@ use filament_transport::clock::Instant;
 use filament_transport::net::Ev;
 use serde_json::{Value, json};
 use filament_transport::net::Transport;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,26 +55,22 @@ async fn push_bounded(t: &Arc<dyn Transport>, msg: &Value) -> bool {
         .is_ok_and(|r| r.is_ok())
 }
 
-/// What the owner's mint job returns: the roster and, per live link (pid and
-/// link generation), that device's grant set. Each was written durably, when
-/// it changed, before it was returned.
+/// What the owner's mint job returns: the roster, written durably when it
+/// changed before it was returned.
 pub(super) struct OwnerMint {
     roster: Option<String>,
-    grants: Vec<(String, u32, Option<String>)>,
 }
 
 /// One link's share of a push round.
 struct PlannedPush {
     t: Arc<dyn Transport>,
-    roster: Option<Value>,
-    grants: Option<((u64, u64), Value)>,
+    roster: Value,
 }
 
 /// What a push round delivered: the roster mark with the live links it was
-/// meant for and the ones it reached, and the grant marks that were sent.
+/// meant for and the ones it reached.
 pub(super) struct OwnerSent {
     roster: Option<((u64, u64, HashSet<String>), HashSet<String>)>,
-    grants: Vec<(String, (u64, u64))>,
 }
 
 /// The owner push round in flight, if any (see `Conn::roster_maintenance`).
@@ -147,10 +143,7 @@ pub struct DigestTracker {
     /// and the live links it reached, so a re-push fires only on a membership
     /// change (new epoch), a validity refresh (new valid_until), or a new link.
     pub(super) roster_pushed: Option<(u64, u64, HashSet<String>)>,
-    /// Owner-only: the `(epoch, valid_until)` of the fleet grant set last
-    /// delivered on each link, so an unchanged set is not resent every tick.
-    pub(super) fleet_grants_pushed: HashMap<String, (u64, u64)>,
-    /// Owner-only: the roster/grant push round in flight.
+    /// Owner-only: the roster push round in flight.
     pub(super) owner_push: OwnerPush,
 }
 
@@ -220,24 +213,8 @@ impl Conn {
         }
     }
 
-    /// Step 1: snapshot the roster and every live link's grant set off the loop.
+    /// Step 1: snapshot the roster off the loop.
     fn start_owner_mint(&mut self) {
-        let targets: Vec<(String, u32, [u8; 32])> = self
-            .links
-            .iter()
-            .filter(|(_, l)| l.transport.as_ref().is_some_and(|t| t.is_alive()))
-            .filter_map(|(pid, l)| {
-                // The proven device key when identity has resolved; otherwise the
-                // certificate on the record this PAIRED link was proven against
-                // (a pair-secret MAC proves the link is that device). Only a
-                // pair-secret link may use the fallback.
-                let dev = l.identity_device_pub.or_else(|| {
-                    let (name, _) = l.expected_secret.as_ref()?;
-                    self.host.device_cert_for(name).map(|c| c.device_pub)
-                })?;
-                Some((pid.clone(), l.generation, dev))
-            })
-            .collect();
         let host = self.host.clone();
         let slot: Arc<Mutex<Option<OwnerMint>>> = Default::default();
         let out = slot.clone();
@@ -245,10 +222,6 @@ impl Conn {
         let task = tokio::spawn(async move {
             let mint = crate::sim_rt::run_blocking(move || OwnerMint {
                 roster: host.roster_snapshot_json(),
-                grants: targets
-                    .into_iter()
-                    .map(|(pid, generation, dev)| (pid, generation, host.fleet_grants_snapshot_json(&dev)))
-                    .collect(),
             })
             .await;
             if let Ok(m) = mint {
@@ -284,7 +257,7 @@ impl Conn {
     }
 
     /// Step 2: decide what is stale against the links as they are now, and
-    /// send it. One task per link, the roster first, then that link's grants.
+    /// send it. One task per link.
     fn start_owner_sends(&mut self, mint: OwnerMint) {
         let live: HashSet<String> = self
             .links
@@ -316,34 +289,8 @@ impl Conn {
             pids.sort();
             for pid in pids {
                 if let Some(t) = self.transport_of(pid) {
-                    per_pid.push((pid.clone(), PlannedPush { t, roster: Some(msg.clone()), grants: None }));
+                    per_pid.push((pid.clone(), PlannedPush { t, roster: msg.clone() }));
                 }
-            }
-        }
-
-        // Grants: each link's own set, when it changed or the link is new. Only
-        // to the link the set was minted for (same generation).
-        self.digest.fleet_grants_pushed.retain(|pid, _| self.links.contains_key(pid));
-        for (pid, generation, blob) in mint.grants {
-            let Some(blob) = blob.and_then(|j| serde_json::from_str::<Value>(&j).ok()) else {
-                continue;
-            };
-            if !live.contains(&pid) || self.link(&pid).is_none_or(|l| l.generation != generation) {
-                continue;
-            }
-            let mark = (
-                blob["epoch"].as_u64().unwrap_or(0),
-                blob["valid_until"].as_u64().unwrap_or(0),
-            );
-            if self.digest.fleet_grants_pushed.get(&pid) == Some(&mark) {
-                continue;
-            }
-            let mut msg = blob;
-            msg["type"] = json!("fleet-grants");
-            if let Some(i) = per_pid.iter().position(|(p, _)| *p == pid) {
-                per_pid[i].1.grants = Some((mark, msg));
-            } else if let Some(t) = self.transport_of(&pid) {
-                per_pid.push((pid, PlannedPush { t, roster: None, grants: Some((mark, msg)) }));
             }
         }
 
@@ -357,31 +304,17 @@ impl Conn {
         let task = tokio::spawn(async move {
             let mut sends = tokio::task::JoinSet::new();
             for (pid, p) in per_pid {
-                sends.spawn(async move {
-                    let roster = match p.roster {
-                        Some(msg) => Some(push_bounded(&p.t, &msg).await),
-                        None => None,
-                    };
-                    let grants = match p.grants {
-                        Some((mark, msg)) => push_bounded(&p.t, &msg).await.then_some(mark),
-                        None => None,
-                    };
-                    (pid, roster, grants)
-                });
+                sends.spawn(async move { (pid, push_bounded(&p.t, &p.roster).await) });
             }
             let mut sent = OwnerSent {
                 roster: roster_mark.map(|m| (m, HashSet::new())),
-                grants: Vec::new(),
             };
             while let Some(result) = sends.join_next().await {
-                let Ok((pid, roster, grants)) = result else { continue };
-                if roster == Some(true) {
+                let Ok((pid, reached_it)) = result else { continue };
+                if reached_it {
                     if let Some((_, reached)) = sent.roster.as_mut() {
-                        reached.insert(pid.clone());
+                        reached.insert(pid);
                     }
-                }
-                if let Some(mark) = grants {
-                    sent.grants.push((pid, mark));
                 }
             }
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(sent);
@@ -403,11 +336,6 @@ impl Conn {
                 ));
             }
             self.digest.roster_pushed = Some((epoch, until, reached));
-        }
-        for (pid, mark) in sent.grants {
-            if self.links.contains_key(&pid) {
-                self.digest.fleet_grants_pushed.insert(pid, mark);
-            }
         }
     }
 

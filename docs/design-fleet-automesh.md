@@ -105,6 +105,9 @@ held.
 
 ### 2. Owner-signed grant distribution
 
+> SUPERSEDED: deleted with the access engine ([design-access.md](design-access.md)).
+> History only.
+
 `tunlion grant <subject> <cap> --on <target>` on the owner device (and
 `revoke ... --on`). The owner keeps the grant as local state; its daemon signs
 the current set ABOUT EACH TARGET (`filament_id::FleetGrantSet`: owner, target,
@@ -131,6 +134,9 @@ what the owner decided), now merges revocations only. What an owner-key
 compromise can author is bounded per device by `fleet.owner_grants` (below).
 
 ### 3. `fleet.owner_grants`: each device caps what the owner may grant it
+
+> SUPERSEDED: deleted with the access engine ([design-access.md](design-access.md)).
+> History only.
 
 `tunlion set fleet.owner_grants off|files|all` (default `files`), in the typed
 settings registry, global only, no environment override. It is enforced on the
@@ -255,6 +261,9 @@ increase over per-pair channels and is stated honestly here rather than hidden.
 
 ### 3. Discovery reuses the presence machinery, so there is no CRDT
 
+> SUPERSEDED where it names capabilities, grants or ceilings: what a device
+> may do is the access engine's decision ([design-access.md](design-access.md)).
+
 The `known-peer` push plus the `peers` roster returned in the subscribe ACK
 already deliver the live member list deterministically
 (`backend/signaling.py:546`, `roster_from_ack` in `cli/src/net.rs:1133`), and
@@ -265,6 +274,9 @@ same code path a paired device appears through today. The roster CRDT that step
 and the live set is the channel roster.
 
 ### 4. Admission is by certificate, never by channel
+
+> SUPERSEDED where it names capabilities, grants or ceilings: what a device
+> may do is the access engine's decision ([design-access.md](design-access.md)).
 
 Presence on the fleet channel authorizes nothing. A accepts C only when all of
 the following hold:
@@ -289,7 +301,7 @@ rule: a device admitted by auto-mesh is admitted as a Delegated principal with a
 EMPTY ceiling.
 
 Concretely: the link forms, warm-hold keeps it, `tunlion ping` works, L3 routes
-to it and `<peer>.mesh` resolves. Transfer, shell and mount still require their
+to it and `<device>` and `<device>.<mesh name>` resolve. Transfer, shell and mount still require their
 own explicit grant, exactly as before.
 
 This is the reachability/authorization split the original mesh note drew, applied
@@ -574,7 +586,7 @@ exercised live, because from the CLI there is presently no way to drive an L2
 operation at a fleet peer and reach the gate.
 
 That matters for the next step, not this one. Whenever fleet peers become
-addressable (persisting them, or teaching the verbs to resolve `.mesh` names),
+addressable (persisting them, or teaching the verbs to resolve device names),
 the gate stops being belt-and-braces and becomes the operative barrier, and it
 must be re-tested at that point. A change that makes fleet peers addressable
 without re-running this test would be silently promoting an untested check into

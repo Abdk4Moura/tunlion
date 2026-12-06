@@ -23,7 +23,7 @@ const LOG: &str = "/var/log/autumated.tunlion.utun-helper.log";
 
 use crate::{ui, UiCapability};
 
-/// `tunlion utun-helper serve|install --owner-uid <uid> [--build <id>]
+/// `tunlion utun-helper serve|install --owner-uid <uid> [--protocol <n>]
 /// [--allow-route <prefix>]...` and `utun-helper uninstall`.
 pub(crate) fn main(args: &[String]) -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -52,8 +52,9 @@ struct Options {
 }
 
 /// `--owner-uid <uid>` (required, not root), `--allow-route <prefix>`
-/// (repeatable: public prefixes the helper may route), `--build <id>` (the
-/// installing build, recorded for staleness checks). Strict: nothing else.
+/// (repeatable: public prefixes the helper may route), `--protocol <n>` (the
+/// helper protocol it was installed with, recorded for staleness checks).
+/// Strict: nothing else.
 fn options(args: &[&str]) -> Result<Options> {
     let (mut owner, mut allow) = (None, Vec::new());
     let mut it = args.iter();
@@ -69,23 +70,22 @@ fn options(args: &[&str]) -> Result<Options> {
                 }
                 allow.push(p);
             }
-            "--build" => {}
+            "--protocol" => {
+                v.parse::<u32>().map_err(|_| anyhow::anyhow!("--protocol must be a number"))?;
+            }
             other => bail!("unknown option {other}"),
         }
     }
     Ok(Options { owner: owner.ok_or_else(|| anyhow::anyhow!("--owner-uid is required"))?, allow })
 }
 
-/// This binary's build, as recorded in the plist: `<version>+<commit>`.
-fn build() -> String {
-    format!("{}+{}", env!("CARGO_PKG_VERSION"), crate::daemon_version::build_sha())
-}
+use filament_peerloop::l3::tun::utun_helper::PROTOCOL;
 
-/// The build recorded in the installed plist, if any.
-fn installed_build() -> Option<String> {
-    let text = std::fs::read_to_string(PLIST).ok()?;
-    let rest = text.split("<string>--build</string><string>").nth(1)?;
-    Some(rest.split("</string>").next()?.to_string())
+/// The helper protocol recorded in a plist, if any (a helper installed before
+/// protocols were recorded has none). Pure.
+fn protocol_in(plist_text: &str) -> Option<u32> {
+    let rest = plist_text.split("<string>--protocol</string><string>").nth(1)?;
+    rest.split("</string>").next()?.parse().ok()
 }
 
 /// The `--allow-route` prefixes in the installed plist.
@@ -97,25 +97,29 @@ fn installed_allow() -> Vec<String> {
         .collect()
 }
 
-/// When the installed helper is from another build: what to tell the person.
+/// What to tell the person about an installed helper's protocol: nothing when
+/// it is ours, whatever build installed it; a refresh when it differs. Pure.
+fn protocol_note(installed: Option<u32>) -> Option<String> {
+    match installed {
+        Some(p) if p == PROTOCOL => None,
+        Some(p) => Some(format!("the network helper speaks protocol {p}, this tunlion needs {PROTOCOL}; refresh it: tunlion up --install")),
+        None => Some(format!("the network helper predates protocol {PROTOCOL}; refresh it: tunlion up --install")),
+    }
+}
+
+/// When the installed helper speaks another protocol: what to tell the person.
 pub(crate) fn stale_note() -> Option<String> {
     if !installed() {
         return None;
     }
-    let have = installed_build().unwrap_or_else(|| "unknown".into());
-    (have != build()).then(|| {
-        format!(
-            "the network helper is from build {have}, this tunlion is {}; refresh it: tunlion up --install",
-            build()
-        )
-    })
+    protocol_note(std::fs::read_to_string(PLIST).ok().as_deref().and_then(protocol_in))
 }
 
 /// The LaunchDaemon. Pure, so the exact text is tested.
-pub(crate) fn plist(owner: u32, build: &str, allow: &[Prefix]) -> String {
+pub(crate) fn plist(owner: u32, protocol: u32, allow: &[Prefix]) -> String {
     let mut args = format!(
         "<string>{BINARY}</string><string>utun-helper</string><string>serve</string>\
-         <string>--owner-uid</string><string>{owner}</string><string>--build</string><string>{build}</string>"
+         <string>--owner-uid</string><string>{owner}</string><string>--protocol</string><string>{protocol}</string>"
     );
     for p in allow {
         args.push_str(&format!("<string>--allow-route</string><string>{p}</string>"));
@@ -145,7 +149,7 @@ fn install_command(exe: &Path, owner: u32) -> String {
 /// Exactly what installing does, for the prompt and for non-interactive runs.
 fn plan(exe: &Path, owner: u32) -> Vec<String> {
     vec![
-        "The network helper gives this Mac a kernel overlay (every app reaches .mesh addresses) \
+        "The network helper gives this Mac a kernel overlay (every app reaches devices by name) \
          while the daemon runs as you. Installing it runs, as root:"
             .into(),
         format!(
@@ -208,7 +212,7 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     run("/usr/bin/codesign", &["--force", "--sign", "-", &tmp])?;
     std::fs::rename(&tmp, BINARY)?;
-    std::fs::write(PLIST, plist(owner, &build(), allow))?;
+    std::fs::write(PLIST, plist(owner, PROTOCOL, allow))?;
     chown_root(PLIST)?;
     std::fs::set_permissions(PLIST, std::fs::Permissions::from_mode(0o644))?;
     let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
@@ -229,6 +233,11 @@ fn install(owner: u32, allow: &[Prefix]) -> Result<()> {
 fn uninstall() -> Result<()> {
     require_root()?;
     let _ = run("/bin/launchctl", &["bootout", &format!("system/{LABEL}")]);
+    // The helper removes its DNS keys on SIGTERM; remove them here as well
+    // (removing an absent key is not an error), so none outlives it.
+    if let Err(e) = filament_peerloop::l3::tun::utun_helper::apply_dns(None) {
+        ui::say(&format!("  could not remove the helper's DNS keys: {e:#}"));
+    }
     let stale = format!("{BINARY}.new");
     for p in [PLIST, BINARY, SOCKET, LOG, stale.as_str()] {
         match std::fs::remove_file(p) {
@@ -338,17 +347,37 @@ pub(crate) fn remove(caps: &UiCapability) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Another build on the same protocol: no refresh asked. Another
+    /// protocol, or a helper from before protocols were recorded: refresh.
+    #[test]
+    fn only_a_protocol_change_asks_for_a_refresh() {
+        let ours = plist(501, PROTOCOL, &[]);
+        assert_eq!(protocol_in(&ours), Some(PROTOCOL));
+        assert_eq!(protocol_note(protocol_in(&ours)), None, "same protocol, any build: no nag");
+        let older = plist(501, PROTOCOL - 1, &[]);
+        let note = protocol_note(protocol_in(&older)).unwrap();
+        assert!(note.contains(&format!("protocol {}", PROTOCOL - 1)) && note.contains("tunlion up --install"), "{note}");
+        // A helper installed with a build stamp instead of a protocol.
+        let stamped = ours.replace("--protocol</string><string>2", "--build</string><string>0.9.4+abc1234");
+        assert_eq!(protocol_in(&stamped), None);
+        assert!(protocol_note(None).unwrap().contains("predates"));
+        // `serve` takes the recorded protocol and nothing malformed.
+        assert!(options(&["--owner-uid", "501", "--protocol", "2"]).is_ok());
+        assert!(options(&["--owner-uid", "501", "--protocol", "two"]).is_err());
+        assert!(options(&["--owner-uid", "501", "--build", "0.9.4+abc"]).is_err());
+    }
+
     #[test]
     fn the_plist_runs_the_root_copy_for_one_uid() {
         let allow = [p("203.0.113.0/24")];
-        let text = plist(501, "0.9.4+abc1234", &allow);
+        let text = plist(501, 2, &allow);
         let args = text.split("<array>").nth(1).unwrap().split("</array>").next().unwrap();
         assert_eq!(
             args,
             format!(
                 "<string>{BINARY}</string><string>utun-helper</string><string>serve</string>\
-                 <string>--owner-uid</string><string>501</string><string>--build</string>\
-                 <string>0.9.4+abc1234</string><string>--allow-route</string><string>203.0.113.0/24</string>"
+                 <string>--owner-uid</string><string>501</string><string>--protocol</string>\
+                 <string>2</string><string>--allow-route</string><string>203.0.113.0/24</string>"
             )
         );
         assert!(text.contains(&format!("<key>Label</key><string>{LABEL}</string>")));

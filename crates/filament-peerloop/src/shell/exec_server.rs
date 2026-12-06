@@ -37,8 +37,6 @@ use crate::shell::admit::{admit_exec_open, ShellAdmission, ShellAdmissionConfig}
 use crate::shell::exec::{
     alive_deadline, ExecChild, ExecOpen, ExecProcess, ExecSpawnSpec, ExecUserContext,
 };
-use crate::shell_gate::ShellPolicy;
-use filament_cap::capability::CAP_SHELL;
 use filament_transport::net::Transport;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -246,11 +244,8 @@ pub struct ExecSessionAuthz {
     pub terminal_scope: Option<crate::shell_gate::TerminalSessionScope>,
     pub dev_name: Option<String>,
     pub idev: Option<[u8; 32]>,
-    pub policy_allows: bool,
-    /// True when this session was admitted via its enrolment ceiling rather
-    /// than an explicit grant: a narrowed ceiling must end it on the next
-    /// tick, exactly like a revocation.
-    pub admitted_via_ceiling: bool,
+    /// When the grant that allowed this command ends (UTC seconds), if it does.
+    pub ends: Option<u64>,
 }
 
 /// Why a live command closes: the cut's own reason (revoked certificate,
@@ -281,15 +276,11 @@ mod live_close_reason_tests {
     }
 }
 
-/// When `name`'s `capability` here ends within
-/// [`crate::consent::WARN_BEFORE_END_SECS`], that end; else None (no end,
-/// later, or not held). Read for the exec-open-ack's `ends`.
-fn ends_soon(host: &dyn HostServices, name: &str, capability: &str) -> Option<u64> {
-    let now = host.now_secs();
-    match host.existing_cap_end(name, capability) {
-        Some(Some(t)) if t > now && t - now <= crate::consent::WARN_BEFORE_END_SECS => Some(t),
-        _ => None,
-    }
+
+/// `ends` when it falls within [`crate::consent::WARN_BEFORE_END_SECS`] of
+/// `now`; else None (no end, or later). Pure.
+fn ends_soon(now: u64, ends: Option<u64>) -> Option<u64> {
+    ends.filter(|t| *t > now && *t - now <= crate::consent::WARN_BEFORE_END_SECS)
 }
 
 /// Serve one accepted exec open: spawn argv[] directly (NO shell, NO login
@@ -316,7 +307,6 @@ pub async fn serve_exec(
     // second sid here would name a stream nobody listens on.
     let err_sid = req.err_sid;
     // When this command was admitted: an end before it is never why it closes.
-    let admitted_at = host.now_secs();
     // argv[0] resolves on the PATH the child gets: an explicit `--env PATH`
     // when the initiator sent one, else the account's default.
     let explicit_path = req
@@ -426,16 +416,9 @@ pub async fn serve_exec(
         }
     };
     let mut ack = json!({ "type": "exec-open-ack", "sid": sid, "out": sid, "err": err_sid });
-    // A shell grant that ends within the warning window says when, so the
-    // requester hears it before it lands (#881). Additive: an older
-    // initiator ignores the field. Not for a command the `up --shell`
-    // policy admitted: that access does not end with the grant.
-    if let Some(end) = authz
-        .dev_name
-        .as_deref()
-        .filter(|_| !authz.policy_allows)
-        .and_then(|n| ends_soon(host.as_ref(), n, "shell"))
-    {
+    // A grant that ends within the warning window says when, so the requester
+    // hears it before it lands (#881). Additive: an older initiator ignores it.
+    if let Some(end) = ends_soon(host.now_secs(), authz.ends) {
         ack["ends"] = json!(end);
     }
     let _ = t.send_control(&ack).await;
@@ -496,6 +479,9 @@ pub async fn serve_exec(
     let out_task = tokio::spawn(pump_output(stdout, t_out, sid, out_gate));
     let t_err = t.clone();
     let err_task = tokio::spawn(pump_output(stderr, t_err, err_sid, err_gate));
+    // Every exit below awaits or aborts both pumps; this guard covers an unwind
+    // out of the recheck, which would otherwise leave them detached.
+    let _pumps = crate::l2::mux::AbortOnDrop(vec![out_task.abort_handle(), err_task.abort_handle()]);
     // Revoke re-check (pty precedent): a dedicated ticker at the shared
     // interval re-asks the gate while the child runs. A peer revoked
     // mid-session -- certificate OR shell grant -- loses the live exec.
@@ -724,21 +710,15 @@ pub async fn serve_exec(
                 // Revocation and the delegated deadline, from the one live
                 // re-check every serving loop shares.
                 let cut = host.live_session_cut(authz.idev.as_ref());
-                let grant_gone = authz.terminal_scope.as_ref().map(|scope| scope.withdrawn(host.as_ref())).unwrap_or_else(|| match authz.dev_name.as_deref() {
-                    Some(n) => {
-                        host.device_capability_denied(n, "shell")
-                            || !(authz.policy_allows || host.device_allows(n, "shell"))
-                    }
-                    None => false,
-                });
-                // A ceiling narrowed under a ceiling-admitted session ends
-                // it (re-read fresh; grant-admitted sessions ignore this).
-                let ceiling_gone = authz.admitted_via_ceiling
-                    && !host.ceiling_covers_action(authz.idev.as_ref(), CAP_SHELL);
+                // The engine no longer allows this terminal's device a shell.
+                let grant_gone = authz
+                    .terminal_scope
+                    .as_ref()
+                    .is_some_and(|scope| scope.withdrawn(host.as_ref()));
                 // A lapsed deadline (cert expiry, absolute stop, offline
                 // budget) ends it too; unresolvable identity is no opinion.
                 let lapsed = matches!(host.peer_liveness_alive(authz.idev.as_ref()), Some(false));
-                if cut.is_some() || grant_gone || ceiling_gone || lapsed {
+                if cut.is_some() || grant_gone || lapsed {
                     // The close names the cause: an expiry must read as one
                     // (the initiator exits 4 and prints the re-invite), not as
                     // a revocation the owner never made.
@@ -750,14 +730,17 @@ pub async fn serve_exec(
                             .terminal_scope
                             .as_ref()
                             .map(|scope| scope.withdrawn_reason(host.as_ref()))
-                            .unwrap_or_else(|| {
-                                crate::refusal::withdrawn_reason_for(host.as_ref(), authz.dev_name.as_deref(), "shell", admitted_at)
-                            })
+                            .unwrap_or_else(|| crate::refusal::REVOKED_REASON.to_string())
                     });
                     if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Expired) {
                         log.critical("exec: peer access expired, closing live session");
                     } else if reason.starts_with("access ended at") {
                         log.critical("exec: the owner's grant for this peer ended, closing live session");
+                        if let Some(line) = authz.dev_name.as_deref().and_then(|n| {
+                            crate::refusal::ended_log_for(n, &reason, host.now_secs())
+                        }) {
+                            log.say(&line);
+                        }
                     } else if matches!(&cut, Some(c) if c.cause == crate::host::LiveCutCause::Forgotten) {
                         log.critical("exec: peer forgotten, closing live session");
                     } else {
@@ -914,7 +897,6 @@ pub async fn handle_exec_open(
     conn: &mut Conn,
     pid: &str,
     v: &Value,
-    shell_policy: &ShellPolicy,
     shell_user: &Option<String>,
     l2_muxes: &mut HashMap<String, Arc<l2::Mux>>,
     serving: bool,
@@ -925,28 +907,17 @@ pub async fn handle_exec_open(
         conn,
         pid,
         v,
-        &ShellAdmissionConfig {
-            policy: shell_policy,
-            serving,
-        },
+        &ShellAdmissionConfig { serving },
     )
     .await;
-    let (t, sid, device, device_pub, admitted_via_ceiling, req) = match admission {
+    let (t, sid, device, device_pub, req) = match admission {
         ShellAdmission::Admitted {
             transport,
             sid,
             device,
             device_pub,
-            admitted_via_ceiling,
             plan,
-        } => (
-            transport,
-            sid,
-            device,
-            device_pub,
-            admitted_via_ceiling,
-            plan,
-        ),
+        } => (transport, sid, device, device_pub, plan),
         ShellAdmission::Ignored => return false,
         ShellAdmission::Denied(d) => {
             let reason = d.reason.clone();
@@ -960,12 +931,10 @@ pub async fn handle_exec_open(
                 host.delegated_access_for(p)
                     .is_some_and(|a| a.expired(filament_id::now_secs()))
             };
-            let denied = |n: &str, c: &str| host.device_capability_denied(n, c);
             if park_on_deny(
                 &known,
                 &revoked,
                 &delegated,
-                &denied,
                 host.gate_settle_ms(),
                 parked,
                 conn,
@@ -975,17 +944,23 @@ pub async fn handle_exec_open(
                 d.sid,
                 v,
                 &reason,
+                d.engine,
             )
             .await
             {
                 return false;
             }
             conn.log.say(&format!("l2: exec refused: {reason}"));
+            if let Some(line) = d.device.as_deref().and_then(|n| {
+                crate::refusal::ended_log_for(n, &reason, conn.host.now_secs())
+            }) {
+                conn.log.say(&line);
+            }
             // An access request is filed only when this open ASKS (the asker
             // chose to); a plain refusal reports the newest one, if any. Keyed
             // by the verified petname, never the raw pid.
             let mut d = d;
-            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, Some(v), "shell");
+            crate::shell::off::attach_request(conn.host.as_ref(), &mut d.refusal, d.device_pub, Some(v), "shell");
             let refusal = match d.refusal.code {
                 Code::Expired => {
                     let mut r = d.refusal;
@@ -1037,17 +1012,12 @@ pub async fn handle_exec_open(
     // task owns only owned values from here. The revoke ticker needs the
     // same authz context, resolved once here (re-reads the store per tick).
     let dev_name = device;
-    let policy_allows = dev_name
-        .as_deref()
-        .map(|n| shell_policy.auto_allows(n))
-        .unwrap_or(false);
     let idev = device_pub;
     let authz = ExecSessionAuthz {
-        terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid, shell_policy)),
+        terminal_scope: Some(crate::shell_gate::TerminalSessionScope::capture(conn, pid)),
         dev_name,
         idev,
-        policy_allows,
-        admitted_via_ceiling,
+        ends: crate::shell_gate::shell_gate(conn, pid).verdict.until,
     };
     let host = conn.host.clone();
     let log = conn.log.clone();
@@ -1382,8 +1352,7 @@ mod tests {
                     dev_name: Some("phone".into()),
                     idev: None,
                     terminal_scope: None,
-                    policy_allows: true,
-                    admitted_via_ceiling: false,
+                    ends: None,
                 },
                 shell_user.map(str::to_string),
                 process,
@@ -2214,8 +2183,7 @@ process.stdout.write('ok\n');
                     dev_name: Some("phone".into()),
                     idev: None,
                     terminal_scope: None,
-                    policy_allows: true,
-                    admitted_via_ceiling: false,
+                    ends: None,
                 },
                 None,
                 process,

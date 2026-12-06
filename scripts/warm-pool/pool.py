@@ -36,11 +36,14 @@ found by the health probe like any idle runner.
 Safety:
 - HARD CAP: never more than --max-leases leases alive at once (every state but
   released counts, including ones being requested or released), and never
-  more than --max-leases-per-day requested in 24 h (each lease spends one use
-  of the TUNLION_CI_WORKER_INVITE invitation).
+  more than --max-leases-per-day requested in 24 h (each lease joins with
+  the reusable TUNLION_CI_AUTH_KEY auth key into the group `ci`).
 - Provisioning failures back off exponentially (1, 2, 4 ... 60 min); after
   --breaker consecutive failures the pool stops leasing until `undrain`, so an
   enrollment problem never turns into a retry storm against the owner daemon.
+- `hold` stops leasing the same way on purpose: the leases already up keep
+  serving and retire at their deadlines, nothing new is requested. `drain`
+  instead releases every idle lease at once. `undrain` ends either.
 - Released leases have their workflow run cancelled and their ephemeral
   device forgotten once it is offline (same rule as release_lease.py).
 """
@@ -152,7 +155,7 @@ class Pool:
         s.setdefault("requests", [])  # request timestamps, for the daily cap
         s.setdefault("failures", 0)
         s.setdefault("backoff_until", 0)
-        s.setdefault("mode", "normal")  # normal | drain | breaker
+        s.setdefault("mode", "normal")  # normal | drain | hold | breaker
         s.setdefault("judged", [])  # recent SHAs with a verdict, newest last
         return s
 
@@ -168,6 +171,13 @@ class Pool:
             f.write(json.dumps(rec) + "\n")
         log(kind, json.dumps(kw)[:300])
 
+    def pinned(self):
+        """Workers listed one per line in <dir>/pinned."""
+        try:
+            return {w.strip() for w in (self.dir / "pinned").read_text().split() if w.strip()}
+        except OSError:
+            return set()
+
     def live_leases(self):
         return {k: v for k, v in self.s["leases"].items() if v["state"] in LIVE}
 
@@ -176,10 +186,17 @@ class Pool:
         fields = {"state": state, "context": CONTEXT, "description": description[:139]}
         if url:
             fields["target_url"] = url
-        try:
-            gh_api(f"statuses/{sha}", "POST", fields, timeout=20)
-        except Exception as e:  # a status that fails to post is logged, not fatal
-            self.event("status_post_failed", sha=sha, state=state, error=str(e)[:200])
+        # A verdict that never posts leaves the PR pending forever, so final
+        # states retry with backoff; a pending status is tried once.
+        attempts = 1 if state == "pending" else 5
+        for i in range(attempts):
+            try:
+                gh_api(f"statuses/{sha}", "POST", fields, timeout=20)
+                return
+            except Exception as e:  # a status that fails to post is logged, not fatal
+                self.event("status_post_failed", sha=sha, state=state, attempt=i + 1, error=str(e)[:200])
+                if i + 1 < attempts:
+                    time.sleep(min(60, 5 * 2 ** i))
 
     def pending_status(self, sha, description, url=None):
         """A pending status posted in the background. final_status waits for
@@ -277,6 +294,9 @@ class Pool:
             # A retiring lease still serves until its drain margin.
             free += [k for k, v in self.s["leases"].items() if v["state"] == "retiring" and not v.get("job")
                      and v.get("expires", 0) - time.time() > self.a.drain_margin_min * 60]
+            # A pinned worker is busy outside the pool: give it no fast-lane jobs.
+            pinned = self.pinned()
+            free = [k for k in free if self.s["leases"][k].get("worker") not in pinned]
             while self.s["queue"] and free:
                 job = self.s["queue"].pop(0)
                 name = self.pick(job, free)
@@ -459,6 +479,22 @@ class Pool:
             self.event("prewarm_failed", lease=name, worker=worker, id=spec["id"], seconds=took, rc=rc,
                        summary=(res or {}).get("summary") or err.strip()[-200:])
 
+    def apply_mode(self, m):
+        """A mode written by `drain`, `hold`, `undrain` or `down`."""
+        with self.lock:
+            if m == "down":
+                self.s["mode"] = "drain"
+                for k, v in self.live_leases().items():
+                    if v["state"] not in ("releasing",):
+                        self.release(k, "down")
+            elif m in ("drain", "hold", "normal"):
+                self.s["mode"] = m
+                if m == "normal":
+                    self.s["failures"] = 0
+                    self.s["backoff_until"] = 0
+            self.save()
+        self.event("mode", mode=m)
+
     # ---- leases ------------------------------------------------------------
     def lease_tick(self):
         now = time.time()
@@ -474,6 +510,10 @@ class Pool:
                 if l["state"] != "retiring" or l.get("job"):
                     continue
                 late = l.get("expires", 0) - now < self.a.drain_margin_min * 60
+                # A pinned worker is in use outside the pool (a long direct
+                # exec): keep it until its own deadline, never retire it early.
+                if l.get("worker") in self.pinned() and not late:
+                    continue
                 if late or len(serving) >= self.a.size:
                     self.release(name, "retired")
             if self.s["mode"] == "drain":
@@ -481,7 +521,7 @@ class Pool:
                     if l["state"] in ("ready", "retiring") and not l.get("job"):
                         self.release(name, "drained")
                 return
-            if self.s["mode"] == "breaker":
+            if self.s["mode"] in ("breaker", "hold"):
                 return
             self.s["requests"] = [t for t in self.s["requests"] if now - t < 86400]
             live = self.live_leases()
@@ -879,7 +919,7 @@ def write_mode(a, mode):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["run", "status", "submit", "retire", "drain", "undrain", "down"])
+    ap.add_argument("cmd", choices=["run", "status", "submit", "retire", "drain", "hold", "undrain", "down"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--state-dir", default=os.environ.get("WARM_POOL_DIR", "/root/warm-pool"))
     ap.add_argument("--size", type=int, default=int(os.environ.get("WARM_POOL_SIZE", "3")))
@@ -920,9 +960,9 @@ def main():
         (d / "submit" / f"{time.time_ns()}.json").write_text(json.dumps({"retire": a.args[0]}))
         print("retire requested:", a.args[0])
         return 0
-    if a.cmd in ("drain", "undrain", "down"):
+    if a.cmd in ("drain", "hold", "undrain", "down"):
         d.mkdir(parents=True, exist_ok=True)
-        write_mode(a, {"drain": "drain", "undrain": "normal", "down": "down"}[a.cmd])
+        write_mode(a, {"drain": "drain", "hold": "hold", "undrain": "normal", "down": "down"}[a.cmd])
         print("requested:", a.cmd, "(the service applies it within a second)")
         return 0
     pool = Pool(a)
@@ -935,19 +975,7 @@ def main():
             if p.exists():
                 m = p.read_text().strip()
                 p.unlink(missing_ok=True)
-                with pool.lock:
-                    if m == "down":
-                        pool.s["mode"] = "drain"
-                        for k, v in pool.live_leases().items():
-                            if v["state"] not in ("releasing",):
-                                pool.release(k, "down")
-                    elif m in ("drain", "normal"):
-                        pool.s["mode"] = m
-                        if m == "normal":
-                            pool.s["failures"] = 0
-                            pool.s["backoff_until"] = 0
-                    pool.save()
-                pool.event("mode", mode=m)
+                pool.apply_mode(m)
             pool.stop.wait(1)
 
     threading.Thread(target=mode_watch, daemon=True).start()

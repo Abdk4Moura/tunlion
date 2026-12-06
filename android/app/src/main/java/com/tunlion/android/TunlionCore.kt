@@ -150,7 +150,6 @@ data class CoreRemovalReceipt(
     val name: String,
     val deviceKey: String?,
     val refusedUntil: Long?,
-    val grantsRevoked: Long,
     val recordRemoved: Boolean,
     val sessions: CoreSessionsSummary,
     val localOnly: Boolean,

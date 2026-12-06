@@ -70,14 +70,27 @@ fn proxy_http_port_zero_disables() {
     );
 }
 
+/// A port nothing listens on now: bound once, then released.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port").local_addr().unwrap().port()
+}
+
 /// Test that PAC file from live proxy contains the correct SOCKS5 port.
 /// This is a real end-to-end test that starts the proxy and queries it.
+/// Hermetic: its own ports and config dir, and a readiness poll bounded at
+/// 2 s (startup measured at about 24 ms) instead of a fixed sleep.
 #[test]
 fn pac_file_returns_correct_socks_port() {
     let bin = filament_bin();
-    let socks_port = 1081; // Non-default to catch hardcoded 1080
-    let http_port = 18081;
-    let config_dir = std::env::temp_dir().join("filament-proxy-pac-test");
+    let mut socks_port = free_port();
+    while socks_port == 1080 {
+        socks_port = free_port(); // Never the default: this catches a hardcoded 1080
+    }
+    let http_port = free_port();
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let config_dir = std::env::temp_dir().join(format!("tunlion-pac-test-{}-{unique}", std::process::id()));
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let stderr_path = config_dir.join("forward.stderr");
 
     // Start proxy with custom ports
     let mut child = Command::new(&bin)
@@ -90,24 +103,38 @@ fn pac_file_returns_correct_socks_port() {
         .arg("--http-port")
         .arg(http_port.to_string())
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
         .spawn()
         .expect("failed to start tunlion proxy");
 
-    // Wait for proxy to start
-    std::thread::sleep(std::time::Duration::from_millis(500));
-
-    // Query the PAC file endpoint
+    // Ready when the PAC endpoint answers, within 2 s.
     let pac_url = format!("http://127.0.0.1:{http_port}/proxy.pac");
-    let output = std::process::Command::new("curl")
-        .arg("-s")
-        .arg(&pac_url)
-        .output()
-        .expect("failed to run curl");
+    let started = std::time::Instant::now();
+    let mut pac_content = String::new();
+    while started.elapsed() < std::time::Duration::from_secs(2) {
+        let output = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "1"])
+            .arg(&pac_url)
+            .output()
+            .expect("failed to run curl");
+        pac_content = String::from_utf8_lossy(&output.stdout).into_owned();
+        if pac_content.contains("FindProxyForURL") {
+            break;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            pac_content = format!("(the proxy exited early: {status})");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let waited = started.elapsed();
 
     let _ = child.kill();
     let _ = child.wait();
-
-    let pac_content = String::from_utf8_lossy(&output.stdout);
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&config_dir);
+    let pac_content = format!("{pac_content}\n(after {waited:?}; proxy stderr:\n{stderr})");
 
     // PAC must contain the ACTUAL configured SOCKS port, not hardcoded 1080
     assert!(
@@ -125,5 +152,6 @@ fn pac_file_returns_correct_socks_port() {
 
     // Must have valid PAC structure
     assert!(pac_content.contains("FindProxyForURL"), "PAC should contain FindProxyForURL");
-    assert!(pac_content.contains(".mesh"), "PAC should handle .mesh domains");
+    assert!(pac_content.contains("isPlainHostName(host)"), "PAC should send bare device names to the proxy");
+    assert!(!pac_content.contains(".mesh"), "the fixed .mesh suffix is gone");
 }

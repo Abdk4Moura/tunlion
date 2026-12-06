@@ -7,6 +7,8 @@
 
 #[path = "cli_integration/access_bootstrap.rs"]
 mod access_bootstrap;
+#[path = "cli_integration/access_cut_target.rs"]
+mod access_cut_target;
 #[path = "cli_integration/arm_mechanism_tests.rs"]
 mod arm_mechanism_tests;
 #[path = "cli_integration/caps_display_tests.rs"]

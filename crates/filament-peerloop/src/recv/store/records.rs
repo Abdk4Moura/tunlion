@@ -11,8 +11,20 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Strip terminal escape sequences and control characters from a device
-/// petname before it is stored. Pure.
+/// petname before it is stored. A name shaped like a device key name (20 to
+/// 64 hex characters, [`crate::petname::is_key_name`]) gets `-device`
+/// appended: a key name addresses the device holding that key, so no record
+/// may go by one. Pure.
 pub fn sanitize_device_name(name: &str) -> String {
+    let clean = strip_device_name(name);
+    if crate::petname::is_key_name(&clean) {
+        format!("{clean}-device")
+    } else {
+        clean
+    }
+}
+
+fn strip_device_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut chars = name.chars().peekable();
     while let Some(c) = chars.next() {
@@ -142,7 +154,9 @@ pub fn reinvite_from_record(record: &Value) -> Option<crate::refusal::Reinvite> 
         .as_u64()
         .or_else(|| record["addedAt"].as_u64())
         .unwrap_or(end);
-    (!ceiling.is_empty()).then(|| crate::refusal::Reinvite {
+    // An invitation no longer carries authority, so an empty ceiling still
+    // re-invites with the same lifetime.
+    Some(crate::refusal::Reinvite {
         ceiling,
         lifetime: end.saturating_sub(start).max(1),
     })
@@ -236,29 +250,6 @@ pub fn record_is_revoked(record: &Value) -> bool {
         || record["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED)
 }
 
-/// The names of records whose capability list includes `shell`.
-pub fn shell_grant_names_at(path: &Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(arr) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = arr
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| {
-            d.get("caps")
-                .and_then(|c| c.as_array())
-                .map(|list| list.iter().any(|c| c.as_str() == Some("shell")))
-                .unwrap_or(false)
-        })
-        .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(String::from))
-        .collect();
-    names.sort();
-    names
-}
 
 /// Upsert the (secret, cert, caps, scope) fields for `name` into `arr` as ONE
 /// record, returning the final stored name (auto-suffixed on a new-name

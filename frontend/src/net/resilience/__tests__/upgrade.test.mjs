@@ -4,7 +4,7 @@
 // backoff cadence extracted 1:1 from webrtc.js _upgradeProbe/_beginUpgradeVerify/
 // _backoffUpgrade. (The relay scenario isn't reproducible single-host, so these
 // unit tests are the verification floor for this slice.)
-import { decideProbeResult, decideUpgradeVerifyTick, nextUpgradeDelay } from '../upgrade.js'
+import { decideProbeGate, decideProbeResult, decideUpgradeVerifyTick, nextUpgradeDelay } from '../upgrade.js'
 
 let ok = true
 const eq = (label, got, want) => {
@@ -44,6 +44,12 @@ eq('not yet held → wait',
 eq('relay at window end → discard (not commit)',
   decideUpgradeVerifyTick({ measuredRoute: 'relayed', hasInflight: false, idleMs: 0, elapsedMs: 5000, verifyMs: V }),
   { action: 'discard' })
+
+// --- probe gate: an ICE restart waits for idle (no transfer, no shell, no bytes) ---
+eq('idle link → probe', decideProbeGate({ busyTransfers: 0, ptyOpen: false, bytesMoved: false }), { action: 'probe' })
+eq('transfer in flight → defer', decideProbeGate({ busyTransfers: 1, ptyOpen: false, bytesMoved: false }), { action: 'defer' })
+eq('shell open → defer', decideProbeGate({ busyTransfers: 0, ptyOpen: true, bytesMoved: false }), { action: 'defer' })
+eq('bytes moved since last check → defer', decideProbeGate({ busyTransfers: 0, ptyOpen: false, bytesMoved: true }), { action: 'defer' })
 
 // --- backoff cadence: double toward the steady cap ---
 eq('backoff doubles', nextUpgradeDelay(1000, 30000), 2000)

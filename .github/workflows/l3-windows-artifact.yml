@@ -73,7 +73,7 @@ jobs:
             "version=$version",
             "target=$target",
             "profile=release",
-            "features=default (mesh,l3,mount-server,mount-daemon,forward-server,exec-server,pty-server,ssh-sign,ssh-bootstrap,ssh-server,dispatch,fleet)",
+            "features=default (mesh,l3,mount-server,mount-daemon,forward-server,exec-server,pty-server,ssh-bootstrap,dispatch,fleet)",
             "built=$(Get-Date -AsUTC -Format o)"
           ) | Set-Content -Encoding utf8 out/VERSION.txt
 

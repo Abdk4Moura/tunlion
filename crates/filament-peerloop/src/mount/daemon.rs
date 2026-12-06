@@ -208,8 +208,8 @@ pub async fn handle_mount(
         return;
     }
 
-    // Bootstrap peer connection info (sshfs authenticates with the managed
-    // key: cert mode is `shell --ssh` only).
+    // Bootstrap peer connection info: pinned host keys and the login. sshfs
+    // authenticates with the user's own ssh keys; tunlion installs none.
     let info = match host.prepare_mount_transport(server, &peer, relay, port).await {
         Ok(info) => info,
         Err(e) => {
@@ -217,17 +217,22 @@ pub async fn handle_mount(
             return;
         }
     };
-    let peer_name = peer.strip_suffix(".mesh").unwrap_or(&peer);
+    // A device name is one DNS label: `<device>.<mesh>` names `<device>`.
+    let peer_name = peer.split('.').next().unwrap_or(&peer);
 
     // Build the sshfs command args directly.
     let mut args: Vec<String> = Vec::new();
 
     // Common SSH options.
+    // Never prompt: the daemon has no terminal, so a key the device does not
+    // accept must fail, not wait on a password prompt nobody can answer.
     args.extend_from_slice(&[
         "-o".into(),
-        format!("IdentityFile={}", info.key_path.display()),
+        "BatchMode=yes".into(),
         "-o".into(),
-        "IdentitiesOnly=yes".into(),
+        "PasswordAuthentication=no".into(),
+        "-o".into(),
+        "PreferredAuthentications=publickey".into(),
         "-o".into(),
         format!("UserKnownHostsFile={}", info.known_hosts_path.display()),
         "-o".into(),
@@ -244,7 +249,7 @@ pub async fn handle_mount(
 
     // L3 preferred, L2 fallback.
     let dest = if let Some(d) = &info.direct_dest {
-        d.clone() // L3 direct: user@peer.mesh, no ProxyCommand
+        d.clone() // L3 direct: user@<device>.<mesh>, no ProxyCommand
     } else {
         // L2 fallback: user@tunlion-peer with ProxyCommand
         let exe = host.current_exe();

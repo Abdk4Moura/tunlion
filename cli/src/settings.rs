@@ -244,17 +244,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Unpack received .tar/.tar.gz archives into the drop dir (off by default)",
         },
         Setting {
-            key: "shell",
-            aliases: &[],
-            store: "shell",
-            kind: Kind::Bool,
-            default: "off",
-            scope: ScopeKind::GlobalOrPeer,
-            env: None,
-            daemon: true,
-            help: "Accept seamless `tunlion shell` from paired devices (per-peer with --peer)",
-        },
-        Setting {
             key: "shell-user",
             aliases: &[],
             store: "shell-user",
@@ -264,17 +253,6 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "Drop the ssh/web-shell PTY to this non-root account (runuser)",
-        },
-        Setting {
-            key: "sshd-overlay",
-            aliases: &[],
-            store: "sshd-overlay",
-            kind: Kind::Bool,
-            default: "off",
-            scope: ScopeKind::GlobalOnly,
-            env: None,
-            daemon: true,
-            help: "Add L3 overlay addresses to sshd ListenAddress for L3 mounts",
         },
         Setting {
             key: "tun-addr",
@@ -359,7 +337,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: Some("TUNLION_AUTO_PROXY"),
             daemon: true,
-            help: "When kernel TUN is unavailable, auto-start a SOCKS5 proxy on 127.0.0.1:1080 so native tools reach <peer>.mesh. It requires a username/password (the password is in proxy.token in the config dir, owner-only). Turn off with `tunlion set auto-proxy off`.",
+            help: "When kernel TUN is unavailable, auto-start a SOCKS5 proxy on 127.0.0.1:1080 so native tools reach devices by name. It requires a username/password (the password is in proxy.token in the config dir, owner-only). Turn off with `tunlion set auto-proxy off`.",
         },
         Setting {
             key: "verbosity",
@@ -371,24 +349,6 @@ pub fn registry() -> &'static [Setting] {
             env: Some("TUNLION_LOG"),
             daemon: false,
             help: "Default verbosity level: quiet (errors only), info (progress + results), debug (-v equivalent, route/tunnel), trace (-vv equivalent, ICE/per-frame). CLI flags override.",
-        },
-        // Per-device cap on what the OWNER may grant here from elsewhere
-        // (`tunlion grant <sibling> <cap> --on <this device>`). Local only: it is
-        // read from this file at every use, and no message from any peer, the
-        // owner included, writes it. Default `files`: a stolen owner key can then
-        // grant file transfer and mount, which it could already reach by
-        // enrolling a device of its own, and shell only where this device's own
-        // owner chose `all`.
-        Setting {
-            key: filament_cap::fleet_grants::OwnerGrantPolicy::SETTING,
-            aliases: &["owner-grants"],
-            store: filament_peerloop::recv::store::OWNER_GRANT_POLICY_STORE_KEY,
-            kind: Kind::Enum(filament_cap::fleet_grants::OwnerGrantPolicy::VALUES),
-            default: "files",
-            scope: ScopeKind::GlobalOnly,
-            env: None,
-            daemon: true,
-            help: "What your owner device may grant on THIS device with `tunlion grant ... --on`: off (nothing; your other devices can only send files to the inbox), files (transfer and mount, the default), all (also shell). Set here only; never changed over the network.",
         },
         // Local discovery (docs/protocol/local-discovery.md). `lan` is a
         // member of the transport set the carriers design names; `auto` is
@@ -428,17 +388,6 @@ pub fn registry() -> &'static [Setting] {
             env: Some("TUNLION_GATE_SETTLE_MS"),
             daemon: false,
             help: "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",
-        },
-        Setting {
-            key: "ssh.cert_ttl",
-            aliases: &[],
-            store: "ssh_cert_ttl",
-            kind: Kind::Str,
-            default: "1h",
-            scope: ScopeKind::GlobalOnly,
-            env: Some("TUNLION_SSH_CERT_TTL"),
-            daemon: false,
-            help: "SSH certificate lifetime for `shell --ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
         },
     ];
     R
@@ -522,7 +471,7 @@ fn global_put(store: &str, value: &str) -> Result<()> {
     // not have it: this used a FIXED temp name (`config.tmp`, no pid) and never
     // fsynced, where SecretFile::write_raw suffixes the pid, fsyncs the file and
     // then the parent directory. The fixed name is what made
-    // `ssh_cert_ttl_resolves_then_clamps` fail on Windows and only on Windows,
+    // the (since removed) ssh.cert_ttl test fail on Windows and only on Windows,
     // at its SECOND `set` -- the first rename has no destination to replace, the
     // second does, and on Windows a rename onto an existing path fails outright
     // if anything still holds a handle to it (#349). Same write, one
@@ -718,21 +667,6 @@ pub(crate) fn get_str_at(root: &Path, key: &str, peer: Option<&str>) -> Option<S
     }
 }
 
-/// Devices that have a per-peer override of `key` set to a truthy/eq value.
-/// For Bool keys, `want` is "on"; used to fold per-peer shell into shell-only.
-pub fn peers_with(key: &str, want: &str) -> Vec<String> {
-    let Some(s) = find(key) else { return Vec::new() };
-    let mut out = Vec::new();
-    for (dev, kv) in peer_load() {
-        if let Some(v) = kv.get(s.store).and_then(|v| v.as_str()) {
-            if v == want {
-                out.push(dev);
-            }
-        }
-    }
-    out.sort();
-    out
-}
 
 fn truthy(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")
@@ -829,7 +763,7 @@ pub(crate) fn validate_transports(raw: &str) -> Result<String> {
 
 /// The text settings whose readers only understand one shape. Each check is
 /// the reader's own grammar, so `set` refuses what the reader would silently
-/// replace with its default (or, for ssh.cert_ttl, refuse at signing time).
+/// replace with its default.
 fn check_text(key: &str, raw: &str) -> Result<()> {
     match key {
         "server" if !(raw.starts_with("http://") || raw.starts_with("https://")) => {
@@ -837,10 +771,6 @@ fn check_text(key: &str, raw: &str) -> Result<()> {
         }
         "warm-max" | "gate.settle_ms" if !raw.parse::<u64>().is_ok_and(|n| n > 0) => {
             bail!("'{key}' expects a whole number above 0")
-        }
-        "ssh.cert_ttl" => {
-            filament_peerloop::ssh_ca::parse_ttl_secs(raw)
-                .map_err(|_| anyhow::anyhow!("'ssh.cert_ttl' expects seconds or a duration like 30m, 1h, 1d"))?;
         }
         // The words ui.rs reads; anything else silently meant `info`.
         "verbosity" if !VERBOSITY_WORDS.contains(&raw.to_ascii_lowercase().as_str()) => {
@@ -1635,28 +1565,6 @@ mod tests {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
-    #[test]
-    fn fleet_owner_grants_is_a_local_enum_that_the_store_reads_from_the_same_line() {
-        let s = find("fleet.owner_grants").expect("registered");
-        assert!(find("owner-grants").is_some_and(|a| a.key == s.key));
-        assert!(s.scope == ScopeKind::GlobalOnly, "one value per device, never per peer");
-        assert!(s.env.is_none(), "no ambient override");
-        assert_eq!(s.default, filament_cap::fleet_grants::OwnerGrantPolicy::default().as_str());
-        assert_eq!(s.store, filament_peerloop::recv::store::OWNER_GRANT_POLICY_STORE_KEY);
-        assert!(canonicalize(s, "ALL").is_ok_and(|v| v == "all"));
-        assert!(canonicalize(s, "shell").is_err());
-        with_tmp_cfg(|| {
-            let store = crate::devices_store::store();
-            assert_eq!(store.owner_grant_policy().as_str(), "files");
-            for v in ["off", "all", "files"] {
-                set("fleet.owner_grants", v, None).unwrap();
-                assert_eq!(store.owner_grant_policy().as_str(), v, "the store reads what set wrote");
-            }
-            set("fleet.owner_grants", "all", None).unwrap();
-            unset("fleet.owner_grants", None).unwrap();
-            assert_eq!(store.owner_grant_policy().as_str(), "files");
-        });
-    }
 
     #[test]
     fn find_resolves_aliases_and_did_you_mean() {
@@ -1684,9 +1592,9 @@ mod tests {
     #[test]
     fn repeated_set_is_visible_to_the_next_read() {
         with_tmp_cfg(|| {
-            let s = find("ssh.cert_ttl").expect("registered");
-            for want in ["30m", "2h", "45m", "1h", "90m"] {
-                set("ssh.cert_ttl", want, None).unwrap();
+            let s = find("gate.settle_ms").expect("registered");
+            for want in ["1500", "2500", "1800", "2000", "900"] {
+                set("gate.settle_ms", want, None).unwrap();
                 let (got, _) = resolve(s, None);
                 assert_eq!(
                     got, want,
@@ -1694,24 +1602,6 @@ mod tests {
                      wrote {want}, read back {got}"
                 );
             }
-        });
-    }
-
-    #[test]
-    fn ssh_cert_ttl_resolves_then_clamps() {
-        // Registry level: the key exists with a 1h default; the clamp lives
-        // in ssh_ca::parse_ttl_secs (unit-covered there). This pins the
-        // handoff: what resolve() yields must parse, and 48h must clamp.
-        with_tmp_cfg(|| {
-            let s = find("ssh.cert_ttl").expect("registered");
-            assert_eq!(resolve(s, None).0, "1h");
-            set("ssh.cert_ttl", "48h", None).unwrap();
-            let (raw, _) = resolve(s, None);
-            assert_eq!(raw, "48h");
-            assert_eq!(crate::ssh_ca::parse_ttl_secs(&raw).unwrap(), 86_400);
-            set("ssh.cert_ttl", "30m", None).unwrap();
-            let (raw, _) = resolve(s, None);
-            assert_eq!(crate::ssh_ca::parse_ttl_secs(&raw).unwrap(), 1800);
         });
     }
 
@@ -1725,12 +1615,12 @@ mod tests {
     #[test]
     fn precedence_env_over_peer_over_global_over_default() {
         with_tmp_cfg(|| {
-            let s = find("shell").unwrap();
+            let s = find("auto-extract").unwrap();
             // default
             assert!(matches!(resolve(s, None).1, Origin::Default));
             assert_eq!(resolve(s, None).0, "off");
             // global wins over default
-            global_put("shell", "on").unwrap();
+            global_put("auto-extract", "on").unwrap();
             assert!(matches!(resolve(s, None).1, Origin::Global));
             assert_eq!(resolve(s, None).0, "on");
         });
@@ -1747,7 +1637,6 @@ mod tests {
             assert!(get_bool("auto-extract", Some("laptop")));
             assert!(!get_bool("auto-extract", Some("phone"))); // falls to global off
             assert!(!get_bool("auto-extract", None));
-            assert_eq!(peers_with("auto-extract", "on"), vec!["laptop".to_string()]);
         });
     }
 

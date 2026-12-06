@@ -21,6 +21,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="$CLI_DIR/target/release/tunlion"
 PORT="${TUNLION_TEST_PORT:-8098}"          # 8098 ONLY (task constraint)
 SERVER="http://127.0.0.1:$PORT"
@@ -82,6 +84,9 @@ pair() {
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" join --invite-file "$WORK/inv.txt" \
       --name boxb --no-interactive >"$WORK/pair-b.log" 2>&1
   kill "$PAIR_DAEMON" 2>/dev/null; sleep 2
+  # boxa sends to boxb's daemon on an owner grant of files in boxb's store.
+  access_allow "$DB" "$DA" files >"$WORK/pair-grant.log" 2>&1 \
+    || { echo "files grant on boxb failed"; cat "$WORK/pair-grant.log"; return 1; }
 }
 say "setup: pairing A<->B (bounded invitation + join)"
 pair

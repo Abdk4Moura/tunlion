@@ -68,5 +68,3 @@ pub fn l3_blocker() -> Option<String> {
     Some(NO_KERNEL_TUN.to_string())
 }
 
-/// /etc/hosts is read-only for apps; `.mesh` names go through the SOCKS proxy.
-pub fn ensure_hosts_writable() {}

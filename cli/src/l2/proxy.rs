@@ -77,7 +77,7 @@ pub(crate) fn proxy_usage_lines(bind: &str, port: u16) -> Vec<String> {
             tok.display()
         ),
         format!(
-            "  e.g.  curl -x \"socks5h://{PROXY_USER}:$(cat '{}')@{bind}:{port}\" http://<peer>.mesh:8080/",
+            "  e.g.  curl -x \"socks5h://{PROXY_USER}:$(cat '{}')@{bind}:{port}\" http://<device>:8080/",
             tok.display()
         ),
     ]
@@ -97,9 +97,9 @@ fn bind_is_loopback(bind: &str) -> bool {
 
 /// `tunlion proxy`: a local SOCKS5 proxy that reaches mesh peers by name with NO
 /// TUN and NO privilege (Tailscale's userspace-networking model). A SOCKS5 CONNECT
-/// to `<peer>.mesh:<port>` opens an L2 stream to that peer's `localhost:<port>` over
+/// to `<device>:<port>` (or `<device>.<mesh name>:<port>`) opens an L2 stream to that peer's `localhost:<port>` over
 /// tunlion (warm via a local daemon, else a self-healing cold link); any other
-/// host is dialed directly, so the proxy is a drop-in that only diverts `.mesh`.
+/// host is dialed directly, so the proxy is a drop-in that only diverts devices.
 /// Pure userspace: no CAP_NET_ADMIN, no sudo, works in containers.
 ///
 /// When `--http-port` is set, also runs an HTTP CONNECT proxy + PAC file endpoint
@@ -182,8 +182,8 @@ pub async fn proxy_serve(
     token: Arc<str>,
 ) -> Result<()> {
     crate::ui::say(&format!(
-        "  point apps here; {}.mesh rides the mesh, everything else connects directly",
-        "<peer>"
+        "  point apps here; {} rides the mesh, everything else connects directly",
+        crate::l3::device_host("<device>", crate::l3::mesh_name().as_deref())
     ));
     for line in proxy_usage_lines(bind, port) {
         crate::ui::say(&line);
@@ -192,7 +192,7 @@ pub async fn proxy_serve(
     if !crate::ctl::daemon_present().await {
         crate::ui::say(&crate::ui::paint(
             crate::ui::Tone::Dim,
-            "  note: no local daemon; each .mesh connection brings up its own link. `tunlion up` makes them instant.",
+            "  note: no local daemon; each device connection brings up its own link. `tunlion up` makes them instant.",
         ));
     }
     // Per-peer self-healing cold links, started lazily on first use of a peer (only
@@ -220,7 +220,7 @@ pub async fn proxy_serve(
             "  PAC file: http://127.0.0.1:{http_port}/proxy.pac (browsers ask for the same user/password)"
         ));
         crate::ui::say(&format!(
-            "  e.g.  curl -x \"http://{PROXY_USER}:$(cat '{}')@127.0.0.1:{http_port}\" https://<peer>.mesh",
+            "  e.g.  curl -x \"http://{PROXY_USER}:$(cat '{}')@127.0.0.1:{http_port}\" https://<device>",
             proxy_token_path().display()
         ));
         let cold_http = cold.clone();
@@ -311,7 +311,7 @@ async fn socks_authenticate<S: AsyncRead + AsyncWrite + Unpin>(sock: &mut S, tok
 }
 
 /// Handle one SOCKS5 client: username/password handshake, parse the CONNECT
-/// target, then route `<peer>.mesh:<port>` over tunlion (warm-first, cold
+/// target, then route `<device>:<port>` over tunlion (warm-first, cold
 /// fallback) or dial any other host directly. Errors here only affect this one
 /// connection.
 async fn handle_socks(
@@ -360,14 +360,23 @@ async fn handle_socks(
         return Ok(());
     }
 
-    match host.strip_suffix(".mesh") {
+    match mesh_peer_for(&host).await {
         Some(peer) => {
-            serve_mesh_connect(sock, ProxyProto::Socks, peer, dport, server, relay, cold).await
+            serve_mesh_connect(sock, ProxyProto::Socks, &peer, dport, server, relay, cold).await
         }
         None => {
-            // Not a mesh name: behave like a plain SOCKS5 proxy (dial directly), so
-            // the user can set tunlion as their one proxy and only .mesh is diverted.
-            match TcpStream::connect((host.as_str(), dport)).await {
+            // Not a device name: behave like a plain SOCKS5 proxy (dial directly),
+            // so the user can set tunlion as their one proxy and only devices are
+            // diverted. A name that resolves to nothing is "host unreachable".
+            let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host((host.as_str(), dport)).await {
+                Ok(a) => a.collect(),
+                Err(_) => Vec::new(),
+            };
+            if addrs.is_empty() {
+                socks_reply(&mut sock, 0x04).await?;
+                return Ok(());
+            }
+            match TcpStream::connect(&addrs[..]).await {
                 Ok(mut up) => {
                     let _ = up.set_nodelay(true);
                     socks_reply(&mut sock, 0x00).await?;
@@ -441,12 +450,12 @@ async fn handle_http(
             (host_port.to_string(), 80)
         };
 
-        match host.strip_suffix(".mesh") {
+        match mesh_peer_for(&host).await {
             Some(peer) => {
-                serve_mesh_connect(sock, ProxyProto::Http, peer, dport, server, relay, cold).await
+                serve_mesh_connect(sock, ProxyProto::Http, &peer, dport, server, relay, cold).await
             }
             None => {
-                // Not a mesh name: dial directly.
+                // Not a device name: dial directly.
                 match TcpStream::connect((host.as_str(), dport)).await {
                     Ok(mut up) => {
                         let _ = up.set_nodelay(true);
@@ -467,9 +476,15 @@ async fn handle_http(
         // Serve PAC file for browser/OS proxy config. The PAC itself holds no
         // secret. Browsers cannot authenticate to SOCKS5, so the HTTP CONNECT
         // proxy (which they can, via the Basic prompt) comes first.
+        // Bare names and `<device>.<mesh name>` go to the proxy, which dials
+        // anything that is not a device directly.
+        let mesh_clause: String = crate::l3::mesh_names()
+            .iter()
+            .map(|m| format!(" || dnsDomainIs(host, \".{m}\")"))
+            .collect();
         let pac = format!(
             r#"function FindProxyForURL(url, host) {{
-    if (dnsDomainIs(host, ".mesh") || shExpMatch(host, "*.mesh")) {{
+    if (isPlainHostName(host){mesh_clause}) {{
         return "PROXY 127.0.0.1:{http_port}; SOCKS5 127.0.0.1:{socks_port}; DIRECT";
     }}
     return "DIRECT";
@@ -525,7 +540,7 @@ fn http_proxy_auth_ok(request: &str, token: &str) -> bool {
     false
 }
 
-/// How long the daemon lets one overlay dial (the proxy's `.mesh` fallback to an
+/// How long the daemon lets one overlay dial (the proxy's device fallback to an
 /// `expose`d port) run before it answers "timed out". A port the peer did not
 /// expose can swallow the SYN, and the dial used to have no bound at all.
 pub(crate) const OVERLAY_DIAL_BOUND: Duration = Duration::from_secs(3);
@@ -551,7 +566,7 @@ pub(crate) fn overlay_settle_window(handshake: Duration) -> Duration {
     (handshake * 2 + Duration::from_millis(150)).clamp(Duration::from_millis(250), OVERLAY_SETTLE_MAX)
 }
 
-/// The budget for the WARM half of a proxy `.mesh` CONNECT: the daemon's L2 open
+/// The budget for the WARM half of a proxy device CONNECT: the daemon's L2 open
 /// plus its overlay dial must have answered by then: the dial's own bound, its
 /// settle wait, and a second for the open. Override with TUNLION_PROXY_WARM_MS.
 fn proxy_warm_budget() -> Duration {
@@ -577,7 +592,7 @@ pub(crate) fn cold_link_bound() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// Why a proxy `.mesh` CONNECT was not carried, as the client is told it.
+/// Why a proxy device CONNECT was not carried, as the client is told it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MeshFail {
     /// Something else went wrong (SOCKS 0x01).
@@ -623,7 +638,7 @@ pub(crate) fn mesh_fail_for_refusal(reason: &str) -> MeshFail {
     }
 }
 
-/// Decide the reply for a `.mesh` CONNECT that neither warm path carried.
+/// Decide the reply for a device CONNECT that neither warm path carried.
 /// `l2` is the peer's refusal of the loopback open (None: no warm link to ask
 /// through, so nothing was learned). `l3` is the daemon's answer to the overlay
 /// dial (None: there was no daemon to ask). `None` means "nothing definitive,
@@ -663,7 +678,46 @@ fn access_member_for(peer: &str) -> Option<[u8; 32]> {
     member_by_key_name(&members, peer)
 }
 
-/// True when `peer` names a paired device, by name or by the `.mesh` spelling
+/// The device label a proxied host names, when it is one: `<label>.<mesh>`,
+/// or a bare label. Pure. Whether a bare label is a device, and not a real
+/// host, is the caller's question.
+pub(crate) fn device_label(host: &str, meshes: &[String]) -> Option<(String, bool)> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(label) = meshes.iter().find_map(|m| host.strip_suffix(&format!(".{m}"))) {
+        return (!label.is_empty() && !label.contains('.')).then(|| (label.to_string(), false));
+    }
+    (!host.is_empty() && !host.contains('.') && host.parse::<std::net::IpAddr>().is_err()).then_some((host, true))
+}
+
+/// Are these the addresses a bare name resolves to, as the system sees it,
+/// only our own (the responder answering for the device), or none at all? A
+/// bare name that resolves anywhere else is a real host and is not diverted.
+pub(crate) fn bare_name_is_ours(resolved: &[std::net::IpAddr]) -> bool {
+    resolved.iter().all(|ip| match ip {
+        std::net::IpAddr::V6(a) => filament_overlay::prefix_contains_v6(a),
+        std::net::IpAddr::V4(a) => filament_overlay::prefix_contains_v4(a),
+    })
+}
+
+/// Which device a proxied host means, or `None` to dial it directly. A
+/// `<label>.<mesh name>` host is always a device name; a bare label is one only
+/// when it names a known device and resolves nowhere outside the overlay.
+async fn mesh_peer_for(host: &str) -> Option<String> {
+    let (label, bare) = device_label(host, &crate::l3::mesh_names())?;
+    if !bare {
+        return Some(label);
+    }
+    if !mesh_peer_known(&label) && access_member_for(&label).is_none() {
+        return None;
+    }
+    let resolved: Vec<std::net::IpAddr> = match tokio::net::lookup_host((label.as_str(), 0)).await {
+        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+        Err(_) => Vec::new(),
+    };
+    bare_name_is_ours(&resolved).then_some(label)
+}
+
+/// True when `peer` names a paired device, by name or by the DNS spelling
 /// of it (lowercase, anything but letters, digits, '-' and '.' as '-').
 fn mesh_peer_known(peer: &str) -> bool {
     let norm = |s: &str| -> String {
@@ -730,7 +784,7 @@ pub(super) fn cold_link_live(rx: &tokio::sync::watch::Receiver<Option<Arc<Mux>>>
     rx.borrow().as_ref().is_some_and(|m| m.transport().is_alive())
 }
 
-/// Route one proxy CONNECT to `<peer>.mesh:<dport>` and answer the client only
+/// Route one proxy CONNECT to `<device>:<dport>` and answer the client only
 /// once the outcome is KNOWN. The proxy used to reply "succeeded" before asking
 /// the peer anything, then hold the client open forever when the peer refused
 /// (an unexposed port) or never answered (an offline peer). Every path below is
@@ -756,7 +810,7 @@ async fn serve_mesh_connect(
     let member = if paired { None } else { access_member_for(&peer) };
     if !paired && member.is_none() {
         crate::ui::debug(&format!(
-            "tunlion: proxy: '{peer}.mesh' is neither a paired device nor a member's device key"
+            "tunlion: proxy: '{peer}' is neither a paired device nor a member's device key"
         ));
         proto.fail(&mut sock, MeshFail::Unreachable).await?;
         return Ok(());
@@ -794,7 +848,7 @@ async fn serve_mesh_connect(
         };
         if let Some(f) = mesh_verdict(l2_refusal.as_deref(), l3.as_deref()) {
             crate::ui::debug(&format!(
-                "tunlion: proxy: {peer}.mesh:{dport} not carried ({f:?}; peer said {:?}, overlay said {:?})",
+                "tunlion: proxy: {peer}:{dport} not carried ({f:?}; peer said {:?}, overlay said {:?})",
                 l2_refusal, l3
             ));
             proto.fail(&mut sock, f).await?;
@@ -834,7 +888,7 @@ async fn serve_mesh_connect(
     match open_stream_verified_reason(&mux, dport, left).await {
         WarmOpen::Opened(sid, first, pipe) => {
             proto.ok(&mut sock).await?;
-            serve_stream(mux, sid, sock, pipe, true, Some(first), None).await;
+            serve_stream(mux, sid, sock, pipe, true, Some(first), None, None).await;
         }
         WarmOpen::Refused(reason) => proto.fail(&mut sock, mesh_fail_for_refusal(&reason)).await?,
         // No answer at all on a link we held: a zombie to a peer that is gone
@@ -880,7 +934,7 @@ pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Se
             WarmOpen::Opened(sid, first, rx_pipe) => {
                 activity.reachable();
                 activity.answered();
-                serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None).await;
+                serve_stream(mux.clone(), sid, sock, rx_pipe, true, Some(first), None, None).await;
                 // The acceptor's `l2-close{err}` landed in `close_err` before the
                 // pipe was dropped (on_close orders it that way deliberately), so
                 // by the time serve_stream returns the reason is already there if
@@ -1011,6 +1065,24 @@ pub(super) async fn manage_cold_link(
             if tx.is_closed() {
                 return;
             }
+            // The peer cut this device (frozen, removed): final, like exec.
+            // A forward stops with the refusal; nothing reconnects to a peer
+            // that will refuse every link.
+            if let Some(v) = mux.link_revoked() {
+                let reason = v["reason"].as_str().unwrap_or("device revoked").to_string();
+                let _ = tx.send(None);
+                match &fwd {
+                    #[cfg(feature = "forward-server")]
+                    Some((a, _)) => {
+                        a.handle().denied_by_policy(&reason);
+                        return;
+                    }
+                    _ => {
+                        crate::ui::critical(&format!("tunlion: {peer} refused this device: {reason}"));
+                        return;
+                    }
+                }
+            }
             if !mux.transport().is_alive() {
                 match &fwd {
                     #[cfg(feature = "forward-server")]
@@ -1029,6 +1101,30 @@ mod proxy_auth_tests {
     use super::*;
 
     const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn proxied_hosts_that_name_devices() {
+        use super::{bare_name_is_ours, device_label};
+        assert_eq!(device_label("dovm.home", &["home".to_string()]), Some(("dovm".into(), false)));
+        assert_eq!(device_label("DOVM.Home.", &["home".to_string()]), Some(("dovm".into(), false)));
+        assert_eq!(device_label("dovm", &["home".to_string()]), Some(("dovm".into(), true)));
+        assert_eq!(device_label("dovm", &[]), Some(("dovm".into(), true)));
+        // Other suffixes, the retired fixed suffix, and addresses are not devices.
+        assert_eq!(device_label("dovm.mesh", &["home".to_string()]), None);
+        assert_eq!(device_label("example.com", &["home".to_string()]), None);
+        assert_eq!(device_label("a.dovm.home", &["home".to_string()]), None);
+        assert_eq!(device_label("10.0.0.1", &[]), None);
+        assert_eq!(device_label(".home", &["home".to_string()]), None);
+        // A bare name is ours only when it resolves to nothing, or to overlay
+        // addresses alone (the responder answering for the device).
+        let overlay: std::net::IpAddr = "fdf1:1af7:c30d:1::5".parse().unwrap();
+        let v4: std::net::IpAddr = "198.19.2.3".parse().unwrap();
+        let lan: std::net::IpAddr = "192.168.1.20".parse().unwrap();
+        assert!(bare_name_is_ours(&[]));
+        assert!(bare_name_is_ours(&[overlay, v4]));
+        assert!(!bare_name_is_ours(&[overlay, lan]));
+        assert!(!bare_name_is_ours(&["198.20.0.1".parse().unwrap()]));
+    }
 
     async fn run_handshake(client_bytes: Vec<u8>) -> (Result<()>, Vec<u8>) {
         let (mut client, mut server) = tokio::io::duplex(1024);

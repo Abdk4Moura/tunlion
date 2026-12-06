@@ -1,4 +1,11 @@
-//! Managed-key / ephemeral-cert SSH bootstrap, transport proxy launch, and sshd health probes.
+//! `tunlion shell --ssh`, mount and backup over ssh: host-key bootstrap,
+//! transport proxy launch, and sshd health probes.
+//!
+//! tunlion never writes to the device's ssh setup (no authorized_keys line, no
+//! sshd_config edit, no CA trust). ssh authenticates with the user's own keys,
+//! agent and ~/.ssh/config, so a key must already be authorized on the device.
+//! The bootstrap only fetches the device's host keys over the authenticated
+//! tunlion channel and pins them in tunlion's own known_hosts.
 
 use super::{bring_up_to_known, recv_selected_event};
 use crate::net::{self, Ev};
@@ -7,17 +14,17 @@ use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Seamless-shell bootstrap (initiator): over the already-authenticated tunlion
-/// channel, hand the acceptor our managed pubkey and fetch its host keys, so a
-/// user with ZERO ssh setup gets a no-prompt shell. The exchange is pure control
-/// JSON over the transport `bring_up_to_known` returns (no mux needed).
+/// ssh bootstrap (initiator): over the already-authenticated tunlion channel,
+/// fetch the acceptor's host keys, login account and sshd status. The exchange
+/// is pure control JSON over the transport `bring_up_to_known` returns (no mux
+/// needed). Nothing is installed on the acceptor.
 ///
-/// Returns `Ok(hostkeys)` on grant (the acceptor installed our key); the caller
-/// pins the host keys and spawns ssh. Returns `Err` if the acceptor DENIES (the
+/// Returns `Ok(hostkeys)` on grant; the caller pins the host keys and spawns
+/// ssh. Returns `Err` if the acceptor DENIES (the
 /// device lacks the `shell` cap) or times out, in which case the caller MUST NOT
 /// fall through to a key-less ssh attempt (that would be a muddy auth failure
 /// instead of a clear "zero shell" denial).
-/// Result of installing our managed key on a peer (warm or cold path). `sshd` is
+/// Result of the bootstrap (warm or cold path). `sshd` is
 /// the peer's report of whether an sshd is listening on the port `tunlion shell --ssh`
 /// will dial: `Some(true)` reachable, `Some(false)` nothing there (so ssh would
 /// fail blindly - caller bails with a clear message), `None` when the peer is an
@@ -33,19 +40,7 @@ async fn shell_bootstrap(
     peer: &str,
     relay: bool,
     ssh_port: u16,
-    cert_only: bool,
 ) -> Result<BootstrapInfo> {
-    // Managed keypair lives under the tunlion config dir, NEVER ~/.ssh. In
-    // cert mode it is NOT generated and NOT offered: `shell --ssh` now
-    // authenticates with an ephemeral certificate, so this exchange exists
-    // only to learn the peer's host keys and sshd status (the acceptor
-    // skips its authorized_keys write on the same flag).
-    let pubkey = if cert_only {
-        String::new()
-    } else {
-        crate::sshkeys::ensure_managed_key()?
-    };
-
     // Bound the connect so an unreachable peer fails with a clear, actionable
     // message instead of looping forever (the heartbeat inside reports progress
     // meanwhile). Override with TUNLION_SSH_CONNECT_SECS.
@@ -88,12 +83,11 @@ async fn shell_bootstrap(
     // mux), so the link being usable IS the end of this span. Record `up`; the
     // ssh data link is a SEPARATE netcat span instrumented in its own right.
     diag.up("tunnel", "datachannel-or-direct");
+    let link_fps = guard.proof_fps(&t).await;
     t.send_control(&json!({
         "type": "shell-bootstrap",
         "v": 1,
-        "pubkey": pubkey,
-        "ssh_port": ssh_port,
-        "cert": cert_only
+        "ssh_port": ssh_port
     }))
     .await?;
 
@@ -112,7 +106,7 @@ async fn shell_bootstrap(
         if remaining.is_zero() {
             break Err(anyhow!(
                 "shell bootstrap timed out with no answer from '{peer}'. If it is running \
-                 `tunlion up`, the shell acceptor may be off there (`tunlion up --shell`)."
+                 `tunlion up`, this device may hold no shell grant there."
             ));
         }
         match tokio::time::timeout(remaining, recv_selected_event(&mut rx, t.source_id())).await {
@@ -122,7 +116,7 @@ async fn shell_bootstrap(
                 // so our binding is upgraded to Proven; otherwise the acceptor
                 // refuses the bootstrap on Inferred ("identity not proven").
                 Some("identity-nonce-challenge") => {
-                    crate::respond_to_identity_challenge(&identity, &t, &v).await;
+                    crate::respond_to_identity_challenge(&identity, &t, &v, link_fps.clone()).await;
                     continue;
                 }
                 // The acceptor SAYS why it refused, in an l2-close `err`. This
@@ -148,7 +142,7 @@ async fn shell_bootstrap(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    // The acceptor reports the account it installed our key into,
+                    // The acceptor reports the account it serves as,
                     // authoritative for the ssh login (see ssh_cmd).
                     let user = v["user"].as_str().map(String::from);
                     // Older acceptors omit `sshd` -> None (unknown, proceed).
@@ -175,12 +169,8 @@ async fn shell_bootstrap(
                     // Same trap as the non-ssh path: a grant cannot widen an
                     // enrolment ceiling, so do not prescribe one when the
                     // ceiling is the reason.
-                    // One reason, one remedy. Appending a grant hint to every
-                    // refusal produced "shell serving is off there; run
-                    // `tunlion up --shell` on that device. Run `tunlion grant
-                    // <this-device> shell`" — two instructions, the second
-                    // irrelevant to the stated cause. A reason that already
-                    // carries its own fix gets no second one bolted on.
+                    // One reason, one remedy. A reason that already carries its
+                    // own fix gets no second one bolted on.
                     let fix = if why == crate::capability::CEILING_REASON {
                         format!(
                             " shell is outside this device's invitation ceiling, and a grant cannot widen one. {}",
@@ -194,7 +184,7 @@ async fn shell_bootstrap(
                     } else if why == crate::capability::SHELL_OFF_REASON {
                         String::new()
                     } else {
-                        format!(" Run `tunlion grant <this-device> shell` on '{peer}'.")
+                        format!(" For a shell on '{peer}': {}.", crate::refusal::shell_remedy_command(peer))
                     };
                     break Err(anyhow!("shell refused by '{peer}': {why}.{fix}"));
                 }
@@ -212,8 +202,8 @@ async fn shell_bootstrap(
     verdict
 }
 
-/// Install our managed key on `peer`, WARM-first: ask the local `up` daemon to
-/// run the `shell-bootstrap` over its already-established link (instant, no cold
+/// Bootstrap `peer`, WARM-first: ask the local `up` daemon to run the
+/// `shell-bootstrap` over its already-established link (instant, no cold
 /// establish), and fall back to a fresh `shell_bootstrap` on a miss/deny/timeout,
 /// under `--relay`, or off-unix. This is what closes the last gap that left
 /// `tunlion shell --ssh` slow while `pty` was already warm: the bootstrap was the only
@@ -223,12 +213,10 @@ async fn bootstrap_key(
     peer: &str,
     relay: bool,
     ssh_port: u16,
-    cert_only: bool,
 ) -> Result<BootstrapInfo> {
     #[cfg(unix)]
-    if !relay && !cert_only {
-        let pubkey = crate::sshkeys::ensure_managed_key()?;
-        if let Some(v) = crate::ctl::try_bootstrap(peer, &pubkey, ssh_port).await {
+    if !relay {
+        if let Some(v) = crate::ctl::try_bootstrap(peer, ssh_port).await {
             let hostkeys: Vec<String> = v["hostkeys"]
                 .as_array()
                 .map(|a| {
@@ -249,12 +237,11 @@ async fn bootstrap_key(
             }
         }
     }
-    shell_bootstrap(server, peer, relay, ssh_port, cert_only).await
+    shell_bootstrap(server, peer, relay, ssh_port).await
 }
 
 /// The login account for the ssh destination: TUNLION_SSH_USER wins, else the
-/// account the ACCEPTOR installed our key into (from the bootstrap-ack, or the
-/// cache), else local $USER, else root. The acceptor's report is authoritative
+/// account the ACCEPTOR serves as (from the bootstrap-ack, or the cache), else local $USER, else root. The acceptor's report is authoritative
 /// over a local $USER guess, which is usually wrong cross-machine (agboola@laptop
 /// vs root@server, the "Permission denied (publickey)" mismatch).
 fn resolve_login(remote_user: Option<String>) -> String {
@@ -265,19 +252,11 @@ fn resolve_login(remote_user: Option<String>) -> String {
         .unwrap_or_else(|| "root".into())
 }
 
-/// Spawn the real `ssh`, pointed EXCLUSIVELY at the ephemeral cert identity
-/// (fresh key + B-signed cert) + known_hosts, with a `tunlion netcat`
-/// ProxyCommand. Returns ssh's exit code. The cert is acquired FIRST over a
-/// fresh L2 link and the flow fails CLOSED without it (clear error, never a
-/// managed-key fallback: silently downgrading would make the CA decorative).
-/// The destination is always `<login>@tunlion-<peer>`.
-/// Run the ssh session, preferring the resilient L3 overlay. Both paths use
-/// the SAME cert identity; L3 just connects to the stable overlay address
-/// directly (no ProxyCommand), so the session survives a link repair.
+/// Run the user's own `ssh` (their keys, agent and ~/.ssh/config) against the
+/// peer, preferring the resilient L3 overlay: L3 connects to the stable overlay
+/// address directly (no ProxyCommand), so the session survives a link repair.
 /// Falls back to the L2 tunnel when L3 isn't viable or its connect fails (255).
-/// The ephemeral tmpdir dies with the flow: explicit cleanup is belt, Drop
-/// is suspenders, and a signal watchdog covers SIGINT/SIGTERM (process::exit
-/// and signals both skip Drop).
+/// The destination on L2 is always `<login>@tunlion-<peer>`.
 async fn run_ssh(
     server: &str,
     peer: &str,
@@ -287,27 +266,7 @@ async fn run_ssh(
     rport: u16,
     extra: &[String],
     revive: bool,
-) -> Result<i32> {
-    // Cert identity first: fresh ephemeral key, B-signed cert over an L2
-    // link. Fail closed (no managed-key fallback) when keygen, link, or
-    // signing fails -- the error names the cause.
-    let eph = crate::ssh_ca::EphemeralKey::generate()
-        .await
-        .map_err(|e| anyhow::anyhow!("ssh cert setup failed (no key fallback): {e}"))?;
-    // Aborted on the normal path below (Drop + explicit cleanup already
-    // covered everything else); left running only while ssh owns the session.
-    let sigwatch = crate::ssh_ca::spawn_cleanup_on_signal(eph.dir().to_path_buf());
-    // Abort the watchdog on early exits too (Drop already covers the dir;
-    // leaving the task running would only matter in a long-lived caller).
-    let ident = match crate::ssh_ca::acquire_ssh_cert(server, peer, relay, &eph).await {
-        Ok(id) => id,
-        Err(e) => {
-            sigwatch.abort();
-            return Err(anyhow::anyhow!(
-                "ssh cert issuance failed (no key fallback): {e}"
-            ));
-        }
-    };
+) -> Result<SshOutcome> {
     #[cfg(not(target_os = "linux"))]
     let _ = revive;
     #[cfg(target_os = "linux")]
@@ -319,10 +278,9 @@ async fn run_ssh(
                 crate::ui::debug(&format!(
                     "ssh over the L3 overlay ({mesh_host}) - survives link repairs"
                 ));
-                let code = spawn_ssh_direct(login, &mesh_host, extra, &ident)?;
-                if code != 255 {
-                    sigwatch.abort();
-                    return Ok(code);
+                let outcome = spawn_ssh_direct(login, &mesh_host, extra)?;
+                if outcome.code != 255 {
+                    return Ok(outcome);
                 }
                 crate::ui::say("tunlion: L3 ssh failed, falling back to the tunnel");
             } else if revive {
@@ -342,55 +300,96 @@ async fn run_ssh(
             // revive wait twice - go straight to the L2 tunnel below.
         }
     }
-    let code = spawn_ssh(server, peer, relay, host, login, rport, extra, &ident)?;
-    sigwatch.abort();
-    if code == 255 {
-        // 255 is ssh's own failure (connect or auth), never the remote command's.
-        // Without password fallback the commonest cause is now a crisp
-        // "Permission denied (publickey)", so say what it means and what to do.
-        crate::ui::say(&format!(
-            "tunlion: ssh to '{peer}' was refused before a session started. If ssh said \
-             \"Permission denied (publickey)\", that device's sshd does not trust \
-             tunlion's certificates for this user yet: restart `tunlion up` there \
-             (it installs the trust for its own user, no root needed), or drop \
-             --ssh to use the built-in shell, which needs no sshd at all."
-        ));
-    }
-    Ok(code)
+    spawn_ssh(server, peer, relay, host, login, rport, extra)
 }
 
-/// ssh directly to a stable overlay host (no ProxyCommand), reusing the managed
-/// key + known_hosts the L2 path uses. The overlay address is cryptographically
+/// What a refused ssh login means now that tunlion installs no keys: one
+/// sentence, naming the shells that need no ssh setup at all. Printed only
+/// when ssh itself said the login was refused (see [`auth_refused_in`]), never
+/// for a tunnel refusal or a changed host key.
+pub(crate) fn own_key_refusal(peer: &str) -> String {
+    format!(
+        "tunlion: '{peer}' refused the ssh login. No ssh keys are installed and sshd is never \
+         changed on devices, so ssh needs your own key authorized there; for a shell that needs \
+         no ssh setup use `tunlion shell {peer}` or the browser shell."
+    )
+}
+
+/// Options on every ssh tunlion launches (`shell --ssh`, mount, backup): never
+/// prompt for a password. A key the device does not accept fails once, with
+/// ssh's own "Permission denied", instead of asking for a password.
+pub(crate) const NO_PROMPT_SSH_OPTS: [&str; 3] = [
+    "BatchMode=yes",
+    "PasswordAuthentication=no",
+    "PreferredAuthentications=publickey",
+];
+
+/// How a launched ssh (or sshfs/rsync over ssh) ended: its exit code, and
+/// whether ssh reported that the server refused the login.
+pub(crate) struct SshOutcome {
+    pub code: i32,
+    pub auth_refused: bool,
+}
+
+/// Whether ssh's stderr says the server refused authentication. Only the
+/// authentication refusal counts: a refused tunnel, a closed connection or a
+/// changed host key read differently and must not be blamed on the key.
+pub(crate) fn auth_refused_in(stderr: &str) -> bool {
+    stderr.contains("Permission denied (") || stderr.contains("Too many authentication failures")
+}
+
+/// Run `cmd`, passing its stderr through to ours as it arrives, and report
+/// whether ssh said the login was refused. stdin/stdout stay as they are, so
+/// an interactive session is unaffected.
+pub(crate) fn status_watching_auth(cmd: &mut std::process::Command) -> Result<SshOutcome> {
+    use std::io::{Read, Write};
+    cmd.stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut err = child.stderr.take();
+    let watcher = std::thread::spawn(move || {
+        let mut refused = false;
+        let Some(err) = err.as_mut() else { return refused };
+        let mut buf = [0u8; 4096];
+        let mut tail: Vec<u8> = Vec::new();
+        loop {
+            match err.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = std::io::stderr().lock();
+                    let _ = out.write_all(&buf[..n]);
+                    let _ = out.flush();
+                    tail.extend_from_slice(&buf[..n]);
+                    refused = refused || auth_refused_in(&String::from_utf8_lossy(&tail));
+                    // Keep a short tail so a message split across reads still matches.
+                    if tail.len() > 512 {
+                        tail.drain(..tail.len() - 256);
+                    }
+                }
+            }
+        }
+        refused
+    });
+    let status = child.wait()?;
+    let auth_refused = watcher.join().unwrap_or(false);
+    Ok(SshOutcome { code: status.code().unwrap_or(1), auth_refused })
+}
+
+/// ssh directly to a stable overlay host (no ProxyCommand), with the user's own
+/// keys and the pinned known_hosts the L2 path uses. The overlay address is cryptographically
 /// bound to the peer, so accept-new pins the host key on first use.
 #[cfg(target_os = "linux")]
 fn spawn_ssh_direct(
     login: &str,
     mesh_host: &str,
     extra: &[String],
-    ident: &crate::ssh_ca::CertIdentity,
-) -> Result<i32> {
+) -> Result<SshOutcome> {
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{mesh_host}");
     let mut cmd = crate::platform::command("ssh");
+    for opt in NO_PROMPT_SSH_OPTS {
+        cmd.arg("-o").arg(opt);
+    }
     cmd.arg("-o")
-        .arg(format!("IdentityFile={}", ident.key_path.display()))
-        .arg("-o")
-        .arg(format!("CertificateFile={}", ident.cert_path.display()))
-        .arg("-o")
-        .arg("IdentitiesOnly=yes")
-        // NEVER A PASSWORD. Auth is the certificate this daemon just signed, so
-        // there is no legitimate password path; when the cert is not accepted,
-        // ssh's default is to fall through to a password prompt, which is how
-        // a missing CA trust on the device used to look -- a baffling prompt
-        // nobody could answer. With these, the same failure is an immediate,
-        // explainable "Permission denied (publickey)".
-        .arg("-o")
-        .arg("PreferredAuthentications=publickey")
-        .arg("-o")
-        .arg("PasswordAuthentication=no")
-        .arg("-o")
-        .arg("KbdInteractiveAuthentication=no")
-        .arg("-o")
         .arg(format!("UserKnownHostsFile={}", kh.display()))
         .arg("-o")
         .arg("GlobalKnownHostsFile=/dev/null")
@@ -416,7 +415,7 @@ fn spawn_ssh_direct(
     for a in &extra[split..] {
         cmd.arg(a);
     }
-    Ok(cmd.status()?.code().unwrap_or(1))
+    status_watching_auth(&mut cmd)
 }
 
 fn spawn_ssh(
@@ -427,8 +426,7 @@ fn spawn_ssh(
     login: &str,
     rport: u16,
     extra: &[String],
-    ident: &crate::ssh_ca::CertIdentity,
-) -> Result<i32> {
+) -> Result<SshOutcome> {
     let exe = std::env::current_exe()?;
     let exe = exe.to_string_lossy();
     let mut proxy = format!("{exe} --server {server}");
@@ -440,26 +438,11 @@ fn spawn_ssh(
     let kh = crate::sshkeys::known_hosts_path();
     let dest_token = format!("{login}@{host}");
     let mut cmd = crate::platform::command("ssh");
+    for opt in NO_PROMPT_SSH_OPTS {
+        cmd.arg("-o").arg(opt);
+    }
     cmd.arg("-o")
         .arg(format!("ProxyCommand={proxy}"))
-        .arg("-o")
-        .arg(format!("IdentityFile={}", ident.key_path.display()))
-        .arg("-o")
-        .arg(format!("CertificateFile={}", ident.cert_path.display()))
-        .arg("-o")
-        .arg("IdentitiesOnly=yes")
-        // NEVER A PASSWORD. Auth is the certificate this daemon just signed, so
-        // there is no legitimate password path; when the cert is not accepted,
-        // ssh's default is to fall through to a password prompt, which is how
-        // a missing CA trust on the device used to look -- a baffling prompt
-        // nobody could answer. With these, the same failure is an immediate,
-        // explainable "Permission denied (publickey)".
-        .arg("-o")
-        .arg("PreferredAuthentications=publickey")
-        .arg("-o")
-        .arg("PasswordAuthentication=no")
-        .arg("-o")
-        .arg("KbdInteractiveAuthentication=no")
         .arg("-o")
         .arg(format!("UserKnownHostsFile={}", kh.display()))
         .arg("-o")
@@ -476,7 +459,7 @@ fn spawn_ssh(
         .arg("ServerAliveCountMax=3");
     // Split passthrough args into ssh OPTIONS (leading flags) and the remote
     // COMMAND (from the first non-flag token on). The destination is ALWAYS our
-    // managed token, inserted BETWEEN options and command, or ssh would mistake
+    // `tunlion-<peer>` token, inserted BETWEEN options and command, or ssh would mistake
     // the command (e.g. `hostname`) for the host.
     let mut split = extra.len();
     for (i, a) in extra.iter().enumerate() {
@@ -492,19 +475,13 @@ fn spawn_ssh(
     for a in &extra[split..] {
         cmd.arg(a);
     }
-    Ok(cmd.status()?.code().unwrap_or(1))
+    status_watching_auth(&mut cmd)
 }
 
-/// `tunlion shell --ssh <peer> [args...]`: seamless shell over the trusted channel.
-///
-/// With zero pre-existing ssh setup: bootstrap our managed key + the peer's host
-/// key over the authenticated tunlion channel, pin them, then run ssh pointed
-/// EXCLUSIVELY at tunlion-managed material (-o IdentityFile / IdentitiesOnly /
-/// UserKnownHostsFile) with a `tunlion netcat` ProxyCommand. No prompts, no
-/// ~/.ssh, no key copying. The bootstrap is the deny-by-default gate: if the
-/// peer lacks the `shell` cap we abort HERE, before invoking ssh.
-/// Resolve `<peer>.mesh` (the MagicDNS /etc/hosts entry) to its overlay socket
-/// address. `Some` iff the peer is on the overlay (has a route); the address is the
+/// Resolve a device's name (`<device>.<mesh>`, or the bare name while no mesh
+/// name is set) through the system resolver, which the daemon's responder
+/// answers, to its overlay socket address. Only an overlay address counts: a
+/// bare name a LAN host also answers to is never taken for the device. `Some` iff the peer is on the overlay (has a route); the address is the
 /// crypto-derived, STABLE overlay IP (only the transport swaps under it on a
 /// repair), so it's a valid target to probe/connect across repairs. `None` means
 /// the peer isn't on the mesh at all -> the caller goes straight to the L2 tunnel.
@@ -513,8 +490,11 @@ fn spawn_ssh(
 #[cfg(target_os = "linux")]
 fn l3_mesh_addr(peer: &str, port: u16) -> Option<(String, std::net::SocketAddr)> {
     use std::net::ToSocketAddrs;
-    let name = format!("{}.mesh", crate::l3::sanitize_host(peer));
-    let addr = (name.as_str(), port).to_socket_addrs().ok()?.next()?;
+    let name = crate::l3::device_host(&crate::l3::sanitize_host(peer), crate::l3::mesh_name().as_deref());
+    let addr = (name.as_str(), port).to_socket_addrs().ok()?.find(|a| match a.ip() {
+        std::net::IpAddr::V6(v6) => filament_overlay::prefix_contains_v6(&v6),
+        std::net::IpAddr::V4(v4) => filament_overlay::prefix_contains_v4(&v4),
+    })?;
     Some((name, addr))
 }
 
@@ -541,18 +521,15 @@ async fn revive_l3(peer: &str, rport: u16) {
 /// How long to wait for the overlay to come back after a revive nudge (default 15s;
 /// override with TUNLION_L3_REVIVE_MS). This is a CEILING, not a fixed wait:
 /// Info needed to connect to a peer over SSH (or sshfs/rsync). Returned by
-/// `ensure_peer_bootstrap` after key installation + host key pinning.
+/// `ensure_peer_bootstrap` after host key pinning.
 pub(crate) struct PeerSshInfo {
     pub login: String,
     pub host: String,
     pub rport: u16,
-    pub key_path: std::path::PathBuf,
     pub known_hosts_path: std::path::PathBuf,
     pub took_fast_path: bool,
 }
 
-/// Ensure our managed key is installed on the peer and host keys are pinned.
-/// Returns `PeerSshInfo` with everything needed to spawn sshfs/rsync/ssh.
 // `tunlion-<peer>` is the host alias written into the managed known_hosts /
 // bootstrap pin store and looked up by exactly this spelling.
 const SSH_HOST_ALIAS_PREFIX: &str = "tunlion-";
@@ -573,26 +550,26 @@ pub(crate) async fn ensure_peer_bootstrap(
     peer: &str,
     relay: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let _host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(22);
 
-    // sshfs/rsync still authenticate with the managed key.
-    ensure_peer_bootstrap_port(server, peer, relay, rport, false).await
+    ensure_peer_bootstrap_port(server, peer, relay, rport).await
 }
 
-/// Ensure our managed key is installed on the peer with a specific port.
+/// Pin `peer`'s host keys (bootstrapping over the tunlion channel unless the
+/// cache already has them) and resolve the login. Returns `PeerSshInfo` with
+/// everything needed to spawn sshfs/rsync/ssh. Installs nothing on the peer.
 pub(crate) async fn ensure_peer_bootstrap_port(
     server: &str,
     peer: &str,
     relay: bool,
     rport: u16,
-    cert_only: bool,
 ) -> Result<PeerSshInfo> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
 
     let cached = if crate::sshkeys::host_pinned(&host) {
@@ -604,7 +581,7 @@ pub(crate) async fn ensure_peer_bootstrap_port(
     let (login, took_fast_path) = match cached {
         Some(cached_user) => (resolve_login(cached_user), true),
         None => {
-            let info = bootstrap_key(server, peer, relay, rport, cert_only).await?;
+            let info = bootstrap_key(server, peer, relay, rport).await?;
             ensure_sshd(peer, rport, info.sshd).await;
             crate::sshkeys::pin_host_keys(&host, &info.hostkeys)?;
             crate::sshkeys::bootstrap_cache_put(peer, info.user.as_deref());
@@ -616,15 +593,14 @@ pub(crate) async fn ensure_peer_bootstrap_port(
         login,
         host,
         rport,
-        key_path: crate::sshkeys::managed_key_path(),
         known_hosts_path: crate::sshkeys::known_hosts_path(),
         took_fast_path,
     })
 }
 
 /// Invalidate bootstrap cache and re-bootstrap a peer (for retry after exit 255).
-pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool, cert_only: bool) -> Result<PeerSshInfo> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool) -> Result<PeerSshInfo> {
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
     let host = ssh_host_alias(peer);
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
@@ -632,7 +608,7 @@ pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool, cert
         .unwrap_or(22);
 
     crate::sshkeys::bootstrap_cache_clear(peer);
-    let info = shell_bootstrap(server, peer, relay, rport, cert_only).await?;
+    let info = shell_bootstrap(server, peer, relay, rport).await?;
     ensure_sshd(peer, rport, info.sshd).await;
     crate::sshkeys::pin_host_keys(&host, &info.hostkeys)?;
     crate::sshkeys::bootstrap_cache_put(peer, info.user.as_deref());
@@ -641,24 +617,23 @@ pub(crate) async fn rebootstrap_peer(server: &str, peer: &str, relay: bool, cert
         login: resolve_login(info.user),
         host,
         rport,
-        key_path: crate::sshkeys::managed_key_path(),
         known_hosts_path: crate::sshkeys::known_hosts_path(),
         took_fast_path: false,
     })
 }
 
-/// Build ssh option args for use with sshfs/rsync (identity, known_hosts, etc).
+/// Build ssh option args for use with sshfs/rsync (known_hosts, proxy, etc).
 pub(crate) fn ssh_transport_args(
     info: &PeerSshInfo,
     server: &str,
     peer: &str,
     relay: bool,
 ) -> Vec<String> {
-    let mut args = vec![
-        "-o".into(),
-        format!("IdentityFile={}", info.key_path.display()),
-        "-o".into(),
-        "IdentitiesOnly=yes".into(),
+    let mut args: Vec<String> = NO_PROMPT_SSH_OPTS
+        .iter()
+        .flat_map(|opt| ["-o".to_string(), opt.to_string()])
+        .collect();
+    args.extend([
         "-o".into(),
         format!("UserKnownHostsFile={}", info.known_hosts_path.display()),
         "-o".into(),
@@ -671,7 +646,7 @@ pub(crate) fn ssh_transport_args(
         "ServerAliveInterval=15".into(),
         "-o".into(),
         "ServerAliveCountMax=4".into(),
-    ];
+    ]);
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_string_lossy();
     let mut proxy = format!("{exe} --server {server}");
@@ -684,8 +659,8 @@ pub(crate) fn ssh_transport_args(
     args
 }
 
-/// Build the L3 direct destination for sshfs/rsync (login@peer.mesh). The mesh
-/// overlay (TUN) and its `.mesh` MagicDNS entries are Linux-only, so on other
+/// Build the L3 direct destination for sshfs/rsync (login@<device>.<mesh>). The
+/// kernel overlay path with system name registration is Linux-only, so on other
 /// platforms there is no L3 path: return `None` and let the caller fall back to
 /// the L2 tunnel (same semantics as "peer isn't on the mesh").
 #[cfg(not(target_os = "linux"))]
@@ -693,7 +668,7 @@ pub(crate) fn l3_dest(_info: &PeerSshInfo) -> Option<String> {
     None
 }
 
-/// Build the L3 direct destination for sshfs/rsync (login@peer.mesh).
+/// Build the L3 direct destination for sshfs/rsync (login@<device>.<mesh>).
 #[cfg(target_os = "linux")]
 pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
     let peer = peer_from_ssh_host_alias(&info.host);
@@ -713,18 +688,17 @@ pub(crate) fn l3_dest(info: &PeerSshInfo) -> Option<String> {
 }
 
 pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) -> Result<()> {
-    let peer = peer.strip_suffix(".mesh").unwrap_or(peer);
+    let peer = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
 
-    // CERT MODE: `shell --ssh` authenticates with an ephemeral certificate,
-    // so this bootstrap fetches host keys + sshd status only and installs
-    // NOTHING into the peer's authorized_keys.
+    // The bootstrap fetches host keys + sshd status only and installs NOTHING
+    // on the peer; ssh authenticates with the user's own keys.
     let rport: u16 = std::env::var("TUNLION_SSH_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(22);
-    let info = ensure_peer_bootstrap_port(server, peer, relay, rport, true).await?;
+    let info = ensure_peer_bootstrap_port(server, peer, relay, rport).await?;
 
-    let code = run_ssh(
+    let outcome = run_ssh(
         server,
         peer,
         relay,
@@ -739,11 +713,11 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
     // A cached skip that failed at the ssh layer (connect/auth, exit 255) may mean
     // the device rotated its key/host-key or revoked the cap. Invalidate, run a
     // real bootstrap, and retry ssh ONCE.
-    if code == 255 && info.took_fast_path {
+    if outcome.code == 255 && info.took_fast_path {
         crate::ui::say(&format!("tunlion: re-authenticating with '{peer}'..."));
-        let retry = rebootstrap_peer(server, peer, relay, true).await?;
+        let retry = rebootstrap_peer(server, peer, relay).await?;
         // revive=false: don't pay the L3 revive-wait twice on the same invocation.
-        let code = run_ssh(
+        let outcome = run_ssh(
             server,
             peer,
             relay,
@@ -754,18 +728,24 @@ pub async fn ssh_cmd(server: &str, peer: &str, extra: &[String], relay: bool) ->
             false,
         )
         .await?;
-        ssh_failed_hint(peer, code);
-        std::process::exit(code);
+        ssh_failed_hint(peer, &outcome);
+        std::process::exit(outcome.code);
     }
-    ssh_failed_hint(peer, code);
-    std::process::exit(code);
+    ssh_failed_hint(peer, &outcome);
+    std::process::exit(outcome.code);
 }
 
 /// ssh exit 255 is ssh's own connect/session failure (no sshd reachable, timed
-/// out, auth) - distinct from a remote command's non-zero exit. In that case point
-/// the user at the tunlion-native shell, which needs no sshd and survives repairs.
-fn ssh_failed_hint(peer: &str, code: i32) {
-    if code == 255 {
+/// out, auth) - distinct from a remote command's non-zero exit. A refused login
+/// gets the own-key sentence; any other 255 points at the tunlion-native shell,
+/// which needs no sshd and survives repairs.
+fn ssh_failed_hint(peer: &str, outcome: &SshOutcome) {
+    if outcome.code != 255 {
+        return;
+    }
+    if outcome.auth_refused {
+        crate::ui::say(&own_key_refusal(peer));
+    } else {
         crate::ui::say(&crate::ui::paint(
             crate::ui::Tone::Dim,
             &format!(
@@ -830,6 +810,33 @@ async fn probe_sshd_warm(peer: &str, rport: u16) -> Option<bool> {
         Ok(Ok(_)) => Some(true),   // a listener answered (sshd banner)
         Ok(Err(_)) => Some(false), // stream error: treat as unreachable
         Err(_) => None,            // no banner in time: inconclusive, don't block
+    }
+}
+
+#[cfg(test)]
+mod auth_refusal_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_login_reads_as_refused() {
+        assert!(auth_refused_in("alice@tunlion-box: Permission denied (publickey).\n"));
+        assert!(auth_refused_in("Received disconnect from 10.0.0.2: Too many authentication failures"));
+        for other in [
+            "Host key verification failed.\n",
+            "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @",
+            "kex_exchange_identification: Connection closed by remote host",
+            "ssh: connect to host box port 22: Connection refused",
+            "tunlion: forward refused by 'box': tunnel not granted",
+        ] {
+            assert!(!auth_refused_in(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn every_launch_refuses_to_prompt() {
+        for want in ["BatchMode=yes", "PasswordAuthentication=no", "PreferredAuthentications=publickey"] {
+            assert!(NO_PROMPT_SSH_OPTS.contains(&want), "{want}");
+        }
     }
 }
 
