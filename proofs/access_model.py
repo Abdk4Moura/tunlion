@@ -2266,7 +2266,9 @@ ENGINE_MUTANTS = [
     ("adder-not-followed", "FREEZE", "a key added by a frozen device's key keeps signing"),
     ("grant-other-side", "GRANT", "a device grants on another device"),
     ("local-only-ignored", "GRANT", "owner proof decides for a device that takes only local decisions"),
-    ("revoke-ignored", "REVOKE", "a revoked grant still counts"),
+    # pairing again revokes the earlier pair's grants, so the fixed INTRO
+    # case (repair-live) sees an ignored revoke first
+    ("revoke-ignored", "REVOKE|INTRO", "a revoked grant still counts"),
     ("route-own-and-overlay", "FILTER", "a route grant covers an own, overlay or special address"),
     ("rank2-cuts-lapse", "FREEZE", "a rank-2 freeze lapses when its credential is removed"),
     ("rank1-removes", "ESCALATE", "a rank-1 key removes a credential"),
