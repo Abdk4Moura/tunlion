@@ -511,8 +511,13 @@ pub(crate) fn this_host_serves_root_terminal() -> bool {
 /// machine's own non-root account. A process that cannot serve that account
 /// is refused here, not when the guest opens the shell.
 pub(crate) fn settle_shell_account(spec: &mut AccessSpec) -> Result<()> {
+    settle_shell_account_as(spec, this_host_serves_root_terminal())
+}
+
+/// `settle_shell_account` with the terminal gate's answer passed in.
+fn settle_shell_account_as(spec: &mut AccessSpec, root_terminal: bool) -> Result<()> {
     use filament_peerloop::shell::standard_account::StandardLocalAccount;
-    spec.shell_as_root = spec.shell && this_host_serves_root_terminal();
+    spec.shell_as_root = spec.shell && root_terminal;
     if !spec.shell {
         return Ok(());
     }
@@ -622,21 +627,23 @@ mod tests {
     }
 
     #[test]
-    fn this_test_process_is_not_a_root_terminal() {
-        // Tests run without a terminal on stdin: whatever the uid, no root
-        // shell is signed, and a shell is settled as the non-root account.
-        if std::io::IsTerminal::is_terminal(&std::io::stdin()) { return; }
-        assert!(!this_host_serves_root_terminal());
+    fn settle_signs_root_only_for_a_root_terminal() {
+        // No root terminal (a service, a script, any non-TTY host): the spec
+        // never says root, and a root process is refused before any code.
         let mut spec = AccessSpec { shell: true, shell_as_root: true, ..AccessSpec::default() };
-        let settled = settle_shell_account(&mut spec);
-        assert!(!spec.shell_as_root, "a non-TTY host never signs \"as root\"");
+        let settled = settle_shell_account_as(&mut spec, false);
+        assert!(!spec.shell_as_root, "a host that is not root at a terminal never signs \"as root\"");
         if crate::platform::process_is_root() {
             let error = settled.unwrap_err().to_string();
             assert!(error.contains("root without a terminal") && error.contains("Nothing was shared"), "{error}");
         }
+        // A root terminal: the spec says root exactly when it has a shell.
+        let mut shell = AccessSpec { shell: true, ..AccessSpec::default() };
+        let _ = settle_shell_account_as(&mut shell, true);
+        assert!(shell.shell_as_root);
         let mut none = AccessSpec { shell: false, shell_as_root: true, ..AccessSpec::default() };
-        settle_shell_account(&mut none).unwrap();
-        assert!(!none.shell_as_root);
+        settle_shell_account_as(&mut none, true).unwrap();
+        assert!(!none.shell_as_root, "no shell, no root");
     }
 
     #[test]

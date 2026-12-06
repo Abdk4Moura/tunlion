@@ -324,7 +324,9 @@ async function rawShellOpen(page) {
     // R2: no terminal, as a service or script runs it. Refused before any
     // code: exit 2, the reason, "Nothing was shared", no code-shaped token
     // and no shell line in the output, and nothing written under its own
-    // fresh HOME and config dir (no offer, binding or key).
+    // fresh HOME and config dir (no offer, binding or key) except the
+    // config dir itself and the permissions-migration stamp every command
+    // writes at startup (platform::repair_sensitive_permissions).
     {
       const r2home = path.join(W, 'root-home-r2');
       fs.mkdirSync(r2home, { recursive: true });
@@ -333,7 +335,9 @@ async function rawShellOpen(page) {
         { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
       const out = (r.stdout || '') + (r.stderr || '');
       const codeShaped = out.match(/\b[a-z]+(?:-[a-z]+)+-[0-9]{3,5}\b/i);
-      const written = spawnSync('sudo', ['-n', 'find', r2home, '-mindepth', '1'], { encoding: 'utf8' }).stdout.trim();
+      const startup = new Set([path.join(r2home, 'cfg'), path.join(r2home, 'cfg', 'permissions-migration')]);
+      const written = spawnSync('sudo', ['-n', 'find', r2home, '-mindepth', '1'], { encoding: 'utf8' }).stdout.split('\n')
+        .filter((f) => f && !startup.has(f)).join('\n');
       record('R2 root without a terminal: refused before any code, says why',
         r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out)
           && !codeShaped && !/Shell on this device/.test(out) && written === '',
