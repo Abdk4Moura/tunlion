@@ -784,6 +784,20 @@ fn add_local_owner_device_key(
     Ok(LocalKeyAdd { signed, public: pub_bytes, key_file })
 }
 
+/// Pure: why add-device with `--public-key` refuses an owner-device key as
+/// the signer. A key added by an owner-device key counts only once it has
+/// declared itself, and a key held elsewhere cannot sign that here; a
+/// passkey or the phrase approves it directly.
+fn remote_key_by_device_key_refusal(auth: &OwnerAuthArgs) -> Option<String> {
+    auth.owner_device.then(|| {
+        "a key added by an owner-device key counts only once it declares itself, which a key held on another \
+         device cannot do here; approve it with a passkey or the recovery phrase instead: \
+         `tunlion owner add-device --public-key <64-hex> --device-key <64-hex> --phrase-file -` \
+         (or `--assertion-file <path>`)"
+            .to_string()
+    })
+}
+
 /// The key's own declaration: the same credential object, signed by the
 /// owner-device key it declares. A key declared only by other owner-device
 /// keys counts once it has declared itself.
@@ -2568,6 +2582,9 @@ pub(crate) async fn owner_cmd(
 
             let ((signed, counter_upd), pub_bytes, key_file) = match public_key {
                 Some(ref pk_hex) => {
+                    if let Some(msg) = remote_key_by_device_key_refusal(&auth) {
+                        return Err(err(ExitKind::Denied, msg));
+                    }
                     let pub_bytes = decode_hex_32(pk_hex, "--public-key")?;
                     let obj = Object::CredAdd {
                         cred: Credential {
@@ -2577,7 +2594,8 @@ pub(crate) async fn owner_cmd(
                             held_on: Some(target_dev),
                         },
                     };
-                    let signed = sign_with_owner_auth(&config_dir, &ps, obj, &auth, true, &verifier)?;
+                    // signed by a passkey or the phrase only (see above)
+                    let signed = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
                     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
                     (signed, pub_bytes, Ok(()))
                 }
@@ -4976,6 +4994,19 @@ mod tests {
         let new = creds.iter().find(|c| c.key == PublicKey::ed25519(added.public)).expect("recorded");
         assert!(new.live, "the new key counts once it has declared itself");
         assert_eq!(new.held_on, Some(device_id(&dev2)));
+    }
+
+    /// add-device with `--public-key` (a key held elsewhere) refuses an
+    /// owner-device key as the signer before signing anything: that key could
+    /// not declare itself here, so it would never count.
+    #[test]
+    fn add_device_of_a_remote_key_refuses_an_owner_device_signer() {
+        let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
+        let msg = remote_key_by_device_key_refusal(&auth).expect("refused");
+        assert!(msg.contains("--phrase-file -") && msg.contains("passkey"), "{msg}");
+        assert!(remote_key_by_device_key_refusal(&OwnerAuthArgs::default()).is_none());
+        let phrase = OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() };
+        assert!(remote_key_by_device_key_refusal(&phrase).is_none());
     }
 
     #[test]
