@@ -76,7 +76,7 @@ jobs:
         if: matrix.arm == 'fix'
         run: |
           T="$RUNNER_TEMP/turn-stream-evidence"
-          red=$(grep -c "^TALLY arm=fix .* FAIL" "$T/tally.txt")
+          red=$(awk '/^TALLY arm=fix / && / FAIL / {n++} END {print n+0}' "$T/tally.txt")
           echo "fix-arm red cells: $red"
           [ "$red" -eq 0 ] || { echo "::error::fix arm below its bar: $red red cell(s)"; exit 1; }
       - name: Upload evidence
