@@ -18,12 +18,17 @@ impl std::error::Error for ShellAccountError{}
 /// mismatch, and neither performs account switching. The value is the OS
 /// password-database record for this process, never an environment label.
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub struct StandardLocalAccount(ExecUserContext);
+pub struct StandardLocalAccount(ExecUserContext, bool);
 impl StandardLocalAccount {
-    pub fn resolve()->Result<Self,ShellAccountError>{current_standard_account().map(Self)}
+    pub fn resolve()->Result<Self,ShellAccountError>{current_standard_account(false).map(|c|Self(c,false))}
+    /// As `resolve`, but root (uid 0 for both the real and the effective
+    /// user) is this account rather than a refusal. Only for an operator who
+    /// is root at a terminal and was told the shell is root's: the temporary
+    /// shell then runs as root. Never an account switch.
+    pub fn resolve_allowing_root()->Result<Self,ShellAccountError>{current_standard_account(true).map(|c|Self(c,true))}
     /// Re-read the OS identity and refuse if it changed since `resolve`.
     pub fn revalidate(&self)->Result<(),ShellAccountError>{
-        let current=current_standard_account()?;
+        let current=current_standard_account(self.1)?;
         if current!=self.0{return Err(ShellAccountError::IdentityChanged);}Ok(())
     }
     pub fn context(&self)->&ExecUserContext{&self.0}
@@ -36,7 +41,7 @@ impl StandardLocalExecProcess {
     }
     pub fn account(&self)->&ExecUserContext{&self.account}
     fn revalidate(&self)->Result<ExecUserContext,ShellAccountError>{
-        let current=current_standard_account()?;
+        let current=current_standard_account(false)?;
         if current!=self.account{return Err(ShellAccountError::IdentityChanged);}Ok(current)
     }
 }
@@ -60,16 +65,19 @@ impl ExecProcess for StandardLocalExecProcess {
 }
 
 fn same_standard_uid(real:u32,effective:u32)->Result<(),ShellAccountError>{
-    if real==0||effective==0{return Err(ShellAccountError::PrivilegedService);}
+    same_uid(real,effective,false)
+}
+fn same_uid(real:u32,effective:u32,allow_root:bool)->Result<(),ShellAccountError>{
+    if !(allow_root&&real==0&&effective==0)&&(real==0||effective==0){return Err(ShellAccountError::PrivilegedService);}
     if real!=effective{return Err(ShellAccountError::IdentityChanged);}Ok(())
 }
-fn current_standard_account()->Result<ExecUserContext,ShellAccountError>{
+fn current_standard_account(allow_root:bool)->Result<ExecUserContext,ShellAccountError>{
     #[cfg(not(unix))]
-    {Err(ShellAccountError::Unsupported)}
+    {let _=allow_root;Err(ShellAccountError::Unsupported)}
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        let real=unsafe{libc::getuid()};let effective=unsafe{libc::geteuid()};same_standard_uid(real,effective)?;
+        let real=unsafe{libc::getuid()};let effective=unsafe{libc::geteuid()};same_uid(real,effective,allow_root)?;
         let hint=unsafe{libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX)};
         let mut size=if hint>0{(hint as usize).clamp(1024,1024*1024)}else{16384};
         loop{
@@ -86,7 +94,7 @@ fn current_standard_account()->Result<ExecUserContext,ShellAccountError>{
             let home=PathBuf::from(std::ffi::OsString::from_vec(unsafe{std::ffi::CStr::from_ptr(record.pw_dir)}.to_bytes().to_vec()));
             let shell=if record.pw_shell.is_null(){None}else{Some(unsafe{std::ffi::CStr::from_ptr(record.pw_shell)}.to_str().map_err(|_|ShellAccountError::Unavailable)?.to_string())};
             if name.is_empty()||!home.is_absolute(){return Err(ShellAccountError::Unavailable);}
-            same_standard_uid(unsafe{libc::getuid()},unsafe{libc::geteuid()})?;
+            same_uid(unsafe{libc::getuid()},unsafe{libc::geteuid()},allow_root)?;
             if unsafe{libc::getuid()}!=real{return Err(ShellAccountError::IdentityChanged);}
             return Ok(ExecUserContext{name,home,shell,uid:Some(real)});
         }
@@ -107,6 +115,8 @@ mod tests{
     #[test]
     fn privileged_and_mismatched_ids_fail_but_normal_admin_membership_is_not_guessed(){
         assert_eq!(same_standard_uid(0,0),Err(ShellAccountError::PrivilegedService));assert_eq!(same_standard_uid(1000,0),Err(ShellAccountError::PrivilegedService));assert_eq!(same_standard_uid(0,1000),Err(ShellAccountError::PrivilegedService));assert_eq!(same_standard_uid(1000,1001),Err(ShellAccountError::IdentityChanged));assert_eq!(same_standard_uid(1000,1000),Ok(()));
+        // Root only as both ids, and only when allowed; never a mixed root.
+        assert_eq!(same_uid(0,0,true),Ok(()));assert_eq!(same_uid(1000,0,true),Err(ShellAccountError::PrivilegedService));assert_eq!(same_uid(0,1000,true),Err(ShellAccountError::PrivilegedService));assert_eq!(same_uid(1000,1000,true),Ok(()));
     }
     #[cfg(unix)]
     #[test]
