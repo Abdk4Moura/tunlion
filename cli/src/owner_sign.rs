@@ -90,7 +90,7 @@ pub(crate) async fn sign_now(
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
-    let (signed, counter) = sign_with_owner_auth(&config_dir, object, auth, allow_rank1, &verifier)?;
+    let (signed, counter) = sign_with_owner_auth(&config_dir, &*ps, object, auth, allow_rank1, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     let _ = crate::ctl::try_access_sync().await;
