@@ -60,13 +60,9 @@ pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize, roster_h
 pub fn review_hint(names: &[&str], owner_here: bool) -> String {
     let n = crate::refusal::word(names.first().copied().unwrap_or_default());
     let which = if names.len() == 1 { "it" } else { "one" };
-    let add = if owner_here {
-        format!("tunlion add {n}")
-    } else {
-        format!("tunlion add {n} on your owner device")
-    };
+    let wher = if owner_here { "" } else { " on your owner device" };
     format!(
-        "no certificate: paired by code, not one of your devices (an old browser pairing looks like this). Remove {which}: tunlion devices forget {n} \u{b7} yours? {add} prints what to run on it"
+        "no certificate: paired by code, not one of your devices (an old browser pairing looks like this). Remove {which}: tunlion devices forget {n} \u{b7} yours? Run{wher}: tunlion add {n} (it prints what to run on the device)"
     )
 }
 
@@ -388,7 +384,7 @@ mod tests {
         let s2 = ui::strip_ansi(&render_devices(&two, 0, None));
         assert_eq!(s2.matches("no certificate: paired by code").count(), 1, "one hint per section: {s2}");
         let hint = s2.lines().find(|l| l.contains("paired by code")).unwrap();
-        assert!(hint.contains("tunlion devices forget old-laptop") && hint.contains("yours? tunlion add old-laptop"), "{hint}");
+        assert!(hint.contains("tunlion devices forget old-laptop") && hint.contains("yours? Run: tunlion add old-laptop (it prints"), "{hint}");
         assert!(hint.contains("browser pairing") && !hint.contains('`') && !hint.contains('<'), "{hint}");
         // On a device without the owner key, `add` is sent to the owner device.
         let member = render_devices_for(&devices, 0, None, false);
