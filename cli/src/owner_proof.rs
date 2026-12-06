@@ -855,7 +855,7 @@ async fn add_touchid_key(
             format!("cannot create a Touch ID key here: {why}. To add a passkey or security key, pass its public key: `tunlion owner add-passkey <HEX>`"),
         )
     })?;
-    let existing = crate::touchid::load_key(config_dir)?;
+    let existing = load_touchid_key_or_set_aside(config_dir)?;
     if let Some(existing) = &existing {
         if crate::touchid::offerable(Some(existing), &live_passkey_keys(&ps)).is_some() {
             return Err(err(
@@ -878,7 +878,7 @@ async fn add_touchid_key(
         Outcome::Unusable(why) => return Err(err(ExitKind::Denied, format!("cannot create a Touch ID key here: {why}"))),
     };
     if let Some(old) = &existing {
-        let kept = crate::touchid::set_aside(config_dir, old)?;
+        let kept = crate::touchid::set_aside(config_dir, &old.created.to_string())?;
         ui::say(&format!("  The earlier Touch ID key file is kept as {}", kept.display()));
     }
     crate::touchid::save_key(config_dir, &key)?;
@@ -1245,6 +1245,20 @@ pub(crate) struct MigrationSummary {
     pub(crate) skipped_expose_peers: Vec<(u16, String)>,
 }
 
+/// This device's Touch ID key file. An unreadable one is moved aside
+/// (`touchid-key.json.unreadable.<now>`), said once, and treated as absent:
+/// it can neither be offered nor overwritten.
+fn load_touchid_key_or_set_aside(config_dir: &Path) -> Result<Option<crate::touchid::KeyFile>> {
+    match crate::touchid::load_key(config_dir) {
+        Ok(k) => Ok(k),
+        Err(e) => {
+            let kept = crate::touchid::set_aside(config_dir, &format!("unreadable.{}", now_utc_secs()))?;
+            ui::say(&format!("  The Touch ID key file could not be read ({e}); it is kept as {}", kept.display()));
+            Ok(None)
+        }
+    }
+}
+
 /// `setup` on a Mac: create this Mac's Touch ID key and add it, signed by
 /// the phrase. Skipped, with one line saying how to add it later, when the
 /// Mac or this build cannot, or the person cancels. Off macOS: nothing.
@@ -1260,7 +1274,7 @@ fn setup_touchid_key(
     if !crate::touchid::build_has_helper() {
         return Ok(None);
     }
-    let existing = crate::touchid::load_key(config_dir)?;
+    let existing = load_touchid_key_or_set_aside(config_dir)?;
     if let Some(existing) = &existing {
         if crate::touchid::offerable(Some(existing), &live_passkey_keys(ps)).is_some() {
             return Ok(Some(existing.public_key.clone()));
@@ -1287,7 +1301,7 @@ fn setup_touchid_key(
         }
     };
     if let Some(old) = &existing {
-        let kept = crate::touchid::set_aside(config_dir, old)?;
+        let kept = crate::touchid::set_aside(config_dir, &old.created.to_string())?;
         ui::say(&format!("  The earlier Touch ID key file is kept as {}", kept.display()));
     }
     crate::touchid::save_key(config_dir, &key)?;
@@ -4562,6 +4576,23 @@ mod tests {
         let pk = PublicKey { alg: Alg::P256, key: key.public_key_bytes().unwrap().to_vec() };
         ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: pk })).unwrap();
         assert!(crate::touchid::offerable(Some(&key), &live(&ps)).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_touch_id_key_file_is_moved_aside_not_fatal() {
+        let dir = TempDir::new("touchid-unreadable");
+        let path = crate::touchid::key_path(&dir.0);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(load_touchid_key_or_set_aside(&dir.0).unwrap().is_none());
+        assert!(!path.exists());
+        let kept: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("touchid-key.json.unreadable."))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), "{not json");
     }
 
     /// The interactive prompt with scripted answers and a stand-in enclave;

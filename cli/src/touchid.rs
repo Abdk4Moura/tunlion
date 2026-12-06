@@ -282,13 +282,14 @@ pub(crate) fn load_key(config_dir: &Path) -> Result<Option<KeyFile>> {
     }
 }
 
-/// Move an existing key file aside (`touchid-key.json.<created>`, or a free
-/// name after it) before a new key is made. A sealed key cannot be made
-/// again, and this device's store may be behind the fleet's, so a key file
-/// that is not live here is never overwritten.
-pub(crate) fn set_aside(config_dir: &Path, key: &KeyFile) -> Result<PathBuf> {
+/// Move the existing key file aside (`touchid-key.json.<tag>`, or a free
+/// name after it; the tag is the key's creation time, or `unreadable.<now>`)
+/// before a new key is made. A sealed key cannot be made again, and this
+/// device's store may be behind the fleet's, so a key file that is not live
+/// here is never overwritten.
+pub(crate) fn set_aside(config_dir: &Path, tag: &str) -> Result<PathBuf> {
     let path = key_path(config_dir);
-    let base = format!("{KEY_FILE}.{}", key.created);
+    let base = format!("{KEY_FILE}.{tag}");
     let mut dest = path.with_file_name(&base);
     let mut n = 1;
     while dest.exists() {
@@ -714,12 +715,12 @@ pub(crate) mod tests {
         let e = SoftEnclave::new(1);
         let first = new_key(&e);
         save_key(&dir, &first).unwrap();
-        let moved = set_aside(&dir, &first).unwrap();
+        let moved = set_aside(&dir, &first.created.to_string()).unwrap();
         assert!(load_key(&dir).unwrap().is_none());
         assert_eq!(serde_json::from_str::<KeyFile>(&std::fs::read_to_string(&moved).unwrap()).unwrap(), first);
         // The same name again: a free name, the first copy kept.
         save_key(&dir, &first).unwrap();
-        let moved2 = set_aside(&dir, &first).unwrap();
+        let moved2 = set_aside(&dir, &first.created.to_string()).unwrap();
         assert_ne!(moved, moved2);
         assert!(moved.exists() && moved2.exists());
         let _ = std::fs::remove_dir_all(&dir);

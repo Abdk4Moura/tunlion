@@ -22,8 +22,6 @@ on:
       - "cli/Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/touchid-helper.yml"
-  push:
-    branches: ["ci/touchid-helper*"]
   workflow_dispatch:
 
 permissions:
@@ -62,12 +60,13 @@ jobs:
           echo "create exit $rc"
           # 3: no Secure Enclave. 0: this runner has one (GitHub's arm64
           # runners report one); then a signature needs user presence, which
-          # nobody can give here: the helper must fail and print nothing.
+          # nobody can give here. The helper waits for it, is killed by the
+          # alarm (exit 142, SIGALRM), and must have printed no signature.
           test "$rc" = 3 -o "$rc" = 0
           if [ "$rc" = 0 ]; then
             sealed=$(jq -r .sealed out/create.json)
             jq -n --arg s "$sealed" '{sealed: $s, message: "AAEC", reason: "CI: nobody is present"}' >out/sign.json
-            rc=0; perl -e 'alarm 120; exec @ARGV' "$h" sign <out/sign.json >out/sig.out 2>out/sig.err || rc=$?
+            rc=0; perl -e 'alarm 30; exec @ARGV' "$h" sign <out/sign.json >out/sig.out 2>out/sig.err || rc=$?
             echo "sign exit $rc"; cat out/sig.err
             test "$rc" != 0
             test ! -s out/sig.out
