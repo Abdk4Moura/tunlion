@@ -134,6 +134,15 @@ pub(crate) fn owner_grant_shell(peer: &str) -> String {
     owner_grant_shell_text(peer, &peer_facts(peer))
 }
 
+/// The grant `peer`'s owner runs ON `peer` to let this device open a shell
+/// there: `grant` with no `--on` is that device's own grant, signed by it
+/// with no owner proof, and `me` is the name `peer` files this device under
+/// (the refusal's `as`). It counts for a member of `peer`'s mesh, and for a
+/// paired device under the pairing. Pure.
+pub(crate) fn grant_there_cmd(me: &str) -> String {
+    format!("tunlion grant {} shell", word(me))
+}
+
 /// The grant command that lets `subject` open a shell on `target` (each one
 /// command word). One spelling for every remedy; `grant_cmd`'s tests run it.
 pub(crate) fn grant_shell_cmd(subject: &str, target: &str) -> String {
@@ -274,8 +283,9 @@ pub(crate) fn remedy_for(
         // or pairing again with shell allowed.
         Code::ShellOff | Code::NotGranted => (
             format!(
-                "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {} --request), or have '{peer}' pair this device again with `tunlion add --for person --allow transfer,shell`.",
-                word(peer)
+                "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {} --request), or its owner runs on '{peer}': {}  (or pairs this device again there with `tunlion add --for person --allow transfer,shell`)",
+                word(peer),
+                grant_there_cmd(me)
             ),
             None,
         ),
@@ -544,6 +554,9 @@ mod tests {
         // that would rest on no introduction there.
         assert!(msg.contains("tunlion shell p1-a --request"), "{msg}");
         assert!(msg.contains("tunlion add --for person --allow transfer,shell"), "{msg}");
+        // The grant that does work: run on p1-a itself, naming this device as
+        // p1-a files it (shell-gates gateA1 runs it end to end).
+        assert!(msg.contains("its owner runs on 'p1-a': tunlion grant p1-b shell"), "{msg}");
         assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
         assert!(!msg.contains("pending add grant"), "{msg}");
         assert!(!msg.contains("up --shell"), "{msg}");

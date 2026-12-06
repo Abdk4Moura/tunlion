@@ -156,7 +156,7 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     let grant = if f.in_mesh {
         format!("\n  Or its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&r.peer, &f))
     } else {
-        String::new()
+        format!("\n  Or its owner runs on '{}': {}", r.peer, crate::refusal::grant_there_cmd(&r.me))
     };
     // A script's `exec` is asked for by the same exec with --request: that
     // one runs the command once approved. `shell --request` opens a terminal.
@@ -339,7 +339,7 @@ where
         let then = if f.in_mesh {
             format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(peer, &f))
         } else {
-            format!("'{peer}' can pair this device again with shell (`tunlion add --for person --allow transfer,shell` there)")
+            format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me))
         };
         return Err(err(
             ExitKind::Denied,
