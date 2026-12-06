@@ -326,7 +326,7 @@ async function rawShellOpen(page) {
       const r = spawnSync('sudo', ['-n', ...rootEnv, BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'],
         { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
       const out = (r.stdout || '') + (r.stderr || '');
-      record('R2 root without a terminal: refused before any code, says why', r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out) && !/as root/.test(out),
+      record('R2 root without a terminal: refused before any code, says why', r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out) && !/Shell on this device/.test(out),
         `exit ${r.status}: ${JSON.stringify(out.trim().slice(-300))}`);
     }
     // R1: at a terminal.

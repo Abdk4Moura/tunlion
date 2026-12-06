@@ -500,17 +500,9 @@ pub(crate) fn root_terminal_allowed(is_root: bool, interactive: bool) -> bool {
     is_root && interactive
 }
 
-/// This process is root (real and effective).
-pub(crate) fn host_is_root() -> bool {
-    #[cfg(unix)]
-    { unsafe { libc::getuid() == 0 && libc::geteuid() == 0 } }
-    #[cfg(not(unix))]
-    { false }
-}
-
 /// `root_terminal_allowed` for this process.
 pub(crate) fn this_host_serves_root_terminal() -> bool {
-    root_terminal_allowed(host_is_root(), crate::interactive_allowed())
+    root_terminal_allowed(crate::platform::process_is_root(), crate::interactive_allowed())
 }
 
 /// Settle whose account a temporary shell runs as, before any code exists:
@@ -638,7 +630,7 @@ mod tests {
         let mut spec = AccessSpec { shell: true, shell_as_root: true, ..AccessSpec::default() };
         let settled = settle_shell_account(&mut spec);
         assert!(!spec.shell_as_root, "a non-TTY host never signs \"as root\"");
-        if host_is_root() {
+        if crate::platform::process_is_root() {
             let error = settled.unwrap_err().to_string();
             assert!(error.contains("root without a terminal") && error.contains("Nothing was shared"), "{error}");
         }
