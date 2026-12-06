@@ -7,11 +7,12 @@
 // TSG_APP_DIST=<dir>   serve this frontend build under the room URL's origin
 //                      (the branch under test, not the deployed site); the
 //                      API and signaling still go to the production server.
-// TSG_FORCE_RESTARTS=<marks>, e.g. "0.4,0.8" or "t2,t16": restartIce() the
-//                      link when the transfer passes each fraction, or N s
-//                      after it started moving (needs ?test=1 in the room URL,
-//                      which exposes the live links). Each is logged as
-//                      "[pw] forced restartIce at <pct>%".
+// TSG_FORCE_RESTARTS=<marks>, e.g. "0.4,0.8" or "t2,t16|0.85": restartIce()
+//                      the link when the transfer passes each fraction, or N s
+//                      after it started moving, or ("tN|F") at whichever comes
+//                      first, so a fast transfer cannot finish before the mark
+//                      (needs ?test=1 in the room URL, which exposes the live
+//                      links). Each is logged as "[pw] forced restartIce at <pct>%".
 // TSG_FORCE_RESUME=<at>:<from>, e.g. "0.5:0.25": when the transfer passes
 //                      fraction <at>, ask the sender (on the same link) to
 //                      stream again from fraction <from>, as the receiver does
@@ -74,7 +75,11 @@ async function serveDist(context, origin, dist) {
 
   // Forced ICE restarts mid-transfer, on the live link, at the given progress.
   const marks = (process.env.TSG_FORCE_RESTARTS || '').split(',').filter(Boolean)
-    .map((m) => (m.startsWith('t') ? { secs: Number(m.slice(1)) } : { frac: Number(m) }));
+    .map((m) => {
+      const [time, frac] = m.split('|');
+      if (!time.startsWith('t')) return { frac: Number(time) };
+      return frac ? { secs: Number(time.slice(1)), frac: Number(frac), first: true } : { secs: Number(time.slice(1)) };
+    });
   let forcing = Promise.resolve();
   if (marks.length) {
     forcing = (async () => {
@@ -87,18 +92,20 @@ async function serveDist(context, origin, dist) {
       await moving();
       const since = Date.now();
       for (const mark of marks) {
-        if (mark.secs) await new Promise((r) => setTimeout(r, Math.max(0, since + mark.secs * 1000 - Date.now())));
-        const pct = await page.waitForFunction((m) => {
+        if (mark.secs && !mark.first) await new Promise((r) => setTimeout(r, Math.max(0, since + mark.secs * 1000 - Date.now())));
+        const at = mark.first ? since + mark.secs * 1000 : 0;
+        const pct = await page.waitForFunction(([m, at]) => {
+          const due = at > 0 && Date.now() >= at;
           for (const l of window.__tunlionTestLinks?.values() || []) {
             for (const t of l.transfers.values()) {
-              if (t.status === 'transferring' && (t.progress ?? 0) >= m) {
+              if (t.status === 'transferring' && (due || (t.progress ?? 0) >= m)) {
                 l.pc.restartIce();
                 return Math.round(t.progress * 100);
               }
             }
           }
           return false;
-        }, mark.frac || 0, { timeout: 300000, polling: 100 }).then((h) => h.jsonValue());
+        }, [mark.frac || 0, at], { timeout: 300000, polling: 100 }).then((h) => h.jsonValue());
         console.log(`[pw] forced restartIce at ${pct}%`);
       }
     })().catch((e) => console.log('[pw] forced restart not reached:', String(e).slice(0, 160)));

@@ -34,7 +34,8 @@
 # restarts at 40% and 80%. In C9 the CLI is still gathering for ~10 s (its
 # blocked TCP/TLS dials time out), so it sends RESTART_MIB_TLS (default 240)
 # MiB and restarts 2 s into the transfer (held by the CLI until its gathering
-# ends) and again 16 s in (after it). Each
+# ends) and again 16 s in (after it), or at 85% if that comes first: a fast
+# link finishes 240 MiB in under 16 s, and 85% of it is still past gathering. Each
 # asserts the bytes, that the prober never restarted ICE under the transfer
 # (it waits for idle), and that a forced restart reached the CLI (a second ICE
 # gathering round after connect): a restart that happens is survived.
@@ -490,7 +491,7 @@ shell_cell() {
 }
 
 if want_cell C8; then restart_cell C8 tcp 'relay \(TURN over tcp\)' 0.4,0.8; fi
-if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)' t2,t16; fi
+if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)' 't2,t16|0.85'; fi
 if want_cell C12; then resume_cell C12; fi
 if want_cell C10; then shell_cell C10 desktop; fi
 if want_cell C11; then shell_cell C11 phone; fi
