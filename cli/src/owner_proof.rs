@@ -770,20 +770,18 @@ fn write_owner_device_key_file(config_dir: &Path, pkcs8: &[u8]) -> Result<()> {
     SecretFile::write(&path, pkcs8).with_context(|| format!("write {}", path.display()))
 }
 
-/// The public key of the owner-device key file on disk, if there is a
-/// readable one.
-fn owner_device_key_file_pub(config_dir: &Path) -> Option<[u8; 32]> {
-    if !owner_device_key_path(config_dir).exists() {
-        return None;
-    }
+/// The owner-device key in its file and its public key, read once; `None`
+/// when there is no readable key.
+fn read_owner_device_key(config_dir: &Path) -> Option<(Ed25519KeyPair, [u8; 32])> {
     let kp = load_owner_device_key(config_dir).ok()?;
-    kp.public_key().as_ref().try_into().ok()
+    let public: [u8; 32] = kp.public_key().as_ref().try_into().ok()?;
+    Some((kp, public))
 }
 
 /// Pure: is `disk_pub` a live owner-device credential held on `self_dev`?
 /// Only such a key is offered or used to sign: a key file that is not (yet)
-/// a credential, or one held elsewhere or removed, would be refused by the
-/// store as an unknown signer.
+/// a credential, one held elsewhere, or one cut (its device frozen) or
+/// removed, would not count.
 pub(crate) fn owner_device_key_offerable(
     creds: &[CredentialSummary],
     self_dev: &DeviceKey,
@@ -796,11 +794,12 @@ pub(crate) fn owner_device_key_offerable(
     })
 }
 
-/// Pure: is `disk_pub` the key of any live credential? Such a file is never
-/// overwritten.
-fn owner_device_key_is_live(creds: &[CredentialSummary], disk_pub: &[u8; 32]) -> bool {
+/// Pure: the credential whose key `disk_pub` is, unless it was removed. Its
+/// key file is never overwritten: a live key would be lost, and a frozen one
+/// may count again after an unfreeze.
+fn owner_device_key_kept<'c>(creds: &'c [CredentialSummary], disk_pub: &[u8; 32]) -> Option<&'c CredentialSummary> {
     let key = PublicKey::ed25519(*disk_pub);
-    creds.iter().any(|c| c.live && c.key == key)
+    creds.iter().find(|c| c.key == key && (c.live || !c.removed))
 }
 
 /// The on-disk owner-device key, only when it is a live owner-device
@@ -809,40 +808,64 @@ pub(crate) fn offered_owner_device_key(
     config_dir: &Path,
     ps: &PersistentAccessStore,
     self_dev: Option<&DeviceKey>,
-) -> Result<Option<Ed25519KeyPair>> {
-    let (Some(self_dev), Some(disk_pub)) = (self_dev, owner_device_key_file_pub(config_dir)) else {
-        return Ok(None);
-    };
+) -> Option<Ed25519KeyPair> {
+    let self_dev = self_dev?;
+    let (kp, disk_pub) = read_owner_device_key(config_dir)?;
     let creds = collect_credentials(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs());
-    if !owner_device_key_offerable(&creds, self_dev, &disk_pub) {
-        return Ok(None);
+    owner_device_key_offerable(&creds, self_dev, &disk_pub).then_some(kp)
+}
+
+/// The owner-device key the interactive prompt may offer: the one
+/// [`offered_owner_device_key`] gives, when rank 1 may sign at all.
+fn interactive_offer(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    allow_rank1: bool,
+) -> Option<Ed25519KeyPair> {
+    if !allow_rank1 {
+        return None;
     }
-    load_owner_device_key(config_dir).map(Some)
+    offered_owner_device_key(config_dir, ps, self_dev)
 }
 
 type OwnerSigned = (Signed, Option<(String, u32)>);
 
+/// What a local add-device recorded. `key_file` is the result of writing the
+/// key file, which happens only after the credential is recorded: the caller
+/// finishes its own bookkeeping first, then reports a failed write.
+struct LocalKeyAdd {
+    signed: OwnerSigned,
+    public: [u8; 32],
+    key_file: Result<()>,
+}
+
 /// Add an owner-device key for this device: refuse first if the key file
-/// already holds a live credential's key, then generate the key in memory,
-/// sign the credential with `sign` (which can therefore never be offered the
-/// new key), record it, and only then write the key file.
+/// holds the key of a credential that was not removed, then generate the key
+/// in memory, sign the credential with `sign` (which can therefore never be
+/// offered the new key), record it, and only then write the key file.
 fn add_local_owner_device_key(
     config_dir: &Path,
     ps: &mut PersistentAccessStore,
     label: &str,
     target_dev: DeviceKey,
     sign: impl FnOnce(&PersistentAccessStore, Object) -> Result<OwnerSigned>,
-) -> Result<(OwnerSigned, [u8; 32])> {
+) -> Result<LocalKeyAdd> {
     let creds = collect_credentials(ps.store(), Some(&target_dev), ps.local_state(), now_utc_secs());
-    if let Some(disk_pub) = owner_device_key_file_pub(config_dir).filter(|p| owner_device_key_is_live(&creds, p)) {
-        let hex = hex::encode(disk_pub);
-        return Err(err(
-            ExitKind::Denied,
-            format!(
-                "this device already holds a live owner-device key ({}); remove it first with `tunlion owner remove {hex}`",
-                &hex[..16]
-            ),
-        ));
+    if let Some((_, disk_pub)) = read_owner_device_key(config_dir) {
+        if let Some(kept) = owner_device_key_kept(&creds, &disk_pub) {
+            let hex = hex::encode(disk_pub);
+            let state = if kept.live { "live" } else { "not removed (it may count again after an unfreeze)" };
+            return Err(err(
+                ExitKind::Denied,
+                format!(
+                    "the key file {} holds the key of owner credential '{}' ({}), which is {state}; remove that credential first with `tunlion owner remove {hex}`",
+                    owner_device_key_path(config_dir).display(),
+                    kept.label,
+                    &hex[..16]
+                ),
+            ));
+        }
     }
     let (pkcs8, pub_bytes) = new_owner_device_key()?;
     let obj = Object::CredAdd {
@@ -855,14 +878,14 @@ fn add_local_owner_device_key(
     };
     let signed = sign(&*ps, obj)?;
     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-    write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
+    let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
         format!(
             "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
             &hex::encode(pub_bytes)[..16],
             hex::encode(pub_bytes)
         )
-    })?;
-    Ok((signed, pub_bytes))
+    });
+    Ok(LocalKeyAdd { signed, public: pub_bytes, key_file })
 }
 
 fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
@@ -943,6 +966,21 @@ pub(crate) fn sign_with_owner_auth(
     allow_rank1: bool,
     verifier: &OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    sign_with_owner_auth_for(config_dir, ps, self_dev.as_ref(), object, auth, allow_rank1, verifier)
+}
+
+/// [`sign_with_owner_auth`] for a given device identity (`None`: this
+/// device's identity could not be read).
+fn sign_with_owner_auth_for(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    auth: &OwnerAuthArgs,
+    allow_rank1: bool,
+    verifier: &OwnerVerifier,
+) -> Result<(Signed, Option<(String, u32)>)> {
     if let Some(ref assertion_path) = auth.assertion_file {
         let raw = std::fs::read_to_string(assertion_path)
             .with_context(|| format!("read passkey assertion {}", assertion_path.display()))?;
@@ -966,12 +1004,17 @@ pub(crate) fn sign_with_owner_auth(
                 "an owner-device key (rank 1) cannot authorize this operation; provide a passkey or recovery phrase (rank 2)",
             ));
         }
-        let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-        let kp = offered_owner_device_key(config_dir, ps, self_dev.as_ref())?.ok_or_else(|| {
+        if self_dev.is_none() {
+            return Err(err(
+                ExitKind::Denied,
+                "this device's identity could not be read, so its owner-device key cannot be checked",
+            ));
+        }
+        let kp = offered_owner_device_key(config_dir, ps, self_dev).ok_or_else(|| {
             err(
                 ExitKind::Denied,
                 format!(
-                    "no live owner-device key for this device at {} (see `tunlion owner list`)",
+                    "the key at {} is not a live owner-device credential held on this device (see `tunlion owner list`)",
                     owner_device_key_path(config_dir).display()
                 ),
             )
@@ -992,9 +1035,7 @@ pub(crate) fn sign_with_owner_auth(
     }
 
     if interactive_allowed() {
-        let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-        let offered = if allow_rank1 { offered_owner_device_key(config_dir, ps, self_dev.as_ref())? } else { None };
-        if let Some(kp) = offered {
+        if let Some(kp) = interactive_offer(config_dir, ps, self_dev, allow_rank1) {
             if confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
                 let pub_bytes: [u8; 32] =
                     kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
@@ -2616,7 +2657,7 @@ pub(crate) async fn owner_cmd(
                 return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
             }
 
-            let ((signed, counter_upd), pub_bytes) = match public_key {
+            let ((signed, counter_upd), pub_bytes, key_file) = match public_key {
                 Some(ref pk_hex) => {
                     let pub_bytes = decode_hex_32(pk_hex, "--public-key")?;
                     let obj = Object::CredAdd {
@@ -2629,15 +2670,16 @@ pub(crate) async fn owner_cmd(
                     };
                     let signed = sign_with_owner_auth(&config_dir, &ps, obj, &auth, true, &verifier)?;
                     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
-                    (signed, pub_bytes)
+                    (signed, pub_bytes, Ok(()))
                 }
                 None => {
                     if !is_local {
                         bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
                     }
-                    add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
+                    let added = add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
                         sign_with_owner_auth(&config_dir, ps, obj, &auth, true, &verifier)
-                    })?
+                    })?;
+                    (added.signed, added.public, added.key_file)
                 }
             };
             persist_counter_update(&config_dir, counter_upd)?;
@@ -2649,6 +2691,9 @@ pub(crate) async fn owner_cmd(
                 })?;
             }
             let _ = crate::ctl::try_access_sync().await;
+            // The credential is recorded and its bookkeeping done; now report a
+            // key file that could not be written.
+            key_file?;
             let key_hex = hex::encode(pub_bytes);
             if json_output {
                 ui::json_out(&json!({
@@ -4918,7 +4963,6 @@ mod tests {
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));
     }
 
-
     /// A phrase-genesis store with this device enrolled, as `tunlion setup`
     /// leaves it without an owner-device key.
     fn phrase_store(dir: &TempDir) -> (PersistentAccessStore, RecoveryPhrase, DeviceKey) {
@@ -4946,24 +4990,37 @@ mod tests {
             .collect()
     }
 
+    /// add-device with the phrase as the signer; the recorded key's public half.
+    fn add_with_phrase(dir: &TempDir, ps: &mut PersistentAccessStore, phrase: &RecoveryPhrase, dev: DeviceKey) -> [u8; 32] {
+        let added =
+            add_local_owner_device_key(&dir.0, ps, "laptop", dev, |_ps, obj| Ok((sign_phrase(phrase, obj), None))).unwrap();
+        added.key_file.unwrap();
+        added.public
+    }
+
+    fn file_key(dir: &TempDir) -> [u8; 32] {
+        read_owner_device_key(&dir.0).expect("key file").1
+    }
+
     #[test]
     fn add_device_never_offers_the_key_being_added() {
         let dir = TempDir::new("adddev-offer");
         let (mut ps, phrase, dev) = phrase_store(&dir);
-        let ((signed, _), pub_bytes) = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |ps, obj| {
+        let added = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |ps, obj| {
             // What the prompt would offer while the credential is being signed.
             assert!(!owner_device_key_path(&dir.0).exists(), "key file written before the credential exists");
-            assert!(offered_owner_device_key(&dir.0, ps, Some(&dev)).unwrap().is_none());
+            assert!(offered_owner_device_key(&dir.0, ps, Some(&dev)).is_none());
             Ok((sign_phrase(&phrase, obj), None))
         })
         .unwrap();
-        assert_eq!(signed.signer, phrase.signing_key().public_key());
-        assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(pub_bytes)]);
-        let offered = offered_owner_device_key(&dir.0, &ps, Some(&dev)).unwrap().expect("live key offered");
-        assert_eq!(offered.public_key().as_ref(), &pub_bytes[..]);
+        added.key_file.unwrap();
+        assert_eq!(added.signed.0.signer, phrase.signing_key().public_key());
+        assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(added.public)]);
+        let offered = offered_owner_device_key(&dir.0, &ps, Some(&dev)).expect("live key offered");
+        assert_eq!(offered.public_key().as_ref(), &added.public[..]);
         // Held on another device, the same file is not offered here.
         let (_kp, other) = gen_ed();
-        assert!(offered_owner_device_key(&dir.0, &ps, Some(&other)).unwrap().is_none());
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&other)).is_none());
     }
 
     #[test]
@@ -4982,17 +5039,14 @@ mod tests {
         // An orphan file (from an older run) is never offered.
         let (pkcs8, _orphan_pub) = new_owner_device_key().unwrap();
         write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
-        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).unwrap().is_none());
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none());
     }
 
     #[test]
     fn second_add_device_keeps_the_live_key_file() {
         let dir = TempDir::new("adddev-twice");
         let (mut ps, phrase, dev) = phrase_store(&dir);
-        let (_, first) = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
-            Ok((sign_phrase(&phrase, obj), None))
-        })
-        .unwrap();
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
         let before = std::fs::read(owner_device_key_path(&dir.0)).unwrap();
         let mut signed_again = false;
         let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
@@ -5000,8 +5054,74 @@ mod tests {
             Ok((sign_phrase(&phrase, obj), None))
         });
         assert!(res.is_err(), "a second add must refuse while the first key is live");
-        assert!(!signed_again, "refused only after asking for a signature");
+        assert!(!signed_again, "asked for a signature before refusing");
         assert_eq!(std::fs::read(owner_device_key_path(&dir.0)).unwrap(), before, "live key file overwritten");
         assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(first)]);
+    }
+
+    #[test]
+    fn a_frozen_holders_key_is_neither_offered_nor_overwritten() {
+        let dir = TempDir::new("adddev-frozen");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: dev })).unwrap();
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none(), "a frozen holder's key was offered");
+        // The credential may count again after an unfreeze: its file stays.
+        let before = std::fs::read(owner_device_key_path(&dir.0)).unwrap();
+        let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
+            Ok((sign_phrase(&phrase, obj), None))
+        });
+        assert!(res.is_err(), "add-device overwrote a frozen key's file");
+        assert_eq!(std::fs::read(owner_device_key_path(&dir.0)).unwrap(), before);
+        assert_eq!(file_key(&dir), first);
+    }
+
+    #[test]
+    fn a_removed_key_is_not_offered_and_its_file_may_be_replaced() {
+        let dir = TempDir::new("adddev-removed");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: PublicKey::ed25519(first) })).unwrap();
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none(), "a removed key was offered");
+        let second = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        assert_eq!(file_key(&dir), second);
+        assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(second)]);
+    }
+
+    #[test]
+    fn owner_device_flag_signs_only_with_a_live_key_held_here() {
+        let dir = TempDir::new("adddev-flag");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
+        let obj = || Object::Enrol { device: [9; 32], until: None };
+        let sign = |ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>| {
+            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, &OwnerVerifier::tunlion())
+        };
+        // An unrecorded key file is not used.
+        let (pkcs8, _) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        assert!(sign(&ps, Some(&dev)).is_err(), "--owner-device signed with an unrecorded key file");
+        std::fs::remove_file(owner_device_key_path(&dir.0)).unwrap();
+        // A live key held here signs; held on another device, or with no identity, it does not.
+        let public = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (signed, _) = sign(&ps, Some(&dev)).unwrap();
+        assert_eq!(signed.signer, PublicKey::ed25519(public));
+        let (_kp, other) = gen_ed();
+        assert!(sign(&ps, Some(&other)).is_err());
+        assert!(sign(&ps, None).is_err());
+    }
+
+    #[test]
+    fn the_prompt_offers_only_a_live_key_held_here() {
+        let dir = TempDir::new("adddev-prompt");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (pkcs8, _) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        assert!(interactive_offer(&dir.0, &ps, Some(&dev), true).is_none(), "the prompt offered an unrecorded key file");
+        std::fs::remove_file(owner_device_key_path(&dir.0)).unwrap();
+        let public = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let kp = interactive_offer(&dir.0, &ps, Some(&dev), true).expect("live key offered");
+        assert_eq!(kp.public_key().as_ref(), &public[..]);
+        assert!(interactive_offer(&dir.0, &ps, Some(&dev), false).is_none(), "offered where rank 1 may not sign");
     }
 }
