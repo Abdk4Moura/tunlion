@@ -12,7 +12,7 @@
 //   failed       -> connection/transfer error
 import { log } from './log.js'
 import * as linkdiag from './linkdiag.js'
-import { answerChallenge } from './deviceKey.js'
+import { respondToChallenge } from './deviceKey.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
@@ -371,7 +371,7 @@ export class PeerLink {
    * @param {(status:string)=>void} o.onStatus    'connecting'|'ready'|'failed'
    * @param {(t:object)=>void}      o.onTransfer  transfer state changed
    */
-  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
+  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, onStatus, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onVersion, onClose }) {
     this.id = id
     this.myUid = myUid
     this.name = name
@@ -396,6 +396,9 @@ export class PeerLink {
     this.onPtyClose = onPtyClose || (() => {}) // shell exited / stream closed
     this.onPtyReady = onPtyReady || (() => {}) // pty-open-ack arrived
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
+    // The peer runs another tunlion version ('older' | 'newer'): its identity
+    // challenge asked for a proof this page does not make. Nothing was sent.
+    this.onVersion = onVersion || (() => {})
     this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
     // Temporary access (net/app/temporaryAccess.js TemporaryGuest), set once a
@@ -897,9 +900,12 @@ export class PeerLink {
         // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
         // that holds no key answers so explicitly, and the device treats it
         // as an anonymous code transfer peer instead of waiting for a proof.
-        answerChallenge(msg, this.fingerprints())
-          .then((reply) => this._control(reply))
-          .catch(() => this._control({ type: 'identity-unavailable', nonce: msg.nonce }))
+        // Another version: nothing is sent, and the hook decides whether
+        // this link is the code partner to stop (deviceKey respondToChallenge).
+        respondToChallenge(msg, this.fingerprints(), {
+          send: (frame) => this._control(frame),
+          onVersion: (which) => this.onVersion(which),
+        })
         return
       case 'caps':
         this.peerShell = !!msg.shell

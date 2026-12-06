@@ -79,6 +79,7 @@ function codeFeedback(ps) {
   if (/did not finish/i.test(s)) return { tone: 'bad', text: "The other device didn't finish. Nothing was kept. Ask for a new code.", action: 'Enter another code' }
   if (/too many attempts/i.test(s)) return { tone: 'bad', text: 'Too many tries. Wait a moment, then try again.', action: 'Try again' }
   if (/missing its number|full code|not valid/i.test(s)) return { tone: 'bad', text: 'That is not a full code. A code is words and a number, like brave-otter-3141.', action: 'Try again' }
+  if (/runs an? (older|newer) tunlion/i.test(s)) return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) + '. Nothing was kept.' }
   if (/older version/i.test(s)) return { tone: 'bad', text: 'The other device runs an older tunlion and cannot connect securely. Update it. Nothing was kept.' }
   return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) }
 }
