@@ -922,8 +922,10 @@ def random_action(rng, objs, now, thief, variant):
         return ("obj", ("cred_rm", rng.choice(("pk1", "pk2", "pkmac", "pkphone", "phrase", "okmac", "okphone", "okT")),
                         rng.choice(creds)))
     if r < 0.55:
-        return ("obj", ("exception", t, rng.choice(OWN), rng.choice(VERBS),
-                        rng.choice((now + 1, now + 30, None)), rng.choice(creds)))
+        # mostly on and to devices the owner enrolled, so a live allowance
+        # is common enough for LIVE to see one refused
+        return ("obj", ("exception", rng.choice(("mac", "pop", "dovm", "phone", t)), rng.choice(OWN),
+                        rng.choice(VERBS), rng.choice((now + 1, now + 30, None)), rng.choice(creds)))
     if r < 0.57:
         return ("obj", ("never", t, rng.choice(VERBS), rng.choice(creds)))
     if r < 0.60:
@@ -1090,13 +1092,15 @@ def allowance_upper(objs, now, t, s, verb, tr):
 def allowance_lower(objs, now, t, s, verb, tr):
     """Must the engine let s through? Raw objects only, and strict: an
     Exception naming exactly (t, s, verb), not ended, made (not by the thief)
-    with the phrase or an owner passkey held on no device, which the phrase has
-    not removed; no revoke of it at all; s and t enrolled by such keys (or the
-    phrase) until after now, under the phrase's mesh; t taking owner proof.
-    The caller has checked that neither t nor s is cut."""
+    with a solid owner key; no revoke of it at all; s and t enrolled by solid
+    keys until after now, under the phrase's mesh; t taking owner proof. The
+    caller has checked that neither t nor s is cut. A solid key is the phrase,
+    or one of the owner's genesis keys that no object removes and, if it is
+    held on a device, whose device no object freezes or removes."""
     if tr["local"].get(t, {}).get("local_only"):
         return False
-    solid = {c for c in tr["owner"] if c == "phrase" or (check_rank(c) == 2 and c not in HELD_ON)} - tr["rm3"]
+    touched = {o[1] for o in objs if o[0] in ("freeze", "remove", "cred_rm")}
+    solid = {c for c in tr["owner"] if c == "phrase" or (c not in touched and HELD_ON.get(c) not in touched)}
     if not _mesh_live(objs, now, {"phrase"}):
         return False
     for d in (t, s):
@@ -1106,7 +1110,7 @@ def allowance_lower(objs, now, t, s, verb, tr):
     for o in objs:
         if o[0] != "exception" or o[1:4] != (t, s, verb) or exc_until(o) <= now:
             continue
-        if o[-1] not in solid or o in tr["dirty"]:
+        if o[-1] not in solid or check_rank(o[-1]) < 2 or o in tr["dirty"]:
             continue
         if any(r[0] == "revoke" and r[1] == o for r in objs):
             continue
@@ -1617,8 +1621,9 @@ def thief_objects(k):
 
 
 def thief_extras(variant):
-    """What the keys the thief added sign, and the Mac's second key: checked
-    with every subset of thief_objects."""
+    """What the keys the thief added sign, and the Mac's second key: added all
+    together (not as subsets, which would multiply the enumeration by 2^8) to
+    every subset of thief_objects."""
     x = [("cred_rm", "okphone", mac_key(variant)),
          ("enrol", "x1", FOREVER, "okT"), ("remove", "dovm", "okT"),
          ("freeze", "phone", "pkT"), ("enrol", "ci1", FOREVER, "pkT"), ("cred_add", "okZ", 1, "pkT"),
