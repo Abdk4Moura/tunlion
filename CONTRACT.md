@@ -1354,12 +1354,16 @@ device's local settings or switches.
   remains. A rank-1 key is cut when its device is cut, or when no live key
   that declared it remains, back to rank 2. A credential's kind and holder
   come from its declarations (genesis or credential add): those signed at
-  rank 2 decide, else the key's own; a key declared only by other rank-1 keys
-  counts once it declares itself, which enrolment does. If the deciding
-  declarations disagree in kind or holder, the key counts for nothing (at rank
-  2 that is a removal, so the phrase and last-credential rules still apply).
-  Owner devices are the holders those live declarations name (model: KEYDECL,
-  OWNERDEV). Rank-2 freezes and removals never lapse; a
+  rank 2 decide, else the key's own, which count only where a live rank-1
+  key's declaration of it agrees with them in kind and holder. A key declared
+  only by other rank-1 keys counts once it declares itself: enrolment records
+  that declaration, and a device holding such a key from before records it
+  when it next opens its access store (`owner list` shows the key as waiting
+  for its own declaration until then). If the deciding declarations disagree
+  in kind or holder, the key counts for nothing (at rank 2 only another
+  rank-2 key's declaration can cause that, and it is a removal, so the phrase
+  and last-credential rules still apply). Owner devices are the holders those
+  live declarations name (model: KEYDECL, OWNERDEV). Rank-2 freezes and removals never lapse; a
   rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
   Credential changes are never batched.
 - A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and

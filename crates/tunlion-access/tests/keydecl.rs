@@ -175,3 +175,57 @@ fn another_rank_2_keys_redeclaration_retires_no_more_than_its_removal() {
         assert!(e.owner_enrolled("x1"));
     });
 }
+
+#[test]
+fn a_keys_own_declaration_elsewhere_than_its_adder_named_counts_for_nothing() {
+    let add = device("okZ", "x1", "okphone");
+    let elsewhere = device("okZ", "pop", "okZ");
+    let enrol = Object::Enrol { device: "dovm2".into(), until: FOREVER, signer: cred("okZ") };
+    for extra in [vec![], vec![freeze("x1")]] {
+        let mut objs = vec![add.clone(), elsewhere.clone(), enrol.clone()];
+        objs.extend(extra);
+        check(objs, |e| {
+            assert!(!live(e, "okZ"));
+            assert!(!e.owner_devices().contains("pop") && !e.owner_devices().contains("x1"));
+            assert_eq!(e.declaration_state(&"okZ".to_string()), DeclState::Disagree);
+        });
+    }
+    // admitted but not yet declared by itself
+    check(vec![add], |e| assert_eq!(e.declaration_state(&"okZ".to_string()), DeclState::NeedsOwn));
+}
+
+#[test]
+fn many_keys_declaring_each_other_decide_in_bounded_time() {
+    let keys: Vec<String> = (0..14).map(|i| format!("okC{i}")).collect();
+    let mut extra = vec![freeze("mac")];
+    for c in &keys {
+        extra.push(device(c, "x1", "okmac"));
+        extra.push(device(c, "x1", c));
+        for d in &keys {
+            if d != c {
+                extra.push(device(d, "x1", c));
+            }
+        }
+    }
+    let t = std::time::Instant::now();
+    check(extra, |e| assert!(keys.iter().all(|c| !live(e, c))));
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+}
+
+#[test]
+fn the_phrase_stays_the_phrase_when_the_key_that_added_it_is_removed() {
+    let rm = |c: &str, by: &str| Object::CredRm { cred: c.into(), signer: cred(by) };
+    let phrase = Object::CredAdd { cred: "phrase".into(), rank: 2, phrase: true, held_on: None, signer: cred("pk1") };
+    check(vec![phrase, rm("pk1", "phrase"), rm("phrase", "pk1"), rm("pk2", "phrase")], |e| {
+        // as before: the phrase stays (no passkey is left), both passkeys go
+        assert!(live(e, "phrase"));
+        assert!(!live(e, "pk1") && !live(e, "pk2"));
+    });
+}
+
+#[test]
+fn a_second_genesis_of_the_root_retires_nothing() {
+    check(vec![Object::Genesis { cred: "pk1".into(), rank: 2, phrase: true, held_on: None }], |e| {
+        assert!(live(e, "pk1"));
+    });
+}

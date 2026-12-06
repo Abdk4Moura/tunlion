@@ -32,7 +32,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tunlion_access::{Engine, Signer as AccessSigner};
+use tunlion_access::{DeclState, Engine, Signer as AccessSigner};
 use tunlion_objects::{
     Alg, BatchItem, CredKind, Credential, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
     Kind, Object, Prefix, PublicKey, Signed, Store, Target, Verb, cbor, owner_fingerprint,
@@ -154,6 +154,9 @@ pub(crate) struct CredentialSummary {
     pub(crate) held_on: Option<String>,
     pub(crate) live: bool,
     pub(crate) removed: bool,
+    /// live, removed, cut, "declarations disagree" or "waiting for its own
+    /// declaration".
+    pub(crate) state: &'static str,
 }
 
 pub(crate) fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32]> {
@@ -437,8 +440,9 @@ pub(crate) fn collect_credentials(
         }
     }
 
-    // A key may be declared more than once: show the declaration that decides
-    // its kind and holder; one whose declarations disagree shows as not live.
+    // A key may be declared more than once: show a declaration that decides
+    // its kind and holder (the first by label, so no store order shows
+    // through); one whose declarations disagree shows no holder.
     let mut decls: BTreeMap<PublicKey, Vec<&tunlion_objects::Credential>> = BTreeMap::new();
     let mut order = Vec::new();
     for (_, s) in store.iter() {
@@ -455,16 +459,35 @@ pub(crate) fn collect_credentials(
         let ds = &decls[&key];
         let cid = cred_id(&key);
         let (live, declared) = engine.credential(&cid);
-        let cred = declared
-            .and_then(|((rank, phrase), holder)| {
-                ds.iter().copied().find(|c| {
-                    c.kind.rank() == rank
-                        && (c.kind == CredKind::Phrase) == phrase
-                        && c.held_on.as_ref().map(device_id) == holder
+        let mut shown: Vec<&tunlion_objects::Credential> = match &declared {
+            Some(((rank, phrase), holder)) => ds
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.kind.rank() == *rank
+                        && (c.kind == CredKind::Phrase) == *phrase
+                        && c.held_on.as_ref().map(device_id) == *holder
                 })
-            })
-            .unwrap_or(ds[0]);
+                .collect(),
+            None => Vec::new(),
+        };
+        if shown.is_empty() {
+            shown = ds.clone();
+        }
+        shown.sort_by(|a, b| (&a.label, a.kind, &a.held_on).cmp(&(&b.label, b.kind, &b.held_on)));
+        let cred = shown[0];
         let removed = !live && explicitly_removed.contains(&cred.key);
+        let state = if live {
+            "live"
+        } else if removed {
+            "removed"
+        } else {
+            match engine.declaration_state(&cid) {
+                DeclState::NeedsOwn => "waiting for its own declaration",
+                DeclState::Disagree => "declarations disagree",
+                DeclState::Agreed => "cut",
+            }
+        };
         out.push(CredentialSummary {
             kind: cred.kind,
             rank: cred.kind.rank(),
@@ -474,10 +497,11 @@ pub(crate) fn collect_credentials(
                 Alg::Ed25519 => "ed25519",
                 Alg::P256 => "p256",
             },
-            held_on: cred.held_on.as_ref().map(device_id),
+            held_on: declared.and_then(|(_, h)| h),
             key: cred.key.clone(),
             live,
             removed,
+            state,
         });
     }
     out
@@ -1001,14 +1025,65 @@ pub(crate) fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier)
             "access store is not initialized yet; run `tunlion setup` first",
         ));
     }
-    let ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(verifier))?;
+    let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(verifier))?;
     if ps.store().of_kind(Kind::Genesis).next().is_none() {
         return Err(err(
             ExitKind::NoIdentity,
             "access store has no genesis credential yet; run `tunlion setup` first",
         ));
     }
+    record_own_declaration(config_dir, &mut ps);
     Ok(ps)
+}
+
+/// The owner-device key held here, added by another owner-device key that
+/// named this device, counts once it has declared itself (keys added before
+/// that was recorded at enrolment have no such declaration). Record it, the
+/// same credential its adder declared, signed by the key itself. Best effort:
+/// a failure leaves the key waiting, as before.
+fn record_own_declaration(config_dir: &Path, ps: &mut PersistentAccessStore) {
+    let Some((kp, key_pub)) = read_owner_device_key(config_dir) else { return };
+    let Ok(self_dev) = crate::overlay::overlay_pubkey_bytes() else { return };
+    let Some(obj) = own_declaration_due(ps.store(), ps.local_state(), &self_dev, &key_pub, now_utc_secs()) else {
+        return;
+    };
+    let _ = ps.insert_signed(&self_declaration(obj, &kp));
+}
+
+/// Pure: the declaration the owner-device key `key_pub` held on `self_dev`
+/// should make of itself, if it is waiting for one: a live key's declaration
+/// that names it a device key on this device.
+fn own_declaration_due(
+    store: &Store,
+    local_state: &filament_peerloop::access_store::LocalState,
+    self_dev: &DeviceKey,
+    key_pub: &[u8; 32],
+    now: u64,
+) -> Option<Object> {
+    let key = PublicKey::ed25519(*key_pub);
+    let now = effective_now(now, store, Some(self_dev), local_state);
+    let b = bridge_store(store, Some(self_dev), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    if engine.declaration_state(&cred_id(&key)) != DeclState::NeedsOwn {
+        return None;
+    }
+    let mut found: Vec<&tunlion_objects::Credential> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::CredAdd { cred }
+                if cred.key == key
+                    && s.signer != key
+                    && cred.kind == CredKind::Device
+                    && cred.held_on.as_ref() == Some(self_dev)
+                    && engine.cred_ok(&AccessSigner::Credential(cred_id(&s.signer))) =>
+            {
+                Some(cred)
+            }
+            _ => None,
+        })
+        .collect();
+    found.sort_by(|a, b| a.label.cmp(&b.label));
+    found.first().map(|c| Object::CredAdd { cred: (*c).clone() })
 }
 
 pub(crate) fn print_or_json_challenge(
@@ -2477,6 +2552,7 @@ pub(crate) async fn owner_cmd(
                         "held_on": c.held_on,
                         "live": c.live,
                         "removed": c.removed,
+                        "state": c.state,
                     })).collect::<Vec<_>>(),
                 }));
             } else {
@@ -2485,13 +2561,7 @@ pub(crate) async fn owner_cmd(
                     ps.local_state().root.as_deref().map(|r| &r[..12.min(r.len())]).unwrap_or("-")
                 ));
                 for c in &creds {
-                    let state = if c.live {
-                        "live"
-                    } else if c.removed {
-                        "removed"
-                    } else {
-                        "cut"
-                    };
+                    let state = c.state;
                     let held = c
                         .held_on
                         .as_deref()
@@ -4994,6 +5064,43 @@ mod tests {
         let new = creds.iter().find(|c| c.key == PublicKey::ed25519(added.public)).expect("recorded");
         assert!(new.live, "the new key counts once it has declared itself");
         assert_eq!(new.held_on, Some(device_id(&dev2)));
+    }
+
+    /// A key another owner-device key added before keys declared themselves
+    /// at enrolment waits for its own declaration; the device holding it
+    /// records one, agreeing with its adder, and the key counts again. A key
+    /// held elsewhere is not declared from here.
+    #[test]
+    fn a_key_waiting_for_its_own_declaration_gets_it_from_its_device() {
+        let dir = TempDir::new("own-decl-upgrade");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, first_pub) = read_owner_device_key(&dir.0).expect("key file");
+        let (_kp, dev2) = gen_ed();
+        let (new_kp, new_pub) = gen_ed();
+        let cred = Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(new_pub),
+            label: "desk".into(),
+            held_on: Some(dev2),
+        };
+        // as recorded before: the adder's declaration only
+        ps.insert_signed(&Signed::sign(Object::CredAdd { cred: cred.clone() }, PublicKey::ed25519(first_pub), |m| {
+            first_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        let state = |ps: &PersistentAccessStore| {
+            let creds = collect_credentials(ps.store(), Some(&dev2), ps.local_state(), now_utc_secs());
+            let c = creds.into_iter().find(|c| c.key == PublicKey::ed25519(new_pub)).expect("listed");
+            (c.live, c.state)
+        };
+        assert_eq!(state(&ps), (false, "waiting for its own declaration"));
+        assert!(own_declaration_due(ps.store(), ps.local_state(), &dev, &new_pub, now_utc_secs()).is_none());
+        let obj = own_declaration_due(ps.store(), ps.local_state(), &dev2, &new_pub, now_utc_secs()).expect("due");
+        assert_eq!(obj, Object::CredAdd { cred });
+        ps.insert_signed(&self_declaration(obj, &new_kp)).unwrap();
+        assert_eq!(state(&ps), (true, "live"));
+        assert!(own_declaration_due(ps.store(), ps.local_state(), &dev2, &new_pub, now_utc_secs()).is_none());
     }
 
     /// add-device with `--public-key` (a key held elsewhere) refuses an

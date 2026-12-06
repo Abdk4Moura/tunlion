@@ -928,10 +928,18 @@ pub struct AddedItem {
 /// by kind. These stop counting when the device is frozen or removed; the
 /// removal screen offers to re-sign each. Pure.
 pub fn added_by_device(store: &Store, device: &DeviceKey) -> Vec<AddedItem> {
+    // the keys the engine holds on `device` (its deciding declarations name
+    // it), not every declaration that names it; a key's holder does not
+    // depend on the time or on cuts
+    let b = bridge_store(store, None, &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 0);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, 0);
+    let dev = device_id(device);
     let held: BTreeSet<PublicKey> = store
         .iter()
         .filter_map(|(_, s)| match &s.object {
-            Object::Genesis { cred } | Object::CredAdd { cred } if cred.held_on.as_ref() == Some(device) => {
+            Object::Genesis { cred } | Object::CredAdd { cred }
+                if engine.credential(&cred_id(&cred.key)).1.and_then(|(_, h)| h).as_ref() == Some(&dev) =>
+            {
                 Some(cred.key.clone())
             }
             _ => None,
