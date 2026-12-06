@@ -1239,10 +1239,12 @@ impl Conn {
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
                 identity_device_pub: None,
+                announced_device_pub: None,
                 identity_user_pub: None,
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
+                identity_proven_fps: None,
                 principal_kind: upgrade_principal(&carried).1,
                 host: self.host.clone(),
             },

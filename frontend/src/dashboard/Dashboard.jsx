@@ -317,33 +317,13 @@ function Overview({ A }) {
 function Devices({ A }) {
   const { T, narrow } = useT()
   const [q, setQ] = React.useState('')
-  const [picked, setPicked] = React.useState([])
-  const [confirm, setConfirm] = React.useState(false)
   const qq = q.trim().toLowerCase()
   const match = (r) => !qq || (r.name + ' ' + r.line).toLowerCase().includes(qq)
   const groups = [['mine', 'My devices'], ['remembered', 'Remembered'], ['temporary', 'Temporary'], ['gone', 'Ended or cut off']]
-  const pick = (n) => setPicked((p) => (p.includes(n) ? p.filter((x) => x !== n) : [...p, n]))
-  const cutAll = async () => {
-    const names = picked.slice()
-    setConfirm(false); setPicked([])
-    for (const n of names) await A.run('cut', { device: n }, `${names.join(', ')} cut off.`)
-  }
-  const onlinePicked = picked.filter((n) => (A.rs.find((r) => r.name === n) || {}).online)
   return (
     <Page>
       <Title sub={`Everything that can reach ${A.state.me.name}, and what it may do here.`}>Devices and people</Title>
       <input className="tl-input" aria-label="Search devices and people" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search names and access" style={{ minHeight: 46, border: '1.5px solid ' + T.ink, borderRadius: 8, padding: '0 14px', font: '15px ' + FONT_SANS, background: T.surf, color: T.ink }} />
-      {picked.length > 0 && (
-        <div style={{ position: 'sticky', top: 0, zIndex: 2, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', padding: '10px 14px', borderRadius: 8, background: T.ink, color: T.inv }}>
-          <b style={{ fontSize: 14 }}>{picked.length} selected</b>
-          <span style={{ fontSize: 12.5, opacity: 0.85 }}>Bulk actions only narrow.</span>
-          <span style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
-            {confirm
-              ? <><span style={{ fontSize: 13.5, alignSelf: 'center' }}>{onlinePicked.length ? `${onlinePicked.join(', ')} ${onlinePicked.length === 1 ? 'is' : 'are'} online; their connections close. ` : ''}Cut off {picked.length}?</span><button type="button" className="tl-focus" onClick={cutAll} style={{ minHeight: 44, padding: '0 12px', borderRadius: 6, border: 0, background: T.inv, color: T.ink, font: '600 13px ' + FONT_SANS, cursor: 'pointer' }}>Cut off</button><button type="button" className="tl-focus" onClick={() => setConfirm(false)} style={{ minHeight: 44, padding: '0 10px', border: 0, background: 'none', color: T.inv, textDecoration: 'underline', cursor: 'pointer' }}>Keep</button></>
-              : <><button type="button" className="tl-focus" onClick={() => setConfirm(true)} style={{ minHeight: 44, padding: '0 12px', borderRadius: 6, border: 0, background: T.inv, color: T.ink, font: '600 13px ' + FONT_SANS, cursor: 'pointer' }}>Cut off {picked.length}</button><button type="button" className="tl-focus" onClick={() => setPicked([])} style={{ minHeight: 44, padding: '0 10px', border: 0, background: 'none', color: T.inv, textDecoration: 'underline', cursor: 'pointer' }}>Clear</button></>}
-          </span>
-        </div>
-      )}
       {!A.rs.length && <Card><div style={{ fontSize: 14.5, color: T.sub }}>No devices yet. Make an invitation under Codes and invitations, or run <code>tunlion add</code>.</div></Card>}
       {groups.map(([g, label]) => {
         const list = A.rs.filter((r) => r.group === g && match(r))
@@ -353,7 +333,6 @@ function Devices({ A }) {
             <Section>{label} · {list.length}</Section>
             {list.map((r) => (
               <div key={r.name} data-testid="device-row" style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: '12px 0', borderBottom: '1px solid ' + T.rule }}>
-                {g === 'gone' ? <span style={{ width: 22, flexShrink: 0 }} /> : <input type="checkbox" aria-label={'Select ' + r.name} checked={picked.includes(r.name)} onChange={() => pick(r.name)} style={{ width: 22, height: 22, marginTop: 2, accentColor: T.ink, flexShrink: 0 }} />}
                 <button type="button" onClick={() => A.open(r.name)} className="tl-focus" style={{ flex: 1, minWidth: 0, textAlign: 'left', border: 0, background: 'none', padding: 0, color: T.ink, cursor: 'pointer', display: 'grid', gap: 6, font: 'inherit' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}><b style={{ fontSize: 15, color: r.online === true ? T.ink : T.sub }}>{r.name}</b><Status testid="device-status" word={presence(r, A.state.now).word} tone={presence(r, A.state.now).tone} />{presence(r, A.state.now).seen && <span style={{ fontSize: 12.5, color: T.sub, ...TABULAR }}>{presence(r, A.state.now).seen}</span>}</span>
                   <span style={{ fontSize: 13, lineHeight: 1.45, color: T.sub, overflowWrap: 'anywhere' }}>{r.line}</span>
@@ -367,57 +346,6 @@ function Devices({ A }) {
   )
 }
 
-// The same ladder `tunlion promote` / `tunlion demote` shows: the rungs, the
-// current one marked, only the legal moves offered, a confirm that says what
-// changes and how to undo it.
-function Ladder({ A, name }) {
-  const { T } = useT()
-  const [pick, setPick] = React.useState(null)
-  const l = (A.state.ladder || []).find((x) => x.name === name)
-  if (!l) return null
-  const back = (m) => (m.dir === 'promote' ? 'demote' : 'promote')
-  const apply = (m) => {
-    setPick(null)
-    A.run(m.dir, { device: name, to: m.to }, `${name} is now ${m.label}. Undo: ${m.undo}`,
-      () => A.run(back(m), { device: name, to: l.rung }, `Undone: ${name} is ${l.label} again.`))
-  }
-  return (
-    <Card testid="ladder">
-      <Section>Change what {name} can do</Section>
-      {l.kind === 'theirs' && <div style={{ fontSize: 12.5, color: T.sub, marginBottom: 6 }}>Someone else's device: there is no "your device" rung, these are what it may do here.</div>}
-      <div style={{ display: 'grid', gap: 2 }}>
-        {l.rungs.slice().reverse().map((g) => (
-          <div key={g.rung} data-testid={'rung-' + g.rung} data-current={g.rung === l.rung ? 'yes' : 'no'} style={{ display: 'flex', gap: 10, alignItems: 'baseline', padding: '4px 0' }}>
-            <span aria-hidden="true" style={{ color: g.rung === l.rung ? T.accInk : T.sub }}>{g.rung === l.rung ? '●' : '○'}</span>
-            <span style={{ fontWeight: g.rung === l.rung ? 700 : 400, minWidth: 190 }}>{g.label}</span>
-            <span style={{ fontSize: 13, color: g.rung === 'shell' ? T.bad : T.sub }}>{g.meaning}</span>
-          </div>
-        ))}
-      </div>
-      {pick
-        ? (
-          <div data-testid="ladder-confirm" style={{ display: 'grid', gap: 6, marginTop: 10 }}>
-            <b>{name}: {l.label} → {pick.label}</b>
-            {pick.says.map((x, i) => <span key={i} style={{ fontSize: 13, color: pick.to === 'shell' ? T.bad : T.sub }}>{x}</span>)}
-            <span style={{ fontSize: 12.5, color: T.sub }}>Undo: {pick.undo}</span>
-            <span style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <Btn kind={pick.to === 'shell' || pick.to === 'cut' ? 'dan' : 'pri'} small testid="ladder-yes" onClick={() => apply(pick)}>{pick.to === 'cut' ? `Yes, cut off ${name}` : pick.to === 'shell' ? `Yes, ${name} may act as me` : 'Yes, do it'}</Btn>
-              <Btn kind="ghost" small onClick={() => setPick(null)}>No, go back</Btn>
-            </span>
-          </div>
-        )
-        : (
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-            {l.moves.length === 0 && <span style={{ fontSize: 13, color: T.sub }}>Nothing to change from here.</span>}
-            {l.moves.map((m) => m.needs_terminal
-              ? <span key={m.to} data-testid={'move-' + m.to} style={{ fontSize: 13, color: T.sub }}>To make it {m.label}: run <code>tunlion promote {name}</code> in a terminal; {name} joins once with a code.</span>
-              : <Btn key={m.to} small testid={'move-' + m.to} kind={m.dir === 'promote' ? 'sec' : 'ghost'} onClick={() => (m.confirm ? setPick(m) : apply(m))}>{m.dir === 'promote' ? 'Promote to' : 'Demote to'} {m.label}</Btn>)}
-          </div>
-        )}
-    </Card>
-  )
-}
-
 function Device({ A, sel }) {
   const { T, narrow } = useT()
   const [confirm, setConfirm] = React.useState(null)
@@ -426,16 +354,12 @@ function Device({ A, sel }) {
   if (!r) return <Page><Title>Forgotten</Title><div><Btn onClick={() => A.go('devices')}>Devices and people</Btn></div></Page>
   const gone = r.group === 'gone'
   const hist = toHistory(A.state).filter((h) => h.text.includes(r.name)).slice(0, 12)
-  const grant = (c) => A.run('grant', { device: r.name, cap: c }, `Applied on ${me}. ${r.name} can use ${capWord(c)} here.`, () => A.run('revoke-cap', { device: r.name, cap: c }, `Undone: ${r.name} can no longer use ${capWord(c)} here.`))
-  const revokeCap = (c, until) => A.run('revoke-cap', { device: r.name, cap: c }, `${r.name} can no longer use ${capWord(c)} on ${me}.`, until ? null : () => A.run('grant', { device: r.name, cap: c }, `Restored: ${r.name} can use ${capWord(c)} here.`))
-  const cut = () => A.run('cut', { device: r.name }, `${r.name} cut off. Undo restores access, not connections.`, () => A.run('restore', { device: r.name }, `${r.name} restored, as it was.`))
   return (
     <Page>
       <button type="button" onClick={() => A.go('devices')} className="tl-focus" style={{ alignSelf: 'flex-start', border: 0, background: 'none', color: T.sub, fontSize: 14, cursor: 'pointer', padding: '0 4px', minHeight: 44 }}>← Devices and people</button>
       <Title right={<Status testid="device-status" word={presence(r, A.state.now).word} tone={presence(r, A.state.now).tone} />} sub={presence(r, A.state.now).seen}>{r.name}</Title>
       <Line>{r.line}</Line>
       {r.caveats.length > 0 && <div style={{ fontSize: 13.5, color: T.sub }}>{r.caveats.join(' ')}</div>}
-      <Ladder A={A} name={r.name} />
       {!gone && (
         <div style={{ display: 'grid', gridTemplateColumns: narrow ? '1fr' : '1fr 1fr', gap: 16 }}>
           <Card testid="caps-here">
@@ -445,17 +369,11 @@ function Device({ A, sel }) {
               return (
                 <Row key={c}>
                   <span style={{ display: 'grid', gap: 2 }}><span style={{ fontSize: 15, color: row ? T.ink : T.sub }}>{capWord(c)}</span>{row && <span style={{ fontSize: 12.5, color: T.sub }}>{row.source}{row.valid_until ? ' · until ' + utc(row.valid_until) : ' · no end time'}</span>}</span>
-                  {row && /ceiling/.test(row.source || '')
-                    ? <span style={{ fontSize: 12.5, color: T.sub, maxWidth: 230, textAlign: 'right' }}>Came with its invitation. Cut it off to take this away.</span>
-                    : row
-                    ? <Btn kind="ghost" small label={`Remove ${capWord(c)}`} onClick={() => revokeCap(c, row.valid_until)}>Remove</Btn>
-                    : confirm === c
-                      ? <span style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}><span style={{ fontSize: 12.5, color: T.bad, maxWidth: 260 }}>A shell lets {r.name} do anything you can on {me}.</span><Btn kind="dan" small onClick={() => { setConfirm(null); grant(c) }}>Allow shell</Btn><Btn kind="ghost" small onClick={() => setConfirm(null)}>Keep off</Btn></span>
-                      : <Btn small label={`Allow ${capWord(c)}`} onClick={() => (c === 'shell' ? setConfirm('shell') : grant(c))}>Allow</Btn>}
+                  <span data-testid={'cap-' + c} style={{ fontSize: 13, color: row ? T.ink : T.sub }}>{row ? 'allowed' : 'not allowed'}</span>
                 </Row>
               )
             })}
-            <div style={{ fontSize: 12.5, color: T.sub, marginTop: 10 }}>{me} is the device being reached, so these apply here at once.</div>
+            <div data-testid="owner-proof" style={{ fontSize: 12.5, color: T.sub, marginTop: 10, lineHeight: 1.5 }}>This is the access engine's answer on {me}. Changing it needs owner proof, in a terminal: <code>tunlion pending add grant</code>{/*names*/} to allow, <code>tunlion pending add freeze</code>{/*names*/} to cut {r.name} off, then <code>tunlion pending confirm</code>.</div>
           </Card>
           <Card>
             <Section>{me} can use {r.name} for</Section>
@@ -465,14 +383,10 @@ function Device({ A, sel }) {
       )}
       {hist.length > 0 && !narrow && <Card><Section>History · from {me}'s log</Section>{hist.map((h, i) => <div key={i} style={{ padding: '8px 0', borderBottom: '1px solid ' + T.rule, font: '500 12.5px/1.45 ' + FONT_MONO, color: T.sub, overflowWrap: 'anywhere' }}>{h.text}</div>)}</Card>}
       <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-        {gone
-          ? (r.state === 'revoked' ? <Btn kind="pri" onClick={() => A.run('restore', { device: r.name }, `${r.name} restored, as it was.`)}>Restore</Btn> : <span style={{ fontSize: 13.5, color: T.sub }}>Its access ended. To let it back in, make a new invitation.</span>)
-          : confirm === 'cut'
-            ? <><span style={{ fontSize: 14 }}>{r.name} is online now. Cut it off and close its connections? Undo restores access, not the connections.</span><Btn kind="dan" onClick={() => { setConfirm(null); cut() }}>Cut off and close</Btn><Btn onClick={() => setConfirm(null)}>Keep</Btn></>
-            : <Btn kind="dan" testid="cut" onClick={() => (r.online ? setConfirm('cut') : cut())}>Cut off</Btn>}
+        {gone && <span style={{ fontSize: 13.5, color: T.sub }}>{r.state === 'revoked' ? <>It is cut off here. To let it back in: <code>tunlion devices forget {r.name} -y</code>, then enrol it again with <code>tunlion add --for {r.name}</code>.</> : 'Its access ended. To let it back in, make a new invitation.'}</span>}
         {confirm === 'forget'
-          ? <><span style={{ fontSize: 14 }}>Forget {r.name} on {me}? This can't be undone; you would pair again to get it back.</span><Btn kind="dan" onClick={() => { setConfirm(null); A.run('forget', { device: r.name }, `Forgot ${r.name} on ${me}.`).then(() => A.go('devices')) }}>Forget</Btn><Btn onClick={() => setConfirm(null)}>Keep</Btn></>
-          : <Btn kind="ghost" onClick={() => setConfirm('forget')}>Forget</Btn>}
+          ? <><span style={{ fontSize: 14 }}>{r.online ? `${r.name} is online now. ` : ''}Forget {r.name} on {me}? This can't be undone; you would pair again to get it back.</span><Btn kind="dan" testid="forget-yes" onClick={() => { setConfirm(null); A.run('forget', { device: r.name }, `Forgot ${r.name} on ${me}.`).then(() => A.go('devices')) }}>Forget</Btn><Btn onClick={() => setConfirm(null)}>Keep</Btn></>
+          : <Btn kind="ghost" testid="forget" onClick={() => setConfirm('forget')}>Forget</Btn>}
       </div>
     </Page>
   )
@@ -687,11 +601,9 @@ function Asks({ A }) {
 function Exposure({ A }) {
   const { T, narrow } = useT()
   const tone = { high: 'bad', mid: 'acc', low: 'n' }
-  const fix = (x) => {
-    if (x.open) return A.open(x.open)
-    const msg = x.act.verb === 'cut' ? `${x.name} cut off.` : `${x.name} can no longer open a shell on ${A.state.me.name}.`
-    A.run(x.act.verb, x.act, msg)
-  }
+  // Every fix opens the device: changing access needs owner proof, which
+  // the page states there; nothing here writes.
+  const fix = (x) => A.open(x.open)
   return (
     <Page>
       <Title sub={`What can reach ${A.state.me.name}, riskiest first. Each item has one fix, or mark it as fine.`}>Exposure</Title>

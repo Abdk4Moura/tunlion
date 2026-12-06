@@ -302,7 +302,7 @@ pub async fn mount_cmd(
             return Err(e);
         }
     };
-    let peer_name = crate::l3::strip_mesh_suffix(peer, crate::l3::mesh_name().as_deref());
+    let peer_name = crate::l3::strip_mesh_suffix(peer, &crate::l3::mesh_names());
 
     // Build the sshfs command.
     let build_sshfs = |info: &crate::l2::PeerSshInfo, use_l3: bool| -> std::process::Command {

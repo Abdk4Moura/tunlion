@@ -140,6 +140,12 @@ pub struct LinkGuard {
 }
 
 impl LinkGuard {
+    /// What an identity proof on `t`, the link this guard backs, signs
+    /// (`filament_peerloop::conn::proof_fps`).
+    pub(crate) async fn proof_fps(&self, t: &Arc<dyn Transport>) -> Option<(String, String)> {
+        filament_peerloop::conn::transport_proof_fps(Some(t), self.peer.as_deref()).await
+    }
+
     /// Keep the link alive forever (leaks sio+peer, as the long-lived tunnels
     /// want). Consumes the guard.
     pub(crate) fn forget(mut self) {
@@ -548,6 +554,15 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
+/// Why a device known here only through its auth key could not be reached:
+/// it has no pair secret to dial, so it is reached only over the link this
+/// device's daemon holds with it, and there was none. Pure.
+pub(crate) fn key_member_unreachable(peer: &str) -> String {
+    format!(
+        "'{peer}' joined this mesh with an auth key: it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+    )
+}
+
 /// The ICE route of the last WebRTC link this process brought up, per peer
 /// name ("relay", "direct over eth0", ...). Read once by the caller.
 static LAST_ROUTE: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -670,6 +685,12 @@ async fn bring_up_to_known_in_span(
                 }
                 None => match (crate::fleet_indexed_name(peer_name), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
+                    _ if crate::device_names::is_key_member_only(peer_name) => {
+                        return Err(crate::exit_codes::err(
+                            crate::exit_codes::ExitKind::Unreachable,
+                            key_member_unreachable(peer_name),
+                        ))
+                    }
                     _ => bail!(
                         "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)"
                     ),
@@ -1653,6 +1674,17 @@ async fn pump_initiator(mut rx: mpsc::UnboundedReceiver<Ev>, mux: Arc<Mux>) {
                         }
                     }
                 }
+                // The peer cut this device (freeze, removal): record why on
+                // the mux, so a stream that ends with the link reports the
+                // refusal instead of a clean exit.
+                Some("link-revoked") => {
+                    let _ = filament_peerloop::l2::mux::answer_link_revoked(
+                        Some(&mux),
+                        vec![mux.transport()],
+                        &v,
+                    )
+                    .await;
+                }
                 _ => {}
             },
             Ev::Chunk(_pid, sid, _offset, data) if is_l2_sid(sid) => {
@@ -1809,6 +1841,12 @@ pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
 #[cfg(feature = "forward-server")]
 fn forward_refusal_fix(peer: &str, reason: &str) -> Option<(String, Option<String>)> {
     let code = crate::refusal::code_from_reason(reason)?;
+    // A forward asks to connect, never for a shell: a missing grant is the
+    // port's (connect) remedy, not the shell one.
+    let code = match code {
+        crate::refusal::Code::NotGranted | crate::refusal::Code::ShellOff => crate::refusal::Code::TunnelOff,
+        c => c,
+    };
     let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
     Some(crate::refusal::remedy_from_reason(code, peer, &me, reason))
 }
@@ -2430,6 +2468,8 @@ pub async fn forward_cmd(
     if !crate::devices_load()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(peer))
+        // A member through an auth key: reached over the daemon's link.
+        && !crate::device_names::is_key_member_only(peer)
     {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \

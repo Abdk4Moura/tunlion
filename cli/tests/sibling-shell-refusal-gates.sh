@@ -7,7 +7,7 @@
 #
 # Owner report: a fleet sibling (Windows, so no daemon control socket and no
 # brokered rendezvous) ran `tunlion shell ci-worker-N` against a CI worker
-# serving `up --userspace --shell-only <owner>`, saw "waiting for known
+# serving shell to its owner, saw "waiting for known
 # device..." and then "can't reach ... couldn't establish a link in 45s",
 # although the worker was online.
 #
@@ -15,19 +15,20 @@
 #
 #   alpha    owner (`tunlion init`), its own acceptor
 #   bravo    enrolled device, the dialing sibling
-#   charlie  enrolled device, serving `up --userspace --shell-only alpha`
+#   charlie  enrolled device, `up --userspace`; its own access store decides
 #
 # Gates:
 #   B   brokered: bravo's daemon is reachable, so the dial meets charlie on a
 #       private brokered rendezvous; shell is refused within the bound, names
-#       the refusal, and prints the grant command
+#       the missing grant, and prints the command that asks for it
 #   W   Windows-shaped: bravo's control socket is hidden (the daemon keeps
 #       running, as on Windows), so the dial falls back to the fleet secret
 #       and meets every fleet device on the shared channel; same expectations,
 #       repeated because which device answers first is a race
 #   G   no authorization was weakened: no attempt produced a shell, and after
-#       charlie grants bravo shell (`tunlion grant bravo shell`, the printed
-#       command) bravo's shell runs, brokered and over the fleet secret
+#       charlie's owner grants bravo shell in charlie's access store (owner
+#       proof, lib/access.sh) bravo's shell runs, brokered and over the fleet
+#       secret
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -64,14 +65,18 @@ start_acceptor "$DA"
 enroll_delegate bravo
 enroll_delegate charlie --allow transfer,shell
 
-say "setup: bravo plain up, charlie up --userspace --shell-only alpha"
+say "setup: bravo plain up, charlie up --userspace"
 env HOME="$WORK/home-bravo" TUNLION_CONFIG_DIR="$WORK/bravo" TUNLION_LOG=debug \
   "$BIN" --server "$SERVER" up --dir "$WORK/bravo-drop" >"$WORK/up-bravo.log" 2>&1 &
 FIX_PIDS+=($!)
 env HOME="$WORK/home-charlie" TUNLION_CONFIG_DIR="$WORK/charlie" TUNLION_LOG=debug \
   "$BIN" --server "$SERVER" up --userspace --dir "$WORK/charlie-drop" \
-  --shell-only alpha --i-know --no-interactive >"$WORK/up-charlie.log" 2>&1 &
+  --no-interactive >"$WORK/up-charlie.log" 2>&1 &
 FIX_PIDS+=($!)
+# bravo enrolled in charlie's access store with no grant: its shell is then
+# refused for the missing grant, not as an unknown device.
+HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" >"$WORK/enrol-bravo.log" 2>&1 \
+  || fixture_die "setup: enrolling bravo on charlie failed: $(tail -3 "$WORK/enrol-bravo.log" | tr '\n' ' ')"
 wait_log "$WORK/up-bravo.log" "fleet device 'charlie' joined the mesh" 60 \
   || fixture_die "setup: bravo never admitted charlie: $(grep -iE 'fleet|roster' "$WORK/up-bravo.log" | tail -5)"
 wait_log "$WORK/up-charlie.log" "fleet device 'bravo' joined the mesh" 30 \
@@ -94,8 +99,9 @@ assert_refused() { # assert_refused TAG MARK
   if [ "$(fs_rc)" != 0 ] && [ "$secs" -le "$REFUSE_SECS" ] && ! grep -q "can't reach" "$out"; then
     ok "gate$1-1: refused in ${secs}s, not reported as unreachable"
   else bad "gate$1-1: rc=$(fs_rc) after ${secs}s: $(tail -4 "$out" | tr '\n' ' ')"; fi
-  if grep -q "tunlion grant bravo shell" "$out"; then ok "gate$1-2: names the exact grant command"
-  else bad "gate$1-2: no 'tunlion grant bravo shell' hint: $(tail -4 "$out" | tr '\n' ' ')"; fi
+  if grep -q "shell refused: no grant allows it" "$out" && grep -q -- "--request" "$out"; then
+    ok "gate$1-2: names the missing grant and the command that asks for it"
+  else bad "gate$1-2: no missing-grant reason or '--request' hint: $(tail -4 "$out" | tr '\n' ' ')"; fi
 }
 
 say "B: brokered dial (bravo's daemon answers its control socket)"
@@ -122,7 +128,8 @@ for i in $(seq 1 "$W_REPS"); do try_shell "W$i" SHELL-MARK-W; assert_refused "W$
 show_sock
 
 say "G: the refusal is the grant decision, not a broken link"
-as_node charlie grant bravo shell >/dev/null 2>&1 || bad "gateG-setup: charlie could not grant bravo shell"
+HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" shell >"$WORK/grant-G.log" 2>&1 \
+  || bad "gateG-setup: charlie could not grant bravo shell: $(tail -3 "$WORK/grant-G.log" | tr '\n' ' ')"
 sleep 2
 try_shell G SHELL-MARK-G
 if [ "$(fs_rc)" = 0 ] && grep -q SHELL-MARK-G "$WORK/G.out"; then ok "gateG1: shell runs once charlie granted it"

@@ -14,20 +14,20 @@
 //! open <overlay v6>/128 <mtu>   ->  ok <utunN>   (the descriptor rides this reply)
 //! addr <overlay v4>/32          ->  ok
 //! route add|del <prefix>        ->  ok
-//! dns set <mesh name>           ->  ok
+//! dns set <label> [<local name>] ->  ok
 //! dns clear                     ->  ok
 //! anything refused              ->  err <why>
 //! ```
 //!
-//! `dns set` points the system resolver at the device-name responder
-//! ([`crate::l3::dns::RESPONDER_V6`], on this connection's utun) for ONE
-//! domain, the mesh name: one volatile dynamic-store key ([`DNS_KEY`]) with
-//! the responder as its only server and the mesh name as its only match
-//! domain, which macOS also adds to the search list (bare names). It writes no
-//! file, survives no reboot, and is removed when the connection closes. The
-//! name must be a single private label: never a public domain the upstream DNS
-//! answers for, a special-use name, or a domain another resolver (a VPN)
-//! already claims.
+//! `dns set <label> [<alias>]` points the system resolver at the device-name
+//! responder ([`crate::l3::dns::RESPONDER_V6`], on this connection's utun) for
+//! AT MOST TWO domains, the mesh label and the owner's local mesh name: one volatile
+//! dynamic-store key ([`DNS_KEY`]) with the responder as its only server and
+//! those domains as its only match domains, and one ([`DNS_KEY_BARE`]) that
+//! searches `b.<label>` (bare names). It writes no file, survives no reboot,
+//! and is removed when the connection closes. Each domain must be a single
+//! private label: never a public domain the upstream DNS answers for, a
+//! special-use name, or a domain another resolver (a VPN) already claims.
 //!
 //! `open` comes first and once per connection; everything after it applies to
 //! the utun that connection created, so a request cannot name an interface.
@@ -50,8 +50,47 @@ pub const BINARY: &str = "/Library/PrivilegedHelperTools/autumated.tunlion.utun-
 /// The LaunchDaemon plist.
 pub const PLIST: &str = "/Library/LaunchDaemons/autumated.tunlion.utun-helper.plist";
 
-/// Longest request line accepted; the longest valid one is well under this.
-const MAX_LINE: usize = 128;
+/// The helper's protocol and behaviour version, recorded in its plist at
+/// install. Bump it ONLY when what the helper accepts or does changes; a
+/// tunlion of another build with the same protocol needs no reinstall.
+/// 1: `dns set <label>`. 2: `dns set <label> [<local name>]`, the DNS keys
+/// removed on SIGTERM, and a long line refused without ending the session.
+/// An older helper refuses what it does not know (its parser is strict), so a
+/// newer request fails closed there; the daemon then registers the label
+/// alone.
+pub const PROTOCOL: u32 = 2;
+
+/// The helper's reply reason for a request form it does not know. Every
+/// protocol so far has sent exactly this, so a newer request to an older
+/// helper is told apart from a refusal of its contents.
+pub const UNKNOWN_REQUEST: &str = "unknown request";
+
+/// A request the helper refused, with its reason as the helper sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub request: String,
+    pub reason: String,
+}
+
+impl Refused {
+    /// The helper does not know this request form (an older protocol).
+    pub fn unknown_request(&self) -> bool {
+        self.reason == UNKNOWN_REQUEST
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the network helper refused `{}`: {}", self.request, self.reason)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Longest request line accepted: longer than the longest valid request
+/// (`dns set` with two 63-byte labels,
+/// 135 bytes); a longer line gets an error reply, never the end of the session.
+const MAX_LINE: usize = 160;
 /// Shortest route prefix accepted, per family. Anything shorter is a default
 /// route or one of its halves (`0.0.0.0/1` + `128.0.0.0/1`), which would
 /// capture the traffic that carries the overlay.
@@ -99,14 +138,44 @@ impl std::fmt::Debug for DnsLabel {
     }
 }
 
+/// The domains one `dns set` names: the mesh label, and at most one more
+/// (the local mesh name), different from it. Fixed-size so a request stays `Copy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DnsDomains {
+    first: DnsLabel,
+    second: Option<DnsLabel>,
+}
+
+impl DnsDomains {
+    /// One or two labels, each valid, the two different.
+    pub fn new(labels: &[&str]) -> Result<DnsDomains, String> {
+        match labels {
+            [a] => Ok(DnsDomains { first: DnsLabel::new(a)?, second: None }),
+            [a, b] if a == b => Err("the two domains must differ".into()),
+            [a, b] => Ok(DnsDomains { first: DnsLabel::new(a)?, second: Some(DnsLabel::new(b)?) }),
+            _ => Err("dns set takes one or two domains".into()),
+        }
+    }
+
+    /// The label first, then the local mesh name.
+    pub fn labels(&self) -> Vec<DnsLabel> {
+        std::iter::once(self.first).chain(self.second).collect()
+    }
+
+    /// The label, whose `b.<label>` is searched.
+    pub fn first(&self) -> DnsLabel {
+        self.first
+    }
+}
+
 /// One parsed request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Open { addr: Ipv6Addr, mtu: u32 },
     Addr(Ipv4Addr),
     Route { add: bool, net: Prefix },
-    /// `Some`: route the mesh name to the responder; `None`: withdraw it.
-    Dns(Option<DnsLabel>),
+    /// `Some`: route the domains to the responder; `None`: withdraw them.
+    Dns(Option<DnsDomains>),
 }
 
 /// Parse one request line (without its newline). Strict: exact token count,
@@ -142,9 +211,9 @@ pub fn parse(line: &str) -> Result<Request, String> {
             }
             Ok(Request::Route { add: *verb == "add", net })
         }
-        ["dns", "set", label] => Ok(Request::Dns(Some(DnsLabel::new(label)?))),
+        ["dns", "set", rest @ ..] if !rest.is_empty() => Ok(Request::Dns(Some(DnsDomains::new(rest)?))),
         ["dns", "clear"] => Ok(Request::Dns(None)),
-        _ => Err("unknown request".into()),
+        _ => Err(UNKNOWN_REQUEST.into()),
     }
 }
 
@@ -202,10 +271,10 @@ pub struct Host<'a> {
     /// Public prefixes the installer allowed (root-owned, from the plist).
     pub allow: &'a [Prefix],
     /// For `dns set`: the domains other resolvers already handle
-    /// ([`parse_resolver_domains`]), and what the upstream DNS says about the
-    /// label as a domain.
+    /// ([`parse_resolver_domains`]), and what the upstream DNS says about
+    /// each requested domain, in request order.
     pub resolver_domains: &'a [String],
-    pub upstream: crate::l3::dns::Upstream,
+    pub upstream: [crate::l3::dns::Upstream; 2],
 }
 
 impl Host<'_> {
@@ -349,16 +418,18 @@ pub fn validate(req: &Request, opened: bool, host: &Host) -> Result<(), String> 
             }
         }
         Request::Dns(None) => {}
-        Request::Dns(Some(label)) => {
-            let l = label.as_str();
-            // Fail closed: only a name the upstream DNS says does not exist.
-            match host.upstream {
-                crate::l3::dns::Upstream::Absent => {}
-                crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
-                crate::l3::dns::Upstream::Unknown => return Err(format!("could not check that {l} is not a public domain")),
-            }
-            if let Some(d) = crate::l3::dns::domain_taken(l, host.resolver_domains) {
-                return Err(format!("this host already resolves {d} (a search domain or another resolver's domain)"));
+        Request::Dns(Some(domains)) => {
+            for (label, upstream) in domains.labels().iter().zip(host.upstream) {
+                let l = label.as_str();
+                // Fail closed: only a name the upstream DNS says does not exist.
+                match upstream {
+                    crate::l3::dns::Upstream::Absent => {}
+                    crate::l3::dns::Upstream::Resolves => return Err(format!("{l} is a public domain")),
+                    crate::l3::dns::Upstream::Unknown => return Err(format!("could not check that {l} is not a public domain")),
+                }
+                if let Some(d) = crate::l3::dns::domain_taken(l, host.resolver_domains) {
+                    return Err(format!("this host already resolves {d} (a search domain or another resolver's domain)"));
+                }
             }
         }
     }
@@ -406,16 +477,17 @@ pub fn parse_resolver_domains(scutil_dns: &str) -> Vec<String> {
 pub const SEARCH_ORDER: u32 = 2_000_000;
 
 /// The `scutil` script for a `dns` request: write [`DNS_KEY`] with the
-/// responder as the only server, `label` as the only match domain, and the
-/// search order last; or remove it. Pure.
-pub fn dns_script(label: Option<DnsLabel>) -> String {
-    match label {
-        Some(l) => format!(
+/// responder as the only server and the requested domains as the only match
+/// domains, and [`DNS_KEY_BARE`] searching `b.<label>`, last; or remove both.
+/// Pure.
+pub fn dns_script(domains: Option<DnsDomains>) -> String {
+    match domains {
+        Some(d) => format!(
             "d.init\nd.add ServerAddresses * {r}\nd.add SupplementalMatchDomains * {m}\nd.add SupplementalMatchDomainsNoSearch # 1\nset {DNS_KEY}\n\
              d.init\nd.add ServerAddresses * {r}\nd.add SupplementalMatchDomains * {b}\nd.add SearchOrder # {SEARCH_ORDER}\nset {DNS_KEY_BARE}\nquit\n",
             r = crate::l3::dns::RESPONDER_V6,
-            m = l.as_str(),
-            b = crate::l3::dns::bare_domain(l.as_str())
+            m = d.labels().iter().map(|l| l.as_str()).collect::<Vec<_>>().join(" "),
+            b = crate::l3::dns::bare_domain(d.first().as_str())
         ),
         None => format!("remove {DNS_KEY}\nremove {DNS_KEY_BARE}\nquit\n"),
     }
@@ -507,6 +579,23 @@ mod shell {
         }
         // A key left by a helper that did not get to clean up (a crash).
         let _ = scutil(&dns_script(None));
+        // `launchctl bootout` (uninstall) sends SIGTERM: remove both keys
+        // then, from a thread of its own (no work in a signal handler).
+        // SIGTERM is blocked here, before any other thread exists, so every
+        // thread inherits the block and only `sigwait` takes it.
+        unsafe {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            std::thread::spawn(move || {
+                let mut sig = 0;
+                libc::sigwait(&set, &mut sig);
+                let _ = scutil(&dns_script(None));
+                let _ = std::fs::remove_file(SOCKET);
+                std::process::exit(0);
+            });
+        }
         let _ = std::fs::remove_file(SOCKET);
         let listener = UnixListener::bind(SOCKET).with_context(|| format!("bind {SOCKET}"))?;
         let c = std::ffi::CString::new(SOCKET).expect("no NUL");
@@ -560,7 +649,7 @@ mod shell {
         let _ = s.set_read_timeout(Some(OPEN_WITHIN));
         let mut st = Session { utun: None, own: Vec::new(), routes: HashSet::new(), allow };
         while let Some(line) = read_line(&mut s) {
-            let reply = match handle(&mut st, &line) {
+            let reply = match line.clone().and_then(|l| handle(&mut st, &l)) {
                 Ok(Some((fd, name))) => {
                     let _ = s.set_read_timeout(None);
                     send_with_fd(&s, format!("ok {name}\n").as_bytes(), fd)
@@ -588,8 +677,8 @@ mod shell {
     }
 
     /// A root daemon (no helper) registers the mesh name itself.
-    pub fn apply_dns(label: Option<DnsLabel>) -> Result<()> {
-        scutil(&dns_script(label))
+    pub fn apply_dns(domains: Option<DnsDomains>) -> Result<()> {
+        scutil(&dns_script(domains))
     }
 
     /// Run one `scutil` script (stdin). Absolute path, fixed arguments.
@@ -634,12 +723,16 @@ mod shell {
         };
         // Our own registration (any resolver at the responder) is not
         // "another resolver": `parse_resolver_domains` leaves it out.
+        let unknown = crate::l3::dns::Upstream::Unknown;
         let (resolver_domains, upstream) = match req {
-            Request::Dns(Some(l)) => (
-                resolver_domains().map_err(|e| format!("{e:#}"))?,
-                crate::l3::public_domain_check(l.as_str()),
-            ),
-            _ => (Vec::new(), crate::l3::dns::Upstream::Unknown),
+            Request::Dns(Some(d)) => {
+                let mut up = [unknown; 2];
+                for (slot, l) in up.iter_mut().zip(d.labels()) {
+                    *slot = crate::l3::public_domain_check(l.as_str());
+                }
+                (resolver_domains().map_err(|e| format!("{e:#}"))?, up)
+            }
+            _ => (Vec::new(), [unknown; 2]),
         };
         let host = Host {
             addrs: &addrs,
@@ -686,8 +779,8 @@ mod shell {
                 }
                 Ok(None)
             }
-            Request::Dns(label) => {
-                scutil(&dns_script(label)).map_err(e)?;
+            Request::Dns(domains) => {
+                scutil(&dns_script(domains)).map_err(e)?;
                 Ok(None)
             }
         }
@@ -710,13 +803,19 @@ mod shell {
 
     /// Read one request line, byte by byte (requests are tiny). `None` at EOF,
     /// on an error, or for a line longer than the protocol allows.
-    fn read_line(s: &mut UnixStream) -> Option<String> {
+    /// One request line: `None` when the connection ends, `Some(Err)` for a
+    /// line that is too long or not UTF-8 (read to its end and refused, so the
+    /// session and its overlay carry on).
+    fn read_line(s: &mut UnixStream) -> Option<Result<String, String>> {
         let mut line = Vec::new();
+        let mut too_long = false;
         let mut b = [0u8; 1];
         loop {
             match s.read(&mut b) {
-                Ok(1) if b[0] == b'\n' => return String::from_utf8(line).ok(),
+                Ok(1) if b[0] == b'\n' && too_long => return Some(Err(format!("request longer than {MAX_LINE} bytes"))),
+                Ok(1) if b[0] == b'\n' => return Some(String::from_utf8(line).map_err(|_| "request is not UTF-8".to_string())),
                 Ok(1) if line.len() < MAX_LINE => line.push(b[0]),
+                Ok(1) => too_long = true,
                 _ => return None,
             }
         }
@@ -779,10 +878,12 @@ mod shell {
         let mut guard = SESSION.lock().unwrap_or_else(|p| p.into_inner());
         let s = guard.as_mut().ok_or_else(|| anyhow!("no network helper session (not root, no helper utun)"))?;
         s.write_all(format!("{req}\n").as_bytes())?;
-        let reply = read_line(s).ok_or_else(|| anyhow!("the network helper closed the connection"))?;
+        let reply = read_line(s)
+            .ok_or_else(|| anyhow!("the network helper closed the connection"))?
+            .map_err(|e| anyhow!("the network helper's reply: {e}"))?;
         match reply.as_str() {
             "ok" => Ok(()),
-            r => bail!("the network helper refused `{req}`: {}", r.trim_start_matches("err ")),
+            r => Err(super::Refused { request: req.to_string(), reason: r.trim_start_matches("err ").to_string() }.into()),
         }
     }
 
@@ -866,7 +967,7 @@ ff00::/8                                ::1                                     
             own_if: Some("utun4"),
             allow: &[],
             resolver_domains: &[],
-            upstream: crate::l3::dns::Upstream::Unknown,
+            upstream: [crate::l3::dns::Upstream::Unknown; 2],
         }
     }
 
@@ -876,15 +977,20 @@ ff00::/8                                ::1                                     
         use crate::l3::dns::Upstream;
         assert_eq!(parse("dns clear"), Ok(Request::Dns(None)));
         let Ok(Request::Dns(Some(l))) = parse("dns set home-lab") else { panic!("parses") };
-        assert_eq!(l.as_str(), "home-lab");
-        for bad in ["dns set", "dns set a.b", "dns set local", "dns set HOME", "dns set home.", "dns set home extra", "dns off", "dns set -x"] {
+        assert_eq!(l.labels().iter().map(|l| l.as_str()).collect::<Vec<_>>(), ["home-lab"]);
+        let Ok(Request::Dns(Some(two))) = parse("dns set aerukz4jvp lion") else { panic!("two parse") };
+        assert_eq!(two.labels().iter().map(|l| l.as_str()).collect::<Vec<_>>(), ["aerukz4jvp", "lion"]);
+        for bad in [
+            "dns set", "dns set a.b", "dns set local", "dns set HOME", "dns set home.", "dns off", "dns set -x",
+            "dns set home home", "dns set a b c", "dns set lab local", "dns set lab Lion", "dns set lab b.c",
+        ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
         let (addrs, subnets) = lan();
         let own = [a(ME6)];
         let base = host(&own, &addrs, &subnets);
         let req = parse("dns set lab").unwrap();
-        let with = |up: Upstream, doms: &'static [String]| Host { upstream: up, resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        let with = |up: Upstream, doms: &'static [String]| Host { upstream: [up, Upstream::Unknown], resolver_domains: doms, ..host(&own, &addrs, &subnets) };
         assert_eq!(validate(&req, false, &with(Upstream::Absent, &[])), Err("open first".into()));
         assert_eq!(validate(&req, true, &with(Upstream::Absent, &[])), Ok(()));
         // Fail closed: a public domain, or an unanswered check, is refused.
@@ -898,6 +1004,15 @@ ff00::/8                                ::1                                     
         let unrelated: &'static [String] = Box::leak(vec!["local".to_string(), "flab".to_string()].into_boxed_slice());
         assert_eq!(validate(&req, true, &with(Upstream::Absent, unrelated)), Ok(()));
         assert_eq!(validate(&parse("dns clear").unwrap(), true, &base), Ok(()));
+        // Two domains: each is checked on its own; one bad one refuses both.
+        let two = parse("dns set lab lion").unwrap();
+        let both = |a: Upstream, b: Upstream, doms: &'static [String]| Host { upstream: [a, b], resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        assert_eq!(validate(&two, true, &both(Upstream::Absent, Upstream::Absent, &[])), Ok(()));
+        assert!(validate(&two, true, &both(Upstream::Absent, Upstream::Resolves, &[])).unwrap_err().contains("lion is a public domain"));
+        assert!(validate(&two, true, &both(Upstream::Absent, Upstream::Unknown, &[])).unwrap_err().contains("could not check that lion"));
+        let vpn_lion: &'static [String] = Box::leak(vec!["corp.lion".to_string()].into_boxed_slice());
+        assert!(validate(&two, true, &both(Upstream::Absent, Upstream::Absent, vpn_lion)).unwrap_err().contains("corp.lion"));
+        assert_eq!(validate(&two, false, &both(Upstream::Absent, Upstream::Absent, &[])), Err("open first".into()));
     }
 
     /// Our own resolvers (at the responder), and their domain on the search
@@ -909,6 +1024,24 @@ ff00::/8                                ::1                                     
         assert_eq!(doms, vec!["corp.example".to_string(), "vpn.corp".to_string()]);
         assert_eq!(crate::l3::dns::domain_taken("lab", &doms), None, "our stale keys never block our own name");
         assert_eq!(crate::l3::dns::domain_taken("corp", &doms), Some("vpn.corp"), "another resolver's still do");
+    }
+
+    /// Fail closed across protocols: a request form this helper does not
+    /// know is refused whole, never half-applied (an older helper refuses
+    /// `dns set <label> <local name>` the same way this one refuses a third
+    /// domain or a new verb).
+    #[test]
+    fn unknown_request_forms_are_refused() {
+        for bad in ["dns set a b c", "dns add lab", "dns set", "names on", "route add", "open"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        // An unknown form is refused with the reason every protocol sends, and
+        // only that reason marks a refusal as "this helper is older".
+        assert_eq!(parse("names on"), Err(UNKNOWN_REQUEST.to_string()));
+        let old = Refused { request: "dns set a b".into(), reason: UNKNOWN_REQUEST.into() };
+        assert!(old.unknown_request());
+        let content = Refused { request: "dns set a b".into(), reason: "b is a public domain".into() };
+        assert!(!content.unknown_request());
     }
 
     /// Every reply is one line, so a multi-line error never shifts the
@@ -928,6 +1061,11 @@ ff00::/8                                ::1                                     
             format!("d.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * lab\nd.add SupplementalMatchDomainsNoSearch # 1\nset {DNS_KEY}\nd.init\nd.add ServerAddresses * fdf1:1af7:c30d::53\nd.add SupplementalMatchDomains * b.lab\nd.add SearchOrder # 2000000\nset {DNS_KEY_BARE}\nquit\n")
         );
         assert_eq!(dns_script(None), format!("remove {DNS_KEY}\nremove {DNS_KEY_BARE}\nquit\n"));
+        // Two domains share the match key; only the label is searched.
+        let Ok(Request::Dns(two)) = parse("dns set aerukz4jvp lion") else { panic!() };
+        let s = dns_script(two);
+        assert!(s.contains("d.add SupplementalMatchDomains * aerukz4jvp lion\n"), "{s}");
+        assert!(s.contains("d.add SupplementalMatchDomains * b.aerukz4jvp\n") && !s.contains("b.lion"), "{s}");
         let scutil = "DNS configuration\n\nresolver #1\n  search domain[0] : home\n  nameserver[0] : 1.1.1.1\n\nresolver #2\n  domain   : local\n  options  : mdns\n\nresolver #3\n  domain   : Corp.Example.\n";
         assert_eq!(parse_resolver_domains(scutil), vec!["corp.example".to_string(), "home".to_string(), "local".to_string()]);
         // The host's own search domain `lan` is taken: `dns set lan` is refused.
@@ -936,7 +1074,7 @@ ff00::/8                                ::1                                     
         assert_eq!(doms, ["lan".to_string(), "office.corp".to_string()]);
         let (addrs, subnets) = lan();
         let own = [a(ME6)];
-        let h = Host { upstream: crate::l3::dns::Upstream::Absent, resolver_domains: doms, ..host(&own, &addrs, &subnets) };
+        let h = Host { upstream: [crate::l3::dns::Upstream::Absent; 2], resolver_domains: doms, ..host(&own, &addrs, &subnets) };
         assert!(validate(&parse("dns set lan").unwrap(), true, &h).unwrap_err().contains("already resolves lan"));
         assert!(validate(&parse("dns set corp").unwrap(), true, &h).unwrap_err().contains("office.corp"));
         assert_eq!(validate(&parse("dns set meshlab").unwrap(), true, &h), Ok(()));

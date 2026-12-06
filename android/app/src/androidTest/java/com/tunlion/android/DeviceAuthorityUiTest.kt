@@ -391,11 +391,11 @@ internal fun policyOf(device: CoreDevice) = CoreDevicePolicy(
 )
 
 private fun receipt(mode: CoreRemovalMode, name: String) = when (mode) {
-    CoreRemovalMode.FORGET -> CoreRemovalReceipt(mode, name, "device-key", 1_900_000_000L, 2, true,
+    CoreRemovalMode.FORGET -> CoreRemovalReceipt(mode, name, "device-key", 1_900_000_000L, true,
         CoreSessionsSummary.ENDS_ON_RECHECK, true, true, emptyList())
-    CoreRemovalMode.CUT_OFF -> CoreRemovalReceipt(mode, name, "device-key", null, 0, false,
+    CoreRemovalMode.CUT_OFF -> CoreRemovalReceipt(mode, name, "device-key", null, false,
         CoreSessionsSummary.ENDS_ON_RECHECK, true, false, emptyList())
-    CoreRemovalMode.RESTORE -> CoreRemovalReceipt(mode, name, "device-key", null, 0, false,
+    CoreRemovalMode.RESTORE -> CoreRemovalReceipt(mode, name, "device-key", null, false,
         CoreSessionsSummary.NOT_TOUCHED, true, false, emptyList())
 }
 

@@ -18,7 +18,6 @@ use crate::conn::Conn;
 use crate::default_drop_dir;
 use crate::display_name;
 use crate::enrollment::enroll_cmd;
-use crate::fleet_support::ensure_self_genesis_header;
 use crate::fmt_short_duration;
 use crate::format_approval_expiry;
 use crate::identity;
@@ -171,6 +170,14 @@ pub(crate) fn has_identity() -> bool {
         .flatten()
         .is_some()
         || local_device_cert_path().exists()
+}
+
+/// An identity, or a current membership in an access mesh (a device that
+/// joined with an auth key has neither an owner key nor a certificate, and is
+/// a member all the same). What the read-only verbs (`status`, `devices`) ask
+/// before answering "no identity". Reads only.
+pub(crate) fn has_identity_or_membership() -> bool {
+    has_identity() || crate::auth_keys::self_membership().is_some()
 }
 
 /// The read-only answer on a device with no identity: say so, mint nothing,
@@ -547,7 +554,6 @@ pub(crate) async fn init_experience(
     config_set("dir", &inbox.display().to_string())?;
     crate::platform::create_inbox_dir(&inbox)?;
     certify_local_device(&user_key, &device_name)?;
-    ensure_self_genesis_header(&crate::settings::config_dir(), &user_key);
     // The identity is saved: say so now, and say it is DONE. Everything after
     // this line is optional, and a first-time user dropped into a password
     // prompt with no word that setup had finished could not tell which part of
@@ -640,11 +646,8 @@ pub(crate) async fn init_experience(
             caps,
             None,
             relay,
-            false,
             None,
             None,
-            None,
-            false,
             false,
         )
         .await

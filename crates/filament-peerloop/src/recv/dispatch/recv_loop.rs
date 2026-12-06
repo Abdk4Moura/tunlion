@@ -51,7 +51,6 @@ pub(super) struct RunArgs<'a> {
     pub(super) remember: Option<String>,
     pub(super) daemon: bool,
     pub(super) output: Option<String>,
-    pub(super) shell_policy: ShellPolicy,
     pub(super) shell_user: Option<String>,
     #[cfg(unix)]
     pub(super) no_proxy_fallback: bool,
@@ -60,7 +59,6 @@ pub(super) struct RunArgs<'a> {
     pub(super) stop: &'a crate::driver::Cancellation,
     pub(super) to_stdout: bool,
     pub(super) my_uid: String,
-    pub(super) l2_launch: bool,
     pub(super) quiet_window: Duration,
     pub(super) fleet_offer_grace: Duration,
     pub(super) fleet_trace: Option<PathBuf>,
@@ -105,6 +103,7 @@ pub(super) struct FleetLinks {
     pub(super) fleet_unverified_said: HashSet<(String, u32)>,
     pub(super) fleet_pending: HashSet<String>,
     pub(super) fleet_arm_at: HashMap<String, Instant>,
+    pub(super) fleet_arm_owed: HashMap<String, OwedArm>,
     pub(super) fleet_verified: HashSet<String>,
     #[cfg(feature = "fleet")]
     pub(super) fleet_indexing: HashSet<[u8; 32]>,
@@ -196,6 +195,8 @@ pub(super) struct MeshState {
     #[cfg(feature = "mesh")]
     pub(super) l3_state_job: Option<tokio::task::JoinHandle<()>>,
     pub(super) last_expose_tick: Instant,
+    /// The WireGuard key exchange, both roles (`wg_exchange`).
+    pub(super) wg: crate::wg_exchange::Exchange<quinn::Connection>,
 }
 
 /// The periodic phases' clocks and the jobs they started off the loop.
@@ -326,6 +327,7 @@ impl RecvLoop<'_> {
         self.mount_health().await;
         self.lan_dial().await;
         self.warm_hold().await;
+        self.owed_fleet_arms().await;
         self.devices_scan();
         self.reap();
         self.direct_fallback().await?;

@@ -21,7 +21,6 @@ use crate::recv::dispatch::{drive, RecvCleanup};
 use crate::recv::ports::test_support::{NoDaemon, NoIdentity, NoPrompt, NoPty, NoServers};
 use crate::recv::ports::{CertRenewal, RecvDaemon, RecvEnv, RecvIdentity, RecvPorts, RecvStore};
 use crate::recv::report::RecvReport;
-use crate::shell_gate::ShellPolicy;
 use crate::sim::assertions::{record_sometimes, reset_assertions, take_assertions, AssertionReport};
 use crate::sim::fleet::{SimFleet, SimFleetMember};
 use crate::sim::net::{Fault, NetTraceEvent, SimNetwork};
@@ -205,6 +204,10 @@ struct SimHost {
     fleet: Option<Arc<SimFleet>>,
     store: Arc<SimStore>,
     log: Arc<dyn LogSink>,
+    /// This node's config directory, holding its access store (a fleet
+    /// world only): every decision a daemon makes asks the access engine
+    /// over that store, as production does after `setup`.
+    access_dir: Option<std::path::PathBuf>,
 }
 
 /// The roster clock. Production mints against the wall clock; the sim fixes
@@ -293,6 +296,20 @@ impl HostServices for SimHost {
     }
 
     #[cfg(feature = "mesh")]
+    fn config_dir(&self) -> std::path::PathBuf {
+        self.access_dir.clone().unwrap_or_default()
+    }
+
+    fn device_pubkey_bytes(&self) -> Option<[u8; 32]> {
+        self.fleet_member.as_ref().map(|m| m.device_pub())
+    }
+
+    /// The access engine decides at a trusted time. The sim fixes it, so a
+    /// run replays; it lies inside every sim certificate's validity.
+    fn now_secs(&self) -> u64 {
+        SIM_ROSTER_NOW
+    }
+
     fn overlay_pubkey(&self) -> std::result::Result<[u8; 32], String> {
         self.fleet_member
             .as_ref()
@@ -300,33 +317,11 @@ impl HostServices for SimHost {
             .ok_or_else(|| "this host has no overlay key store".to_string())
     }
 
-    fn device_allows(&self, _name: &str, capability: &str) -> bool {
-        capability == "transfer" || !self.peers.is_empty()
-    }
 
     fn device_record_revoked(&self, _name: &str) -> bool {
         false
     }
 
-    /// A file transfer from a proven, unrevoked peer that the legacy policy
-    /// allows is admitted, as production admits a trusted sibling's send.
-    /// Every other capability keeps the inert host's answer (deny).
-    fn cap_gate_effective(
-        &self,
-        gate: crate::host::CapGate<'_>,
-    ) -> filament_cap::capability::GateDecision {
-        use filament_cap::capability::{BindingStrength, GateDecision};
-        if gate.action == filament_cap::capability::CAP_TRANSFER
-            && gate.legacy_allowed
-            && gate.binding == BindingStrength::Proven
-            && !gate.cert_revoked
-            && !gate.denied
-        {
-            GateDecision::Allow
-        } else {
-            GateDecision::Deny { cap_reason: None }
-        }
-    }
 
     fn sync_received_file(&self, file: &std::fs::File) -> std::io::Result<()> {
         self.disk.file_sync();
@@ -378,7 +373,6 @@ impl SimIdentity {
                 principal_kind: filament_cap::capability::PrincipalKind::Delegated { caps: Vec::new() },
                 deadline: 0,
                 recognized: false,
-                pinned: None,
             };
         };
         let recorded = self.store.name_for_pub(&cert.device_pub).is_some();
@@ -399,7 +393,7 @@ impl SimIdentity {
         // `DeviceStore::sibling_recognized`: a record, or (on a joined
         // device, not the owner's) the owner's roster.
         let recognized = recorded || (!f.is_primary(&self.node) && f.lists(&cert.device_pub));
-        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized, pinned: None }
+        crate::recv::identity::ExposeRecord { principal_kind, deadline, recognized }
     }
 }
 
@@ -454,7 +448,7 @@ impl RecvIdentity for SimIdentity {
     /// As `IdentityService::respond_to_identity_challenge`: sign the
     /// production possession message with this member's device key and
     /// answer with `identity-expose`. Only with `identity_proofs`.
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value) {
+    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value, link_fps: Option<(String, String)>) {
         let Some((_, m)) = self.prover() else { return };
         let decode32 = |k: &str| -> Option<[u8; 32]> {
             hex::decode(v[k].as_str().unwrap_or_default()).ok()?.try_into().ok()
@@ -470,7 +464,13 @@ impl RecvIdentity for SimIdentity {
             return;
         }
         let cert = m.cert();
-        let msg = crate::recv::identity::possession_message(&nonce, &cert, &receiver);
+        let Some((ours, theirs)) = link_fps else {
+            let _ = t
+                .send_control(&serde_json::json!({ "type": "identity-unavailable", "nonce": hex::encode(nonce) }))
+                .await;
+            return;
+        };
+        let msg = crate::recv::identity::link_possession_message(&nonce, &ours, &theirs, &cert, &receiver);
         let sig = m.sign(&msg);
         if t
             .send_control(&crate::recv::identity::expose_answer(&nonce, &cert, &sig))
@@ -489,6 +489,7 @@ impl RecvIdentity for SimIdentity {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], filament_transport::clock::Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<filament_id::DeviceCert> {
         let (_, m) = self.prover()?;
         match crate::recv::identity::verify_expose(
@@ -497,6 +498,7 @@ impl RecvIdentity for SimIdentity {
             v,
             identity_nonces,
             Some(m.device_pub()),
+            link_fps,
         ) {
             Ok(cert) => Some(cert),
             Err(why) => {
@@ -508,7 +510,6 @@ impl RecvIdentity for SimIdentity {
 
     fn record_exposed_identity(
         &self,
-        _: &str,
         _: &str,
         cert: &filament_id::DeviceCert,
     ) -> crate::recv::identity::ExposeRecord {
@@ -907,11 +908,13 @@ impl RecvDaemon for SimDaemon {
         false
     }
 
-    fn wg_claim_attempt(&self, _addr: &str) -> bool {
+    fn wg_peer_configured(&self, _peer_overlay: &str) -> bool {
         false
     }
 
-    fn wg_release_attempt(&self, _addr: &str) {}
+    fn wg_withdraw_stale(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     fn wg_local_offer(&self) -> Result<(String, u16)> {
         anyhow::bail!("sim daemon has no wg")
@@ -925,6 +928,7 @@ impl RecvDaemon for SimDaemon {
         _: u32,
         _: std::net::IpAddr,
         _: u16,
+        _: &filament_transport::direct::wg_psk::WgPsk,
     ) -> Result<()> {
         Ok(())
     }
@@ -1012,6 +1016,8 @@ struct NodeState {
     identity_proofs: bool,
     /// `SimConfig::inbox_tag`.
     inbox_tag: String,
+    /// Per node, the config directory holding its access store.
+    access_dirs: Arc<Mutex<BTreeMap<String, std::path::PathBuf>>>,
 }
 
 impl NodeState {
@@ -1022,6 +1028,61 @@ impl NodeState {
             .entry(node.to_string())
             .or_insert_with(|| Arc::new(SimStore::new(net.disk(node))))
             .clone()
+    }
+
+    /// A fleet world's access store for `node`, as `tl setup --posture
+    /// files` leaves it: the owner's genesis and mesh, every member enrolled
+    /// with owner proof, and files granted to every member. Built once per
+    /// node and run, in a directory of its own.
+    fn access_dir(&self, node: &str) -> Option<std::path::PathBuf> {
+        let fleet = self.fleet.as_ref()?;
+        let me = fleet.member(node)?.device_pub();
+        let mut dirs = self.access_dirs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(d) = dirs.get(node) {
+            return Some(d.clone());
+        }
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tunlion-sim-access-{}-{}-{node}",
+            std::process::id(),
+            RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let built = (|| -> anyhow::Result<()> {
+            use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Object, Signed, Target, Verb};
+            std::fs::create_dir_all(&dir)?;
+            let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::from_entropy(&[7u8; 16]);
+            let sk = phrase.signing_key();
+            let mut ps = crate::access_store::PersistentAccessStore::open(&dir)?;
+            ps.set_root(owner_fingerprint(&sk.public_key()))?;
+            let mut owner = |o: Object| -> anyhow::Result<()> {
+                ps.insert_signed(&Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec()))?;
+                Ok(())
+            };
+            owner(Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
+            })?;
+            owner(Object::Mesh { window: 24 * 3600, until: None })?;
+            for name in fleet.member_names() {
+                if let Some(m) = fleet.member(name) {
+                    owner(Object::Enrol { device: m.device_pub(), until: None })?;
+                }
+            }
+            owner(Object::Grant(Grant {
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Files),
+                target: Target::All,
+                until: None,
+                intro: None,
+            }))?;
+            ps.record_heard(SIM_ROSTER_NOW)?;
+            ps.mark_setup_complete_and_activate(&me)?;
+            Ok(())
+        })();
+        if built.is_err() {
+            return None;
+        }
+        dirs.insert(node.to_string(), dir.clone());
+        Some(dir)
     }
 
     fn fleet_member(&self, node: &str) -> Option<(Arc<SimFleet>, Arc<SimFleetMember>)> {
@@ -1041,6 +1102,7 @@ fn spawn_daemon(
     net.register_node_identity(&spec.name, &spec.uid);
     let store = state.store(net, &spec.name);
     let fleet = state.fleet_member(&spec.name);
+    let access_dir = state.access_dir(&spec.name);
     let ctl_slot = Arc::new(Mutex::new(None));
     let tctx = net.node_context(&spec.name);
     let log: Arc<dyn LogSink> = Arc::new(CapturingLog {
@@ -1057,6 +1119,7 @@ fn spawn_daemon(
         fleet: fleet.as_ref().map(|(f, _)| f.clone()),
         store: store.clone(),
         log: log.clone(),
+        access_dir,
     });
     let env = build_recv_env(spec, pid);
     let ports = RecvPorts::new(
@@ -1104,7 +1167,6 @@ fn spawn_daemon(
             None,
             true,
             None,
-            ShellPolicy::Granted,
             None,
             false,
             tctx,
@@ -1424,6 +1486,7 @@ impl SimWorld {
                 identity_proofs: config.identity_proofs,
                 inbox_tag: config.inbox_tag.clone(),
                 stores: Default::default(),
+                access_dirs: Default::default(),
                 fleet: if config.fleet {
                     let names: Vec<String> = config.nodes.iter().map(|n| n.name.clone()).collect();
                     Some(
@@ -1763,6 +1826,11 @@ impl SimWorld {
                         record_sometimes("slow_disk_write_on_loop");
                     }
                 }
+            }
+            // The access stores live on the real disk: this run's own
+            // directories, gone with it.
+            for dir in node_state.access_dirs.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                let _ = std::fs::remove_dir_all(dir);
             }
             let budget_violations: Vec<String> = events
                 .iter()

@@ -52,14 +52,13 @@ fn session() {
 
 #[test]
 fn state() {
-    type S = State<String, String, String, String>;
+    type S = State<String, String, String>;
     let s: S = State {
         api_version: API_VERSION,
         daemon: DaemonState { answering: true, running: true },
         devices: vec!["d".into()],
         history: vec!["h".into()],
         invitations: vec![],
-        ladder: vec![],
         me: Me { identity: true, name: "laptop".into(), owner: true },
         now: 1792000000,
         ok: true,
@@ -68,7 +67,7 @@ fn state() {
     };
     pin(
         &s,
-        r#"{"api_version":1,"daemon":{"answering":true,"running":true},"devices":["d"],"history":["h"],"invitations":[],"ladder":[],"me":{"identity":true,"name":"laptop","owner":true},"now":1792000000,"ok":true,"perms":["p"],"requests":[{"accept":"1h","ago":"3m ago","capability":"shell","id":7,"peer":"jane-phone"}]}"#,
+        r#"{"api_version":1,"daemon":{"answering":true,"running":true},"devices":["d"],"history":["h"],"invitations":[],"me":{"identity":true,"name":"laptop","owner":true},"now":1792000000,"ok":true,"perms":["p"],"requests":[{"accept":"1h","ago":"3m ago","capability":"shell","id":7,"peer":"jane-phone"}]}"#,
     );
 }
 
@@ -79,8 +78,9 @@ fn act_requests_as_the_page_sends_them() {
     pin(&a, r#"{"cap":"shell","for":"1d","id":7,"verb":"approve"}"#);
     let w: ActRequest = from_str(r#"{"verb":"withdraw","invite":"0123456789ab"}"#).unwrap();
     assert_eq!(w.invite.as_deref(), Some("0123456789ab"));
-    let l: ActRequest = from_str(r#"{"verb":"demote","device":"web-vps","to":"cut","extra":1}"#).unwrap();
-    assert_eq!((l.device.as_deref(), l.to.as_deref()), (Some("web-vps"), Some("cut")));
+    // Unknown fields are ignored; a forget names only its device.
+    let f: ActRequest = from_str(r#"{"verb":"forget","device":"web-vps","to":"cut","extra":1}"#).unwrap();
+    assert_eq!(f, ActRequest { verb: "forget".into(), device: Some("web-vps".into()), ..Default::default() });
     // A request id is a number, never a string.
     assert!(from_str::<ActRequest>(r#"{"verb":"deny","id":"3"}"#).is_err());
 }

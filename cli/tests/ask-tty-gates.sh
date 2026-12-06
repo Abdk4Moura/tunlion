@@ -22,6 +22,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8262
 SERVER="http://127.0.0.1:$PORT"
@@ -49,10 +51,16 @@ pids+=("$BACKEND_PID")
 for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; exit 2; }
 
-DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB" "$WORK/Bdrop"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+DA="$WORK/A"; DB="$WORK/B"; DD="$WORK/D"; mkdir -p "$DA" "$DB" "$DD" "$WORK/Bdrop"
+# Paired identities with no grant; boxb has an access store, so an approved
+# ask is a grant boxb signs on itself. boxd asks for no end in T6, apart from
+# boxa's 1h grant in T2 (a grant cannot be withdrawn between arms yet).
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
+access_pair "$DD" boxd "$DB" boxb || { echo "setup: pairing boxd and boxb failed"; exit 2; }
+# Enrolled in boxb's mesh with no grant: a refusal is then a missing grant
+# (not an unknown device), and an approved ask counts.
+access_allow "$DB" "$DA" >"$WORK/enrol.log" 2>&1 && access_allow "$DB" "$DD" >>"$WORK/enrol.log" 2>&1 \
+  || { echo "setup: enrolling boxa and boxd on boxb failed"; cat "$WORK/enrol.log"; exit 2; }
 env TUNLION_L2=1 TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb \
   "$BIN" up --dir "$WORK/Bdrop" --server "$SERVER" >"$WORK/upB.log" 2>&1 &
 pids+=($!)
@@ -64,8 +72,8 @@ newest_id() {
 import json,sys
 try: r=json.load(open(sys.argv[1]))
 except Exception: r=[]
-r=[x for x in r if x.get('peer')=='boxa' and x.get('status')=='pending']
-print(max(r,key=lambda x:x['id'])['id'] if r else '')" "$DB/requests.json"
+r=[x for x in r if x.get('peer')==sys.argv[2] and x.get('status')=='pending']
+print(max(r,key=lambda x:x['id'])['id'] if r else '')" "$DB/requests.json" "${AS_NAME:-boxa}"
 }
 field() { # field ID KEY
   python3 -c "
@@ -78,10 +86,10 @@ wait_for() { # wait_for REGEX SECONDS
   for _ in $(seq 1 $((${2:-20} * 4))); do pane | grep -qE "$1" && return 0; sleep 0.25; done
   return 1
 }
-run_a() { # run_a ROWS CMD...: a fresh pane running CMD as boxa, then `rc=$?` printed
+run_a() { # run_a ROWS CMD...: a fresh pane running CMD as boxa (AS_DIR/AS_NAME), then `rc=$?` printed
   tmux -L "$SOCK" kill-server 2>/dev/null
   tmux -L "$SOCK" new-session -d -s t -x 110 -y "$1" \
-    "env TUNLION_CONFIG_DIR=$DA TUNLION_NAME=boxa TUNLION_ASK_WAIT_SECS=${WAITS:-60} $BIN --server $SERVER ${*:2}; echo RC=\$?; sleep 600"
+    "env TUNLION_CONFIG_DIR=${AS_DIR:-$DA} TUNLION_NAME=${AS_NAME:-boxa} TUNLION_ASK_WAIT_SECS=${WAITS:-60} $BIN --server $SERVER ${*:2}; echo RC=\$?; sleep 600"
 }
 key() { tmux -L "$SOCK" send-keys -t t "$@"; }
 
@@ -100,31 +108,6 @@ if wait_for "Ask for:" 30 && pane | grep -q "1 hour" && pane | grep -q "No end" 
 else
   pane; bad "gateT1: no ask menu after a refused shell"
 fi
-
-say "T2: h asks for 1h; a bare approve opens the shell"
-run_a 30 shell boxb
-wait_for "Ask for:" 30; key h
-if wait_for "Request [0-9]+ is waiting" 30 && wait_for "Asked boxb for shell" 10; then
-  ID=$(newest_id); pane > "$WORK/T2a.pane"
-  B requests approve "$ID" >"$WORK/T2-approve.out" 2>&1
-  if wait_for '\$ *$|# *$' 30; then
-    key "echo OPENED-\$((40+2))" Enter
-    wait_for "OPENED-42" 10
-    pane > "$WORK/T2b.pane"; cat "$WORK/T2a.pane" "$WORK/T2-approve.out" "$WORK/T2b.pane"
-    if grep -q "Asked boxb for shell (1h)" "$WORK/T2a.pane" && grep -q "tunlion requests approve $ID" "$WORK/T2a.pane" \
-       && grep -q "OPENED-42" "$WORK/T2b.pane" && grep -q "1h, the window it asked for" "$WORK/T2-approve.out"; then
-      ok "gateT2: asked for 1h (request $ID), approved bare, the shell opened"
-    else
-      bad "gateT2: the approved ask did not open the shell"
-    fi
-  else
-    pane; bad "gateT2: no shell after approval"
-  fi
-  key "exit" Enter; sleep 1
-else
-  pane; bad "gateT2: h did not send an ask"
-fi
-B revoke boxa shell --yes >/dev/null 2>&1
 
 say "T3: deny ends the wait"
 run_a 30 shell boxb
@@ -169,7 +152,32 @@ else
   pane; bad "gateT5: custom did not echo the end"
 fi
 
+say "T2: h asks for 1h; a bare approve opens the shell"
+run_a 30 shell boxb
+wait_for "Ask for:" 30; key h
+if wait_for "Request [0-9]+ is waiting" 30 && wait_for "Asked boxb for shell" 10; then
+  ID=$(newest_id); pane > "$WORK/T2a.pane"
+  B requests approve "$ID" >"$WORK/T2-approve.out" 2>&1
+  if wait_for '\$ *$|# *$' 30; then
+    key "echo OPENED-\$((40+2))" Enter
+    wait_for "OPENED-42" 10
+    pane > "$WORK/T2b.pane"; cat "$WORK/T2a.pane" "$WORK/T2-approve.out" "$WORK/T2b.pane"
+    if grep -q "Asked boxb for shell (1h)" "$WORK/T2a.pane" && grep -q "tunlion requests approve $ID" "$WORK/T2a.pane" \
+       && grep -q "OPENED-42" "$WORK/T2b.pane" && grep -q "1h, the window it asked for" "$WORK/T2-approve.out"; then
+      ok "gateT2: asked for 1h (request $ID), approved bare, the shell opened"
+    else
+      bad "gateT2: the approved ask did not open the shell"
+    fi
+  else
+    pane; bad "gateT2: no shell after approval"
+  fi
+  key "exit" Enter; sleep 1
+else
+  pane; bad "gateT2: h did not send an ask"
+fi
+
 say "T6: the approver confirms an asked no end on a terminal"
+export AS_DIR="$DD" AS_NAME=boxd
 WAITS=3 run_a 30 shell boxb
 wait_for "Ask for:" 30; key n
 wait_for "RC=" 30; ID=$(newest_id)
@@ -179,10 +187,11 @@ tmux -L "$SOCK" new-session -d -s t -x 110 -y 30 "env TUNLION_CONFIG_DIR=$DB $BI
 if wait_for "Grant with no end" 15; then
   key y
   wait_for "RC=" 15; pane; cat "$WORK/T6-list.out"
-  NOEND=$(python3 -c "
+  NOEND=$(B devices --json 2>/dev/null | python3 -c "
 import json,sys
-r=[d for d in json.load(open(sys.argv[1])) if d.get('name')=='boxa'][0]
-print('yes' if 'shell' in (r.get('caps') or []) and 'shell' not in (r.get('capExpires') or {}) else 'no')" "$DB/devices.json")
+rows=json.load(sys.stdin)['data']['devices']
+r=[d for d in rows if d.get('name')=='boxd']
+print('yes' if r and 'shell' in (r[0].get('caps') or []) and 'shell' not in (r[0].get('capEnds') or {}) else 'no')")
   if pane | grep -q "RC=0" && [ "$NOEND" = yes ] && grep -q "NO END" "$WORK/T6-list.out"; then
     ok "gateT6: the row said NO END; y on the confirm granted shell with no end"
   else
@@ -191,7 +200,7 @@ print('yes' if 'shell' in (r.get('caps') or []) and 'shell' not in (r.get('capEx
 else
   pane; bad "gateT6: no confirm for an asked no end"
 fi
-B revoke boxa shell --yes >/dev/null 2>&1
+unset AS_DIR AS_NAME
 
 say "T7: the home list scrolls on a short pane"
 tmux -L "$SOCK" kill-server 2>/dev/null

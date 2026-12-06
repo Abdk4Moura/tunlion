@@ -48,15 +48,13 @@ impl RecvLoop<'_> {
                 crate::identity::resolve_peer_identity_in(l, view.as_deref());
             }
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
-            if self.reads.access_cache.is_peer_cut(&dk) {
-                if let Some(t) = self.conn.transport_of(&pid) {
-                    let f = cut_control_refusal_frame(&v);
-                    let _ = t.send_control(&f).await;
-                }
-                let _ = self.enforce_peer_not_cut(&pid, &dk).await;
-                return Ok(Step::NextPass);
+        if let Some(dk) = self.cut_key(&pid) {
+            if let Some(t) = self.conn.transport_of(&pid) {
+                let f = cut_control_refusal_frame(&v);
+                let _ = t.send_control(&f).await;
             }
+            let _ = self.enforce_peer_not_cut(&pid, &dk).await;
+            return Ok(Step::NextPass);
         }
         Ok(match {
             // A sender reads these link-wide frames too: copy them to any
@@ -84,25 +82,6 @@ impl RecvLoop<'_> {
             // to the direct link at its frame boundary (crate::handoff).
             Some("path-promote" | "path-promoted" | "path-declined" | "path-stay") => {
                 self.on_path_message(pid, v).await;
-                Step::Proceed
-            }
-            // L3 (serve_tun): the peer announced its overlay IP. Route that IP
-            // to this link and start pumping its datagrams into our TUN. Only
-            // when we run an overlay ourselves; ignored otherwise.
-            // Check BEFORE the catch-all guard so announces that race ahead of
-            // link creation are cached in l3_seen for replay on ChannelReady.
-            // The peer's half of the link challenge (transports with no
-            // RFC-5705 exporter). Store it, then send everything that was
-            // waiting on a binding: our announce, and our fleet-hello.
-            // Fleet policy relayed by a sibling. Only ops the OWNER signed
-            // survive `merge_owner_cap_ops`, so a peer can relay policy but
-            // never author it.
-            // The merge is a locked read-modify-write of devices.json with
-            // an fsync (when the batch is not empty), and every verified
-            // hello re-pushes the policy: off the loop, in order
-            // (StoreLane).
-            Some("fleet-policy") => {
-                self.on_fleet_policy(pid, v);
                 Step::Proceed
             }
             #[cfg(feature = "mesh")]
@@ -160,20 +139,22 @@ impl RecvLoop<'_> {
             // #30: received possession-sig from peer after our challenge.
             // Verify, upgrade binding to Proven so capability gates pass.
             // Needed by the dispatch-only Core profile, not just mesh.
-            Some("identity-expose") => self.on_identity_expose(pid, v)?,
+            Some("identity-expose") => self.on_identity_expose(pid, v).await?,
             Some("worker-ports") => {
                 self.on_worker_ports(v);
                 Step::Proceed
             }
-            // WireGuard key announcement. Symmetric: whoever hears one
-            // configures that peer and answers with its own if it has not
-            // already, so two messages converge and neither end waits for
-            // the other to move first. This rides the control channel
+            // The WireGuard key exchange (wg_exchange): the initiator's offer
+            // and the responder's answer. It rides the control channel
             // because an out-of-band QUIC stream races with tunlion's own
             // stream acceptor: the first version opened one and both ends
             // hung after creating their interface.
             Some("wg-key") => {
                 self.on_wg_key(pid, v).await;
+                Step::Proceed
+            }
+            Some("wg-key-ack") => {
+                self.on_wg_key_ack(pid, v).await;
                 Step::Proceed
             }
             // Certificate renewal. Expiry is the only bound this system has,
@@ -202,23 +183,6 @@ impl RecvLoop<'_> {
             }
             Some("depart") => {
                 self.on_depart(pid, v);
-                Step::Proceed
-            }
-            // Owner-signed mesh roster push (v1, display-only). Verify
-            // against the owner key held in OUR device certificate (the
-            // issuer), accept only a newer (epoch, valid_until), store for
-            // `devices` to render. The roster NEVER feeds an authorization
-            // decision, so a failed receipt (bad sig / wrong owner / replay /
-            // expired) is a silent no-op, logged at debug only.
-            // Owner-signed grants about THIS device (fleet trust). Judged by
-            // filament_cap::fleet_grants::judge_grant_set: the owner key we
-            // already hold, our own device key as target, unexpired, newer
-            // than what we hold. Kept apart from the capability store.
-            // This device's local fleet.owner_grants decides what applies:
-            // `off` refuses the set outright; nothing in the message can
-            // change that setting.
-            Some("fleet-grants") => {
-                self.on_fleet_grants(pid, v);
                 Step::Proceed
             }
             Some("roster") => {
@@ -478,16 +442,6 @@ impl RecvLoop<'_> {
                 self.on_pair_intro(pid, v).await;
                 Step::Proceed
             }
-            #[cfg(feature = "mesh")]
-            Some("identity-nonce-challenge") => {
-                self.on_identity_nonce_challenge_overlay(pid, v).await;
-                Step::Proceed
-            }
-            #[cfg(feature = "mesh")]
-            Some("identity-expose") => {
-                self.on_identity_expose_overlay(pid, v).await?;
-                Step::Proceed
-            }
             Some("file-offer") => self.on_file_offer(pid, v, event_source).await?,
             // The sender stopped streaming this transfer ON THIS LINK and
             // will resume it on another (a warm send that fell back to its
@@ -524,8 +478,8 @@ mod tests {
             ("identity-auth-key-enroll-request", "identity-auth-key-enroll-error"),
             ("pair-intro", "link-revoked"),
             ("fleet-rendezvous", "link-revoked"),
-            ("fleet-grants", "link-revoked"),
             ("wg-key", "link-revoked"),
+            ("wg-key-ack", "link-revoked"),
             ("worker-ports", "link-revoked"),
             ("depart", "link-revoked"),
         ] {

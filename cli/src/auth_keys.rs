@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use filament_peerloop::access_store::{PersistentAccessStore, device_id, hash_id, now_utc_secs};
+use filament_peerloop::access_store::{PersistentAccessStore, hash_id, now_utc_secs};
 use filament_peerloop::authkey_access::{AuthKeySummary, AuthKeyToken, TLK_PREFIX, list_auth_keys, parse_key_id};
 use serde_json::{Value, json};
 use tunlion_objects::Object;
@@ -308,6 +308,65 @@ pub(crate) fn self_ephemeral() -> bool {
     )
 }
 
+/// Record in this device's own store that it left its mesh now (`down` on a
+/// device that joined with an ephemeral key). From then on its own decisions
+/// treat its key membership as ended, whether or not a member's signed record
+/// of the departure ever reaches it, and an `up` on this config directory
+/// joins nothing again. The earliest record stands.
+pub(crate) fn record_own_departure() -> Result<()> {
+    let config_dir = crate::settings::config_dir();
+    let mut ps = PersistentAccessStore::open(&config_dir)?;
+    let now = now_utc_secs();
+    ps.update_local_settings(|l| l.departed_at = Some(l.departed_at.map_or(now, |t| t.min(now))))
+}
+
+/// `up` with a key on a device that already left that key's mesh.
+pub(crate) const KEY_DEVICE_LEFT: &str = "this device left this key's mesh (it joined with an ephemeral key and ran `tunlion down`), and an ephemeral device does not come back: start it with a fresh config directory to join again";
+
+/// `up` on a config directory whose device left its mesh: refused, with or
+/// without a key. Serving would link it to members again and keep a mesh
+/// that never got its departure hearing it. Pure.
+pub(crate) fn departed_refusal(departed_at: Option<u64>) -> Option<anyhow::Error> {
+    departed_at.map(|_| err(ExitKind::Denied, KEY_DEVICE_LEFT))
+}
+
+/// When this device left its mesh, from its own store; `None` when it has
+/// not, or holds no store.
+pub(crate) fn departed_at() -> Option<u64> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return None;
+    }
+    PersistentAccessStore::open(&config_dir).ok()?.local_state().departed_at
+}
+
+/// Was this device ever a mesh member here (owner enrolment, an auth key, or
+/// a recorded departure)? False without an access store.
+pub(crate) fn ever_a_member() -> bool {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return false;
+    }
+    let (Ok(ps), Ok(self_key)) = (PersistentAccessStore::open(&config_dir), crate::overlay::overlay_pubkey_bytes()) else {
+        return false;
+    };
+    filament_peerloop::authkey_access::ever_a_member(ps.store(), &self_key, ps.local_state())
+}
+
+/// This device as a member of its mesh, with the mesh's ID (the 16 hex `up`
+/// prints when it joins). `None`: no access store, no readable device key,
+/// or not a member now (removed, frozen, lapsed, departed).
+pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::SelfMembership, String)> {
+    let config_dir = crate::settings::config_dir();
+    if !PersistentAccessStore::exists(&config_dir) {
+        return None;
+    }
+    let ps = PersistentAccessStore::open(&config_dir).ok()?;
+    let self_key = crate::overlay::overlay_pubkey_bytes().ok()?;
+    let m = filament_peerloop::authkey_access::self_membership(ps.store(), &self_key, ps.local_state(), now_utc_secs())?;
+    Some((m, hash_id(ps.store().root())[..16].to_string()))
+}
+
 /// `up` was given a key it could not use where it would have mattered: said,
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
@@ -337,6 +396,9 @@ pub(crate) fn existing_store_verdict(
     if !filament_peerloop::authkey_access::store_holds_key(ps.store(), token) {
         return Err(err(ExitKind::Usage, KEY_NOT_USED_IN_MESH));
     }
+    if ps.local_state().departed_at.is_some() {
+        return Err(err(ExitKind::Denied, KEY_DEVICE_LEFT));
+    }
     let me = self_key.context("this device's key")?;
     if !filament_peerloop::authkey_access::already_member_of_key_mesh(ps.store(), &me, ps.local_state(), token, now) {
         return Err(err(ExitKind::Usage, KEY_NOT_USED_NOT_A_MEMBER));
@@ -365,7 +427,7 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         ui::say(&format!(
             "  joining with auth key {} as {}",
             filament_peerloop::access_store::key_id_str(&token.key_id),
-            &device_id(&self_key)[..16]
+            filament_peerloop::petname::key_name(&self_key)
         ));
     }
     let outcome = filament_peerloop::recv::join_authkey::join_with_authkey(
@@ -454,6 +516,14 @@ mod tests {
         let other = AuthKeyToken::generate(&[9u8; 32]).unwrap();
         let m = msg(existing_store_verdict(open(), Ok(me), &other, now));
         assert!(m.contains("another mesh"), "{m}");
+        // This device left (an ephemeral `down`): refused, denied, whatever
+        // its membership still reads.
+        open().unwrap().update_local_settings(|l| l.departed_at = Some(999)).unwrap();
+        let e = existing_store_verdict(open(), Ok(me), &token, now).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
+        assert!(format!("{e:#}").contains(KEY_DEVICE_LEFT), "{e:#}");
+        assert_eq!(crate::exit_codes::classify(&departed_refusal(Some(999)).unwrap()), ExitKind::Denied);
+        assert!(departed_refusal(None).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

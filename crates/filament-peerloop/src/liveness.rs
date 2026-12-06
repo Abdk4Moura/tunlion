@@ -93,6 +93,17 @@ impl RevokeRecheck {
         self.interval
     }
 
+    /// Whether the interval has run out; when it has, the next one starts.
+    /// A caller that asks more than one question per tick asks them all on
+    /// a `true`.
+    pub fn due(&mut self) -> bool {
+        if self.last.elapsed() < self.interval {
+            return false;
+        }
+        self.last = Instant::now();
+        true
+    }
+
     /// None while the interval runs; otherwise the host's live-cut verdict.
     /// The interval bound keeps a per-request cadence cheap.
     pub fn cut(
@@ -100,10 +111,9 @@ impl RevokeRecheck {
         host: &dyn HostServices,
         device_pub: Option<&[u8; 32]>,
     ) -> Option<LiveCut> {
-        if self.last.elapsed() < self.interval {
+        if !self.due() {
             return None;
         }
-        self.last = Instant::now();
         host.live_session_cut(device_pub)
     }
 }

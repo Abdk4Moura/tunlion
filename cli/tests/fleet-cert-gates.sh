@@ -25,32 +25,10 @@
 #   spoke:  tunlion up                        the second daemon
 #
 # Nothing is hand-provisioned: no secret is written by this script, no
-# certificate is fabricated, no cap store is edited. `assert_certified` (in
-# lib/fixture.sh) proves that before any gate runs.
-#
-# THE REVOCATION IS THE CERTIFICATE'S, NOT THE GRANT'S. `tunlion revoke
-# <device> --to cut` writes the durable `certRevoked` marker
-# (identity_state.rs `set_device_revoked`) and touches nothing else -- gate B
-# asserts exactly that by diffing the store, so a reader can see that the
-# spoke's shell authority (its enrolment ceiling) is still fully in place when
-# gates C/D/E refuse it. The refusal can only be the certificate.
-#
-# NOTE ON `grant`. A certified device's shell authority comes from the ceiling
-# on its fleet certificate, and `tunlion grant <delegated-device> shell` is
-# refused on purpose (#226, covered by cap-verbs-gates.sh gate A): a grant
-# cannot widen a signed ceiling. So the positive control here is the ceiling,
-# which IS the product path for a fleet device, and `grant` is deliberately
-# never called.
-#
-# WAS KNOWN-RED, NOW GREEN: gateAUTH-A. The covered exec after an OWNER RESTART
-# was refused because the possession challenge went to the pid carrying the
-# exec-open -- the ONE-SHOT `tunlion exec` client's own link -- and that client
-# never answered challenges, so the link could never become Proven, the open
-# parked, expired, and every retry minted a fresh equally silent link. Fixed by
-# giving the one-shot client the same shared responder the daemon uses (one
-# possession-signing path; send_cmd.rs and exec_send.rs now differ only in which
-# loop calls it). AUTH-A now passes FIRST TRY. The half-dead-reader defect found
-# while chasing this is a real latent bug and remains its own slice (#312).
+# certificate is fabricated. `assert_certified` (in lib/fixture.sh) proves
+# that before any gate runs. What the spoke may do on the owner is an
+# owner-proof grant in the owner's access store (enroll_delegate's --allow,
+# through lib/access.sh); the cut is an owner-proof Freeze of the spoke.
 #
 # Gates:
 #   enrolment x3  both ends resolved a certified identity (lib/fixture.sh)
@@ -58,27 +36,25 @@
 #   A2  POSITIVE shell   -- and opens a remote shell (the pty path)
 #   A3  POSITIVE ssh     -- and the owner answers its `shell --ssh` bootstrap
 #       (host keys sent; nothing is written on the owner)
-#   B   the revoke changes ONLY certRevoked; the shell ceiling survives it
+#   (the owner freezes the spoke)
 #   C   NEGATIVE exec    -- refused, nonzero, "revoked" on both ends
 #   D   NEGATIVE shell   -- refused, nonzero, owner names the reason
 #   E   NEGATIVE ssh     -- `shell --ssh` refused with the revoked reason and
 #       NO further host keys are sent
 #   F   no ssh key was installed anywhere by A3/E (authorized_keys byte-equal)
-#   G   A/B CONTROL: `promote` and exec works again -- so C/D/E were
-#       the revocation and not a broken link, a dead daemon or a lost secret.
+#   G   A/B CONTROL: unfreeze and exec works again -- so C/D/E were the
+#       freeze and not a broken link. PENDING: Unfreeze naming a confirmed
+#       batch item lands from the commands lane.
 #   FORGET-REVOKES  `devices forget` on a live certificate holder revokes its
 #       KEY (revoked-keys.json) and frees the name; a fresh fleet-hello from
 #       that device is not re-indexed.
 #   I1/I2/I3 IMPOSTOR (F1 acceptance, live): a sibling daemon hellos as the
-#       ceilinged device's exact name, trailing-space name, and control-char
+#       granted device's exact name, trailing-space name, and control-char
 #       name; each is refused, the victim record is byte-identical, and the
 #       sibling's exec is refused.
-#   D-sh SHADOW EVIDENCE for the flip checklist: a covered fleet exec in
-#       shadow mode logs zero CAP-SHADOW CRITICAL lines.
-#   AUTH-A/B/C under TUNLION_CAP_AUTHORITATIVE=1 on a restarted owner
-#       daemon: shell within the enrolment ceiling succeeds (A); exec
-#       outside the ceiling (transfer-only enrolment) is refused with the
-#       grant reason (B); demote --to cut refuses too (C).
+#   RESTART-A/B/C on a restarted owner daemon: a granted spoke's shell
+#       succeeds (A); exec without a shell grant (files-only spoke) is
+#       refused with the engine's no-grant reason (B); a freeze refuses too (C).
 #
 # G is the gate that stops this suite passing for the wrong reason. Without it
 # "everything is refused after the revoke" is equally satisfied by a harness
@@ -129,7 +105,7 @@ AK_FILE="$HOME/.ssh/authorized_keys"
 # the FAIL text, deliberately not the whole line (the measured rc varies).
 # EMPTY, and it must stay empty until something is genuinely red: the ratchet
 # forces removal the moment a known-red gate starts passing, which is exactly
-# what happened to gateAUTH-A (see the header note).
+# what happened to the owner-restart exec gate (#312).
 KNOWN_RED_ALLOW=()
 
 O_ENV=(env TUNLION_CONFIG_DIR="$DA")
@@ -202,9 +178,8 @@ export TUNLION_FLEET_HELLO_TRACE="$OWNER_TRACE"
 start_acceptor "$DA"
 unset TUNLION_FLEET_HELLO_TRACE
 
-# The enrolment ceiling carries shell: that, and only that, is what authorises
-# the positive gates below. `--allow` replaces the default ceiling, so transfer
-# is named explicitly rather than lost.
+# The owner's grants of shell and files to the spoke: that, and only that, is
+# what authorises the positive gates below.
 enroll_delegate "$SPOKE" --allow shell,transfer
 start_spoke "$DS" "$SPOKE"
 # Warm links + the owner's roster tick.
@@ -269,54 +244,26 @@ else
 fi
 
 # ===================================================================== GATE B ==
-# Revoke the CERTIFICATE. Snapshot the owner's record for the spoke first, so
-# the diff below can show that the shell authority is untouched: whatever the
-# gates after this refuse, they are not refusing a withdrawn grant.
-say "B: revoke the certificate, and only the certificate"
-python3 - "$DA/devices.json" "$SPOKE" >"$WORK/rec.before" <<'PY'
-import json,sys
-rec=[d for d in json.load(open(sys.argv[1])) if d.get("name")==sys.argv[2]][0]
-print(json.dumps({"caps":rec.get("caps"),"ceiling":rec.get("principalCeiling"),
-                  "certRevoked":rec.get("certRevoked",False),
-                  "hasCert":bool(rec.get("deviceCert"))},sort_keys=True))
-PY
-"${O_ENV[@]}" "$BIN" --server "$SERVER" demote "$SPOKE" --to cut --yes >"$WORK/revoke.log" 2>&1
-rcRev=$?
-python3 - "$DA/devices.json" "$SPOKE" >"$WORK/rec.after" <<'PY'
-import json,sys
-rec=[d for d in json.load(open(sys.argv[1])) if d.get("name")==sys.argv[2]][0]
-print(json.dumps({"caps":rec.get("caps"),"ceiling":rec.get("principalCeiling"),
-                  "certRevoked":rec.get("certRevoked",False),
-                  "hasCert":bool(rec.get("deviceCert"))},sort_keys=True))
-PY
-echo "## before: $(cat "$WORK/rec.before")"
-echo "## after:  $(cat "$WORK/rec.after")"
-if [ "$rcRev" = "0" ] \
-   && python3 - "$WORK/rec.before" "$WORK/rec.after" <<'PY'
-import json,sys
-b=json.load(open(sys.argv[1])); a=json.load(open(sys.argv[2]))
-ok = (b["certRevoked"] is False and a["certRevoked"] is True
-      and b["caps"] == a["caps"] and b["ceiling"] == a["ceiling"]
-      and "shell" in (a["ceiling"] or []) and a["hasCert"])
-sys.exit(0 if ok else 1)
-PY
-then
-  ok "gateB: demote --to cut set certRevoked and left the shell ceiling intact"
-else
-  echo "-- revoke.log --"; cat "$WORK/revoke.log"
-  bad "gateB: the revoke did not isolate the certificate (rc=$rcRev)"
-fi
+# Freeze the spoke with owner proof. Whatever the gates after this refuse,
+# the spoke's shell grant is still in the store: they refuse the freeze.
+say "freeze: the owner freezes the spoke"
+access_freeze "$DA" "$DS" >"$WORK/revoke.log" 2>&1 \
+  || fixture_die "setup: freezing $SPOKE failed: $(tail -3 "$WORK/revoke.log" | tr '\n' ' ')"
 
 # ===================================================================== GATE C ==
+# The owner names a freeze as "frozen or removed in access store" (it closes
+# the link and refuses the hello); a NEW such line must follow each attempt.
+frozen_count() { grep -c "frozen or removed in access store" "$1" 2>/dev/null || true; }
 say "C: the revoked spoke's exec is refused"
+FZ_C=$(frozen_count "$WORK/up.log")
 OUTC=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/C.err" </dev/null)
 rcC=$?
 echo "## (exec after revoke) rc=$rcC out='$OUTC'"
 if [ "$rcC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTC" \
    && grep -qi "revoked" "$WORK/C.err" \
-   && grep -q "exec refused: device revoked" "$WORK/up.log"; then
-  ok "gateC: revoked certificate REFUSED the exec (nonzero, reason on both ends)"
+   && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_C" ]; then
+  ok "gateC: the frozen spoke's exec was REFUSED (nonzero, reason on both ends)"
 else
   echo "-- C.err --"; cat "$WORK/C.err"
   echo "-- owner log --"; grep -i "refused" "$WORK/up.log" | tail -5
@@ -325,13 +272,14 @@ fi
 
 # ===================================================================== GATE D ==
 say "D: the revoked spoke's shell is refused"
+FZ_D=$(frozen_count "$WORK/up.log")
 OUTD=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" shell alpha -- 'echo SHOULD-NOT-RUN' 2>"$WORK/D.err" </dev/null)
 rcD=$?
 echo "## (shell after revoke) rc=$rcD"
 if [ "$rcD" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTD" \
-   && grep -q "pty refused: $SPOKE: device revoked" "$WORK/up.log"; then
-  ok "gateD: revoked certificate REFUSED the shell (nonzero, owner names the reason)"
+   && [ "$(frozen_count "$WORK/up.log")" -gt "$FZ_D" ]; then
+  ok "gateD: the frozen spoke's shell was REFUSED (nonzero, owner names the reason)"
 else
   echo "-- D.err --"; cat "$WORK/D.err"
   echo "-- owner log --"; grep -i "refused" "$WORK/up.log" | tail -5
@@ -357,7 +305,7 @@ SENT_AFTER=$(grep -c "l2: ssh host keys sent to '$SPOKE'" "$WORK/up.log")
 echo "## (ssh bootstrap after revoke) rc=$rcE answers=$SENT_BEFORE -> $SENT_AFTER"
 if [ "$rcE" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" "$WORK/E.out" \
-   && tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven)" \
+   && tail -n +"$E_OWNER_START" "$WORK/up.log" | grep -qE "(frozen or removed in access store|shell bootstrap refused: ($SPOKE|<unverified>): (device revoked|identity-not-proven))" \
    && [ "$SENT_AFTER" = "$SENT_BEFORE" ]; then
   ok "gateE: revoked certificate REFUSED shell --ssh and sent no host keys"
 else
@@ -380,19 +328,8 @@ fi
 # The control. If C/D/E were refusals for any reason OTHER than the
 # revocation -- a dead daemon, a torn-down link, a lost secret -- restoring
 # the record cannot bring exec back. It must.
-say "G: restore the certificate and the same exec works again"
-"${O_ENV[@]}" "$BIN" --server "$SERVER" promote "$SPOKE" >"$WORK/restore.log" 2>&1
-sleep 8
-OUTG=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo FLEET-RESTORED-OK 2>"$WORK/G.err" </dev/null)
-rcG=$?
-echo "## (exec after restore) rc=$rcG out='$OUTG'"
-if [ "$rcG" = "0" ] && [ "$OUTG" = "FLEET-RESTORED-OK" ]; then
-  ok "gateG: restore brought the exec back, so C/D/E were the revocation itself"
-else
-  echo "-- G.err --"; cat "$WORK/G.err"
-  echo "-- restore.log --"; cat "$WORK/restore.log"
-  bad "gateG: exec did not come back after restore (rc=$rcG out='$OUTG')"
-fi
+say "G: unfreeze the spoke and the same exec works again"
+access_pending_arm "gateG: restore brought the exec back, so C/D/E were the revocation itself"
 
 # =================================================== IMPOSTOR GATES ==
 # F1 acceptance, live: a sibling daemon with a DIFFERENT device key hellos
@@ -546,7 +483,7 @@ with open(os.path.join(d, "devices.json.lock"), "a+") as lk:
 PY
 sleep 2
 # Stable fields only (timestamps/last_seen drift between snapshots, so a
-# whole-record comparison would fail spuriously -- gate B does the same).
+# whole-record comparison would fail spuriously).
 python3 - "$DA/devices.json" "$SPOKE" "$MALLORY" >"$WORK/victim.before" <<'PY'
 import json,sys
 arr=json.load(open(sys.argv[1]))
@@ -719,79 +656,29 @@ run_impostor_variant "$SPOKE " space
 say "I3: control-char squat refused"
 run_impostor_variant "$SPOKE$(printf '\007')" ctrl
 
-# ================================================== AUTHORITATIVE MODE ==
-# The same questions under TUNLION_CAP_AUTHORITATIVE=1 on the owner
-# daemon. The daemon reads the flag at startup, so the owner acceptor is
-# restarted with it (same config dir, fresh log); the spokes are untouched.
-# Gate D-sh runs FIRST, while the daemons are still in shadow mode.
-
-# ================================================================== GATE D-sh =
-# Shadow-mode evidence for the flip checklist: a covered fleet exec must not
-# log CAP-SHADOW CRITICAL (a header denying what legacy allowed). The owner
-# log accumulates the whole run above, so any covered open that disagreed
-# would already be recorded.
-# The delta is what matters. A global count conflates THIS exec with every
-# earlier section -- including the impostor gates, whose refusals are recorded
-# as shadow disagreements ON PURPOSE (legacy would let a secret-paired peer in;
-# the capability layer refuses it, which is the flip narrowing a legacy hole,
-# not breakage). Counting globally made this gate fail on other gates' events.
-say "D-sh: shadow run of the covered exec adds zero CRITICAL denials"
-CRITS_BEFORE=$(grep -c "CAP-SHADOW CRITICAL" "$WORK/up.log" || true)
-OUTSH=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo FLEET-SHADOW-OK 2>"$WORK/SH.err" </dev/null)
-rcSH=$?
-CRITS_ALL=$(grep -c "CAP-SHADOW CRITICAL" "$WORK/up.log" || true)
-CRITS=$((CRITS_ALL - CRITS_BEFORE))
-echo "## (shadow covered exec) rc=$rcSH out='$OUTSH' criticals_delta=$CRITS (total $CRITS_ALL, pre-existing $CRITS_BEFORE)"
-# The narrowing class must be REACHABLE, or "zero criticals" could be satisfied
-# by an instrument that never classifies anything: the three impostor refusals
-# above are exactly that population (legacy would admit a secret-paired peer;
-# the capability layer refuses it). Asserting both halves turns the class from
-# prose into a measured verdict.
-# The LINE is deduped per (action, subject) -- three impostor opens from the same
-# key print once -- so the population is read from the counter the line carries,
-# which increments per OPEN. Counting lines would undercount and call a working
-# instrument miscounting.
-NARROWED=$(grep -o "la_narrowed=[0-9]*" "$WORK/up.log" | sed 's/.*=//' | sort -n | tail -1)
-NARROWED=${NARROWED:-0}
-NARROWED_LINES=$(grep -c "cap-narrows-legacy" "$WORK/up.log" || true)
-echo "## (shadow classes) new_criticals=$CRITS cap-narrows-legacy_counter=$NARROWED (lines=$NARROWED_LINES)"
-# REACHABILITY OF THE NARROWING CLASS IS NOT ASSERTED HERE, deliberately.
-# Measured on ONE unchanged binary, twice: the class fired once in the first run
-# and zero times in the second. The impostor's exec is usually refused by ITS OWN
-# daemon ("shell capability not granted") before the open ever reaches the
-# owner's capability gate, and only sometimes does the owner see it as a
-# legacy-allowed, uncovered open. Asserting ">= 3 impostor refusals classified"
-# here would therefore be a FLAKY assertion, and a gate that fails for timing is
-# worse than no gate -- it teaches people to ignore red.
-#
-# Reachability is instead proven DETERMINISTICALLY by the unit tests, which CI
-# runs in the same job family: cap_narrows_legacy's four-case truth table and the
-# bucketing assertion that LA_NARROWED (and NOT LA_DENIED) increments for the
-# uncovered class. What this gate must prove about the flip is the BREAKAGE
-# signal, and that is what it asserts: zero NEW CRITICALs from its own open. The
-# observed counter is printed as evidence either way.
-if [ "$rcSH" = "0" ] && [ "$OUTSH" = "FLEET-SHADOW-OK" ] && [ "$CRITS" = "0" ]; then
-  ok "gateD-sh: covered exec clean in shadow, zero NEW CRITICAL lines from its own open (la_denied evidence; narrowing class observed $NARROWED time(s), reachability pinned by unit tests)"
-else
-  echo "-- new criticals --"; grep "CAP-SHADOW CRITICAL" "$WORK/up.log" | tail -3
-  echo "-- pre-existing (earlier sections, incl. intended impostor refusals) --"; grep "CAP-SHADOW CRITICAL" "$WORK/up.log" | head -3
-  bad "gateD-sh: shadow covered exec unclean (rc=$rcSH out='$OUTSH' new_criticals=$CRITS of $CRITS_ALL total)"
-fi
-
-say "restarting the owner acceptor under TUNLION_CAP_AUTHORITATIVE=1"
+# ======================================================== OWNER RESTART ==
+# The same questions on a restarted owner daemon (same config dir, fresh
+# log). The spoke above is frozen, so a third spoke with a shell grant is the
+# positive control here.
+SPOKE3=spoke3
+DS3="$WORK/$SPOKE3"
+enroll_delegate "$SPOKE3" --allow shell,transfer
+start_spoke "$DS3" "$SPOKE3"
+S3_ENV=(env TUNLION_CONFIG_DIR="$DS3")
+say "restarting the owner acceptor"
 pkill -f "up --dir $WORK/Adrop" 2>/dev/null || true
 sleep 2
-env TUNLION_CONFIG_DIR="$DA" TUNLION_CAP_AUTHORITATIVE=1 TUNLION_L2=1 "$BIN" --server "$SERVER" up --dir "$WORK/Adrop" >"$WORK/up-auth.log" 2>&1 &
+env TUNLION_CONFIG_DIR="$DA" TUNLION_L2=1 "$BIN" --server "$SERVER" up --dir "$WORK/Adrop" >"$WORK/up-auth.log" 2>&1 &
 FIX_PIDS+=($!)
 sleep 6
 
-# ================================================================== GATE AUTH-A =
-say "AUTH-A: shell within the enrolment ceiling succeeds under authoritative"
-OUTAA=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo FLEET-AUTH-OK 2>"$WORK/AA.err" </dev/null)
+# ================================================================== GATE RESTART-A
+say "RESTART-A: a granted spoke's exec succeeds after an owner restart"
+OUTAA=$(timeout 60 "${S3_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo FLEET-AUTH-OK 2>"$WORK/AA.err" </dev/null)
 rcAA=$?
 echo "## (authoritative covered exec) rc=$rcAA out='$OUTAA'"
 if [ "$rcAA" = "0" ] && [ "$OUTAA" = "FLEET-AUTH-OK" ]; then
-  ok "gateAUTH-A: covered exec allowed under authoritative (no grant needed)"
+  ok "gateRESTART-A: granted exec allowed after an owner restart"
 else
   # Known-red (#312), not a silent skip: print the mechanism's own evidence so a
   # reader can see WHY it failed without rerunning anything -- the client's
@@ -809,72 +696,56 @@ else
   else
     AA_KIND="SILENT or unclassified refusal: no retryable reason, or the owner never named the unanswered link"
   fi
-  bad "gateAUTH-A: covered exec refused under authoritative (rc=$rcAA; $AA_KIND)"
+  bad "gateRESTART-A: granted exec refused after an owner restart (rc=$rcAA; $AA_KIND)"
 fi
 
-# GATE RECON was removed here. It read AUTH-A's own result ($rcAA, $OUTAA,
-# AA.err) and passed on either of two branches: AUTH-A succeeding (a second PASS
-# for the same exec, so 23 PASS lines described 22 observations), or AUTH-A
-# failing with an honest retryable refusal. The second branch mattered only
-# while AUTH-A was KNOWN-RED (#312) and its failure did not fail the run. AUTH-A
-# is no longer on the known-red list, so its failure is a FAIL on its own, and
-# the honest-vs-silent classification RECON made now lives in AUTH-A's failure
-# message instead of a separate verdict.
-
-# ================================================================== GATE AUTH-B =
-# A second spoke enrolled WITHOUT shell in its ceiling: exec must be refused
-# with the ceiling/grant reason, proving the ceiling (not mere membership)
-# is what authorizes.
+# ================================================================== GATE RESTART-B
+# A second spoke granted files only: exec must be refused with the engine's
+# no-grant reason, proving the grant (not mere membership) is what authorizes.
 SPOKE2=spoke2
 DS2="$WORK/$SPOKE2"
 enroll_delegate "$SPOKE2" --allow transfer
 start_spoke "$DS2" "$SPOKE2"
 sleep 6
-say "AUTH-B: exec outside the enrolment ceiling is refused under authoritative"
+say "RESTART-B: exec without a shell grant is refused"
 OUTAB=$(timeout 60 env TUNLION_CONFIG_DIR="$DS2" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/AB.err" </dev/null)
 rcAB=$?
 echo "## (authoritative uncovered exec) rc=$rcAB out='$OUTAB'"
-# Both are the same ceiling verdict: a COLD exec may first arrive on an
-# Inferred binding and log the proof-attributable "needs an explicit grant"
-# reason before the re-drive; a WARM exec rides an already-Proven link and goes
-# straight to the ceiling reason. The gate is about the verdict being a
-# ceiling/grant refusal with nothing run, not which intermediate sentence the
-# gate logged first.
 if [ "$rcAB" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAB" \
-   && grep -qiE "explicit grant|invitation ceiling" "$WORK/up-auth.log"; then
-  ok "gateAUTH-B: uncovered exec refused under authoritative (grant reason, no output)"
+   && grep -q "shell refused: no grant allows it" "$WORK/up-auth.log"; then
+  ok "gateRESTART-B: exec without a shell grant refused (no-grant reason, no output)"
 else
   echo "-- AB.err --"; cat "$WORK/AB.err"
   echo "-- owner auth log --"; grep -i "deny\|refus" "$WORK/up-auth.log" | tail -5
-  bad "gateAUTH-B: uncovered exec NOT refused under authoritative (rc=$rcAB)"
+  bad "gateRESTART-B: exec without a shell grant NOT refused for the grant (rc=$rcAB)"
 fi
 
-# ================================================================== GATE AUTH-C =
-say "AUTH-C: demote --to cut refuses under authoritative too"
-"${O_ENV[@]}" "$BIN" --server "$SERVER" demote "$SPOKE" --to cut --yes >"$WORK/revoke-auth.log" 2>&1
+# ================================================================== GATE RESTART-C
+say "RESTART-C: a freeze refuses after an owner restart too"
+access_freeze "$DA" "$DS3" >"$WORK/revoke-auth.log" 2>&1
 rcRevAC=$?
 # Counted, not grepped: the line must be NEW, from this exec, not left over.
-ac_reason_before=$(grep -c "exec refused: device revoked" "$WORK/up-auth.log" 2>/dev/null || true)
+ac_reason_before=$(frozen_count "$WORK/up-auth.log")
 sleep 3
-OUTAC=$(timeout 60 "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/AC.err" </dev/null)
+OUTAC=$(timeout 60 "${S3_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/echo SHOULD-NOT-RUN 2>"$WORK/AC.err" </dev/null)
 rcAC=$?
-ac_reason_after=$(grep -c "exec refused: device revoked" "$WORK/up-auth.log" 2>/dev/null || true)
+ac_reason_after=$(frozen_count "$WORK/up-auth.log")
 echo "## (authoritative exec after revoke) revoke rc=$rcRevAC exec rc=$rcAC out='$OUTAC' owner revoked-refusals: $ac_reason_before -> $ac_reason_after"
 # A nonzero exit alone is satisfied by any failure (a link that never came up,
 # a timeout). Like gateC, require the reason on both ends: the client says
-# revoked, and the owner logged a new "exec refused: device revoked".
+# revoked, and the owner logged a new "frozen or removed in access store".
 if [ "$rcRevAC" = "0" ] \
    && [ "$rcAC" != "0" ] \
    && ! grep -q "SHOULD-NOT-RUN" <<<"$OUTAC" \
    && grep -qi "revoked" "$WORK/AC.err" \
    && [ "$ac_reason_after" -gt "$ac_reason_before" ]; then
-  ok "gateAUTH-C: revoked spoke refused under authoritative (nonzero, reason on both ends)"
+  ok "gateRESTART-C: frozen spoke refused after an owner restart (nonzero, reason on both ends)"
 else
   echo "-- revoke-auth.log --"; cat "$WORK/revoke-auth.log"
   echo "-- AC.err --"; cat "$WORK/AC.err"
   echo "-- owner auth log --"; grep -i "refused" "$WORK/up-auth.log" | tail -5
-  bad "gateAUTH-C: revoked exec NOT refused for the revocation under authoritative (revoke rc=$rcRevAC exec rc=$rcAC)"
+  bad "gateRESTART-C: frozen spoke's exec NOT refused for the freeze (freeze rc=$rcRevAC exec rc=$rcAC)"
 fi
 
 # ========================================================================= sum =
@@ -887,7 +758,7 @@ KNOWN_RED_N=${#KNOWN_RED_HIT[@]}
 
 echo
 echo "==========================================="
-echo "fleet-cert gates: $PASS passed, $FAIL failed, $NOT_EXERCISED not exercised, $KNOWN_RED_N known-red${KNOWN_RED_HIT:+ -- known-red:$KNOWN_RED_HIT}${FAILED:+ -- failed:$FAILED}${NOT_EXERCISED_LIST[*]:+ -- not exercised: ${NOT_EXERCISED_LIST[*]}}"
+echo "fleet-cert gates: $PASS passed, $FAIL failed, $ACCESS_PENDING pending, $NOT_EXERCISED not exercised, $KNOWN_RED_N known-red${KNOWN_RED_HIT:+ -- known-red:$KNOWN_RED_HIT}${FAILED:+ -- failed:$FAILED}${NOT_EXERCISED_LIST[*]:+ -- not exercised: ${NOT_EXERCISED_LIST[*]}}"
 echo "work: $WORK"
 # A NOT EXERCISED verdict fails the run locally too: its scenario never reached
 # the code under test.

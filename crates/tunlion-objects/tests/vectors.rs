@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 36);
+    assert_eq!(objs.len(), 37);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -102,6 +102,7 @@ fn objects_built_here_match_the_reference_bytes() {
     assert_eq!(sign(Object::MeshName { name: "home".into(), at: now }, 1).encode(), by_name("meshname"));
 
     let route = Object::Grant(Grant {
+        intro: None,
         from: Grantee::Device(mac),
         verb: GrantVerb::Route(Prefix::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24).unwrap()),
         target: Target::Device(pop),
@@ -135,6 +136,7 @@ fn objects_built_here_match_the_reference_bytes() {
             BatchItem {
                 queued_by: pop,
                 object: Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("laptops".into()),
                     verb: GrantVerb::Use(Verb::Files),
                     target: Target::Device(pop),
@@ -146,6 +148,7 @@ fn objects_built_here_match_the_reference_bytes() {
     assert_eq!(sign(batch, 1).encode(), by_name("batch"));
 
     let jellyfin = |until| Grant {
+        intro: None,
         from: Grantee::Device(ana),
         verb: GrantVerb::Connect,
         target: Target::Service(pop, "jellyfin".into()),
@@ -154,11 +157,20 @@ fn objects_built_here_match_the_reference_bytes() {
     let request =
         sign(Object::Request { grant: jellyfin(now + 4 * 86_400), at: now, note: Some("for movie night".into()) }, 20);
     assert_eq!(request.encode(), by_name("request"));
-    let answer = Object::Answer { request: request.hash(), scope: Some(jellyfin(now + 2 * 86_400)) };
+    let pair = sign(Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dovm) }, 11);
+    assert_eq!(pair.encode(), by_name("pair-introduced"));
+    // The answer's scope is the grant it makes, under ana's pair.
+    let scope = Grant { intro: Some(pair.hash()), ..jellyfin(now + 2 * 86_400) };
+    let answer = Object::Answer { request: request.hash(), scope: Some(scope) };
     assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
-
-    let pair = Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dovm) };
-    assert_eq!(sign(pair, 11).encode(), by_name("pair-introduced"));
+    let under = Object::Grant(Grant {
+        intro: Some(pair.hash()),
+        from: Grantee::Device(ana),
+        verb: GrantVerb::Use(Verb::Files),
+        target: Target::Device(pop),
+        until: Some(now + 86_400),
+    });
+    assert_eq!(sign(under, 11).encode(), by_name("grant-under-pair"));
 
     let h0 = Object::History {
         seq: 0,
@@ -178,8 +190,8 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 36);
-    assert_eq!(st.of_kind(Kind::Grant).count(), 6);
+    assert_eq!(st.len(), 37);
+    assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
 
@@ -199,14 +211,14 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 20);
+    assert_eq!(refusals.len(), 21);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 36);
+    assert_eq!(st.len(), 37);
 }
 
 #[test]

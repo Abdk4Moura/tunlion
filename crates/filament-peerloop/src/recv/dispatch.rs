@@ -6,7 +6,7 @@ use crate::consent::REQUEST_WITHDRAWN;
 use crate::control::{Req, ReqKind};
 use crate::daemon_ctl::sshd_listening;
 use crate::driver::DriverOutcome;
-use crate::host::{CapGate, HostServices, Level, LogSink, StorageFailure, Tone};
+use crate::host::{HostServices, Level, LogSink, StorageFailure, Tone};
 use crate::l2::{self, Mux};
 use crate::limits::MAX_ATTEMPTS;
 #[cfg(feature = "mesh")]
@@ -26,9 +26,6 @@ use crate::recv::{IncomingFile, PartMeta, StdoutSink, WriteFailure};
 use crate::refusal::Code as RefusalCode;
 use crate::secret::fresh_secret;
 use crate::session::Session;
-use crate::shell::ShellHost;
-use crate::shell_gate::PeerAuthz;
-use crate::shell_gate::ShellPolicy;
 use crate::{refusal, test_hooks};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
@@ -116,10 +113,11 @@ use tasks::*;
 
 pub use binding::proof_for;
 pub use fleet_link::{
-    admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link,
+    admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
+    OwedArm, OwedStep,
     fleet_presence_allowed, fleet_standing_after_rotation, link_epoch, linked_fleet_offer_action, LinkedFleetOffer,
 };
-pub(crate) use gates::{consented_identity_peer, file_offer_transfer_gate};
+pub(crate) use gates::{consented_identity_peer, file_offer_gate};
 pub use gates::{offer_has_consent, overlay_key_refused, refuse_forgotten_dial};
 pub use offers::{offer_question, resume_replaces_own_stream, stdout_streams_of_transfer, transfer_moved_link, Lingering};
 pub use outcome::{
@@ -131,7 +129,10 @@ pub use park::{
     deny_is_proof_attributable, hold_expired, park_budget_ok, park_on_deny, policy_decline_msg, settle_timeout_reason,
     sweep_arm, ParkKind, ParkedOpen,
 };
-pub use state::{CompletionInFlight, DeferredControl, RecvState};
+pub use state::{
+    drop_cut_hold, proven_hold_registered, release_withheld_at_deadline, settle_proven_hold, CompletionInFlight, DeferredControl,
+    ProvenHolds, RecvState, WithheldReady,
+};
 pub(crate) use tasks::SyncTask;
 pub use tasks::{report_sync_join, RecvCleanup};
 
@@ -197,7 +198,6 @@ pub async fn drive(
     remember: Option<String>,
     daemon: bool,
     output: Option<String>,
-    shell_policy: ShellPolicy,
     shell_user: Option<String>,
     no_proxy_fallback: bool,
     transport_context: filament_transport::TransportContext,
@@ -224,7 +224,6 @@ pub async fn drive(
             remember,
             daemon,
             output,
-            shell_policy,
             shell_user,
             no_proxy_fallback,
             transport_context,
@@ -288,7 +287,6 @@ async fn recv_run(
     remember: Option<String>,
     daemon: bool,
     output: Option<String>,
-    shell_policy: ShellPolicy,
     // M-1: optional non-root account the web-shell/ssh PTY is dropped to. `None`
     // means the PTY runs as the up-process user (documented root risk).
     shell_user: Option<String>,
@@ -317,18 +315,6 @@ async fn recv_run(
         && ports.env.interactive_allowed
         && (code.is_none() || ports.env.interactive_requested);
     let to_stdout = output.as_deref() == Some("-");
-    // Daemon start: idempotently heal the owner's self genesis cap header.
-    // Identities created before this seeding existed have no header; seeding
-    // only at `identity init` would grandfather-trap them into permanent
-    // Unprovisioned. Healing on every daemon start makes old identities correct
-    // on next `up` and new ones born correct. Tautological; widens nothing.
-    if daemon {
-        if let Some(uk) = host.user_key() {
-            if host.ensure_self_genesis_header(&uk) {
-                log.debug("seeded owner self genesis capability header");
-            }
-        }
-    }
     // INTERACTIVE GATE (CLI `recv` only, never the daemon/`up`). With no code,
     // offer: type a code to connect to a specific person, or press Enter on an
     // empty buffer to use the local network (today's default). When the gate is
@@ -503,6 +489,7 @@ async fn recv_run(
         ever_received: false,
         pending: Default::default(),
         pending_proven: Arc::new(Mutex::new(HashMap::new())),
+        ready_withheld: Default::default(),
         question_open: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         question_shown: Instant::now(),
         recv_pending_offers: HashMap::new(),
@@ -811,19 +798,10 @@ async fn recv_run(
     }
 
     // L2 acceptor posture (computed here so it also gates the direct-QUIC path).
-    // OFF unless TUNLION_L2=1 (opt-in) OR an active `up --shell` policy turns it
-    // on (you can't ssh in without the acceptor). See its second use below.
-    // L2/shell is ON when: an `--shell`/`--shell-only` policy turns it on, the
-    // TUNLION_L2 opt-in is set, OR any known device has been `grant`ed shell (so
-    // `tunlion grant <dev> shell` works on a plain `up` without restarting with a
-    // flag, matching what the grant command tells the user). The per-device gate
-    // below still denies every non-granted device, so this never widens access.
-    // The launch posture (`--shell`/`--shell-only`, TUNLION_L2) is fixed for
-    // the daemon's life: it is what `--i-know` was checked against, so a live
-    // `set shell on` must not widen it past that gate. The GRANT half is not
-    // fixed: it is recomputed at the top of every loop iteration below.
-    let l2_launch = shell_policy.enables_l2() || ports.env.l2_forced;
-    let l2_enabled = l2_launch || ports.store.any_shell_grant();
+    // A daemon serves the acceptor; who may open what is the access engine's
+    // decision per open. A foreground receive serves it only on the
+    // TUNLION_L2 opt-in.
+    let l2_enabled = daemon || ports.env.l2_forced;
 
     let conn = cleanup.conn.insert(
         Conn::for_command(
@@ -1259,6 +1237,8 @@ async fn recv_run(
     // roster push and the sibling's repeated transport-offer) cannot start an
     // unbounded number of direct attempts and fill the retirement drain.
     let fleet_arm_at: std::collections::HashMap<String, Instant> = Default::default();
+    // Arms the cooldown refused while nothing was pending (owed_arm_step).
+    let fleet_arm_owed: std::collections::HashMap<String, OwedArm> = Default::default();
     let fleet_verified: std::collections::HashSet<String> = Default::default();
     // Peer-triggered store writes run off the loop, in order (StoreLane).
     let store_lane = StoreLane::start(tx.clone());
@@ -1597,7 +1577,6 @@ async fn recv_run(
             remember,
             daemon,
             output,
-            shell_policy,
             shell_user,
             #[cfg(unix)]
             no_proxy_fallback,
@@ -1606,7 +1585,6 @@ async fn recv_run(
             stop,
             to_stdout,
             my_uid,
-            l2_launch,
             quiet_window,
             fleet_offer_grace,
             fleet_trace,
@@ -1645,6 +1623,7 @@ async fn recv_run(
             fleet_unverified_said,
             fleet_pending,
             fleet_arm_at,
+            fleet_arm_owed,
             fleet_verified,
             #[cfg(feature = "fleet")]
             fleet_indexing,
@@ -1719,6 +1698,7 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_state_job,
             last_expose_tick,
+            wg: crate::wg_exchange::Exchange::default(),
         },
         ticks: Ticks {
             lan_started,
@@ -2056,6 +2036,10 @@ fn control_type(ev: &Ev) -> Option<String> {
 mod caps_reannounce_tests;
 
 #[cfg(test)]
+#[path = "dispatch/tests/proven_hold_tests.rs"]
+mod proven_hold_tests;
+
+#[cfg(test)]
 #[path = "dispatch/tests/pake_expired_tests.rs"]
 mod pake_expired_tests;
 
@@ -2110,10 +2094,6 @@ mod inventory;
 #[cfg(all(test, feature = "mesh"))]
 #[path = "dispatch/tests/l3_start_state_tests.rs"]
 mod l3_start_state_tests;
-
-#[cfg(test)]
-#[path = "dispatch/tests/pair_grant_tests.rs"]
-mod pair_grant_tests;
 
 #[cfg(test)]
 #[path = "dispatch/tests/code_stream_tests.rs"]

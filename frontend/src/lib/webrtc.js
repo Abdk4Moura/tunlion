@@ -12,6 +12,7 @@
 //   failed       -> connection/transfer error
 import { log } from './log.js'
 import * as linkdiag from './linkdiag.js'
+import { answerChallenge } from './deviceKey.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
@@ -401,6 +402,12 @@ export class PeerLink {
     this.onClose = onClose || (() => {}) // closed: gets this link's DTLS fingerprints (or null)
     this.onRotated = onRotated || (() => {}) // the peer answered from a rebuilt peer connection
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
+    // Temporary access (net/app/temporaryAccess.js TemporaryGuest), set once a
+    // temporary code's PAKE confirmed. The host's session accepts only its
+    // own vocabulary, so this link then sends nothing else: no state, away or
+    // pty-close frames, and the shell opens through the agreement.
+    this.temporary = null
+    this.temporaryMode = false // set as soon as the code turns out to be temporary
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
     this.route = null // 'local' | 'direct' | 'relayed'
@@ -807,10 +814,16 @@ export class PeerLink {
   // C21: declared absences make waits informed: the peer holds the line for
   // the announced ttl instead of failing on the picker-induced disconnect.
   sendBrb(ttl = 120) {
+    if (this.temporaryMode) return
     this._control({ type: CTRL.BRB, ttl })
   }
   sendBack() {
+    if (this.temporaryMode) return
     this._control({ type: CTRL.BACK })
+  }
+  /// Send one temporary-access control on this link.
+  sendAccess(obj) {
+    this._control(obj)
   }
 
   // C20: prove to the peer that we hold a secret they remembered. The mac is
@@ -831,10 +844,17 @@ export class PeerLink {
 
   /// Both DTLS fingerprints of THIS link, parsed like the CLI does
   /// (a=fingerprint: value, trimmed, uppercased), the proof binds to them.
+  /// A description carrying more than one distinct fingerprint names no single
+  /// certificate (a browser may accept any of them), so it binds nothing:
+  /// null, and every proof bound to the link is refused. The device's end,
+  /// which takes exactly one fingerprint and checks the DTLS certificate
+  /// against it, anchors the binding.
   fingerprints() {
     const grab = (desc) => {
-      const line = (desc?.sdp || '').split(/\r?\n/).find((l) => l.startsWith('a=fingerprint:'))
-      return line ? line.slice('a=fingerprint:'.length).trim().toUpperCase() : null
+      const fps = new Set((desc?.sdp || '').split(/\r?\n/)
+        .filter((l) => l.startsWith('a=fingerprint:'))
+        .map((l) => l.slice('a=fingerprint:'.length).trim().toUpperCase()))
+      return fps.size === 1 ? [...fps][0] : null
     }
     const mine = grab(this.pc.localDescription)
     const theirs = grab(this.pc.remoteDescription)
@@ -862,6 +882,18 @@ export class PeerLink {
     // stable session id (the persistence path); the ack ('pty-attach') tells us
     // which it was. Tagged shell:true since a PTY now exists on this link.
     linkdiag.record('pty', { what: 'open', session: this._ptySession }, this._diagMeta())
+    if (this.temporary) {
+      // The accepted agreement is the only way in; no resume, no asking.
+      const frame = this.temporary.ptyOpen(this._ptySid, cols, rows)
+      if (!frame) {
+        const sid = this._ptySid
+        this._ptySid = null
+        queueMicrotask(() => this.onPtyClose({ err: 'this temporary access has no shell, or it has ended', code: null, as: null, request: null }))
+        return sid
+      }
+      this._control(frame)
+      return this._ptySid
+    }
     this._control(ptyOpenMsg(this._ptySid, cols, rows, this._ptySession, resumeFrom, ask))
     return this._ptySid
   }
@@ -891,20 +923,26 @@ export class PeerLink {
   closePty() {
     if (this._ptySid == null && this._ptySession == null) return
     linkdiag.record('pty', { what: 'close', session: this._ptySession }, this._diagMeta())
-    if (this._ptySession) this._control({ type: 'pty-close', session: this._ptySession })
+    if (this._ptySession && !this.temporaryMode) this._control({ type: 'pty-close', session: this._ptySession })
     if (this._ptySid != null) this._control({ type: 'l2-close', sid: this._ptySid })
     this._ptySid = null
     this._ptySession = null
   }
 
   _onControl(msg) {
+    if (this.temporary && typeof msg?.type === 'string' && msg.type.startsWith('access-')) {
+      this.temporary.onControl(msg)
+      return
+    }
     switch (msg.type) {
       case 'identity-nonce-challenge':
-        // A code ceremony asks the sender to prove a device certificate. The
-        // browser holds no certificate, so answer explicitly. The CLI can then
-        // classify this peer as an anonymous code transfer instead of leaving
-        // identity Pending until the code's hold expires.
-        this._control({ type: 'identity-unavailable', nonce: msg.nonce })
+        // The device asks this browser to prove its device key on THIS link:
+        // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
+        // that holds no key answers so explicitly, and the device treats it
+        // as an anonymous code transfer peer instead of waiting for a proof.
+        answerChallenge(msg, this.fingerprints())
+          .then((reply) => this._control(reply))
+          .catch(() => this._control({ type: 'identity-unavailable', nonce: msg.nonce }))
         return
       case 'caps':
         this.peerShell = !!msg.shell
@@ -1344,6 +1382,7 @@ export class PeerLink {
   }
 
   _sendState() {
+    if (this.temporaryMode) return
     const transfers = {}
     for (const t of this.transfers.values()) {
       if (t.direction !== 'receive') continue

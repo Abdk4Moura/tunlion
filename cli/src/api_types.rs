@@ -16,7 +16,7 @@
 //! replies were built with `serde_json::json!`, whose maps sort their keys, so
 //! alphabetical order keeps the bytes the page already reads.
 //!
-//! Rows the CLI owns elsewhere (device rows, permission rows, the ladder, open
+//! Rows the CLI owns elsewhere (device rows, permission rows, open
 //! invitations) stay type parameters here, and the CLI fills them with its own
 //! values.
 #![allow(dead_code)]
@@ -191,16 +191,15 @@ pub fn length_secs(d: &str) -> Option<u64> {
     n.checked_mul(mul).filter(|s| *s > 0)
 }
 
-/// Everything the dashboard shows, read from this machine. `D`, `P`, `L` and
-/// `I` are the CLI's device, permission, ladder and invitation rows.
+/// Everything the dashboard shows, read from this machine. `D`, `P` and `I`
+/// are the CLI's device, permission and invitation rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct State<D, P, L, I> {
+pub struct State<D, P, I> {
     pub api_version: u32,
     pub daemon: DaemonState,
     pub devices: Vec<D>,
     pub history: Vec<String>,
     pub invitations: Vec<I>,
-    pub ladder: Vec<L>,
     pub me: Me,
     pub now: u64,
     pub ok: bool,
@@ -233,9 +232,6 @@ pub struct ActRequest {
     /// An invitation id (withdraw).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite: Option<String>,
-    /// A ladder rung (promote, demote).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to: Option<String>,
     #[serde(default)]
     pub verb: String,
 }

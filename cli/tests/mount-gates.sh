@@ -14,14 +14,16 @@
 #
 # Topology (mirrors l2-gates.sh): side B runs `tunlion up` (the acceptor, serves
 # the mount protocol on a trusted link); side A runs `tunlion mount`. The two
-# share a reciprocal pair secret so B marks A trusted.
+# are paired; B grants A folders in its access store (lib/access.sh).
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
-BIN="$CLI_DIR/target/release/tunlion"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
+BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 PORT=8098
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-/root/filament-bench/venv/bin/python}"
@@ -59,11 +61,10 @@ OWN_BACKEND=$BACKEND_PID
 for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break; sleep 0.5; done
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 
-# --- two mutually-trusted devices: reciprocal pair secret (what `pair` mints) ---
+# --- two paired devices; boxa may mount on boxb by an owner grant of folders ---
 DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
+access_allow "$DB" "$DA" folders >"$WORK/grant.log" 2>&1 || { echo "setup: folders grant failed"; cat "$WORK/grant.log"; exit 2; }
 
 # --- the directory boxb will serve, seeded with known fixtures ---
 SERVED="$WORK/served"; mkdir -p "$SERVED/subdir"
@@ -73,6 +74,9 @@ printf 'nested\n' > "$SERVED/subdir/inner.txt"
 # A filename that is valid on Linux but NOT valid UTF-8 (lone 0xFF byte).
 WEIRD=$'caf\xffe.bin'
 printf 'non-utf8-name-payload' > "$SERVED/$WEIRD"
+# boxb's owner points its share root at the served directory: a mount never
+# serves outside the share root, whatever a grant allows.
+printf 'share %s\n' "$SERVED" >> "$DB/config"
 
 # Start the acceptor (side B) ONCE. TUNLION_L2=1 opts into the L2/mount path.
 B_DROP="$WORK/Bdrop"; mkdir -p "$B_DROP"
@@ -92,7 +96,7 @@ A_ENV=(env TUNLION_CONFIG_DIR="$DA" TUNLION_L2=1 TUNLION_NAME=boxa)
 start_mount() {
   local mnt="$1"; local remote="$2"; local log="$3"
   MNTS+=("$mnt")
-  "${A_ENV[@]}" "$BIN" mount boxb "$remote" "$mnt" --server "$SERVER" >"$log" 2>&1 &
+  "${A_ENV[@]}" "$BIN" mount boxb "$remote" "$mnt" --read-write --server "$SERVER" >"$log" 2>&1 &
   echo $! > "$WORK/mount.pid"
   pids+=($!)
   for _ in $(seq 1 60); do

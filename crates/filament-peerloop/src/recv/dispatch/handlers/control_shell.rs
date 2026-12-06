@@ -71,10 +71,6 @@ impl RecvLoop<'_> {
             ref mut l2_muxes,
             ref mut parked_opens,
             ref mut pty_bindings,
-            run: RunArgs {
-                ref mut shell_policy,
-                ..
-            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -114,7 +110,6 @@ impl RecvLoop<'_> {
             &mut *conn,
             pid.clone(),
             &v,
-            &shell_policy,
             &mut *l2_muxes,
             *l2_enabled,
             &mut *parked_opens,
@@ -231,10 +226,6 @@ impl RecvLoop<'_> {
             ref mut conn,
             ref mut st,
             ref tx,
-            run: RunArgs {
-                ref mut shell_policy,
-                ..
-            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -252,7 +243,7 @@ impl RecvLoop<'_> {
         // shortly and let the loop drain. The hold entry clears on
         // Proven OR at the 3s deadline, so this self-terminates and
         // the re-injected bootstrap is then decided for real.
-        if host.cap_authoritative() {
+        {
             let challenge_in_flight =
                 st.pending_proven.lock().unwrap().contains_key(&pid);
             let proven = conn
@@ -276,33 +267,14 @@ impl RecvLoop<'_> {
         }
         // Bootstrap asks the same core gate as exec, PTY and the
         // certificate signer, including authenticated legacy pairs.
-        let (dev, inputs) = crate::shell_gate::gather_shell_gate_inputs(
-            &mut *conn, &pid, &shell_policy, cap::CAP_SHELL,
-        );
-        let granted = match crate::shell_gate::ssh_gate_decision(&inputs, host.as_ref()) {
-            Ok(()) => cap::GateDecision::Allow,
-            Err(cap_reason) => cap::GateDecision::Deny { cap_reason },
-        };
-        if !granted.allowed() {
+        let gate = crate::shell_gate::shell_gate(conn, &pid);
+        let dev = gate.device.clone();
+        if !gate.allowed() {
+            let mut refusal = gate.refusal();
             let who = dev.as_deref().unwrap_or("<unverified>");
-            log.say(&format!(
-                "l2: shell bootstrap refused: {who}: {}",
-                granted.deny_reason("no shell cap / untrusted")
-            ));
-            let cap_reason = granted.deny_reason("");
-            let peer_dev = conn.link(&pid).and_then(|l| l.identity_device_pub);
-            let mut refusal = crate::refusal::Refusal::from_shell_gate(
-                host.cert_forgotten_for(peer_dev.as_ref()),
-                host.cert_revoked_for(peer_dev.as_ref()),
-                dev.as_deref()
-                    .map(|n| host.device_capability_denied(n, "shell"))
-                    .unwrap_or(false),
-                (!cap_reason.is_empty()).then_some(cap_reason),
-                dev.clone(),
-            )
-            .with_lapse(host.as_ref(), dev.as_deref(), "shell");
+            log.say(&format!("l2: shell bootstrap refused: {who}: {}", refusal.reason));
             // Filed only when this bootstrap asks; otherwise the newest is reported.
-            crate::shell::off::attach_request(host.as_ref(), &mut refusal, Some(&v), "shell");
+            crate::shell::off::attach_request(host.as_ref(), &mut refusal, gate.device_pub, Some(&v), "shell");
             let mut f = json!({
                 "type": "shell-bootstrap-deny",
                 "reason": refusal.reason,
@@ -311,7 +283,11 @@ impl RecvLoop<'_> {
             let _ = t.send_control(&f).await;
             return Ok(Step::NextPass);
         }
-        let device = dev.unwrap();
+        // The engine allowed an authenticated device key; name it by the
+        // petname this device keeps for it, else by its key.
+        let device = dev.unwrap_or_else(|| {
+            gate.device_pub.map(|k| hex::encode(&k[..8])).unwrap_or_default()
+        });
         // The bootstrap only REPORTS: this device's ssh host keys (read, so the
         // initiator can pin them), the serving account and whether an sshd
         // listens on the port `tunlion shell --ssh` will dial. Nothing is
@@ -334,7 +310,7 @@ impl RecvLoop<'_> {
                 "ssh_port": ssh_port
             }))
             .await;
-        Ok(Step::Proceed)
+        Ok(Step::NextPass)
     }
 
     /// `Some("shell-bootstrap")`.
@@ -367,9 +343,7 @@ impl RecvLoop<'_> {
     ) {
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
-        if peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
-        }) {
+        if let Some(cut) = self.cut_key(&pid) {
             if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
                 let refusal =
                     crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
@@ -378,14 +352,12 @@ impl RecvLoop<'_> {
                 refusal.annotate(&mut f);
                 let _ = t.send_control(&f).await;
             }
-            if let Some(dk) = peer_dk {
-                if super::control_links::allow_rate_limited(
-                    &mut self.reads.denied_history_rate,
-                    &dk,
-                    Duration::from_secs(10),
-                ) {
-                    self.record_access_history(dk, "shell", "denied");
-                }
+            if super::control_links::allow_rate_limited(
+                &mut self.reads.denied_history_rate,
+                &cut,
+                Duration::from_secs(10),
+            ) {
+                self.record_access_history(cut, "shell", "denied");
             }
             return;
         }
@@ -398,7 +370,6 @@ impl RecvLoop<'_> {
             ref mut pty_bindings,
             ref mut parked_opens,
             run: RunArgs {
-                ref mut shell_policy,
                 ref mut shell_user,
                 ..
             },
@@ -410,7 +381,6 @@ impl RecvLoop<'_> {
             &mut *conn,
             pid.clone(),
             &v,
-            &shell_policy,
             &shell_user,
             &mut *l2_muxes,
             &mut *pty_bindings,
@@ -531,9 +501,7 @@ impl RecvLoop<'_> {
     ) -> Result<Step> {
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
-        if peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
-        }) {
+        if let Some(cut) = self.cut_key(&pid) {
             if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
                 let refusal =
                     crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
@@ -542,14 +510,12 @@ impl RecvLoop<'_> {
                 refusal.annotate(&mut f);
                 let _ = t.send_control(&f).await;
             }
-            if let Some(dk) = peer_dk {
-                if super::control_links::allow_rate_limited(
-                    &mut self.reads.denied_history_rate,
-                    &dk,
-                    Duration::from_secs(10),
-                ) {
-                    self.record_access_history(dk, "shell", "denied");
-                }
+            if super::control_links::allow_rate_limited(
+                &mut self.reads.denied_history_rate,
+                &cut,
+                Duration::from_secs(10),
+            ) {
+                self.record_access_history(cut, "shell", "denied");
             }
             return Ok(Step::NextPass);
         }
@@ -561,7 +527,6 @@ impl RecvLoop<'_> {
             ref mut l2_muxes,
             ref mut parked_opens,
             run: RunArgs {
-                ref mut shell_policy,
                 ref mut shell_user,
                 ..
             },
@@ -574,7 +539,6 @@ impl RecvLoop<'_> {
                 &mut *conn,
                 pid.clone(),
                 &v,
-                &shell_policy,
                 &shell_user,
                 &mut *l2_muxes,
                 *l2_enabled,
@@ -680,10 +644,6 @@ impl RecvLoop<'_> {
             ref mut ports,
             ref mut conn,
             ref mut parked_opens,
-            run: RunArgs {
-                ref mut shell_policy,
-                ..
-            },
             ..
         } = *self;
         let conn = &mut **conn;
@@ -693,7 +653,7 @@ impl RecvLoop<'_> {
         };
         ports
             .servers
-            .ssh_sign(&mut *conn, &pid, t, &v, &shell_policy, &mut *parked_opens)
+            .ssh_sign(&mut *conn, &pid, t, &v, &mut *parked_opens)
             .await;
         Ok(Step::NextPass)
     }

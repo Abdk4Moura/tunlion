@@ -1901,12 +1901,17 @@ impl Conn {
     /// to stripe over. The caller emits the ready event, as for any link.
     /// Refuses (false) a transport with no source identity, or a `pid` that is
     /// already filed: a warm link never replaces anything.
+    ///
+    /// `secret` is the device's pair (or brokered) secret, what a send that
+    /// loses this link dials again with. `None` for a device known only by
+    /// its key (a key-joined device): this process then holds no way to dial
+    /// it, and the link carries no secret anything could rebuild on.
     pub fn adopt_warm_link(
         &mut self,
         pid: &str,
         t: Arc<dyn Transport>,
         name: &str,
-        secret: &str,
+        secret: Option<&str>,
         route: String,
     ) -> bool {
         let Some(source) = t.source_id() else {
@@ -1933,7 +1938,7 @@ impl Conn {
                 attempts: 0,
                 trusted: true,
                 verified_name: Some(name.to_string()),
-                expected_secret: Some((name.to_string(), secret.to_string())),
+                expected_secret: secret.map(|s| (name.to_string(), s.to_string())),
                 lan_binding: None,
                 presence: Presence::Ready,
                 direct: true,
@@ -1942,10 +1947,12 @@ impl Conn {
                 // Same pid, same far-end process: what it said it is stays true.
                 peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
                 identity_device_pub: None,
+                announced_device_pub: None,
                 identity_user_pub: None,
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,
                 identity_cert_expires: None,
+                identity_proven_fps: None,
                 principal_kind: PrincipalKind::OwnerDevice,
                 host: self.host.clone(),
             },
@@ -2234,6 +2241,10 @@ impl Conn {
             existing.source = source;
             existing.attempt = Some(attempt);
             existing.attempts = 0;
+            // The key this link carried before the adoption, read before the
+            // naming below can clear it: a cut device is
+            // refused on it even though the new link has proved nothing yet.
+            let prior_key = existing.identity_device_pub;
             // A FLEET direct link is not pair-authenticated. The new-link branch
             // below already keeps `trusted: false` and no petname until a verified
             // fleet-hello names it; the update branch used to grant both anyway when
@@ -2244,21 +2255,27 @@ impl Conn {
             if !ephemeral && !fleet {
                 existing.trusted = true;
                 if let Some((n, _)) = &expected_secret {
-                    existing.verified_name = Some(n.clone());
+                    let view = crate::conn::slot_view(&self.store_view);
+                    crate::identity::name_paired_link(existing, n, view.as_deref());
                 }
             }
             if lan {
                 // Never inherit a worker key from another direct path.
                 existing.expected_secret = None;
             }
-            if lan {
-                // Whatever this link proved before, a LAN adoption starts its
-                // identity over: `resolve_peer_identity` keeps any cached key
-                // as already resolved, so a stale one would outlive the route
-                // that proved it.
+            {
+                // Whatever this link proved before, an adoption starts its
+                // identity over: an identity proof is bound to the link it was
+                // made on, and this is a different one (and
+                // `resolve_peer_identity` keeps any cached key as already
+                // resolved, so a stale one would outlive the route that proved
+                // it). The key is inferred again from the record, and proved
+                // again on this link.
                 existing.identity_device_pub = None;
+                existing.announced_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
+                existing.identity_proven_fps = None;
                 existing.identity_state = IdentityState::Pending;
                 existing.identity_cert_expires = None;
             }
@@ -2276,8 +2293,10 @@ impl Conn {
                 existing.verified_name = None;
                 existing.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
                 existing.identity_device_pub = None;
+                existing.announced_device_pub = None;
                 existing.identity_user_pub = None;
                 existing.identity_binding = BindingStrength::None;
+                existing.identity_proven_fps = None;
                 existing.identity_state = IdentityState::Pending;
                 existing.identity_cert_expires = None;
             }
@@ -2285,7 +2304,8 @@ impl Conn {
                 // Re-resolve from the record as a fresh pair link would, so a
                 // delegated record gets its ceiling.
                 existing.trusted = true;
-                existing.verified_name = Some(n.clone());
+                let view = crate::conn::slot_view(&self.store_view);
+                crate::identity::name_paired_link(existing, n, view.as_deref());
                 existing.principal_kind = PrincipalKind::OwnerDevice;
             } else if lan_untrusted {
                 // A fleet reservation, or a binding the store no longer holds:
@@ -2297,7 +2317,9 @@ impl Conn {
             crate::identity::resolve_peer_identity_in(existing, crate::conn::slot_view(&self.store_view).as_deref());
             if existing
                 .identity_device_pub
-                .is_some_and(|dk| self.access_cache.is_peer_cut(&dk))
+                .into_iter()
+                .chain(prior_key)
+                .any(|dk| self.access_cache.is_peer_cut(&dk))
             {
                 let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
                 let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
@@ -2353,10 +2375,12 @@ impl Conn {
                     // Same pid, same far-end process: what it said it is stays true.
                     peer_daemon: self.links.get(pid).is_some_and(|l| l.peer_daemon),
                     identity_device_pub: None,
+                    announced_device_pub: None,
                     identity_user_pub: None,
                     identity_binding: BindingStrength::None,
                     identity_state: IdentityState::Pending,
                     identity_cert_expires: None,
+                    identity_proven_fps: None,
                     principal_kind: if fleet || lan_untrusted {
                         PrincipalKind::Delegated { caps: Vec::new() }
                     } else {

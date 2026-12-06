@@ -25,7 +25,6 @@ use crate::l2::Mux;
 use crate::recv::identity::ExposeRecord;
 use crate::recv::MeshTunnel;
 use crate::recv::{IncomingFile, RecvReport};
-use crate::shell_gate::ShellPolicy;
 use async_trait::async_trait;
 use filament_id::{DeviceCert, IntroScope};
 use filament_signal::Client as SignalClient;
@@ -152,7 +151,12 @@ pub trait RecvIdentity: Send + Sync {
         pending_proven: &Arc<std::sync::Mutex<HashMap<String, (Arc<dyn Transport>, Instant)>>>,
         identity_nonces: &mut HashMap<String, ([u8; 32], Instant, [u8; 32])>,
     );
-    async fn respond_to_identity_challenge(&self, t: &Arc<dyn Transport>, v: &Value);
+    async fn respond_to_identity_challenge(
+        &self,
+        t: &Arc<dyn Transport>,
+        v: &Value,
+        link_fps: Option<(String, String)>,
+    );
     /// Check an `identity-expose` against the challenge held for link `pid`:
     /// the certificate it proves, or None (the drop is logged). Writes
     /// nothing; the dispatch calls it on its event loop.
@@ -162,14 +166,13 @@ pub trait RecvIdentity: Send + Sync {
         pid: &str,
         v: &Value,
         identity_nonces: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+        link_fps: Option<(&str, &str)>,
     ) -> Option<DeviceCert>;
     /// The durable side of a verified proof: store the provisional identity
-    /// record for link `pid`, read the principal the device records give
-    /// `cert`, and pin a first identity for the paired device `petname`.
-    /// BLOCKING (a durable write): the dispatch runs it off its event loop
-    /// and marks the link proven only with what it returns.
-    fn record_exposed_identity(&self, pid: &str, petname: &str, cert: &DeviceCert)
-        -> ExposeRecord;
+    /// record for link `pid` and read the principal the device records give
+    /// `cert`. BLOCKING (a durable write): the dispatch runs it off its event
+    /// loop and marks the link proven only with what it returns.
+    fn record_exposed_identity(&self, pid: &str, cert: &DeviceCert) -> ExposeRecord;
     fn store_provisional_identity(&self, name: &str, cert: &DeviceCert) -> anyhow::Result<()>;
     fn load_provisional_identity(&self, name: &str) -> Option<DeviceCert>;
     fn clear_provisional_identity(&self, name: &str);
@@ -231,18 +234,6 @@ pub trait RecvIdentity: Send + Sync {
         owner_pub: &[u8; 32],
         now: u64,
     ) -> anyhow::Result<bool>;
-    /// Judge and, on accept, keep an owner-signed fleet grant set about this
-    /// device (`DeviceStore::verify_and_store_fleet_grants`). A host with no
-    /// device store refuses, so nothing is ever applied by default.
-    fn verify_and_store_fleet_grants(
-        &self,
-        _blob: &Value,
-        _owner_pub: &[u8; 32],
-        _device_pub: &[u8; 32],
-        _now: u64,
-    ) -> anyhow::Result<filament_cap::fleet_grants::GrantSetJudgement> {
-        anyhow::bail!("this host keeps no fleet grants")
-    }
     fn verify_depart(
         &self,
         device_pub: &[u8; 32],
@@ -290,6 +281,12 @@ pub trait RecvStore: Send + Sync {
     fn devices_store_remembered(&self, name: &str, secret: &str) -> anyhow::Result<String> {
         self.devices_store(name, secret)
     }
+    /// Record on the remembered device `name` (stored with `secret`) the
+    /// certificate its remember ceremony proved. The default refuses (fail
+    /// closed: a store that cannot hold the key remembers nothing).
+    fn devices_set_remembered_cert(&self, name: &str, _secret: &str, _cert: &DeviceCert) -> anyhow::Result<()> {
+        anyhow::bail!("this store cannot record a key for '{name}'")
+    }
     fn devices_store_new(
         &self,
         name: &str,
@@ -323,18 +320,9 @@ pub trait RecvStore: Send + Sync {
         cert: &DeviceCert,
         scope: u8,
     ) -> anyhow::Result<()>;
-    fn mark_bounded_cap_source(
-        &self,
-        name: &str,
-        capability: &str,
-        source: &str,
-    ) -> anyhow::Result<()>;
-    fn merge_owner_cap_ops(&self, ops: &[Value]) -> usize;
-    fn owner_signed_cap_ops(&self) -> Vec<Value>;
     fn mark_lapsed_now(&self, device_pub: &[u8; 32]) -> Option<String>;
     fn sanitize_device_name(&self, name: &str) -> String;
     fn devices_find_by_device_pub(&self, device_pub: &[u8; 32]) -> Option<Value>;
-    fn any_shell_grant(&self) -> bool;
 }
 
 /// Optional inbound servers. The default reduced profile has none of these and
@@ -347,13 +335,11 @@ pub trait RecvServers: Send + Sync {
         conn: &mut Conn,
         pid: String,
         v: &Value,
-        policy: &ShellPolicy,
         shell_user: &Option<String>,
         muxes: &mut HashMap<String, Arc<Mux>>,
         l2_enabled: bool,
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
     ) -> bool;
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     async fn ssh_sign(
         &mut self,
@@ -361,11 +347,8 @@ pub trait RecvServers: Send + Sync {
         pid: &str,
         t: Arc<dyn Transport>,
         v: &Value,
-        policy: &ShellPolicy,
         parked: &mut Vec<crate::recv::dispatch::ParkedOpen>,
     );
-    /// Is this local port explicitly exposed through the overlay?
-    fn is_exposed(&self, port: u16) -> bool;
     /// May a peer forward to this local target? (address/SSRF policy)
     fn forward_target_allowed(&self, name: &str, host: &str, port: u16) -> bool;
     /// Route `exec-alive`/`exec-signal` to the exec session on this link.
@@ -381,9 +364,7 @@ pub trait RecvServers: Send + Sync {
         &mut self,
         key: &str,
         dir: &mut PathBuf,
-        shell_policy: &mut ShellPolicy,
         shell_user: &mut Option<String>,
-        l2_enabled: bool,
         sess: &mut crate::session::Session,
         sio: &SignalClient,
         my_uid: &str,
@@ -482,9 +463,16 @@ pub trait RecvDaemon: Send + Sync {
     fn record_proxy(&self, bind: &str, port: u16);
     fn maybe_hint_local_wedge(&mut self, shown: &mut bool);
     fn wg_usable(&self) -> bool;
-    fn wg_claim_attempt(&self, addr: &str) -> bool;
-    fn wg_release_attempt(&self, addr: &str);
+    /// Is a WireGuard peer for this overlay address configured right now?
+    fn wg_peer_configured(&self, peer_overlay: &str) -> bool;
+    /// Remove every WireGuard peer whose path is dead (no handshake in its
+    /// window, or the last one older than WireGuard's reject limit), with its
+    /// route, whatever the link state. Returns the overlay addresses removed.
+    fn wg_withdraw_stale(&self) -> Vec<String>;
     fn wg_local_offer(&self) -> anyhow::Result<(String, u16)>;
+    /// Configure the WireGuard peer. The preshared key can only come from a
+    /// direct QUIC connection (`WgPsk::export`).
+    #[allow(clippy::too_many_arguments)]
     async fn wg_adopt_peer(
         &mut self,
         peer_pub: &str,
@@ -493,6 +481,7 @@ pub trait RecvDaemon: Send + Sync {
         mtu: u32,
         peer_underlay: std::net::IpAddr,
         peer_wg_port: u16,
+        psk: &filament_transport::direct::wg_psk::WgPsk,
     ) -> anyhow::Result<()>;
     /// Enable/refresh subnet forwarding for the advertised prefixes.
     fn subnet_enable(
@@ -633,7 +622,7 @@ pub mod test_support {
         ) {
             fail()
         }
-        async fn respond_to_identity_challenge(&self, _: &Arc<dyn Transport>, _: &Value) {
+        async fn respond_to_identity_challenge(&self, _: &Arc<dyn Transport>, _: &Value, _: Option<(String, String)>) {
             fail()
         }
         fn verify_identity_expose(
@@ -642,10 +631,11 @@ pub mod test_support {
             _: &str,
             _: &Value,
             _: &HashMap<String, ([u8; 32], Instant, [u8; 32])>,
+            _: Option<(&str, &str)>,
         ) -> Option<DeviceCert> {
             fail()
         }
-        fn record_exposed_identity(&self, _: &str, _: &str, _: &DeviceCert) -> ExposeRecord {
+        fn record_exposed_identity(&self, _: &str, _: &DeviceCert) -> ExposeRecord {
             fail()
         }
         fn store_provisional_identity(&self, _: &str, _: &DeviceCert) -> anyhow::Result<()> {
@@ -785,15 +775,6 @@ pub mod test_support {
         ) -> anyhow::Result<()> {
             fail()
         }
-        fn mark_bounded_cap_source(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
-            Ok(())
-        }
-        fn merge_owner_cap_ops(&self, _: &[Value]) -> usize {
-            0
-        }
-        fn owner_signed_cap_ops(&self) -> Vec<Value> {
-            Vec::new()
-        }
         fn mark_lapsed_now(&self, _: &[u8; 32]) -> Option<String> {
             None
         }
@@ -802,9 +783,6 @@ pub mod test_support {
         }
         fn devices_find_by_device_pub(&self, _: &[u8; 32]) -> Option<Value> {
             None
-        }
-        fn any_shell_grant(&self) -> bool {
-            false
         }
     }
 
@@ -815,7 +793,6 @@ pub mod test_support {
             _: &mut Conn,
             _: String,
             _: &Value,
-            _: &ShellPolicy,
             _: &Option<String>,
             _: &mut HashMap<String, Arc<Mux>>,
             _: bool,
@@ -829,12 +806,8 @@ pub mod test_support {
             _: &str,
             _: Arc<dyn Transport>,
             _: &Value,
-            _: &ShellPolicy,
             _: &mut Vec<ParkedOpen>,
         ) {
-        }
-        fn is_exposed(&self, _: u16) -> bool {
-            false
         }
         fn forward_target_allowed(&self, _: &str, _: &str, _: u16) -> bool {
             false
@@ -851,9 +824,7 @@ pub mod test_support {
             &mut self,
             _: &str,
             _: &mut PathBuf,
-            _: &mut ShellPolicy,
             _: &mut Option<String>,
-            _: bool,
             _: &mut crate::session::Session,
             _: &SignalClient,
             _: &str,
@@ -930,10 +901,12 @@ pub mod test_support {
         fn wg_usable(&self) -> bool {
             false
         }
-        fn wg_claim_attempt(&self, _: &str) -> bool {
+        fn wg_peer_configured(&self, _: &str) -> bool {
             false
         }
-        fn wg_release_attempt(&self, _: &str) {}
+        fn wg_withdraw_stale(&self) -> Vec<String> {
+            Vec::new()
+        }
         fn wg_local_offer(&self) -> anyhow::Result<(String, u16)> {
             fail()
         }
@@ -945,6 +918,7 @@ pub mod test_support {
             _: u32,
             _: std::net::IpAddr,
             _: u16,
+            _: &filament_transport::direct::wg_psk::WgPsk,
         ) -> anyhow::Result<()> {
             Ok(())
         }

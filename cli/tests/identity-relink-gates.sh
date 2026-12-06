@@ -25,6 +25,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8141
@@ -112,6 +114,10 @@ B reset -y >"$WORK/reset.log" 2>&1 || { bad "gateI2: reset failed"; cat "$WORK/r
 A add --for p9b --out "$WORK/inv2.txt" --yes >"$WORK/add2.log" 2>&1
 B join --invite-file "$WORK/inv2.txt" --name p9b --no-interactive >"$WORK/join2.log" 2>&1
 B up --detach --dir "$WORK/Bdrop" >"$WORK/upB2.log" 2>&1
+# alpha sends to the re-joined p9b on an owner grant of files in p9b's new
+# access store (the reset took the old one).
+access_allow "$WORK/p9b" "$WORK/A" files >"$WORK/grant.log" 2>&1 \
+  || bad "gateI2-setup: files grant on p9b failed: $(tail -3 "$WORK/grant.log" | tr '\n' ' ')"
 sleep 3
 names2=$(A devices --json 2>/dev/null | names)
 echo "## owner's devices after the re-join: [$names2]"

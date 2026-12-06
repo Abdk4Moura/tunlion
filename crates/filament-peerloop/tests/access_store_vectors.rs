@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 36);
+    assert_eq!(objs.len(), 37);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -238,6 +238,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         .insert(
             &sign_as(
                 Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Use(ObjVerb::Folders),
                     target: Target::Device(pop),
@@ -440,13 +441,26 @@ fn parse_prefix(cidr: &str) -> Prefix {
     Prefix::new(p.addr, p.len).expect("clean host bits in model prefix")
 }
 
+thread_local! {
+    /// The row's own mesh: the model's "M" is the mesh the row's genesis
+    /// roots, whose id is the owner fingerprint (what `bridge_store` calls
+    /// `own_mesh`). Any other mesh name is a linked mesh.
+    static OWN_MESH: std::cell::Cell<Option<Hash>> = const { std::cell::Cell::new(None) };
+}
+
 fn parse_grantee(v: &Json) -> Grantee {
     let a = v.as_array().unwrap();
     match a[0].as_str().unwrap() {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
         "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
         "all" => Grantee::All,
-        "mesh" => Grantee::Mesh(model_hash(a[1].as_str().unwrap())),
+        "mesh" => {
+            let name = a[1].as_str().unwrap();
+            match OWN_MESH.with(|m| m.get()) {
+                Some(own) if name == "M" => Grantee::Mesh(own),
+                _ => Grantee::Mesh(model_hash(name)),
+            }
+        }
         other => panic!("unexpected grantee {other}"),
     }
 }
@@ -473,7 +487,12 @@ fn parse_grant(a: &[Json]) -> Grant {
         _ if v.starts_with("route:") => GrantVerb::Route(parse_prefix(&v["route:".len()..])),
         _ => GrantVerb::Use(parse_obj_verb(v)),
     };
+    // ("grant", frm, verb, tgt, until, intro, s): made under the pair
+    // `intro`, named by its hash. A pair the wire cannot carry (signed by a
+    // device other than its target) names a hash no store holds.
+    let intro = (a.len() == 7).then(|| build_model_signed(&a[5]).map_or([0xEE; 32], |p| p.hash()));
     Grant {
+        intro,
         from: parse_grantee(&a[1]),
         verb,
         target: parse_target(&a[3]),
@@ -697,6 +716,7 @@ fn json_to_local_state(root: Hash, v: &Json) -> LocalState {
     ls.explicit_only = obj.get("explicit_only").and_then(Json::as_bool);
     ls.admin_shell_open = obj.get("admin_shell_open").and_then(Json::as_bool).unwrap_or(false);
     ls.local_only = obj.get("local_only").and_then(Json::as_bool).unwrap_or(false);
+    ls.departed_at = obj.get("left").and_then(Json::as_u64);
     if let Some(arr) = obj.get("never").and_then(Json::as_array) {
         for x in arr {
             ls.never.insert(x.as_str().unwrap().to_string());
@@ -736,6 +756,7 @@ fn access_vectors_replay_through_bridge_store() {
             .expect("row has genesis");
         let (gen_pk, _) = model_signer(genesis[1].as_str().unwrap());
         let root = owner_fingerprint(&gen_pk);
+        OWN_MESH.with(|m| m.set(Some(root)));
 
         let raws: Vec<Vec<u8>> = objs
             .iter()
@@ -774,6 +795,7 @@ fn access_vectors_replay_through_bridge_store() {
                     explicit_only: ls.explicit_only,
                     admin_shell_open: ls.admin_shell_open,
                     local_only: ls.local_only,
+                    left: ls.departed_at.map(|t| t as i64),
                 }
             });
         }
@@ -783,6 +805,10 @@ fn access_vectors_replay_through_bridge_store() {
             "connect" => match &q[3] {
                 Json::String(s) => Ask::Connect(Service::Named(s.clone())),
                 Json::Number(n) => Ask::Connect(Service::Port(n.as_u64().unwrap() as u16)),
+                // ["lo", port]: a port on the target's loopback.
+                Json::Array(a) if a.first().and_then(Json::as_str) == Some("lo") => {
+                    Ask::Connect(Service::Loopback(a[1].as_u64().unwrap() as u16))
+                }
                 other => panic!("unexpected connect arg {other}"),
             },
             "route" => Ask::Route(q[3].as_str().unwrap().parse().unwrap()),
@@ -819,8 +845,8 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 328, "expected all 328 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 29, "expected 29 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
     assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");

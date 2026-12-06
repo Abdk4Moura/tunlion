@@ -49,12 +49,29 @@ Warm-hold (every link/roster shape over a small domain)
       sid of the device (#892: the ghost ladder and the CLI link);
   W4  Absent only when no sid is present and no live link belongs.
 
+Re-dial offers (a sibling that restarted dials again; every link shape)
+  R1  a sibling's transport-offer is never left buffered, unanswered, unless
+      a LIVE pair link to that device already carries it: a buffered offer is
+      replayed only when a first link installs, so with any other link shape
+      (none, one still building, a stale one) the offer must arm an attempt;
+  R2  a live pair link whose secret is still held is never replaced by a
+      fleet arm (the pair relationship is not stripped);
+  R3  the arm cooldown bounds attempts but never strands an offer: an offer
+      refused an arm only because this side armed recently (its attempt since
+      gone) leaves the arm owed, and the first tick after the cooldown arms
+      it, which answers the buffered offer, even when the sibling has stopped
+      re-offering by then.
+
 Structure guards (the model must describe the code that runs)
   S1  the stale window constant matches the Rust source;
   S2  the warm-reuse resolver goes through `place`, so the rule exists once;
   S3  `place` filters on `serves_requests`, which requires `peer_daemon`, and
       the resolver fills `peer_daemon` from the link;
   S4  the flap constants match the Rust source;
+  S6  the fleet arm's pair-link block reads the link's transport liveness
+      (`fleet_arm_blocked_by_pair_link`), as R1 requires;
+  S7  an arm the cooldown refuses is recorded as owed (`fleet_arm_owed`) and
+      the upkeep loop fires it through `owed_arm_step`, as R3 requires;
   S5  the flap rule is applied where it must be: `unlink` records every
       link end, `start_direct_inner` consults the cooldown for a Normal dial
       before the relay commitment, the prober will not fire inside a
@@ -76,6 +93,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LM = os.path.join(ROOT, "crates", "filament-peerloop", "src", "link_manager.rs")
 DC = os.path.join(ROOT, "cli", "src", "daemon_ctl.rs")
 CONN = os.path.join(ROOT, "crates", "filament-peerloop", "src", "conn.rs")
+FLEET_LINK = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch", "fleet_link.rs")
+SIGNALING = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch", "handlers", "signaling.rs")
+UPKEEP = os.path.join(ROOT, "crates", "filament-peerloop", "src", "recv", "dispatch", "phases", "upkeep.rs")
 
 
 def source_stale_ms():
@@ -401,6 +421,80 @@ def check_warm(mutant=None):
     return checked
 
 
+# ------------------------------------------------------------ re-dial offers
+
+def skips_pair_link(trusted, secret, held):
+    """Mirror `fleet_arm_skips_pair_link`: the link's standing."""
+    return held if secret else trusted
+
+
+def arm_blocked(link, mutant=None):
+    """Mirror `fleet_arm_blocked_by_pair_link`: a pair link blocks the fleet
+    arm only while its transport is live (a link still building, or one whose
+    transport died, carries nothing for the sibling)."""
+    if link is None:
+        return False
+    standing = skips_pair_link(link["trusted"], link["secret"], link["held"])
+    if mutant == "blocks-while-building":
+        return standing
+    return standing and link["live"]
+
+
+def on_offer(link, pending, mutant=None, cooling=False):
+    """A sibling's re-dial transport-offer arrives (`signaling.rs`): answered
+    by a pending attempt, else the fleet arm makes one, else it is buffered.
+    An arm the cooldown refuses leaves the offer buffered and the arm OWED.
+    Returns (outcome, replaced_pair_link)."""
+    if pending:
+        return "answered", False
+    if arm_blocked(link, mutant):
+        return "buffered", False
+    if cooling:
+        return ("buffered" if mutant == "cooldown-strands-offer" else "owed"), False
+    replaced = link is not None
+    return "answered", replaced
+
+
+def owed_tick(link, pending, cooling, owed, mutant=None):
+    """The periodic tick: an owed arm whose cooldown has ended arms now (which
+    replays the buffered offer), unless an attempt is pending or a live pair
+    link took over meanwhile. Returns whether the offer is answered."""
+    if not owed or cooling:
+        return False
+    return pending or not arm_blocked(link, mutant)
+
+
+def check_redial(mutant=None):
+    checked = 0
+    links = [None]
+    for live, trusted, secret, held in product((False, True), repeat=4):
+        links.append(dict(live=live, trusted=trusted, secret=secret, held=held))
+    for link in links:
+        for pending in (False, True):
+            checked += 1
+            outcome, replaced = on_offer(link, pending, mutant)
+            live_pair = link is not None and link["live"] and skips_pair_link(
+                link["trusted"], link["secret"], link["held"])
+            # R1: buffered (never replayed: a link exists or none installs
+            # first) only while a live pair link carries the device.
+            if outcome == "buffered":
+                assert live_pair, ("R1", link, pending)
+            # R2
+            if replaced and link["live"] and link["secret"] and link["held"]:
+                raise AssertionError(("R2", link, pending))
+            # R3: the same offer inside this side's arm cooldown, the sibling
+            # re-offering up to `n` times before the cooldown ends, then the
+            # tick after it.
+            for n in range(3):
+                checked += 1
+                outcomes = [on_offer(link, pending, mutant, cooling=True)[0] for _ in range(n + 1)]
+                owed = any(o == "owed" for o in outcomes)
+                answered = any(o == "answered" for o in outcomes) or owed_tick(link, pending, False, owed, mutant)
+                if not answered:
+                    assert live_pair, ("R3", link, pending, n)
+    return checked
+
+
 def must_fail(fn, *args):
     try:
         fn(*args)
@@ -410,6 +504,17 @@ def must_fail(fn, *args):
 
 
 def check_structure():
+    # S6: the fleet arm's pair-link block reads transport liveness (R1).
+    fl = open(FLEET_LINK, encoding="utf-8").read()
+    m6 = re.search(r"pub fn fleet_arm_blocked_by_pair_link\(.*?\n}\n", fl, re.S)
+    if not m6 or "is_dead()" not in m6.group(0):
+        raise SystemExit("S6: fleet_arm_blocked_by_pair_link no longer reads the link's transport liveness")
+    sig = open(SIGNALING, encoding="utf-8").read()
+    if sig.count("fleet_arm_owed") < 2:
+        raise SystemExit("S7: the offer handler's cooldown refusals no longer owe their arm")
+    up = open(UPKEEP, encoding="utf-8").read()
+    if "owed_arm_step(" not in up or "OwedStep::Fire =>" not in up:
+        raise SystemExit("S7: the upkeep loop no longer fires owed arms")
     # The resolver moved with `Conn` into the crate; the guard follows it. The
     # rule it checks is unchanged: warm reuse must go through `place`, and the
     # stale window must live in link_manager.rs.
@@ -516,6 +621,9 @@ def main():
     v = check_verify()
     f = check_flap()
     w = check_warm()
+    r = check_redial()
+    must_fail(check_redial, "blocks-while-building")
+    must_fail(check_redial, "cooldown-strands-offer")
     for m in ("no-probation", "first-strike-cools"):
         must_fail(check_flap, 3, m)
     for m in ("skip-on-live", "redial-in-flight"):
@@ -525,7 +633,8 @@ def main():
     print(f"  upgrade verify: {v} tick sequences, U1-U3 hold")
     print(f"  direct flap memory: {f} end sequences, C1-C6 hold (4 mutants caught)")
     print(f"  warm-hold: {w} link/roster shapes, W1-W4 hold")
-    print("  structure: S1-S5 hold")
+    print(f"  re-dial offers: {r} link shapes and offer runs, R1-R3 hold (2 mutants caught)")
+    print("  structure: S1-S7 hold")
     # The vectors the Rust test replays must be the model's current answers.
     if not os.path.exists(VECTORS) or open(VECTORS, encoding="utf-8").read() != vectors():
         raise SystemExit("vectors: proofs/link_manager_vectors.json is stale; regenerate with "
