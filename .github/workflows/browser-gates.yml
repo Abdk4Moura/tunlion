@@ -46,9 +46,8 @@ on:
 
 jobs:
   # DIAGNOSTIC (diag/temporary-access-pid, never merged): pair-identity on
-  # webkit-ipad, 5 rounds alternating #1018 after the main update (3ff9caa52),
-  # #1018 before it (f998230e) and main (5942eba84), plus a chromium control at
-  # 3ff9caa52, all on one runner.
+  # webkit-ipad, 5 rounds alternating #1033's head (6a7d27495), its pre-hardening
+  # head (0a7714c99) and main, plus a chromium control at 6a7d27495, one runner.
   webkit-pair-identity:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -67,9 +66,9 @@ jobs:
       - name: Prepare the three trees
         run: |
           set -e
-          for t in after:3ff9caa5291da4729fbba7b39c86f9ac4458ff30 before:f998230e23404f53b99feeb8493984d5658bcc83 main:5942eba841d8ccfbe2dd02cd7c0b39bd7ec4723c; do
+          for t in after:6a7d27495db2879fad395a1687103e212d1f85a2 before:0a7714c998c779b383d4690960f854c6b7f17c61 main:be598d2e97f04ae036638837e5755af1c2e67f57; do
             n=${t%%:*}; sha=${t#*:}
-            git fetch --no-tags origin "$sha" || git fetch --no-tags origin work/temporary-access main
+            git fetch --no-tags origin "$sha" || git fetch --no-tags origin work/version-mismatch-ux main
             git worktree add "$RUNNER_TEMP/$n" "$sha"
             (cd "$RUNNER_TEMP/$n/frontend" && npm ci --no-audit --no-fund >/dev/null && VITE_TUNLION_API= npm run build >/dev/null)
             echo "$n $(git -C "$RUNNER_TEMP/$n" rev-parse HEAD)"
