@@ -23,9 +23,13 @@ are consulted, when links are swept), never the engine.
 
 WHAT IS MODELLED
 ----------------
-Credentials, as in access_model.genesis: a passkey `pk1` (rank 2, the
-genesis) and `okmac`, a rank-1 owner-device key added by it and held on
-device 1 (cast name "mac"). Device 0 ("dovm") is where the owner confirms with
+Credentials: a passkey `pk1` (rank 2) as the root, and `okmac`, a rank-1
+owner-device key added by it and held on device 1 (cast name "mac"). The
+product's genesis is always the recovery phrase (rank 3; access_model.genesis);
+this model keeps a rank-2 root because what it checks (delivery, the rank-1
+key's enrolments, and the owner's cuts above rank 1) does not depend on the
+rank above, and access_model's engine takes a genesis of any kind at its
+kind's rank. Device 0 ("dovm") is where the owner confirms with
 the passkey: objects the passkey signs are inserted there first. Both are
 enrolled at setup. Devices 2.. ("pop", "phone") join later.
 

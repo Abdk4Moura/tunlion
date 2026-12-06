@@ -436,8 +436,9 @@ python3 object_vectors.py --check   # self-check and fail on drift (the CI gate)
 reference decision (with a reason); the checks are invariants stated from the
 rules and ground truth: per-decision invariants over seeded random scenarios,
 an adversarial enumeration of everything a thief on a stolen owner device can
-sign, and exhaustive checks of stolen-key enrolments, auth-key redemptions,
-batches, requests,
+sign (with the Mac's rank-2 primary-device key, or a rank-1 key), and
+exhaustive checks of the owner-shell allowance, stolen-key enrolments, auth-key
+redemptions, batches, requests,
 history chains and the stateful per-peer inbound filter. Every mutant must fail.
 `Engine.grant_until` (when an allow by grant or exception ends, for a
 time-bound credential such as an ssh certificate) and
@@ -463,3 +464,41 @@ cases exactly, and requires every mutant to fail except the few listed in
 and on demand (`access-model-full` in `.github/workflows/proof.yml`) and
 regenerates the whole vectors file byte for byte. The Rust replay is
 `crates/tunlion-access/tests/vectors.rs`.
+
+Ranks are the credential's kind, never what an object states and never where
+the key is held: the recovery phrase is rank 3 (always the genesis, never
+removed), passkeys rank 2 (the primary-device key is a passkey like any other,
+so a passkey on the phone ranks 2 too), owner-device keys rank 1. Holding
+decides liveness only: a key held on a device (an owner-device key, or a
+passkey made in that device's hardware) counts for nothing while the device is
+cut, so a rank-1 freeze of the primary suspends its rank-2 key, and the
+primary key's rank-2 counter-freeze of the freezing key's device ends it. Only
+rank 3 removes a rank-2 key; a rank-2 freeze or removal lapses when a rank-3
+cut ends its key; only rank 3 lifts a rank-2 freeze, and nothing lifts a
+freeze signed with the phrase. A key stays live while any chain of the keys
+that added it survives. The rank of each kind is checked against a table the
+checker writes out on its own (KIND).
+
+An allowance (the Exception object) opens what it names to one member of the
+mesh enrolled with owner proof, has an optional end, and ends on revoke, on a
+freeze of its subject, or when its signer stops counting. A thief holding the
+Mac and its password can make one until the owner freezes the Mac.
+
+## Companion: the join matching code
+
+`join_sas_model.py` checks the short matching code compared on a join, against
+an adversary on both links that holds the join code. The owner commits to its
+nonce, the joiner sends its proof, and only then does the owner reveal the
+nonce; both sides compute the code over the root, both nonces and the device
+key. Exhaustive over every adversary schedule (symbolic values, hashes as a
+random oracle): with an honest relay the two codes are equal, and in every run
+where the owner accepts another key, the adversary never chose a value while
+knowing every other input of both codes, so it cannot grind a match. Mutants:
+no commitment, a code over the join code only, a code without the owner's
+nonce, and the two nonces swapped on one side. Assumptions it does not model:
+a high-entropy owner nonce, a signature binding the joiner's nonce to its key,
+and one session per join code.
+
+```
+python3 join_sas_model.py --self-test   # milliseconds
+```
