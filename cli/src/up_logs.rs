@@ -198,6 +198,9 @@ pub(crate) async fn up_cmd(
             ));
         }
     }
+    // An owner-device key this device holds, added by another key before keys
+    // declared themselves, declares itself now so it keeps counting (KEYDECL).
+    let _ = crate::owner_proof::declare_own_key_here(&crate::settings::config_dir());
     let daemon_argv = daemon.daemon_argv();
     // The daemon flags given explicitly (#391's raw `DaemonOpts`, before
     // settings fold in): what `up` compares against a running daemon's report.

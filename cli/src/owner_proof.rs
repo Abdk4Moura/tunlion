@@ -787,8 +787,7 @@ fn add_local_owner_device_key(
     // The new key declares itself (KEYDECL): a key only other keys declared
     // does not count, unless the phrase declared it.
     let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner-device key"))?;
-    let own = Signed::sign(obj, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec());
-    ps.insert_signed(&own).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    ps.insert_signed(&self_declaration(obj, &kp)).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
         format!(
             "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
@@ -797,6 +796,55 @@ fn add_local_owner_device_key(
         )
     });
     Ok(LocalKeyAdd { signed, public: pub_bytes, key_file })
+}
+
+/// The key's own declaration: the same credential object, signed by the
+/// owner-device key it declares. A key declared only by other keys counts
+/// once it has declared itself (KEYDECL).
+fn self_declaration(obj: Object, kp: &Ed25519KeyPair) -> Signed {
+    let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+    Signed::sign(obj, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec())
+}
+
+/// Upgrade (KEYDECL): the owner-device key this device holds, added by
+/// another key before keys declared themselves, declares itself here: the
+/// same credential a key that added it declared, naming this device. A key
+/// the phrase declared, or one that already declared itself, needs nothing.
+/// Returns whether a declaration was written.
+fn declare_own_key(config_dir: &Path, ps: &mut PersistentAccessStore, me: &DeviceKey) -> Result<bool> {
+    let Some((kp, pub_bytes)) = read_owner_device_key(config_dir) else { return Ok(false) };
+    let key = PublicKey::ed25519(pub_bytes);
+    let phrase = phrase_key(ps.store());
+    let mut admitted: Option<Credential> = None;
+    for (_, s) in ps.store().iter() {
+        let Object::CredAdd { cred } = &s.object else { continue };
+        if cred.key != key {
+            continue;
+        }
+        if s.signer == key || Some(&s.signer) == phrase.as_ref() {
+            return Ok(false);
+        }
+        if cred.kind == CredKind::Device && cred.held_on.as_ref() == Some(me) && admitted.is_none() {
+            admitted = Some(cred.clone());
+        }
+    }
+    let Some(cred) = admitted else { return Ok(false) };
+    ps.insert_signed(&self_declaration(Object::CredAdd { cred }, &kp))?;
+    Ok(true)
+}
+
+/// [`declare_own_key`] for this device, at `up`. Best effort: a store or
+/// key that cannot be read declares nothing.
+pub(crate) fn declare_own_key_here(config_dir: &Path) -> bool {
+    if !PersistentAccessStore::has_files(config_dir) {
+        return false;
+    }
+    let (Ok(me), Ok(mut ps)) =
+        (crate::overlay::overlay_pubkey_bytes(), open_initialized_store(config_dir, OwnerVerifier::tunlion()))
+    else {
+        return false;
+    };
+    declare_own_key(config_dir, &mut ps, &me).unwrap_or(false)
 }
 
 fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
@@ -2127,30 +2175,28 @@ pub(crate) async fn setup_cmd(
 
     let mut owner_device_pub_hex: Option<String> = None;
     if owner_device {
-        let pub_bytes: [u8; 32] = if resumed && owner_device_key_path(&config_dir).exists() {
-            let kp = load_owner_device_key(&config_dir)?;
-            kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B")
+        let kp = if resumed && owner_device_key_path(&config_dir).exists() {
+            load_owner_device_key(&config_dir)?
         } else {
-            let (pkcs8, pub_bytes) = new_owner_device_key()?;
+            let (pkcs8, _) = new_owner_device_key()?;
             write_owner_device_key_file(&config_dir, &pkcs8)?;
-            pub_bytes
+            load_owner_device_key(&config_dir)?
         };
+        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
         let pub_hex = hex::encode(pub_bytes);
         owner_device_pub_hex = Some(pub_hex);
-        record_signed_object(
-            &mut ps,
-            &genesis_pk,
-            sign_phrase_fn,
-            Object::CredAdd {
-                cred: Credential {
-                    kind: CredKind::Device,
-                    key: PublicKey::ed25519(pub_bytes),
-                    label: crate::display_name(),
-                    held_on: Some(self_dev),
-                },
+        let obj = Object::CredAdd {
+            cred: Credential {
+                kind: CredKind::Device,
+                key: PublicKey::ed25519(pub_bytes),
+                label: crate::display_name(),
+                held_on: Some(self_dev),
             },
-            &mut inserted_count,
-        )?;
+        };
+        record_signed_object(&mut ps, &genesis_pk, sign_phrase_fn, obj.clone(), &mut inserted_count)?;
+        if matches!(ps.insert_signed(&self_declaration(obj, &kp))?, Inserted::New(_)) {
+            inserted_count += 1;
+        }
     }
 
     let mut passkey_hex: Option<String> = None;
@@ -5053,6 +5099,42 @@ mod tests {
         let by_other = Signed::sign(obj, PublicKey::ed25519(other_pub), |m| other_kp.sign(m).as_ref().to_vec());
         assert!(require_phrase_signed(ps.store(), &by_other).is_err());
         let _ = &mut ps;
+    }
+
+    /// Upgrade: a key an owner-device key added before keys declared
+    /// themselves counts once the device holding it declares it at `up`;
+    /// nothing is written for a key the phrase declared.
+    #[test]
+    fn up_declares_the_key_this_device_holds() {
+        let dir = TempDir::new("declare-own");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (adder_kp, adder_pub) = gen_ed();
+        let adder = PublicKey::ed25519(adder_pub);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: adder.clone(), label: "adder".into(), held_on: Some(dev) },
+            },
+        ))
+        .unwrap();
+        // The old local add-device: only the adder's declaration, and the key file.
+        let (pkcs8, pub_bytes) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        let old = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(pub_bytes), label: "old".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&Signed::sign(old, adder, |m| adder_kp.sign(m).as_ref().to_vec())).unwrap();
+        assert!(!live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)));
+        assert!(declare_own_key(&dir.0, &mut ps, &dev).unwrap());
+        assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)), "the upgraded key does not count");
+        assert!(!declare_own_key(&dir.0, &mut ps, &dev).unwrap(), "declared twice");
+        // A key the phrase declared needs nothing.
+        let dir2 = TempDir::new("declare-own-phrase");
+        let (mut ps2, phrase2, dev2) = phrase_store(&dir2);
+        let _ = add_with_phrase(&dir2, &mut ps2, &phrase2, dev2);
+        let before = ps2.store().len();
+        assert!(!declare_own_key(&dir2.0, &mut ps2, &dev2).unwrap());
+        assert_eq!(ps2.store().len(), before);
     }
 
     #[test]

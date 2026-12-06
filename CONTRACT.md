@@ -1365,7 +1365,11 @@ device's local settings or switches.
   A key's rank and holder come from its live declarations by tier (the
   phrase's, the key's own, others'); differing declarations in the deciding
   tier poison the key, a key only other keys declared counts once it
-  declares itself, and only live declarations make an owner device.
+  declares itself (its own declaration decides only where it agrees with a
+  live key that added it), and only live declarations make an owner device.
+  An owner-device key added by another key before keys declared themselves
+  counts again once the device holding it declares it, which `tunlion up`
+  does.
   Credential changes are never batched (model: RANKS, ESCALATE, KIND, HELD,
   KEYDECL).
 - A3 **Freeze is monotone.** No timestamp decides it. The phrase's freezes and

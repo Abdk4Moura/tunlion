@@ -82,3 +82,58 @@ fn a_passkey_that_never_declared_itself_does_not_count() {
     assert!(!Engine::new(&objs, &local, &w, 5).cred_ok(&cred("pkP")));
     assert_eq!(decide(&objs), (true, Reason::Grant), "P's freeze counts for nothing yet");
 }
+
+/// The phrase, an owner-device key on the phone, and pop and x1 enrolled.
+fn owner_device_mesh() -> Vec<Object> {
+    let mut objs = vec![
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        add("okphone", 1, Some("phone"), "phrase"),
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
+    ];
+    for d in ["phone", "pop", "x1", "dovm"] {
+        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
+    }
+    objs
+}
+
+/// M1: a key's own declaration decides only where it agrees with a live key
+/// that added it. okZ, added by the phone's key as held on x1, cannot move
+/// itself to pop: it does not count, and pop is no owner device.
+#[test]
+fn a_key_cannot_move_itself_off_the_device_its_adder_named() {
+    let w = world();
+    let local = BTreeMap::new();
+    let moved = [owner_device_mesh(), vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("pop"), "okZ")]].concat();
+    let e = Engine::new(&moved, &local, &w, 5);
+    assert!(!e.cred_ok(&cred("okZ")), "a key that moved itself counts");
+    assert!(!e.explicit_only("pop"), "pop became an owner device");
+    let agreed = [owner_device_mesh(), vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("x1"), "okZ")]].concat();
+    let e = Engine::new(&agreed, &local, &w, 5);
+    assert!(e.cred_ok(&cred("okZ")), "an agreeing own declaration counts");
+    assert_eq!(e.holder_of("okZ").as_deref(), Some("x1"));
+    let frozen = [agreed, vec![Object::Freeze(Freeze { device: "x1".into(), signer: cred("phrase") })]].concat();
+    assert!(!Engine::new(&frozen, &local, &w, 5).cred_ok(&cred("okZ")), "it survives a freeze of its device");
+}
+
+/// M2: liveness is a least fixpoint, not a path search. Twelve keys that all
+/// declare each other, anchored on the phone's key, decide in bounded time
+/// once the phone is cut, and none of them counts.
+#[test]
+fn a_clique_of_declaring_keys_decides_in_bounded_time() {
+    let clique: Vec<String> = (0..12).map(|i| format!("okC{i}")).collect();
+    let mut objs = owner_device_mesh();
+    for c in &clique {
+        objs.push(add(c, 1, Some("phone"), "okphone"));
+        objs.push(add(c, 1, Some("phone"), c));
+        for o in clique.iter().filter(|o| *o != c) {
+            objs.push(add(c, 1, Some("phone"), o));
+        }
+    }
+    objs.push(Object::Freeze(Freeze { device: "phone".into(), signer: cred("phrase") }));
+    let (w, local) = (world(), BTreeMap::new());
+    let t0 = std::time::Instant::now();
+    let e = Engine::new(&objs, &local, &w, 5);
+    let dead = clique.iter().all(|c| !e.cred_ok(&cred(c)));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10), "took {:?}", t0.elapsed());
+    assert!(dead, "a key of the clique outlived its anchor");
+}

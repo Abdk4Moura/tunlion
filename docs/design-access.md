@@ -186,7 +186,11 @@ owner-device keys rank 1.
   (`owner add-device` on the device that holds it) or is approved with the
   phrase (a key the phrase declares needs none); adding a key that is not on
   this device (`owner add-passkey <HEX>`, `owner add-device --public-key`)
-  therefore asks for the phrase, and refuses any other signer. So a thief cannot re-declare the stolen
+  therefore asks for the phrase, and refuses any other signer. A key's own
+  declaration decides only where it agrees with a live key that added it, so
+  it never moves itself off the device its adder named. An owner-device key
+  added before keys declared themselves declares itself the next time its
+  device runs `tunlion up`. So a thief cannot re-declare the stolen
   Mac's key as held elsewhere to escape a freeze of the Mac, cannot
   re-declare the owner's other keys, and a cut key's declarations make no
   device an owner device.
