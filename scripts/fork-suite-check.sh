@@ -24,13 +24,16 @@ SRC="$WORK/webrtc"
 git -C "$SRC" fetch -q origin "$REV" "refs/tags/$STOCK:refs/tags/$STOCK"
 export CARGO_TARGET_DIR="$WORK/target"
 
-# The crates the fork changes: top-level directories with a Cargo.toml.
+# The crates the fork changes: top-level directories with a Cargo.toml, read
+# at the pinned rev (the clone's own checkout may have another layout).
+changed=$(git -C "$SRC" diff --name-only "$STOCK" "$REV")
+[ -n "$changed" ] || { echo "the fork at $REV is stock $STOCK"; exit 0; }
 crates=()
-for d in $(git -C "$SRC" diff --name-only "$STOCK" "$REV" | cut -d/ -f1 | sort -u); do
-  [ -f "$SRC/$d/Cargo.toml" ] || continue
-  crates+=("$d:$(sed -n 's/^name = "\(.*\)"/\1/p' "$SRC/$d/Cargo.toml" | head -1)")
+for d in $(printf '%s\n' "$changed" | cut -d/ -f1 | sort -u); do
+  git -C "$SRC" cat-file -e "$REV:$d/Cargo.toml" 2>/dev/null || continue
+  crates+=("$d:$(git -C "$SRC" show "$REV:$d/Cargo.toml" | sed -n 's/^name = "\(.*\)"/\1/p' | head -1)")
 done
-[ "${#crates[@]}" -gt 0 ] || { echo "the fork at $REV changes no crate"; exit 0; }
+[ "${#crates[@]}" -gt 0 ] || { echo "the fork at $REV changes files but no crate was found: $changed"; exit 2; }
 
 # run_suite DIR CRATE LABEL: one result line per test, "ok NAME" or "FAIL(rc) NAME".
 run_suite() {
