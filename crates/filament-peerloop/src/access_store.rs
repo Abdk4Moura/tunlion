@@ -299,18 +299,13 @@ pub fn bridge_store(
     now: u64,
 ) -> BridgeOutput {
     let mut creds = BTreeSet::new();
-    let mut held_on: BTreeMap<String, String> = BTreeMap::new();
-    let mut owner_devices: BTreeSet<String> = BTreeSet::new();
     let mut device_groups: BTreeSet<String> = BTreeSet::new();
 
+    // Each declaration carries its own kind and holder; the engine decides
+    // which count and which devices are owner devices.
     for (_, s) in store.iter() {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
             creds.insert(cred.key.clone());
-            if let Some(dk) = cred.held_on {
-                let dev = device_id(&dk);
-                held_on.insert(cred_id(&cred.key), dev.clone());
-                owner_devices.insert(dev);
-            }
         }
     }
 
@@ -347,8 +342,6 @@ pub fn bridge_store(
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
-        owner_devices,
-        held_on,
         device_groups,
         listening,
         interfaces,
@@ -496,6 +489,7 @@ fn convert_object(
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
             phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
         }),
         Object::Mesh { window, until } => {
             mesh_windows.push((signer.clone(), *window));
@@ -505,6 +499,7 @@ fn convert_object(
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
             phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
             signer,
         }),
         Object::CredRm { key } => Some(AccessObject::CredRm { cred: cred_id(key), signer }),
@@ -933,10 +928,18 @@ pub struct AddedItem {
 /// by kind. These stop counting when the device is frozen or removed; the
 /// removal screen offers to re-sign each. Pure.
 pub fn added_by_device(store: &Store, device: &DeviceKey) -> Vec<AddedItem> {
+    // the keys the engine holds on `device` (its deciding declarations name
+    // it), not every declaration that names it; a key's holder does not
+    // depend on the time or on cuts
+    let b = bridge_store(store, None, &LocalState::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), 0);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, 0);
+    let dev = device_id(device);
     let held: BTreeSet<PublicKey> = store
         .iter()
         .filter_map(|(_, s)| match &s.object {
-            Object::Genesis { cred } | Object::CredAdd { cred } if cred.held_on.as_ref() == Some(device) => {
+            Object::Genesis { cred } | Object::CredAdd { cred }
+                if engine.credential(&cred_id(&cred.key)).1.and_then(|(_, h)| h).as_ref() == Some(&dev) =>
+            {
                 Some(cred.key.clone())
             }
             _ => None,
@@ -4958,6 +4961,73 @@ mod tests {
         // the owner keeps x1 by re-signing its enrolment: it is a member again
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None })).unwrap();
         assert!(!cuts(&ps).contains(&x1));
+    }
+
+    /// A credential's holder and kind come from its deciding declarations: an
+    /// owner-device key declared again by itself, on another device, under
+    /// many labels (so some sort after the owner's declaration in any store
+    /// order), is still retired by a freeze of the device the owner declared;
+    /// another owner key's re-declaration of it changes nothing; and neither
+    /// makes the other device an owner device.
+    #[test]
+    fn a_redeclared_owner_key_keeps_the_holder_the_owner_declared() {
+        let dir = TempDir::new("redeclared-owner-key");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (_, phone) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (_, x1) = gen_ed25519();
+        let (okmac_kp, okmac_pub) = gen_ed25519();
+        let (_, okphone_pub) = gen_ed25519();
+        let device_cred = |key: [u8; 32], label: &str, on: DeviceKey| Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(key),
+            label: label.into(),
+            held_on: Some(on),
+        };
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None }),
+            sign_phrase(&phrase, Object::CredAdd { cred: device_cred(okmac_pub, "mac", mac) }),
+            sign_phrase(&phrase, Object::CredAdd { cred: device_cred(okphone_pub, "phone", phone) }),
+            sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None }),
+            // okmac declares okphone held elsewhere
+            sign_ed(&okmac_kp, Object::CredAdd { cred: device_cred(okphone_pub, "phone", other) }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        for i in 0..32 {
+            let label = format!("mac-{i}");
+            ps.insert_signed(&sign_ed(&okmac_kp, Object::CredAdd { cred: device_cred(okmac_pub, &label, other) }))
+                .unwrap();
+        }
+        let engine_view = |ps: &PersistentAccessStore, check: &dyn Fn(&Engine<'_>)| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+            check(&Engine::new(&b.objects, &b.local, &b.world, 100));
+        };
+        engine_view(&ps, &|e| {
+            assert_eq!(e.credential(&cred_id(&PublicKey::ed25519(okmac_pub))).1.and_then(|(_, h)| h), Some(device_id(&mac)));
+            let (live, declared) = e.credential(&cred_id(&PublicKey::ed25519(okphone_pub)));
+            assert!(live, "another owner key's re-declaration does not retire okphone");
+            assert_eq!(declared.and_then(|(_, h)| h), Some(device_id(&phone)));
+            assert!(!e.owner_devices().contains(&device_id(&other)), "a re-declared holder is no owner device");
+        });
+        assert!(!all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100).contains(&x1));
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        let cut = all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert!(cut.contains(&x1), "the freeze of the declared device retires okmac and what it enrolled");
+        engine_view(&ps, &|e| {
+            assert!(!e.cred_ok(&AccessSigner::Credential(cred_id(&PublicKey::ed25519(okmac_pub)))));
+            assert!(!e.owner_devices().contains(&device_id(&other)));
+        });
     }
 
     /// Expiry is not a cut. A device whose enrolment only ended in time is not

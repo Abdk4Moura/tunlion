@@ -379,26 +379,16 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
     }
 }
 
-fn model_credential(name: &str, rank: u8) -> Credential {
+/// A model declaration `(name, kind, holder)` as a credential.
+fn model_credential(name: &str, kind: &Json, holder: &Json) -> Credential {
     let (key, _) = model_signer(name);
-    let kind = if name == "phrase" {
-        CredKind::Phrase
-    } else if rank == 2 {
-        CredKind::Passkey
-    } else {
-        CredKind::Device
+    let kind = match kind.as_str().unwrap() {
+        "passkey" => CredKind::Passkey,
+        "phrase" => CredKind::Phrase,
+        "device" => CredKind::Device,
+        k => panic!("unknown credential kind {k}"),
     };
-    let held_on = if kind == CredKind::Device {
-        let dev_name = match name {
-            "okmac" => "mac",
-            "okphone" => "phone",
-            "okT" => "eve",
-            other => other,
-        };
-        Some(model_device_key(dev_name))
-    } else {
-        None
-    };
+    let held_on = holder.as_str().map(model_device_key);
     Credential { kind, key, label: name.to_string(), held_on }
 }
 
@@ -531,14 +521,10 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
     let (signer_pk, signer_kp) = model_signer(signer_name);
     let obj = match k {
         "genesis" => {
-            let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::Genesis { cred: model_credential(name, rank) }
+            Object::Genesis { cred: model_credential(a[1].as_str().unwrap(), &a[2], &a[3]) }
         }
         "cred_add" => {
-            let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::CredAdd { cred: model_credential(name, rank) }
+            Object::CredAdd { cred: model_credential(a[1].as_str().unwrap(), &a[2], &a[3]) }
         }
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
@@ -845,11 +831,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 328, "expected all 328 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 29, "expected 29 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 351, "expected all 351 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 30, "expected 30 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 43, "expected 43 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
