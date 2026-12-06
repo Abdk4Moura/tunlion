@@ -1108,7 +1108,7 @@ QUERIES = [(t, s, verb, None) for t in OWN + ("solo",) for s in DEVICES for verb
 CHECK_RANK = {"phrase": 3, "passkey": 2, "device": 1}
 CHECK_KIND = {"phrase": "phrase", "pk1": "passkey", "pk2": "passkey", "pkmac": "passkey", "pkphone": "passkey",
               "pkT": "passkey", "okmac": "device", "okphone": "device", "okT": "device", "okZ": "device",
-              "okW": "device"}
+              "okW": "device", "pkP": "passkey"}
 
 
 def check_rank(c):
@@ -1842,6 +1842,18 @@ def adversarial_check():
     e = Engine(objs + [("freeze", "mac", "pk1")] + th + [("freeze", "mac", "phrase")], local, 10)
     if e.cut & {"pop", "phone", "dovm"}:
         return n, "FREEZE violated: the phrase's freeze did not end the thief's rank-2 freezes"
+    # the owner's passkey P, added by the owner's other passkey (not the phrase):
+    # a thief's rank-2 key T declaring P otherwise is foreign and ignored once P
+    # declared itself; before that P does not count at all, and T's declaration
+    # does not poison it (it counts as soon as it declares itself)
+    thief_t = [("cred_add", "pkT", 2, "pkmac"), ("cred_add", "pkT", 2, "pkT"), ("cred_add", "pkP", 1, "pop", "pkT")]
+    added_p = [("cred_add", "pkP", 2, "pk1")]
+    e = Engine(objs + added_p + thief_t + [("cred_add", "pkP", 2, "pkP")], local, 10)
+    if not e.cred_ok("pkP") or e.rank_live("pkP") != 2 or e.holder_of("pkP") is not None:
+        return n, "KEYDECL violated: a foreign declaration changed a self-declared passkey"
+    e = Engine(objs + added_p + thief_t, local, 10)
+    if e.cred_ok("pkP"):
+        return n, "KEYDECL violated: a passkey that never declared itself counts"
     # a key only another key declared counts for nothing until it declares itself
     e = Engine(objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")], local, 10)
     if e.cred_ok("pkT") or e.member_until("x1") > 10:
@@ -2672,6 +2684,14 @@ def fixture_rows():
             row("rank2-adds-rank2", objs + [("cred_add", "pkT", 2, "pkmac"), ("cred_add", "pkT", 2, "pkT"),
                                             ("enrol", "x1", FOREVER, "pkT")],
                 local, 5, ("pop", "x1", "files", None), expect=(True, "GRANT"))
+            # the owner's passkey added by another passkey: a thief's foreign
+            # declaration of it changes nothing once it declared itself; before
+            # that it does not count
+            pp = objs + [("cred_add", "pkP", 2, "pk1"), ("cred_add", "pkT", 2, "pkmac"), ("cred_add", "pkT", 2, "pkT"),
+                         ("cred_add", "pkP", 1, "pop", "pkT"), ("freeze", "pop", "pkP")]
+            row("foreign-declaration-of-self-declared-passkey", pp + [("cred_add", "pkP", 2, "pkP")], local, 5,
+                ("dovm", "pop", "files", None), expect=(False, "FREEZE"))
+            row("passkey-not-self-declared", pp, local, 5, ("dovm", "pop", "files", None), expect=(True, "GRANT"))
             # a key another key enrolled counts only once it declared itself
             row("foreign-only-not-live", objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")],
                 local, 5, ("pop", "x1", "files", None), expect=(False, "NOCHAIN"))
