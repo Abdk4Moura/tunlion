@@ -10,7 +10,6 @@
 //! fifteen has a cfg attribute, a spawn, a nested fn or a function-local use.
 //! The fourteen that other files call are `pub(crate)` here because anyhow::{ Result };
 use crate::delegated_device_state;
-use crate::device_access::effective_device_caps;
 use crate::devices_store::{devices_path, devices_upsert_atomic};
 use crate::fleet_ui;
 use crate::identity;
@@ -327,30 +326,6 @@ pub(crate) fn remaining_span(secs: u64) -> String {
     }
 }
 
-fn device_caps_summary(caps: &[String], tier: fleet_ui::devices::DeviceTier) -> String {
-    let mut labels = Vec::new();
-    for cap in caps {
-        let label = match (tier, cap.as_str()) {
-            (fleet_ui::devices::DeviceTier::External, "transfer") => "can send you files",
-            (fleet_ui::devices::DeviceTier::Paired, "transfer" | "send") => "files",
-            (_, "transfer") => "inbox",
-            (_, "shell") => "OWNER-EQUIVALENT shell",
-            (_, "mount") => "mount",
-            (_, "send") => "can send you files",
-            (_, "read") => "read ~/share",
-            _ => cap.as_str(),
-        };
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    if labels.is_empty() {
-        "(none)".to_string()
-    } else {
-        labels.join(" ")
-    }
-}
-
 /// The key that identifies "same mesh as me": my own owner key if I have one,
 /// else the issuer key held in my own device certificate (the owner I joined
 /// under). A device whose cert chains to THIS key is fleet, not external; so
@@ -508,10 +483,8 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             } else {
                 list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
             };
-            let caps = effective_device_caps(&name);
-            let (last_seen, stored_v6, stored_v4) = devices_info(&name).unwrap_or((0, None, None));
+            let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
             let online = presence(warm.map(|_| &warm_names), &silent, &name, last_seen, now);
-            let address = stored_v6.or(stored_v4);
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -569,24 +542,21 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .and(cert.as_ref())
                 .filter(|c| same_owner.as_ref() == Some(&c.user_pub) && load_owner_key().is_none())
                 .map(|c| c.device_pub);
-            let caps_summary = if revoked {
+            // The row says the state in a few plain words, or nothing. What
+            // it may do, its address and its certificate's expiry are in
+            // `devices --json` (`caps`, `address`, `certExpires`).
+            let detail = if revoked {
                 "no access (revoked)".to_string()
             } else if sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)) {
                 "no access (removed by your owner)".to_string()
-            } else if sibling_pub.is_some() {
-                format!("your device · {}", device_caps_summary(&caps, tier))
             } else if let Some(own) = own_ended_here {
                 own_access_expired_label(own.expires)
             } else if let Some(st) = &ended {
                 format!("no access ({st})")
             } else if tier == fleet_ui::devices::DeviceTier::NeedsReview {
-                format!("uncertified · {}", device_caps_summary(&caps, tier))
+                "no certificate".to_string()
             } else {
-                device_caps_summary(&caps, tier)
-            };
-            let caps_summary = match address {
-                Some(address) => format!("{caps_summary}  {address}"),
-                None => caps_summary,
+                String::new()
             };
             fleet_ui::devices::DeviceEntry {
                 name: name.clone(),
@@ -597,11 +567,10 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // rendering "offline" for every device always (`presence`).
                 online,
                 route: crate::warm_device_route(warm, &name),
-                caps_summary,
-                countdown: match delegated_device_state(&name, cert.as_ref(), now, &records) {
-                    Some((text, tone)) => ui::paint(tone, &text),
-                    None => device_countdown(tier, cert.as_ref()),
-                },
+                detail,
+                countdown: delegated_device_state(&name, cert.as_ref(), now, &records)
+                    .map(|(text, _)| text)
+                    .unwrap_or_default(),
                 last_seen,
             }
         })
@@ -636,13 +605,13 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                                     }
                                 }
                             }
-                            let caps_summary = roster_row_label(&name, &my_name).to_string();
+                            let detail = roster_row_label(&name, &my_name).to_string();
                             Some(fleet_ui::devices::DeviceEntry {
                                 name,
                                 tier: fleet_ui::devices::DeviceTier::MeshRoster,
                                 online: None, // unknown liveness (#217), never idle/offline
                                 route: None,
-                                caps_summary,
+                                detail,
                                 countdown: String::new(),
                                 last_seen: None,
                             })

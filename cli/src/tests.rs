@@ -2555,8 +2555,8 @@ fn printed_hints_parse_as_typed() {
         crate::access_ask::ask_cmd("mac"),
         crate::exec_send::ends_soon_line("mac", 1_800_000_600, 1_800_000_000),
         crate::refusal::ended_text("exec", "mac", "shell", 1_800_000_000, 1_800_000_060),
-        crate::fleet_ui::devices::review_hint("old-laptop", true),
-        crate::fleet_ui::devices::review_hint("old-laptop", false),
+        crate::fleet_ui::devices::review_hint(&["old-laptop"], true),
+        crate::fleet_ui::devices::review_hint(&["old-laptop", "old-tab"], false),
         crate::fleet_ui::requests::render_approve_guard(3, "shell"),
     ];
     for code in [

@@ -215,7 +215,7 @@ fn key_member_groups(r: &Value) -> Vec<&str> {
 /// group, "6 runners (temporary, group ci), 2 online"; `devices --json`
 /// lists each one (a `-v` view would mix debug logging into the list). Pure.
 pub(crate) fn key_members_text(rows: &[Value]) -> String {
-    let mut out = vec!["  KEY-JOINED  /  members through an auth key".to_string()];
+    let mut out = vec![format!("  KEY-JOINED  {}", ui::paint(ui::Tone::Dim, "members through an auth key"))];
     let mut temporary: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
     for r in rows {
         let groups = key_member_groups(r);
@@ -225,12 +225,19 @@ pub(crate) fn key_members_text(rows: &[Value]) -> String {
             e.1 += usize::from(r["status"].as_str() == Some("online"));
             continue;
         }
+        // `doctor`'s shape: name, one status word (the only colour), a
+        // short detail. Its key and membership are in `devices --json`.
+        let (word, tone) = match r["status"].as_str() {
+            Some("online") => ("online", ui::Tone::Ok),
+            Some("offline") => ("offline", ui::Tone::Dim),
+            _ => ("unknown", ui::Tone::Dim),
+        };
         out.push(format!(
-            "     {}  {}  groups: {}  key {}",
+            "  {:<20} {}{} {}",
             r["name"].as_str().unwrap_or(""),
-            r["status"].as_str().unwrap_or(""),
-            groups.join(","),
-            r["membership"]["keyId"].as_str().unwrap_or(""),
+            ui::paint(tone, word),
+            " ".repeat(8 - word.len()),
+            ui::paint(ui::Tone::Dim, &format!("group {}", groups.join(", "))),
         ));
     }
     for (groups, (n, online)) in &temporary {
@@ -240,10 +247,10 @@ pub(crate) fn key_members_text(rows: &[Value]) -> String {
             g if g.contains(',') => format!(", groups {g}"),
             g => format!(", group {g}"),
         };
-        out.push(format!("     {n} {what} (temporary{group}), {online} online"));
+        out.push(format!("  {n} {what} (temporary{group}), {online} online"));
     }
     if !temporary.is_empty() {
-        out.push(ui::paint(ui::Tone::Dim, "     each one: tunlion devices --json"));
+        out.push(ui::paint(ui::Tone::Dim, "  each one: tunlion devices --json"));
     }
     out.join("\n")
 }

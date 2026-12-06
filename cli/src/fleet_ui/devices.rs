@@ -16,9 +16,12 @@ pub struct DeviceEntry {
     /// The held link's route word when it is not the ordinary one: `lan` for
     /// a link met by local discovery with no server.
     pub route: Option<String>,
-    pub caps_summary: String,    // e.g. "OWNER-EQUIVALENT shell reach:8080 inbox"
-    pub countdown: String,       // e.g. "expires in 4m" or "expired 2026-05-01"
-                                 // Not "renews in ...": nothing renews (#236).
+    /// A short plain state, empty when there is nothing to say: "no access
+    /// (revoked)", "no certificate". What it may do is in `devices --json`.
+    pub detail: String,
+    /// When its access ends, e.g. "access ends in 3d"; empty for none. Not a
+    /// certificate's expiry, which is in `devices --json`.
+    pub countdown: String,
     pub last_seen: Option<String>, // e.g. "2h ago"
 }
 
@@ -48,29 +51,38 @@ pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize, roster_h
     render_devices_for(devices, pending_requests, roster_heading, true)
 }
 
-/// Render the full device list. `roster_heading` is the already-honest heading
-/// for the mesh-roster section (epoch + when received, or the expired note);
-/// `Some` renders the section, `None` omits it.
-/// The one-line resolution under a NEEDS REVIEW row: what the row is (a
-/// pairing by code with no certificate; an old browser pairing is one), how
-/// to remove it, and how to make it one of yours. `owner_here`: this device
-/// holds the owner key, so `add` here is the step that certifies. Every
-/// command is complete: `add` prints the `join` line to run on the device.
-/// Pure.
-pub fn review_hint(name: &str, owner_here: bool) -> String {
-    let n = crate::refusal::word(name);
+/// The one hint under the NEEDS REVIEW section, said once for the section:
+/// what such a row is (a pairing by code with no certificate; an old browser
+/// pairing is one), how to remove one, and how to make it one of yours, each
+/// with a real name from the section. `owner_here`: this device holds the
+/// owner key, so `add` here is the step that certifies; `add` prints the
+/// `join` line to run on the device. Pure.
+pub fn review_hint(names: &[&str], owner_here: bool) -> String {
+    let n = crate::refusal::word(names.first().copied().unwrap_or_default());
+    let which = if names.len() == 1 { "it" } else { "one" };
     let add = if owner_here {
-        format!("`tunlion add {n}`")
+        format!("tunlion add {n}")
     } else {
-        format!("`tunlion add {n}` on your owner device")
+        format!("tunlion add {n} on your owner device")
     };
     format!(
-        "\u{21b3} no certificate: paired by code, not one of your devices (an old browser pairing looks like this) \u{b7} remove it: `tunlion devices forget {n}` \u{b7} yours? {add} prints what to run on it"
+        "no certificate: paired by code, not one of your devices (an old browser pairing looks like this). Remove {which}: tunlion devices forget {n} \u{b7} yours? {add} prints what to run on it"
     )
 }
 
-/// Render the full device list. `owner_here` picks where the NEEDS REVIEW
-/// hint sends you (see `review_hint`).
+/// The section heading: plain words, the section's name then what it holds.
+fn heading(name: &str, what: &str) -> String {
+    format!("  {name}  {}", ui::paint(Tone::Dim, what))
+}
+
+/// Render the full device list, `doctor`'s way: a heading per section in
+/// plain words, then one row per device: the name in an aligned column, ONE
+/// status word (the only colour, and only for state), then a short plain
+/// detail. Capabilities, addresses and certificate expiry are in `devices
+/// --json`. `roster_heading` is the already-honest heading for the
+/// mesh-roster section (epoch + when received, or the expired note); `Some`
+/// renders the section, `None` omits it. `owner_here` picks where the NEEDS
+/// REVIEW hint sends you (see `review_hint`).
 pub fn render_devices_for(
     devices: &[DeviceEntry],
     pending_requests: usize,
@@ -80,157 +92,110 @@ pub fn render_devices_for(
     if devices.is_empty() && pending_requests == 0 && roster_heading.is_none() {
         return render_empty();
     }
-
+    let w = devices.iter().map(|d| d.name.chars().count()).max().unwrap_or(0).clamp(12, 32);
     let mut lines = vec![];
 
     if devices.is_empty() && roster_heading.is_none() {
         lines.push(ui::paint(Tone::Dim, "  No devices yet."));
         lines.push(String::new());
     }
+    let tier = |t: DeviceTier| devices.iter().filter(move |d| d.tier == t);
+    let section = |lines: &mut Vec<String>, name: &str, what: &str, rows: Vec<&DeviceEntry>| {
+        if rows.is_empty() {
+            return;
+        }
+        lines.push(heading(name, what));
+        lines.extend(rows.iter().map(|d| render_device_row(d, w)));
+        lines.push(String::new());
+    };
 
-    // Fleet section
-    let fleet: Vec<_> = devices.iter().filter(|d| d.tier == DeviceTier::Fleet).collect();
-    if !fleet.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            ui::paint(Tone::Brand, ui::glyph_fleet()),
-            ui::header(Tone::Brand, Tone::Dim, "FLEET  /  your devices, permissive within scope")
-        ));
-        for d in &fleet {
-            lines.push(render_device_row(d));
+    section(&mut lines, "FLEET", "your devices", tier(DeviceTier::Fleet).collect());
+
+    // CI leases and borrowed boxes. The ones whose access ended are counted,
+    // not listed: a busy CI leaves dozens.
+    let (ended, live): (Vec<&DeviceEntry>, Vec<&DeviceEntry>) =
+        tier(DeviceTier::Ephemeral).partition(|d| d.detail.starts_with("no access"));
+    if !live.is_empty() || !ended.is_empty() {
+        lines.push(heading("EPHEMERAL", "CI and borrowed boxes, removed when they end"));
+        lines.extend(live.iter().map(|d| render_device_row(d, w)));
+        if !ended.is_empty() {
+            let n = ended.len();
+            lines.push(format!(
+                "  {:<w$} {}",
+                format!("{n} ended"),
+                ui::paint(Tone::Dim, if n == 1 { "no access; removed when its record lapses" } else { "no access; removed when their records lapse" })
+            ));
         }
         lines.push(String::new());
     }
 
-    // Ephemeral section: CI leases and borrowed boxes, apart from the fleet.
-    let ephemeral: Vec<_> = devices.iter().filter(|d| d.tier == DeviceTier::Ephemeral).collect();
-    if !ephemeral.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            ui::paint(Tone::Dim, ui::glyph_extern()),
-            ui::header(Tone::Bold, Tone::Dim, "EPHEMERAL  /  CI and borrowed boxes, removed when they end")
-        ));
-        for d in &ephemeral {
-            lines.push(render_device_row(d));
+    section(&mut lines, "EXTERNAL", "other people, time-boxed, deny-by-default", tier(DeviceTier::External).collect());
+
+    // Rendered whenever a roster was received (fresh OR expired), so "no
+    // other devices in the mesh" and "roster expired" read differently from
+    // "no roster yet" (which omits the section entirely).
+    if let Some(h) = roster_heading {
+        let (name, what) = h.split_once("  /  ").unwrap_or((h.as_str(), ""));
+        lines.push(heading(name, what));
+        let rows: Vec<_> = tier(DeviceTier::MeshRoster).collect();
+        if rows.is_empty() {
+            lines.push(ui::paint(Tone::Dim, "  (no other devices listed)"));
         }
+        lines.extend(rows.iter().map(|d| render_device_row(d, w)));
         lines.push(String::new());
     }
 
-    // External section
-    let externs: Vec<_> = devices.iter().filter(|d| d.tier == DeviceTier::External).collect();
-    if !externs.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            ui::paint(Tone::Dim, ui::glyph_extern()),
-            ui::header(Tone::Bold, Tone::Dim, "EXTERNAL  /  other people, time-boxed, deny-by-default")
-        ));
-        for d in &externs {
-            lines.push(render_device_row(d));
-        }
-        lines.push(String::new());
-    }
+    section(&mut lines, "PAIRED", "you can send each other files", tier(DeviceTier::Paired).collect());
 
-    // Mesh-roster section: siblings learned from the owner's signed roster.
-    // Rendered whenever a roster was received (fresh OR expired), so "no other
-    // devices in the mesh" and "roster expired" read differently from "no
-    // roster yet" (which omits the section entirely).
-    let roster: Vec<_> = devices.iter().filter(|d| d.tier == DeviceTier::MeshRoster).collect();
-    if let Some(heading) = roster_heading {
-        lines.push(format!(
-            "  {} {}",
-            ui::paint(Tone::Brand, ui::glyph_mesh()),
-            ui::header(Tone::Brand, Tone::Dim, &heading)
-        ));
-        if roster.is_empty() {
-            lines.push(ui::paint(Tone::Dim, "     (no other devices listed)"));
-        } else {
-            for d in &roster {
-                lines.push(render_device_row(d));
-            }
-        }
-        lines.push(String::new());
-    }
-
-    // Paired section: a device with no identity of its own.
-    let paired: Vec<_> = devices.iter().filter(|d| d.tier == DeviceTier::Paired).collect();
-    if !paired.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            ui::paint(Tone::Brand, ui::glyph_extern()),
-            ui::header(Tone::Bold, Tone::Dim, "PAIRED  /  you can send each other files")
-        ));
-        for d in &paired {
-            lines.push(render_device_row(d));
-        }
-        lines.push(String::new());
-    }
-
-    // Needs-review section
-    let review: Vec<_> = devices.iter().filter(|d| d.tier == DeviceTier::NeedsReview).collect();
+    // One hint for the section, not one per row.
+    let review: Vec<_> = tier(DeviceTier::NeedsReview).collect();
     if !review.is_empty() {
-        lines.push(format!(
-            "  {} {}",
-            ui::paint(Tone::Warn, ui::glyph_review()),
-            ui::header(Tone::Warn, Tone::Dim, "NEEDS REVIEW  /  paired, not yet one of your devices")
-        ));
-        for d in &review {
-            lines.push(render_device_row(d));
-            // One line per device, both answers to "whose is it", each an exact
-            // command (#240: never a verb that does not exist; eval item 7:
-            // never "re-pair" with no command).
-            lines.push(ui::paint(Tone::Dim, &format!("       {}", review_hint(&d.name, owner_here))));
-        }
-        lines.push(String::new());
+        let names: Vec<&str> = review.iter().map(|d| d.name.as_str()).collect();
+        section(&mut lines, "NEEDS REVIEW", "paired, not yet one of your devices", review);
+        lines.insert(lines.len() - 1, format!("  {}", ui::paint(Tone::Dim, &review_hint(&names, owner_here))));
     }
 
-    // Pending requests
     if pending_requests > 0 {
         lines.push(format!(
-            "  {} {} · tunlion requests",
-            ui::paint(Tone::Bold, &format!("{pending_requests}")),
-            ui::paint(Tone::Dim, if pending_requests == 1 { "request waiting" } else { "requests waiting" })
+            "  {} {} \u{b7} tunlion requests",
+            pending_requests,
+            if pending_requests == 1 { "request waiting" } else { "requests waiting" }
         ));
     }
-
-    // Authoritative note
-    lines.push(ui::paint(Tone::Dim, "  This is a local index; each device's own capability list is authoritative."));
-
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
     lines.join("\n")
 }
 
-fn render_device_row(d: &DeviceEntry) -> String {
-    let glyph = match d.tier {
-        DeviceTier::Fleet => ui::paint(Tone::Brand, ui::glyph_fleet()),
-        DeviceTier::External => ui::paint(Tone::Dim, ui::glyph_extern()),
-        DeviceTier::NeedsReview => ui::paint(Tone::Warn, ui::glyph_review()),
-        DeviceTier::MeshRoster => ui::paint(Tone::Brand, ui::glyph_mesh()),
-        DeviceTier::Paired => ui::paint(Tone::Brand, ui::glyph_extern()),
-        DeviceTier::Ephemeral => ui::paint(Tone::Dim, ui::glyph_extern()),
+/// One row: name, one status word, a short plain detail. The status word is
+/// the only colour: online or offline (#217: unknown liveness says so and is
+/// never "offline").
+fn render_device_row(d: &DeviceEntry, w: usize) -> String {
+    let (word, tone) = match d.online {
+        Some(true) => ("online", Tone::Ok),
+        Some(false) if d.tier != DeviceTier::MeshRoster => ("offline", Tone::Dim),
+        _ => ("unknown", Tone::Dim),
     };
-    // #217 for the mesh: a sibling we have never contacted has UNKNOWN liveness,
-    // never "idle"/"offline". The roster carries name + key only, so the row says
-    // what is true (known via the owner, no direct channel yet) and nothing else.
-    let status = match d.online {
-        Some(true) => match d.route.as_deref() {
-            Some(r) => ui::paint(Tone::Ok, &format!("online {r}")),
-            None => ui::paint(Tone::Ok, "online"),
-        },
-        Some(false) if d.tier == DeviceTier::MeshRoster => ui::paint(Tone::Dim, "via owner"),
-        // Not reachable from here right now. "idle" reads as "on but doing
-        // nothing", which is not what this knows. "offline" no longer sits next
-        // to "last seen just now": a device seen within
-        // device_view::PRESENCE_FRESH_SECS is online (`presence`).
-        Some(false) => ui::paint(Tone::Dim, "offline"),
-        None => "".to_string(),
-    };
-    let mut line = format!(
-        "     {glyph} {:<16} {:<8} {:<24} {}",
-        d.name, status, d.caps_summary, d.countdown
-    );
-    if let Some(ref seen) = d.last_seen {
-        line.push_str(&format!("  {}", ui::paint(Tone::Dim, &format!("(last seen {seen})"))));
+    let mut detail: Vec<String> = Vec::new();
+    if !d.detail.is_empty() {
+        detail.push(d.detail.clone());
     }
-    line
+    if !d.countdown.is_empty() {
+        detail.push(d.countdown.clone());
+    }
+    if d.online == Some(true) && d.route.as_deref() == Some("lan") {
+        detail.push("on the LAN".to_string());
+    }
+    if d.online != Some(true) {
+        if let Some(seen) = &d.last_seen {
+            detail.push(format!("last seen {seen}"));
+        }
+    }
+    let name: String = d.name.chars().take(w).collect();
+    format!("  {name:<w$} {}{} {}", ui::paint(tone, word), " ".repeat(8 - word.len()), ui::paint(Tone::Dim, &detail.join(", ")))
+        .trim_end()
+        .to_string()
 }
 
 /// What an invitation was made for, in the words `add` uses. Pure.
@@ -246,11 +211,7 @@ pub fn invitation_kind_word(kind: Option<&str>) -> &'static str {
 /// One INVITATIONS row: name, kind, ceiling, uses left, expiry, age. Pure but
 /// for paint.
 pub fn render_invitation_row(o: &crate::armed::Outstanding, now: u64) -> String {
-    format!(
-        "     {} {}",
-        ui::paint(Tone::Warn, ui::glyph_echo()),
-        invitation_row_text(o, now)
-    )
+    format!("  {}", invitation_row_text(o, now))
 }
 
 /// The row's text without its indent and glyph, for a picker. Pure but for
@@ -260,7 +221,7 @@ pub fn invitation_row_text(o: &crate::armed::Outstanding, now: u64) -> String {
         Some(a) if a.is_empty() => "nothing".to_string(),
         Some(a) => a
             .iter()
-            .map(|c| if c == "shell" { "OWNER-EQUIVALENT shell".to_string() } else { c.clone() })
+            .cloned()
             .collect::<Vec<_>>()
             .join(" "),
         None => "ceiling not recorded".to_string(),
@@ -294,22 +255,14 @@ pub fn render_invitations(list: &[crate::armed::Outstanding], now: u64) -> Optio
     if list.is_empty() {
         return None;
     }
-    let mut lines = vec![format!(
-        "  {} {}",
-        ui::paint(Tone::Warn, ui::glyph_echo()),
-        ui::header(
-            Tone::Warn,
-            Tone::Dim,
-            "INVITATIONS  /  not used up yet: anyone holding the file can still join"
-        )
-    )];
+    let mut lines = vec![heading("INVITATIONS", "not used up yet: anyone holding the file can still join")];
     for o in list {
         lines.push(render_invitation_row(o, now));
     }
     lines.push(ui::paint(
         Tone::Dim,
         &format!(
-            "       withdraw one so it can never be claimed, by its name: tunlion add --withdraw {}",
+            "  withdraw one so it can never be claimed, by its name: tunlion add --withdraw {}",
             crate::refusal::word(&list[0].name.clone().unwrap_or_else(|| list[0].id().to_string()))
         ),
     ));
@@ -317,15 +270,9 @@ pub fn render_invitations(list: &[crate::armed::Outstanding], now: u64) -> Optio
     Some(lines.join("\n"))
 }
 
-/// Put the INVITATIONS block into a rendered device list: above the closing
-/// "local index" note when the list has one, after it otherwise. Pure.
+/// Put the INVITATIONS block after a rendered device list. Pure.
 pub fn with_invitations(rendered: &str, block: &str) -> String {
-    match rendered.rsplit_once('\n') {
-        Some((body, last)) if last.contains("This is a local index") => {
-            format!("{body}\n{block}\n{last}")
-        }
-        _ => format!("{rendered}\n\n{block}"),
-    }
+    format!("{rendered}\n\n{}", block.trim_end())
 }
 
 /// Render the empty devices list.
@@ -334,66 +281,6 @@ pub fn render_empty() -> String {
         "No devices yet.\n\
          Add in person:        tunlion add\n\
          Invite securely:      tunlion add --for person"
-    )
-}
-
-/// Render the degraded / no-primary-online message.
-pub fn render_degraded(offline_primaries: &[(&str, &str)], expiry: &str) -> String {
-    let primaries_str = offline_primaries.iter()
-        .map(|(name, last_seen)| format!("{name} (offline {last_seen})"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    format!(
-        "{warn} No primary online. Existing grants keep working until their certificate expires.\n\
-         {until} Bring a primary online before then to issue a fresh invitation.\n\
-         {primaries}",
-        warn = ui::paint(Tone::Warn, ui::glyph_extern()),
-        until = format!("     until {expiry}"),
-        primaries = ui::paint(Tone::Dim, &format!("     Primaries: {primaries_str}")),
-    )
-}
-
-/// Render a device falling out (cert past renewal).
-pub fn render_falling_out(name: &str, expiry: &str) -> String {
-    format!(
-        "     {} {:<16} {}",
-        ui::paint(Tone::Warn, ui::glyph_fleet()),
-        name,
-        ui::paint(Tone::Warn, &format!("⚠ expires {expiry}, not renewing (no signer)"))
-    )
-}
-
-/// Render a lapsed device (dimmed "left" line).
-pub fn render_lapsed(name: &str, expiry: &str) -> String {
-    format!(
-        "     . {name:<16} -        -        {}",
-        ui::paint(Tone::Dim, &format!("left: cert expired {expiry} / add again to restore"))
-    )
-}
-
-/// Render the promote dialog.
-pub fn render_promote(device_name: &str) -> String {
-    format!(
-        "{warn} {name} was paired before scoped trust. Sort it in:\n\
-         {fleet}\n\
-         {external}\n\
-            {promote}   {cancel}",
-        warn = ui::paint(Tone::Warn, ui::glyph_review()),
-        name = device_name,
-        fleet = format!("     {} fleet / my own device, permissive within scope", ui::paint(Tone::Dim, "(o)")),
-        external = format!("     {} external / someone else, pick caps + an expiry", ui::paint(Tone::Dim, "( )")),
-        promote = ui::paint(Tone::Bold, "[ Promote ]"),
-        cancel = ui::paint(Tone::Dim, "[ Cancel ]"),
-    )
-}
-
-/// Render the promote success.
-pub fn render_promote_success(device_name: &str) -> String {
-    format!(
-        "{ok} {name} is now a fleet device. Its certificate remains time-bounded.",
-        ok = ui::paint(Tone::Ok, ui::glyph_ok()),
-        name = device_name,
     )
 }
 
@@ -417,7 +304,7 @@ mod tests {
                 tier: DeviceTier::Fleet,
                 online: Some(true),
                 route: None,
-                caps_summary: "OWNER-EQUIVALENT shell reach:8080 inbox".into(),
+                detail: String::new(),
                 countdown: "expires in 9m".into(),
                 last_seen: None,
             },
@@ -426,7 +313,7 @@ mod tests {
                 tier: DeviceTier::External,
                 online: Some(true),
                 route: None,
-                caps_summary: "send→you".into(),
+                detail: String::new(),
                 countdown: "expires in 4m".into(),
                 last_seen: None,
             },
@@ -446,8 +333,8 @@ mod tests {
                 tier: DeviceTier::Fleet,
                 online: Some(true),
                 route: None,
-                caps_summary: "inbox mount".into(),
-                countdown: "cert expires in 80d".into(),
+                detail: String::new(),
+                countdown: String::new(),
                 last_seen: None,
             },
             DeviceEntry {
@@ -455,8 +342,8 @@ mod tests {
                 tier: DeviceTier::Ephemeral,
                 online: Some(true),
                 route: None,
-                caps_summary: "inbox OWNER-EQUIVALENT shell".into(),
-                countdown: "cert expires in 2h".into(),
+                detail: String::new(),
+                countdown: String::new(),
                 last_seen: Some("just now".into()),
             },
         ];
@@ -476,8 +363,8 @@ mod tests {
                 tier: DeviceTier::NeedsReview,
                 online: Some(false),
                 route: None,
-                caps_summary: "uncertified \u{b7} transfer".into(),
-                countdown: "no certificate".into(),
+                detail: "no certificate".into(),
+                countdown: String::new(),
                 last_seen: None,
             },
         ];
@@ -495,16 +382,14 @@ mod tests {
         assert!(s.contains("tunlion add old-laptop"), "must give the exact command: {s}");
         assert!(!s.contains("trusted in full"), "must not claim full trust: {s}");
         assert!(!s.contains("re-pair to scope it"), "a hint with no command: {s}");
-        // Owner report: two hint lines per device was a wall. One line, both answers.
-        let after_row: Vec<&str> = s.lines().skip_while(|l| !l.contains("old-laptop")).collect();
-        assert!(after_row[1].contains("yours?") && after_row[1].contains("remove it:"), "{s}");
-        assert!(after_row[1].contains("tunlion devices forget old-laptop"), "{s}");
-        // It says what the row is, in words: no certificate, a pairing by
-        // code, which is what an old browser pairing is.
-        assert!(after_row[1].contains("no certificate") && after_row[1].contains("browser pairing"), "{s}");
-        // Nothing to fill in: no `join <code>` placeholder.
-        assert!(!after_row[1].contains('<'), "{s}");
-        assert!(!after_row.get(2).is_some_and(|l| l.contains("\u{21b3}")), "a second hint line: {s}");
+        // Said once for the section, not once per row, and with no backtick
+        // commands: plain text with the real names filled in.
+        let two = vec![devices[0].clone(), DeviceEntry { name: "old-tab".into(), ..devices[0].clone() }];
+        let s2 = ui::strip_ansi(&render_devices(&two, 0, None));
+        assert_eq!(s2.matches("no certificate: paired by code").count(), 1, "one hint per section: {s2}");
+        let hint = s2.lines().find(|l| l.contains("paired by code")).unwrap();
+        assert!(hint.contains("tunlion devices forget old-laptop") && hint.contains("yours? tunlion add old-laptop"), "{hint}");
+        assert!(hint.contains("browser pairing") && !hint.contains('`') && !hint.contains('<'), "{hint}");
         // On a device without the owner key, `add` is sent to the owner device.
         let member = render_devices_for(&devices, 0, None, false);
         assert!(member.contains("on your owner device"), "{member}");
@@ -520,12 +405,12 @@ mod tests {
             tier: DeviceTier::Paired,
             online: Some(true),
             route: None,
-            caps_summary: "files".into(),
+            detail: "files".into(),
             countdown: String::new(),
             last_seen: Some("just now".into()),
         }];
         let s = ui::strip_ansi(&render_devices(&devices, 0, None));
-        assert!(s.contains("PAIRED  /  you can send each other files"), "{s}");
+        assert!(s.contains("PAIRED  you can send each other files"), "{s}");
         assert!(!s.contains("EXTERNAL") && !s.contains("other people"), "{s}");
         assert!(s.contains("dovm"), "{s}");
     }
@@ -557,7 +442,7 @@ mod tests {
         assert!(s.contains("INVITATIONS"), "{s}");
         let ci = s.lines().find(|l| l.contains(" ci ")).expect("ci row");
         assert!(ci.contains("your device") && ci.contains("19 of 20 left"), "{ci}");
-        assert!(ci.contains("transfer") && ci.contains("OWNER-EQUIVALENT shell"), "{ci}");
+        assert!(ci.contains("transfer shell") && !ci.contains("OWNER-EQUIVALENT"), "{ci}");
         assert!(ci.contains("expires in 30d") && ci.contains("made 1h ago"), "{ci}");
         assert!(s.contains("alice") && s.contains("any number, not used yet"), "{s}");
         // Unnamed: listed by its id, which `add --withdraw` accepts.
@@ -569,24 +454,84 @@ mod tests {
     }
 
     #[test]
-    fn the_invitations_block_sits_above_the_closing_note() {
+    fn the_invitations_block_follows_the_list() {
         let devices = vec![DeviceEntry {
             name: "laptop".into(),
             tier: DeviceTier::Fleet,
             online: Some(true),
             route: None,
-            caps_summary: "files".into(),
+            detail: String::new(),
             countdown: String::new(),
             last_seen: None,
         }];
         let list = render_devices(&devices, 0, None);
+        assert!(!list.contains("local index"), "the closing note is cut: {list}");
         let out = with_invitations(&list, "BLOCK");
-        let lines: Vec<&str> = out.lines().collect();
-        assert!(lines.last().unwrap().contains("This is a local index"), "{out}");
-        assert_eq!(lines[lines.len() - 2], "BLOCK", "{out}");
-        // The empty list has no closing note: the block follows it.
+        assert_eq!(out.lines().last(), Some("BLOCK"), "{out}");
         let empty = with_invitations(&render_empty(), "BLOCK");
         assert!(empty.starts_with("No devices yet.") && empty.ends_with("BLOCK"), "{empty}");
+    }
+
+    /// `doctor`'s shape: plain headings, an aligned name column, one status
+    /// word that is the only colour, a short plain detail. No filled or half
+    /// dots anywhere, no capability tokens, no addresses.
+    #[test]
+    fn the_list_reads_like_doctor() {
+        let row = |name: &str, tier, online, detail: &str| DeviceEntry {
+            name: name.into(),
+            tier,
+            online,
+            route: None,
+            detail: detail.into(),
+            countdown: String::new(),
+            last_seen: Some("2h ago".into()),
+        };
+        let devices = vec![
+            row("pop-os", DeviceTier::Fleet, Some(true), ""),
+            row("a-much-longer-name", DeviceTier::Fleet, Some(false), ""),
+            row("carol", DeviceTier::External, Some(true), ""),
+            row("old-laptop", DeviceTier::NeedsReview, Some(false), "no certificate"),
+            row("sib", DeviceTier::MeshRoster, None, "known via owner"),
+        ];
+        let raw = render_devices(&devices, 0, Some("MESH  /  your owner's other devices".into()));
+        let s = ui::strip_ansi(&raw);
+        for dot in ['\u{25cf}', '\u{25d0}', '\u{25cb}', '\u{25c7}', '\u{21b3}'] {
+            assert!(!s.contains(dot), "no {dot} in the list: {s}");
+        }
+        assert!(!s.contains("OWNER-EQUIVALENT") && !s.contains("  /  "), "{s}");
+        // The status word starts in the same column on every row.
+        let col = |name: &str| {
+            let l = s.lines().find(|l| l.trim_start().starts_with(name)).unwrap();
+            ["online", "offline", "unknown"].iter().filter_map(|w| l.find(w)).min()
+        };
+        assert_eq!(col("pop-os"), col("a-much-longer-name"), "{s}");
+        assert_eq!(col("pop-os"), col("old-laptop"), "{s}");
+        // Offline says when it was last seen; online does not.
+        assert!(s.lines().any(|l| l.contains("a-much-longer-name") && l.contains("last seen 2h ago")), "{s}");
+        assert!(!s.lines().any(|l| l.contains("pop-os") && l.contains("last seen")), "{s}");
+        // Unknown liveness is never "offline" (#217).
+        assert!(s.lines().any(|l| l.contains("sib") && l.contains("unknown")), "{s}");
+    }
+
+    /// CI workers whose access ended are counted on one line, not listed.
+    #[test]
+    fn ended_ci_workers_collapse_to_one_line() {
+        let ended = |n: u8| DeviceEntry {
+            name: format!("ci-worker-{n}"),
+            tier: DeviceTier::Ephemeral,
+            online: Some(false),
+            route: None,
+            detail: "no access (expired)".into(),
+            countdown: String::new(),
+            last_seen: None,
+        };
+        let mut devices: Vec<DeviceEntry> = (1..=5).map(ended).collect();
+        devices.push(DeviceEntry { name: "ci-live".into(), detail: String::new(), online: Some(true), ..ended(9) });
+        devices[1].detail = "no access (revoked)".into();
+        let s = ui::strip_ansi(&render_devices(&devices, 0, None));
+        assert!(s.contains("5 ended") && s.contains("no access"), "{s}");
+        assert!(!s.contains("ci-worker-1") && !s.contains("ci-worker-2"), "{s}");
+        assert!(s.contains("ci-live"), "a live worker keeps its row: {s}");
     }
 
     #[test]
@@ -594,43 +539,5 @@ mod tests {
         let s = render_devices(&[], 2, None);
         assert!(s.contains("2"), "must show request count");
         assert!(s.contains("tunlion requests"), "must suggest tunlion requests");
-    }
-
-    #[test]
-    fn degraded_no_primary() {
-        let s = render_degraded(&[("pixel-7", "5d"), ("studio-mac", "2d")], "Aug 3 (in 5 days)");
-        assert!(s.contains("No primary online"), "must show no-primary message");
-        assert!(s.contains("pixel-7"), "must show offline primary");
-        assert!(s.contains("Aug 3"), "must show expiry date");
-    }
-
-    #[test]
-    fn falling_out_warning() {
-        let s = render_falling_out("ci-box", "Aug 3");
-        assert!(s.contains("ci-box"), "must show device name");
-        assert!(s.contains("expires"), "must show expires");
-        assert!(s.contains("not renewing"), "must show not-renewing");
-    }
-
-    #[test]
-    fn lapsed_device() {
-        let s = render_lapsed("ci-box", "Aug 3");
-        assert!(s.contains("left: cert expired"), "must show lapsed reason");
-        assert!(s.contains("add again to restore"), "must show restore hint");
-    }
-
-    #[test]
-    fn promote_dialog() {
-        let s = render_promote("old-laptop");
-        assert!(s.contains("old-laptop"), "must show device name");
-        assert!(s.contains("fleet"), "must show fleet option");
-        assert!(s.contains("external"), "must show external option");
-    }
-
-    #[test]
-    fn promote_success() {
-        let s = render_promote_success("old-laptop");
-        assert!(s.contains("old-laptop"), "must show device name");
-        assert!(s.contains("fleet device"), "must confirm fleet status");
     }
 }
