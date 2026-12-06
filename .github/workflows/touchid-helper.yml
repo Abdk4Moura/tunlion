@@ -112,5 +112,10 @@ jobs:
             "$t" --exact "$name" --test-threads=1 | tee out/one.log
             grep -q "test result: ok. 1 passed" out/one.log
           done
-          "$t" touchid --test-threads=1 | tee out/all.log
+          # Every Touch ID test, the owner prompt's included: touchid::,
+          # platform::touchid::, touchid_digest::, and owner_proof's
+          # touch_id_*, prompt-loop and unreadable-key-file tests.
+          "$t" touchid touch_id prompt_loop interactive_prompt --test-threads=1 | tee out/all.log
           grep -q "test result: ok" out/all.log
+          grep -q "the_prompt_loop_falls_through_on_cancel_and_stops_on_a_failed_check ... ok" out/all.log
+          grep -q "an_unreadable_touch_id_key_file_is_moved_aside_not_fatal ... ok" out/all.log
