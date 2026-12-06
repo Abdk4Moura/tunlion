@@ -812,6 +812,19 @@ mod tests {
     }
 
     #[test]
+    fn the_cli_guest_is_told_a_root_shell_is_root() {
+        let spec = AccessSpec { shell: true, shell_as_root: true, ..AccessSpec::default() };
+        let snapshot = AgreementSnapshot {
+            id: "a".into(), revision: 1, peer: [7; 32], host_peer: [9; 32], name: "alex-laptop".into(),
+            relationship: filament_peerloop::access::Relationship::Temporary, spec,
+            lifetime: Lifetime::UntilEnded, claim_expires_at: 0, state: AgreementState::Offered, accepted_revision: None,
+        };
+        let lines = offer_lines(&snapshot, 0);
+        assert!(lines.iter().any(|line| line == "  \u{2713} Open a shell on their device, as root"), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("owner's account")), "{lines:?}");
+    }
+
+    #[test]
     fn durations_read_naturally() {
         assert_eq!(human_duration(30), "30 s");
         assert_eq!(human_duration(60), "1 min");
