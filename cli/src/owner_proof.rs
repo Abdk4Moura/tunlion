@@ -712,14 +712,14 @@ type OwnerSigned = (Signed, Option<(String, u32)>);
 /// declaration here, so it counts only if the recovery phrase approves its
 /// addition (KEYDECL). Refuse, before anything is signed, every way of
 /// signing other than the phrase. Pure.
-pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, what: &str, key_hex: &str) -> Result<()> {
+pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, key_hex: &str) -> Result<()> {
     if auth.owner_device || auth.assertion_file.is_some() || auth.challenge {
         return Err(err(
             ExitKind::Denied,
             format!(
                 "the new key {} is not on this device, so it cannot sign its own declaration: it counts only if the recovery \
-                 phrase approves its addition. Run `tunlion owner {what}` again and confirm with the recovery phrase (at the \
-                 prompt, or with --phrase-file -)",
+                 phrase approves its addition. Run the same command again without --owner-device, --assertion-file or \
+                 --challenge, and confirm with the recovery phrase (at the prompt, or with --phrase-file -)",
                 &key_hex[..16.min(key_hex.len())]
             ),
         ));
@@ -2588,7 +2588,7 @@ pub(crate) async fn owner_cmd(
                 },
             };
             let key_hex = hex::encode(pk_bytes);
-            foreign_add_needs_phrase(&auth, &format!("add-passkey {key_hex}"), &key_hex)?;
+            foreign_add_needs_phrase(&auth, &key_hex)?;
             let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -2626,7 +2626,7 @@ pub(crate) async fn owner_cmd(
             // counts only if the recovery phrase approves its addition; a
             // passkey challenge would be signed by something else.
             if let Some(ref pk_hex) = public_key {
-                foreign_add_needs_phrase(&auth, &format!("add-device --public-key {pk_hex}"), pk_hex)?;
+                foreign_add_needs_phrase(&auth, pk_hex)?;
             }
             if auth.challenge {
                 bail_usage!("add-device on this device signs with owner proof here; it prints no passkey challenge");
@@ -5109,9 +5109,9 @@ mod tests {
     fn a_key_that_cannot_declare_itself_needs_the_phrase() {
         let hex = "ab".repeat(32);
         let mut a = OwnerAuthArgs::default();
-        assert!(foreign_add_needs_phrase(&a, "add-passkey x", &hex).is_ok(), "the phrase prompt");
+        assert!(foreign_add_needs_phrase(&a, &hex).is_ok(), "the phrase prompt");
         a.phrase_file = Some("-".into());
-        assert!(foreign_add_needs_phrase(&a, "add-passkey x", &hex).is_ok(), "the piped phrase");
+        assert!(foreign_add_needs_phrase(&a, &hex).is_ok(), "the piped phrase");
         for (owner_device, assertion, challenge) in [(true, false, false), (false, true, false), (false, false, true)] {
             let a = OwnerAuthArgs {
                 owner_device,
@@ -5119,7 +5119,7 @@ mod tests {
                 challenge,
                 ..OwnerAuthArgs::default()
             };
-            let e = foreign_add_needs_phrase(&a, "add-passkey x", &hex).unwrap_err();
+            let e = foreign_add_needs_phrase(&a, &hex).unwrap_err();
             assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
         }
         let dir = TempDir::new("foreign-add");
