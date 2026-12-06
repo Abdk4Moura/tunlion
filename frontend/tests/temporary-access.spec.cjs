@@ -321,13 +321,23 @@ async function rawShellOpen(page) {
     const rhome = path.join(W, 'root-home');
     fs.mkdirSync(rhome, { recursive: true });
     const rootEnv = ['env', `HOME=${rhome}`, `TUNLION_CONFIG_DIR=${path.join(rhome, 'cfg')}`];
-    // R2: no terminal, as a service or script runs it.
+    // R2: no terminal, as a service or script runs it. Refused before any
+    // code: exit 2, the reason, "Nothing was shared", no code-shaped token
+    // and no shell line in the output, and nothing written under its own
+    // fresh HOME and config dir (no offer, binding or key).
     {
-      const r = spawnSync('sudo', ['-n', ...rootEnv, BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'],
+      const r2home = path.join(W, 'root-home-r2');
+      fs.mkdirSync(r2home, { recursive: true });
+      const r = spawnSync('sudo', ['-n', 'env', `HOME=${r2home}`, `TUNLION_CONFIG_DIR=${path.join(r2home, 'cfg')}`,
+        BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'],
         { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
       const out = (r.stdout || '') + (r.stderr || '');
-      record('R2 root without a terminal: refused before any code, says why', r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out) && !/Shell on this device/.test(out),
-        `exit ${r.status}: ${JSON.stringify(out.trim().slice(-300))}`);
+      const codeShaped = out.match(/\b[a-z]+(?:-[a-z]+)+-[0-9]{3,5}\b/i);
+      const written = spawnSync('sudo', ['-n', 'find', r2home, '-mindepth', '1'], { encoding: 'utf8' }).stdout.trim();
+      record('R2 root without a terminal: refused before any code, says why',
+        r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out)
+          && !codeShaped && !/Shell on this device/.test(out) && written === '',
+        `exit ${r.status}; code-shaped ${JSON.stringify(codeShaped && codeShaped[0])}; written ${JSON.stringify(written)}; said ${JSON.stringify(out.trim().slice(-300))}`);
     }
     // R1: at a terminal.
     {
