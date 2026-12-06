@@ -160,6 +160,24 @@ mod tests {
         assert!(e.to_string().contains("-y"), "{e}");
     }
 
+    /// A sender whose identity proof is of another tunlion version ends a
+    /// one-shot receive with the refused-peer exit (4) and the line saying
+    /// which side to update, named by the sender's shown name.
+    #[test]
+    fn another_version_ends_a_receive_with_the_refused_peer_exit() {
+        use filament_peerloop::recv::identity::PROOF_FROM_OLDER;
+        let report = RecvReport::new();
+        filament_peerloop::recv::dispatch::note_version_refusal(&report, "leery-elk", PROOF_FROM_OLDER);
+        let e = refused_outcome(&report).expect("a refusal ends the receive");
+        assert_eq!(exit_codes::classify(&e), ExitKind::Denied);
+        assert_eq!(ExitKind::Denied.code(), 4);
+        let text = e.to_string();
+        assert!(text.contains("older tunlion") && text.contains("update it"), "{text}");
+        let files = report.files();
+        assert_eq!(files[0].file, "leery-elk", "named by the shown name, not the internal id");
+        assert_eq!(files[0].refusal.as_ref().unwrap().reason, "peer-version");
+    }
+
     #[test]
     fn a_decline_is_denied_and_mixed_is_partial() {
         let e = as_error(refused_error(&[refused("declined", RefusalClass::Denied)]).unwrap());

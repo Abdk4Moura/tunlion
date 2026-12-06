@@ -121,7 +121,7 @@ pub(crate) use gates::{consented_identity_peer, file_offer_gate};
 pub use gates::{offer_has_consent, overlay_key_refused, refuse_forgotten_dial};
 pub use offers::{offer_question, resume_replaces_own_stream, stdout_streams_of_transfer, transfer_moved_link, Lingering};
 pub use outcome::{
-    cancelled, quiet_exit_reason, receive_timed_out, receive_timeout_failure, recv_pake_expired_message,
+    cancelled, note_version_refusal, quiet_exit_reason, receive_timed_out, receive_timeout_failure, recv_pake_expired_message,
     validate_expect_sha256, DispatchFailure, DispatchFailureKind,
 };
 pub(crate) use park::SweepArm;
