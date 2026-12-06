@@ -669,6 +669,25 @@ pub fn verify_expose(
     Ok(cert)
 }
 
+/// An identity proof not bound to this link (no binding type, or a nonce-only
+/// `0x02`): what a tunlion before link-bound proofs sends.
+pub const PROOF_FROM_OLDER: &str =
+    "the other side runs an older tunlion and its identity proof is not bound to this link; update it";
+/// An identity proof of a binding type this build does not know.
+pub const PROOF_FROM_NEWER: &str =
+    "the other side runs a newer tunlion and its identity proof is of a kind this one does not know; update tunlion";
+
+/// An identity proof of another form is a version mismatch, not tampering:
+/// which side to update, or None for a link-bound (0x03) proof. Pure; the web
+/// app words the same case for its side.
+pub fn proof_version_mismatch(v: &Value) -> Option<&'static str> {
+    match v.get("binding_type").and_then(|b| b.as_u64()) {
+        Some(0x03) => None,
+        None | Some(0x02) => Some(PROOF_FROM_OLDER),
+        Some(_) => Some(PROOF_FROM_NEWER),
+    }
+}
+
 /// Check one identity-expose answer to the challenge `held_nonce`: the
 /// certificate (its own signature and lifetime; a browser's is a
 /// self-certificate, which names a key and grants nothing), and the
@@ -718,6 +737,9 @@ pub fn check_expose(
     // Identity proofs are bound to the link they are made on: the proof signs
     // this link's binding (both DTLS fingerprints, or a direct link's
     // exporter) with the nonce. Nothing else is a proof here.
+    if let Some(why) = proof_version_mismatch(v) {
+        return Err(why);
+    }
     let msg = match v.get("binding_type").and_then(|b| b.as_u64()) {
         Some(0x03) => {
             let Some((ours, theirs)) = link_fps else {
@@ -725,8 +747,7 @@ pub fn check_expose(
             };
             link_possession_message(&nonce_arr, ours, theirs, &cert, &own_dpub)
         }
-        None | Some(0x02) => return Err("an identity proof must be bound to this link"),
-        Some(_) => return Err("unknown binding type"),
+        _ => return Err(PROOF_FROM_NEWER),
     };
     if filament_id::verify_possession_sig(&cert.device_pub, &msg, &sig_arr).is_err() {
         return Err("possession signature does not verify");
@@ -936,6 +957,17 @@ mod tests {
         (cert, v, nonce, receiver, fp("fp_daemon"), fp("fp_browser"))
     }
 
+    /// A proof of another version is named as such (which side to update),
+    /// never as tampering, and only a link-bound proof is checked further.
+    #[test]
+    fn another_versions_proof_says_which_side_to_update() {
+        assert_eq!(proof_version_mismatch(&serde_json::json!({"type":"identity-expose"})), Some(PROOF_FROM_OLDER));
+        assert_eq!(proof_version_mismatch(&serde_json::json!({"binding_type": 2})), Some(PROOF_FROM_OLDER));
+        assert_eq!(proof_version_mismatch(&serde_json::json!({"binding_type": 9})), Some(PROOF_FROM_NEWER));
+        assert_eq!(proof_version_mismatch(&serde_json::json!({"binding_type": 3})), None);
+        assert!(PROOF_FROM_OLDER.contains("older tunlion") && PROOF_FROM_NEWER.contains("newer tunlion"));
+    }
+
     #[test]
     fn the_link_bound_possession_message_is_the_vector() {
         let d: Value = serde_json::from_str(BROWSER_KEY).unwrap();
@@ -978,7 +1010,7 @@ mod tests {
         assert!(on(Some((&daemon, &browser)), &as_nonce).is_err(), "the signature is not a nonce-only proof");
         let mut unknown = v.clone();
         unknown["binding_type"] = json!(9);
-        assert_eq!(on(Some((&daemon, &browser)), &unknown).unwrap_err(), "unknown binding type");
+        assert_eq!(on(Some((&daemon, &browser)), &unknown).unwrap_err(), PROOF_FROM_NEWER);
         // Another challenge (nonce) on the same link: refused.
         nonces.insert(PID.to_string(), ([9u8; 32], Instant::now(), receiver));
         assert!(verify_expose(&conn, PID, &v, &nonces, Some(receiver), Some((&daemon, &browser))).is_err());
@@ -1009,7 +1041,7 @@ mod tests {
         let bare = frame(2, possession_message(&nonce, &cert, &receiver));
         assert_eq!(
             check_expose(&bare, &nonce, Some(receiver), Some((a, b))).unwrap_err(),
-            "an identity proof must be bound to this link"
+            PROOF_FROM_OLDER
         );
         // Denied: it is no owner's certificate.
         let owner = UserKey::from_seed(&[3u8; 32]).unwrap();
@@ -1177,7 +1209,7 @@ mod tests {
         other["binding_type"] = json!(0x02);
         assert_eq!(
             check_expose(&other, &NONCE, Some(CHALLENGER), Some(LINK)).unwrap_err(),
-            "an identity proof must be bound to this link"
+            PROOF_FROM_OLDER
         );
         other.as_object_mut().unwrap().remove("binding_type");
         assert!(check_expose(&other, &NONCE, Some(CHALLENGER), Some(LINK)).is_err());

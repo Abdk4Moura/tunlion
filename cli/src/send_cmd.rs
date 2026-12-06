@@ -3258,7 +3258,8 @@ pub(crate) async fn send_cmd(
                     let stream_log = send_log.clone();
                     let stream_present = send_present.clone();
                     let stream_id = id.clone();
-                    stream_tasks.start(stream_id, tokio::spawn(async move {
+                    stream_tasks.start(stream_id, |stop| tokio::spawn(async move {
+                        let replaced = stop.clone();
                         match filament_peerloop::send::stream::stream_one(
                             out,
                             transports,
@@ -3269,9 +3270,12 @@ pub(crate) async fn send_cmd(
                             tx2.clone(),
                             stream_log,
                             stream_present,
+                            stop,
                         )
                         .await
                         {
+                            // Replaced by a later accept: the new stream reports.
+                            _ if replaced.load(std::sync::atomic::Ordering::SeqCst) => {}
                             Ok(()) => {
                                 let _ = tx2.send(Ev::TransferDone(id));
                             }
@@ -3287,7 +3291,7 @@ pub(crate) async fn send_cmd(
                                 let _ = tx2.send(Ev::TransferFailed {
                                     id,
                                     err: e.to_string(),
-                                }));
+                                });
                             }
                         }
                     }));

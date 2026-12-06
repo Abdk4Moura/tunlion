@@ -1121,7 +1121,8 @@ async fn drive_over(
                     let log = ports.log.clone();
                     let present = ports.present.clone();
                     let stream_id = id.clone();
-                    stream_tasks.start(stream_id, tokio::spawn(async move {
+                    stream_tasks.start(stream_id, |stop| tokio::spawn(async move {
+                        let replaced = stop.clone();
                         match crate::send::stream::stream_one(
                             out,
                             transports,
@@ -1132,9 +1133,12 @@ async fn drive_over(
                             tx2.clone(),
                             log,
                             present,
+                            stop,
                         )
                         .await
                         {
+                            // Replaced by a later accept: the new stream reports.
+                            _ if replaced.load(std::sync::atomic::Ordering::SeqCst) => {}
                             Ok(()) => {
                                 let _ = tx2.send(Ev::TransferDone(id));
                             }
