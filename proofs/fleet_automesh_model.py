@@ -185,7 +185,9 @@ NAMES = ("dovm", "mac", "pop", "phone")
 INTRUDER = "x1"
 PK, K1, FAKE, T2 = "pk1", "okmac", "okT", "okT2"
 SIGNER_ON = {OWNER: PK, OWNER_DEV: K1}
-CREDS = (("genesis", PK, 2, "OWNER"), ("cred_add", K1, 1, PK), ("mesh", am.FOREVER, PK))
+# A key another key adds declares itself in the same step (access_model's
+# KEYDECL): otherwise it would not count.
+CREDS = (("genesis", PK, 2, "OWNER"), ("cred_add", K1, 1, PK), ("cred_add", K1, 1, K1), ("mesh", am.FOREVER, PK))
 RANK2 = frozenset(o[1] for o in CREDS if o[0] in ("genesis", "cred_add") and o[2] == 2)
 assert am.HELD_ON[K1] == "mac" and NAMES[OWNER_DEV] == "mac"
 assert T2 not in am.HELD_ON and FAKE in am.HELD_ON
@@ -384,7 +386,8 @@ def successors(state, n, max_cut, allow_offline, thief):
         x = total - 1
         if thief is True and devs[x][H] is None:
             for label, objs in (("steal", {enrol(INTRUDER, K1)}),
-                                ("steal-via-added-key", {("cred_add", T2, 1, K1), enrol(INTRUDER, T2)})):
+                                ("steal-via-added-key", {("cred_add", T2, 1, K1), ("cred_add", T2, 1, T2),
+                                                         enrol(INTRUDER, T2)})):
                 d2 = copy()
                 insert(d2, OWNER_DEV, frozenset(objs))
                 d2[x][H] = d2[OWNER_DEV][H]
