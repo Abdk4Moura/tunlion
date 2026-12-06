@@ -373,7 +373,7 @@ function Device({ A, sel }) {
                 </Row>
               )
             })}
-            <div data-testid="owner-proof" style={{ fontSize: 12.5, color: T.sub, marginTop: 10, lineHeight: 1.5 }}>This is the access engine's answer on {me}. Changing it needs owner proof, in a terminal: <code>tunlion pending add grant</code>{/*names*/} to allow, <code>tunlion pending add freeze</code>{/*names*/} to cut {r.name} off, then <code>tunlion pending confirm</code>.</div>
+            <div data-testid="owner-proof" style={{ fontSize: 12.5, color: T.sub, marginTop: 10, lineHeight: 1.5 }}>This is the access engine's answer on {me}. Changing it, in a terminal: <code>tunlion grant</code>{/*names*/} to allow, <code>tunlion freeze</code>{/*names*/} to cut {r.name} off (owner proof), then <code>tunlion pending confirm</code> if it was queued.</div>
           </Card>
           <Card>
             <Section>{me} can use {r.name} for</Section>

@@ -18,7 +18,7 @@
 #   D  NEGATIVE revoked: after the grant is revoked, the shell is refused
 #      (nonzero, reason). PENDING: waits on batch-item revoke.
 #   A1 PRECISE no-cap: that refusal names the real cause (no grant there) and
-#      the owner-proof fix (`tunlion pending add grant`), and never claims
+#      the grant fix (`tunlion grant`), and never claims
 #      serving is off.
 #   E2 LIVE grant: a device that held nothing (boxc) is granted AFTER the daemon
 #      is up (#219 repro order) and is served WITHOUT a restart.
@@ -107,7 +107,7 @@ fi
 # grant and the fix is a grant made with owner proof, not "serving is off".
 say A1
 if grep -q "refused a shell: .*no grant allows it" "$WORK/A.err" \
-   && grep -q "tunlion pending add grant" "$WORK/A.err" \
+   && grep -q "tunlion grant " "$WORK/A.err" \
    && ! grep -qi "serving is off" "$WORK/A.err"; then
   ok "gateA1: no-cap refusal names the missing grant and the owner-proof fix, not 'serving is off'"
 else

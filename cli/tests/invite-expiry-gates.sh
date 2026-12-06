@@ -28,6 +28,8 @@
 #   PC  POSITIVE forward --stdio streams before the end
 #   C0  CONTROL: the held exec and the held forward are both still alive just
 #       before the end (a gate that closes everything always proves nothing)
+#   X1c CONTROL: an exec held across the end by a device with no expiry is
+#       still open after it
 #   X1  the held exec is cut within the bound, exit 4, saying it expired
 #   X2  the held forward stream is cut within the bound, and the owner names
 #       the expiry as the reason
@@ -102,6 +104,13 @@ while True:
     c,_=s.accept(); threading.Thread(target=serve,args=(c,),daemon=True).start()
 " >/dev/null 2>&1 &
 FIX_PIDS+=($!)
+
+# CONTROL device, enrolled with no expiry before the guest's window starts. Its
+# exec, held across the guest's end, must still be open after it (X1c): a cut
+# at the end has to be the guest's expiry, not every session closing.
+enroll_delegate steady --allow shell
+start_spoke "$WORK/steady" steady
+S_ENV=(env TUNLION_CONFIG_DIR="$WORK/steady")
 
 T_MINT=$(now)
 # The owner's grants end where the invitation does: the invitation names the
@@ -189,6 +198,10 @@ say "holding an exec and a forward stream open across the end"
     </dev/null >"$WORK/held-exec.out" 2>"$WORK/held-exec.err"; echo $? >"$WORK/held-exec.rc" ) &
 HELD_EXEC=$!
 FIX_PIDS+=($HELD_EXEC)
+( timeout $((EXP + 120)) "${S_ENV[@]}" "$BIN" --server "$SERVER" exec alpha -- /bin/sleep 600 \
+    </dev/null >"$WORK/steady-exec.out" 2>"$WORK/steady-exec.err"; echo $? >"$WORK/steady-exec.rc" ) &
+HELD_STEADY=$!
+FIX_PIDS+=($HELD_STEADY)
 "${G_ENV[@]}" "$BIN" --server "$SERVER" forward "alpha:$COUNTER_PORT" --lport "$FWD_LPORT" \
   >"$WORK/held-fwd.log" 2>&1 &
 HELD_FWD=$!
@@ -229,6 +242,15 @@ if [ "$rcX1" = "4" ] && grep -qi "expired" "$WORK/held-exec.err"; then
   ok "gateX1: the exec held across the end was cut within ${BOUND}s, exit 4, naming the expiry"
 else
   bad "gateX1: the held exec was not cut as an expiry (rc='$rcX1')"
+fi
+
+# =================================================================== GATE X1c ==
+say "X1c: CONTROL: the exec of a device with no expiry, held across the end, is still open"
+if [ ! -f "$WORK/steady-exec.rc" ] && kill -0 "$HELD_STEADY" 2>/dev/null; then
+  ok "gateX1c: the no-expiry device's held exec is still open after the guest's end"
+else
+  echo "## steady exec rc='$(cat "$WORK/steady-exec.rc" 2>/dev/null)'"; cat "$WORK/steady-exec.err" 2>/dev/null
+  bad "gateX1c: the no-expiry device's held exec ended at the guest's end, so the cut was not the expiry"
 fi
 
 # ==================================================================== GATE X2 ==

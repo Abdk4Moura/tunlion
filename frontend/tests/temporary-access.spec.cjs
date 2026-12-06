@@ -14,6 +14,22 @@
 //       ends at it on both sides, and nothing runs after it
 //   C1  a CLI guest: `tunlion join <code>` in a pty reviews the same scope,
 //       accepts, opens the shared terminal and runs a command on the host
+//   R1  the host runs as root at a terminal (a VPS's usual login), via
+//       passwordless sudo with its own HOME, in a pty; skipped where sudo is
+//       not available. The host's review and the guest's card both say
+//       "as root" before Accept, and after Accept the shell runs as root
+//       (the marker file is owned by uid 0).
+//   N1  a non-root host at a terminal never signs "as root": A1's host
+//       review and guest card name the owner's account, never root (the
+//       wiring of the terminal gate into what `add` signs; always runs)
+//   E1  the code entered before the page's signalling is ready: /api/config
+//       is held 4 s and the code is submitted at once. The box says it is
+//       connecting, the claim is sent exactly once after the channel opens,
+//       and the review (Accept) appears. Before the fix the claim was a
+//       silent no-op and the page sat on "Checking the code" (1 in 3 live).
+//   E2  the page's first /api/config fails: the code box says the server
+//       could not be reached and the code was not used; "Try again" sets the
+//       connection up again and the same code reaches the review, claimed once.
 // Denied arms:
 //   D1  a picker-made code that shares only a port: the review shows no
 //       shell, no Open shell button, and a raw shell open sent past the UI is
@@ -21,9 +37,14 @@
 //       the control)
 //   D2  `add --allow transfer --expires 10m`: refused as usage (exit 2),
 //       nothing minted
+//   R2  the same root `add --allow shell` without a terminal (a service or
+//       script): refused as usage (exit 2) before any code, saying why
 //
 //   TUNLION_BIN=... node frontend/tests/temporary-access.spec.cjs
 //   TA_OUT=<dir> keeps screenshots, logs and results.json there.
+//   TA_ONLY=E1,E2 (comma-separated arm names) runs only those arms: browser-gates
+//   runs E1 and E2 on every frontend change against the published CLI, which has no
+//   test hooks (A3) and no root (R1, R2).
 
 const { spawn, spawnSync } = require('child_process');
 const http = require('http');
@@ -54,6 +75,8 @@ const results = [];
 const allLogs = [];
 let lastPage = null;
 const note = (m) => console.log('[ta]', m);
+const ONLY = (process.env.TA_ONLY || '').split(',').map((x) => x.trim()).filter(Boolean);
+const want = (arm) => !ONLY.length || ONLY.includes(arm);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const readOr = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
 function record(arm, pass, detail) {
@@ -112,9 +135,10 @@ async function startAdd(args, steps = [], extraEnv = {}) {
   };
 }
 
-async function openPage(browser, viewport, mobile) {
+async function openPage(browser, viewport, mobile, before) {
   const ctx = await browser.newContext({ viewport, isMobile: !!mobile, hasTouch: !!mobile });
   await ctx.addInitScript(() => { try { localStorage.setItem('tunlionLog', 'debug') } catch {} });
+  if (before) await before(ctx);
   const page = await ctx.newPage();
   lastPage = page;
   page.on('console', (m) => allLogs.push(`${Date.now()} ${m.type()} ${m.text()}`));
@@ -192,18 +216,97 @@ async function rawShellOpen(page) {
   const browser = await chromium.launch({ headless: true });
 
   // ---- D2: the flag form refuses what temporary access cannot carry.
-  {
+  if (want('D2')) {
     const r = spawnSync(BIN, ['--server', BASE, 'add', '--allow', 'transfer', '--expires', '10m'], { env: CLI_ENV, encoding: 'utf8', timeout: 30000 });
     const out = (r.stdout || '') + (r.stderr || '');
     record('D2 --allow transfer is refused as usage', r.status === 2 && /only `--allow shell`/.test(out), `exit ${r.status}: ${out.trim().slice(0, 200)}`);
   }
 
+  // ---- E1: the code is in before the signalling channel is.
+  if (want('E1')) {
+    const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
+    let configAt = 0;
+    const claims = [];
+    const { ctx, page } = await openPage(browser, { width: 1280, height: 800 }, false, (c) => c.route('**/api/config', async (route) => {
+      await sleep(4000);
+      if (!configAt) configAt = Date.now();
+      await route.continue();
+    }));
+    // Every pair-claim the page sends, on either socket.io transport.
+    page.on('websocket', (ws) => ws.on('framesent', (f) => { if (String(f.payload).includes('"pair-claim"')) claims.push(Date.now()); }));
+    page.on('request', (r) => { if (r.method() === 'POST' && (r.postData() || '').includes('"pair-claim"')) claims.push(Date.now()); });
+    const input = page.getByPlaceholder('WORDS-AND-NUMBER').first();
+    await input.waitFor({ timeout: 15000 });
+    await input.fill(host.code);
+    await page.getByTestId('code-connect').first().click();
+    const submitAt = Date.now();
+    // The box shows it is waiting for the server (the claim is queued).
+    const said = (await waitFor(async () => {
+      const t = await page.getByTestId('pair-state').first().innerText().catch(() => '');
+      return /Connecting/.test(t) ? t : null;
+    }, 3000, 50)) || await page.getByTestId('pair-state').first().innerText().catch(() => '');
+    const review = await waitFor(async () => (await phase(page)) === 'review', 60000);
+    const status = await page.getByTestId('pair-state').first().innerText().catch(() => '');
+    const error = await page.getByTestId('pair-error').first().innerText().catch(() => '');
+    await page.screenshot({ path: path.join(OUT, 'e1-early-code.png') });
+    record('E1 a code entered before signalling is ready reaches the review, claimed once',
+      !!review && configAt > submitAt && claims.length === 1 && claims[0] >= configAt && /Connecting/.test(said),
+      `submitted ${configAt ? configAt - submitAt : 'n/a'} ms before /api/config answered; review ${!!review}; claims sent ${claims.length}; box said ${JSON.stringify(said)}; now ${JSON.stringify(status || error)}; host claimed ${/Code claimed/.test(host.log())}`);
+    await ctx.close();
+    host.kill();
+    await host.done(15000);
+  }
+
+  // ---- E2: the first setup fails; Try again recovers with the same code.
+  if (want('E2')) {
+    const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
+    let configs = 0;
+    const claims = [];
+    const { ctx, page } = await openPage(browser, { width: 390, height: 844 }, true, (c) => c.route('**/api/config', async (route) => {
+      configs += 1;
+      // Only the first page-load fetch fails; every later one (the retry's
+      // setup, TURN refreshes) goes through.
+      if (configs === 1) { await sleep(3000); return route.abort('failed'); }
+      return route.continue();
+    }));
+    page.on('websocket', (ws) => ws.on('framesent', (f) => { if (String(f.payload).includes('"pair-claim"')) claims.push(Date.now()); }));
+    page.on('request', (r) => { if (r.method() === 'POST' && (r.postData() || '').includes('"pair-claim"')) claims.push(Date.now()); });
+    const input = page.getByPlaceholder('WORDS-AND-NUMBER').first();
+    await input.waitFor({ timeout: 15000 });
+    await input.fill(host.code);
+    await page.getByTestId('code-connect').first().click();
+    const err = (await waitFor(async () => {
+      const t = await page.getByTestId('pair-error').first().innerText().catch(() => '');
+      return /reach the server/i.test(t) ? t : null;
+    }, 15000, 100)) || '';
+    const claimsBefore = claims.length;
+    await page.screenshot({ path: path.join(OUT, 'e2-unreached.png') });
+    if (err) await page.getByRole('button', { name: 'Try again' }).first().click();
+    const review = err ? await waitFor(async () => (await phase(page)) === 'review', 60000) : null;
+    await page.screenshot({ path: path.join(OUT, 'e2-retried.png') });
+    record('E2 a failed setup says so; Try again recovers and the code is claimed once',
+      !!err && claimsBefore === 0 && !!review && claims.length === 1 && configs >= 2,
+      `error ${JSON.stringify(err)}; claims before retry ${claimsBefore}; review ${!!review}; claims ${claims.length}; config fetches ${configs}; host claimed ${/Code claimed/.test(host.log())}`);
+    await ctx.close();
+    host.kill();
+    await host.done(15000);
+  }
+
   // ---- A1: desktop, default box, the README line.
   let a1Raw = null;
-  {
+  if (want('A1')) {
     const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
+    // N1, the host's half, recorded before any guest connects: the review a
+    // non-root host printed above its code names its own account, never root.
+    const hostReview = host.log();
+    record('N1 host: a non-root host at a terminal never signs as root',
+      /Shell on this device, as your account/.test(hostReview) && !/as root/.test(hostReview),
+      `host review says root ${/as root/.test(hostReview)}; says your account ${/as your account/.test(hostReview)}`);
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     const review = await redeem(page, host.code);
+    record('N1 card: the guest of a non-root host is never told root',
+      /Shell on that device, as its owner's account/.test(review) && !/as root/.test(review),
+      `card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}`);
     // 10 minutes counted from the end of the 10-minute claim window.
     const reviewOk = /Shell on that device/.test(review) && /for (19|20) min more \(ends at /.test(review)
       && /claim by \d\d:\d\d .* access ends by \d\d:\d\d at the latest/.test(host.log());
@@ -221,7 +324,7 @@ async function rawShellOpen(page) {
   }
 
   // ---- A2: phone, "Remember a device", a labelled guest.
-  {
+  if (want('A2')) {
     const host = await startAdd(['guest', '--allow', 'shell', '--expires', '10m'], []);
     const { ctx, page } = await openPage(browser, { width: 390, height: 844 }, true);
     const review = await redeem(page, host.code, { remember: true });
@@ -237,7 +340,7 @@ async function rawShellOpen(page) {
   }
 
   // ---- A3: the time limit ends it on both sides.
-  {
+  if (want('A3')) {
     // A test-hooks build shortens the claim window (TUNLION_TEST_CLAIM_WINDOW_SECS)
     // so the limit, which counts from its end, is reached in this step.
     const host = await startAdd(['--allow', 'shell', '--expires', '1m'], [], { TUNLION_TEST_CLAIM_WINDOW_SECS: '20' });
@@ -259,7 +362,7 @@ async function rawShellOpen(page) {
   }
 
   // ---- D1: a code that shares only a port, made with the picker.
-  {
+  if (want('D1')) {
     const host = await startAdd([], [
       ['CONNECT', '3'],
       ['TEMPORARY ACCESS', '2'],
@@ -282,7 +385,7 @@ async function rawShellOpen(page) {
   }
 
   // ---- C1: a CLI guest redeems the same kind of code.
-  {
+  if (want('C1')) {
     const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
     const marker = path.join(PROOF, 'c1-cli-guest');
     const glog = path.join(W, 'add-join.log');
@@ -304,6 +407,64 @@ async function rawShellOpen(page) {
     await host.done(15000);
   }
 
+  // ---- R1 / R2: the host runs as root.
+  if (!want('R1') && !want('R2')) {
+    // not asked for
+  } else if (spawnSync('sudo', ['-n', 'true']).status !== 0) {
+    note('R1, R2 skipped: no passwordless sudo here')
+  } else {
+    const rhome = path.join(W, 'root-home');
+    fs.mkdirSync(rhome, { recursive: true });
+    const rootEnv = ['env', `HOME=${rhome}`, `TUNLION_CONFIG_DIR=${path.join(rhome, 'cfg')}`];
+    // R2: no terminal, as a service or script runs it. Refused before any
+    // code: exit 2, the reason, "Nothing was shared", no code-shaped token
+    // and no shell line in the output, and nothing written under its own
+    // fresh HOME and config dir (no offer, binding or key) except the
+    // config dir itself and the permissions-migration stamp every command
+    // writes at startup (platform::repair_sensitive_permissions).
+    {
+      const r2home = path.join(W, 'root-home-r2');
+      fs.mkdirSync(r2home, { recursive: true });
+      const r = spawnSync('sudo', ['-n', 'env', `HOME=${r2home}`, `TUNLION_CONFIG_DIR=${path.join(r2home, 'cfg')}`,
+        BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'],
+        { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'] });
+      const out = (r.stdout || '') + (r.stderr || '');
+      const codeShaped = out.match(/\b[a-z]+(?:-[a-z]+)+-[0-9]{3,5}\b/i);
+      const startup = new Set([path.join(r2home, 'cfg'), path.join(r2home, 'cfg', 'permissions-migration')]);
+      const written = spawnSync('sudo', ['-n', 'find', r2home, '-mindepth', '1'], { encoding: 'utf8' }).stdout.split('\n')
+        .filter((f) => f && !startup.has(f)).join('\n');
+      record('R2 root without a terminal: refused before any code, says why',
+        r.status === 2 && /root without a terminal/.test(out) && /Nothing was shared/.test(out)
+          && !codeShaped && !/Shell on this device/.test(out) && written === '',
+        `exit ${r.status}; code-shaped ${JSON.stringify(codeShaped && codeShaped[0])}; written ${JSON.stringify(written)}; said ${JSON.stringify(out.trim().slice(-300))}`);
+    }
+    // R1: at a terminal.
+    {
+      const rlog = path.join(W, 'add-root.log');
+      const rcode = path.join(W, 'code-root');
+      const r = spawn('sudo', ['-n', ...rootEnv, 'PTY_STEPS=[]',
+        PY, path.join(__dirname, 'ptydrive.py'), rlog, rcode, '--', BIN, '--server', BASE, 'add', '--allow', 'shell', '--expires', '10m'], { stdio: 'ignore' });
+      procs.push(r);
+      const code = await waitFor(() => readOr(rcode).trim(), 30000, 200);
+      const said = readOr(rlog).replace(/\r/g, '');
+      const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
+      let review = ''; let ran = false; let owner = null;
+      if (code) {
+        review = await redeem(page, code);
+        await accept(page, 'r1-root');
+        const shell = await runInShell(page, 'r1');
+        ran = shell.ran;
+        try { owner = fs.statSync(shell.marker).uid; } catch {}
+      }
+      record('R1 root at a terminal: both sides say "as root", the shell runs as root',
+        !!code && /Shell on this device, as root/.test(said) && /Shell on that device, as root/.test(review) && ran && owner === 0,
+        `code ${code}; host review ${/as root/.test(said)}; card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}; marker ${ran}; owner uid ${owner}`);
+      await ctx.close();
+      spawnSync('sudo', ['-n', 'kill', String(r.pid)]);
+    }
+  }
+
   await browser.close();
+  if (!results.length) record('arms', false, `no arm ran (TA_ONLY=${process.env.TA_ONLY || ''})`);
   finish(results.every((r) => r.pass) ? 0 : 1);
 })().catch((e) => fail(String(e && e.stack || e)));

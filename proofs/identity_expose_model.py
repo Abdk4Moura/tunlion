@@ -108,7 +108,7 @@ F_ = am.FOREVER
 ROOT = "pk1"                 # the genesis credential the join code names
 JOINER = "pop"               # B for an enrol
 PEER, ME = "pop", "ana"      # A and B for a pair: A's key was confirmed
-_MESH = (("genesis", ROOT, 2, "OWNER"), ("mesh", F_, ROOT))
+_MESH = (("genesis", ROOT, "passkey", None, "OWNER"), ("mesh", F_, ROOT))
 GOOD = {
     "enrol": _MESH + (("enrol", JOINER, F_, ROOT),),
     "pair": (("pair", PEER, ME, F_, None, PEER),),
@@ -116,12 +116,12 @@ GOOD = {
 BAD = {
     "enrol": {
         "unsigned": _MESH + (("enrol", JOINER, F_, "okT"),),
-        "cut-signer": _MESH + (("cred_add", "okmac", 1, ROOT), ("freeze", "mac", ROOT),
+        "cut-signer": _MESH + (("cred_add", "okmac", "device", "mac", ROOT), ("freeze", "mac", ROOT),
                                ("enrol", JOINER, F_, "okmac")),
         "other-subject": _MESH + (("enrol", "dovm", F_, ROOT),),
-        "other-mesh": (("genesis", "pk2", 2, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
+        "other-mesh": (("genesis", "pk2", "passkey", None, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
         "expired-enrol": _MESH + (("enrol", JOINER, 0, ROOT),),
-        "ended-mesh": (("genesis", ROOT, 2, "OWNER"), ("mesh", 0, ROOT), ("enrol", JOINER, F_, ROOT)),
+        "ended-mesh": (("genesis", ROOT, "passkey", None, "OWNER"), ("mesh", 0, ROOT), ("enrol", JOINER, F_, ROOT)),
         # a key join is membership, not an enrolment with owner proof
         "key-joined": _MESH + (("enrol", "dovm", F_, ROOT),
                                ("authkey", "kid1", ("ci",), None, F_, False, "pubk", ROOT),

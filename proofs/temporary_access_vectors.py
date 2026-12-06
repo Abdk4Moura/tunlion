@@ -62,7 +62,7 @@ def build():
     now = 1_790_000_000
     lifetime = {"ExpiresAt": now + 600}        # --expires 10m
     claim_expires_at = now + 600               # min(now + 600, the expiry)
-    spec = {"folders": [], "services": [], "shell": True, "device_network": False}
+    spec = {"folders": [], "services": [], "shell": True, "device_network": False, "shell_as_root": False}
     offer_id = "ab" * 32
     digest = sha(canon(["tunlion/temporary-offer/v1", offer_id, 1, list(host), spec, lifetime, claim_expires_at]))
     binding = {"offer_id": offer_id, "revision": 1, "offer_digest": list(digest), "host_peer": list(host)}

@@ -938,7 +938,24 @@ mod tests {
         assert_eq!(review.acceptance_message().unwrap(), hexv("acceptance"));
         assert_eq!(guest.sign(&hexv("acceptance")).as_ref(), hexv("acceptance_sig"));
         // The review is refused once the time limit has passed.
-        assert!(AuthenticatedReview::verify(&binding, snapshot, arr64("review_sig"), gp, now + 600).is_err());
+        assert!(AuthenticatedReview::verify(&binding, snapshot.clone(), arr64("review_sig"), gp, now + 600).is_err());
+        // Whether the shell is root's is signed: the same offer saying "as
+        // root" matches neither the code nor the host's signature.
+        let mut root = snapshot.clone();
+        root.spec.shell_as_root = true;
+        assert_eq!(AuthenticatedReview::verify(&binding, root.clone(), arr64("review_sig"), gp, now).err(), Some(AccessError::InvalidProof));
+        // A revision that adds root: the host signs it, and the guest's
+        // review shows it; the same signature over the revision without root
+        // (or root flipped on afterwards) is refused.
+        root.revision = 2;
+        let mut signed = b"tunlion/access-review/v1\0".to_vec();
+        signed.extend(serde_json::to_vec(&root).unwrap());
+        let root_sig: [u8; 64] = host.sign(&signed).as_ref().try_into().unwrap();
+        let mut stripped = root.clone();
+        stripped.spec.shell_as_root = false;
+        assert_eq!(review.review_revision(stripped, root_sig, now).err(), Some(AccessError::InvalidProof));
+        let revised = review.review_revision(root, root_sig, now).unwrap();
+        assert!(revised.snapshot().spec.shell_as_root, "a signed revision that adds root reaches the guest's review");
     }
 
     #[test]

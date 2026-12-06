@@ -1262,9 +1262,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
                 via: via.as_deref(), nearby,
             };
-            if let crate::add_for::AddPlan::Temporary(spec, lifetime) =
+            if let crate::add_for::AddPlan::Temporary(mut spec, lifetime) =
                 crate::add_for::add_plan(args, crate::identity::now_secs())?
             {
+                // Whose account the shell runs as is settled (or refused)
+                // before the review, so the review shows the signed answer.
+                crate::access_ui::settle_shell_account(&mut spec)?;
                 for line in crate::access_ui::flag_review(&spec, lifetime, who.as_deref())? {
                     crate::ui::say(&format!("  {line}"));
                 }
@@ -2113,6 +2116,29 @@ pub(crate) async fn async_main() -> Result<()> {
             doctor::doctor_cmd(&server, device, watch, repeat, json || ui_caps.json, relay, timeout)
                 .await
         }
+        Cmd::Grant { from, verb, on, until, auth } => {
+            crate::grant_cmd::grant_cmd(from, verb, on, until, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Grants => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Revoke { grant, auth } => {
+            crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Never { device, verb, off, auth } => {
+            crate::grant_cmd::never_cmd(device, verb, off, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Freeze { device, auth } => {
+            crate::freeze_cmd::freeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Enrol { device, until, auth } => {
+            crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Unfreeze { device, auth } => {
+            crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Remove { device, keep, auth } => {
+            crate::freeze_cmd::remove_cmd(device, keep, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::History { device } => crate::history_cmd::history_cmd(device, ui_caps.json || cli.json),
         Cmd::Mount {
             peer,
             remote,

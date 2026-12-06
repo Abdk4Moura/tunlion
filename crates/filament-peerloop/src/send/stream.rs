@@ -126,6 +126,11 @@ pub async fn stream_one(
                 if stall > 0 {
                     let units = (cur_n as u64).div_ceil(64 * 1024).max(1);
                     tokio::time::sleep(Duration::from_millis(stall.saturating_mul(units))).await;
+                    // Replaced while the test hook slept: still no frame
+                    // after the one in progress.
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Ok(());
+                    }
                 }
                 let next_want = std::cmp::min(chunk as u64, end - (pos + cur_n as u64)) as usize;
                 let next_read = if next_want > 0 {
@@ -374,12 +379,9 @@ mod tests {
         })
     }
 
-    /// A replaced stream stops sending, and stops between frames: the write it
-    /// was in finishes (an SCTP write cancelled while it waits for queue space
-    /// leaves a sequence-number gap on the channel), and it sends no file-end.
-    #[tokio::test]
-    async fn a_replaced_stream_stops_between_frames() {
-        let path = std::env::temp_dir().join(format!("tunlion-stream-replace-{}.bin", std::process::id()));
+    /// One 1 MiB transfer `t1` backed by a temp file named after `tag`.
+    fn one_transfer(tag: &str) -> (Arc<tokio::sync::Mutex<Vec<Outgoing>>>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("tunlion-stream-{tag}-{}.bin", std::process::id()));
         std::fs::write(&path, vec![7u8; 1024 * 1024]).unwrap();
         let outgoing = Arc::new(tokio::sync::Mutex::new(vec![Outgoing {
             id: "t1".into(),
@@ -398,6 +400,15 @@ mod tests {
             stream_started: None,
             stream_bytes: 0,
         }]));
+        (outgoing, path)
+    }
+
+    /// A replaced stream stops sending, and stops between frames: the write it
+    /// was in finishes (an SCTP write cancelled while it waits for queue space
+    /// leaves a sequence-number gap on the channel), and it sends no file-end.
+    #[tokio::test]
+    async fn a_replaced_stream_stops_between_frames() {
+        let (outgoing, path) = one_transfer("replace");
         let old = Arc::new(Counting::default());
         let new = Arc::new(Counting::default());
         let mut tasks = StreamTasks::default();
@@ -428,6 +439,26 @@ mod tests {
         assert_eq!(old.ends.load(Ordering::SeqCst), 0, "the replaced stream sent a file-end");
         assert!(new.frames.load(Ordering::SeqCst) > 0, "the new stream is sending");
         drop(tasks);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Leaving the send stops every range task with it: `stream_one` owns
+    /// them (a JoinSet), so aborting the stream on drop reaches them too. A
+    /// detached range task would keep writing after the send is over.
+    #[tokio::test]
+    async fn dropping_the_tasks_stops_every_range_task() {
+        let (outgoing, path) = one_transfer("drop");
+        let t = Arc::new(Counting::default());
+        let mut tasks = StreamTasks::default();
+        tasks.start("t1".into(), |stop| spawn_stream(&outgoing, &t, 0, stop));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(t.frames.load(Ordering::SeqCst) > 0, "the stream was sending");
+
+        drop(tasks);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let at_drop = t.started.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(t.started.load(Ordering::SeqCst), at_drop, "a range task outlived its send");
         let _ = std::fs::remove_file(path);
     }
 }
