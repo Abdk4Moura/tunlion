@@ -2793,6 +2793,41 @@ def fixture_rows():
                             ("exception", "pop", "x1", "shell", None, "pk1")]
             row("allowance-subject-enrolment-ended", ended, loc10, 10, ("pop", "x1", "shell", None),
                 expect=(False, "NO-GRANT"))
+        # KEYDECL and OWNERDEV cases carried over from #1047, under the rank-3
+        # tiers: the phrase's declarations decide; a key's own count only where
+        # a live admitter agrees; a foreign declaration decides nothing.
+        q = ("pop", "x1", "files", None)
+        add = ("cred_add", "okZ", 1, "x1", "okphone")
+        own = ("cred_add", "okZ", 1, "x1", "okZ")
+        ez = ("enrol", "x1", FOREVER, "okZ")
+        row("keydecl-foreign-only", objs + [add, ez], local, 5, q, expect=(False, "NOCHAIN"))
+        row("keydecl-self-declared", objs + [add, own, ez], local, 5, q, expect=(True, "GRANT"))
+        row("keydecl-self-disagrees", objs + [add, own, ("cred_add", "okZ", 1, "pop", "okZ"), ez], local, 5, q)
+        row("keydecl-rekind-foreign", objs + [("cred_add", g, 1, "mac", "okphone"), ("enrol", "x1", FOREVER, g)],
+            local, 5, q, expect=(True, "GRANT"))
+        shell_pop = ("grant", ("dev", "dovm"), "shell", ("dev", "pop"), FOREVER, "pop")
+        row("ownerdev-foreign-redeclare", objs + [("cred_add", "okphone", 1, "pop", "okZ"), add, own, shell_pop],
+            local, 5, ("pop", "dovm", "shell", None), expect=(True, "GRANT"))
+        shell_x1 = ("grant", ("dev", "dovm"), "shell", ("dev", "x1"), FOREVER, "x1")
+        row("ownerdev-self-declared", objs + [add, own, ("enrol", "x1", FOREVER, g), shell_x1],
+            local, 5, ("x1", "dovm", "shell", None), expect=(False, "OWNERSHELL"))
+        row("ownerdev-foreign-only", objs + [add, ("enrol", "x1", FOREVER, g), shell_x1],
+            local, 5, ("x1", "dovm", "shell", None), expect=(True, "GRANT"))
+        if variant in ("devices", "both"):
+            ex1 = ("enrol", "x1", FOREVER, "okmac")
+            redecl = ("cred_add", "okmac", 1, "pop", "okmac")
+            row("keydecl-self-redeclare", objs + [redecl, ("freeze", "mac", g), ex1], local, 5, q,
+                expect=(False, "NOCHAIN"))
+            row("keydecl-self-redeclare-live", objs + [redecl, ex1], local, 5, q, expect=(True, "GRANT"))
+            row("keydecl-rekind", objs + [("cred_add", "okmac", 2, g), ex1], local, 5, q, expect=(False, "NOCHAIN"))
+        if passkeys:
+            # a passkey's re-declaration of another rank-2 key, or of itself,
+            # decides nothing: the phrase's declaration does
+            e1 = ("enrol", "x1", FOREVER, "pk1")
+            row("keydecl-rank2-redeclare", objs + [("cred_add", "pk1", 1, "mac", "pk2"), e1], local, 5, q,
+                expect=(True, "GRANT"))
+            row("keydecl-rank2-self-redeclare", objs + [("cred_add", "pk1", 1, "mac", "pk1"), e1], local, 5, q,
+                expect=(True, "GRANT"))
         if variant == "primary":
             # a rank-1 freeze of the primary suspends its rank-2 key; the
             # primary key's rank-2 counter-freeze of the phone ends it
