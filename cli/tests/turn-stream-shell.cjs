@@ -1,10 +1,9 @@
-// turn-stream-gates.sh helper (C10): a real headless Chromium pairs with a CLI
-// by code ("Remember a device"), opens a web shell on it once the CLI has
-// granted the shell, and keeps that shell working across forced ICE restarts.
+// turn-stream-gates.sh helper (C10/C11): the README demo. A CLI runs
+// `tunlion add --allow shell --expires 10m`; a real headless Chromium enters
+// the code, accepts the shared scope, opens the live shell, and keeps that
+// shell working across forced ICE restarts.
 //   node turn-stream-shell.cjs <app-url> <dir> <desktop|phone>
-// <dir> is the rendezvous with the gate: the gate writes <dir>/code; this
-// writes <dir>/paired once the pairing is remembered, then waits for the
-// shell. Prints one line: RESULT shell=<ok|fail> restarts=<n> survived=<n>
+// <dir> is the rendezvous with the gate: the gate writes <dir>/code. Prints one line: RESULT shell=<ok|fail> restarts=<n> survived=<n>
 // same_session=<bool> relay_badge=<bool>
 //
 // After the shell answers, it sets a variable in the shell, restarts ICE on
@@ -57,23 +56,17 @@ const waitFile = async (f, ms) => {
   page.getByTestId('route-relay').first().waitFor({ timeout: 600000 })
     .then(() => { relayBadge = true; console.log('[pw] relay badge visible'); }).catch(() => {});
 
-  // Pair by code, as a remembered device.
+  // The README steps: enter the code, accept the shared scope, open the shell.
   const code = await waitFile(path.join(dir, 'code'), 90000);
-  await page.getByRole('radio', { name: /remember a device/i }).click();
   await page.getByPlaceholder('WORDS-AND-NUMBER').first().fill(code);
   await page.getByTestId('code-connect').click();
   console.log('[pw] code submitted');
-  const remember = page.getByRole('button', { name: /^remember$/i }).first();
-  await remember.waitFor({ timeout: 60000 });
-  await remember.click();
-  await page.waitForFunction(() => /welcome back/i.test(document.body.innerText), null, { timeout: 30000 });
-  fs.writeFileSync(path.join(dir, 'paired'), '1');
-  console.log('[pw] paired and remembered');
-
-  // The gate grants the shell and starts `tunlion up`; the shell control
-  // appears once the device's link is up and it advertises a terminal.
-  const shellBtn = page.getByRole('button', { name: /open a shell on/i }).first();
-  await shellBtn.waitFor({ timeout: 120000 });
+  const accept = page.getByTestId('temporary-accept').first();
+  await accept.waitFor({ timeout: 90000 });
+  console.log('[pw] scope offered:', (await page.getByTestId('temporary-access-scope').first().innerText().catch(() => '')).replace(/\n/g, ' | '));
+  await accept.click();
+  const shellBtn = page.getByTestId('temporary-open-shell').first();
+  await shellBtn.waitFor({ timeout: 90000 });
   await shellBtn.click();
   console.log('[pw] shell opened');
   const rows = page.locator('.xterm-rows').first();

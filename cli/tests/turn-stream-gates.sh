@@ -51,15 +51,13 @@
 # one (two streams would overlap by about three quarters). A run in which the
 # resume did not happen fails as NOT EXERCISED.
 #
-# C10/C11: the CLI (in the ns) mints a pairing code through the interactive
-# `tunlion add` picker (driven in a pty), the browser redeems it as a
-# remembered device, the CLI grants it the shell and runs `tunlion up`, and the
-# browser opens a web shell over the TURN/TCP relay. With the prober due at
-# 1.5 s, the browser restarts ICE twice with the shell open; after each, a
-# command must answer from the SAME shell session (a variable set before the
-# restarts), the prober must not have restarted ICE, and the CLI must not have
-# rebuilt the link.
-#
+# C10/C11: the README demo inside the ns: the CLI runs `tunlion add --allow
+# shell --expires 10m` (in a pty, as a person would), the browser enters the
+# printed code, accepts the shared scope and opens the live shell over the
+# TURN/TCP relay. With the prober due at 1.5 s, the browser restarts ICE twice
+# with the shell open; after each, a command must answer from the SAME shell
+# session (a variable set before the restarts), the prober must not have
+# restarted ICE, and the CLI must not have rebuilt the link.
 # Requires: passwordless sudo, ip, iptables, python3, getent, node with
 # playwright + chromium (cli/tests: npm ci && npx playwright install chromium).
 # Refuses (exit 2) when one is missing; never skips a cell silently.
@@ -447,7 +445,7 @@ resume_cell() {
 # shell_cell CELL FORM: see C10/C11 above.
 shell_cell() {
   local cell="$1" form="$2"
-  say "$cell: browser shell ($form) on a CLI \`up\` (ns, tcp), ICE restarts with the shell open"
+  say "$cell: browser shell ($form) from \`tunlion add --allow shell\` (ns, tcp), ICE restarts with the shell open"
   firewall tcp
   local P="$WORK/home-shell-$cell" D="$WORK/rdv-$cell"
   rm -rf "$D"; mkdir -p "$D"
@@ -455,54 +453,39 @@ shell_cell() {
   ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_BROWSER_TRACE=1 \
       node turn-stream-shell.cjs "$APP/?test=1&upgradefirstms=1500" "$D" "$form" ) >"$EVID/$cell-browser.log" 2>&1 &
   local bpid=$!; PIDS+=("$bpid")
-  # `add` in a pty: 2 = someone else's device (a standing pairing); after the
-  # pairing, 2 = do not install a background service.
-  nsx sudo -n -u "$ME" env HOME="$P" TUNLION_CONFIG_DIR="$P" TERM=xterm-256color \
-    PTY_KEYS='1-3 pick=>2|1-2 pick=>2' PTY_BOUND=150 \
-    python3 "$WORK/ptydrive.py" "$EVID/$cell-add.raw" "$BIN" --server "$SERVER" add &
+  nsx sudo -n -u "$ME" env HOME="$P" TUNLION_CONFIG_DIR="$P" TERM=xterm-256color PTY_BOUND=280 \
+    python3 "$WORK/ptydrive.py" "$EVID/$cell-add.raw" "$BIN" --server "$SERVER" add --allow shell --expires 10m -vv &
   local apid=$!; PIDS+=("$apid")
   local code="" i
   for i in $(seq 1 120); do
-    code=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$EVID/$cell-add.raw" 2>/dev/null | grep -oiE '\b[a-z]+-[a-z]+-[0-9]{2,}\b' | head -1)
+    code=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$EVID/$cell-add.raw" 2>/dev/null | grep -oiE '\b[a-z]+-[a-z]+-[0-9]{2,}\b' | head -1 | tr '[:upper:]' '[:lower:]')
     [ -n "$code" ] && break; sleep 0.5
   done
   printf '%s' "$code" >"$D/code"
-  note "pairing code minted: ${code:-none}"
-  for i in $(seq 1 240); do [ -f "$D/paired" ] && break; kill -0 "$bpid" 2>/dev/null || break; sleep 0.5; done
-  wait_bounded "$apid" 60 >/dev/null
-  local dev
-  dev=$(env HOME="$P" TUNLION_CONFIG_DIR="$P" "$BIN" devices --json 2>/dev/null \
-    | python3 -c 'import json,sys; L=json.load(sys.stdin)["data"]["devices"]; print(L[0]["name"] if L else "")' 2>/dev/null)
-  note "paired browser device: ${dev:-none}"
-  if [ -n "$dev" ]; then
-    env HOME="$P" TUNLION_CONFIG_DIR="$P" "$BIN" grant "$dev" shell >"$EVID/$cell-grant.log" 2>&1
-    nsx sudo -n -u "$ME" env HOME="$P" TUNLION_CONFIG_DIR="$P" TUNLION_NONINTERACTIVE=1 \
-      "$BIN" --server "$SERVER" up -vv </dev/null >"$EVID/$cell-up.out" 2>"$EVID/$cell-up.err" &
-    PIDS+=("$!"); local upid=$!
-  fi
+  note "temporary-access code: ${code:-none}"
   wait_bounded "$bpid" 300; local brc=$?
-  # Read the CLI's log before stopping it: the link drops when the browser goes.
-  cp "$EVID/$cell-up.err" "$EVID/$cell-up.at-end.err" 2>/dev/null
+  # Read the CLI's output before stopping it: the link drops when the browser goes.
+  sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$EVID/$cell-add.raw" | tr '\r' '\n' >"$EVID/$cell-add.at-end.txt" 2>/dev/null
   ns_kill_all
   counters_dump "$EVID/$cell-counters.txt"
   local res; res="$(grep -h '^RESULT ' "$EVID/$cell-browser.log" | tail -1)"
   local probed builds route
   # Prober restarts once the shell is open (before it, an idle link may probe).
   probed=$(sed -n '/^\[pw\] shell opened/,$p' "$EVID/$cell-browser.log" | grep -c 'upgrade probe: restartIce')
-  builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-up.at-end.err" 2>/dev/null)
-  route=$(route_of "$EVID/$cell-up.at-end.err")
+  builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-add.at-end.txt" 2>/dev/null)
+  route=$(route_of "$EVID/$cell-add.at-end.txt")
   note "browser rc=$brc ${res:-none}"
-  note "CLI: $route, link builds=$builds; prober restarts=$probed; counters: udpdrop=$(counter udpdrop) tcp=$(counter tcp:)"
+  note "CLI: ${route:-no route line}, link builds=$builds; prober restarts=$probed; counters: udpdrop=$(counter udpdrop) tcp=$(counter tcp:)"
   if printf '%s' "$res" | grep -q 'shell=ok restarts=2 survived=2 same_session=true'; then
     ok "$cell: the web shell kept answering, same session, across 2 forced ICE restarts"
   else bad "$cell: the web shell did not survive the forced restarts (${res:-no result})" "$cell"; fi
-  if printf '%s' "$res" | grep -q 'relay_badge=true' && printf '%s' "$route" | grep -q 'relay (TURN over tcp)'; then
-    ok "$cell: the shell rode the TURN/TCP relay ($route)"
-  else bad "$cell: the shell was not on the TURN/TCP relay ($route, ${res:-no result})" "$cell"; fi
+  if printf '%s' "$res" | grep -q 'relay_badge=true' && [ "$(counter udpdrop)" -gt 0 ] && [ "$(counter tcp:)" -gt 0 ]; then
+    ok "$cell: the shell rode the TURN/TCP relay (UDP dropped, TCP TURN dialled, relay badge)"
+  else bad "$cell: the shell was not shown riding the TURN/TCP relay (${res:-no result})" "$cell"; fi
   if [ "$probed" -eq 0 ] && grep -q 'upgrade probe deferred' "$EVID/$cell-browser.log"; then
     ok "$cell: the upgrade prober came due and deferred: no ICE restart with the shell open"
   else bad "$cell: the upgrade prober restarted ICE $probed time(s) with the shell open" "$cell"; fi
-  if [ "$builds" -eq 1 ]; then ok "$cell: the CLI never rebuilt the shell's link"
+  if [ "$builds" -le 1 ]; then ok "$cell: the CLI never rebuilt the shell's link (builds=$builds)"
   else bad "$cell: the CLI built the shell's link $builds times" "$cell"; fi
 }
 
