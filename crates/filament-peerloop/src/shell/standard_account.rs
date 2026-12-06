@@ -32,6 +32,8 @@ impl StandardLocalAccount {
         if current!=self.0{return Err(ShellAccountError::IdentityChanged);}Ok(())
     }
     pub fn context(&self)->&ExecUserContext{&self.0}
+    /// Whether this account was resolved allowing root (`resolve_allowing_root`).
+    pub fn allows_root(&self)->bool{self.1}
 }
 
 pub struct StandardLocalExecProcess { inner:Arc<dyn ExecProcess>,account:ExecUserContext }

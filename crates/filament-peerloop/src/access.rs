@@ -686,6 +686,16 @@ impl AgreementEngine {
         Ok((cancel, a.snapshot.lifetime))
     }
 
+    /// The account an agreement's PTY runs as: root only when `revision`, the
+    /// accepted one in force, says so on a host that opted in; otherwise the
+    /// process's own non-root account (`resolve` refuses root).
+    #[cfg(all(unix, feature = "dispatch"))]
+    fn pty_account(&self, id: &str, revision: u64)
+        -> Result<crate::shell::standard_account::StandardLocalAccount, crate::shell::standard_account::ShellAccountError> {
+        use crate::shell::standard_account::StandardLocalAccount;
+        if self.root_terminal_for(id, revision) { StandardLocalAccount::resolve_allowing_root() } else { StandardLocalAccount::resolve() }
+    }
+
     /// Whether `revision`, still the accepted one in force, says its shell is
     /// root's (and this host opted in): only then is a root account served.
     fn root_terminal_for(&self, id: &str, revision: u64) -> bool {
@@ -837,7 +847,7 @@ impl AgreementEngine {
         #[cfg(unix)]
         {
             use crate::recv::servers::shell::attach_pty;
-            use crate::shell::standard_account::{ShellAccountError, StandardLocalAccount};
+            use crate::shell::standard_account::ShellAccountError;
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
             if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now = host.now_secs();
@@ -846,11 +856,7 @@ impl AgreementEngine {
             struct Finish(Cancellation);
             impl Drop for Finish { fn drop(&mut self) { self.0.cancel(); } }
             let _finish = Finish(cancel.clone());
-            let account = if self.root_terminal_for(id, revision) {
-                StandardLocalAccount::resolve_allowing_root()
-            } else {
-                StandardLocalAccount::resolve()
-            }.map_err(|error| match error {
+            let account = self.pty_account(id, revision).map_err(|error| match error {
                 ShellAccountError::Unsupported => AccessError::Unsupported,
                 ShellAccountError::IdentityChanged => AccessError::Ended,
                 ShellAccountError::PrivilegedService | ShellAccountError::Unavailable
@@ -1418,6 +1424,32 @@ mod tests {
         assert_eq!(back.accepted_revision, Some(3));
         assert!(!e.root_terminal_for(&s.id, 3) && !e.root_terminal_for(&s.id, 2));
         assert!(root_shell.is_cancelled(), "the root shell does not outlive root being dropped");
+    }
+
+    #[cfg(all(unix, feature = "dispatch"))]
+    #[test]
+    fn the_pty_account_allows_root_only_for_a_root_agreement_on_an_opted_in_host() {
+        let k = key(); let p = peer(&k);
+        let mut root = spec(); root.shell_as_root = true;
+        let is_root = unsafe { libc::getuid() == 0 && libc::geteuid() == 0 };
+        // A plain agreement, opted-in host or not: the non-root account, so a
+        // root process is refused rather than served root.
+        for opted_in in [false, true] {
+            let e = engine(); if opted_in { e.allow_root_terminal(); }
+            let s = offer(&e, p); accept(&e, &s, &k, 10);
+            match e.pty_account(&s.id, 1) {
+                Ok(account) => assert!(!is_root && !account.allows_root(), "a plain agreement never resolves root (opted in {opted_in})"),
+                Err(error) => assert!(is_root && error == crate::shell::standard_account::ShellAccountError::PrivilegedService, "{error:?}"),
+            }
+        }
+        // A root agreement, accepted, on an opted-in host: root is allowed.
+        let e = engine(); e.allow_root_terminal();
+        let s = e.offer(p, "guest", root, Lifetime::UntilEnded, 20, 10).unwrap();
+        accept(&e, &s, &k, 10);
+        let account = e.pty_account(&s.id, 1).unwrap();
+        assert!(account.allows_root(), "the accepted root agreement resolves allowing root");
+        // A stale revision of it does not.
+        if let Ok(account) = e.pty_account(&s.id, 2) { assert!(!account.allows_root()); }
     }
 
     #[cfg(all(unix, feature = "exec-server"))]
