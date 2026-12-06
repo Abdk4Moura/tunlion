@@ -195,15 +195,15 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
 }
 
 /// The human `devices` block for members through an auth key, or `None`
-/// when there are none. Temporary ones are counted, not listed, unless the
-/// run is verbose (`-v`).
+/// when there are none. Temporary ones are counted, not listed; `devices
+/// --json` lists each one.
 pub(crate) fn key_members_block(warm: Option<&Value>) -> Option<String> {
     let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let rows = key_member_rows(&records, warm);
-    (!rows.is_empty()).then(|| key_members_text(&rows, ui::enabled(ui::Level::Debug)))
+    (!rows.is_empty()).then(|| key_members_text(&rows))
 }
 
 fn key_member_groups(r: &Value) -> Vec<&str> {
@@ -212,26 +212,25 @@ fn key_member_groups(r: &Value) -> Vec<&str> {
 
 /// The text of that block, from the `--json` rows. Temporary members (CI
 /// runners, which come and go by the dozen under one key) are one line per
-/// group, "6 runners (temporary, group ci), 2 online", unless `each`, which
-/// lists every one as a standing member is listed. Pure.
-pub(crate) fn key_members_text(rows: &[Value], each: bool) -> String {
+/// group, "6 runners (temporary, group ci), 2 online"; `devices --json`
+/// lists each one (a `-v` view would mix debug logging into the list). Pure.
+pub(crate) fn key_members_text(rows: &[Value]) -> String {
     let mut out = vec!["  KEY-JOINED  /  members through an auth key".to_string()];
     let mut temporary: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
     for r in rows {
         let groups = key_member_groups(r);
-        if r["ephemeral"].as_bool() == Some(true) && !each {
+        if r["ephemeral"].as_bool() == Some(true) {
             let e = temporary.entry(groups.join(",")).or_default();
             e.0 += 1;
             e.1 += usize::from(r["status"].as_str() == Some("online"));
             continue;
         }
         out.push(format!(
-            "     {}  {}  groups: {}  key {}{}",
+            "     {}  {}  groups: {}  key {}",
             r["name"].as_str().unwrap_or(""),
             r["status"].as_str().unwrap_or(""),
             groups.join(","),
             r["membership"]["keyId"].as_str().unwrap_or(""),
-            if r["ephemeral"].as_bool() == Some(true) { "  ephemeral" } else { "" },
         ));
     }
     for (groups, (n, online)) in &temporary {
@@ -244,7 +243,7 @@ pub(crate) fn key_members_text(rows: &[Value], each: bool) -> String {
         out.push(format!("     {n} {what} (temporary{group}), {online} online"));
     }
     if !temporary.is_empty() {
-        out.push(ui::paint(ui::Tone::Dim, "     each one: tunlion devices -v"));
+        out.push(ui::paint(ui::Tone::Dim, "     each one: tunlion devices --json"));
     }
     out.join("\n")
 }
@@ -363,7 +362,7 @@ mod split_by_ping_tests {
     }
 
     /// Temporary key members are counted per group, not listed one by one:
-    /// the owner's list held a line per CI runner. `-v` lists each.
+    /// the owner's list held a line per CI runner. `--json` lists each.
     #[test]
     fn temporary_key_members_are_one_line_per_group() {
         let member = |b: u8, groups: &[&str], ephemeral: bool| filament_peerloop::authkey_access::KeyMember {
@@ -377,14 +376,13 @@ mod split_by_ping_tests {
             .map(|b| key_member_row(&member(b, &["ci"], true), &format!("runner{b}"), Some(b <= 2), None))
             .collect();
         rows.push(key_member_row(&member(9, &["lab"], false), "lab-box", Some(true), None));
-        let s = ui::strip_ansi(&key_members_text(&rows, false));
+        let s = ui::strip_ansi(&key_members_text(&rows));
         assert!(s.contains("6 runners (temporary, group ci), 2 online"), "{s}");
         assert!(!s.contains("runner1"), "no per-runner line: {s}");
         assert!(s.contains("lab-box"), "a standing member keeps its line: {s}");
-        assert!(s.contains("tunlion devices -v"), "{s}");
-        let each = ui::strip_ansi(&key_members_text(&rows, true));
-        assert!((1..=6).all(|b| each.contains(&format!("runner{b}"))), "{each}");
-        assert!(!each.contains("6 runners"), "{each}");
+        assert!(s.contains("tunlion devices --json"), "{s}");
+        // The JSON rows still carry every runner, one row each.
+        assert_eq!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).count(), 6);
     }
 
     fn warm(names: &[&str]) -> Value {
