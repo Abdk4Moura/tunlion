@@ -486,7 +486,8 @@ hash or arrival order decides. So a key re-declared by itself (a thief with the
 Mac re-declaring the Mac's key as held elsewhere) cannot escape the phrase's
 freeze of the Mac, another key cannot re-declare a key the phrase declared,
 and a cut key's declarations neither raise a rank nor make a device an owner
-device (KEYDECL).
+device (KEYDECL). A key that only other keys declared does not count until it
+declares itself (signs its own cred_add, which every enrolment does).
 
 An allowance (the Exception object) opens what it names to one member of the
 mesh enrolled with owner proof, has an optional end, and ends on revoke, on a
