@@ -28,6 +28,9 @@
 
 const enc = new TextEncoder()
 export const PURPOSE = 'temporary-access-v1'
+/// Clock difference allowed between host and guest when naming why access
+/// ended at its limit (wording only: the host enforces the limit).
+export const LIMIT_SKEW_SECS = 5
 
 export const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('')
 export const unhex = (s) => {
@@ -331,6 +334,13 @@ export class TemporaryGuest {
     this.end('you ended it')
   }
 
+  /// Whether the time limit has been reached, allowing the two devices'
+  /// clocks LIMIT_SKEW_SECS of difference (the host ends it on its clock).
+  limitReached() {
+    const l = this.snapshot?.lifetime
+    return !!l && l !== 'UntilEnded' && this.now() + LIMIT_SKEW_SECS >= l.ExpiresAt
+  }
+
   /// The time limit passed: stop here even before the host's frame arrives.
   tick() {
     if (this.phase !== 'ended' && this.snapshot && expired(this.snapshot.lifetime, this.now())) this.end('the time limit was reached')
@@ -425,7 +435,10 @@ export class TemporaryGuest {
       case 'access-end':
         if (msg.id !== this.binding.offer_id) throw new Error('wrong agreement')
         this.send({ type: 'access-ended', v: 1, id: this.binding.offer_id })
-        this.end('the other device ended it')
+        // At the time limit the host ends it too, and its End can arrive
+        // before this page's own once-a-second check: that is still the
+        // time limit, not the other device choosing to end it.
+        this.end(this.limitReached() ? 'the time limit was reached' : 'the other device ended it')
         return
       case 'access-ended':
       case 'access-end-confirmed':

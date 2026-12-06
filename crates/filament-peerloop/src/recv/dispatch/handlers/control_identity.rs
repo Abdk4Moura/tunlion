@@ -162,6 +162,16 @@ impl RecvLoop<'_> {
         // marked proven, and a held ChannelReady released, only
         // when the write is done (the store-lane stretch).
         // A link-bound (0x03) proof signs this link's DTLS fingerprints.
+        // Another version's proof: no proof of ours can come from it. A
+        // one-shot receive ends with this as a refusal (prelude).
+        if let Some(why) = crate::recv::identity::proof_version_mismatch(&v) {
+            if identity_nonces.contains_key(&pid) && !conn.version_refusals.iter().any(|(p, _, _)| *p == pid) {
+                let shown = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_else(|| pid.clone());
+                log.say(&format!("  {shown}: {why}"));
+                conn.version_refusals.push((pid.clone(), shown, why));
+            }
+            return Ok(Step::Proceed);
+        }
         let fps = conn.proof_fps(&pid).await;
         let link_fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
         if let Some(cert) =

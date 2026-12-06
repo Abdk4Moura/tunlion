@@ -137,6 +137,22 @@ const offer = { type: 'access-offer', v: 1, snapshot: v.snapshot, signature: v.r
   eq(b.g.view().phase, 'ended', 'declined')
 }
 
+{ // At the limit the host's End can arrive before our own tick: the reason
+  // is still the time limit. Well before it, it is the other device.
+  const early = guestRig()
+  await early.g.onControl(hostProof); await early.g.onControl(offer); await early.g.accept()
+  await early.g.onControl({ type: 'access-active', v: 1, id: v.binding.offer_id, revision: 1 })
+  early.at(v.now + 100)
+  await early.g.onControl({ type: 'access-end', v: 1, id: v.binding.offer_id })
+  eq(early.g.view().reason, 'the other device ended it', 'an End well before the limit')
+  const atLimit = guestRig()
+  await atLimit.g.onControl(hostProof); await atLimit.g.onControl(offer); await atLimit.g.accept()
+  await atLimit.g.onControl({ type: 'access-active', v: 1, id: v.binding.offer_id, revision: 1 })
+  atLimit.at(v.now + 599) // the host's clock (or tick) is a moment ahead of ours
+  await atLimit.g.onControl({ type: 'access-end', v: 1, id: v.binding.offer_id })
+  eq(atLimit.g.view().reason, 'the time limit was reached', 'the host ending at the limit first')
+}
+
 { // Leaving: our End, the host's receipt, our confirmation.
   const { g, sent } = guestRig()
   await g.onControl(hostProof)

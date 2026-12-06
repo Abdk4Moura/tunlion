@@ -927,6 +927,11 @@ pub struct Conn {
     /// their device, as (pid, display name). A one-shot receive reads them as
     /// refusals: its sender is gone and was told why, so nothing will come.
     pub cut_senders: Vec<(String, String)>,
+    /// Links whose identity proof is of another tunlion version, as (pid,
+    /// the line saying which side to update). A one-shot receive ends with
+    /// it as a refusal instead of waiting for a proof that cannot come.
+    /// (pid, the name the link is shown under, the line).
+    pub version_refusals: Vec<(String, String, &'static str)>,
     /// rung-1 (TUNLION_DIRECT): in-flight direct-QUIC attempts, keyed by peer
     /// sid. While an attempt is pending we do NOT establish WebRTC for that peer
     /// (sequential, per the design review, avoids two transports racing to
@@ -1332,6 +1337,7 @@ impl Conn {
             sources: SourceRouting::default(),
             recv_done: false,
             cut_senders: Vec::new(),
+            version_refusals: Vec::new(),
             direct_pending: SimHashMap::default(),
             direct: DirectRaceState::default(),
             lan: None,
