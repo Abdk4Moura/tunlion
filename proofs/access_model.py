@@ -114,6 +114,7 @@ import json
 import os
 import random
 import sys
+import time
 
 FOREVER = 10**6
 WINDOW = 24              # hours without hearing from the mesh before outsiders pause
@@ -274,23 +275,27 @@ class Engine:
             r2 = {c for c in r2 if RANK[self._last_kind(c)] == 2 or c not in self.decl}
         removed = {o[1] for o in self.of("cred_rm") if o[1] in r2 and o[-1] != o[1]
                    and (o[-1] in r2 or (MUTANT == "rank-uncapped" and o[-1] in HELD_ON))}
-        # KEYDECL at rank 2: a rank-2 key's live declarations by the highest
-        # authority (genesis, a rank-2 key not removed) must agree in kind and
-        # holder; a disagreement retires it like a removal (so the phrase and
-        # last-credential rules below still hold). Lower-rank declarations of a
-        # rank-2 key count for nothing.
-        # A key's own declarations do not count here: a rank-2 key cannot
-        # remove itself, so it cannot retire itself either. Retiring P then
-        # needs another live rank-2 key, which could remove P anyway.
-        auth = (r2 - removed) | {"OWNER"}
+        # KEYDECL at rank 2: a rank-2 key's declarations by another rank-2 key
+        # that is not removed must agree in kind and holder with each other
+        # and with its genesis; a disagreement retires it like a removal (so
+        # the phrase and last-credential rules below still hold). Its own
+        # declarations, a second genesis of its own, and lower-rank
+        # declarations count for nothing here: retiring P takes another live
+        # rank-2 key, which could remove P anyway.
+        auth = r2 - removed
         poisoned = set()
         for c in r2:
-            tier1 = {(k, h) for k, h, sg, _ in self.decl.get(c, ()) if sg in auth and (sg != c or MUTANT == "rank2-self-retire")}
+            ds = self.decl.get(c, ())
+            other = {(k, h) for k, h, sg, _ in ds if sg in auth and (sg != c or MUTANT == "rank2-self-retire")}
             if MUTANT == "foreign-redeclare-poisons":
-                tier1 = {(k, h) for k, h, sg, _ in self.decl.get(c, ()) if sg in auth or sg in self.decl}
-            if len(tier1) > 1:
+                other = {(k, h) for k, h, sg, _ in ds if sg != "OWNER" and (sg in auth or sg in self.decl)}
+            gen = {(k, h) for k, h, sg, _ in ds if sg == "OWNER"}
+            if other and len(other | gen) > 1:
                 poisoned.add(c)
-        self.phrases = {c for c in r2 if any(k == "phrase" and sg in auth and sg != c
+        # The phrase is the key some admitted declaration names as the phrase:
+        # its genesis, or a declaration by a rank-2 key (removed or not, as the
+        # store admitted it), never its own.
+        self.phrases = {c for c in r2 if any(k == "phrase" and (sg == "OWNER" or (sg in r2 and sg != c))
                                              for k, _, sg, _ in self.decl.get(c, ()))}
         gone = removed | poisoned
         passkeys_left = {c for c in r2 - gone if c not in self.phrases}
@@ -317,72 +322,89 @@ class Engine:
         self.r1_all = r1
         self._live_memo = {}
 
-    def deciding(self, c, cut, seen=()):
-        """KEYDECL: the declarations of c that decide its kind and holder
-        against `cut`, or None when c counts for nothing (no deciding tier, or
-        no live declaration admits it). Tier 1: the highest authority's; tier 2:
-        c's own (admitted only once a live declaration by another key admits
-        c); tier 3, other signers', admits but never decides."""
+    def decided(self, c):
+        """KEYDECL: the (kind, holder) c's deciding declarations give it, or
+        None when none decide or they disagree. Tier 1: genesis and rank-2
+        keys; else tier 2: c's own. Other keys' declarations (tier 3) never
+        decide; they only admit c, and only where they agree with this."""
         ds = self.decl.get(c, ())
         if MUTANT in ("redeclare-holder-trusted", "first-by-hash-wins", "foreign-redeclare-poisons"):
-            live = [d for d in ds if d[2] in self.r2 or d[2] == "OWNER" or d[2] == c or (
-                d[2] in self.r1_all and d[2] not in seen and self.r1_live(d[2], cut, seen + (c,)))]
-            if not any(d[2] != c for d in live):
+            cand = [d for d in ds if d[2] in self.r2 or d[2] in ("OWNER", c) or d[2] in self.r1_all]
+            if not cand:
                 return None
             if MUTANT == "redeclare-holder-trusted":
-                return [ds[-1]] if ds[-1] in live else None
+                return cand[-1][:2]
             if MUTANT == "first-by-hash-wins":
-                return [min(live, key=lambda d: H(list(d[3])))]
-            return live                        # foreign-redeclare-poisons: every live declaration decides
-        tier1 = [d for d in ds if d[2] in self.r2 or d[2] == "OWNER"]
+                return min(cand, key=lambda d: H(list(d[3])))[:2]
+            kh = {d[:2] for d in cand}
+            return next(iter(kh)) if len(kh) == 1 else None
+        tier1 = {d[:2] for d in ds if d[2] in self.r2 or d[2] == "OWNER"}
         if tier1:
-            return tier1
-        foreign = [d for d in ds if d[2] != c and RANK[d[0]] == 1 and d[2] in self.r1_all and (
-            MUTANT == "adder-not-followed" or self.r1_live(d[2], cut, seen + (c,)))]
-        if not foreign:
-            return None
-        own = [d for d in ds if d[2] == c and RANK[d[0]] == 1]
-        if own:
-            return own
-        return foreign if MUTANT == "foreign-only-live" else None
+            return next(iter(tier1)) if len(tier1) == 1 else None
+        own = {d[:2] for d in ds if d[2] == c and RANK[d[0]] == 1}
+        if MUTANT == "foreign-only-live" and not own:
+            own = {d[:2] for d in ds if d[2] != c and RANK[d[0]] == 1}
+        return next(iter(own)) if len(own) == 1 else None
 
-    def held(self, c, cut, seen=()):
-        """(kind, holder) of c against `cut`, or None if it counts for nothing:
-        no deciding declaration, or the deciding ones disagree (poisoned)."""
-        d = self.deciding(c, cut, seen)
-        if not d:
-            return None
-        kh = {(k, h) for k, h, _, _ in d}
-        return next(iter(kh)) if len(kh) == 1 else None
+    def tier1(self, c):
+        return any(d[2] in self.r2 or d[2] == "OWNER" for d in self.decl.get(c, ()))
+
+    def admits(self, c, kh, live):
+        """A live declaration by another key admits c with (kind, holder) kh."""
+        loose = MUTANT in ("redeclare-holder-trusted", "first-by-hash-wins", "foreign-redeclare-poisons",
+                           "self-decl-overrides-admitter")
+        for k, h, sg, _ in self.decl.get(c, ()):
+            if sg == c or RANK[k] != 1 and not loose:
+                continue
+            if not loose and (k, h) != kh:
+                continue
+            if sg in self.r2 or sg == "OWNER" or sg in live or (MUTANT == "adder-not-followed" and sg in self.r1_all):
+                return True
+        return False
+
+    def live1(self, cut):
+        """The live rank-1 keys against `cut`: a least fixpoint, one pass per
+        key added (monotone). A key is live when its deciding declarations
+        agree, name it a device key on a device not cut, and it is decided at
+        tier 1 or admitted by a live key whose declaration agrees with them."""
+        key = frozenset(cut)
+        if key in self._live_memo:
+            return self._live_memo[key]
+        live = set()
+        grew = True
+        while grew:
+            grew = False
+            for c in self.r1_all - live:
+                kh = self.decided(c)
+                if kh is None or kh[0] != "device" or kh[1] is None:
+                    continue
+                if kh[1] in cut and MUTANT != "freeze-partial":
+                    continue
+                if (self.tier1(c) and MUTANT not in ("redeclare-holder-trusted", "first-by-hash-wins",
+                                                    "foreign-redeclare-poisons")) or self.admits(c, kh, live):
+                    live.add(c)
+                    grew = True
+        self._live_memo[key] = live
+        return live
 
     def held_on(self, c, cut=None):
-        kh = self.held(c, self.cut if cut is None else cut) if c in self.r1_all else None
+        kh = self.decided(c) if c in self.r1_all else None
         return kh[1] if kh else None
 
     def r1_live(self, c, cut, seen=()):
-        """Rank-1 credential c is live against `cut`: its deciding declarations
-        agree, name it as a device key, are made live by a live signer (back to
-        rank 2), and its device is not cut."""
-        if c not in self.r1_all or c in seen:
-            return False
-        key = (c, frozenset(cut)) if not seen else None
-        if key is not None and key in self._live_memo:
-            return self._live_memo[key]
-        kh = self.held(c, cut, seen)
-        ok = kh is not None and kh[0] == "device" and (kh[1] not in cut or MUTANT == "freeze-partial")
-        if key is not None:
-            self._live_memo[key] = ok
-        return ok
+        return c in self.live1(cut)
 
     def _owner_devices(self):
-        """OWNERDEV: the holders named by live deciding declarations (the
-        key's own device being cut does not unmake it an owner device)."""
+        """OWNERDEV: the holders named by live deciding declarations: decided
+        at tier 1, or admitted by a live key (the key's own device being cut
+        does not unmake it an owner device)."""
         if MUTANT == "dead-declaration-makes-owner-device":
             return {o[3] for o in self.of("cred_add") + self.of("genesis") if o[2] == "device"}
+        live = self.live1(self.cut)
         out = set()
         for c in self.r1_all:
-            kh = self.held(c, self.cut)
-            if kh and kh[0] == "device" and self.r1_live(c, self.cut - {kh[1]}):
+            kh = self.decided(c)
+            if kh and kh[0] == "device" and kh[1] is not None and (self.tier1(c) or self.admits(c, kh, live)):
                 out.add(kh[1])
         return out
 
@@ -1016,7 +1038,8 @@ def keys_of(e, d):
             ds = e.decl.get(c, ())
             if any(sg in e.r2 or sg == "OWNER" for _, _, sg, _ in ds):
                 continue
-            admitters = {sg for k, _, sg, _ in ds if sg != c and RANK[k] == 1 and sg in e.r1_all}
+            kh = e.decided(c)
+            admitters = {sg for k, h, sg, _ in ds if sg != c and (k, h) == kh and sg in e.r1_all}
             if admitters and admitters <= keys:
                 keys.add(c)
                 grew = True
@@ -1456,6 +1479,20 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                 if e.in_mesh(d) and not any(o[0] == "enrol" and o[1] == d and e.cred_ok(o[-1]) for o in e.objs) \
                         and not key_join_truth(objs, d, tr, now):
                     return f"KEYJOIN violated: {d} is a member without a redemption ground truth accepts [scenario {i} step {step}]"
+            # KEYDECL and OWNERDEV, from the raw declarations: a live rank-1
+            # key is held where a declaration by another key that counts names
+            # it, and every owner device is named so
+            counts = lambda sg: sg == "OWNER" or sg in e.r2 or e.cred_ok(sg)
+            named = {}
+            for o in e.objs:
+                if o[0] in ("genesis", "cred_add") and o[2] == "device" and o[-1] != o[1] and counts(o[-1]):
+                    named.setdefault(o[1], set()).add(o[3])
+            for c in e.r1_all:
+                if e.cred_ok(c) and e.held_on(c) not in named.get(c, ()):
+                    return f"KEYDECL violated: {c} is held on {e.held_on(c)}, which no key that added it named [scenario {i} step {step}]"
+            stray = e.owner_devices - set().union(*named.values())
+            if stray:
+                return f"OWNERDEV violated: {sorted(stray)} is an owner device no counting declaration names [scenario {i} step {step}]"
             cut2 = e.f2 | e.rem2
             for c in e.r1_all:
                 if e.r1_live(c, cut2) and c not in e.s1 and not any(
@@ -1667,6 +1704,41 @@ def keydecl_check():
                         if not e.r2 >= same.r2 or any(same.cred_ok(c) and not e.cred_ok(c) for c in keys):
                             return n, (f"KEYDECL violated: {t}'s re-declaration of {p} as {kind} does more than "
                                        f"its removal would: {sorted(e.r2)} against {sorted(same.r2)}")
+        # its own declaration naming another device than the key that added it
+        # named: it counts for nothing, frozen device or not, and makes no
+        # owner device
+        elsewhere = ("cred_add", "okZ", "device", "pop", "okZ")
+        for extra in ([], [("freeze", "x1", g)]):
+            n += 1
+            e = Engine(objs + [add, elsewhere] + extra, local, 10)
+            if e.cred_ok("okZ") or "pop" in e.owner_devices or "x1" in e.owner_devices:
+                return n, "KEYDECL violated: a key's own declaration moved it off the device its adder named"
+        # a second genesis of the root key, of another kind, retires nothing
+        n += 1
+        e = Engine(objs + [("genesis", g, "passkey" if g == "phrase" else "phrase", None, "OWNER")], local, 10)
+        if g not in e.r2:
+            return n, "KEYDECL violated: a second genesis retired the root key"
+        if passkeys:
+            # the phrase stays the phrase when the key that added it is removed
+            # (as on main): pk1 and the phrase remove each other, the phrase
+            # removes pk2; only the phrase stays
+            n += 1
+            e = Engine(objs + [("cred_rm", "pk1", "phrase"), ("cred_rm", "phrase", "pk1"), ("cred_rm", "pk2", "phrase")],
+                       local, 10)
+            if e.r2 != {"phrase"}:
+                return n, f"KEYDECL violated: the phrase rule changed: rank 2 is {sorted(e.r2)}, not ['phrase']"
+        # liveness is a fixpoint: many keys declaring each other under a cut
+        # key decide in bounded time
+        n += 1
+        clique = [f"okC{i}" for i in range(12)]
+        many = [("freeze", "mac", g)]
+        for c in clique:
+            many += [("cred_add", c, "device", "x1", "okmac"), ("cred_add", c, "device", "x1", c)]
+            many += [("cred_add", d, "device", "x1", c) for d in clique if d != c]
+        t0 = time.time()
+        e = Engine(objs + many, local, 10)
+        if any(e.cred_ok(c) for c in clique) or time.time() - t0 > 5:
+            return n, f"KEYDECL violated: a clique under a cut key counts, or took {time.time() - t0:.1f} s"
         # the highest authority re-declaring an owner-device key as a passkey
         # retires it; it is not promoted
         n += 1
@@ -2327,6 +2399,7 @@ KEYDECL_MUTANTS = [
     ("first-by-hash-wins", "FREEZE|KEYDECL", "of disagreeing declarations the one whose hash sorts first decides"),
     ("dead-declaration-makes-owner-device", "OWNERDEV", "every declared holder is an owner device"),
     ("foreign-only-live", "KEYDECL", "a key only foreign signers declared counts"),
+    ("self-decl-overrides-admitter", "KEYDECL", "a key's own declaration decides its holder whatever its adder named"),
     ("rank2-self-retire", "KEYDECL", "a rank-2 key's own conflicting declaration retires it (it could not remove itself)"),
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
