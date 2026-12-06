@@ -112,6 +112,10 @@ pub struct Engine<'a> {
 static NO_LOCAL: Local =
     Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, admin_shell_open: false, local_only: false, left: None };
 
+/// A credential's kind (rank, phrase) and holder, as its deciding
+/// declarations give them.
+pub type Declared = ((u8, bool), Option<Id>);
+
 /// One declaration of a credential key: its kind (rank, phrase), its holder,
 /// and who signed it (`None`: genesis).
 struct Decl {
@@ -308,7 +312,7 @@ impl<'a> Engine<'a> {
 
     /// `c`'s (kind, holder) against `cut`: `None` when no declaration decides
     /// it or the deciding ones disagree.
-    fn held(&self, c: &Id, cut: &BTreeSet<Id>, seen: &mut Vec<Id>) -> Option<((u8, bool), Option<Id>)> {
+    fn held(&self, c: &Id, cut: &BTreeSet<Id>, seen: &mut Vec<Id>) -> Option<Declared> {
         let d = self.deciding(c, cut, seen);
         let first = d.first()?;
         d.iter().all(|x| x.kind == first.kind && x.holder == first.holder).then(|| (first.kind, first.holder.clone()))
@@ -360,7 +364,7 @@ impl<'a> Engine<'a> {
     /// Whether credential `c` counts for anything beyond freezes and
     /// removals, and the kind (rank, phrase) and holder its deciding
     /// declarations give it (`None`: none decide, or they disagree).
-    pub fn credential(&self, c: &Id) -> (bool, Option<((u8, bool), Option<Id>)>) {
+    pub fn credential(&self, c: &Id) -> (bool, Option<Declared>) {
         let declared = if self.r2_ever.contains(c) {
             let ds: Vec<&Decl> = self
                 .decl

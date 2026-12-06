@@ -872,7 +872,7 @@ def genesis(passkeys=True):
 THIEF_KEYS = ("mac", "okmac", "okT", "pkT")
 
 
-def random_action(rng, objs, now, thief, passkeys):
+def random_action(rng, objs, now, thief, passkeys, drng=None):
     owner = (["pk1", "pk2", "phrase"] if passkeys else ["phrase"]) + ["okphone"]
     added = sorted({o[1] for o in objs if o[0] == "cred_add"} - set(owner) - {"okmac"})
     creds = owner + added + (["okmac"] if thief else [])
@@ -919,13 +919,21 @@ def random_action(rng, objs, now, thief, passkeys):
     if r < 0.51:
         if rng.random() < 0.5:
             c = rng.choice(("pk2", "okT", "pkT", "okZ"))
-            if c.startswith("pk"):
-                return ("obj", ("cred_add", c, "passkey", None, rng.choice(creds)))
-            # an owner-device key, held where it is honestly (or, now and then, elsewhere)
-            holder = HELD_ON[c] if rng.random() < 0.8 else rng.choice(("pop", "x1", "mac"))
             sg = rng.choice(creds)
-            if rng.random() < 0.4:
-                sg = c                         # its own declaration, as enrolment signs it
+            if c.startswith("pk"):
+                return ("obj", ("cred_add", c, "passkey", None, sg))
+            # An owner-device key, held where it is honestly (or, now and then,
+            # elsewhere), with its own declaration as enrolment signs it; or
+            # only the key's own re-declaration, or only the adder's. The
+            # choices come from `drng`, so the scenarios otherwise stay the
+            # ones the rank-only model drew.
+            drng = drng or rng
+            holder = HELD_ON[c] if drng.random() < 0.8 else drng.choice(("pop", "x1", "mac"))
+            r = drng.random()
+            if r < 0.7:
+                return ("objs", [("cred_add", c, "device", holder, sg), ("cred_add", c, "device", holder, c)])
+            if r < 0.85:
+                return ("obj", ("cred_add", c, "device", holder, c))
             return ("obj", ("cred_add", c, "device", holder, sg))
         return ("obj", ("cred_rm", rng.choice(("pk1", "pk2", "phrase", "okmac", "okphone", "okT")), rng.choice(creds)))
     if r < 0.55:
@@ -1395,17 +1403,19 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
     rng = random.Random(seed)
     pick = random.Random(seed + 1)          # sampling for vectors never shifts the scenarios
     pick2 = random.Random(seed + 2)         # nor does sampling the route-prefix rows
+    drng = random.Random(seed + 3)          # nor do the declarations' holders
     for i in range(n):
         passkeys = i % 2 == 0
         objs, local = genesis(passkeys)
         now, thief = 0, False
         dirty = set()
         for step in range(steps):
-            act = random_action(rng, objs, now, thief, passkeys)
-            if act[0] == "obj":
-                objs.append(act[1])
-                if thief and act[1][-1] in THIEF_KEYS:
-                    dirty.add(act[1])
+            act = random_action(rng, objs, now, thief, passkeys, drng)
+            if act[0] in ("obj", "objs"):
+                for o in act[1] if act[0] == "objs" else [act[1]]:
+                    objs.append(o)
+                    if thief and o[-1] in THIEF_KEYS:
+                        dirty.add(o)
             elif act[0] == "steal":
                 thief = True
             elif act[0] == "local":
