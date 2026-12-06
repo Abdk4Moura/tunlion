@@ -1049,11 +1049,12 @@ pub(crate) async fn pair_cmd(
 
 pub(crate) async fn temporary_cmd(
     server: &str,
-    spec: filament_peerloop::access::AccessSpec,
+    mut spec: filament_peerloop::access::AccessSpec,
     lifetime: filament_peerloop::access::Lifetime,
     relay: bool,
 ) -> Result<()> {
     spec.validate()?;
+    crate::access_ui::settle_shell_account(&mut spec)?;
     pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false).await
 }
 
