@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import {
   sha256, hex, unhex, bindingFrom, bindingJson, temporaryCaps, confirmCanon, sessionValue,
-  possessionMessage, canonicalSnapshot, reviewBytes, acceptanceBytes, offerProblem, TemporaryGuest,
+  possessionMessage, canonicalSnapshot, reviewBytes, acceptanceBytes, offerProblem, TemporaryGuest, terminalMustClose,
 } from '../temporaryAccess.js'
 import { PakeCeremony } from '../pakePairing.js'
 
@@ -217,6 +217,78 @@ const hostConfirm = { type: 'pake-confirm', v: 2, mac: btoa('mac'), msg: btoa('h
   const e = ceremony()
   e.c.onSignal({ ...hostElement, access_role: 'recipient' })
   eq(!!e.c.aborted && !e.c.temporary, true, 'a recipient-role element refused')
+}
+
+{ // The host changes what it shares while the guest is in (its "Change
+  // what's shared" / "Set a time limit"): the guest follows the revision.
+  const signRev = async (snap, key = hostKey) => ({ type: 'access-offer', v: 1, snapshot: snap, signature: hex(new Uint8Array(await crypto.subtle.sign('Ed25519', key, reviewBytes(canonicalSnapshot(snap))))) })
+  const activeGuest = async () => {
+    const r = guestRig()
+    await r.g.onControl(hostProof); await r.g.onControl(offer); await r.g.accept()
+    await r.g.onControl({ type: 'access-active', v: 1, id: v.binding.offer_id, revision: 1 })
+    return r
+  }
+  // A narrowing the host applied while active: in force at once, shell gone.
+  const narrow = await activeGuest()
+  const narrowed = { ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, shell: false }, state: 'Active', accepted_revision: 2 }
+  await narrow.g.onControl(await signRev(narrowed))
+  eq(narrow.g.view().phase, 'active', 'a narrowing stays active (no end)')
+  eq(narrow.g.view().shell, false, 'the removed shell is gone from the scope')
+  eq(narrow.g.ptyOpen(9, 80, 24), null, 'no shell opens after it was removed')
+  eq(terminalMustClose(narrow.g.view()), true, 'an open terminal is closed by the narrowing')
+  eq(terminalMustClose((await activeGuest()).g.view()), false, 'an active shell scope keeps its terminal')
+  // The host's "accepted" is a claim: a widening claimed as accepted while
+  // active is reviewed, never applied in place.
+  const sneaky = await activeGuest()
+  const widened = { ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, folders: [{ id: 'f', path: '/root', mode: 'ReadWrite' }] }, lifetime: 'UntilEnded', state: 'Active', accepted_revision: 2 }
+  await sneaky.g.onControl(await signRev(widened))
+  eq(sneaky.g.view().phase, 'review', 'a widening claimed as accepted is reviewed')
+  eq(terminalMustClose(sneaky.g.view()), true, 'and the terminal closes while it is reviewed')
+  // The same lifetime, a wider scope (a service added): only the subset check
+  // catches it.
+  const sameLimit = await activeGuest()
+  await sameLimit.g.onControl(await signRev({ ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, services: [{ id: 'web', target: '127.0.0.1:8080', protocol: 'Tcp' }] }, state: 'Active', accepted_revision: 2 }))
+  eq(sameLimit.g.view().phase, 'review', 'a wider scope with the same limit claimed as accepted is reviewed')
+  const longerClaimed = await activeGuest()
+  await longerClaimed.g.onControl(await signRev({ ...v.snapshot, revision: 2, lifetime: { ExpiresAt: v.now + 1200 }, state: 'Active', accepted_revision: 2 }))
+  eq(longerClaimed.g.view().phase, 'review', 'a longer limit claimed as accepted is reviewed')
+  // Never active from review or accepting without this guest signing.
+  const inReview = guestRig()
+  await inReview.g.onControl(hostProof); await inReview.g.onControl(offer)
+  await inReview.g.onControl(await signRev(narrowed))
+  eq(inReview.g.view().phase, 'review', 'a claimed-accepted revision during review stays in review')
+  const inAccepting = guestRig()
+  await inAccepting.g.onControl(hostProof); await inAccepting.g.onControl(offer); await inAccepting.g.accept()
+  await inAccepting.g.onControl(await signRev(narrowed))
+  eq(inAccepting.g.view().phase, 'review', 'a claimed-accepted revision while accepting goes back to review')
+  // A revision held to AccessSpec::validate.
+  const dup = await activeGuest()
+  await dup.g.onControl(await signRev({ ...narrowed, spec: { ...narrowed.spec, services: [{ id: 'x', target: '127.0.0.1:80', protocol: 'Tcp' }, { id: 'x', target: '127.0.0.1:81', protocol: 'Tcp' }] } }))
+  eq(dup.g.view().reason, 'the offer was malformed', 'duplicate ids end it')
+  const zero = await activeGuest()
+  await zero.g.onControl(await signRev({ ...narrowed, spec: { ...narrowed.spec, services: [{ id: 'x', target: '0.0.0.0:0', protocol: 'Tcp' }] } }))
+  eq(zero.g.view().reason, 'the offer was malformed', 'an unspecified target ends it')
+  // A widening (a longer limit): reviewed again, accepted, then active.
+  const widen = await activeGuest()
+  const longer = { ...v.snapshot, revision: 2, lifetime: { ExpiresAt: v.now + 1200 }, state: 'Offered', accepted_revision: null }
+  await widen.g.onControl(await signRev(longer))
+  eq(widen.g.view().phase, 'review', 'a widening is reviewed again')
+  await widen.g.accept()
+  const acc = widen.sent.at(-1)
+  eq(acc.type === 'access-accept' && acc.revision === 2, true, 'acceptance names revision 2')
+  eq(await verify(guest, acceptanceBytes(canonicalSnapshot(longer)), unhex(acc.signature)), true, 'acceptance signs revision 2')
+  await widen.g.onControl({ type: 'access-active', v: 1, id: v.binding.offer_id, revision: 2 })
+  eq(widen.g.view().phase, 'active', 'active on revision 2')
+  // Refused, fail closed: not signed by the host, not newer, not this agreement.
+  const forged = await activeGuest()
+  await forged.g.onControl(await signRev(narrowed, guestKey))
+  eq(forged.g.view().reason, 'the offer was not signed by the device that made the code', 'a revision not signed by the host ends it')
+  const older = await activeGuest()
+  await older.g.onControl(await signRev({ ...v.snapshot, state: 'Active', accepted_revision: 1 }))
+  eq(older.g.view().reason, 'the changed offer is older than the one in force', 'a revision that is not newer ends it')
+  const other = await activeGuest()
+  await other.g.onControl(await signRev({ ...narrowed, name: 'someone-else' }))
+  eq(other.g.view().reason, 'the changed offer is not for this agreement', 'a revision for another agreement ends it')
 }
 
 console.log(`temporaryAccess: ${checks} checks pass`)
