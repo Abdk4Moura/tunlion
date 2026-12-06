@@ -1537,12 +1537,10 @@ def thief_objects(g):
 
 
 def redeclarations(g):
-    """KEYDECL: what the thief's keys can declare about keys that already
-    exist. okmac declares itself held elsewhere, in two variants whose hashes
-    sort after and before the owner's declaration (a grind finds either);
-    okmac re-declares the highest credential as a device key (a re-kind); and
-    okmac re-declares okphone as held on pop (a foreign re-declaration, whose
-    holder the owner-device check reads)."""
+    """KEYDECL: re-declarations a device-held owner key can sign of keys that
+    already exist: okmac of itself on another device (two holders, whose
+    hashes sort after and before the owner's declaration), of the highest
+    credential as a device key, and of okphone on pop."""
     return [
         ("cred_add", "okmac", "device", "eve", "okmac"),
         ("cred_add", "okmac", "device", "pop", "okmac"),
