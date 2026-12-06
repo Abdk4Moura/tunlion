@@ -855,8 +855,9 @@ async fn add_touchid_key(
             format!("cannot create a Touch ID key here: {why}. To add a passkey or security key, pass its public key: `tunlion owner add-passkey <HEX>`"),
         )
     })?;
-    if let Some(existing) = crate::touchid::load_key(config_dir)? {
-        if crate::touchid::offerable(Some(&existing), &live_passkey_keys(&ps)).is_some() {
+    let existing = crate::touchid::load_key(config_dir)?;
+    if let Some(existing) = &existing {
+        if crate::touchid::offerable(Some(existing), &live_passkey_keys(&ps)).is_some() {
             return Err(err(
                 ExitKind::Denied,
                 format!(
@@ -876,6 +877,10 @@ async fn add_touchid_key(
         Outcome::Cancelled => bail!("cancelled; no key was added"),
         Outcome::Unusable(why) => return Err(err(ExitKind::Denied, format!("cannot create a Touch ID key here: {why}"))),
     };
+    if let Some(old) = &existing {
+        let kept = crate::touchid::set_aside(config_dir, old)?;
+        ui::say(&format!("  The earlier Touch ID key file is kept as {}", kept.display()));
+    }
     crate::touchid::save_key(config_dir, &key)?;
     let pk_bytes = key.public_key_bytes()?;
     let label = label.unwrap_or_else(|| format!("{} (Touch ID)", crate::display_name()));
@@ -936,7 +941,11 @@ pub(crate) fn interactive_methods(touchid_live: bool, allow_rank1: bool, has_dev
 /// The live passkey credentials' keys, as stored (SEC1 compressed).
 pub(crate) fn live_passkey_keys(ps: &PersistentAccessStore) -> Vec<[u8; 33]> {
     let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-    collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs())
+    live_passkey_keys_at(ps, self_dev.as_ref(), now_utc_secs())
+}
+
+pub(crate) fn live_passkey_keys_at(ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>, now: u64) -> Vec<[u8; 33]> {
+    collect_credentials(ps.store(), self_dev, ps.local_state(), now)
         .into_iter()
         .filter(|c| c.live && c.kind == CredKind::Passkey)
         .filter_map(|c| c.key.key.as_slice().try_into().ok())
@@ -955,31 +964,106 @@ fn touchid_key_to_offer(config_dir: &Path, ps: &PersistentAccessStore) -> Option
     crate::touchid::offerable(Some(&key), &live_passkey_keys(ps)).cloned()
 }
 
+/// What the interactive owner prompt needs from outside: the Touch ID
+/// enclave, the two terminal questions, and somewhere to say things.
+pub(crate) trait OwnerPrompter {
+    /// The Touch ID enclave (the checked helper), or why there is none.
+    fn enclave(&self) -> std::result::Result<&dyn crate::touchid::Enclave, String>;
+    fn confirm_owner_device(&self) -> Result<bool>;
+    fn phrase(&self) -> Result<RecoveryPhrase>;
+    fn say(&self, line: &str);
+}
+
+/// The terminal, and the helper beside this binary.
+#[derive(Default)]
+struct TerminalPrompter {
+    helper: std::cell::OnceCell<std::result::Result<crate::touchid::Helper, String>>,
+}
+
+impl OwnerPrompter for TerminalPrompter {
+    fn enclave(&self) -> std::result::Result<&dyn crate::touchid::Enclave, String> {
+        match self.helper.get_or_init(crate::touchid::system_helper) {
+            Ok(h) => Ok(h),
+            Err(why) => Err(why.clone()),
+        }
+    }
+    fn confirm_owner_device(&self) -> Result<bool> {
+        confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)
+    }
+    fn phrase(&self) -> Result<RecoveryPhrase> {
+        let words = Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?);
+        RecoveryPhrase::parse(&words).map_err(|e| err(ExitKind::Usage, format!("{e}")))
+    }
+    fn say(&self, line: &str) {
+        ui::say(line);
+    }
+}
+
 /// Sign with Touch ID. `None` when nothing was signed and the next way may
 /// be offered (cancelled, or the key cannot sign here); an error when the
-/// signature failed its own check.
-fn sign_with_touchid(key: &crate::touchid::KeyFile, object: &Object) -> Result<Option<Signed>> {
+/// signature failed its own check, which stops the command.
+fn sign_with_touchid(
+    key: &crate::touchid::KeyFile,
+    object: &Object,
+    p: &dyn OwnerPrompter,
+) -> Result<Option<Signed>> {
     use crate::touchid::Outcome;
-    let helper = match crate::touchid::system_helper() {
-        Ok(h) => h,
+    let enclave = match p.enclave() {
+        Ok(e) => e,
         Err(why) => {
-            ui::say(&format!("  Touch ID unavailable: {why}"));
+            p.say(&format!("  Touch ID unavailable: {why}"));
             return Ok(None);
         }
     };
-    ui::say("  Confirm with Touch ID (Cancel to use another way)");
+    p.say("  Confirm with Touch ID (Cancel to use another way)");
     let reason = crate::touchid::reason_for(&describe_object(object));
-    match crate::touchid::sign_object(&helper, key, object.clone(), &reason)? {
+    match crate::touchid::sign_object(enclave, key, object.clone(), &reason)? {
         Outcome::Done(s) => Ok(Some(s)),
         Outcome::Cancelled => {
-            ui::say("  Touch ID cancelled; nothing was signed with it.");
+            p.say("  Touch ID cancelled; nothing was signed with it.");
             Ok(None)
         }
         Outcome::Unusable(why) => {
-            ui::say(&format!("  Touch ID could not sign: {why}"));
+            p.say(&format!("  Touch ID could not sign: {why}"));
             Ok(None)
         }
     }
+}
+
+/// The interactive owner prompt: each offered way in order until one signs.
+fn sign_interactively(
+    config_dir: &Path,
+    object: Object,
+    touchid_key: Option<&crate::touchid::KeyFile>,
+    allow_rank1: bool,
+    p: &dyn OwnerPrompter,
+) -> Result<Signed> {
+    let has_dev_key = owner_device_key_path(config_dir).exists();
+    for method in interactive_methods(touchid_key.is_some(), allow_rank1, has_dev_key) {
+        match method {
+            OwnerAuthMethod::TouchId => {
+                if let Some(key) = touchid_key {
+                    if let Some(signed) = sign_with_touchid(key, &object, p)? {
+                        return Ok(signed);
+                    }
+                }
+            }
+            OwnerAuthMethod::OwnerDevice => {
+                if p.confirm_owner_device()? {
+                    let kp = load_owner_device_key(config_dir)?;
+                    let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+                    return Ok(Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec()));
+                }
+            }
+            OwnerAuthMethod::Phrase => {
+                let phrase = p.phrase()?;
+                let sk = phrase.signing_key();
+                let pk = sk.public_key();
+                return Ok(Signed::sign(object, pk, |m| sk.sign(m).to_vec()));
+            }
+        }
+    }
+    bail!("no owner proof was offered");
 }
 
 pub(crate) fn sign_with_owner_auth(
@@ -1031,41 +1115,9 @@ pub(crate) fn sign_with_owner_auth(
 
     if interactive_allowed() {
         let touchid_key = touchid_key_to_offer(config_dir, ps);
-        let has_dev_key = owner_device_key_path(config_dir).exists();
-        for method in interactive_methods(touchid_key.is_some(), allow_rank1, has_dev_key) {
-            match method {
-                OwnerAuthMethod::TouchId => {
-                    if let Some(key) = &touchid_key {
-                        if let Some(signed) = sign_with_touchid(key, &object)? {
-                            return Ok((signed, None));
-                        }
-                    }
-                }
-                OwnerAuthMethod::OwnerDevice => {
-                    if confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
-                        let kp = load_owner_device_key(config_dir)?;
-                        let pub_bytes: [u8; 32] =
-                            kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-                        let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
-                            kp.sign(m).as_ref().to_vec()
-                        });
-                        return Ok((signed, None));
-                    }
-                }
-                OwnerAuthMethod::Phrase => {
-                    let words = Zeroizing::new(
-                        crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
-                    );
-                    let phrase = RecoveryPhrase::parse(&words)
-                        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-                    let sk = phrase.signing_key();
-                    let pk = sk.public_key();
-                    let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
-                    return Ok((signed, None));
-                }
-            }
-        }
-        bail!("no owner proof was offered");
+        let signed =
+            sign_interactively(config_dir, object, touchid_key.as_ref(), allow_rank1, &TerminalPrompter::default())?;
+        return Ok((signed, None));
     }
 
     if allow_rank1 {
@@ -1204,12 +1256,14 @@ fn setup_touchid_key(
     inserted_count: &mut usize,
 ) -> Result<Option<String>> {
     use crate::touchid::Outcome;
-    if !cfg!(target_os = "macos") {
+    // Off macOS, and in a build that carries no helper: nothing to offer.
+    if !crate::touchid::build_has_helper() {
         return Ok(None);
     }
-    if let Some(existing) = crate::touchid::load_key(config_dir)? {
-        if crate::touchid::offerable(Some(&existing), &live_passkey_keys(ps)).is_some() {
-            return Ok(Some(existing.public_key));
+    let existing = crate::touchid::load_key(config_dir)?;
+    if let Some(existing) = &existing {
+        if crate::touchid::offerable(Some(existing), &live_passkey_keys(ps)).is_some() {
+            return Ok(Some(existing.public_key.clone()));
         }
     }
     let later = "add one later with `tunlion owner add-passkey`";
@@ -1232,6 +1286,10 @@ fn setup_touchid_key(
             return Ok(None);
         }
     };
+    if let Some(old) = &existing {
+        let kept = crate::touchid::set_aside(config_dir, old)?;
+        ui::say(&format!("  The earlier Touch ID key file is kept as {}", kept.display()));
+    }
     crate::touchid::save_key(config_dir, &key)?;
     record_signed_object(
         ps,
@@ -4495,13 +4553,7 @@ mod tests {
         let (_dk, dev) = gen_ed();
         let mac = crate::touchid::tests::SoftEnclave::new(1);
         let (mut ps, key, _) = touchid_owner_store(&dir, &phrase, &mac, &[dev]);
-        let live = |ps: &PersistentAccessStore| -> Vec<[u8; 33]> {
-            collect_credentials(ps.store(), Some(&dev), ps.local_state(), 500)
-                .into_iter()
-                .filter(|c| c.live && c.kind == CredKind::Passkey)
-                .map(|c| c.key.key.as_slice().try_into().unwrap())
-                .collect()
-        };
+        let live = |ps: &PersistentAccessStore| live_passkey_keys_at(ps, Some(&dev), 500);
         // Written but not registered (a failed or cancelled add): not offered.
         assert!(crate::touchid::offerable(Some(&key), &live(&ps)).is_none());
         ps.insert_signed(&sign_phrase(&phrase, touchid_cred(&key, "mac"))).unwrap();
@@ -4510,6 +4562,88 @@ mod tests {
         let pk = PublicKey { alg: Alg::P256, key: key.public_key_bytes().unwrap().to_vec() };
         ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: pk })).unwrap();
         assert!(crate::touchid::offerable(Some(&key), &live(&ps)).is_none());
+    }
+
+    /// The interactive prompt with scripted answers and a stand-in enclave;
+    /// it records what was asked, in order.
+    struct ScriptedPrompter<'a> {
+        enclave: Option<&'a dyn crate::touchid::Enclave>,
+        confirm: bool,
+        words: String,
+        asked: std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    fn scripted<'a>(enclave: Option<&'a dyn crate::touchid::Enclave>, confirm: bool, words: &str) -> ScriptedPrompter<'a> {
+        ScriptedPrompter { enclave, confirm, words: words.to_string(), asked: Default::default() }
+    }
+
+    impl OwnerPrompter for ScriptedPrompter<'_> {
+        fn enclave(&self) -> std::result::Result<&dyn crate::touchid::Enclave, String> {
+            self.asked.borrow_mut().push("touch-id");
+            self.enclave.ok_or_else(|| "no helper".to_string())
+        }
+        fn confirm_owner_device(&self) -> Result<bool> {
+            self.asked.borrow_mut().push("owner-device");
+            Ok(self.confirm)
+        }
+        fn phrase(&self) -> Result<RecoveryPhrase> {
+            self.asked.borrow_mut().push("phrase");
+            Ok(RecoveryPhrase::parse(&self.words).unwrap())
+        }
+        fn say(&self, _line: &str) {}
+    }
+
+    #[test]
+    fn the_prompt_loop_falls_through_on_cancel_and_stops_on_a_failed_check() {
+        use crate::touchid::HelperError;
+        use crate::touchid::tests::{SoftEnclave, WrongMessage, new_key};
+        let dir = TempDir::new("touchid-loop");
+        generate_and_store_owner_device_key(&dir.0).unwrap();
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let words = phrase.words().join(" ");
+        let obj = Object::Tag { device: [9; 32], group: "g".into() };
+        let mac = SoftEnclave::new(1);
+        let key = new_key(&mac);
+        let wrong = WrongMessage(SoftEnclave::new(2));
+        let wkey = new_key(&wrong.0);
+        let mac_e: &dyn crate::touchid::Enclave = &mac;
+        let wrong_e: &dyn crate::touchid::Enclave = &wrong;
+
+        // Touch ID signs: nothing else is asked.
+        let p = scripted(Some(mac_e), true, &words);
+        let s = sign_interactively(&dir.0, obj.clone(), Some(&key), true, &p).unwrap();
+        assert_eq!(s.signer.key, key.public_key_bytes().unwrap().to_vec());
+        assert_eq!(*p.asked.borrow(), vec!["touch-id"]);
+
+        // Cancel: the owner-device key is offered next, then the phrase.
+        mac.next.borrow_mut().push(HelperError::Cancelled);
+        let p = scripted(Some(mac_e), false, &words);
+        let s = sign_interactively(&dir.0, obj.clone(), Some(&key), true, &p).unwrap();
+        assert_eq!(*p.asked.borrow(), vec!["touch-id", "owner-device", "phrase"]);
+        assert_eq!(s.signer, phrase.signing_key().public_key());
+
+        // Cancel where rank 1 may not sign: straight to the phrase.
+        mac.next.borrow_mut().push(HelperError::Cancelled);
+        let p = scripted(Some(mac_e), true, &words);
+        sign_interactively(&dir.0, obj.clone(), Some(&key), false, &p).unwrap();
+        assert_eq!(*p.asked.borrow(), vec!["touch-id", "phrase"]);
+
+        // No helper: the next way, with nothing signed by Touch ID.
+        let p = scripted(None, true, &words);
+        let s = sign_interactively(&dir.0, obj.clone(), Some(&key), true, &p).unwrap();
+        assert_eq!(*p.asked.borrow(), vec!["touch-id", "owner-device"]);
+        assert_eq!(s.signer.alg, Alg::Ed25519);
+
+        // A signature that fails its own check stops everything.
+        let p = scripted(Some(wrong_e), true, &words);
+        let e = sign_interactively(&dir.0, obj.clone(), Some(&wkey), true, &p).unwrap_err();
+        assert!(e.to_string().contains("failed its own check"), "{e}");
+        assert_eq!(*p.asked.borrow(), vec!["touch-id"]);
+
+        // No live key: Touch ID is not offered at all.
+        let p = scripted(Some(mac_e), false, &words);
+        sign_interactively(&dir.0, obj, None, true, &p).unwrap();
+        assert_eq!(*p.asked.borrow(), vec!["owner-device", "phrase"]);
     }
 
     #[test]

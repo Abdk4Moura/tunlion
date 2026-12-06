@@ -16,7 +16,11 @@ on:
       - "cli/macos/touchid/**"
       - "cli/src/touchid.rs"
       - "cli/src/touchid_digest.rs"
+      - "cli/src/owner_proof.rs"
+      - "cli/src/main.rs"
       - "cli/build.rs"
+      - "cli/Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/touchid-helper.yml"
   push:
     branches: ["ci/touchid-helper*"]
@@ -80,8 +84,13 @@ jobs:
           lipo -create out/arm64/tunlion-touchid out/x86_64/tunlion-touchid -output out/fat
           rustc --edition 2024 --test --cfg touchid_ci cli/src/touchid_digest.rs -o out/digest-tests
           for arch in arm64 x86_64; do
-            TOUCHID_HELPER_BUILT=out/$arch/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/$arch/resigned \
-              TOUCHID_HELPER_FAT=out/fat out/digest-tests
+            export TOUCHID_HELPER_BUILT=out/$arch/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/$arch/resigned TOUCHID_HELPER_FAT=out/fat
+            # The real-binary test by its exact name: exactly one must pass,
+            # so a lost --cfg touchid_ci or a rename fails here.
+            out/digest-tests --exact tests::real_helper_resigned_and_mutated | tee out/digest-one.log
+            grep -q "test result: ok. 1 passed" out/digest-one.log
+            out/digest-tests | tee out/digest-all.log
+            grep -q "test result: ok" out/digest-all.log
           done
       - name: tunlion with the pin runs the helper beside it
         env:
@@ -89,12 +98,19 @@ jobs:
         run: |
           set -euo pipefail
           export TUNLION_TOUCHID_HELPER="$PWD/out/arm64/tunlion-touchid"
-          bins=$(cargo test --locked --profile ci-test -p tunlion --bin tunlion --no-run --message-format=json-render-diagnostics \
-            | jq -r 'select(.profile.test == true and .executable != null) | .executable')
-          echo "$bins"
-          for t in $bins; do
-            cp "$TUNLION_TOUCHID_HELPER" "$(dirname "$t")/tunlion-touchid"
-            chmod 755 "$(dirname "$t")/tunlion-touchid"
-            TOUCHID_HELPER_BUILT=out/arm64/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/arm64/resigned \
-              TOUCHID_HELPER_FAT=out/fat "$t" touchid --test-threads=1
+          cargo test --locked --profile ci-test -p tunlion --bin tunlion --no-run \
+            --message-format=json-render-diagnostics >out/cargo.json
+          t=$(jq -r 'select(.profile.test == true and .executable != null) | .executable' out/cargo.json)
+          n=$(printf '%s\n' "$t" | grep -c . || true)
+          test "$n" = 1 || { echo "expected one test binary, found $n: $t"; exit 1; }
+          cp "$TUNLION_TOUCHID_HELPER" "$(dirname "$t")/tunlion-touchid"
+          chmod 755 "$(dirname "$t")/tunlion-touchid"
+          export TOUCHID_HELPER_BUILT=out/arm64/tunlion-touchid TOUCHID_HELPER_RESIGNED=out/arm64/resigned TOUCHID_HELPER_FAT=out/fat
+          # The CI-only tests by exact name; each must report exactly one pass.
+          for name in touchid::tests::the_pinned_helper_beside_this_binary_runs \
+                      touchid_digest::tests::real_helper_resigned_and_mutated; do
+            "$t" --exact "$name" --test-threads=1 | tee out/one.log
+            grep -q "test result: ok. 1 passed" out/one.log
           done
+          "$t" touchid --test-threads=1 | tee out/all.log
+          grep -q "test result: ok" out/all.log

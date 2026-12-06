@@ -174,9 +174,16 @@ authenticator's attestation; what the signature actually proves is the
 enclave's access policy, fixed when the key was made. Before storing
 anything, tunlion verifies each such assertion with the same verifier the
 fleet uses. Any program running as the owner on that Mac can ask the helper
-to sign, so the dialog is the only gate: read what it says you are
-approving. The owner prompt offers this key first, then an owner-device
-key, then the phrase.
+to sign, and the text in the dialog comes from the program that asked: the
+dialog proves that someone was present, not what was signed. The owner
+prompt offers this key first, then an owner-device key, then the phrase.
+A passkey credential names no device (`held_on` is for owner-device keys
+only), so the fleet does not know which Mac holds this key: removing or
+freezing that Mac does not retire it (`tunlion owner remove <key>` does),
+and the key's label is the only hint of where it lives. Today a live
+passkey, this key included, makes the recovery phrase removable; the
+planned owner-rank change makes the phrase never removable. Until then,
+keep the phrase.
 
 **Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
 

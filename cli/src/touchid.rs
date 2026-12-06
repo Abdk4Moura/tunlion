@@ -40,6 +40,9 @@ const FLAGS: u8 = 0x05;
 /// The possession check at creation signs this, never an object's bytes
 /// (those start with `tunlion/object/v1\0`).
 const POSSESSION_DOMAIN: &[u8] = b"tunlion/touchid-possession/v1\0";
+/// Said when a Touch ID signature is refused, which stops the command.
+const ANOTHER_WAY: &str =
+    "To sign another way, pass `--phrase-file -` (or move access/touchid-key.json in the config directory aside)";
 /// The system dialog waits for the person; this only bounds a stuck helper.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -185,11 +188,11 @@ fn assert_over(
         Err(e) => return Ok(Outcome::Unusable(e.to_string())),
     };
     let got = compress_x963(&sig.x963)
-        .map_err(|e| err(ExitKind::Denied, format!("Touch ID helper returned a bad key: {e}; nothing signed")))?;
+        .map_err(|e| err(ExitKind::Denied, format!("Touch ID helper returned a bad key: {e}; nothing signed. {ANOTHER_WAY}")))?;
     if got != expected {
         return Err(err(
             ExitKind::Denied,
-            "the Touch ID key that signed is not the key in this device's key file; nothing signed",
+            format!("the Touch ID key that signed is not the key in this device's key file; nothing signed. {ANOTHER_WAY}"),
         ));
     }
     let input = WebAuthnAssertionInput {
@@ -199,7 +202,9 @@ fn assert_over(
         signature: URL_SAFE_NO_PAD.encode(&sig.der),
     };
     let (signer, encoded, _) = verify_and_encode_assertion(&self_check_verifier(), signing_bytes, &input, 0)
-        .map_err(|e| err(ExitKind::Denied, format!("the Touch ID signature failed its own check ({e}); nothing signed")))?;
+        .map_err(|e| {
+            err(ExitKind::Denied, format!("the Touch ID signature failed its own check ({e}); nothing signed. {ANOTHER_WAY}"))
+        })?;
     Ok(Outcome::Done((signer, encoded)))
 }
 
@@ -277,6 +282,23 @@ pub(crate) fn load_key(config_dir: &Path) -> Result<Option<KeyFile>> {
     }
 }
 
+/// Move an existing key file aside (`touchid-key.json.<created>`, or a free
+/// name after it) before a new key is made. A sealed key cannot be made
+/// again, and this device's store may be behind the fleet's, so a key file
+/// that is not live here is never overwritten.
+pub(crate) fn set_aside(config_dir: &Path, key: &KeyFile) -> Result<PathBuf> {
+    let path = key_path(config_dir);
+    let base = format!("{KEY_FILE}.{}", key.created);
+    let mut dest = path.with_file_name(&base);
+    let mut n = 1;
+    while dest.exists() {
+        dest = path.with_file_name(format!("{base}.{n}"));
+        n += 1;
+    }
+    std::fs::rename(&path, &dest).with_context(|| format!("move {} to {}", path.display(), dest.display()))?;
+    Ok(dest)
+}
+
 pub(crate) fn save_key(config_dir: &Path, key: &KeyFile) -> Result<()> {
     let path = key_path(config_dir);
     let raw = serde_json::to_string_pretty(key)?;
@@ -290,6 +312,9 @@ pub(crate) fn save_key(config_dir: &Path, key: &KeyFile) -> Result<()> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Helper {
     path: PathBuf,
+    /// Arguments before the operation. Empty for the real helper; the tests
+    /// run a script stand-in as `/bin/sh <script>`.
+    prefix: Vec<PathBuf>,
 }
 
 /// The pin over a helper file (see touchid_digest.rs).
@@ -334,7 +359,12 @@ pub(crate) fn check_helper(path: &Path, owner_uid: u32, pinned: &str) -> Result<
     if digest != pinned {
         return Err(format!("{shown} is not the helper this tunlion was built with"));
     }
-    Ok(Helper { path: path.to_path_buf() })
+    Ok(Helper { path: path.to_path_buf(), prefix: Vec::new() })
+}
+
+/// Whether this build pins a helper at all (macOS release builds do).
+pub(crate) fn build_has_helper() -> bool {
+    cfg!(target_os = "macos") && option_env!("TUNLION_TOUCHID_DIGEST").is_some()
 }
 
 /// The helper beside this binary, checked; never one found on PATH.
@@ -359,6 +389,7 @@ pub(crate) fn system_helper() -> Result<Helper, String> {
 impl Helper {
     fn run(&self, op: &str, input: Value) -> Result<Value, HelperError> {
         let mut child = Command::new(&self.path)
+            .args(&self.prefix)
             .arg(op)
             .env_clear()
             .stdin(Stdio::piped())
@@ -622,14 +653,14 @@ pub(crate) mod tests {
     }
 
     /// An enclave that returns the file's key but a signature over other bytes.
-    struct WrongMessage(SoftEnclave);
+    pub(crate) struct WrongMessage(pub(crate) SoftEnclave);
     impl Enclave for WrongMessage {
         fn create(&self) -> Result<Created, HelperError> {
             self.0.create()
         }
         fn sign(&self, sealed: &[u8], message: &[u8], reason: &str) -> Result<Signature, HelperError> {
             let mut m = message.to_vec();
-            m[32] = 0x01; // UP only: the self-check requires UV
+            m[32] ^= 0x40; // other bytes than the ones the CLI asked for
             self.0.sign(sealed, &m, reason)
         }
     }
@@ -674,6 +705,45 @@ pub(crate) mod tests {
         std::fs::write(key_path(&dir), "{").unwrap();
         assert!(load_key(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_file_is_moved_aside_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("tunlion-touchid-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let e = SoftEnclave::new(1);
+        let first = new_key(&e);
+        save_key(&dir, &first).unwrap();
+        let moved = set_aside(&dir, &first).unwrap();
+        assert!(load_key(&dir).unwrap().is_none());
+        assert_eq!(serde_json::from_str::<KeyFile>(&std::fs::read_to_string(&moved).unwrap()).unwrap(), first);
+        // The same name again: a free name, the first copy kept.
+        save_key(&dir, &first).unwrap();
+        let moved2 = set_aside(&dir, &first).unwrap();
+        assert_ne!(moved, moved2);
+        assert!(moved.exists() && moved2.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_self_check_requires_uv() {
+        // The verifier the self-check uses refuses an assertion without UV.
+        let e = SoftEnclave::new(1);
+        let key = new_key(&e);
+        let sb = b"tunlion/object/v1\0example".to_vec();
+        let mut ad = authenticator_data();
+        ad[32] = 0x01;
+        let cd = client_data_json(&challenge(&sb));
+        let sig = e.sign(&key.sealed_bytes().unwrap(), &signed_message(&ad, &cd), "r").unwrap();
+        let input = WebAuthnAssertionInput {
+            public_key: key.public_key.clone(),
+            authenticator_data: URL_SAFE_NO_PAD.encode(&ad),
+            client_data_json: URL_SAFE_NO_PAD.encode(&cd),
+            signature: URL_SAFE_NO_PAD.encode(&sig.der),
+        };
+        assert!(verify_and_encode_assertion(&self_check_verifier(), &sb, &input, 0).is_err());
+        // Control: the fleet's default verifier takes it (UP is enough there).
+        assert!(verify_and_encode_assertion(&OwnerVerifier::tunlion(), &sb, &input, 0).is_ok());
     }
 
     #[test]
@@ -727,6 +797,13 @@ pub(crate) mod tests {
             p
         }
 
+        /// The stand-in, run as `/bin/sh <script>`: the freshly written file
+        /// is never executed itself, so no "text file busy" race with other
+        /// tests spawning processes.
+        fn sh(script: PathBuf) -> Helper {
+            Helper { path: PathBuf::from("/bin/sh"), prefix: vec![script] }
+        }
+
         fn uid(p: &Path) -> u32 {
             std::fs::metadata(p).unwrap().uid()
         }
@@ -734,7 +811,7 @@ pub(crate) mod tests {
         #[test]
         fn exit_codes_map_and_answers_parse() {
             let d = dir("codes");
-            let h = Helper { path: script(&d, r#"cat >/dev/null; echo '{"sealed":"AQID","public_key":"BAUG"}'"#) };
+            let h = sh(script(&d, r#"cat >/dev/null; echo '{"sealed":"AQID","public_key":"BAUG"}'"#));
             let c = h.create().unwrap();
             assert_eq!(c.sealed, vec![1, 2, 3]);
             assert_eq!(c.x963, vec![4, 5, 6]);
@@ -743,14 +820,12 @@ pub(crate) mod tests {
                 (3, HelperError::NoEnclave),
                 (4, HelperError::KeyNotUsable("blob".into())),
             ] {
-                let h = Helper {
-                    path: script(&d, &format!(r#"cat >/dev/null; echo '{{"message":"blob"}}' >&2; exit {code}"#)),
-                };
+                let h = sh(script(&d, &format!(r#"cat >/dev/null; echo '{{"message":"blob"}}' >&2; exit {code}"#)));
                 assert_eq!(h.sign(b"s", b"m", "r").unwrap_err(), want);
             }
-            let h = Helper { path: script(&d, "cat >/dev/null; echo nope; exit 0") };
+            let h = sh(script(&d, "cat >/dev/null; echo nope; exit 0"));
             assert!(matches!(h.create().unwrap_err(), HelperError::Other(_)));
-            let h = Helper { path: script(&d, "cat >/dev/null; echo '{}'") };
+            let h = sh(script(&d, "cat >/dev/null; echo '{}'"));
             assert!(matches!(h.create().unwrap_err(), HelperError::Other(_)));
             let _ = std::fs::remove_dir_all(&d);
         }
@@ -759,15 +834,13 @@ pub(crate) mod tests {
         fn the_helper_gets_the_request_and_no_environment() {
             let d = dir("env");
             let out = d.join("seen");
-            let h = Helper {
-                path: script(
-                    &d,
-                    &format!(
-                        r#"echo "$1" > {o}; cat >> {o}; echo >> {o}; env >> {o}; echo '{{"signature":"AQ==","public_key":"Ag=="}}'"#,
-                        o = out.display()
-                    ),
+            let h = sh(script(
+                &d,
+                &format!(
+                    r#"echo "$1" > {o}; cat >> {o}; echo >> {o}; env >> {o}; echo '{{"signature":"AQ==","public_key":"Ag=="}}'"#,
+                    o = out.display()
                 ),
-            };
+            ));
             // SAFETY: a test-only variable that the helper must not see.
             unsafe { std::env::set_var("TUNLION_TOUCHID_TEST_LEAK", "1") };
             let s = h.sign(b"sealed", b"msg", "approve x").unwrap();
