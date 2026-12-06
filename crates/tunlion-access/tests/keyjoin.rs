@@ -20,11 +20,17 @@ fn cred(c: &str) -> Signer {
 /// The model's `genesis(passkeys=True)`, as far as auth keys need it.
 fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
     let mut objs = vec![
-        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false },
-        Object::CredAdd { cred: "pk2".into(), rank: 2, phrase: false, signer: cred("pk1") },
-        Object::CredAdd { cred: "phrase".into(), rank: 2, phrase: true, signer: cred("pk1") },
-        Object::CredAdd { cred: "okmac".into(), rank: 1, phrase: false, signer: cred("pk1") },
-        Object::CredAdd { cred: "okphone".into(), rank: 1, phrase: false, signer: cred("pk1") },
+        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false, held_on: None },
+        Object::CredAdd { cred: "pk2".into(), rank: 2, phrase: false, held_on: None, signer: cred("pk1") },
+        Object::CredAdd { cred: "phrase".into(), rank: 2, phrase: true, held_on: None, signer: cred("pk1") },
+        Object::CredAdd { cred: "okmac".into(), rank: 1, phrase: false, held_on: Some("mac".into()), signer: cred("pk1") },
+        Object::CredAdd {
+            cred: "okphone".into(),
+            rank: 1,
+            phrase: false,
+            held_on: Some("phone".into()),
+            signer: cred("pk1"),
+        },
         Object::Mesh { until: FOREVER, signer: cred("pk1") },
     ];
     for d in ["mac", "pop", "dovm", "phone"] {
@@ -48,11 +54,6 @@ fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
 fn world() -> World {
     World {
         own_mesh: "M".into(),
-        owner_devices: ["mac", "phone"].iter().map(|s| s.to_string()).collect(),
-        held_on: [("okmac", "mac"), ("okphone", "phone")]
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect(),
         device_groups: ["laptops", "servers", "ci"].iter().map(|s| s.to_string()).collect(),
         listening: [("pop".to_string(), Ports::Only([8096, 22, 9000].into_iter().collect::<BTreeSet<u16>>()))]
             .into_iter()

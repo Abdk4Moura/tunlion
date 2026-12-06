@@ -37,7 +37,7 @@ fn ips(v: &[&str]) -> Vec<IpAddr> {
     v.iter().map(|s| s.parse().unwrap()).collect()
 }
 
-/// The model's constants: OWNER_DEVICES, HELD_ON, GROUP_KIND, LISTENING,
+/// The model's constants: GROUP_KIND, LISTENING,
 /// IFACE_ADDRS (falling back to a device's v4 overlay address), LAN_NETS,
 /// OVERLAYS and WINDOW.
 fn world() -> World {
@@ -60,11 +60,6 @@ fn world() -> World {
     );
     World {
         own_mesh: "M".into(),
-        owner_devices: s(&["mac", "phone"]),
-        held_on: [("okmac", "mac"), ("okphone", "phone"), ("okT", "eve")]
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect(),
         device_groups: s(&["laptops", "servers", "ci"]),
         listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
@@ -174,6 +169,16 @@ fn digest_ok(items: &Value, digest: &Value) -> bool {
     h[..16] == *digest.as_str().unwrap()
 }
 
+/// A declared kind: (rank, phrase).
+fn kind(v: &Value) -> (u8, bool) {
+    match v.as_str().unwrap() {
+        "passkey" => (2, false),
+        "phrase" => (2, true),
+        "device" => (1, false),
+        k => panic!("unknown credential kind {k}"),
+    }
+}
+
 /// One model tuple as an engine object. `None`: an object that does not
 /// verify (a batch whose digest is not what was signed) never reaches the
 /// engine.
@@ -182,13 +187,20 @@ fn object(v: &Value) -> Option<Object> {
     let k = a[0].as_str().unwrap();
     let last = a.last().unwrap();
     Some(match k {
-        "genesis" => Object::Genesis { cred: st(&a[1]), rank: a[2].as_u64().unwrap() as u8, phrase: a[1] == "phrase" },
-        "cred_add" => Object::CredAdd {
-            cred: st(&a[1]),
-            rank: a[2].as_u64().unwrap() as u8,
-            phrase: a[1] == "phrase",
-            signer: signer(last),
-        },
+        "genesis" => {
+            let (rank, phrase) = kind(&a[2]);
+            Object::Genesis { cred: st(&a[1]), rank, phrase, held_on: a[3].as_str().map(str::to_string) }
+        }
+        "cred_add" => {
+            let (rank, phrase) = kind(&a[2]);
+            Object::CredAdd {
+                cred: st(&a[1]),
+                rank,
+                phrase,
+                held_on: a[3].as_str().map(str::to_string),
+                signer: signer(last),
+            }
+        }
         "cred_rm" => Object::CredRm { cred: st(&a[1]), signer: signer(last) },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },

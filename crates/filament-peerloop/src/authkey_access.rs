@@ -388,7 +388,7 @@ impl AuthKeySummary {
     }
 }
 
-fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeMap<String, String>) -> Vec<AuthKeySummary> {
+fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySummary> {
     let mut out = Vec::new();
     for (_, s) in store.of_kind(Kind::AuthKey) {
         let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = &s.object else {
@@ -425,7 +425,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
-            created_on: held_on.get(&creator_id).cloned(),
+            created_on: engine.credential(&creator_id).1.and_then(|(_, h)| h),
         });
     }
     out
@@ -451,7 +451,7 @@ pub fn list_auth_keys(
         now,
     );
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    summarize_keys(store, &engine, now, &b.world.held_on)
+    summarize_keys(store, &engine, now)
 }
 
 /// Channels this device listens on to admit auth-key joiners, or to tell them
