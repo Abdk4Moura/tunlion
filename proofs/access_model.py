@@ -49,9 +49,12 @@ Invariants:
   KIND        a credential's live rank is 0 or what the checker's own table
               gives for its kind: no re-declaration raises the owner's keys
   KEYDECL     a key's rank and holder come from its declarations, by tier: the
-              phrase's, then the key's own, then any other key's; differing
-              declarations in the deciding tier poison the key, and no hash or
-              arrival order decides. Another key's declaration about a key the
+              phrase's (and the genesis), else the key's own, which decide only
+              where they agree with a declaration by a live key that added it;
+              differing declarations in the deciding tier poison the key, a key
+              no live admitter agrees with (or that never declared itself) does
+              not count, and no hash or arrival order decides. Liveness is the
+              least fixpoint per cut, not a path search. Another key's declaration about a key the
               phrase declared changes nothing, so a rank-2 thief cannot touch
               the owner's other keys; its declarations die with it, and only
               live declarations make a device an owner device
@@ -349,67 +352,103 @@ class Engine:
         if MUTANT == "rank2-removes-phrase":
             self.r3 -= {o[1] for o in self.of("cred_rm") if o[1] in self.r3 and o[-1] in self.r2_all}
 
-    def _decl_live(self, d, cut, gone, seen):
-        """A declaration counts while its signer does: the genesis and the
-        phrase always, K about itself while K is otherwise live."""
-        sg = d[3]
-        if MUTANT == "adder-not-followed" and d[1] == 1:
-            return True
-        return sg == "OWNER" or sg in self.r3 or sg == d[0] or self.live(sg, cut, gone, seen + (d[0],))
-
-    def effective(self, c, cut, gone, seen=()):
-        """(rank, holder) of key c from its deciding tier of live
-        declarations, or None when none is live or the tier conflicts."""
-        ds = [d for d in self.decls if d[0] == c and self._decl_live(d, cut, gone, seen)]
-        if not ds:
+    def deciding(self, c, L):
+        """KEYDECL: (rank, holder, anchors) of key c given the set L of live
+        keys, or None. The phrase's declarations (and the genesis) decide when
+        there are any, anchored on the genesis. Otherwise the key's own
+        declarations decide, but only where they agree with a declaration by a
+        live key that added it (an admitter): its own declaration never moves
+        it off the device, or changes the kind, its admitter named. Differing
+        declarations in the deciding tier poison the key; a key no live key
+        admitted with an agreeing declaration does not count. Monotone in L,
+        so liveness is a least fixpoint."""
+        ds = [d for d in self.decls if d[0] == c]
+        def signer_live(d):
+            return d[3] == "OWNER" or d[3] in self.r3 or d[3] == c or d[3] in L or \
+                (MUTANT == "adder-not-followed" and d[1] == 1)
+        live_ds = [d for d in ds if signer_live(d)]
+        if not live_ds:
             return None
         if MUTANT == "redeclare-holder-trusted":
-            last = ds[-1]                           # the latest declaration wins
-            return (max(d[1] for d in ds), last[2])
+            return (live_ds[-1][1], live_ds[-1][2], "any")     # the latest declaration decides
         if MUTANT == "redeclare-kind-trusted":
-            tier = ds
-            return (max(d[1] for d in tier), tier[0][2])
+            return (max(d[1] for d in live_ds), live_ds[0][2], "any")
         if MUTANT == "first-by-hash-wins":
-            first = min(ds, key=lambda d: H(list(d[:4])))
-            return (first[1], first[2])
+            first = min(live_ds, key=lambda d: H(list(d[:4])))
+            return (first[1], first[2], "any")
+        t3 = [d for d in live_ds if d[3] == "OWNER" or d[3] in self.r3]
+        own = [d for d in live_ds if d[3] == c and d not in t3]
+        foreign = [d for d in live_ds if d not in t3 and d not in own]
         if MUTANT == "foreign-redeclare-poisons":
-            tiers = [ds]
+            if len({(d[1], d[2]) for d in live_ds}) > 1:
+                return None
+            d = live_ds[0]
+            return (d[1], d[2], "genesis" if t3 else {x[3] for x in foreign})
+        if t3:
+            if len({(d[1], d[2]) for d in t3}) > 1:
+                return None
+            return (t3[0][1], t3[0][2], "genesis")
+        if not own:
+            if MUTANT == "foreign-only-live" and foreign and len({(d[1], d[2]) for d in foreign}) == 1:
+                return (foreign[0][1], foreign[0][2], {d[3] for d in foreign})
+            return None                             # it has not declared itself
+        if len({(d[1], d[2]) for d in own}) > 1:
+            return None                             # its own declarations disagree: poisoned
+        r, h = own[0][1], own[0][2]
+        if MUTANT == "self-decl-overrides-admitter":
+            admitters = {d[3] for d in foreign}
         else:
-            t3 = [d for d in ds if d[3] == "OWNER" or d[3] in self.r3]
-            t2 = [d for d in ds if d[3] == c]
-            t1 = [d for d in ds if d not in t3 and d not in t2]
-            tiers = [t3, t2, t1]
-        top = next(t for t in tiers if t)
-        if top is tiers[-1] and len(tiers) == 3 and MUTANT != "foreign-only-live":
-            return None                             # only other keys declared it: it has not declared itself
-        if len({(d[1], d[2]) for d in top}) > 1:
-            return None                             # conflicting declarations poison the key
-        return (top[0][1], top[0][2])
+            admitters = {d[3] for d in foreign if (d[1], d[2]) == (r, h)}
+        if not admitters:
+            return None                             # no live admitter agrees with it
+        return (r, h, admitters)
+
+    def live_set(self, cut, gone):
+        """The keys live against `cut` and `gone`: the least fixpoint, cached
+        per cut. A key is live when its deciding declarations are anchored on
+        the genesis or on a live admitter, and the device they hold it on is
+        not cut."""
+        memo_key = (frozenset(cut), frozenset(gone))
+        cache = self.__dict__.setdefault("_live_cache", {})
+        if memo_key in cache:
+            return cache[memo_key]
+        L = set(self.r3)
+        keys = sorted({d[0] for d in self.decls} - self.r3)
+        grew = True
+        while grew:
+            grew = False
+            for c in keys:
+                if c in L or c in gone:
+                    continue
+                eff = self.deciding(c, L)
+                if eff is None:
+                    continue
+                r, holder, anchors = eff
+                if holder in cut and MUTANT != "freeze-partial" and not (
+                        MUTANT == "held-passkey-survives-device-cut" and r >= 2):
+                    continue
+                if anchors == "genesis" or anchors == "any" or (MUTANT == "adder-not-followed" and r == 1) \
+                        or anchors & L:
+                    L.add(c)
+                    grew = True
+        cache[memo_key] = L
+        return L
+
+    def effective(self, c, cut, gone, seen=()):
+        """(rank, holder) of key c as its live deciding declarations say."""
+        eff = self.deciding(c, self.live_set(cut, gone))
+        return eff[:2] if eff else None
 
     def live(self, c, cut, gone, seen=(), rank=None):
         """Credential c is live against the devices in `cut` and the removed
-        credentials in `gone`: some chain of keys that added it is live back
-        to the genesis, its deciding declarations agree, it ranks at least
-        `rank`, and the device they hold it on is not cut."""
+        credentials in `gone`, at rank `rank` or more."""
         if c in self.r3:
             return True
-        if c in seen or c in gone or c not in self.adders and not any(
-                d[0] == c and d[3] == "OWNER" for d in self.decls):
+        L = self.live_set(cut, gone)
+        if c not in L:
             return False
-        eff = self.effective(c, cut, gone, seen)
-        if eff is None:
-            return False
-        r, holder = eff
-        if rank is not None and r < rank:
-            return False
-        if holder in cut and MUTANT != "freeze-partial" and not (
-                MUTANT == "held-passkey-survives-device-cut" and r >= 2):
-            return False
-        if MUTANT == "adder-not-followed" and r == 1:
-            return True
-        if any(d[0] == c and d[3] == "OWNER" for d in self.decls):
-            return True
-        return any(self.live(a, cut, gone, seen + (c,)) for a in self.adders.get(c, ()) if a != c)
+        eff = self.deciding(c, L)
+        return eff is not None and (rank is None or eff[0] >= rank)
 
     def rank(self, c):
         return 3 if c in self.r3 else 2 if c in self.r2_all else 1 if c in self.r1_all else 0
@@ -423,19 +462,16 @@ class Engine:
         return self.effective(c, self.cut, self.gone)[0]
 
     def owner_devices(self):
-        """Devices holding an owner key, by live declarations only."""
+        """Devices holding an owner key, by live deciding declarations of keys
+        anchored on the genesis or a live admitter only."""
         out = set()
+        L = self.live_set(self.cut, self.gone)
         for c in {d[0] for d in self.decls}:
             if MUTANT == "dead-declaration-makes-owner-device":
                 out |= {d[2] for d in self.decls if d[0] == c and d[2]}
                 continue
-            eff = self.effective(c, self.cut, self.gone)
-            # the key must rest on something live: the genesis, the phrase,
-            # or a live key that added it (a dead key's own declaration counts
-            # for nothing)
-            rests = any(d[0] == c and d[3] == "OWNER" for d in self.decls) or any(
-                a in self.r3 or self.live(a, self.cut, self.gone) for a in self.adders.get(c, ()) if a != c)
-            if eff and eff[1] and rests:
+            eff = self.deciding(c, L)
+            if eff and eff[1] and (eff[2] in ("genesis", "any") or eff[2] & L):
                 out.add(eff[1])
         return out
 
@@ -1591,6 +1627,8 @@ def rank_check(e, objs):
             return f"KIND violated: {c} ranks {r}, its kind {CHECK_KIND.get(c)} ranks {check_rank(c)}"
         if HELD_ON.get(c) in e.cut and e.cred_ok(c):
             return f"HELD violated: {c} still signs while {HELD_ON[c]}, which holds it, is cut"
+        if e.cred_ok(c) and e.holder_of(c) not in (None, HELD_ON.get(c)):
+            return f"HELD violated: {c} is held on {e.holder_of(c)}, not where it was enrolled ({HELD_ON.get(c)})"
     return None
 
 
@@ -1865,6 +1903,36 @@ def adversarial_check():
     e = Engine(objs + [ground, ("freeze", "mac", "phrase")], local, 10)
     if e.cred_ok("pkmac"):
         return n, "HELD violated: the Mac's key re-declared with a smaller hash survives the phrase's freeze of the Mac"
+    # a key's own declaration does not override its admitter: re-kind by
+    # another key is foreign (KIND), and a key's own declaration naming
+    # another device than its admitter's does not count (KEYDECL)
+    e = Engine(objs + [("cred_add", "okphone", 2, None, "pkmac")], local, 10)
+    if e.rank_live("okphone") != 1:
+        return n, "KIND violated: another key's declaration raised the rank of the owner's key"
+    moved = objs + [("cred_add", "okZ", 1, "x1", "okphone"), ("cred_add", "okZ", 1, "pop", "okZ")]
+    e = Engine(moved, local, 10)
+    if e.cred_ok("okZ") or "pop" in e.owner_devs:
+        return n, "KEYDECL violated: a key's own declaration moved it off the device its admitter named"
+    e = Engine(objs + [("cred_add", "okZ", 1, "x1", "okphone"), ("cred_add", "okZ", 1, "x1", "okZ")], local, 10)
+    if not e.cred_ok("okZ"):
+        return n, "LIVE violated: a key whose own declaration agrees with its admitter does not count"
+    e = Engine(objs + [("cred_add", "okZ", 1, "x1", "okphone"), ("cred_add", "okZ", 1, "x1", "okZ"),
+                       ("freeze", "x1", "pk1")], local, 10)
+    if e.cred_ok("okZ"):
+        return n, "HELD violated: a key survives the freeze of the device its admitter and itself named"
+    # liveness is a least fixpoint per cut, not a path search: twelve keys
+    # that all declare each other, anchored on the Mac's key, then cut with
+    # the Mac, decide in bounded time
+    import time as _time
+    clique = [f"okC{i}" for i in range(12)]
+    co = list(objs) + [("cred_add", "okmac", 1, "phrase")]
+    for c in clique:
+        co += [("cred_add", c, 1, "mac", "okmac"), ("cred_add", c, 1, "mac", c)]
+        co += [("cred_add", c, 1, "mac", o) for o in clique if o != c]
+    t0 = _time.monotonic()
+    e = Engine(co + [("freeze", "mac", "phrase")], local, 10)
+    if any(e.cred_ok(c) for c in clique) or _time.monotonic() - t0 > 10:
+        return n, "KEYDECL violated: a clique of mutually declaring keys outlived its anchor, or took unbounded time"
     # a key only another key declared counts for nothing until it declares itself
     e = Engine(objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")], local, 10)
     if e.cred_ok("pkT") or e.member_until("x1") > 10:
@@ -2592,12 +2660,13 @@ ADVERSARIAL_MUTANTS = [
     ("rank2-freeze-final", "FREEZE", "a rank-2 freeze or removal outlives the rank-3 cut of its key"),
     ("rank-order", "ESCALATE|FREEZE", "rank-2 keys are evaluated before the rank-3 cuts"),
     ("device-key-rank2", "KIND", "an owner-device key ranks 2"),
-    ("redeclare-holder-trusted", "ESCALATE|HELD|FREEZE", "the latest declaration of a key decides where it is held"),
-    ("redeclare-kind-trusted", "KIND", "any live declaration of a key may raise its rank"),
+    ("redeclare-holder-trusted", "ESCALATE|HELD|FREEZE|KIND", "the latest declaration of a key decides where it is held"),
+    ("redeclare-kind-trusted", "KIND|ESCALATE", "any live declaration of a key may raise its rank"),
     ("foreign-redeclare-poisons", "ESCALATE", "another key's declaration about a key pinned by the phrase poisons it"),
     ("first-by-hash-wins", "ESCALATE|HELD|FREEZE", "of differing declarations, the one with the smallest hash decides"),
     ("dead-declaration-makes-owner-device", "KEYDECL", "a declaration by a cut key still makes its device an owner device"),
     ("foreign-only-live", "KEYDECL", "a key only other keys declared counts, though it never declared itself"),
+    ("self-decl-overrides-admitter", "KEYDECL|HELD", "a key's own declaration decides its holder though no live admitter agrees"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
