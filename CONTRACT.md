@@ -1368,8 +1368,11 @@ device's local settings or switches.
   declares itself (its own declaration decides only where it agrees with a
   live key that added it), and only live declarations make an owner device.
   An owner-device key added by another key before keys declared themselves
-  counts again once the device holding it declares it, which `tunlion up`
-  does.
+  counts again once the device holding it declares it, agreeing with a live
+  key that added it: the device does so when it next opens its access store
+  (any `tunlion owner` command) and at `tunlion up`, so the daemon path
+  records it too; `owner list` shows the key as waiting for its own
+  declaration until then.
   Credential changes are never batched (model: RANKS, ESCALATE, KIND, HELD,
   KEYDECL).
 - A3 **Freeze is monotone.** No timestamp decides it. The phrase's freezes and

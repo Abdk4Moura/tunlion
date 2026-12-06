@@ -343,8 +343,10 @@ fn protected_devices(ps: &PersistentAccessStore, me: &DeviceKey) -> BTreeSet<Dev
         .store()
         .iter()
         .filter_map(|(_, s)| match &s.object {
-            Object::Genesis { cred } | Object::CredAdd { cred } => cred.held_on.filter(|_| {
-                e.cred_ok(&tunlion_access::Signer::Credential(filament_peerloop::access_store::cred_id(&cred.key)))
+            // the holder its deciding declarations name, while it is live
+            Object::Genesis { cred } | Object::CredAdd { cred } => cred.held_on.filter(|d| {
+                let (live, declared) = e.credential(&filament_peerloop::access_store::cred_id(&cred.key));
+                live && declared.and_then(|(_, h)| h) == Some(device_id(d))
             }),
             _ => None,
         })

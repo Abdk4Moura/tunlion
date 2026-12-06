@@ -142,6 +142,18 @@ struct Decl {
     signer: Option<Id>,
 }
 
+/// How a credential's declarations stand (see [`Engine::declaration_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclState {
+    /// They agree (whether it is live is [`Engine::cred_ok`]).
+    Agreed,
+    /// Its deciding declarations disagree, or its own disagree with every
+    /// live key that added it: it counts for nothing.
+    Disagree,
+    /// A live key added it, but it has not declared itself yet.
+    NeedsOwn,
+}
+
 fn cred(s: &Signer) -> Option<&Id> {
     match s {
         Signer::Credential(c) => Some(c),
@@ -327,6 +339,36 @@ impl<'a> Engine<'a> {
     /// The device `c`'s deciding declaration holds it on, if any.
     pub fn holder_of(&self, c: &str) -> Option<Id> {
         self.deciding(&c.to_string(), &self.live_empty).and_then(|d| d.holder)
+    }
+
+    /// Whether credential `c` is live, and the rank and holder its deciding
+    /// declarations give it while no device is cut (`None`: none decide, or
+    /// they disagree).
+    pub fn credential(&self, c: &Id) -> (bool, Option<(u8, Option<Id>)>) {
+        let declared = self.deciding(c, &self.live_empty).map(|d| (d.rank, d.holder));
+        (self.cred_ok(&Signer::Credential(c.clone())), declared)
+    }
+
+    /// How `c`'s declarations stand, for display: agreed, disagreeing, or
+    /// admitted by a live key but not yet declared by itself.
+    pub fn declaration_state(&self, c: &Id) -> DeclState {
+        let live = &self.live_full;
+        let ds: Vec<&Decl> = self.decls.iter().filter(|d| d.key == *c).collect();
+        let by_phrase: Vec<&Decl> =
+            ds.iter().copied().filter(|d| d.signer.as_ref().is_none_or(|s| self.r3.contains(s))).collect();
+        if let Some(first) = by_phrase.first() {
+            let agree = by_phrase.iter().all(|d| (d.rank, &d.holder) == (first.rank, &first.holder));
+            return if agree { DeclState::Agreed } else { DeclState::Disagree };
+        }
+        let admitted = ds.iter().any(|d| d.signer.as_ref().is_some_and(|s| s != c && live.contains(s)));
+        let own = ds.iter().any(|d| d.signer.as_ref() == Some(c));
+        match self.deciding(c, live) {
+            _ if !admitted => DeclState::Agreed,
+            None if !own => DeclState::NeedsOwn,
+            None => DeclState::Disagree,
+            Some(d) if !d.admitters.as_ref().is_none_or(|a| a.iter().any(|x| live.contains(x))) => DeclState::Disagree,
+            Some(_) => DeclState::Agreed,
+        }
     }
 
     /// The signer's rank now: its deciding declaration's; 0 when it is dead.
