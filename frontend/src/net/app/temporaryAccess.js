@@ -192,8 +192,50 @@ export function offerProblem(binding, s, localPeer, now) {
   // networking has no line here, so an offer carrying it is refused.
   if (s.spec.device_network) return 'the offer includes device networking, which this page cannot show'
   if (!eq([...offerDigest(binding, s.spec, s.lifetime, s.claim_expires_at)], binding.offer_digest)) return 'the offer does not match the code'
+  return specProblem(s.spec)
+}
+
+/// AccessSpec::validate: unique non-empty ids (at most 128 characters),
+/// absolute folder paths, and service targets on one specific address and a
+/// nonzero port. Why `spec` is malformed, or null. Pure.
+export function specProblem(spec) {
+  if (spec.folders.length + spec.services.length > 64) return 'the offer names too many resources'
+  const ids = new Set()
+  for (const id of [...spec.folders.map((f) => f.id), ...spec.services.map((s) => s.id)]) {
+    if (!id || id.length > 128 || ids.has(id)) return 'the offer was malformed'
+    ids.add(id)
+  }
+  const absolute = (p) => p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p) || p.startsWith('\\\\')
+  if (spec.folders.some((f) => !absolute(f.path) || f.path.length > 4096)) return 'the offer was malformed'
+  for (const s of spec.services) {
+    const m = s.target.match(/^\[([^\]]+)\]:(\d+)$/) || s.target.match(/^([^:]+):(\d+)$/)
+    if (!m || Number(m[2]) < 1 || Number(m[2]) > 65535) return 'the offer was malformed'
+    const ip = m[1].toLowerCase()
+    if (ip === '0.0.0.0' || ip === '::' || /^ff/.test(ip) || /^(22[4-9]|23\d)\./.test(ip)) return 'the offer was malformed'
+  }
   return null
 }
+
+/// Rust AccessSpec::is_subset_of: every kept resource byte-for-byte the
+/// same, and nothing added (a shell, device networking, a root shell). Pure.
+export function specNarrows(next, prev) {
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  return next.folders.every((f) => prev.folders.some((p) => same(p, f)))
+    && next.services.every((s) => prev.services.some((p) => same(p, s)))
+    && (!next.shell || prev.shell)
+    && (!next.device_network || prev.device_network)
+    && (!next.shell_as_root || prev.shell_as_root)
+}
+
+/// Rust Lifetime::no_longer_than. Pure.
+export function lifetimeNoLonger(next, prev) {
+  if (prev === 'UntilEnded') return true
+  return next !== 'UntilEnded' && next.ExpiresAt <= prev.ExpiresAt
+}
+
+/// Whether the web app should close its terminal for this view: only an
+/// active agreement whose scope has the shell keeps one open. Pure.
+export const terminalMustClose = (view) => !(view.phase === 'active' && view.shell)
 
 /// AuthenticatedReview::review_revision without the signature: why a new
 /// revision of the agreement under review may not be taken, or null. The
@@ -208,7 +250,7 @@ export function revisionProblem(prev, s, now) {
   if (['Ended', 'Declined', 'Expired'].includes(s.state)) return 'the agreement has ended'
   if (expired(s.lifetime, now)) return 'the offer has expired'
   if (s.spec.device_network) return 'the offer includes device networking, which this page cannot show'
-  return null
+  return specProblem(s.spec)
 }
 
 /// What the guest is offered, in the words the CLI's review uses. Pure.
@@ -354,12 +396,23 @@ export class TemporaryGuest {
         const problem = this.snapshot ? revisionProblem(this.snapshot, s, this.now()) : offerProblem(this.binding, s, this.local, this.now())
         if (problem) throw new Error(problem)
         if (!(await this.verify(this.host, reviewBytes(s), sig))) throw new Error('the offer was not signed by the device that made the code')
+        // The host's "accepted" is a claim, not a fact: the guest checks it.
+        // Only a narrowing (its own subset and lifetime checks) of an
+        // agreement this guest accepted and is using applies without a new
+        // signature; anything else, whatever the host says, is reviewed.
+        const prev = this.snapshot
+        const inPlace = prev && this.phase === 'active'
+          && prev.state === 'Active' && prev.accepted_revision === prev.revision
+          && s.state === 'Active' && s.accepted_revision === s.revision
+          && specNarrows(s.spec, prev.spec) && lifetimeNoLonger(s.lifetime, prev.lifetime)
         this.snapshot = s
-        // A narrowing the host applied while active is already in force
-        // (the host's engine accepted it): show it, nothing to sign. Anything
-        // else is reviewed again before it applies.
-        if (s.state === 'Active' && s.accepted_revision === s.revision) this._set('active')
-        else this._set('review')
+        if (inPlace) {
+          this._set('active')
+        } else {
+          s.state = 'Offered'
+          s.accepted_revision = null
+          this._set('review')
+        }
         return
       }
       case 'access-active': {
