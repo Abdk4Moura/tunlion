@@ -143,6 +143,20 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     conn.invoke_accessible_default_action();
     by(&ui, "Never use the relay", AccessibleRole::ListItem).unwrap().invoke_accessible_default_action();
     assert_eq!(calls.borrow().set, [("relay".to_string(), "never".to_string())]);
+    // Open a shell in (Q4): the system default first, a choice from the list
+    // is the window's own preference, not a CLI setting.
+    let picked: Rc<RefCell<Vec<String>>> = Rc::default();
+    let p = picked.clone();
+    ui.on_set_terminal(move |v| p.borrow_mut().push(v.into()));
+    calls.borrow_mut().set.clear();
+    let term = by(&ui, "Open a shell in", AccessibleRole::Combobox).expect("the terminal row");
+    assert_eq!(term.accessible_value().as_deref(), Some("System default"));
+    term.invoke_accessible_increment_action();
+    assert!(picked.borrow().is_empty(), "a step wrote");
+    term.invoke_accessible_default_action();
+    by(&ui, "GNOME Terminal", AccessibleRole::ListItem).expect("a terminal found here").invoke_accessible_default_action();
+    assert_eq!(*picked.borrow(), ["gnome-terminal"]);
+    assert!(calls.borrow().set.is_empty(), "no `tunlion set` for a window preference");
     // Fleet is in the sidebar: this Mac holds a live owner key.
     assert!(by(&ui, "Fleet", AccessibleRole::Tab).is_some());
 

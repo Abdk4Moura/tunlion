@@ -425,6 +425,11 @@ pub struct Prefs {
     /// the icon; the window instead where there is no tray).
     #[serde(default)]
     pub first_run_seen: bool,
+    /// The terminal "Open a shell" starts (the owner's Q4: a setting picks
+    /// the terminal), as the window's Settings offers it. None: the system
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 /// Open tunlion in the browser instead of the app's native window? OFF by

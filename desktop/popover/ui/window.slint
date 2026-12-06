@@ -878,6 +878,10 @@ export component AppWindow inherits Window {
     in property <bool> set-unpack;
     in property <int> set-relay;
     in property <[Choice]> relay-choices;
+    // The terminal Open a shell starts (Q4): "System default" first, then
+    // the ones found here.
+    in property <int> set-terminal;
+    in property <[Choice]> terminal-choices;
     // `auto-accept` is in the CLI (send-as-request): 0 Nobody, 1 My devices,
     // 2 Chosen devices.
     in property <bool> auto-accept-live;
@@ -964,6 +968,7 @@ export component AppWindow inherits Window {
     callback reset-all();
     callback choose-drop();
     callback set-tray(string, bool);
+    callback set-terminal(string);
 
     title: "tunlion";
     min-width: 720px;
@@ -975,6 +980,7 @@ export component AppWindow inherits Window {
 
     property <bool> confirm-reset;
     property <bool> choosing-relay;
+    property <bool> choosing-terminal;
     property <bool> choosing-auto;
     property <bool> choosing-dev;
     property <bool> choosing-len;
@@ -2238,6 +2244,36 @@ export component AppWindow inherits Window {
                                             chosen(i) => {
                                                 root.choosing-relay = false;
                                                 root.set-value("relay", root.relay-choices[i].value, "", "");
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "Open a shell in";
+                                        sub: root.set-terminal == 0 ? "The terminal this computer opens by default" : "";
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SelectField {
+                                                width: 190px;
+                                                choices: root.terminal-choices;
+                                                picked: root.set-terminal;
+                                                spoken: "Open a shell in";
+                                                open <=> root.choosing-terminal;
+                                                pick(i) => {
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.choosing-terminal: HorizontalLayout {
+                                        alignment: end;
+                                        padding-right: 40px;
+                                        SelectList {
+                                            width: 190px;
+                                            choices: root.terminal-choices;
+                                            picked: root.set-terminal;
+                                            spoken: "Open a shell in";
+                                            chosen(i) => {
+                                                root.choosing-terminal = false;
+                                                root.set-terminal(root.terminal-choices[i].value);
                                             }
                                         }
                                     }

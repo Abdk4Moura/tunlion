@@ -790,17 +790,45 @@ fn sh_quote(s: &str) -> String {
     }
 }
 
-/// "Open a shell": the system terminal running `tl shell NAME` (the owner's
-/// Q4: the window never hosts a shell). (program, args) to try in order, per
-/// OS; the browser's web shell is the fallback when none starts. `tl` is the
-/// CLI the tray chose. Pure.
-pub fn terminal_commands(os: &str, tl: &str, device: &str, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
-    let line = format!("{} shell {}", sh_quote(tl), sh_quote(device));
-    match os {
-        "macos" => {
+/// The toast action that opens Settings when no terminal started.
+pub const PICK_TERMINAL: &str = "Open Settings";
+
+/// The terminals Settings offers for "Open a shell in" (the owner's Q4),
+/// as (value, label): "System default" (value "") first, then those `found`
+/// says are here. Pure: `found` answers for a program name (Linux,
+/// Windows) or an app (macOS).
+pub fn terminal_choices(os: &str, found: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    let known: &[(&str, &str)] = match os {
+        "macos" => &[("Terminal", "Terminal"), ("iTerm", "iTerm")],
+        "windows" => &[("wt", "Windows Terminal"), ("cmd", "Command Prompt")],
+        _ => &[
+            ("gnome-terminal", "GNOME Terminal"),
+            ("konsole", "Konsole"),
+            ("xfce4-terminal", "Xfce Terminal"),
+            ("kitty", "kitty"),
+            ("alacritty", "Alacritty"),
+            ("foot", "foot"),
+            ("wezterm", "WezTerm"),
+            ("xterm", "xterm"),
+        ],
+    };
+    let mut out = vec![(String::new(), "System default".to_string())];
+    out.extend(known.iter().filter(|(v, _)| found(v)).map(|(v, l)| (v.to_string(), l.to_string())));
+    out
+}
+
+/// One terminal running `line` (`tl shell NAME`), as (program, args).
+fn terminal_command(os: &str, term: &str, line: &str, tl: &str, device: &str) -> (String, Vec<String>) {
+    let sh = |pre: &[&str]| -> Vec<String> { pre.iter().map(|x| x.to_string()).chain(["sh".into(), "-c".into(), line.to_string()]).collect() };
+    match (os, term) {
+        ("macos", "iTerm") => {
+            let script = line.replace('\\', "\\\\").replace('"', "\\\"");
+            ("osascript".into(), vec!["-e".into(), format!("tell application \"iTerm\" to create window with default profile command \"{script}\"")])
+        }
+        ("macos", _) => {
             // AppleScript string: backslash and double quote escaped.
             let script = line.replace('\\', "\\\\").replace('"', "\\\"");
-            vec![(
+            (
                 "osascript".into(),
                 vec![
                     "-e".into(),
@@ -808,21 +836,44 @@ pub fn terminal_commands(os: &str, tl: &str, device: &str, env_terminal: Option<
                     "-e".into(),
                     "tell application \"Terminal\" to activate".into(),
                 ],
-            )]
+            )
         }
-        "windows" => vec![("cmd".into(), vec!["/C".into(), "start".into(), "tunlion shell".into(), "cmd".into(), "/K".into(), tl.into(), "shell".into(), device.into()])],
-        _ => {
-            let mut out = vec![];
-            if let Some(t) = env_terminal.filter(|t| !t.is_empty()) {
-                out.push((t.to_string(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
-            }
-            out.push(("x-terminal-emulator".into(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
-            out.push(("gnome-terminal".into(), vec!["--".into(), "sh".into(), "-c".into(), line.clone()]));
-            out.push(("konsole".into(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
-            out.push(("xterm".into(), vec!["-e".into(), "sh".into(), "-c".into(), line]));
-            out
+        ("windows", "wt") => ("wt".into(), vec!["new-tab".into(), "--title".into(), "tunlion shell".into(), tl.into(), "shell".into(), device.into()]),
+        ("windows", _) => ("cmd".into(), vec!["/C".into(), "start".into(), "tunlion shell".into(), "cmd".into(), "/K".into(), tl.into(), "shell".into(), device.into()]),
+        (_, "gnome-terminal") => (term.into(), sh(&["--"])),
+        (_, "kitty") | (_, "foot") => (term.into(), sh(&[])),
+        (_, "wezterm") => (term.into(), sh(&["start", "--"])),
+        _ => (term.into(), sh(&["-e"])),
+    }
+}
+
+/// "Open a shell": the system terminal running `tl shell NAME` (the owner's
+/// Q4: the window never hosts a shell, and a setting picks the terminal).
+/// (program, args) to try in order: the one picked in Settings (`chosen`),
+/// then the OS's usual ones. `tl` is the CLI the tray chose. Pure.
+pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+    let line = format!("{} shell {}", sh_quote(tl), sh_quote(device));
+    let mut out = vec![];
+    if let Some(t) = chosen.filter(|t| !t.is_empty()) {
+        out.push(terminal_command(os, t, &line, tl, device));
+    }
+    let usual: &[&str] = match os {
+        "macos" => &["Terminal"],
+        "windows" => &["cmd"],
+        _ => &["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"],
+    };
+    if os != "macos" && os != "windows" {
+        if let Some(t) = env_terminal.filter(|t| !t.is_empty()) {
+            out.push((t.to_string(), vec!["-e".into(), "sh".into(), "-c".into(), line.clone()]));
         }
     }
+    for t in usual {
+        let c = terminal_command(os, t, &line, tl, device);
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The OS's folder dialog for "Received files go to: Choose…", each
@@ -1075,20 +1126,48 @@ mod tests {
 
     #[test]
     fn open_a_shell_starts_the_system_terminal_with_tl_shell() {
-        let mac = terminal_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", "dovm", None);
+        let mac = terminal_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", "dovm", None, None);
         assert_eq!(mac[0].0, "osascript");
         assert_eq!(mac[0].1[1], "tell application \"Terminal\" to do script \"/Applications/tunlion.app/Contents/MacOS/tunlion shell dovm\"");
         // A name that is not plain is quoted for the shell, then for AppleScript.
-        let odd = terminal_commands("macos", "tl", "a b\"c", None);
+        let odd = terminal_commands("macos", "tl", "a b\"c", None, None);
         assert_eq!(odd[0].1[1], "tell application \"Terminal\" to do script \"tl shell 'a b\\\"c'\"");
-        let lin = terminal_commands("linux", "/usr/bin/tunlion", "dovm.lion", Some("kitty"));
+        let lin = terminal_commands("linux", "/usr/bin/tunlion", "dovm.lion", None, Some("kitty"));
         assert_eq!(lin[0], ("kitty".to_string(), ["-e", "sh", "-c", "/usr/bin/tunlion shell dovm.lion"].map(String::from).to_vec()));
         assert_eq!(lin.len(), 5, "$TERMINAL, then the usual terminals in order");
-        let win = terminal_commands("windows", r"C:\tl\tunlion.exe", "dovm", None);
+        let win = terminal_commands("windows", r"C:\tl\tunlion.exe", "dovm", None, None);
         assert_eq!(win[0].1.last().unwrap(), "dovm", "an argument of its own, never a shell line");
         assert_eq!(clipboard_commands("linux", true)[0].0, "wl-copy");
         assert_eq!(folder_pick_commands("macos")[0].1[1], "POSIX path of (choose folder with prompt \"Received files go to\")");
         assert_eq!(folder_pick_commands("linux").len(), 2);
+    }
+
+    /// Q4: the terminal picked in Settings is tried first, then the usual
+    /// ones; Settings offers only the terminals found here.
+    #[test]
+    fn the_terminal_picked_in_settings_is_tried_first() {
+        let tl = "/usr/bin/tunlion";
+        let line = "/usr/bin/tunlion shell pop-os";
+        let picked = terminal_commands("linux", tl, "pop-os", Some("alacritty"), Some("kitty"));
+        assert_eq!(picked[0], ("alacritty".to_string(), ["-e", "sh", "-c", line].map(String::from).to_vec()));
+        assert_eq!(picked[1].0, "kitty", "then $TERMINAL");
+        assert_eq!(picked.iter().map(|c| c.0.as_str()).collect::<Vec<_>>()[2..], ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]);
+        assert_eq!(terminal_commands("linux", tl, "pop-os", Some("gnome-terminal"), None)[0].1, ["--", "sh", "-c", line]);
+        assert_eq!(terminal_commands("linux", tl, "pop-os", Some("wezterm"), None)[0].1, ["start", "--", "sh", "-c", line]);
+        assert_eq!(terminal_commands("linux", tl, "pop-os", Some("foot"), None)[0].1, ["sh", "-c", line]);
+        // The system default ("") is the usual list, unchanged.
+        assert_eq!(terminal_commands("linux", tl, "pop-os", Some(""), None), terminal_commands("linux", tl, "pop-os", None, None));
+        let iterm = terminal_commands("macos", "tl", "dovm", Some("iTerm"), None);
+        assert_eq!(iterm[0].1[1], "tell application \"iTerm\" to create window with default profile command \"tl shell dovm\"");
+        assert!(iterm[1].1[1].contains("\"Terminal\""), "Terminal after it");
+        let wt = terminal_commands("windows", r"C:\tl\tunlion.exe", "dovm", Some("wt"), None);
+        assert_eq!(wt[0], ("wt".to_string(), ["new-tab", "--title", "tunlion shell", r"C:\tl\tunlion.exe", "shell", "dovm"].map(String::from).to_vec()));
+        assert_eq!(wt[1].0, "cmd");
+        // Settings: the system default first, then only what is here.
+        let here = terminal_choices("linux", |t| t == "konsole" || t == "xterm");
+        assert_eq!(here.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["", "konsole", "xterm"]);
+        assert_eq!(here[0].1, "System default");
+        assert_eq!(terminal_choices("windows", |_| false).len(), 1, "nothing found: only the system default");
     }
 
     #[test]

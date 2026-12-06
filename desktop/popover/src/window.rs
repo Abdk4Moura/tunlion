@@ -262,6 +262,16 @@ fn os_word() -> &'static str {
     }
 }
 
+/// Whether a terminal Settings may offer is on this computer: an app on
+/// macOS, a program on the PATH elsewhere.
+fn terminal_here(name: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return name == "Terminal" || std::path::Path::new(&format!("/Applications/{name}.app")).exists();
+    }
+    let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&exe).is_file()))
+}
+
 fn os_key() -> &'static str {
     if cfg!(target_os = "macos") {
         "macos"
@@ -682,6 +692,11 @@ fn render_settings(ui: &AppWindow, s: &State) {
             .collect(),
     ));
     ui.set_auto_accept(auto.and_then(|a| auto_choices.iter().position(|c| *c == a.value)).unwrap_or(0) as i32);
+    // Open a shell in (Q4): a render shows a fixed list, not this machine's.
+    let terms = if s.preview.is_some() { wm::terminal_choices(os_key(), |t| t == "Terminal" || t == "gnome-terminal") } else { wm::terminal_choices(os_key(), terminal_here) };
+    let picked = if s.preview.is_some() { String::new() } else { common::prefs().terminal.unwrap_or_default() };
+    ui.set_set_terminal(terms.iter().position(|(v, _)| *v == picked).unwrap_or(0) as i32);
+    ui.set_terminal_choices(list(terms.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()));
     sync(ui.get_advanced(), s.settings.iter().map(setting_row).collect(), |m| ui.set_advanced(m));
     sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.name.clone().into() }).collect(), |m| {
         ui.set_device_choices(m)
@@ -1196,12 +1211,13 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         ui.on_open_shell(move || {
             let name = c.st.borrow().sel.clone();
             let tl = common::which_cli::command_exe().display().to_string();
-            let cmds = wm::terminal_commands(os_key(), &tl, &name, std::env::var("TERMINAL").ok().as_deref());
+            let chosen = common::prefs().terminal;
+            let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
             if spawn_first(&cmds) {
                 c.say(3, format!("Opened a terminal with tl shell {name}."));
             } else {
                 open_in_browser(&format!("device={name}"));
-                c.say(3, format!("No terminal started here; {name} opens in the browser, with its web shell."));
+                c.toast(format!("No terminal found. Pick one in Settings. Meanwhile {name}'s page opens in the browser."), wm::PICK_TERMINAL, false);
             }
         });
     }
@@ -1499,6 +1515,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         // grants are read again, and Undo says so plainly if any did not come
         // back (a re-grant with identical terms can stay revoked).
         ui.on_toast_press(move || {
+            if let Some(ui) = c.ui.upgrade().filter(|ui| ui.get_toast_action() == wm::PICK_TERMINAL) {
+                ui.set_toast("".into());
+                c.select("settings");
+                return;
+            }
             if c.st.borrow().grant_busy {
                 return;
             }
@@ -1620,6 +1641,25 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     c2.say(2, "The menu bar app didn't apply it; nothing changed.");
                 }
             });
+        });
+    }
+    {
+        let c = c.clone();
+        // Open a shell in (Q4): the window's own preference, beside its
+        // others in prefs.json; read again on every Open a shell.
+        ui.on_set_terminal(move |value| {
+            let mut p = common::prefs();
+            p.terminal = Some(value.to_string()).filter(|v| !v.is_empty());
+            common::save_prefs(&p);
+            let saved = common::prefs().terminal == p.terminal;
+            if let Some(ui) = c.ui.upgrade() {
+                render_settings(&ui, &c.st.borrow());
+            }
+            if saved {
+                c.say(1, "Saved.");
+            } else {
+                c.say(2, "Couldn't save it; nothing changed.");
+            }
         });
     }
     {
