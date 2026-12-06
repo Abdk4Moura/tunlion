@@ -18,8 +18,10 @@
 //       passwordless sudo with its own HOME, in a pty; skipped where sudo is
 //       not available. The host's review and the guest's card both say
 //       "as root" before Accept, and after Accept the shell runs as root
-//       (the marker file is owned by uid 0). A1's card (a non-root host) is
-//       the control: it never says "as root".
+//       (the marker file is owned by uid 0).
+//   N1  a non-root host at a terminal never signs "as root": A1's host
+//       review and guest card name the owner's account, never root (the
+//       wiring of the terminal gate into what `add` signs; always runs)
 // Denied arms:
 //   D1  a picker-made code that shares only a port: the review shows no
 //       shell, no Open shell button, and a raw shell open sent past the UI is
@@ -208,12 +210,19 @@ async function rawShellOpen(page) {
 
   // ---- A1: desktop, default box, the README line.
   let a1Raw = null;
-  let a1Review = '';
   {
     const host = await startAdd(['--allow', 'shell', '--expires', '10m'], []);
+    // N1, the host's half, recorded before any guest connects: the review a
+    // non-root host printed above its code names its own account, never root.
+    const hostReview = host.log();
+    record('N1 host: a non-root host at a terminal never signs as root',
+      /Shell on this device, as your account/.test(hostReview) && !/as root/.test(hostReview),
+      `host review says root ${/as root/.test(hostReview)}; says your account ${/as your account/.test(hostReview)}`);
     const { ctx, page } = await openPage(browser, { width: 1280, height: 800 });
     const review = await redeem(page, host.code);
-    a1Review = review;
+    record('N1 card: the guest of a non-root host is never told root',
+      /Shell on that device, as its owner's account/.test(review) && !/as root/.test(review),
+      `card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}`);
     // 10 minutes counted from the end of the 10-minute claim window.
     const reviewOk = /Shell on that device/.test(review) && /for (19|20) min more \(ends at /.test(review)
       && /claim by \d\d:\d\d .* access ends by \d\d:\d\d at the latest/.test(host.log());
@@ -362,9 +371,8 @@ async function rawShellOpen(page) {
         try { owner = fs.statSync(shell.marker).uid; } catch {}
       }
       record('R1 root at a terminal: both sides say "as root", the shell runs as root',
-        !!code && /Shell on this device, as root/.test(said) && /Shell on that device, as root/.test(review) && ran && owner === 0
-          && /Shell on that device, as its owner's account/.test(a1Review) && !/as root/.test(a1Review),
-        `code ${code}; host review ${/as root/.test(said)}; card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}; marker ${ran}; owner uid ${owner}; control card ${JSON.stringify(a1Review.replace(/\s+/g, ' ').slice(0, 120))}`);
+        !!code && /Shell on this device, as root/.test(said) && /Shell on that device, as root/.test(review) && ran && owner === 0,
+        `code ${code}; host review ${/as root/.test(said)}; card ${JSON.stringify(review.replace(/\s+/g, ' ').slice(0, 160))}; marker ${ran}; owner uid ${owner}`);
       await ctx.close();
       spawnSync('sudo', ['-n', 'kill', String(r.pid)]);
     }
