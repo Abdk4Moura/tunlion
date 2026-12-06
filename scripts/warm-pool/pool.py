@@ -44,8 +44,10 @@ Safety:
 - `hold` stops leasing the same way on purpose: the leases already up keep
   serving and retire at their deadlines, nothing new is requested. `drain`
   instead releases every idle lease at once. `undrain` ends either.
-- Released leases have their workflow run cancelled and their ephemeral
-  device forgotten once it is offline (same rule as release_lease.py).
+- Released leases have their workflow run cancelled; the run's last step
+  (`down`) ends the device's membership (the auth key is ephemeral).
+- A lease is identified by the device ID its own run uploads, matched against
+  the devices redeemed under a key into --ci-group, never by its name.
 """
 from __future__ import annotations
 
@@ -59,6 +61,7 @@ import subprocess
 import sys
 import tarfile
 import io
+import zipfile
 import threading
 import time
 import traceback
@@ -76,24 +79,14 @@ SERVING = ("ready", "busy")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 LABEL_BASE = 90000
 
-# Probed on a candidate device: is this the daemon started by OUR run?
-# (Same check as appropriator-guardrails/lease_worker.py.)
-IDENTITY = r'''
-import os,json,sys
-expected=sys.argv[1]
-found=[]
-for p in os.listdir('/proc'):
-    if not p.isdigit(): continue
-    try:
-        cmd=open('/proc/'+p+'/cmdline','rb').read().split(b'\0')
-        if b'up' not in cmd or b'tunlion' not in cmd[0]: continue
-        env=dict(x.split(b'=',1) for x in open('/proc/'+p+'/environ','rb').read().split(b'\0') if b'=' in x)
-        if env.get(b'GITHUB_RUN_ID',b'').decode()==expected: found.append(int(p))
-    except OSError: pass
-assert len(found)==1, 'not this run'
-assert os.path.isfile('/home/runner/work/_temp/tunlion-work/worker.env'), 'not serving yet'
-print('LEASE_IDENTITY='+json.dumps({'run':expected,'daemon_pid':found[0]}))
-'''
+# A lease is the device its OWN workflow run says it is: the run uploads the
+# device ID that `up` printed when it redeemed the auth key (artifact
+# lease-identity-<label>), and the pool takes the one device redeemed under a
+# key into this group whose key starts with it. A name is never trusted: any
+# holder of the key chooses its own (TUNLION_NAME). The worker is addressed by
+# its full device key from then on.
+DEVICE_ID_RE = re.compile(r"^[0-9a-f]{16,64}$")
+READY = "test -f /home/runner/work/_temp/tunlion-work/worker.env"
 
 
 def utcnow() -> str:
@@ -116,6 +109,38 @@ def run(argv, timeout=30, input=None, env=None):
         return 124, "", "timeout"
     except OSError as e:
         return 127, "", str(e)
+
+
+def gh_bytes(path, timeout=60):
+    """Raw bytes of a GitHub API path (an artifact zip), or None."""
+    try:
+        r = subprocess.run(["gh", "api", "repos/" + REPO + "/" + path], capture_output=True, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def lease_device_id(zip_bytes):
+    """The device ID in a lease-identity artifact zip, or None. Pure."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+            v = z.read("device-id").decode().strip().lower()
+    except (zipfile.BadZipFile, KeyError, UnicodeDecodeError):
+        return None
+    return v if DEVICE_ID_RE.match(v) else None
+
+
+def redeemed_device(keys_json, group, device_id, now):
+    """The one full device key redeemed under a live key into `group` that
+    starts with `device_id`, or None when there is none or more than one. Pure."""
+    hits = set()
+    for k in keys_json.get("keys", []):
+        if group not in k.get("groups", []) or k.get("revoked") or k.get("expired"):
+            continue
+        if k.get("expires") and k["expires"] <= now:
+            continue
+        hits.update(d for d in k.get("devices", []) if d.startswith(device_id))
+    return hits.pop() if len(hits) == 1 else None
 
 
 def gh_api(path, method="GET", fields=None, timeout=30):
@@ -616,7 +641,7 @@ class Pool:
                 r = gh_api(f"actions/runs/{run_id}")
                 if r["status"] == "completed":
                     return self.fail_provision(label, f"lease run ended before it served: {r['conclusion']}")
-                name = self.find_worker(run_id)
+                name = self.find_worker(label, run_id)
                 if name:
                     with self.lock:
                         l["worker"] = name
@@ -629,22 +654,30 @@ class Pool:
             time.sleep(8)
         self.fail_provision(label, "the lease never served within 15 minutes")
 
-    def find_worker(self, run_id):
+    def find_worker(self, label, run_id):
+        """The full device key of the lease run `run_id` started, once it
+        serves; None before that (or if the run's claim matches no single
+        device redeemed into the CI group)."""
         with self.lock:
             taken = {v.get("worker") for v in self.live_leases().values() if v.get("worker")}
-        rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
+        arts = gh_api(f"actions/runs/{run_id}/artifacts").get("artifacts", [])
+        art = next((x for x in arts if x.get("name") == "lease-identity-" + label), None)
+        if not art:
+            return None
+        blob = gh_bytes(f"actions/artifacts/{art['id']}/zip")
+        dev_id = lease_device_id(blob) if blob else None
+        if not dev_id:
+            return None
+        rc, out, err = run(["tunlion", "keys", "--json"], timeout=30)
         if rc != 0:
             return None
-        devs = json.loads(out).get("data", {}).get("devices", [])
-        env = dict(os.environ, TUNLION_NO_WARM_REUSE="1")
-        for d in devs:
-            n = d.get("name", "")
-            if not n.startswith("ci-worker-") or not d.get("online") or n in taken:
-                continue
-            rc, out, err = run(["tunlion", "exec", n, "--", "python3", "-c", IDENTITY, run_id], timeout=25, env=env)
-            if rc == 0 and "LEASE_IDENTITY=" in out:
-                return n
-        return None
+        key = redeemed_device(json.loads(out), self.a.ci_group, dev_id, time.time())
+        if not key or key in taken:
+            return None
+        # A key member is reached only over this daemon's link, so the warm path
+        # stays on (no TUNLION_NO_WARM_REUSE); the key is unique to this lease.
+        rc, out, err = run(["tunlion", "exec", key, "--", "sh", "-c", READY], timeout=25)
+        return key if rc == 0 else None
 
     def ship(self, worker):
         buf = io.BytesIO()
@@ -730,18 +763,6 @@ class Pool:
                         cancelled = True
                     time.sleep(10)
                 note["run_completed"] = True
-            name = l.get("worker")
-            if name and re.fullmatch(r"ci-worker-dovm-\d+", name):
-                deadline = time.time() + 180
-                while time.time() < deadline:
-                    rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
-                    devs = {d["name"]: d for d in json.loads(out).get("data", {}).get("devices", [])} if rc == 0 else None
-                    if devs is not None and (name not in devs or not devs[name].get("online")):
-                        if name in devs:
-                            run(["tunlion", "devices", "forget", "-y", name], timeout=30)
-                            note["forgot"] = name
-                        break
-                    time.sleep(10)
         except Exception as e:
             note["error"] = repr(e)[:200]
         with self.lock:
@@ -939,6 +960,7 @@ def main():
                     help="1: build main's new tip on idle runners when main moves")
     ap.add_argument("--lease-ref", default=os.environ.get("WARM_POOL_LEASE_REF", "ci/tunlion-worker-cache-20261020"))
     ap.add_argument("--host-name", default="dovm")
+    ap.add_argument("--ci-group", default="ci", help="the group the lease auth key enrols into")
     ap.add_argument("--exclude", default=r"^(dependabot/|ci/devloop-results|gh-pages$)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
