@@ -855,16 +855,24 @@ fn add_local_owner_device_key(
     if let Some((_, disk_pub)) = read_owner_device_key(config_dir) {
         if let Some(kept) = owner_device_key_kept(&creds, &disk_pub) {
             let hex = hex::encode(disk_pub);
-            let state = if kept.live { "live" } else { "not removed (it may count again after an unfreeze)" };
-            return Err(err(
-                ExitKind::Denied,
+            let path = owner_device_key_path(config_dir);
+            let msg = if kept.live {
                 format!(
-                    "the key file {} holds the key of owner credential '{}' ({}), which is {state}; remove that credential first with `tunlion owner remove {hex}`",
-                    owner_device_key_path(config_dir).display(),
+                    "the key file {} holds the key of live owner credential '{}' ({}); remove that credential first with `tunlion owner remove {hex}`",
+                    path.display(),
                     kept.label,
                     &hex[..16]
-                ),
-            ));
+                )
+            } else {
+                format!(
+                    "the key file {} holds the key of owner credential '{}' ({}), which is not live (its device is frozen, or a key it rests on was cut) but not removed: it counts again once the freeze is lifted with owner proof, so its key is kept. To replace it instead, move {} aside first",
+                    path.display(),
+                    kept.label,
+                    &hex[..16],
+                    path.display()
+                )
+            };
+            return Err(err(ExitKind::Denied, msg));
         }
     }
     let (pkcs8, pub_bytes) = new_owner_device_key()?;
@@ -5071,7 +5079,8 @@ mod tests {
         let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
             Ok((sign_phrase(&phrase, obj), None))
         });
-        assert!(res.is_err(), "add-device overwrote a frozen key's file");
+        let msg = format!("{:#}", res.err().expect("add-device overwrote a frozen key's file"));
+        assert!(msg.contains("move") && msg.contains("aside") && !msg.contains("owner remove"), "{msg}");
         assert_eq!(std::fs::read(owner_device_key_path(&dir.0)).unwrap(), before);
         assert_eq!(file_key(&dir), first);
     }
