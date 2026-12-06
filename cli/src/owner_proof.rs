@@ -5349,7 +5349,7 @@ mod tests {
         assert_eq!(state(&ps), Some("live"));
         assert!(!record_own_declaration(&dir.0, &mut ps, &dev), "declared twice");
         drop(ps);
-        let ps = open_initialized_store_only(&dir.0, OwnerVerifier::tunlion()).unwrap();
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
         assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)), "the upgraded key does not count");
         // A key the phrase declared needs nothing.
         let dir2 = TempDir::new("declare-own-phrase");
