@@ -137,6 +137,45 @@ const offer = { type: 'access-offer', v: 1, snapshot: v.snapshot, signature: v.r
   eq(b.g.view().phase, 'ended', 'declined')
 }
 
+{ // The host changes what it shares while the guest is in (its "Change
+  // what's shared" / "Set a time limit"): the guest follows the revision.
+  const signRev = async (snap, key = hostKey) => ({ type: 'access-offer', v: 1, snapshot: snap, signature: hex(new Uint8Array(await crypto.subtle.sign('Ed25519', key, reviewBytes(canonicalSnapshot(snap))))) })
+  const activeGuest = async () => {
+    const r = guestRig()
+    await r.g.onControl(hostProof); await r.g.onControl(offer); await r.g.accept()
+    await r.g.onControl({ type: 'access-active', v: 1, id: v.binding.offer_id, revision: 1 })
+    return r
+  }
+  // A narrowing the host applied while active: in force at once, shell gone.
+  const narrow = await activeGuest()
+  const narrowed = { ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, shell: false }, state: 'Active', accepted_revision: 2 }
+  await narrow.g.onControl(await signRev(narrowed))
+  eq(narrow.g.view().phase, 'active', 'a narrowing stays active (no end)')
+  eq(narrow.g.view().shell, false, 'the removed shell is gone from the scope')
+  eq(narrow.g.ptyOpen(9, 80, 24), null, 'no shell opens after it was removed')
+  // A widening (a longer limit): reviewed again, accepted, then active.
+  const widen = await activeGuest()
+  const longer = { ...v.snapshot, revision: 2, lifetime: { ExpiresAt: v.now + 1200 }, state: 'Offered', accepted_revision: null }
+  await widen.g.onControl(await signRev(longer))
+  eq(widen.g.view().phase, 'review', 'a widening is reviewed again')
+  await widen.g.accept()
+  const acc = widen.sent.at(-1)
+  eq(acc.type === 'access-accept' && acc.revision === 2, true, 'acceptance names revision 2')
+  eq(await verify(guest, acceptanceBytes(canonicalSnapshot(longer)), unhex(acc.signature)), true, 'acceptance signs revision 2')
+  await widen.g.onControl({ type: 'access-active', v: 1, id: v.binding.offer_id, revision: 2 })
+  eq(widen.g.view().phase, 'active', 'active on revision 2')
+  // Refused, fail closed: not signed by the host, not newer, not this agreement.
+  const forged = await activeGuest()
+  await forged.g.onControl(await signRev(narrowed, guestKey))
+  eq(forged.g.view().reason, 'the offer was not signed by the device that made the code', 'a revision not signed by the host ends it')
+  const older = await activeGuest()
+  await older.g.onControl(await signRev({ ...v.snapshot, state: 'Active', accepted_revision: 1 }))
+  eq(older.g.view().reason, 'the changed offer is older than the one in force', 'a revision that is not newer ends it')
+  const other = await activeGuest()
+  await other.g.onControl(await signRev({ ...narrowed, name: 'someone-else' }))
+  eq(other.g.view().reason, 'the changed offer is not for this agreement', 'a revision for another agreement ends it')
+}
+
 { // Leaving: our End, the host's receipt, our confirmation.
   const { g, sent } = guestRig()
   await g.onControl(hostProof)

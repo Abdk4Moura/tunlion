@@ -195,6 +195,22 @@ export function offerProblem(binding, s, localPeer, now) {
   return null
 }
 
+/// AuthenticatedReview::review_revision without the signature: why a new
+/// revision of the agreement under review may not be taken, or null. The
+/// host may change what it shares (its "Change what's shared" and "Set a
+/// time limit"), never who the agreement is between. Pure.
+export function revisionProblem(prev, s, now) {
+  const eq = (a, b) => a.length === b.length && a.every((x, i) => x === b[i])
+  if (s.id !== prev.id || !eq(s.peer, prev.peer) || !eq(s.host_peer, prev.host_peer)
+    || s.relationship !== prev.relationship || s.name !== prev.name
+    || s.claim_expires_at !== prev.claim_expires_at) return 'the changed offer is not for this agreement'
+  if (s.revision <= prev.revision) return 'the changed offer is older than the one in force'
+  if (['Ended', 'Declined', 'Expired'].includes(s.state)) return 'the agreement has ended'
+  if (expired(s.lifetime, now)) return 'the offer has expired'
+  if (s.spec.device_network) return 'the offer includes device networking, which this page cannot show'
+  return null
+}
+
 /// What the guest is offered, in the words the CLI's review uses. Pure.
 export function scopeLines(spec) {
   const lines = []
@@ -329,15 +345,21 @@ export class TemporaryGuest {
       }
       case 'access-offer': {
         if (!this.hostProven) throw new Error('the offer arrived before the other device proved itself')
-        if (this.snapshot) throw new Error('a changed offer is not supported here; ask for a fresh code')
         const s = canonicalSnapshot(msg.snapshot)
         const sig = unhex(msg.signature)
         if (!s || !sig || sig.length !== 64) throw new Error('the offer was malformed')
-        const problem = offerProblem(this.binding, s, this.local, this.now())
+        // The first offer is checked against the code; a later revision (the
+        // host changed what it shares or its time limit) against the
+        // agreement in force.
+        const problem = this.snapshot ? revisionProblem(this.snapshot, s, this.now()) : offerProblem(this.binding, s, this.local, this.now())
         if (problem) throw new Error(problem)
         if (!(await this.verify(this.host, reviewBytes(s), sig))) throw new Error('the offer was not signed by the device that made the code')
         this.snapshot = s
-        this._set('review')
+        // A narrowing the host applied while active is already in force
+        // (the host's engine accepted it): show it, nothing to sign. Anything
+        // else is reviewed again before it applies.
+        if (s.state === 'Active' && s.accepted_revision === s.revision) this._set('active')
+        else this._set('review')
         return
       }
       case 'access-active': {
