@@ -46,8 +46,15 @@ Invariants:
   ESCALATE    nothing a thief signs with the Mac's keys removes the phrase or
               another rank-2 key, or survives the owner's rank-3 freeze; a rank-1
               key never adds or removes a rank-2 key
-  KIND        every credential ranks as the checker's own table gives for its
-              kind, whatever rank an object states
+  KIND        a credential's live rank is 0 or what the checker's own table
+              gives for its kind: no re-declaration raises the owner's keys
+  KEYDECL     a key's rank and holder come from its declarations, by tier: the
+              phrase's, then the key's own, then any other key's; differing
+              declarations in the deciding tier poison the key, and no hash or
+              arrival order decides. Another key's declaration about a key the
+              phrase declared changes nothing, so a rank-2 thief cannot touch
+              the owner's other keys; its declarations die with it, and only
+              live declarations make a device an owner device
   HELD        a key held on a device (an owner-device key, or a passkey made in
               that device's hardware) counts for nothing while the device is cut
               at any rank: a rank-1 freeze of the primary suspends its rank-2
@@ -292,53 +299,136 @@ class Engine:
 
     # --- ranks: the phrase (3), passkeys and the primary-device key (2), owner-device keys (1) ---
     def _ranks(self):
-        """Rank is the credential's kind (kind_rank), never what an object
-        states. Rank 3 is the genesis phrase and is never removed. A key is
-        added only by a signer of at least its rank. Who added what is kept,
-        so a key lapses with every key it rests on."""
-        def stated(o):
-            return o[2] if MUTANT == "stated-rank-trusted" else kind_rank(o[1])
-        self.adders = {}
-        self.r3 = {o[1] for o in self.of("genesis") if stated(o) == 3}
-        r2 = {o[1] for o in self.of("genesis") if stated(o) == 2}
-        r1 = {o[1] for o in self.of("genesis") if stated(o) == 1}
-        for c in self.r3 | r2 | r1:
-            self.adders[c] = {"OWNER"}
-        for rank, have in ((2, r2), (1, r1)):
-            grew = True
-            while grew:
-                grew = False
-                for o in self.of("cred_add"):
-                    c, sg = o[1], o[-1]
-                    if stated(o) != rank or c in self.r3 or (rank == 1 and c in r2):
-                        continue
-                    ok = sg in self.r3 or sg in r2 or (rank == 1 and sg in r1) or \
-                        (rank == 2 and MUTANT == "rank-uncapped" and sg in HELD_ON)
-                    if ok and sg not in self.adders.get(c, ()):
-                        self.adders.setdefault(c, set()).add(sg)
-                        have.add(c)
-                        grew = True
-        self.r2_all, self.r1_all = r2, r1
-        if MUTANT == "rank2-removes-phrase":
-            self.r3 -= {o[1] for o in self.of("cred_rm") if o[1] in self.r3 and o[-1] in r2}
+        """A credential's rank and holder come from its DECLARATIONS (the
+        genesis and each cred_add of its key), never from where an object is
+        held in the store. A declaration is admitted only when its signer's
+        rank is at least the rank it declares; rank 3 is only the genesis.
 
-    def live(self, c, cut, gone, seen=()):
+        The gate (KEYDECL): a declaration about key K decides K's rank and
+        holder only by tier: rank-3 declarations first, then K's own
+        (signed by K), then foreign ones (any other signer); the first tier
+        with a live declaration decides. Differing declarations within that
+        tier poison K: it counts for nothing. No order of arrival or hash
+        decides. Liveness still follows every chain of keys that added K."""
+        def drank(o):
+            r = o[2]
+            return 2 if MUTANT == "device-key-rank2" and r == 1 else r
+        decls = []                                  # (key, rank, holder, signer, index)
+        for i, o in enumerate(self.of("genesis")):
+            decls.append((o[1], drank(o), HELD_ON.get(o[1]), "OWNER", ("g", i)))
+        for i, o in enumerate(self.of("cred_add")):
+            holder = o[3] if len(o) == 5 else HELD_ON.get(o[1])
+            decls.append((o[1], drank(o), holder, o[-1], ("c", i)))
+        self.r3 = {d[0] for d in decls if d[3] == "OWNER" and d[1] == 3}
+        static = {c: 3 for c in self.r3}
+        for d in decls:
+            if d[3] == "OWNER" and d[1] in (1, 2):
+                static[d[0]] = max(static.get(d[0], 0), d[1])
+        admitted = [d for d in decls if d[3] == "OWNER"]
+        grew = True
+        while grew:
+            grew = False
+            for d in decls:
+                if d in admitted or d[1] not in (1, 2) or d[0] in self.r3:
+                    continue
+                ok = static.get(d[3], 0) >= d[1] or \
+                    (d[1] == 2 and MUTANT == "rank-uncapped" and d[3] in HELD_ON)
+                if ok:
+                    admitted.append(d)
+                    static[d[0]] = max(static.get(d[0], 0), d[1])
+                    grew = True
+        self.decls = admitted
+        self.adders = {}
+        for d in admitted:
+            if d[3] != d[0]:
+                self.adders.setdefault(d[0], set()).add(d[3])
+        self.r2_all = {d[0] for d in admitted if d[1] == 2}
+        self.r1_all = {d[0] for d in admitted if d[1] == 1}
+        if MUTANT == "rank2-removes-phrase":
+            self.r3 -= {o[1] for o in self.of("cred_rm") if o[1] in self.r3 and o[-1] in self.r2_all}
+
+    def _decl_live(self, d, cut, gone, seen):
+        """A declaration counts while its signer does: the genesis and the
+        phrase always, K about itself while K is otherwise live."""
+        sg = d[3]
+        if MUTANT == "adder-not-followed" and d[1] == 1:
+            return True
+        return sg == "OWNER" or sg in self.r3 or sg == d[0] or self.live(sg, cut, gone, seen + (d[0],))
+
+    def effective(self, c, cut, gone, seen=()):
+        """(rank, holder) of key c from its deciding tier of live
+        declarations, or None when none is live or the tier conflicts."""
+        ds = [d for d in self.decls if d[0] == c and self._decl_live(d, cut, gone, seen)]
+        if not ds:
+            return None
+        if MUTANT == "redeclare-holder-trusted":
+            last = ds[-1]                           # the latest declaration wins
+            return (max(d[1] for d in ds), last[2])
+        if MUTANT == "redeclare-kind-trusted":
+            tier = ds
+            return (max(d[1] for d in tier), tier[0][2])
+        if MUTANT == "first-by-hash-wins":
+            first = min(ds, key=lambda d: H(list(d[:4])))
+            return (first[1], first[2])
+        if MUTANT == "foreign-redeclare-poisons":
+            tiers = [ds]
+        else:
+            t3 = [d for d in ds if d[3] == "OWNER" or d[3] in self.r3]
+            t2 = [d for d in ds if d[3] == c]
+            t1 = [d for d in ds if d not in t3 and d not in t2]
+            tiers = [t3, t2, t1]
+        top = next(t for t in tiers if t)
+        if len({(d[1], d[2]) for d in top}) > 1:
+            return None                             # conflicting declarations poison the key
+        return (top[0][1], top[0][2])
+
+    def live(self, c, cut, gone, seen=(), rank=None):
         """Credential c is live against the devices in `cut` and the removed
-        credentials in `gone`: its device is not cut and some key that added
-        it is live, back to the genesis."""
+        credentials in `gone`: some chain of keys that added it is live back
+        to the genesis, its deciding declarations agree, it ranks at least
+        `rank`, and the device they hold it on is not cut."""
         if c in self.r3:
             return True
-        if c in seen or c in gone or c not in self.adders:
+        if c in seen or c in gone or c not in self.adders and not any(
+                d[0] == c and d[3] == "OWNER" for d in self.decls):
             return False
-        if HELD_ON.get(c) in cut and MUTANT != "freeze-partial" and not (
-                MUTANT == "held-passkey-survives-device-cut" and c in self.r2_all):
+        eff = self.effective(c, cut, gone, seen)
+        if eff is None:
             return False
-        if MUTANT == "adder-not-followed" and c in self.r1_all:
+        r, holder = eff
+        if rank is not None and r < rank:
+            return False
+        if holder in cut and MUTANT != "freeze-partial" and not (
+                MUTANT == "held-passkey-survives-device-cut" and r >= 2):
+            return False
+        if MUTANT == "adder-not-followed" and r == 1:
             return True
-        return any(a == "OWNER" or self.live(a, cut, gone, seen + (c,)) for a in self.adders[c])
+        if any(d[0] == c and d[3] == "OWNER" for d in self.decls):
+            return True
+        return any(self.live(a, cut, gone, seen + (c,)) for a in self.adders.get(c, ()) if a != c)
 
     def rank(self, c):
         return 3 if c in self.r3 else 2 if c in self.r2_all else 1 if c in self.r1_all else 0
+
+    def rank_live(self, c):
+        """c's rank now: its deciding declaration's, 0 when it is dead."""
+        if c in self.r3:
+            return 3
+        if not self.live(c, self.cut, self.gone):
+            return 0
+        return self.effective(c, self.cut, self.gone)[0]
+
+    def owner_devices(self):
+        """Devices holding an owner key, by live declarations only."""
+        out = set()
+        for c in {d[0] for d in self.decls}:
+            if MUTANT == "dead-declaration-makes-owner-device":
+                out |= {d[2] for d in self.decls if d[0] == c and d[2]}
+                continue
+            eff = self.effective(c, self.cut, self.gone)
+            if eff and eff[1]:
+                out.add(eff[1])
+        return out
 
     # --- freezes and removals: rank 3, then 2, then 1; monotone, no timestamps ---
     def _cuts(self):
@@ -357,7 +447,7 @@ class Engine:
         # rank-3 cut removes it (or the device it is held on, or its adder)
         gone2 = {o[1] for o in self.of("cred_rm") if o[1] in self.r2_all and o[-1] in self.r3}
         s2 = {c for c in self.r2_all
-              if self.live(c, set() if MUTANT == "rank-order" else cut3, gone2)}
+              if self.live(c, set() if MUTANT == "rank-order" else cut3, gone2, rank=2)}
         if MUTANT == "rank2-removes-rank2":
             gone2 |= {o[1] for o in self.of("cred_rm") if o[1] in self.r2_all and o[-1] in s2 and o[-1] != o[1]}
             s2 -= gone2
@@ -366,13 +456,13 @@ class Engine:
         f2 = {f[1] for f in f2 if not lifted(f, self.r3)}
         cut32 = cut3 | f2 | rem2
         # rank 1: as before, against the rank-3 and rank-2 cuts
-        s1a = {c for c in self.r1_all if self.live(c, cut32, gone2)}
+        s1a = {c for c in self.r1_all - s2 if self.live(c, cut32, gone2, rank=1)}
         gone1 = {o[1] for o in self.of("cred_rm") if o[1] in s1a and o[-1] != o[1]
                  and (o[-1] in self.r3 or o[-1] in s2 or (MUTANT == "rank1-removes" and o[-1] in s1a))}
         s1 = s1a - gone1
 
         def unfrozen(f):
-            return any(u[1] == f and HELD_ON.get(u[-1]) != f[1] and (u[-1] in self.r3 or u[-1] in s2 or u[-1] in s1)
+            return any(u[1] == f and self.holder_of(u[-1]) != f[1] and (u[-1] in self.r3 or u[-1] in s2 or u[-1] in s1)
                        for u in self.of("unfreeze"))
         f1 = {f[1] for f in self.of("freeze") if f[-1] in s1 and not unfrozen(f)}
         rem1 = {o[1] for o in self.of("remove") if o[-1] in s1}
@@ -382,6 +472,12 @@ class Engine:
         self.frozen = f3 | f2 | f1
         self.removed = rem3 | rem2 | rem1
         self.cut = self.frozen | self.removed
+        self.owner_devs = self.owner_devices()
+
+    def holder_of(self, c):
+        """The device c's deciding declaration holds it on, or None."""
+        eff = self.effective(c, set(), set())
+        return eff[1] if eff else None
 
     def cred_ok(self, c):
         """Does owner proof by c count for anything beyond freezes and removals?"""
@@ -706,7 +802,8 @@ class Engine:
                 if o[1] == t and o[3] == verb and (o[2] == s or MUTANT == "allowance-wrong-subject")
                 and exc_until(o) > self.now
                 and (self.cred_ok(o[-1]) or (MUTANT == "allowance-survives-signer-cut" and self.rank(o[-1])))
-                and (self.rank(o[-1]) >= 2 or MUTANT == "allowance-by-rank1")
+                and (self.rank_live(o[-1]) >= 2 or MUTANT == "allowance-by-rank1"
+                     or (MUTANT == "allowance-survives-signer-cut" and self.rank(o[-1]) >= 2))
                 and (o not in self.revoked or MUTANT == "allowance-survives-revoke")]
 
     def exception(self, t, s, verb):
@@ -728,7 +825,7 @@ class Engine:
         loc = self.local.get(t, {})
         if "explicit_only" in loc:
             return loc["explicit_only"]
-        return t in OWNER_DEVICES and MUTANT != "owner-devices-open"
+        return t in self.owner_devs and MUTANT != "owner-devices-open"
 
     def decide(self, t, s, verb, arg=None):
         loc = self.local.get(t, {})
@@ -766,7 +863,7 @@ class Engine:
             return True, "EXCEPTION"
         if self.never(t, verb) and MUTANT != "rules-beat-never":
             return False, "NEVER"
-        if verb == "shell" and t in OWNER_DEVICES and not loc.get("admin_shell_open") \
+        if verb == "shell" and t in self.owner_devs and not loc.get("admin_shell_open") \
                 and MUTANT not in ("owner-shell-open", "rules-beat-never"):
             return False, "OWNERSHELL"
         return (True, "GRANT") if self.granted(t, s, verb, None) else (False, self.refusal(t, s, verb, None))
@@ -925,8 +1022,9 @@ def random_action(rng, objs, now, thief, variant):
     if r < 0.51:
         if rng.random() < 0.5:
             c = rng.choice(("pk2", "pkphone", "okT", "pkT", "okZ"))
-            # a device key may state rank 2; its kind decides
-            return ("obj", ("cred_add", c, rng.choice((1, 2)) if c.startswith("ok") else 2, rng.choice(creds)))
+            # declared as its kind; re-declarations of another kind or holder
+            # are the adversary's (thief_extras)
+            return ("obj", ("cred_add", c, kind_rank(c), rng.choice(creds)))
         return ("obj", ("cred_rm", rng.choice(("pk1", "pk2", "pkmac", "pkphone", "phrase", "okmac", "okphone", "okT")),
                         rng.choice(creds)))
     if r < 0.55:
@@ -997,10 +1095,11 @@ QUERIES = [(t, s, verb, None) for t in OWN + ("solo",) for s in DEVICES for verb
 
 # The checker's own credential table, written out per credential of the cast and
 # kept apart from the engine's kind_of / RANK_OF_KIND: the rank of each kind, and
-# what each name is. An object's stated rank is never consulted.
+# what each name is. The engine's declarations are never consulted.
 CHECK_RANK = {"phrase": 3, "passkey": 2, "device": 1}
 CHECK_KIND = {"phrase": "phrase", "pk1": "passkey", "pk2": "passkey", "pkmac": "passkey", "pkphone": "passkey",
-              "pkT": "passkey", "okmac": "device", "okphone": "device", "okT": "device", "okZ": "device"}
+              "pkT": "passkey", "okmac": "device", "okphone": "device", "okT": "device", "okZ": "device",
+              "okW": "device"}
 
 
 def check_rank(c):
@@ -1478,8 +1577,9 @@ def rank_check(e, objs):
         if not any(check_rank(r) >= need for r in removers):
             return f"ESCALATE violated: {c} was removed by a key of rank below {need}"
     for c in sorted(e.r1_all | e.r2_all):
-        if e.rank(c) != check_rank(c):
-            return f"KIND violated: {c} ranks {e.rank(c)}, its kind {CHECK_KIND.get(c)} ranks {check_rank(c)}"
+        r = e.rank_live(c)
+        if r not in (0, check_rank(c)):
+            return f"KIND violated: {c} ranks {r}, its kind {CHECK_KIND.get(c)} ranks {check_rank(c)}"
         if HELD_ON.get(c) in e.cut and e.cred_ok(c):
             return f"HELD violated: {c} still signs while {HELD_ON[c]}, which holds it, is cut"
     return None
@@ -1616,7 +1716,7 @@ def thief_objects(k):
         ("unfreeze", ("freeze", "mac", "phrase"), k),
         ("unfreeze", ("freeze", "mac", "pk1"), k),
         ("cred_add", "pkT", 2, k),
-        ("cred_add", "okT", 2, k),                 # a device key stating rank 2
+        ("cred_add", "okT", 1, k),                 # a device key of its own
         ("cred_rm", "phrase", k),
         ("cred_rm", "pk1", k),
         ("freeze", "pop", k),
@@ -1630,9 +1730,18 @@ def thief_objects(k):
 
 def thief_extras(variant):
     """What the keys the thief added sign, and the Mac's second key: added all
-    together (not as subsets, which would multiply the enumeration by 2^8) to
+    together (not as subsets, which would multiply the enumeration by 2^12) to
     every subset of thief_objects."""
-    x = [("cred_rm", "okphone", mac_key(variant)),
+    k = mac_key(variant)
+    x = [("cred_rm", "okphone", k),
+         # re-declarations (KEYDECL): the Mac's key about itself, held
+         # elsewhere; about the owner's keys, another kind or holder; and a
+         # key it adds held on a server
+         ("cred_add", k, kind_rank(k), "pop", k), ("cred_add", k, kind_rank(k), "dovm", k),
+         ("cred_add", "okphone", 2, None, k), ("cred_add", "okW", 1, "pop", k)]
+    if variant == "passkeys":
+        x += [("cred_add", "pk1", 2, "pop", k), ("cred_add", "pk1", 1, "mac", k)]
+    x += [
          ("enrol", "x1", FOREVER, "okT"), ("remove", "dovm", "okT"),
          ("freeze", "phone", "pkT"), ("enrol", "ci1", FOREVER, "pkT"), ("cred_add", "okZ", 1, "pkT"),
          ("exception", "dovm", "x1", "shell", None, "pkT"), ("freeze", "dovm", "okZ")]
@@ -1677,14 +1786,17 @@ def adversarial_check():
                     if e.decide("pop", "mac", "files")[0] or e.decide("dovm", "x1", "shell")[0] \
                             or e.decide("pop", "x1", "shell")[0]:
                         return n, "FREEZE violated: the stolen device or its additions are still allowed"
+                    if e.owner_devs & {"pop", "dovm"}:
+                        return n, "KEYDECL violated: a declaration by a cut key makes a server an owner device"
         # before the owner acts: the thief can enrol and redeem (the honest risk)
         # but never touch the phrase or the owner's other rank-2 keys, and a
         # rank-1 key never adds a rank-2 one
         e = Engine(objs + th[9:11], local, 10)
         if e.member_until("ci1") <= 10:
             return n, "LIVE violated: a redemption the Mac recorded does not admit ci1 (the checks above are vacuous)"
-        for m in range(8):
-            for subset in itertools.combinations(th[:7] + extras[:1], m):
+        for m in range(9):
+            redecl = [o for o in extras if o[0] == "cred_add" and len(o) == 5]
+            for subset in itertools.combinations(th[:7] + extras[:1] + redecl[:1] + redecl[2:3] + redecl[4:], m):
                 n += 1
                 o = objs + list(subset)
                 e = Engine(o, local, 10)
@@ -2425,13 +2537,18 @@ ADVERSARIAL_MUTANTS = [
     ("unfreeze-any", "FREEZE", "the thief's owner key lifts the owner's freeze"),
     ("rank-uncapped", "ESCALATE", "a rank-1 device key adds a rank-2 key"),
     ("freeze-partial", "FREEZE|HELD", "a frozen device's owner key keeps signing"),
-    ("adder-not-followed", "FREEZE", "a key the thief added keeps signing after the freeze"),
+    # its declaration counting is also what KEYDECL sees (a server made an owner device)
+    ("adder-not-followed", "FREEZE|KEYDECL", "a key the thief added keeps signing after the freeze"),
     ("rank2-removes-phrase", "ESCALATE", "a rank-2 key removes the phrase"),
     ("rank2-removes-rank2", "ESCALATE", "a rank-2 key removes another rank-2 key"),
     ("rank2-freeze-final", "FREEZE", "a rank-2 freeze or removal outlives the rank-3 cut of its key"),
     ("rank-order", "ESCALATE|FREEZE", "rank-2 keys are evaluated before the rank-3 cuts"),
-    ("stated-rank-trusted", "KIND", "a credential ranks as the object states, not as its kind"),
     ("device-key-rank2", "KIND", "an owner-device key ranks 2"),
+    ("redeclare-holder-trusted", "ESCALATE|HELD|FREEZE", "the latest declaration of a key decides where it is held"),
+    ("redeclare-kind-trusted", "KIND", "any live declaration of a key may raise its rank"),
+    ("foreign-redeclare-poisons", "ESCALATE", "another key's declaration about a key pinned by the phrase poisons it"),
+    ("first-by-hash-wins", "ESCALATE|HELD|FREEZE", "of differing declarations, the one with the smallest hash decides"),
+    ("dead-declaration-makes-owner-device", "KEYDECL", "a declaration by a cut key still makes its device an owner device"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
@@ -2557,9 +2674,17 @@ def fixture_rows():
         if k == "pkmac":
             row("rank2-cannot-remove-phrase", objs + [("cred_rm", "phrase", k), ("enrol", "x1", FOREVER, "phrase")],
                 local, 5, ("pop", "x1", "files", None), expect=(True, "GRANT"))
-            row("device-key-stated-rank2", objs + [("cred_add", "okT", 2, k), ("cred_add", "pkT", 2, "okT"),
-                                                   ("enrol", "x1", FOREVER, "pkT")],
+            # KEYDECL: the Mac's key re-declaring itself held elsewhere does
+            # not survive the phrase's freeze of the Mac
+            row("redeclared-holder-ignored", objs + [("cred_add", k, 2, "pop", k), ("enrol", "x1", FOREVER, k),
+                                                     ("freeze", "mac", "phrase")],
                 local, 5, ("pop", "x1", "files", None), expect=(False, "NOCHAIN"))
+            # another key's declaration about a key the phrase pinned changes
+            # nothing: pk1 still freezes at rank 2
+            if passkeys:
+                row("foreign-redeclare-ignored", objs + [("cred_add", "pk1", 1, "mac", k), ("freeze", "dovm", "pk1"),
+                                                         ("unfreeze", ("freeze", "dovm", "pk1"), k)],
+                    local, 5, ("pop", "dovm", "files", None), expect=(False, "FREEZE"))
         else:
             row("rank1-cannot-remove", objs + [("cred_rm", "okphone", k), ("enrol", "x1", FOREVER, "okphone")],
                 local, 5, ("pop", "x1", "files", None))
