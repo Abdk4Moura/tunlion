@@ -126,9 +126,11 @@ pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
 
 /// The owner-proof command that lets THIS device connect to the services
 /// `peer` publishes (a grant on a device covers every service it publishes;
-/// which one was refused is not known here).
+/// which one was refused is not known here). Always the device, never its
+/// group: a group target does not cover a device's services (only a
+/// `svcgroup:` does), so `--on group:ci` would grant nothing here.
 pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
-    format!("tunlion grant {} connect --on {}", word(&crate::display_name()), grant_target(peer))
+    format!("tunlion grant {} connect --on {}", word(&crate::display_name()), word(peer))
 }
 
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).

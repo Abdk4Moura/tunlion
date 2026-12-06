@@ -526,6 +526,37 @@ mod tests {
         let mut g = Grant { from: Grantee::Device(paired), target: Target::Device(member), ..g };
         assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).is_err());
         assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[paired], now).is_ok());
+
+        // A device in a group (a key-joined runner is in its key's groups)
+        // is named by the group: the printed `--on group:ci` parses with the
+        // real CLI, names the group, and the owner-proof grant made from it
+        // lets this device open a shell there.
+        ps.insert_signed(&by_phrase(Object::Tag { device: member, group: "ci".into() })).unwrap();
+        let on_member = |ps: &PersistentAccessStore| decide(ps.store(), &member, ps.local_state(), &me, &shell, now).0;
+        assert!(!on_member(&ps), "refused before the remedy");
+        let line = crate::refusal::grant_shell_cmd(
+            &device_id(&me),
+            &crate::refusal::grant_target_for("a1b2c3d4e5f6a7b8c9d0", Some(&["ci".to_string()])),
+        );
+        assert!(line.ends_with(" shell --on group:ci"), "{line}");
+        let argv: Vec<&str> = line.split_whitespace().collect();
+        let Some(crate::Cmd::Grant { from, verb, on, until, .. }) =
+            <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the group remedy parses").cmd
+        else {
+            panic!("not a grant: {line}")
+        };
+        let mut g = Grant {
+            intro: None,
+            from: parse_grantee(&from, ps.store()).unwrap(),
+            verb: parse_grant_verb(&verb).unwrap(),
+            target: parse_target(on.as_deref(), me, ps.store()).unwrap(),
+            until: grant_until(until.as_deref(), now).unwrap(),
+        };
+        assert_eq!(g.target, Target::Group("ci".into()));
+        assert!(!is_device_layer(&g.target, &me), "a group grant needs owner proof");
+        attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap();
+        ps.insert_signed(&by_phrase(Object::Grant(g))).unwrap();
+        assert!(on_member(&ps), "the group remedy, run as printed, allows the shell");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
