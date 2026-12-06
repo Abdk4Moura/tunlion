@@ -555,7 +555,8 @@ mod tests {
         assert!(msg.contains("tunlion shell p1-a --request"), "{msg}");
         assert!(msg.contains("tunlion add --for person --allow transfer,shell"), "{msg}");
         // The grant that does work: run on p1-a itself, naming this device as
-        // p1-a files it (shell-gates gateA1 runs it end to end).
+        // p1-a files it. shell-gates gateA1b runs the printed line as typed on
+        // the refusing device, and gateB opens the shell through that grant.
         assert!(msg.contains("its owner runs on 'p1-a': tunlion grant p1-b shell"), "{msg}");
         assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
         assert!(!msg.contains("pending add grant"), "{msg}");
