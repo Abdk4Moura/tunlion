@@ -17,6 +17,7 @@ on:
       - "cli/src/touchid.rs"
       - "cli/src/touchid_digest.rs"
       - "cli/src/platform/touchid.rs"
+      - "cli/src/platform/mod.rs"
       - "cli/src/owner_proof.rs"
       - "cli/src/main.rs"
       - "cli/build.rs"

@@ -1248,6 +1248,11 @@ pub(crate) struct MigrationSummary {
 /// This device's Touch ID key file. An unreadable one is moved aside
 /// (`touchid-key.json.unreadable.<now>`), said once, and treated as absent:
 /// it can neither be offered nor overwritten.
+///
+/// A live key file that is only briefly unreadable (a read error, not
+/// corruption) is moved aside the same way, and `add-passkey` then makes a
+/// second key. Nothing is lost: renaming the moved file back to
+/// `touchid-key.json` (and removing the second key's credential) recovers it.
 fn load_touchid_key_or_set_aside(config_dir: &Path) -> Result<Option<crate::touchid::KeyFile>> {
     match crate::touchid::load_key(config_dir) {
         Ok(k) => Ok(k),
