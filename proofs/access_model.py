@@ -430,7 +430,12 @@ class Engine:
                 out |= {d[2] for d in self.decls if d[0] == c and d[2]}
                 continue
             eff = self.effective(c, self.cut, self.gone)
-            if eff and eff[1]:
+            # the key must rest on something live: the genesis, the phrase,
+            # or a live key that added it (a dead key's own declaration counts
+            # for nothing)
+            rests = any(d[0] == c and d[3] == "OWNER" for d in self.decls) or any(
+                a in self.r3 or self.live(a, self.cut, self.gone) for a in self.adders.get(c, ()) if a != c)
+            if eff and eff[1] and rests:
                 out.add(eff[1])
         return out
 
