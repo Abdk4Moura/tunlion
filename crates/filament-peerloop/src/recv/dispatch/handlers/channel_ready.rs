@@ -443,6 +443,7 @@ impl RecvLoop<'_> {
                             l3.add_peer(&pid, &l3_name, ip.into(), Some(v4.into()), Some(pending.pubkey), t.clone())
                                 .await;
                             l3_verified.insert(pid.clone(), pending.pubkey);
+                            conn.note_announced_key(&pid, pending.pubkey);
                             // Store overlay addresses for `tunlion addr <device>`,
                             // only under a name the link proved.
                             if let Some(record) = crate::petname::overlay_record_name(
@@ -606,7 +607,7 @@ impl RecvLoop<'_> {
                 }
             }
         }
-        if let Some(dk) = self.peer_device_key(&pid) {
+        if let Some(dk) = self.cut_key(&pid) {
             if self.enforce_peer_not_cut(&pid, &dk).await {
                 return Ok(());
             }

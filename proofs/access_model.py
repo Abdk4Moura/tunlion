@@ -380,6 +380,15 @@ class Engine:
                          and self.owner_enrolled(x[-1])]
                 if lefts:
                     until = min(until, min(lefts))
+            if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
+                # the device's own record of its departure (`tunlion down`):
+                # its own engine ends the membership then, before any member's
+                # signed record of it can reach it, and for good. Its clock is
+                # not the recorder's, so no comparison with the redemption
+                # time: a store that holds a departure is done.
+                left = self.local.get(d, {}).get("left")
+                if left is not None:
+                    until = min(until, left)
             best = (until, set(groups))
         return best
 
@@ -1191,6 +1200,23 @@ def fixed_cases():
     e = Engine(objs + [key, red], local, 5)
     if e.member_until("ci1") <= 5:
         return "LIVE violated: an ephemeral device that has not left lost its enrolment"
+    # the device that left records its own departure: under its own view it is
+    # no longer in its key's groups, so a grant to the group reaches it no more
+    gci = ("grant", ("dev", "dovm"), "shell", ("group", "ci"), FOREVER, "pk1")
+    gone = {d: dict(x) for d, x in local.items()}
+    gone["ci1"] = dict(gone["ci1"], left=3)
+    e = Engine(objs + [key, red, gci], gone, 5)
+    if e.member_until("ci1") > 5 or e.decide("ci1", "dovm", "shell")[0]:
+        return "KEYJOIN violated: a device that left still serves under its key membership"
+    e = Engine(objs + [key, red, gci], local, 5)
+    if not e.decide("ci1", "dovm", "shell")[0]:
+        return "LIVE violated: a group grant does not reach a key-joined device that has not left"
+    # the device's clock may be behind its recorder's: a departure it
+    # recorded "before" its redemption still ends the membership
+    early = {d: dict(x) for d, x in local.items()}
+    early["ci1"] = dict(early["ci1"], left=0)
+    if Engine(objs + [key, red], early, 5).member_until("ci1") > 5:
+        return "KEYJOIN violated: a departure stamped by a slow clock left the device a member"
     # an end handed out is the cascade's end, not the grant's own
     o = objs + [("enrol", "x1", 9, "pk1"), ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")]
     e = Engine(o, local, 5)
@@ -2007,6 +2033,7 @@ ENGINE_MUTANTS = [
     ("rank2-cuts-lapse", "FREEZE", "a rank-2 freeze lapses when its credential is removed"),
     ("rank1-removes", "ESCALATE", "a rank-1 key removes a credential"),
     ("ephemeral-forever", "KEYJOIN", "an ephemeral enrolment outlives the device's departure"),
+    ("self-left-ignored", "KEYJOIN", "a device that left keeps its key membership in its own view"),
     ("key-in-everyone", "KEYJOIN", "a key-joined device is part of Everyone"),
     ("unvalidated-key", "KEYJOIN", "a redemption without the key's secret admits a device"),
     ("any-recorder", "KEYJOIN", "a redemption recorded by any device counts"),
@@ -2138,6 +2165,16 @@ def fixture_rows():
             row("until-exception", objs + [("never", "pop", "shell", "pk1"),
                                            ("exception", "pop", "dovm", "shell", 8, "pk1")],
                 local, 5, ("pop", "dovm", "shell", None))
+        # an ephemeral key-joined device under its own view, before and after
+        # it recorded its own departure (and one from before it joined)
+        key = ("authkey", "k9", ("ci",), None, FOREVER, True, "pub-k9", g)
+        red = ("redeem", "k9", "ci1", 1, 1, "sig:pub-k9", "dovm")
+        gci = ("grant", ("dev", "dovm"), "shell", ("group", "ci"), FOREVER, g)
+        for tag, left in (("key-joined-here", None), ("key-joined-left", 3), ("key-joined-left-before", 0)):
+            loc = {d: dict(x) for d, x in local.items()}
+            if left is not None:
+                loc["ci1"] = dict(loc["ci1"], left=left)
+            row(tag, objs + [key, red, gci], loc, 5, ("ci1", "dovm", "shell", None))
     return rows
 
 

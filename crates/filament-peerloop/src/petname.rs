@@ -22,6 +22,28 @@ pub fn overlay_record_name(verified_name: Option<&str>) -> Option<String> {
     verified_name.map(str::to_string)
 }
 
+/// How many hex characters of a device key make its key name: 20 (80 bits,
+/// as strong as the overlay address the key also derives).
+pub const KEY_NAME_HEX: usize = 20;
+
+/// A device's key name: the first [`KEY_NAME_HEX`] hex characters of its key.
+/// The name a device has where nobody gave it a petname and nothing proved
+/// one; never a name the device chose for itself. Pure.
+pub fn key_name(key: &[u8; 32]) -> String {
+    hex::encode(&key[..KEY_NAME_HEX / 2])
+}
+
+/// Is `name` a key name or a longer key prefix: 20 to 64 hex characters? Pure.
+pub fn is_key_name(name: &str) -> bool {
+    (KEY_NAME_HEX..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Does the key name (or longer prefix) `name` name `key`? False for anything
+/// that is not a key name. Case-insensitive, as hex is. Pure.
+pub fn key_name_matches(name: &str, key: &[u8; 32]) -> bool {
+    is_key_name(name) && hex::encode(key).starts_with(&name.to_ascii_lowercase())
+}
+
 /// The two names the petname rule reads, so it can be stated without `Link`.
 pub trait LinkPetname {
     /// The devices.json petname this link PROVED as (`Link::verified_name`).

@@ -343,9 +343,7 @@ impl RecvLoop<'_> {
     ) {
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
-        if peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
-        }) {
+        if let Some(cut) = self.cut_key(&pid) {
             if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
                 let refusal =
                     crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
@@ -354,14 +352,12 @@ impl RecvLoop<'_> {
                 refusal.annotate(&mut f);
                 let _ = t.send_control(&f).await;
             }
-            if let Some(dk) = peer_dk {
-                if super::control_links::allow_rate_limited(
-                    &mut self.reads.denied_history_rate,
-                    &dk,
-                    Duration::from_secs(10),
-                ) {
-                    self.record_access_history(dk, "shell", "denied");
-                }
+            if super::control_links::allow_rate_limited(
+                &mut self.reads.denied_history_rate,
+                &cut,
+                Duration::from_secs(10),
+            ) {
+                self.record_access_history(cut, "shell", "denied");
             }
             return;
         }
@@ -505,9 +501,7 @@ impl RecvLoop<'_> {
     ) -> Result<Step> {
         let peer_dk = self.peer_device_key(&pid);
         let sid = l2::wire_sid(&v);
-        if peer_dk.is_some_and(|dk| {
-            super::control_links::check_peer_cut(&self.reads.access_cache, &dk)
-        }) {
+        if let Some(cut) = self.cut_key(&pid) {
             if let (Some(t), Some(sid)) = (self.conn.transport_of(&pid), sid) {
                 let refusal =
                     crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
@@ -516,14 +510,12 @@ impl RecvLoop<'_> {
                 refusal.annotate(&mut f);
                 let _ = t.send_control(&f).await;
             }
-            if let Some(dk) = peer_dk {
-                if super::control_links::allow_rate_limited(
-                    &mut self.reads.denied_history_rate,
-                    &dk,
-                    Duration::from_secs(10),
-                ) {
-                    self.record_access_history(dk, "shell", "denied");
-                }
+            if super::control_links::allow_rate_limited(
+                &mut self.reads.denied_history_rate,
+                &cut,
+                Duration::from_secs(10),
+            ) {
+                self.record_access_history(cut, "shell", "denied");
             }
             return Ok(Step::NextPass);
         }

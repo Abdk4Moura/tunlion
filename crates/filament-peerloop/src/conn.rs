@@ -509,6 +509,12 @@ pub struct Link {
     pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
     pub identity_device_pub: Option<[u8; 32]>,
+    /// The device key this link proved by a verified overlay announce: the
+    /// announce is signed by the overlay key (which is the device key) over
+    /// this link's channel binding. Set only where the announce verified
+    /// (`l3_verified`), so a link on an access channel that never paired
+    /// still has a key the access engine can decide on. Never a name.
+    pub announced_device_pub: Option<[u8; 32]>,
     /// Identity cert user_pub (set when identity-expose is verified).
     pub identity_user_pub: Option<[u8; 32]>,
     /// Binding strength of the identity fields (set alongside them).
@@ -921,6 +927,11 @@ pub struct Conn {
     /// their device, as (pid, display name). A one-shot receive reads them as
     /// refusals: its sender is gone and was told why, so nothing will come.
     pub cut_senders: Vec<(String, String)>,
+    /// Links whose identity proof is of another tunlion version, as (pid,
+    /// the line saying which side to update). A one-shot receive ends with
+    /// it as a refusal instead of waiting for a proof that cannot come.
+    /// (pid, the name the link is shown under, the line).
+    pub version_refusals: Vec<(String, String, &'static str)>,
     /// rung-1 (TUNLION_DIRECT): in-flight direct-QUIC attempts, keyed by peer
     /// sid. While an attempt is pending we do NOT establish WebRTC for that peer
     /// (sequential, per the design review, avoids two transports racing to
@@ -1129,6 +1140,16 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
 }
 
 impl Conn {
+    /// A verified overlay announce on `pid` proved `key` (the overlay key is
+    /// the device key). Recorded on the link so the access engine can decide
+    /// on it and a warm request can be placed by it; a link that already
+    /// authenticated another key keeps it (`access_gate::identity_or_announced`).
+    pub fn note_announced_key(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            l.announced_device_pub = Some(key);
+        }
+    }
+
     /// A peer's `caps` arrived on `pid`: note whether the far end said it is
     /// the device's daemon (`"daemon": true`). Sticky: a pid is one process,
     /// so a later `caps` without it (an older build) does not unsay it.
@@ -1259,6 +1280,7 @@ fn with_link_observations<R>(
             idle_ms: l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms()),
             age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
             peer_daemon: l.peer_daemon,
+            device_key: crate::access_gate::peer_device_key(l),
         })
         .collect();
     f(&links)
@@ -1315,6 +1337,7 @@ impl Conn {
             sources: SourceRouting::default(),
             recv_done: false,
             cut_senders: Vec::new(),
+            version_refusals: Vec::new(),
             direct_pending: SimHashMap::default(),
             direct: DirectRaceState::default(),
             lan: None,

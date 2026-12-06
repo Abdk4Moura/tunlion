@@ -172,6 +172,14 @@ pub(crate) fn has_identity() -> bool {
         || local_device_cert_path().exists()
 }
 
+/// An identity, or a current membership in an access mesh (a device that
+/// joined with an auth key has neither an owner key nor a certificate, and is
+/// a member all the same). What the read-only verbs (`status`, `devices`) ask
+/// before answering "no identity". Reads only.
+pub(crate) fn has_identity_or_membership() -> bool {
+    has_identity() || crate::auth_keys::self_membership().is_some()
+}
+
 /// The read-only answer on a device with no identity: say so, mint nothing,
 /// and fail with `ExitKind::NoIdentity` (exit 9). Under `--json` the answer is
 /// the failure envelope with `"identity": null` (and `"configured": false`,

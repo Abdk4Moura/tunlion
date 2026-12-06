@@ -178,15 +178,24 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// The device key the peer on `pid` authenticated: the one rule
+    /// (`access_gate::peer_device_key`) every decision, gossip and placement
+    /// uses. A cut check reads [`Self::cut_key`] instead.
     pub(in crate::recv::dispatch) fn peer_device_key(&self, pid: &str) -> Option<[u8; 32]> {
+        self.conn.link(pid).and_then(crate::access_gate::peer_device_key)
+    }
+
+    /// A cut key `pid`'s link names in any way ([`cut_check_keys`]), or
+    /// `None`. Cut checks read this wide set: a link that merely carries a
+    /// cut device's key is dropped, whether or not it authenticated it.
+    pub(in crate::recv::dispatch) fn cut_key(&self, pid: &str) -> Option<[u8; 32]> {
         #[cfg(feature = "mesh")]
         let verified = self.mesh.l3_verified.get(pid).copied();
         #[cfg(not(feature = "mesh"))]
         let verified = None;
-        resolve_peer_device_key(
-            self.conn.link(pid).and_then(|l| l.identity_device_pub),
-            verified,
-        )
+        cut_check_keys(self.conn.link(pid), verified)
+            .into_iter()
+            .find(|k| self.reads.access_cache.is_peer_cut(k))
     }
 
     /// The key access-object gossip with `pid` is scoped by
@@ -824,6 +833,17 @@ pub(crate) fn gossip_peer_key(link: Option<&crate::conn::Link>, l3_verified_pub:
     resolve_peer_device_key(link.and_then(crate::access_gate::peer_device_key), l3_verified_pub)
 }
 
+/// Every key a cut check reads for a link: each key the link names, resolved
+/// or not ([`crate::access_gate::link_named_keys`]), and the key its L3
+/// announce verified. Wider than any decision's key on purpose. Pure.
+pub(crate) fn cut_check_keys(link: Option<&crate::conn::Link>, l3_verified_pub: Option<[u8; 32]>) -> Vec<[u8; 32]> {
+    let mut keys: Vec<[u8; 32]> = link.into_iter().flat_map(crate::access_gate::link_named_keys).collect();
+    if let Some(k) = l3_verified_pub.filter(|k| !keys.contains(k)) {
+        keys.push(k);
+    }
+    keys
+}
+
 pub(crate) fn resolve_peer_device_key(
     identity_pub: Option<[u8; 32]>,
     l3_verified_pub: Option<[u8; 32]>,
@@ -871,6 +891,71 @@ mod tests {
         // An L3 announce the mesh verified still scopes the link.
         assert_eq!(gossip_peer_key(Some(&carried), Some(k)), Some(k));
         assert_eq!(gossip_peer_key(None, Some(k)), Some(k));
+    }
+
+    /// A cut check reads every key a link names, authenticated or not, and
+    /// the L3-verified key: a link that only carries a cut device's key is
+    /// still caught, where a decision's narrow key sees nothing.
+    #[test]
+    fn a_cut_check_sees_a_key_the_link_carries_without_authenticating_it() {
+        use super::cut_check_keys;
+        use crate::shell_gate::link_fixture::link;
+        use filament_cap::capability::{BindingStrength, IdentityState};
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let (k, a, l3) = ([0x22u8; 32], [0x33u8; 32], [0x44u8; 32]);
+
+        // A key carried, unresolved: no key for a decision, the key for a cut check.
+        let mut carried = link(host.clone(), Some(k), None);
+        carried.identity_binding = BindingStrength::Proven;
+        carried.identity_state = IdentityState::Pending;
+        assert_eq!(crate::access_gate::peer_device_key(&carried), None);
+        assert_eq!(cut_check_keys(Some(&carried), None), vec![k]);
+
+        // A proof that no longer holds on this link.
+        let mut moved = link(host.clone(), Some(k), None);
+        moved.verified_name = None;
+        moved.identity_proven_fps = Some(("EXPORTER aa".into(), "EXPORTER aa".into()));
+        assert_eq!(crate::access_gate::peer_device_key(&moved), None);
+        assert_eq!(cut_check_keys(Some(&moved), None), vec![k]);
+
+        // An announce on a link that proved a record's name.
+        let mut named = link(host.clone(), None, None);
+        named.identity_state = IdentityState::Pending;
+        named.identity_binding = BindingStrength::None;
+        named.verified_name = Some("laptop".into());
+        named.announced_device_pub = Some(a);
+        assert_eq!(crate::access_gate::peer_device_key(&named), None);
+        assert_eq!(cut_check_keys(Some(&named), None), vec![a]);
+
+        // The L3-verified key, with or without a link, once each.
+        assert_eq!(cut_check_keys(Some(&named), Some(l3)), vec![a, l3]);
+        assert_eq!(cut_check_keys(Some(&named), Some(a)), vec![a]);
+        assert_eq!(cut_check_keys(None, Some(l3)), vec![l3]);
+    }
+
+    /// Every cut check in the handlers reads the wide set (`cut_key`), never
+    /// the decision's narrow key (`peer_device_key`).
+    #[test]
+    fn every_handler_cut_check_reads_the_wide_key_set() {
+        let files = [
+            ("control.rs", include_str!("control.rs")),
+            ("channel_ready.rs", include_str!("channel_ready.rs")),
+            ("control_identity.rs", include_str!("control_identity.rs")),
+            ("control_shell.rs", include_str!("control_shell.rs")),
+            ("control_files.rs", include_str!("control_files.rs")),
+        ];
+        let mut sites = 0;
+        for (name, text) in files {
+            let narrow = [concat!("peer_device_key(&pid) {\n            if self.enforce_peer", "_not_cut"),
+                          concat!("peer_dk.is_some_and(|dk| {\n            super::control_links::check_peer", "_cut")];
+            for n in narrow {
+                assert!(!text.contains(n), "{name}: a cut check reads the narrow key");
+            }
+            let wide = text.matches(concat!("self.cut", "_key(&pid)")).count();
+            assert!(wide >= 1, "{name}: no cut check reads the wide key set");
+            sites += wide;
+        }
+        assert_eq!(sites, 6, "the six cut checks: control, channel_ready, control_identity, control_shell x2, control_files");
     }
 
     #[test]

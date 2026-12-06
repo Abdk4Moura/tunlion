@@ -342,6 +342,17 @@
       ]
     },
     {
+      "path": "cli/tests/prompt-tty-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/prompt-tty-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/approve-widen-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/approve-widen-gates.sh",
@@ -1011,6 +1022,17 @@
       ],
       "activation": "manual",
       "invoked_by": []
+    },
+    {
+      "path": "proofs/wg_psk_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/wg_psk_model.py --self-test",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
     },
     {
       "path": "proofs/card_vectors.py",

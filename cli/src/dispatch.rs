@@ -1195,13 +1195,23 @@ pub(crate) async fn async_main() -> Result<()> {
             // the offline budget runs out. Asked over the control socket
             // because a stop signal drops the daemon loop at once. Advisory:
             // a box that cannot say goodbye still stops.
-            if crate::enrollment::joined_ephemeral() || crate::auth_keys::self_ephemeral() {
+            let key_ephemeral = crate::auth_keys::self_ephemeral();
+            if crate::enrollment::joined_ephemeral() || key_ephemeral {
                 if let Some(reply) = crate::ctl::try_depart().await {
                     if reply["told"].as_u64().unwrap_or(0) > 0 {
                         crate::ui::say("  told the owner this ephemeral device is leaving");
                         // Let the goodbye leave before the links close.
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
+                }
+            }
+            // Gone for good in its own view too, told or not: a daemon started
+            // again on this config directory serves nobody under that key.
+            if key_ephemeral {
+                // Best effort: a store that cannot be written must not leave
+                // the daemon running. Said, and the stop goes ahead.
+                if let Err(e) = crate::auth_keys::record_own_departure() {
+                    crate::ui::critical(&format!("  could not record this device's departure in its store: {e:#}"));
                 }
             }
             down_cmd()
@@ -1592,7 +1602,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // `status` that exits nonzero. A keyless device that
                     // paired by code still lists its devices, with the hint.
                     let nothing_to_list = crate::identity_flow::devices_has_nothing_to_list(
-                        crate::identity_flow::has_identity(),
+                        crate::identity_flow::has_identity_or_membership(),
                         crate::device_view::device_entries(None).len(),
                     );
                     if nothing_to_list && (json || ui_caps.json) {
@@ -1667,9 +1677,12 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
+                        if let Some(block) = devices_view::key_members_block(warm.as_ref()) {
+                            crate::outln!("{block}");
+                        }
                         // Read only: a device with no identity is told how to
                         // get one, and nothing is minted by looking.
-                        if !crate::identity_flow::has_identity() {
+                        if !crate::identity_flow::has_identity_or_membership() {
                             // Paired by code with no identity of its own: `init`
                             // would make this device its OWN owner, the wrong
                             // thing for a device that belongs to someone here.

@@ -1071,6 +1071,22 @@ pub(crate) fn rows_below(width: usize, cols: usize) -> usize {
     width.saturating_sub(1) / cols.max(1)
 }
 
+/// Clear a line prompt drawn `rows` rows below its first row, leaving the
+/// cursor at column 0 of that first row. Pure.
+///
+/// The first row is cleared with erase-line, never erase-below: an erase-below
+/// issued at the top-left cell clears the whole screen, and tmux (and other
+/// terminals with scroll-on-clear) then pushes the screen into scrollback. A
+/// prompt on the top row, as after `clear`, then left one copy of itself in
+/// the history for every key typed. Rows a wrapped answer used below the first
+/// are cleared from the second row, which is never the top-left cell.
+pub(crate) fn line_clear(rows: usize) -> String {
+    if rows == 0 {
+        return "\r\x1b[K".to_string();
+    }
+    format!("\x1b[{rows}A\r\x1b[K\x1b[B\x1b[J\x1b[A")
+}
+
 /// Ask one line. At a terminal this reads keys in raw mode (see the section
 /// comment); anything else reads one cooked line, and end of input cancels:
 /// a closed stdin is not a person pressing Enter.
@@ -1109,8 +1125,7 @@ fn raw_line(prompt: &str, opts: &LineOpts<'_>) -> std::io::Result<LineAnswer> {
     let mut rows = 0;
     let mut draw = |buf: &str, rows: &mut usize| -> std::io::Result<()> {
         let shown: String = if opts.hidden { String::new() } else { buf.to_string() };
-        let up = if *rows > 0 { format!("\x1b[{}A", *rows) } else { String::new() };
-        write!(err, "{up}\r\x1b[J{prompt}{shown}")?;
+        write!(err, "{}{prompt}{shown}", line_clear(*rows))?;
         err.flush()?;
         *rows = rows_below(visible_width(prompt) + visible_width(&shown), term_width());
         Ok(())
@@ -1135,12 +1150,14 @@ fn raw_line(prompt: &str, opts: &LineOpts<'_>) -> std::io::Result<LineAnswer> {
             },
             _ => continue,
         }
-        draw(&buf, &mut rows)?;
+        // A hidden answer shows nothing, so the line never changes: drawn once.
+        if !opts.hidden {
+            draw(&buf, &mut rows)?;
+        }
     };
     let mut err = std::io::stderr();
     if opts.erase {
-        let up = if rows > 0 { format!("\x1b[{rows}A") } else { String::new() };
-        write!(err, "{up}\r\x1b[J")?;
+        write!(err, "{}", line_clear(rows))?;
     } else {
         write!(err, "\r\n")?;
     }
@@ -1203,6 +1220,20 @@ mod tests {
         assert_eq!(rows_below(80, 80), 0);
         assert_eq!(rows_below(81, 80), 1);
         assert_eq!(rows_below(161, 80), 2);
+    }
+
+    #[test]
+    fn a_line_redraw_never_erases_below_from_the_first_row() {
+        // One row: return and erase the line, nothing that clears the screen.
+        assert_eq!(line_clear(0), "\r\x1b[K");
+        // Wrapped: back to the first row, erase it, and clear the rest from
+        // the second row (never the top-left cell), then come back up.
+        assert_eq!(line_clear(2), "\x1b[2A\r\x1b[K\x1b[B\x1b[J\x1b[A");
+        for rows in 0..4 {
+            let seq = line_clear(rows);
+            let first_row = seq.split("\x1b[B").next().unwrap_or("");
+            assert!(!first_row.contains("\x1b[J"), "erase-below on the first row: {seq:?}");
+        }
     }
 
     #[test]

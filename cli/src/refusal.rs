@@ -138,6 +138,44 @@ pub(crate) fn remedy_with(
     me: &str,
     reinvite: Option<&Reinvite>,
 ) -> (String, Option<String>) {
+    remedy_for_device(code, peer, me, reinvite, this_device_was_a_member())
+}
+
+/// Was THIS device ever a mesh member (its own access store)? The imperative
+/// shell around [`remedy_code`]. Unit tests see a device that never was one, so
+/// no test's answer depends on another test's config dir; `remedy_code` and
+/// [`remedy_for_device`] are tested for both answers.
+#[cfg(not(test))]
+fn this_device_was_a_member() -> bool {
+    crate::auth_keys::ever_a_member()
+}
+#[cfg(test)]
+fn this_device_was_a_member() -> bool {
+    false
+}
+
+/// The code whose remedy fits THIS device. An ended access (`Expired`, or a
+/// key membership's `MembershipEnded`) on a device that was never a mesh
+/// member here was an invitation's or a pairing's end: the invitation's
+/// re-admission steps. On a mesh member (enrolled, key-joined, departed) it
+/// never advises a reset: that would wipe an enrolled device. Pure.
+pub(crate) fn remedy_code(code: Code, ever_a_member: bool) -> Code {
+    match code {
+        Code::Expired | Code::MembershipEnded if ever_a_member => Code::MembershipEnded,
+        Code::Expired | Code::MembershipEnded => Code::Expired,
+        c => c,
+    }
+}
+
+/// [`remedy_with`] for a device whose mesh membership history is given. Pure.
+pub(crate) fn remedy_for_device(
+    code: Code,
+    peer: &str,
+    me: &str,
+    reinvite: Option<&Reinvite>,
+    ever_a_member: bool,
+) -> (String, Option<String>) {
+    let code = remedy_code(code, ever_a_member);
     let me_w = word(me);
     match code {
         // Not a grant (nothing to grant to an ended principal) and not the
@@ -152,6 +190,17 @@ pub(crate) fn remedy_with(
             format!(
                 "the invitation or pairing that admitted this device has ended, so '{peer}' refuses everything from it. Only its owner can admit it again:\n    {}",
                 reinvite_steps(peer, &me_w, reinvite).join("\n    ")
+            ),
+            None,
+        ),
+        // What the access rested on ended: a key membership (a runner that
+        // left, a key that expired, an admission that lapsed), an enrolment
+        // or an introduction. Nothing to run on THIS device, and never a
+        // reset: this device may be an enrolled member (do-vm), and a reset
+        // would wipe it. The owner restores access, or a new runner joins.
+        Code::MembershipEnded => (
+            format!(
+                "what this access rested on has ended on '{peer}': a membership through an auth key (the device left, its key expired or its admission lapsed), an enrolment, or an introduction. Nothing on this device needs to change. A runner that left does not come back: start a new one from a fresh config directory. Otherwise its owner can grant access again with owner proof."
             ),
             None,
         ),
@@ -357,7 +406,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 9] = [
+    const ALL: [Code; 10] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -367,7 +416,56 @@ mod tests {
         Code::UserDropUnavailable,
         Code::Unrecognized,
         Code::Expired,
+        Code::MembershipEnded,
     ];
+
+    /// An ended membership (a key member that left, expired or lapsed; an
+    /// ended enrolment or introduction) is refused with its own code, and its
+    /// remedy never tells the asking device to reset or join again: that
+    /// device may be an enrolled member, and a reset would wipe it.
+    #[test]
+    fn an_ended_membership_never_advises_a_reset() {
+        let r = Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
+            "shell",
+            Some("dovm".into()),
+        );
+        assert_eq!(r.code, Code::Expired);
+        assert_eq!(code_from_reason(&r.reason), Some(Code::Expired));
+        let (text, cmd) =
+            remedy_for_device(r.code, "e6d8ea7639d488fdb004", "dovm", reinvite_from_reason(&r.reason).as_ref(), true);
+        assert!(cmd.is_none());
+        for bad in ["reset", "join --invite-file", "invitation", "tunlion down"] {
+            assert!(!text.contains(bad), "{bad}: {text}");
+        }
+        assert!(text.contains("e6d8ea7639d488fdb004"), "{text}");
+    }
+
+    /// The same ended chain on a device that was never a mesh member (it was
+    /// admitted by an invitation or a pairing) gets the invitation's
+    /// re-admission steps, the same for every verb (exec, forward).
+    #[test]
+    fn an_ended_chain_on_an_invited_device_gives_the_invitation_steps() {
+        assert_eq!(remedy_code(Code::MembershipEnded, false), Code::Expired);
+        assert_eq!(remedy_code(Code::Expired, false), Code::Expired);
+        assert_eq!(remedy_code(Code::Expired, true), Code::MembershipEnded);
+        assert_eq!(remedy_code(Code::MembershipEnded, true), Code::MembershipEnded);
+        assert_eq!(remedy_code(Code::NotGranted, false), Code::NotGranted);
+        let expired = remedy_for_device(Code::Expired, "alpha", "guest", None, false);
+        for what in ["shell", "forward"] {
+            let r = Refusal::from_verdict(
+                filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
+                what,
+                Some("guest".into()),
+            );
+            let got = remedy_for_device(r.code, "alpha", "guest", reinvite_from_reason(&r.reason).as_ref(), false);
+            assert_eq!(got, expired, "{what}");
+            for step in ["tunlion devices forget ", "tunlion add --for ", "tunlion reset -y", "tunlion join --invite-file ", "tunlion up --detach"] {
+                assert!(got.0.contains(step), "{what} lacks {step}: {}", got.0);
+            }
+            assert!(!got.0.contains("with a fresh invitation"), "{}", got.0);
+        }
+    }
 
     #[test]
     fn a_missing_grant_is_not_reported_as_serving_off() {
