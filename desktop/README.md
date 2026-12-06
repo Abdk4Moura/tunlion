@@ -158,7 +158,7 @@ notifications do.
   again as it grows. Under Wayland, or with no icon position, it is a
   normal framed window.
 - **Screen readers:** the asks are list items ("jane asks for shell on
-  dovm, asked 1m ago, from the notification"), the length is a combobox
+  dvps, asked 1m ago, from the notification"), the length is a combobox
   with its value, and the buttons say whose ask they answer ("Decline
   jane's ask for shell", "Accept jane for 1 hour").
 - **The webview popover, for one release:** `TUNLION_POPOVER=webview` in the
@@ -195,11 +195,11 @@ desktop-window-design.md with the owner's settled answers.
   terminal running `tl shell NAME`; the window never hosts a shell; the
   browser's web shell when no terminal starts), Send files, Open folders
   (`tl mount`, then the folder in Finder or Explorer). Then the plain lines
-  ("pop-os can use this Mac for: files, folders"; the other direction only
+  ("studio can use this Mac for: files, folders"; the other direction only
   where `devices NAME --json` says it), a reachability sentence with Check
   now (`reach --json`), recent activity, and Details folded away. A `⋯`
   menu copies the CLI command for each verb.
-- **Requests** use the popover's ask card: a sentence ("pop-os asks to
+- **Requests** use the popover's ask card: a sentence ("studio asks to
   open folders"), Decline, then Accept, whose button names the length.
   Picking a length writes nothing; Return never presses Accept. "No end"
   is two steps in place (the window only). An ask for another device names
@@ -289,7 +289,7 @@ Reduce Motion, Windows animations off).
 
 Every new ask gets a notification, with or without a tray icon, once per ask.
 Several at once give one: "3 devices ask for access". One ask says who, what
-and how long ("pop-os asks for shell", "For 1 hour on this Mac"), and has two
+and how long ("studio asks for shell", "For 1 hour on this Mac"), and has two
 buttons, Decline first and Accept second, so the first button grants nothing.
 Clicking the body opens the tray popover under the icon, on that ask: Decline,
 Accept and a length (1 hour, today, 7 days, 30 days; it starts at what was
@@ -302,7 +302,7 @@ answered, pick Alerts in System Settings > Notifications > tunlion.
   that named no time, gets 1 hour, and the button says "Accept for 1 hour".
 - **Only a pending ask:** the asks are read again at the press. If that ask
   is gone or changed, nothing happens, and the notification says so.
-- **Afterwards:** a short line replaces it ("pop-os has shell until 15:30")
+- **Afterwards:** a short line replaces it ("studio has shell until 15:30")
   and goes away by itself.
 - **Answered elsewhere:** an ask answered from the menu, the dashboard or
   the CLI takes its notification down.
@@ -568,7 +568,7 @@ three asks; the tray beside it idles unchanged):
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Popover open | 12.1 to 12.3 (lease, Xvfb); 13.5 to 13.7 (pop-os, GNOME X11) | 5.8 to 6.5 (CI, trial) | 25.4 to 28.3 (M-series Mac, trial) |
+| Popover open | 12.1 to 12.3 (lease, Xvfb); 13.5 to 13.7 (studio, GNOME X11) | 5.8 to 6.5 (CI, trial) | 25.4 to 28.3 (M-series Mac, trial) |
 | Webview popover open, for comparison | 195 | 131 | 65.3 |
 | Idle tray before / after 1 / after 20 opens | 2.24 / 2.25 / 2.25 (lease) | 2.1 / 2.1 / 2.1 (trial) | unchanged (trial) |
 | First frame, cold / warm median | 30 / 30 ms (lease) | 112 / 60 ms (trial) | 146 to 790 / 143 to 177 ms (trial) |

@@ -109,7 +109,7 @@ pub struct Args {
 
 /// The flags that take a value. `--state` picks what a window render shows
 /// (`A/pop`, the mockup's screen and state); `--route` is a deep link the
-/// tray hands the window (`device=pop-os`, `ask=7`, `requests`).
+/// tray hands the window (`device=studio`, `ask=7`, `requests`).
 const VALUE_FLAGS: &[&str] = &["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status", "--state", "--route"];
 
 pub fn parse_args(args: &[String]) -> Args {
@@ -955,7 +955,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         "files" => Some(9),
         _ => Some(7),
     };
-    let status = (key == "answered").then(|| (1, "Accepted. pop-os can open folders on this Mac until 15:35.".to_string()));
+    let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
     fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, ui);
     ui.set_first(key == "first");
     if key == "expect" {

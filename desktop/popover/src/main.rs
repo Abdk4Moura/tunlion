@@ -9,7 +9,7 @@
 //!         [--scale 2] --state SCREEN/STATE [--preview]
 //!
 //! `--window` is the app window, in this same binary so the app ships one
-//! copy of Slint. `--route` is a deep link (`device=pop-os`, `ask=7`,
+//! copy of Slint. `--route` is a deep link (`device=studio`, `ask=7`,
 //! `requests`); links only navigate. `--first` is the popover's first-run
 //! note. A render's `--state` is one of the mockup's (window-mock/
 //! index.html), drawn from fixtures/window.json; `--preview` allows the
@@ -122,13 +122,13 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
             None => serde_json::from_str(FIXTURE).map_err(|e| e.to_string())?,
         };
         let status = match args.get("--status").as_deref() {
-            Some("ok") => Some((1, answer::applied_line("dovm", "jane", "shell", "1h"))),
+            Some("ok") => Some((1, answer::applied_line("dvps", "jane", "shell", "1h"))),
             Some("declined") => Some((3, answer::DECLINED_LINE.to_string())),
             Some("gone") => Some((2, answer::gone_line("web"))),
             _ => None,
         };
         let focus = args.get("--focus").and_then(|s| s.parse().ok()).or(Some(3));
-        pop::fixture_state(&args.get("--me").unwrap_or_else(|| "dovm".into()), rep, focus, status, &ui);
+        pop::fixture_state(&args.get("--me").unwrap_or_else(|| "dvps".into()), rep, focus, status, &ui);
     }
     let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
     use slint::ComponentHandle;

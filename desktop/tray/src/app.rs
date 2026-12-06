@@ -1312,17 +1312,17 @@ mod tests {
 
     #[test]
     fn the_popover_gets_the_ask_the_point_and_the_name() {
-        assert_eq!(popover_args(Some(7), Some((900, 40)), Some("dovm")), ["--ask", "7", "--at", "900,40", "--me", "dovm"]);
+        assert_eq!(popover_args(Some(7), Some((900, 40)), Some("dvps")), ["--ask", "7", "--at", "900,40", "--me", "dvps"]);
         assert!(popover_args(None, None, Some("")).is_empty());
     }
 
     #[test]
     fn the_popover_can_ask_only_for_a_screen_send_or_code() {
         assert_eq!(view_request("window asks\n"), Some(View::Window("asks".into())));
-        assert_eq!(view_request("window device=pop-os"), Some(View::Window("device=pop-os".into())));
+        assert_eq!(view_request("window device=studio"), Some(View::Window("device=studio".into())));
         assert_eq!(view_request("window"), Some(View::Window(String::new())));
         assert_eq!(view_request("window ask=7"), Some(View::Window("ask=7".into())));
-        assert_eq!(super::window_args("device=pop-os", Some("mac")), ["--window", "--route", "device=pop-os", "--me", "mac"]);
+        assert_eq!(super::window_args("device=studio", Some("mac")), ["--window", "--route", "device=studio", "--me", "mac"]);
         assert_eq!(super::window_args("", None), ["--window"]);
         assert_eq!(view_request("window a#k=x&y"), Some(View::Window("ak=xy".into())));
         assert_eq!(view_request("send"), Some(View::Send));

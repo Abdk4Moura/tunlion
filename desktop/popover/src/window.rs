@@ -2017,7 +2017,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     match scr {
         "B" => sel(&c, "requests", false),
         "C" => sel(&c, "this", false),
-        _ => sel(&c, "pop-os", true),
+        _ => sel(&c, "studio", true),
     }
     let key_of = |id: u64| id as i32;
     match key {
@@ -2041,7 +2041,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "sam" | "samend" => sel(&c, "sam", false),
         "this" => sel(&c, "this", false),
         "pinned" => {
-            sel(&c, "pop-os", true);
+            sel(&c, "studio", true);
             c.st.borrow_mut().pinned = Some(key_of(7));
             c.st.borrow_mut().focus = Some(key_of(7));
         }
@@ -2062,7 +2062,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             }
         }
         "joined" | "ended" => sel(&c, "kim", false),
-        "remote" | "rwait" | "rcode" => sel(&c, "dovm", true),
+        "remote" | "rwait" | "rcode" => sel(&c, "dvps", true),
         _ => {}
     }
     if key == "noend" {
@@ -2082,7 +2082,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         st.borrow().asks.set_row_data(1, a);
     }
     if key == "answered" {
-        c.say(1, "Accepted. pop-os can open folders on this Mac until 15:35.");
+        c.say(1, "Accepted. studio can open folders on this Mac until 15:35.");
     }
     match key {
         "adv" => {
@@ -2098,14 +2098,14 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "closed" => c.toast("tunlion is still running in the menu bar. Quit from there.", "", false),
         "janeend" => {
             ui.set_grant_step(1);
-            ui.set_grant_confirm("End jane's access to dovm and close 1 open shell?".into());
-            ui.set_grant_confirm_sub("dovm holds this access, so this Mac can't undo it. jane would have to ask again.".into());
+            ui.set_grant_confirm("End jane's access to dvps and close 1 open shell?".into());
+            ui.set_grant_confirm_sub("dvps holds this access, so this Mac can't undo it. jane would have to ask again.".into());
         }
         "sendwait" | "sendauto" => {
             ui.set_send(if key == "sendwait" { 1 } else { 2 });
             ui.set_send_title(v.pointer("/preview/send/files").and_then(Value::as_str).unwrap_or_default().into());
-            ui.set_send_sub(format!("to pop-os · {}", v.pointer("/preview/send/size").and_then(Value::as_str).unwrap_or_default()).into());
-            ui.set_send_to("pop-os".into());
+            ui.set_send_sub(format!("to studio · {}", v.pointer("/preview/send/size").and_then(Value::as_str).unwrap_or_default()).into());
+            ui.set_send_to("studio".into());
         }
         "joined" => c.toast("kim is in. kim can ask to send files to this Mac until 15:35.", "End now", true),
         "ended" => {
@@ -2115,9 +2115,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         _ => {}
     }
     // Let someone in.
-    let devs: Vec<Choice> = ["This Mac (macs-macbook-pro)", "dovm", "pop-os", "nas"]
+    let devs: Vec<Choice> = ["This Mac (work-macbook-pro)", "dvps", "studio", "nas"]
         .iter()
-        .zip(["this", "dovm", "pop-os", "nas"])
+        .zip(["this", "dvps", "studio", "nas"])
         .map(|(l, v)| Choice { value: v.into(), label: (*l).into() })
         .collect();
     ui.set_sheet_devs(list(devs));
@@ -2147,7 +2147,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_sheet_dev(1);
             ui.set_sheet_what(2);
             if key == "rcode" {
-                ui.set_sheet_made_by("dovm".into());
+                ui.set_sheet_made_by("dvps".into());
             }
         }
         _ => {}
@@ -2172,7 +2172,7 @@ mod tests {
 
     #[test]
     fn deep_links_only_navigate() {
-        assert_eq!(route("device=pop-os"), ("pop-os".to_string(), None));
+        assert_eq!(route("device=studio"), ("studio".to_string(), None));
         assert_eq!(route("ask=7"), ("requests".to_string(), Some(7)));
         assert_eq!(route("asks"), ("requests".to_string(), None));
         assert_eq!(route(""), ("this".to_string(), None));

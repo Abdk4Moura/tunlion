@@ -40,7 +40,7 @@ pub struct Device {
     /// active, expired, revoked...
     pub state: String,
     pub address: String,
-    /// Its name inside the owner's mesh (`dovm.lion`).
+    /// Its name inside the owner's mesh (`dvps.lion`).
     pub mesh: String,
     pub ephemeral: bool,
 }
@@ -209,8 +209,8 @@ pub struct Plain {
 }
 
 /// The device page's plain lines, both directions (design section 3):
-/// "pop-os can use this Mac for: files, folders" and "This Mac can use
-/// pop-os for: ...". The second needs the device's own view (`devices NAME
+/// "studio can use this Mac for: files, folders" and "This Mac can use
+/// studio for: ...". The second needs the device's own view (`devices NAME
 /// --json`, #964); without it the line is left out, never guessed.
 pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) -> Vec<Plain> {
     let mut out = vec![];
@@ -351,7 +351,7 @@ pub(crate) fn local(t: u64, fmt: &str) -> String {
 }
 
 /// What happened lately, from `status --json`'s `recent` (sends and
-/// receives), newest first, at most `max`: ("14:30", "pop-os sent
+/// receives), newest first, at most `max`: ("14:30", "studio sent
 /// report.pdf to this Mac").
 pub fn recent(status: &Value, here: &str, only: Option<&str>, max: usize) -> Vec<(String, String)> {
     let mut items: Vec<&Value> = status["recent"]
@@ -915,11 +915,11 @@ mod tests {
 
     fn devs() -> Vec<Device> {
         devices(&json!({"data": {"devices": [
-            {"name": "pop-os", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "pop-os.lion", "ephemeral": false},
+            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "caps": ["shell", "transfer"], "state": "active", "lastSeen": 9990, "capEnds": {}, "accessUntil": null, "address": "fd00::1", "mesh": "studio.lion", "ephemeral": false},
             {"name": "nas", "tier": "FLEET", "online": true, "route": "lan", "caps": ["transfer", "mount"], "state": "active", "capEnds": {"mount": 5000}},
             {"name": "jane", "tier": "PAIRED", "online": false, "route": null, "caps": ["transfer"], "state": "active", "lastSeen": 2800},
             {"name": "ci-1", "tier": "EPHEMERAL", "online": false, "caps": [], "state": "expired", "ephemeral": true},
-            {"name": "dovm", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
+            {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
             {"tier": "FLEET"}
         ]}}))
     }
@@ -927,30 +927,30 @@ mod tests {
     #[test]
     fn status_is_words_local_and_via_relay_never_lan() {
         let d = devs();
-        assert_eq!(d.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["ci-1", "dovm", "jane", "nas", "pop-os"], "alphabetical, a row without a name skipped");
+        assert_eq!(d.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["ci-1", "dvps", "jane", "nas", "studio"], "alphabetical, a row without a name skipped");
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
-        assert_eq!(status_line(&by("pop-os"), 10_000), "online · direct");
+        assert_eq!(status_line(&by("studio"), 10_000), "online · direct");
         assert_eq!(status_line(&by("nas"), 10_000), "online · local");
-        assert_eq!(status_line(&by("dovm"), 10_000), "online · via relay");
+        assert_eq!(status_line(&by("dvps"), 10_000), "online · via relay");
         assert_eq!(status_line(&by("jane"), 10_000), "offline · seen 2h ago");
         assert_eq!(short_status(&by("jane"), 10_000), "2h ago");
-        assert_eq!(short_status(&by("dovm"), 10_000), "via relay");
-        assert!(is_mine(&by("pop-os")) && is_mine(&by("ci-1")) && !is_mine(&by("jane")));
-        assert_eq!(row_line(&by("pop-os")), "files, shell here");
-        assert_eq!(row_line(&by("dovm")), "nothing here");
+        assert_eq!(short_status(&by("dvps"), 10_000), "via relay");
+        assert!(is_mine(&by("studio")) && is_mine(&by("ci-1")) && !is_mine(&by("jane")));
+        assert_eq!(row_line(&by("studio")), "files, shell here");
+        assert_eq!(row_line(&by("dvps")), "nothing here");
         assert_eq!(devices(&json!({"devices": [{"name": "x"}]})), vec![], "the envelope (`data.devices`) only");
     }
 
     #[test]
     fn plain_lines_read_both_ways_and_leave_out_what_is_unknown() {
         let d = devs();
-        let pop = d.iter().find(|x| x.name == "pop-os").unwrap();
+        let pop = d.iter().find(|x| x.name == "studio").unwrap();
         let l = plain_lines(pop, "This Mac", None, 10_000);
-        assert_eq!(l.len(), 1, "no view of pop-os: the other line is left out, never guessed");
-        assert_eq!((l[0].subj.as_str(), l[0].obj.as_str(), l[0].caps.as_str(), l[0].extra.as_str()), ("pop-os", "this Mac", "files, shell", "no end set"));
+        assert_eq!(l.len(), 1, "no view of studio: the other line is left out, never guessed");
+        assert_eq!((l[0].subj.as_str(), l[0].obj.as_str(), l[0].caps.as_str(), l[0].extra.as_str()), ("studio", "this Mac", "files, shell", "no end set"));
         let theirs = vec!["transfer".to_string(), "mount".to_string()];
         let l = plain_lines(pop, "This Mac", Some(&theirs), 10_000);
-        assert_eq!((l[1].subj.as_str(), l[1].obj.as_str(), l[1].caps.as_str()), ("This Mac", "pop-os", "files, folders"));
+        assert_eq!((l[1].subj.as_str(), l[1].obj.as_str(), l[1].caps.as_str()), ("This Mac", "studio", "files, folders"));
         let nas = d.iter().find(|x| x.name == "nas").unwrap();
         let l = plain_lines(nas, "This Mac", None, 2000);
         assert!(l[0].chip.starts_with("until ") && l[0].chip.ends_with("ending soon"), "{:?}", l[0]);
@@ -969,12 +969,12 @@ mod tests {
     fn the_reachability_sentence_is_the_first_check_that_fails() {
         let d = devs();
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
-        assert_eq!(reach_sentence(&by("pop-os"), "This Mac", false, false, 0), "tunlion isn't running on this Mac.");
+        assert_eq!(reach_sentence(&by("studio"), "This Mac", false, false, 0), "tunlion isn't running on this Mac.");
         assert!(reach_sentence(&by("jane"), "This Mac", true, false, 0).starts_with("jane has been offline since "));
-        assert_eq!(reach_sentence(&by("dovm"), "This Mac", true, false, 0), "dovm is online through the relay: it works, but slower.");
-        assert!(reach_sentence(&by("dovm"), "This Mac", true, true, 0).starts_with("dovm is pausing outsiders"));
+        assert_eq!(reach_sentence(&by("dvps"), "This Mac", true, false, 0), "dvps is online through the relay: it works, but slower.");
+        assert!(reach_sentence(&by("dvps"), "This Mac", true, true, 0).starts_with("dvps is pausing outsiders"));
         assert_eq!(reach_sentence(&by("nas"), "This Mac", true, false, 0), "Reachable on this network (local).");
-        assert_eq!(reach_sentence(&by("pop-os"), "This Mac", true, false, 0), "Reachable directly.");
+        assert_eq!(reach_sentence(&by("studio"), "This Mac", true, false, 0), "Reachable directly.");
         // Check now, from reach --json.
         let warm = json!({"ok": true, "verb": "reach", "data": {"route": "direct-quic", "direct": true, "rtt_ms": 42, "addr": "x"}});
         assert_eq!(reach_result("nas", Some(&warm), 10), (2, "Reached nas directly in 42 ms.".to_string()));
@@ -988,23 +988,23 @@ mod tests {
     #[test]
     fn facts_carry_no_raw_keys_and_say_how_it_joined() {
         let d = devs();
-        let f = facts(d.iter().find(|x| x.name == "pop-os").unwrap(), "home", 10_000);
+        let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), "home", 10_000);
         assert_eq!(f[0], ("Joined".to_string(), "Your device".to_string()));
-        assert!(f.iter().any(|(l, v)| l == "Address" && v == "pop-os.lion · fd00::1"));
+        assert!(f.iter().any(|(l, v)| l == "Address" && v == "studio.lion · fd00::1"));
         assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
     }
 
     #[test]
     fn recent_is_newest_first_in_words() {
         let st = json!({"recent": [
-            {"direction": "out", "file": "a.tar", "peer": "dovm", "ok": true, "time": 100},
-            {"direction": "in", "file": "b.pdf", "peer": "pop-os", "ok": true, "time": 300},
+            {"direction": "out", "file": "a.tar", "peer": "dvps", "ok": true, "time": 100},
+            {"direction": "in", "file": "b.pdf", "peer": "studio", "ok": true, "time": 300},
             {"direction": "out", "file": "c.bin", "peer": "nas", "ok": false, "time": 200}
         ]});
         let r: Vec<String> = recent(&st, "This Mac", None, 2).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(r, ["pop-os sent b.pdf to this Mac", "You could not send c.bin to nas"]);
-        let r: Vec<String> = recent(&st, "This Mac", Some("dovm"), 5).into_iter().map(|(_, l)| l).collect();
-        assert_eq!(r, ["You sent a.tar to dovm"]);
+        assert_eq!(r, ["studio sent b.pdf to this Mac", "You could not send c.bin to nas"]);
+        let r: Vec<String> = recent(&st, "This Mac", Some("dvps"), 5).into_iter().map(|(_, l)| l).collect();
+        assert_eq!(r, ["You sent a.tar to dvps"]);
         assert!(recent(&json!({}), "x", None, 5).is_empty());
     }
 
@@ -1014,7 +1014,7 @@ mod tests {
         let owner_closed = json!({"lines": [{"subject": "shell", "state": "owner-closed", "who": []}]});
         let h = here_lines(&d, "This Mac", Some(&owner_closed), 2000);
         assert_eq!(h.iter().map(|l| l.label.as_str()).collect::<Vec<_>>(), ["Send files", "Open folders", "Open a shell", "Connect to a service"], "no ask-to-send before send-as-request");
-        assert_eq!(h[0].who, "jane, nas, pop-os", "not every one of yours holds files (dovm does not)");
+        assert_eq!(h[0].who, "jane, nas, studio", "not every one of yours holds files (dvps does not)");
         assert_eq!(h[1].who, "nas");
         assert_eq!(h[1].chips, [("nas".to_string(), when_word(5000, 2000))], "an end under 24 h is a chip");
         assert_eq!(h[3].who, "");
@@ -1032,7 +1032,7 @@ mod tests {
     fn a_signed_request_is_answered_here_or_left_to_the_owner() {
         let rep = json!({"asks": [], "access_requests": [
             {"id": "b20d64a7c1", "asker": "jane", "verb": "open a shell", "target": "macbook", "until": 5000, "note": null, "answer_here": true},
-            {"id": "e91c0f5300", "asker": "dovm", "verb": "open a shell", "target": "pop-os", "until": null, "note": "deploy", "answer_here": false},
+            {"id": "e91c0f5300", "asker": "dvps", "verb": "open a shell", "target": "studio", "until": null, "note": "deploy", "answer_here": false},
             {"asker": "no id"}
         ]});
         let s = signed_requests(&rep);
@@ -1059,12 +1059,12 @@ mod tests {
             {"kind": "passkey", "label": "YubiKey", "here": false, "live": true},
             {"kind": "passkey", "label": "old", "here": false, "live": false}
         ]});
-        let pending = json!({"ok": true, "count": 1, "items": [{"summary": "Freeze old-laptop", "queued_by_name": "pop-os"}]});
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": "Freeze old-laptop", "queued_by_name": "studio"}]});
         let keys = json!({"keys": [{"name": "home-servers", "used": 3}, {"key_id": "3f9c", "uses": 1, "used": 0}]});
         let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
         assert!(f.here);
         assert_eq!(f.lines[0].2, "This Mac (device key) · iPhone · YubiKey", "a removed key is not listed; no Touch ID is claimed");
-        assert_eq!((f.lines[1].1.as_str(), f.lines[1].2.as_str()), ("1", "Freeze old-laptop · from pop-os"));
+        assert_eq!((f.lines[1].1.as_str(), f.lines[1].2.as_str()), ("1", "Freeze old-laptop · from studio"));
         assert_eq!(f.lines[2].2, "home-servers (reusable, 3 used) · 3f9c (0/1 used)");
         let elsewhere = json!({"credentials": [{"kind": "device", "here": false, "live": true}]});
         assert_eq!(fleet(Some(&elsewhere), None, None, "x"), Fleet::default(), "the owner key is on another device");
@@ -1075,11 +1075,11 @@ mod tests {
 
     fn settings_json() -> Value {
         json!([
-            {"key": "name", "value": "dovm", "scope": "global", "origin": "config", "default": "host", "help": "Display name", "kind": "text", "choices": [], "per_device": false, "group": "This device"},
+            {"key": "name", "value": "dvps", "scope": "global", "origin": "config", "default": "host", "help": "Display name", "kind": "text", "choices": [], "per_device": false, "group": "This device"},
             {"key": "relay", "value": "auto", "scope": "global", "origin": "default", "default": "auto", "help": "Relay policy", "kind": "enum", "choices": ["auto", "always", "never"], "per_device": true, "group": "Connections"},
             {"key": "auto-extract", "value": "off", "scope": "global", "origin": "env:X", "default": "off", "help": "Unpack", "kind": "bool", "choices": [], "per_device": true, "group": "This device"},
             {"key": "prefer", "value": "", "scope": "global", "origin": "default", "default": "", "help": "Prefer", "kind": "list", "choices": [], "per_device": true, "group": "Connections", "strength": "soft"},
-            {"key": "relay", "value": "never", "scope": "peer:pop-os", "origin": "peer:pop-os", "default": "auto"}
+            {"key": "relay", "value": "never", "scope": "peer:studio", "origin": "peer:studio", "default": "auto"}
         ])
     }
 
@@ -1088,7 +1088,7 @@ mod tests {
         let s = settings(&settings_json());
         assert_eq!(s.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["name", "relay", "auto-extract", "prefer"]);
         assert_eq!(s[1].choices, ["auto", "always", "never"]);
-        assert_eq!(s[1].overrides, [("pop-os".to_string(), "never".to_string())]);
+        assert_eq!(s[1].overrides, [("studio".to_string(), "never".to_string())]);
         assert_eq!(s[3].strength, "soft");
         assert_eq!((origin_kind(&s[0].origin), origin_kind(&s[1].origin), origin_kind(&s[2].origin)), (1, 0, 2));
         assert!(value_of(&s, AUTO_ACCEPT).is_none(), "send-as-request has not landed: the curated row says so");
@@ -1101,7 +1101,7 @@ mod tests {
     #[test]
     fn a_change_is_one_argv_whose_value_is_never_a_flag() {
         assert_eq!(set_args("relay", "never", "", ""), ["set", "relay", "--", "never"]);
-        assert_eq!(set_args("relay", "never", "pop-os", ""), ["set", "relay", "--peer", "pop-os", "--", "never"]);
+        assert_eq!(set_args("relay", "never", "studio", ""), ["set", "relay", "--peer", "studio", "--", "never"]);
         assert_eq!(set_args("shell-program", "-l bash", "", ""), ["set", "shell-program", "--", "-l bash"]);
         assert_eq!(set_args("prefer", "eth0", "", "hard"), ["set", "prefer", "--hard", "--", "eth0"]);
         assert_eq!(set_args("relay", "auto", "", "hard"), ["set", "relay", "--", "auto"], "strength is prefer's alone");
@@ -1126,17 +1126,17 @@ mod tests {
 
     #[test]
     fn open_a_shell_starts_the_system_terminal_with_tl_shell() {
-        let mac = terminal_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", "dovm", None, None);
+        let mac = terminal_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", "dvps", None, None);
         assert_eq!(mac[0].0, "osascript");
-        assert_eq!(mac[0].1[1], "tell application \"Terminal\" to do script \"/Applications/tunlion.app/Contents/MacOS/tunlion shell dovm\"");
+        assert_eq!(mac[0].1[1], "tell application \"Terminal\" to do script \"/Applications/tunlion.app/Contents/MacOS/tunlion shell dvps\"");
         // A name that is not plain is quoted for the shell, then for AppleScript.
         let odd = terminal_commands("macos", "tl", "a b\"c", None, None);
         assert_eq!(odd[0].1[1], "tell application \"Terminal\" to do script \"tl shell 'a b\\\"c'\"");
-        let lin = terminal_commands("linux", "/usr/bin/tunlion", "dovm.lion", None, Some("kitty"));
-        assert_eq!(lin[0], ("kitty".to_string(), ["-e", "sh", "-c", "/usr/bin/tunlion shell dovm.lion"].map(String::from).to_vec()));
+        let lin = terminal_commands("linux", "/usr/bin/tunlion", "dvps.lion", None, Some("kitty"));
+        assert_eq!(lin[0], ("kitty".to_string(), ["-e", "sh", "-c", "/usr/bin/tunlion shell dvps.lion"].map(String::from).to_vec()));
         assert_eq!(lin.len(), 5, "$TERMINAL, then the usual terminals in order");
-        let win = terminal_commands("windows", r"C:\tl\tunlion.exe", "dovm", None, None);
-        assert_eq!(win[0].1.last().unwrap(), "dovm", "an argument of its own, never a shell line");
+        let win = terminal_commands("windows", r"C:\tl\tunlion.exe", "dvps", None, None);
+        assert_eq!(win[0].1.last().unwrap(), "dvps", "an argument of its own, never a shell line");
         assert_eq!(clipboard_commands("linux", true)[0].0, "wl-copy");
         assert_eq!(folder_pick_commands("macos")[0].1[1], "POSIX path of (choose folder with prompt \"Received files go to\")");
         assert_eq!(folder_pick_commands("linux").len(), 2);
@@ -1147,21 +1147,21 @@ mod tests {
     #[test]
     fn the_terminal_picked_in_settings_is_tried_first() {
         let tl = "/usr/bin/tunlion";
-        let line = "/usr/bin/tunlion shell pop-os";
-        let picked = terminal_commands("linux", tl, "pop-os", Some("alacritty"), Some("kitty"));
+        let line = "/usr/bin/tunlion shell studio";
+        let picked = terminal_commands("linux", tl, "studio", Some("alacritty"), Some("kitty"));
         assert_eq!(picked[0], ("alacritty".to_string(), ["-e", "sh", "-c", line].map(String::from).to_vec()));
         assert_eq!(picked[1].0, "kitty", "then $TERMINAL");
         assert_eq!(picked.iter().map(|c| c.0.as_str()).collect::<Vec<_>>()[2..], ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]);
-        assert_eq!(terminal_commands("linux", tl, "pop-os", Some("gnome-terminal"), None)[0].1, ["--", "sh", "-c", line]);
-        assert_eq!(terminal_commands("linux", tl, "pop-os", Some("wezterm"), None)[0].1, ["start", "--", "sh", "-c", line]);
-        assert_eq!(terminal_commands("linux", tl, "pop-os", Some("foot"), None)[0].1, ["sh", "-c", line]);
+        assert_eq!(terminal_commands("linux", tl, "studio", Some("gnome-terminal"), None)[0].1, ["--", "sh", "-c", line]);
+        assert_eq!(terminal_commands("linux", tl, "studio", Some("wezterm"), None)[0].1, ["start", "--", "sh", "-c", line]);
+        assert_eq!(terminal_commands("linux", tl, "studio", Some("foot"), None)[0].1, ["sh", "-c", line]);
         // The system default ("") is the usual list, unchanged.
-        assert_eq!(terminal_commands("linux", tl, "pop-os", Some(""), None), terminal_commands("linux", tl, "pop-os", None, None));
-        let iterm = terminal_commands("macos", "tl", "dovm", Some("iTerm"), None);
-        assert_eq!(iterm[0].1[1], "tell application \"iTerm\" to create window with default profile command \"tl shell dovm\"");
+        assert_eq!(terminal_commands("linux", tl, "studio", Some(""), None), terminal_commands("linux", tl, "studio", None, None));
+        let iterm = terminal_commands("macos", "tl", "dvps", Some("iTerm"), None);
+        assert_eq!(iterm[0].1[1], "tell application \"iTerm\" to create window with default profile command \"tl shell dvps\"");
         assert!(iterm[1].1[1].contains("\"Terminal\""), "Terminal after it");
-        let wt = terminal_commands("windows", r"C:\tl\tunlion.exe", "dovm", Some("wt"), None);
-        assert_eq!(wt[0], ("wt".to_string(), ["new-tab", "--title", "tunlion shell", r"C:\tl\tunlion.exe", "shell", "dovm"].map(String::from).to_vec()));
+        let wt = terminal_commands("windows", r"C:\tl\tunlion.exe", "dvps", Some("wt"), None);
+        assert_eq!(wt[0], ("wt".to_string(), ["new-tab", "--title", "tunlion shell", r"C:\tl\tunlion.exe", "shell", "dvps"].map(String::from).to_vec()));
         assert_eq!(wt[1].0, "cmd");
         // Settings: the system default first, then only what is here.
         let here = terminal_choices("linux", |t| t == "konsole" || t == "xterm");
@@ -1172,7 +1172,7 @@ mod tests {
 
     #[test]
     fn the_device_menu_copies_one_command_per_verb() {
-        assert_eq!(device_commands("pop-os", false), ["tl shell pop-os", "tl send <file> --to pop-os", "tl mount pop-os", "tl reach pop-os --json"]);
+        assert_eq!(device_commands("studio", false), ["tl shell studio", "tl send <file> --to studio", "tl mount studio", "tl reach studio --json"]);
         assert_eq!(device_commands("jane-thinkpad", true), ["tl send <file> --to jane-thinkpad"]);
         assert_eq!(ask_verb("mount"), "open folders");
         assert_eq!(ask_verb("transfer"), "send files");

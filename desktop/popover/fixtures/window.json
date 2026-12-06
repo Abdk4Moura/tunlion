@@ -1,7 +1,7 @@
 {
  "_comment": "Sample CLI output for the window's headless renders, with the mockup's sample data (window-mock/index.html), in the shapes the CLI prints: devices --json, requests --json (with #964's access_requests), status --json, set --json, owner list --json, pending list --json, keys --json, reach --json, and #964's devices NAME --json views. `preview` holds the states whose commands have not landed (send-as-request, Receive now, Touch ID, codes from the window); only --preview renders draw them. Times are Unix seconds; `now` is 4 Dec 2026 14:35 UTC (renders run with TZ=UTC).",
  "now": 1796394900,
- "me": "macs-macbook-pro",
+ "me": "work-macbook-pro",
  "devices": {
   "ok": true,
   "verb": "devices",
@@ -9,7 +9,7 @@
   "data": {
    "devices": [
     {
-     "name": "dovm",
+     "name": "dvps",
      "tier": "FLEET",
      "online": true,
      "route": "direct",
@@ -17,7 +17,7 @@
      "capEnds": {},
      "accessUntil": null,
      "address": "fd7a:115c:a1e0::4",
-     "mesh": "dovm.lion",
+     "mesh": "dvps.lion",
      "lastSeen": 1796394880,
      "state": "active",
      "ephemeral": false,
@@ -89,7 +89,7 @@
      "status": "offline"
     },
     {
-     "name": "pop-os",
+     "name": "studio",
      "tier": "FLEET",
      "online": true,
      "route": "direct",
@@ -100,7 +100,7 @@
      "capEnds": {},
      "accessUntil": null,
      "address": "fd7a:115c:a1e0::2",
-     "mesh": "pop-os.lion",
+     "mesh": "studio.lion",
      "lastSeen": 1796394880,
      "state": "active",
      "ephemeral": false,
@@ -164,7 +164,7 @@
     "ago": "2m ago",
     "capability": "mount",
     "id": 7,
-    "peer": "pop-os",
+    "peer": "studio",
     "accept": "1h"
    },
    {
@@ -178,9 +178,9 @@
   "access_requests": [
    {
     "id": "e91c0f53a2b4",
-    "asker": "dovm",
+    "asker": "dvps",
     "verb": "open a shell",
-    "target": "pop-os",
+    "target": "studio",
     "until": null,
     "note": null,
     "answer_here": false
@@ -213,7 +213,7 @@
    {
     "direction": "in",
     "file": "report.pdf",
-    "peer": "pop-os",
+    "peer": "studio",
     "ok": true,
     "time": 1796394600,
     "bytes": 2100000
@@ -237,7 +237,7 @@
    {
     "direction": "out",
     "file": "backup.tar",
-    "peer": "dovm",
+    "peer": "dvps",
     "ok": true,
     "time": 1796375400,
     "bytes": 50000000
@@ -256,7 +256,7 @@
    "origin": "config",
    "per_device": false,
    "scope": "global",
-   "value": "macs-macbook-pro"
+   "value": "work-macbook-pro"
   },
   {
    "choices": [],
@@ -293,7 +293,7 @@
    "daemon": true,
    "default": "auto",
    "group": "Connections",
-   "help": "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dovm",
+   "help": "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dvps",
    "key": "relay",
    "kind": "enum",
    "origin": "default",
@@ -601,8 +601,8 @@
    "daemon": true,
    "default": "auto",
    "key": "relay",
-   "origin": "peer:pop-os",
-   "scope": "peer:pop-os",
+   "origin": "peer:studio",
+   "scope": "peer:studio",
    "value": "always"
   }
  ],
@@ -611,7 +611,7 @@
   "credentials": [
    {
     "kind": "device",
-    "label": "macs-macbook-pro",
+    "label": "work-macbook-pro",
     "rank": 1,
     "here": true,
     "live": true,
@@ -645,7 +645,7 @@
     "kind": "freeze",
     "summary": "Freeze old-laptop",
     "queued_by": "5b5b5b5b",
-    "queued_by_name": "pop-os",
+    "queued_by_name": "studio",
     "from_here": false,
     "note": null
    }
@@ -665,7 +665,7 @@
     "devices": [
      "nas",
      "media-pc",
-     "dovm"
+     "dvps"
     ]
    },
    {
@@ -703,9 +703,9 @@
   }
  },
  "views": {
-  "dovm": {
+  "dvps": {
    "ok": true,
-   "device": "dovm",
+   "device": "dvps",
    "this_device": false,
    "membership": "your device",
    "owner_device": false,
@@ -867,9 +867,9 @@
    "outsiders_paused": false,
    "recent": []
   },
-  "pop-os": {
+  "studio": {
    "ok": true,
-   "device": "pop-os",
+   "device": "studio",
    "this_device": false,
    "membership": "your device",
    "owner_device": false,
@@ -965,7 +965,7 @@
   "code_until": 1796395500,
   "grants_elsewhere": {
    "jane": {
-    "on": "dovm",
+    "on": "dvps",
     "cap": "shell",
     "until": 1796407200,
     "sessions": 1,
@@ -977,7 +977,7 @@
    "grants": [
     {
      "name": "5a1c000000000000000000000000000000000000000000000000000000000000",
-     "summary": "from sam may send files on macs-macbook-pro until 4 Dec 15:30",
+     "summary": "from sam may send files on work-macbook-pro until 4 Dec 15:30",
      "state": "counts",
      "counts": true,
      "signed_by_this_device": true,
@@ -985,7 +985,7 @@
     },
     {
      "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
-     "summary": "from your devices may send files on macs-macbook-pro until revoked",
+     "summary": "from your devices may send files on work-macbook-pro until revoked",
      "state": "counts",
      "counts": true,
      "signed_by_this_device": false,

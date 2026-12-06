@@ -153,7 +153,7 @@ mod tests {
     fn rows() -> Vec<Grant> {
         parse(&json!({"ok": true, "grants": [
             {"name": "aa11", "summary": "from sam may send files on macbook until 4 Dec 15:30", "state": "counts", "counts": true},
-            {"name": "bb22", "summary": "from sam may open a shell on dovm until revoked", "state": "counts", "counts": true},
+            {"name": "bb22", "summary": "from sam may open a shell on dvps until revoked", "state": "counts", "counts": true},
             {"name": "cc33", "summary": "from group home may send files on macbook until revoked", "state": "counts", "counts": true},
             {"name": "dd44", "summary": "from sam may open folders on macbook until revoked", "state": "revoked", "counts": false},
             {"name": "ee55", "summary": "from samuel may send files on macbook until revoked", "state": "counts", "counts": true}

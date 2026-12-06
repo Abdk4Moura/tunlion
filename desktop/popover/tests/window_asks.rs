@@ -61,7 +61,7 @@ fn show(ui: &pop::AppWindow) {
 fn asks_answer_only_on_accept_and_never_on_return() {
     i_slint_backend_testing::init_no_event_loop();
 
-    // Requests, from a notification for pop-os's ask (id 7, folders).
+    // Requests, from a notification for studio's ask (id 7, folders).
     let ui = pop::AppWindow::new().unwrap();
     let st = pop::window::fixture(&ui, "B/notif", false).unwrap();
     show(&ui);
@@ -69,11 +69,11 @@ fn asks_answer_only_on_accept_and_never_on_return() {
 
     // Picking a length: the chevron opens the lengths, a choice changes the
     // button's words. Nothing is answered.
-    button(&ui, "Change how long pop-os gets folders, now 1 hour").invoke_accessible_default_action();
+    button(&ui, "Change how long studio gets folders, now 1 hour").invoke_accessible_default_action();
     let week = by(&ui, "7 days", AccessibleRole::ListItem).expect("the lengths, open");
     week.invoke_accessible_default_action();
     assert!(calls.borrow().accept.is_empty() && calls.borrow().decline.is_empty(), "a pick answered");
-    let accept = button(&ui, "Accept pop-os for folders for 7 days");
+    let accept = button(&ui, "Accept studio for folders for 7 days");
     assert_eq!(accept.accessible_enabled(), Some(true));
     // What Accept would run: the request's own answer, with the length picked.
     assert_eq!(
@@ -107,14 +107,14 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     assert_eq!(calls.borrow().accept, [8]);
     assert_eq!(st.borrow().answer_argv(8, true).unwrap(), ["requests", "approve", "8", "--allow", "shell", "--for", "never"]);
 
-    // dovm asks for a shell on pop-os (a signed request, #964's shape): the
+    // dvps asks for a shell on studio (a signed request, #964's shape): the
     // owner answers it with proof, which this window cannot give yet. No
     // plain Accept, and the button that names the proof is disabled.
     let ui = pop::AppWindow::new().unwrap();
     let st = pop::window::fixture(&ui, "B/other", false).unwrap();
     show(&ui);
     let calls = spy(&ui);
-    assert!(by(&ui, "Accept dovm for shell for 1 hour", AccessibleRole::Button).is_none());
+    assert!(by(&ui, "Accept dvps for shell for 1 hour", AccessibleRole::Button).is_none());
     let proof = ui_buttons(&ui)
         .find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available yet")))
         .expect("the owner-proof button");

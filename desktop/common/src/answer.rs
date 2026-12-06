@@ -226,7 +226,7 @@ mod tests {
             wants: Some("3d".into()),
             accept,
             pick: pick.into(),
-            me: "dovm".into(),
+            me: "dvps".into(),
         }
     }
 
@@ -283,8 +283,8 @@ mod tests {
         let r = outcome(&req(true, "1h"), Some((0, "  phone already has transfer until 2026-12-30 10:00; nothing changed\n".into())));
         assert_eq!(r.text, "phone already has transfer until 2026-12-30 10:00; nothing changed");
         // Silent success: what was picked.
-        assert_eq!(outcome(&req(true, "7d"), Some((0, String::new()))).text, "Applied on dovm. phone can use files for 7 days.");
-        assert_eq!(outcome(&req(true, "today"), Some((0, String::new()))).text, "Applied on dovm. phone can use files until midnight.");
+        assert_eq!(outcome(&req(true, "7d"), Some((0, String::new()))).text, "Applied on dvps. phone can use files for 7 days.");
+        assert_eq!(outcome(&req(true, "today"), Some((0, String::new()))).text, "Applied on dvps. phone can use files until midnight.");
         assert_eq!(outcome(&req(false, "7d"), Some((0, String::new()))).text, DECLINED_LINE);
         // A timeout or a failure after the command started never says
         // "Nothing changed".
