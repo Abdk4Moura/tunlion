@@ -32,14 +32,14 @@ use secret_write::SecretFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::{
-    Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
+    Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
     Interfaces, Local, Object as AccessObject, Ports, Prefix as AccessPrefix, Signer as AccessSigner,
-    Target as AccessTarget, Verb as AccessVerb, World, FOREVER,
+    Revoked, Target as AccessTarget, Verb as AccessVerb, World, FOREVER,
 };
 use tunlion_objects::chain::{self, ChainCheck, Head, ZERO as CHAIN_ZERO};
 use tunlion_objects::gossip;
 use tunlion_objects::{
-    redeem_bytes, Alg, BatchItem, CredKind, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
+    redeem_bytes, Alg, BatchItem, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
     KeyId, Kind, Object, Prefix, PublicKey, Ref, Refusal, Signed, SignedBy, Store, Target, Time,
     Verb, Verifier, MAX_OBJECT,
 };
@@ -299,18 +299,14 @@ pub fn bridge_store(
     now: u64,
 ) -> BridgeOutput {
     let mut creds = BTreeSet::new();
-    let mut held_on: BTreeMap<String, String> = BTreeMap::new();
-    let mut owner_devices: BTreeSet<String> = BTreeSet::new();
     let mut device_groups: BTreeSet<String> = BTreeSet::new();
 
+    // Which device holds a key, and which devices are owner devices, is the
+    // engine's to decide from each declaration (KEYDECL), never from the
+    // store's order.
     for (_, s) in store.iter() {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
             creds.insert(cred.key.clone());
-            if let Some(dk) = cred.held_on {
-                let dev = device_id(&dk);
-                held_on.insert(cred_id(&cred.key), dev.clone());
-                owner_devices.insert(dev);
-            }
         }
     }
 
@@ -347,8 +343,6 @@ pub fn bridge_store(
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
-        owner_devices,
-        held_on,
         device_groups,
         listening,
         interfaces,
@@ -482,6 +476,29 @@ fn resolve_grant(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option
     }
 }
 
+fn convert_allowance(
+    device: &DeviceKey,
+    subject: &DeviceKey,
+    verb: Verb,
+    until: Option<Time>,
+    signer: AccessSigner,
+) -> Allowance {
+    Allowance { device: device_id(device), subject: device_id(subject), verb: convert_verb(verb), until: to_time(until), signer }
+}
+
+/// The allowance a revoke names: a held allowance, or an allowance item of a
+/// held batch (by its item name), as signed by its signer.
+fn resolve_allowance(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<Allowance> {
+    let (object, signer_pk) = store.named(h)?;
+    let signer = signer_for(signer_pk, object.kind(), creds)?;
+    match object {
+        Object::Exception { device, subject, verb, until } => {
+            Some(convert_allowance(device, subject, *verb, *until, signer))
+        }
+        _ => None,
+    }
+}
+
 fn convert_object(
     store: &Store,
     obj: &Object,
@@ -495,7 +512,7 @@ fn convert_object(
         Object::Genesis { cred } => Some(AccessObject::Genesis {
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
-            phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
         }),
         Object::Mesh { window, until } => {
             mesh_windows.push((signer.clone(), *window));
@@ -504,7 +521,7 @@ fn convert_object(
         Object::CredAdd { cred } => Some(AccessObject::CredAdd {
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
-            phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
             signer,
         }),
         Object::CredRm { key } => Some(AccessObject::CredRm { cred: cred_id(key), signer }),
@@ -557,7 +574,10 @@ fn convert_object(
         }
         Object::Grant(g) => Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?)),
         Object::Revoke { grant } => Some(AccessObject::Revoke {
-            grant: resolve_grant(store, grant, creds)?,
+            of: match resolve_grant(store, grant, creds) {
+                Some(g) => Revoked::Grant(g),
+                None => Revoked::Allowance(resolve_allowance(store, grant, creds)?),
+            },
             signer,
         }),
         Object::Never { device, verb } => Some(AccessObject::Never {
@@ -565,13 +585,9 @@ fn convert_object(
             verb: convert_verb(*verb),
             signer,
         }),
-        Object::Exception { device, subject, verb, until } => Some(AccessObject::Exception {
-            device: device_id(device),
-            subject: device_id(subject),
-            verb: convert_verb(*verb),
-            until: to_time(Some(*until)),
-            signer,
-        }),
+        Object::Exception { device, subject, verb, until } => {
+            Some(AccessObject::Exception(convert_allowance(device, subject, *verb, *until, signer)))
+        }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } => {
             for g in groups {
                 device_groups.insert(g.clone());
@@ -3869,7 +3885,7 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use tunlion_access::{Reason, Service};
-    use tunlion_objects::{authkey_seed, owner_fingerprint, Credential};
+    use tunlion_objects::{authkey_seed, owner_fingerprint, CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
 
     struct TempDir(PathBuf);
@@ -3910,6 +3926,184 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// A device holding a hardware passkey (rank 2) is an owner device, like
+    /// one holding an owner-device key: shell into it is closed unless an
+    /// allowance opens it, whatever the grants say.
+    #[test]
+    fn a_server_holding_a_passkey_is_an_owner_device() {
+        let dir = TempDir::new("held-passkey");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let cred = |kind, key, held_on| Credential { kind, key, label: "k".into(), held_on };
+        for o in [
+            Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
+            Object::Mesh { window: 3600, until: None },
+            Object::Enrol { device: srv, until: None },
+            Object::Enrol { device: mac, until: None },
+            Object::Grant(Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            }),
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let shell = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+            Engine::new(&b.objects, &b.local, &b.world, 2500).decide(
+                &device_id(&srv),
+                &device_id(&mac),
+                &Ask::Use(AccessVerb::Shell),
+            )
+        };
+        // Control: a server with no owner key takes the shell grant.
+        assert_eq!(shell(&ps), (true, Reason::Grant));
+        let mut p256 = vec![0x02];
+        p256.extend_from_slice(&[7u8; 32]);
+        let passkey = PublicKey { alg: Alg::P256, key: p256 };
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd { cred: cred(CredKind::Passkey, passkey, Some(srv)) },
+        ))
+        .unwrap();
+        assert_eq!(shell(&ps), (false, Reason::OwnerShell), "a server holding a passkey is closed to shell");
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None },
+        ))
+        .unwrap();
+        assert_eq!(shell(&ps), (true, Reason::Exception), "an allowance opens it");
+    }
+
+    /// A phrase-genesis mesh with `devices` enrolled, a shell grant to all,
+    /// and a rank-1 owner-device key held on `devices[0]` (the "Mac").
+    fn keydecl_mesh(dir: &TempDir, devices: &[DeviceKey]) -> (PersistentAccessStore, RecoveryPhrase, Ed25519KeyPair) {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let (okmac_kp, okmac) = gen_ed25519();
+        let mut objs = vec![
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } },
+            Object::Mesh { window: 3600, until: None },
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac), label: "mac".into(), held_on: Some(devices[0]) },
+            },
+            Object::Grant(Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            }),
+        ];
+        objs.extend(devices.iter().map(|d| Object::Enrol { device: *d, until: None }));
+        for o in objs {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        (ps, phrase, okmac_kp)
+    }
+
+    fn engine_decides(ps: &PersistentAccessStore, me: &DeviceKey, t: &DeviceKey, s: &DeviceKey, verb: AccessVerb) -> (bool, Reason) {
+        let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        Engine::new(&b.objects, &b.local, &b.world, 2500).decide(&device_id(t), &device_id(s), &Ask::Use(verb))
+    }
+
+    /// KEYDECL: a key re-declaring itself as held elsewhere does not escape
+    /// the phrase's freeze of the device the phrase declared it on.
+    #[test]
+    fn a_self_redeclared_holder_does_not_escape_a_freeze() {
+        let dir = TempDir::new("keydecl-holder");
+        let (_, mac) = gen_ed25519();
+        let (_, pop) = gen_ed25519();
+        let (_, x1) = gen_ed25519();
+        let (mut ps, phrase, okmac_kp) = keydecl_mesh(&dir, &[mac, pop]);
+        let okmac = PublicKey::ed25519(okmac_kp.public_key().as_ref().try_into().unwrap());
+        let redeclare = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: okmac.clone(), label: "elsewhere".into(), held_on: Some(pop) },
+        };
+        ps.insert_signed(&sign_ed(&okmac_kp, redeclare)).unwrap();
+        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None })).unwrap();
+        assert_eq!(engine_decides(&ps, &pop, &pop, &x1, AccessVerb::Shell), (true, Reason::Grant), "control: the Mac's key enrols x1");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        assert_ne!(
+            engine_decides(&ps, &pop, &pop, &x1, AccessVerb::Shell).0,
+            true,
+            "the Mac's key still enrols after the freeze: its own re-declaration moved it off the Mac"
+        );
+    }
+
+    /// KEYDECL: another key's declaration about a key the phrase declared
+    /// changes nothing, and only live declarations make an owner device.
+    #[test]
+    fn foreign_and_dead_declarations_change_nothing() {
+        let dir = TempDir::new("keydecl-foreign");
+        let (_, mac) = gen_ed25519();
+        let (_, pop) = gen_ed25519();
+        let (_, phone) = gen_ed25519();
+        let (mut ps, phrase, okmac_kp) = keydecl_mesh(&dir, &[mac, pop, phone]);
+        // The phone's owner-device key, declared by the phrase.
+        let (okphone_kp, okphone) = gen_ed25519();
+        let okphone = PublicKey::ed25519(okphone);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: okphone.clone(), label: "phone".into(), held_on: Some(phone) } },
+        ))
+        .unwrap();
+        // The Mac's key declares the phone's key as held on pop, and a key of
+        // its own held on pop.
+        let (w_kp, w) = gen_ed25519();
+        let w = PublicKey::ed25519(w);
+        for o in [
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: okphone.clone(), label: "x".into(), held_on: Some(pop) } },
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: w.clone(), label: "w".into(), held_on: Some(pop) } },
+        ] {
+            ps.insert_signed(&sign_ed(&okmac_kp, o)).unwrap();
+        }
+        // Declared only by another key, w does not count, so pop is no owner device.
+        assert_eq!(engine_decides(&ps, &mac, &pop, &mac, AccessVerb::Shell), (true, Reason::Grant));
+        // w declares itself: now it counts, and pop holds an owner key.
+        ps.insert_signed(&sign_ed(
+            &w_kp,
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: w, label: "w".into(), held_on: Some(pop) } },
+        ))
+        .unwrap();
+        assert_eq!(engine_decides(&ps, &mac, &pop, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
+        // Freeze the Mac with the phone's key: the phrase's declaration holds
+        // the phone's key on the phone, so the Mac's declaration did not move it.
+        ps.insert_signed(&sign_ed(&okphone_kp, Object::Freeze { device: mac })).unwrap();
+        assert_eq!(engine_decides(&ps, &phone, &phone, &mac, AccessVerb::Shell).1, Reason::Freeze);
+        // The Mac is cut: its declarations die, w with them, and pop is no
+        // owner device again.
+        assert_eq!(engine_decides(&ps, &phone, &pop, &phone, AccessVerb::Shell), (true, Reason::Grant));
+    }
+
+    /// An allowance confirmed in a batch is revoked by a revoke naming its
+    /// item name, as one signed on its own would be.
+    #[test]
+    fn a_batched_allowance_is_revoked_by_its_item_name() {
+        let dir = TempDir::new("batched-allowance");
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (mut ps, phrase, _okmac_kp) = keydecl_mesh(&dir, &[srv, mac]);
+        // srv holds the owner key here (it is the "Mac" of this mesh): closed.
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
+        let allowance = Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None };
+        let batch = Object::Batch { items: vec![BatchItem { queued_by: srv, object: allowance.clone() }] };
+        ps.insert_signed(&sign_phrase(&phrase, batch)).unwrap();
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (true, Reason::Exception));
+        let name = Signed::item_name(&allowance, &phrase.signing_key().public_key());
+        let revoke = Object::Batch { items: vec![BatchItem { queued_by: srv, object: Object::Revoke { grant: name } }] };
+        ps.insert_signed(&sign_phrase(&phrase, revoke)).unwrap();
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
     }
 
     /// The mesh label is the same on the owner after setup, after a restart,
@@ -4161,7 +4355,7 @@ mod tests {
         // Own devices still allowed even when fail-closed to outsiders.
         assert_eq!(eng_stale.decide(&device_id(&srv_dev), &device_id(&mac_dev), &Ask::Use(AccessVerb::Shell)), (true, Reason::Grant));
 
-        // Never blocks shell, then rank-2 Exception temporarily overrides it.
+        // Never blocks shell, then an allowance overrides it until its end.
         pstore
             .insert_signed(&sign_phrase(&phrase, Object::Never { device: srv_dev, verb: Verb::Shell }))
             .unwrap();
@@ -4172,7 +4366,7 @@ mod tests {
         pstore
             .insert_signed(&sign_phrase(
                 &phrase,
-                Object::Exception { device: srv_dev, subject: mac_dev, verb: Verb::Shell, until: 3000 },
+                Object::Exception { device: srv_dev, subject: mac_dev, verb: Verb::Shell, until: Some(3000) },
             ))
             .unwrap();
         let b3 = pstore.bridge(Some(&srv_dev), srv_ports.clone(), BTreeMap::new(), Vec::new(), 2500);
@@ -4190,8 +4384,8 @@ mod tests {
         let b5 = pstore.bridge(Some(&srv_dev), srv_ports.clone(), BTreeMap::new(), Vec::new(), 2500);
         assert_eq!(Engine::new(&b5.objects, &b5.local, &b5.world, 2500).decide(&device_id(&srv_dev), &device_id(&mac_dev), &Ask::Use(AccessVerb::Shell)), (true, Reason::Exception));
 
-        // Cut mac_owner_kp by freezing mac_dev at rank 2, and ensure a rank-1 key
-        // cut at rank 2 cannot shrink or alter world.window via Mesh.
+        // Cut mac_owner_kp by freezing mac_dev with the phrase, and ensure a
+        // rank-1 key so cut cannot shrink or alter world.window via Mesh.
         pstore
             .insert_signed(&sign_ed(&mac_owner_kp, Object::Mesh { window: 10, until: None }))
             .unwrap();

@@ -198,6 +198,7 @@ OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze",
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem"}
 EITHER = {"grant", "revoke", "answer"}
 CRED_KINDS = {"genesis", "cred_add", "cred_rm"}
+RANK = {"phrase": 3, "passkey": 2, "device": 1}
 
 GRANT_FIELDS = [("from", "grantee", 1), ("verb", "gverb", 1), ("target", "target", 1), ("until", "uint", 0)]
 SCHEMA = {
@@ -219,7 +220,7 @@ SCHEMA = {
     "grant": GRANT_FIELDS + [("intro", "hash", 0)],
     "revoke": [("grant", "hash", 1)],
     "never": [("device", "dev", 1), ("verb", "verb", 1)],
-    "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 1)],
+    "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 0)],
     "authkey": [("key_id", "keyid", 1), ("public", "dev", 1), ("groups", "groups", 1), ("uses", "uint", 0),
                 ("expires", "uint", 1), ("ephemeral", "bool", 1)],
     "redeem": [("key_id", "keyid", 1), ("device", "dev", 1), ("nonce", "uint", 1), ("at", "uint", 1),
@@ -278,7 +279,10 @@ def check_type(v, ty):
         check_fields(v, [("kind", "text", 1), ("key", "pk", 1), ("label", "text", 1), ("held_on", "dev", 0)])
         if v["kind"] not in ("passkey", "phrase", "device"):
             raise Refused("malformed")
-        ok = ("held_on" in v) == (v["kind"] == "device")
+        # an owner-device key names its device; a passkey may (the
+        # primary-device key, held in that device's secure hardware); the
+        # phrase never does
+        ok = v["kind"] == "passkey" or ("held_on" in v) == (v["kind"] == "device")
     elif ty == "groups":
         if not isinstance(v, list) or not all(isinstance(g, str) for g in v):
             raise Refused("malformed")
@@ -369,15 +373,21 @@ class Store:
         # turn into an acceptance once more objects arrive, never the reverse,
         # so every order of arrival converges on the same store.
         cred = self.creds.get(enc(signer))
-        rank2 = bool(cred and cred & {"passkey", "phrase"})
+        rank = max((RANK[k] for k in cred), default=0) if cred else 0
         if kind == "genesis":
-            if body["cred"]["kind"] == "device" or body["cred"]["key"] != signer or owner_fp(signer) != self.root:
+            # the genesis is always the recovery phrase
+            if body["cred"]["kind"] != "phrase" or body["cred"]["key"] != signer or owner_fp(signer) != self.root:
                 raise Refused("signer-not-allowed")
         elif kind in OWNER:
             if cred is None:
                 raise Refused("unknown-signer")
-            adds_rank2 = kind == "cred_add" and body["cred"]["kind"] != "device"
-            if (adds_rank2 or kind in ("cred_rm", "exception")) and not rank2:
+            # a credential is added only by a signer of at least its rank, the
+            # phrase never; removing one or making an allowance takes rank 2
+            if kind == "cred_add":
+                needs = 99 if body["cred"]["kind"] == "phrase" else RANK[body["cred"]["kind"]]
+            else:
+                needs = 2 if kind in ("cred_rm", "exception") else 0
+            if rank < needs:
                 raise Refused("signer-not-allowed")
         elif kind in DEVICE:
             if signer[0] != "ed25519":
@@ -410,6 +420,7 @@ DAY = 86_400
 PHRASE, PHRASE_PUB = key(1)
 PK1, PK1_PUB = key(2)          # stands in for a passkey; real passkeys are P-256 (owner-proof work)
 OKMAC, OKMAC_PUB = key(3)
+PKMAC, PKMAC_PUB = key(4)      # stands in for the Mac's primary-device key (P-256 in the product)
 MAC, MAC_PUB = key(10)
 POP, POP_PUB = key(11)
 DOVM, DOVM_PUB = key(12)
@@ -444,6 +455,9 @@ def samples():
     add("cred-add-passkey", "cred_add", {"cred": {"kind": "passkey", "key": ed(PK1_PUB), "label": "iPhone"}}, P)
     add("cred-add-device-key", "cred_add",
         {"cred": {"kind": "device", "key": ed(OKMAC_PUB), "label": "mac", "held_on": MAC_PUB}}, P)
+    # the primary-device key: a passkey held in the Mac's secure hardware
+    add("cred-add-primary-key", "cred_add",
+        {"cred": {"kind": "passkey", "key": ed(PKMAC_PUB), "label": "Mac (Touch ID)", "held_on": MAC_PUB}}, P)
     add("mesh", "mesh", {"window": DAY}, P)
     add("meshname", "meshname", {"name": "home", "at": NOW}, P)
     add("enrol-forever", "enrol", {"device": POP_PUB}, P)
@@ -472,6 +486,7 @@ def samples():
     add("revoke", "revoke", {"grant": g}, (POP, POP_PUB))
     add("never", "never", {"device": POP_PUB, "verb": "shell"}, P)
     add("exception", "exception", {"device": POP_PUB, "subject": MAC_PUB, "verb": "shell", "until": NOW + 3600}, P)
+    add("exception-standing", "exception", {"device": MAC_PUB, "subject": POP_PUB, "verb": "shell"}, (PK1, PK1_PUB))
     add("authkey", "authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": ["ci", "runners"], "uses": 1,
                                "expires": NOW + 30 * DAY, "ephemeral": True}, P)
     proof = AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))
@@ -548,6 +563,14 @@ def refusals():
     bad("device-key-removes", make("cred_rm", {"key": ed(PK1_PUB)}, OKMAC, OKMAC_PUB), "signer-not-allowed")
     bad("genesis-other-root", make("genesis", {"cred": {"kind": "passkey", "key": ed(ANA_PUB), "label": "x"}},
                                    ANA, ANA_PUB), "signer-not-allowed")
+    # the genesis is always the phrase, even with the root's own key
+    bad("genesis-not-phrase", make("genesis", {"cred": {"kind": "passkey", "key": ed(PHRASE_PUB), "label": "x"}},
+                                   *P), "signer-not-allowed")
+    # the phrase is only ever the genesis
+    bad("cred-add-phrase", make("cred_add", {"cred": {"kind": "phrase", "key": ed(ANA_PUB), "label": "x"}}, *P),
+        "signer-not-allowed")
+    bad("phrase-held-on", make("cred_add", {"cred": {"kind": "phrase", "key": ed(ANA_PUB), "label": "x",
+                                                     "held_on": MAC_PUB}}, *P), "malformed")
     wrong = Ed25519PrivateKey.from_private_bytes(authkey_seed(KEY_ID, bytes(16)))
     bad("redeem-wrong-secret", make("redeem", {"key_id": KEY_ID, "device": X1_PUB, "nonce": 1, "at": NOW,
                                                "proof": wrong.sign(redeem_bytes(KEY_ID, X1_PUB, 1, NOW))},
@@ -607,7 +630,7 @@ def build():
         "signature_backend": "ed25519",
         "now": NOW,
         "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, "
-                 "mac owner key 3, mac 10, pop 11, dovm 12, x1 13, ci1 14, ana 20, bob's owner 30",
+                 "mac owner key 3, mac primary-device key 4, mac 10, pop 11, dovm 12, x1 13, ci1 14, ana 20, bob's owner 30",
         "owner_fp": root.hex(),
         "authkey": {"key_id": KEY_ID.hex(), "secret": KEY_SECRET.hex(), "public": AK_PUB.hex()},
         "objects": objs,

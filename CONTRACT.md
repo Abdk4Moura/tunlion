@@ -1346,26 +1346,47 @@ device's local settings or switches.
   layer), including pairing people by a short or long code.
   Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
   links, owner keys, remote nevers) need owner proof.
-- A2 **Credentials by rank.** Passkeys and the phrase are rank 2, owner-device
-  keys rank 1. The phrase is required until a passkey exists; genesis is the
-  phrase, else the first passkey. A credential's rank is capped at its adder's;
-  only rank 2 adds rank 2, and only rank 2 removes any credential; ranks are
-  evaluated rank 2 first; the phrase is removable only while another passkey
-  remains. A rank-1 key is cut when its device, or its adder or the adder's
-  device, is cut, back to rank 2. Rank-2 freezes and removals never lapse; a
-  rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
-  Credential changes are never batched.
-- A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
-  removals stand first; a rank-1 key's freezes, removals and unfreezes count
-  unless its device was cut at rank 2. An unfreeze names the freeze's hash and
-  is signed by a credential of at least its rank not held on the frozen device;
-  a passkey freeze is final (the device returns only as a new key). Nothing a
-  cut device's keys sign counts otherwise.
+- A2 **Credentials by rank.** A credential's rank is its kind's, never what an
+  object states and never where the key is held: the recovery phrase is rank 3,
+  passkeys rank 2 (a primary-device key is a passkey held in one device's
+  secure hardware, unlocked by Touch ID or the OS password; "primary" is a
+  word for people, not a rule), owner-device keys rank 1. A key held on a
+  device counts for nothing while that device is cut, at any rank: a rank-1
+  freeze of the primary suspends its key until its rank-2 counter-freeze of
+  the freezing key's device ends that freeze. The genesis is always the
+  phrase, and the phrase is never removed and never added. A credential is
+  added only by a signer of at least its rank. Only rank 3 removes a rank-2
+  key; rank 2 or 3 removes a rank-1 key; nothing removes itself. Ranks are
+  evaluated rank 3, then 2, then 1. A key is cut when its device, or every key
+  that added it, is cut, back to the genesis. The phrase's freezes and removals
+  never lapse; a rank-2 key's lapse when a rank-3 cut removes it (its removal,
+  or a freeze or removal of the device holding it or of its adder), and a
+  rank-1 key's when it is cut or removed, unless re-signed at a higher rank.
+  A key's rank and holder come from its live declarations by tier (the
+  phrase's, the key's own, others'); differing declarations in the deciding
+  tier poison the key, a key only other keys declared counts once it
+  declares itself (its own declaration decides only where it agrees with a
+  live key that added it), and only live declarations make an owner device.
+  An owner-device key added by another key before keys declared themselves
+  counts again once the device holding it declares it, which `tunlion up`
+  does.
+  Credential changes are never batched (model: RANKS, ESCALATE, KIND, HELD,
+  KEYDECL).
+- A3 **Freeze is monotone.** No timestamp decides it. The phrase's freezes and
+  removals stand first and nothing lifts them; then rank 2's, which only the
+  phrase lifts; a rank-2 key's freezes and removals count unless a rank-3 cut
+  removed the key, so two rank-2 freezes of each other both hold until the
+  phrase settles them; a rank-1 key's freezes, removals and unfreezes count
+  unless its device was cut at rank 2 or 3. An unfreeze names the freeze's hash
+  and is signed by a credential of a higher rank than the freeze's (rank 3 for
+  a rank-2 freeze) or, for a rank-1 freeze, of rank 1 or more not held on the
+  frozen device. Nothing a cut device's keys sign counts otherwise.
 - A4 **Grants only allow.** Yes if any live, unrevoked grant allows it, unless
   the target's never switch is on. A grant counts when signed by the target for
   itself, or with owner proof (unless the device takes only local decisions).
   A `Revoke` names a grant's hash and is signed by its signer, the target, or
-  owner proof.
+  owner proof; or it names an allowance's hash and is signed by the device the
+  allowance opens or owner proof.
 - A5 **Lifetimes cascade.** A grant ends with the introduction or enrolment it
   rests on; owner-proof objects end with the mesh; a device's own pairs and
   grants do not end with the mesh. A grant belongs to the introduction it was
@@ -1380,8 +1401,12 @@ device's local settings or switches.
   owner proof.
 - A7 **Never switch.** A device's never (or a remote never set with owner
   proof, which only narrows) wins over every rule. Owner devices are closed to
-  shell unless admin opens it there. A passkey's temporary exception (same
-  mesh) lets one subject through for its lifetime and never changes the switch.
+  shell unless admin opens it there. An allowance (an `Exception`, made with
+  owner proof of rank 2 or more) lets one named subject, an owner-enrolled
+  member of the same mesh, through for one verb on one device; its end is
+  optional (none: it stands until revoked). It ends when revoked, when its
+  subject is frozen, or when a rank-3 cut ends the key that signed it, and it
+  never changes the switch (model: ALLOWANCE).
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
   and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose

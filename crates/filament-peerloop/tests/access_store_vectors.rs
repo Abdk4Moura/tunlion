@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 38);
+    assert_eq!(objs.len(), 40);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -99,7 +99,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     assert_eq!(
         eng_base.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
         (false, Reason::Freeze),
-        "rank-2 phrase freeze on MAC cannot be undone by unfreeze"
+        "the phrase's (rank-3) freeze on MAC cannot be undone by unfreeze"
     );
     assert_eq!(
         eng_base.decide(&pop_id, &eve_id, &Ask::Use(Verb::Folders)),
@@ -379,27 +379,35 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
     }
 }
 
-fn model_credential(name: &str, rank: u8) -> Credential {
+/// The model's HELD_ON: the device the cast's declaration of a key names.
+fn cast_holder(name: &str) -> Option<&'static str> {
+    match name {
+        "pkmac" | "okmac" => Some("mac"),
+        "pkphone" | "okphone" => Some("phone"),
+        "okT" => Some("eve"),
+        _ => None,
+    }
+}
+
+/// One declaration of the model's credential `name`: the kind its declared
+/// rank names (3 the phrase, 2 a passkey, 1 an owner-device key) and the
+/// device it says holds the key (a 5-tuple names it; a 4-tuple takes the
+/// cast's). An owner-device key always names one on the wire: where the model
+/// names none, it is held on a device of its own name, which no query asks
+/// about and nothing cuts.
+fn model_credential(name: &str, rank: u8, holder: Option<&str>) -> Option<Credential> {
     let (key, _) = model_signer(name);
-    let kind = if name == "phrase" {
-        CredKind::Phrase
-    } else if rank == 2 {
-        CredKind::Passkey
-    } else {
-        CredKind::Device
+    let kind = match rank {
+        3 => CredKind::Phrase,
+        2 => CredKind::Passkey,
+        _ => CredKind::Device,
     };
-    let held_on = if kind == CredKind::Device {
-        let dev_name = match name {
-            "okmac" => "mac",
-            "okphone" => "phone",
-            "okT" => "eve",
-            other => other,
-        };
-        Some(model_device_key(dev_name))
-    } else {
-        None
+    let held_on = match kind {
+        CredKind::Phrase => None,
+        CredKind::Passkey => holder.map(model_device_key),
+        CredKind::Device => Some(model_device_key(holder.unwrap_or(name))),
     };
-    Credential { kind, key, label: name.to_string(), held_on }
+    Some(Credential { kind, key, label: name.to_string(), held_on })
 }
 
 fn py_json_str(v: &Json) -> String {
@@ -532,13 +540,12 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
     let obj = match k {
         "genesis" => {
             let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::Genesis { cred: model_credential(name, rank) }
+            Object::Genesis { cred: model_credential(name, a[2].as_u64().unwrap() as u8, cast_holder(name))? }
         }
         "cred_add" => {
             let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::CredAdd { cred: model_credential(name, rank) }
+            let holder = if a.len() == 5 { a[3].as_str() } else { cast_holder(name) };
+            Object::CredAdd { cred: model_credential(name, a[2].as_u64().unwrap() as u8, holder)? }
         }
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
@@ -603,7 +610,7 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             device: model_device_key(a[1].as_str().unwrap()),
             subject: model_device_key(a[2].as_str().unwrap()),
             verb: parse_obj_verb(a[3].as_str().unwrap()),
-            until: a[4].as_u64().unwrap(),
+            until: a[4].as_u64(),
         },
         "authkey" => {
             let kid = model_key_id(a[1].as_str().unwrap());
@@ -845,11 +852,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 328, "expected all 328 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 29, "expected 29 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 474, "expected all 474 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 39, "expected 39 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 60, "expected 60 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

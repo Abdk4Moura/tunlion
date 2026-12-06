@@ -90,7 +90,7 @@ fn signers_by_kind() {
     assert_eq!(st.insert(&okmac.raw(r2.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
     let rm = Object::CredRm { key: Key::new(4).pk() };
     assert_eq!(st.insert(&okmac.raw(rm.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
-    let exc = Object::Exception { device: [6; 32], subject: [7; 32], verb: Verb::Shell, until: 9 };
+    let exc = Object::Exception { device: [6; 32], subject: [7; 32], verb: Verb::Shell, until: Some(9) };
     assert_eq!(st.insert(&okmac.raw(exc.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
     for o in [r2, rm, exc] {
         assert!(st.insert(&phrase.raw(o), &Ed25519).is_ok());

@@ -28,10 +28,13 @@ pub enum CredKind {
 }
 
 impl CredKind {
-    /// Passkeys and the phrase are rank 2, owner-device keys rank 1 (section 4).
+    /// The rank is the kind's (section 4): the recovery phrase is rank 3,
+    /// passkeys (the primary-device key among them) rank 2, owner-device keys
+    /// rank 1.
     pub fn rank(self) -> u8 {
         match self {
-            CredKind::Passkey | CredKind::Phrase => 2,
+            CredKind::Phrase => 3,
+            CredKind::Passkey => 2,
             CredKind::Device => 1,
         }
     }
@@ -49,7 +52,10 @@ pub struct Credential {
     pub kind: CredKind,
     pub key: PublicKey,
     pub label: String,
-    /// The device holding an owner-device key; present exactly for `Device`.
+    /// The device holding the key: always present for an owner-device key,
+    /// optional for a passkey (the device whose secure hardware holds it, as
+    /// for a primary-device key), never for the phrase. It decides liveness
+    /// only (a cut of that device ends the key), never rank.
     pub held_on: Option<DeviceKey>,
 }
 
@@ -178,10 +184,12 @@ pub enum Object {
     /// The signer publishes a service.
     Publish { service: String, port: u16 },
     Grant(Grant),
-    /// Names the grant it revokes by hash.
+    /// Names the grant, or the allowance (an `Exception`), it revokes by hash.
     Revoke { grant: Hash },
     Never { device: DeviceKey, verb: Verb },
-    Exception { device: DeviceKey, subject: DeviceKey, verb: Verb, until: Time },
+    /// An allowance: opens `verb` on `device` to `subject` (section 10).
+    /// `until: None` stands until it is revoked.
+    Exception { device: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<Time> },
     AuthKey {
         key_id: KeyId,
         /// The Ed25519 public key derived from the key's secret ([`crate::authkey_seed`]).
@@ -333,7 +341,7 @@ impl Object {
                 .put("device", bytes(device))
                 .put("subject", bytes(subject))
                 .put("verb", text(verb.name()))
-                .put("until", uint(*until)),
+                .opt("until", until.map(uint)),
             Object::AuthKey { key_id, public, groups, uses, expires, ephemeral } => m
                 .put("key_id", bytes(key_id))
                 .put("public", bytes(public))
@@ -422,7 +430,7 @@ impl Object {
                 device: arr(f.req("device")?)?,
                 subject: arr(f.req("subject")?)?,
                 verb: verb(f.req("verb")?)?,
-                until: get_uint(f.req("until")?)?,
+                until: f.opt("until", get_uint)?,
             },
             Kind::AuthKey => Object::AuthKey {
                 key_id: arr(f.req("key_id")?)?,
@@ -618,7 +626,12 @@ fn credential(v: &Value) -> Result<Credential, Refusal> {
         held_on: f.opt("held_on", arr)?,
     };
     f.done()?;
-    if c.held_on.is_some() != (kind == CredKind::Device) {
+    let held_ok = match kind {
+        CredKind::Device => c.held_on.is_some(),
+        CredKind::Phrase => c.held_on.is_none(),
+        CredKind::Passkey => true,
+    };
+    if !held_ok {
         return Err(Refusal::Malformed);
     }
     Ok(c)
