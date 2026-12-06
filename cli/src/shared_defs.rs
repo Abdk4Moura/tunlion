@@ -321,6 +321,7 @@ mod tests {
 
     #[test]
     fn consent_enqueue_max_evicts_oldest() {
+        let _config = crate::tests::scratch_config_dir("consent_enqueue_max_evicts_oldest");
         let mut reqs: Vec<PendingRequest> = (0..(MAX_PENDING + 1))
             .map(|i| PendingRequest {
                 id: i as u64,
