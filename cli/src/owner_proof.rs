@@ -689,6 +689,45 @@ fn interactive_offer(
 
 type OwnerSigned = (Signed, Option<(String, u32)>);
 
+/// A key added whose holder is not this device cannot sign its own
+/// declaration here, so it counts only if the recovery phrase approves its
+/// addition (KEYDECL). Refuse, before anything is signed, every way of
+/// signing other than the phrase. Pure.
+pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, what: &str, key_hex: &str) -> Result<()> {
+    if auth.owner_device || auth.assertion_file.is_some() || auth.challenge {
+        return Err(err(
+            ExitKind::Denied,
+            format!(
+                "the new key {} is not on this device, so it cannot sign its own declaration: it counts only if the recovery \
+                 phrase approves its addition. Run `tunlion owner {what}` again and confirm with the recovery phrase (at the \
+                 prompt, or with --phrase-file -)",
+                &key_hex[..16.min(key_hex.len())]
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The recovery phrase's key: the genesis credential. Pure.
+fn phrase_key(store: &Store) -> Option<PublicKey> {
+    store.iter().find_map(|(_, s)| match &s.object {
+        Object::Genesis { cred } if cred.kind == CredKind::Phrase => Some(cred.key.clone()),
+        _ => None,
+    })
+}
+
+/// After signing a foreign key's addition: only the phrase's signature makes
+/// it count, so anything else is refused before it is recorded. Pure.
+fn require_phrase_signed(store: &Store, signed: &Signed) -> Result<()> {
+    if phrase_key(store).as_ref() == Some(&signed.signer) {
+        return Ok(());
+    }
+    Err(err(
+        ExitKind::Denied,
+        "this addition was not signed with the recovery phrase, so the new key would not count; nothing was recorded",
+    ))
+}
+
 /// What a local add-device recorded. `key_file` is the result of writing the
 /// key file, which happens only after the credential is recorded: the caller
 /// finishes its own bookkeeping first, then reports a failed write.
@@ -2469,14 +2508,13 @@ pub(crate) async fn owner_cmd(
                     held_on: None,
                 },
             };
-            if auth.challenge {
-                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
-            }
+            let key_hex = hex::encode(pk_bytes);
+            foreign_add_needs_phrase(&auth, &format!("add-passkey {key_hex}"), &key_hex)?;
             let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
+            require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             let _ = crate::ctl::try_access_sync().await;
-            let key_hex = hex::encode(pk_bytes);
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
@@ -2505,23 +2543,14 @@ pub(crate) async fn owner_cmd(
             let local_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let is_local = local_dev == Some(target_dev) && public_key.is_none();
 
+            // Another device's key cannot sign its own declaration here, so it
+            // counts only if the recovery phrase approves its addition; a
+            // passkey challenge would be signed by something else.
+            if let Some(ref pk_hex) = public_key {
+                foreign_add_needs_phrase(&auth, &format!("add-device --public-key {pk_hex}"), pk_hex)?;
+            }
             if auth.challenge {
-                let pk_hex = public_key.as_deref().ok_or_else(|| {
-                    err(
-                        ExitKind::Usage,
-                        "--challenge with add-device requires --public-key <64-hex>",
-                    )
-                })?;
-                let pub_bytes = decode_hex_32(pk_hex, "--public-key")?;
-                let obj = Object::CredAdd {
-                    cred: Credential {
-                        kind: CredKind::Device,
-                        key: PublicKey::ed25519(pub_bytes),
-                        label: label.clone(),
-                        held_on: Some(target_dev),
-                    },
-                };
-                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
+                bail_usage!("add-device on this device signs with owner proof here; it prints no passkey challenge");
             }
 
             let ((signed, counter_upd), pub_bytes, key_file) = match public_key {
@@ -2535,7 +2564,9 @@ pub(crate) async fn owner_cmd(
                             held_on: Some(target_dev),
                         },
                     };
-                    let signed = sign_with_owner_auth(&config_dir, &ps, obj, &auth, true, &verifier)?;
+                    // Rank 1 may not sign it: only the phrase makes it count.
+                    let signed = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
+                    require_phrase_signed(ps.store(), &signed.0)?;
                     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
                     (signed, pub_bytes, Ok(()))
                 }
@@ -4989,6 +5020,39 @@ mod tests {
             .filter(|(_, s)| s.signer == PublicKey::ed25519(added.public))
             .count();
         assert_eq!(own, 1, "add-device recorded the key's own declaration");
+    }
+
+    /// A key added from elsewhere (add-passkey HEX, add-device
+    /// --public-key) cannot sign its own declaration, so only the phrase may
+    /// approve it: every other signer is refused before anything is signed,
+    /// and a signature by anything but the phrase is not recorded.
+    #[test]
+    fn a_key_that_cannot_declare_itself_needs_the_phrase() {
+        let hex = "ab".repeat(32);
+        let mut a = OwnerAuthArgs::default();
+        assert!(foreign_add_needs_phrase(&a, "add-passkey x", &hex).is_ok(), "the phrase prompt");
+        a.phrase_file = Some("-".into());
+        assert!(foreign_add_needs_phrase(&a, "add-passkey x", &hex).is_ok(), "the piped phrase");
+        for (owner_device, assertion, challenge) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let a = OwnerAuthArgs {
+                owner_device,
+                assertion_file: assertion.then(|| PathBuf::from("a.json")),
+                challenge,
+                ..OwnerAuthArgs::default()
+            };
+            let e = foreign_add_needs_phrase(&a, "add-passkey x", &hex).unwrap_err();
+            assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
+        }
+        let dir = TempDir::new("foreign-add");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (other_kp, other_pub) = gen_ed();
+        let obj = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519([5; 32]), label: "x".into(), held_on: Some(dev) },
+        };
+        assert!(require_phrase_signed(ps.store(), &sign_phrase(&phrase, obj.clone())).is_ok());
+        let by_other = Signed::sign(obj, PublicKey::ed25519(other_pub), |m| other_kp.sign(m).as_ref().to_vec());
+        assert!(require_phrase_signed(ps.store(), &by_other).is_err());
+        let _ = &mut ps;
     }
 
     #[test]

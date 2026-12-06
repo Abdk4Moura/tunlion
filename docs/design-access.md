@@ -182,8 +182,11 @@ owner-device keys rank 1.
   by that key), then any other key's. Declarations that differ within the
   deciding tier poison the key: it counts for nothing. No hash or arrival
   order decides. A key that only other keys declared counts once it declares
-  itself, so every enrolment has the new key sign its own declaration (a key
-  the phrase declares needs none). So a thief cannot re-declare the stolen
+  itself. So an enrolment either has the new key sign its own declaration
+  (`owner add-device` on the device that holds it) or is approved with the
+  phrase (a key the phrase declares needs none); adding a key that is not on
+  this device (`owner add-passkey <HEX>`, `owner add-device --public-key`)
+  therefore asks for the phrase, and refuses any other signer. So a thief cannot re-declare the stolen
   Mac's key as held elsewhere to escape a freeze of the Mac, cannot
   re-declare the owner's other keys, and a cut key's declarations make no
   device an owner device.

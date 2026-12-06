@@ -4077,8 +4077,8 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(engine_decides(&ps, &mac, &pop, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
-        // Freeze pop with the phone's key: the phrase's declaration holds the
-        // phone's key on the phone, so the Mac's declaration did not move it.
+        // Freeze the Mac with the phone's key: the phrase's declaration holds
+        // the phone's key on the phone, so the Mac's declaration did not move it.
         ps.insert_signed(&sign_ed(&okphone_kp, Object::Freeze { device: mac })).unwrap();
         assert_eq!(engine_decides(&ps, &phone, &phone, &mac, AccessVerb::Shell).1, Reason::Freeze);
         // The Mac is cut: its declarations die, w with them, and pop is no
