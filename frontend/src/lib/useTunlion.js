@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
-import { signalLatch, sendWhenReady } from './signalReady.js'
+import { signalGate, claimOnce, waitForSignal, pairTimeoutReason } from './signalReady.js'
 import { createSession } from './session.js'
 import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
 import { api } from './api.js'
@@ -48,6 +48,9 @@ const colorFor = (seed) => `hsl(${hueFor(seed)} 70% 55%)`
 // What a person sees when an action of theirs could not reach the server.
 const UNREACHED = "couldn't reach the tunlion server, so the code was not used. Check your connection and enter it again"
 const NOT_RESPONDING = "the server isn't responding. Check your connection and try again."
+const SEND_FAILED = "this page couldn't send the code, so it was not used. Reload the page and enter it again"
+// The budget an early create or room switch waits for the channel.
+const SIGNAL_WAIT_MS = 12000
 
 function roomFromUrl() {
   const m = window.location.pathname.match(/^\/rooms\/([^/]+)/)
@@ -92,8 +95,9 @@ export function useTunlion() {
   // Opens with the channel once its first room join is welcomed. A user action
   // that needs the channel (claim, create, room switch) waits on it; nothing
   // that a person started may find sigRef empty and silently do nothing.
-  const sigReadyRef = useRef(null)
-  if (!sigReadyRef.current) sigReadyRef.current = signalLatch()
+  const gateRef = useRef(null)
+  if (!gateRef.current) gateRef.current = signalGate()
+  const createWaitRef = useRef(null) // an early create in flight (one code per burst of clicks)
   // The page's last away/back hint, kept so one given before the channel
   // exists is sent when it opens instead of being dropped.
   const awayWantedRef = useRef(false)
@@ -716,7 +720,9 @@ export function useTunlion() {
         }
       }
     } catch {}
-    ;(async () => {
+    // Re-runnable: a failed setup is run again when the person retries (a
+    // fresh latch per run, see signalGate), never on its own.
+    const setup = async () => {
       // Auto room ('people near you' via shared network) unless the URL pins one.
       // Both requests go out together: the room does not depend on the config,
       // and in series they cost one extra round trip before the socket opens.
@@ -819,10 +825,7 @@ export function useTunlion() {
         connectedRef.current = true
         // The room join is answered: a code typed before this is claimed now,
         // and an away hint given before it is sent.
-        if (!sigReadyRef.current.ready) {
-          sigReadyRef.current.open(sig)
-          if (awayWantedRef.current) sig.away?.(true)
-        }
+        if (gateRef.current.opened(sig) && awayWantedRef.current) sig.away?.(true)
         existing.forEach((p) => makeLink({ id: p.id, name: p.name, uid: p.uid }))
         subscribeKnown() // re-introduce any known device the wipe-era logic lost
       })
@@ -1079,22 +1082,31 @@ export function useTunlion() {
       sig.join(room, myName, uidRef.current, genRef.current)
       session.kick() // independent of subscribeKnown (which no-ops with 0 devices)
       subscribeKnown()
-    })().catch((e) => {
-      // /api/config or /api/room failed: no channel will exist on this load.
-      // Anything waiting for it is told so instead of waiting in silence.
-      log.warn('signalling setup failed:', e?.message || e)
-      tel('signalling-setup-failed', {})
-      sigReadyRef.current.fail(e)
-    })
+    }
+    const runSetup = () => {
+      setup().catch((e) => {
+        if (cancelled) return // a cleaned-up mount's failure is not this page's
+        // /api/config or /api/room failed: no channel on this run. Anything
+        // waiting for it is told so instead of waiting in silence.
+        log.warn('signalling setup failed:', e?.message || e)
+        tel('signalling-setup-failed', {})
+        // Only a run that failed before building its channel can be re-run;
+        // a second channel on this page would fight the first.
+        if (sigRef.current) gateRef.current.setSetup(null)
+        gateRef.current.setupFailed(e)
+      })
+    }
+    gateRef.current.setSetup(runSetup)
+    runSetup()
     return () => {
       cancelled = true
       sessionRef.current?.stop() // clear the 5s loop (HMR/unmount leak otherwise)
       if (pakeTickRef.current) clearInterval(pakeTickRef.current)
       pakeTickRef.current = null
       sigRef.current?.leave()
-      // A remount (dev StrictMode, HMR) builds a new channel; an opened latch
-      // must not hand out this closed one.
-      if (sigReadyRef.current.ready) sigReadyRef.current = signalLatch()
+      // A remount (dev StrictMode, HMR) builds a new channel: a ready or failed
+      // latch is replaced; a pending one carries its queued claim over.
+      gateRef.current.reset()
       linksRef.current.forEach((l) => l.close())
       linksRef.current.clear()
     }
@@ -1390,8 +1402,7 @@ export function useTunlion() {
       pairTimerRef.current = null
       // A claim still waiting for the channel never reached the server: the
       // code is unused, so say that rather than blame the other device.
-      const p = pendingPakeRef.current
-      if (p?.claim && !p.sent) {
+      if (pairTimeoutReason(pendingPakeRef.current) === 'unreached') {
         failPairing(UNREACHED, 'no-signalling')
         return
       }
@@ -1404,15 +1415,15 @@ export function useTunlion() {
   // the caller still bounds the whole attempt. A failed channel, or a
   // superseded attempt, sends nothing; the former says why.
   const claimWhenReady = useCallback((attempt) => {
-    const latch = sigReadyRef.current
-    setPairStatus(latch.ready ? 'pairing' : 'connecting')
-    if (!latch.ready) tel('pair-claim-queued', {})
-    sendWhenReady(latch, () => pendingPakeRef.current === attempt, (sig) => {
-      attempt.sent = true
-      setPairStatus('pairing')
-      sig.pairClaimV2(attempt.nameplate)
-    }).catch(() => {
-      if (pendingPakeRef.current === attempt) failPairing(UNREACHED, 'no-signalling')
+    setPairStatus('pairing')
+    claimOnce(gateRef.current, attempt, {
+      isCurrent: () => pendingPakeRef.current === attempt,
+      onQueued: () => { setPairStatus('connecting'); tel('pair-claim-queued', {}) },
+      send: (sig) => { sig.pairClaimV2(attempt.nameplate); setPairStatus('pairing') },
+    }).then((outcome) => {
+      if (pendingPakeRef.current !== attempt) return
+      if (outcome === 'unreached') failPairing(UNREACHED, 'no-signalling')
+      else if (outcome === 'send-failed') failPairing(SEND_FAILED, 'send-failed')
     })
   }, [failPairing])
 
@@ -1487,21 +1498,23 @@ export function useTunlion() {
 
   // Mint a single-use speakable code (or register a chosen keyword). We STAY in
   // the current room while waiting; the big code is shown until it's claimed.
-  const generateCode = useCallback(async (keyword) => {
+  const generateCodeNow = useCallback(async (keyword) => {
     const kw = typeof keyword === 'string' ? keyword : null // UI passes the click event
     const t0 = Date.now()
-    tel('pair-create-click', { up: connectedRef.current, ready: !!sigReadyRef.current.ready })
+    tel('pair-create-click', { up: connectedRef.current, ready: !!gateRef.current.ready })
     // A click while the page still loads waits for the channel, within the
-    // same budget a known-down socket gets below, and says so if it never
-    // comes: a create that finds no channel must not just do nothing.
-    const sig = sigReadyRef.current.ready || await Promise.race([
-      sigReadyRef.current.when().catch(() => null),
-      new Promise((res) => setTimeout(() => res(null), 12000)),
-    ])
+    // same budget a known-down socket gets below, and says so either way: a
+    // create that finds no channel must not just do nothing.
+    let sig = gateRef.current.ready
     if (!sig) {
-      tel('pair-create-blocked', { afterMs: Date.now() - t0, before: 'signalling' })
-      setPairStatus(NOT_RESPONDING)
-      return null
+      setPairStatus('connecting-server')
+      sig = await waitForSignal(gateRef.current, SIGNAL_WAIT_MS)
+      if (!sig) {
+        tel('pair-create-blocked', { afterMs: Date.now() - t0, before: 'signalling' })
+        setPairStatus(NOT_RESPONDING)
+        return null
+      }
+      setPairStatus((s) => (s === 'connecting-server' ? null : s))
     }
     // C24 zombie fix, measured live: a hidden mobile tab's socket dies ~5s
     // after hiding and takes ~4.3s to recover after refocus, exactly when
@@ -1660,12 +1673,29 @@ export function useTunlion() {
     })
   }, [])
 
+  // Clicks before the channel is ready share one create, so a burst of early
+  // clicks mints one code, not one per click, once it opens.
+  const generateCode = useCallback((keyword) => {
+    if (!gateRef.current.ready && createWaitRef.current) return createWaitRef.current
+    const p = generateCodeNow(keyword)
+    if (!gateRef.current.ready) {
+      createWaitRef.current = p
+      p.finally(() => { if (createWaitRef.current === p) createWaitRef.current = null })
+    }
+    return p
+  }, [generateCodeNow])
+
   rejoinRef.current = rejoin
 
   const useAutoRoom = useCallback(async () => {
     setRoomCode(null)
-    // A room switch needs the channel it switches; without one, say so.
-    try { await sigReadyRef.current.when() } catch { setPairStatus(NOT_RESPONDING); return }
+    // A room switch needs the channel it switches: wait for it within the
+    // create budget, showing that, and say so if it does not come.
+    if (!gateRef.current.ready) {
+      setPairStatus('connecting-server')
+      if (!(await waitForSignal(gateRef.current, SIGNAL_WAIT_MS))) { setPairStatus(NOT_RESPONDING); return }
+      setPairStatus((s) => (s === 'connecting-server' ? null : s))
+    }
     const auto = await fetch(api('/api/room')).then((r) => r.json())
     setNetwork(auto.network)
     rejoin(auto.room, 'auto')
@@ -1755,7 +1785,7 @@ export function useTunlion() {
     }
     const sayAway = (on) => {
       awayWantedRef.current = on
-      sigReadyRef.current.ready?.away?.(on) // not ready yet: sent when it opens
+      gateRef.current.ready?.away?.(on) // not ready yet: sent when it opens
     }
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {

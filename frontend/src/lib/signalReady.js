@@ -13,6 +13,7 @@ export function signalLatch() {
   const waiters = []
   return {
     get ready() { return value },
+    get failed() { return error },
     open(sig) {
       if (value || error || !sig) return
       value = sig
@@ -31,14 +32,73 @@ export function signalLatch() {
   }
 }
 
-// Send once the channel is ready, if the attempt is still the current one when
-// it is: one attempt sends at most once, and an attempt that was abandoned or
-// replaced meanwhile (a timeout, a second code) sends nothing. Resolves true
-// when it sent, false when the attempt was stale; rejects when the channel
-// failed, so the caller can say so.
-export async function sendWhenReady(latch, isCurrent, send) {
-  const sig = await latch.when()
-  if (!isCurrent()) return false
-  send(sig)
-  return true
+// The hook's view of its channel across mounts and failed setups.
+// - opened(sig): the first welcomed join; later welcomes change nothing.
+// - setupFailed(err): /api/config or /api/room failed; waiters are told.
+// - reset(): a mount's cleanup. A ready or failed latch is replaced (the next
+//   mount builds a new channel); a pending one is kept, so a claim queued
+//   during a remount (StrictMode, HMR) carries over to the new channel.
+// - current(): the latch an action waits on. After a failed setup, an action
+//   the person starts (a retry) gets a fresh latch and re-runs the setup once.
+export function signalGate() {
+  let latch = signalLatch()
+  let setup = null
+  return {
+    get ready() { return latch.ready },
+    get failed() { return latch.failed },
+    setSetup(fn) { setup = fn },
+    opened(sig) {
+      if (latch.ready || latch.failed) return false
+      latch.open(sig)
+      return true
+    },
+    setupFailed(err) { latch.fail(err) },
+    reset() {
+      if (latch.ready || latch.failed) latch = signalLatch()
+      setup = null
+    },
+    current() {
+      if (latch.failed && setup) {
+        latch = signalLatch()
+        setup()
+      }
+      return latch
+    },
+  }
+}
+
+// Claim once the channel is ready, if the attempt is still the current one:
+// one attempt sends at most once; an attempt replaced or timed out meanwhile
+// (a second code, the pair timeout) sends nothing. Resolves to
+//   'sent'        the claim went out (attempt.sent is set)
+//   'stale'       the attempt was no longer current
+//   'unreached'   the channel's setup failed; the code was not used
+//   'send-failed' the channel threw on the send itself
+export async function claimOnce(gate, attempt, { isCurrent, onQueued, send }) {
+  const latch = gate.current()
+  if (!latch.ready) onQueued?.()
+  let sig
+  try { sig = await latch.when() } catch { return 'unreached' }
+  if (!isCurrent()) return 'stale'
+  try { send(sig) } catch (e) { attempt.sendError = e; return 'send-failed' }
+  attempt.sent = true
+  return 'sent'
+}
+
+// The channel, or null if it is not ready within `ms` or its setup failed.
+// For actions bounded by a budget of their own (create a code, switch room).
+export function waitForSignal(gate, ms) {
+  const latch = gate.current()
+  if (latch.ready) return Promise.resolve(latch.ready)
+  let timer
+  return Promise.race([
+    latch.when().catch(() => null),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(null), ms) }),
+  ]).finally(() => clearTimeout(timer))
+}
+
+// Why a code claim's pair timeout fired: a claim that never left the page
+// ('unreached': the code is unused) or one the other side did not finish.
+export function pairTimeoutReason(pending) {
+  return pending?.claim && !pending.sent ? 'unreached' : 'timeout'
 }
