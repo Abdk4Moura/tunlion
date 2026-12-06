@@ -3,13 +3,39 @@
 // node frontend/src/net/app/__tests__/recovery.test.mjs
 // Pins the onStall escalation, onStuck retry/second-wind, and link-rebuild
 // predicate extracted 1:1 from useTunlion.js, so the rewire is behavior-faithful.
-import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest } from '../recovery.js'
+import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, REBUILD_STATES, linkIsLive, reconcileDigest, decideRemotePc, decideRotation, applyRotation } from '../recovery.js'
 
 let ok = true
 const eq = (label, got, want) => {
   const g = JSON.stringify(got), w = JSON.stringify(want)
   if (g !== w) { console.log(`  !! ${label}: got ${g} want ${w}`); ok = false }
   else console.log(`  ${label}: OK`)
+}
+
+// --- decideRemotePc: an answer from a rebuilt remote connection rebuilds the link ---
+const HLO = 'have-local-offer'
+eq('first tagged answer → record', decideRemotePc({ recorded: null, incoming: 7, type: 'answer', signalingState: HLO }), { action: 'record' })
+eq('same tag answer (ICE restart) → record', decideRemotePc({ recorded: 7, incoming: 7, type: 'answer', signalingState: HLO }), { action: 'record' })
+eq('new tag answer to our offer → rotated', decideRemotePc({ recorded: 7, incoming: 8, type: 'answer', signalingState: HLO }), { action: 'rotated' })
+eq('new tag answer on a stable link (stray) → not rotated', decideRemotePc({ recorded: 7, incoming: 8, type: 'answer', signalingState: 'stable' }), { action: 'record' })
+eq('new tag offer → record (applied as a renegotiation)', decideRemotePc({ recorded: 7, incoming: 8, type: 'offer', signalingState: 'stable' }), { action: 'record' })
+eq('untagged peer → keep', decideRemotePc({ recorded: 7, incoming: undefined, type: 'answer', signalingState: HLO }), { action: 'keep' })
+
+// --- decideRotation: a budget on rotation rebuilds ---
+eq('first rotation → rebuild', decideRotation({ recent: [], now: 1000 }), { action: 'rebuild', recent: [1000] })
+eq('second inside the window → rebuild', decideRotation({ recent: [1000], now: 5000 }), { action: 'rebuild', recent: [1000, 5000] })
+eq('third inside the window → fail', decideRotation({ recent: [1000, 5000], now: 9000 }).action, 'fail')
+eq('old rotations age out → rebuild', decideRotation({ recent: [1000, 5000], now: 70000 }), { action: 'rebuild', recent: [70000] })
+{
+  // A rotating peer: each rotation rebuilds and the fresh channel opens (the
+  // hook's channel-open resets only the stuck counter, never this store). The
+  // loop must END: the third rotation inside the window fails the peer.
+  const store = new Map(), log = []
+  for (let i = 0; i < 6; i++) {
+    applyRotation({ store, id: 'p', now: 1000 + i * 3000, rebuild: () => log.push('rebuild'), fail: () => log.push('fail') })
+    if (log[log.length - 1] === 'fail') break
+  }
+  eq('rotation loop ends in a terminal failure', log, ['rebuild', 'rebuild', 'fail'])
 }
 
 // --- decideStallEscalation: bounded at-most-once relay escalation ---

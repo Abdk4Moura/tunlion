@@ -27,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -141,6 +141,7 @@ export function useTunlion() {
   const attemptsRef = useRef(new Map()) // peerId -> watchdog retry count (#8)
   const relayedRef = useRef(new Map()) // peerId -> relay-preferred rebuild count (P1: at-most-once escalation)
   const makeLinkRef = useRef(null) // lets onStuck re-create a link without closure cycles
+  const rotationsRef = useRef(new Map()) // peerId -> recent rotation rebuild timestamps (budget)
   const prevScopeRef = useRef('auto') // restore the discovery bar after a code is used
 
   // ---- snapshot helpers (keep React state in sync with the live PeerLinks) --
@@ -659,6 +660,26 @@ export function useTunlion() {
           linksRef.current.delete(id)
           link.close()
           makeLinkRef.current?.({ id, name, uid, relayOnly: true })
+        },
+        // The peer rebuilt its peer connection (its answer carries a new pc
+        // tag): this one can never reach the new DTLS endpoint. Replace it; the
+        // hook-owned stores resume any unfinished transfer, and the PTY
+        // reattaches by its session id, on the fresh link.
+        // Budgeted (decideRotation): past it the peer fails.
+        onRotated: () => {
+          if (linksRef.current.get(id) !== link) return
+          linksRef.current.delete(id)
+          link.close()
+          applyRotation({
+            store: rotationsRef.current,
+            id,
+            now: Date.now(),
+            rebuild: () => makeLinkRef.current?.({ id, name, uid, relayOnly }),
+            fail: () => {
+              log.warn('rtc: peer keeps answering from rebuilt connections, giving up on it', id.slice(-6))
+              updatePeer(id, { status: 'failed' })
+            },
+          })
         },
         onStuck: () => {
           linksRef.current.delete(id)
