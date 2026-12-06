@@ -3287,7 +3287,7 @@ pub(crate) async fn send_cmd(
                                 let _ = tx2.send(Ev::TransferFailed {
                                     id,
                                     err: e.to_string(),
-                                }));
+                                });
                             }
                         }
                     }));
