@@ -95,7 +95,9 @@ TUNLION_AUTH_KEY=tlk_... tunlion up --detach
 
 `up --auth-key-file -` (stdin) and `up --auth-key <token>` work too; prefer
 the environment or stdin, since argv shows in `ps`. A member is reached by its
-device key as a name (`<20+ hex>`), never by a name it chose itself. `up` never
+device key as a name (`<20+ hex>`), never by a name it chose itself; grant to
+it through its key's group (`--on group:ci`), which also covers the runners
+that join later. `up` never
 prints the token. The device joins only the key's groups: it is never part of
 Everyone and reaches only what those groups are granted. With `--ephemeral` it
 leaves on `tunlion down`. `tunlion keys --json` lists keys, their uses and the
@@ -261,8 +263,13 @@ try to pair silently.
 
 Grants are signed objects. With owner proof:
 
+Name devices by the names `tunlion devices` shows, and key-joined runners by
+their key's group; never by a typed key. The refusal that sent you here prints
+the exact command, with the names filled in.
+
 ```bash
-tunlion grant <device-key> shell --on <device-key> --json   # queued for owner proof
+tunlion grant laptop shell --on pop-os --json     # owner proof: queued
+tunlion grant laptop shell --on group:ci --json   # every runner that joins with the ci key
 tunlion pending confirm   # a person confirms; never sign for them
 ```
 
