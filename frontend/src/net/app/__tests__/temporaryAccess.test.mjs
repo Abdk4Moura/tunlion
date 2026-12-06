@@ -228,6 +228,11 @@ const hostConfirm = { type: 'pake-confirm', v: 2, mac: btoa('mac'), msg: btoa('h
   await sneaky.g.onControl(await signRev(widened))
   eq(sneaky.g.view().phase, 'review', 'a widening claimed as accepted is reviewed')
   eq(terminalMustClose(sneaky.g.view()), true, 'and the terminal closes while it is reviewed')
+  // The same lifetime, a wider scope (a service added): only the subset check
+  // catches it.
+  const sameLimit = await activeGuest()
+  await sameLimit.g.onControl(await signRev({ ...v.snapshot, revision: 2, spec: { ...v.snapshot.spec, services: [{ id: 'web', target: '127.0.0.1:8080', protocol: 'Tcp' }] }, state: 'Active', accepted_revision: 2 }))
+  eq(sameLimit.g.view().phase, 'review', 'a wider scope with the same limit claimed as accepted is reviewed')
   const longerClaimed = await activeGuest()
   await longerClaimed.g.onControl(await signRev({ ...v.snapshot, revision: 2, lifetime: { ExpiresAt: v.now + 1200 }, state: 'Active', accepted_revision: 2 }))
   eq(longerClaimed.g.view().phase, 'review', 'a longer limit claimed as accepted is reviewed')

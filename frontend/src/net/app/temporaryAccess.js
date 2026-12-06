@@ -217,14 +217,13 @@ export function specProblem(spec) {
 }
 
 /// Rust AccessSpec::is_subset_of: every kept resource byte-for-byte the
-/// same, and nothing added (a shell, device networking, a root shell). Pure.
+/// same, and nothing added (a shell or device networking). Pure.
 export function specNarrows(next, prev) {
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
   return next.folders.every((f) => prev.folders.some((p) => same(p, f)))
     && next.services.every((s) => prev.services.some((p) => same(p, s)))
     && (!next.shell || prev.shell)
     && (!next.device_network || prev.device_network)
-    && (!next.shell_as_root || prev.shell_as_root)
 }
 
 /// Rust Lifetime::no_longer_than. Pure.
