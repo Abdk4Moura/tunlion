@@ -92,8 +92,6 @@ impl View {
             objects: Vec::new(),
             world: World {
                 own_mesh: String::new(),
-                owner_devices: Default::default(),
-                held_on: Default::default(),
                 device_groups: Default::default(),
                 listening: Default::default(),
                 interfaces: Default::default(),

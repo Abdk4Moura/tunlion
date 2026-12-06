@@ -1263,8 +1263,6 @@ pub fn win_pty_smoke(mode: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Can this build serve a temporary-access SHELL (a real interactive PTY on the
-/// host's account)? Unix builds with the PTY server only, today.
 /// This process is root: uid 0 for both the real and the effective user.
 /// Never true off Unix, where a temporary shell is not served.
 pub(crate) fn process_is_root() -> bool {
@@ -1278,6 +1276,8 @@ pub(crate) fn process_is_root() -> bool {
     }
 }
 
+/// Can this build serve a temporary-access SHELL (a real interactive PTY on the
+/// host's account)? Unix builds with the PTY server only, today.
 pub fn temporary_shell_supported() -> bool {
     cfg!(all(unix, feature = "pty-server"))
 }
