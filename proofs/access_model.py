@@ -1854,6 +1854,17 @@ def adversarial_check():
     e = Engine(objs + added_p + thief_t, local, 10)
     if e.cred_ok("pkP"):
         return n, "KEYDECL violated: a passkey that never declared itself counts"
+    # the thief grinds: a re-declaration of the Mac's key, held elsewhere, whose
+    # hash sorts before the phrase's declaration. The phrase's freeze of the
+    # Mac still retires the key (HELD), whatever the hash order.
+    honest = ("pkmac", 2, "mac", "phrase")
+    ground = next((("cred_add", "pkmac", 2, h, "pkmac") for h in DEVICES + ("x2", "x3", "x4", "x5")
+                   if h != "mac" and H(["pkmac", 2, h, "pkmac"]) < H(list(honest))), None)
+    if ground is None:
+        return n, "model error: no ground re-declaration sorts before the phrase's"
+    e = Engine(objs + [ground, ("freeze", "mac", "phrase")], local, 10)
+    if e.cred_ok("pkmac"):
+        return n, "HELD violated: the Mac's key re-declared with a smaller hash survives the phrase's freeze of the Mac"
     # a key only another key declared counts for nothing until it declares itself
     e = Engine(objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")], local, 10)
     if e.cred_ok("pkT") or e.member_until("x1") > 10:
