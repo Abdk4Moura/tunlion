@@ -321,7 +321,9 @@ fn describe_object_raw(obj: &Object) -> String {
             fmt_target(&g.target),
             fmt_until(g.until)
         ),
-        Object::Revoke { grant } => format!("revoke grant {}", short_hash(grant)),
+        // A revoke names a grant or an allowance by hash; the object alone
+        // does not say which.
+        Object::Revoke { grant } => format!("revoke grant or allowance {}", short_hash(grant)),
         Object::Never { device, verb } => {
             let v = match verb {
                 Verb::Files => "files",
@@ -699,7 +701,8 @@ struct LocalKeyAdd {
 /// Add an owner-device key for this device: refuse first if the key file
 /// holds the key of a credential that was not removed, then generate the key
 /// in memory, sign the credential with `sign` (which can therefore never be
-/// offered the new key), record it, and only then write the key file.
+/// offered the new key), record it with the new key's own declaration of
+/// itself, and only then write the key file.
 fn add_local_owner_device_key(
     config_dir: &Path,
     ps: &mut PersistentAccessStore,
@@ -740,8 +743,13 @@ fn add_local_owner_device_key(
             held_on: Some(target_dev),
         },
     };
-    let signed = sign(&*ps, obj)?;
+    let signed = sign(&*ps, obj.clone())?;
     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    // The new key declares itself (KEYDECL): a key only other keys declared
+    // does not count, unless the phrase declared it.
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner-device key"))?;
+    let own = Signed::sign(obj, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec());
+    ps.insert_signed(&own).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
         format!(
             "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
@@ -4944,6 +4952,43 @@ mod tests {
         let second = add_with_phrase(&dir, &mut ps, &phrase, dev);
         assert_eq!(file_key(&dir), second);
         assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(second)]);
+    }
+
+    /// KEYDECL: a key enrolled by another key (not the phrase) counts only
+    /// once it declared itself; add-device has the new key sign its own
+    /// declaration, so it counts.
+    #[test]
+    fn a_key_added_by_another_key_counts_only_once_it_declared_itself() {
+        let dir = TempDir::new("adddev-selfdecl");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (adder_kp, adder_pub) = gen_ed();
+        let adder = PublicKey::ed25519(adder_pub);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: adder.clone(), label: "adder".into(), held_on: Some(dev) },
+            },
+        ))
+        .unwrap();
+        let by_adder = |obj: Object| Signed::sign(obj, adder.clone(), |m| adder_kp.sign(m).as_ref().to_vec());
+        // Control: declared only by the adder, the key does not count.
+        let (_lone_kp, lone_pub) = gen_ed();
+        let lone = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(lone_pub), label: "lone".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&by_adder(lone)).unwrap();
+        assert!(!live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(lone_pub)), "a key that never declared itself counts");
+        // add-device signs the new key's own declaration too.
+        let added = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| Ok((by_adder(obj), None))).unwrap();
+        added.key_file.unwrap();
+        assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(added.public)), "the self-declared key does not count");
+        let own = ps
+            .store()
+            .iter()
+            .filter(|(_, s)| matches!(&s.object, Object::CredAdd { cred } if cred.key == PublicKey::ed25519(added.public)))
+            .filter(|(_, s)| s.signer == PublicKey::ed25519(added.public))
+            .count();
+        assert_eq!(own, 1, "add-device recorded the key's own declaration");
     }
 
     #[test]

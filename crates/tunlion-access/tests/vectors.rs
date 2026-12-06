@@ -60,11 +60,6 @@ fn world() -> World {
     );
     World {
         own_mesh: "M".into(),
-        owner_devices: s(&["mac", "phone"]),
-        held_on: [("pkmac", "mac"), ("pkphone", "phone"), ("okmac", "mac"), ("okphone", "phone"), ("okT", "eve")]
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect(),
         device_groups: s(&["laptops", "servers", "ci"]),
         listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
@@ -174,19 +169,15 @@ fn digest_ok(items: &Value, digest: &Value) -> bool {
     h[..16] == *digest.as_str().unwrap()
 }
 
-/// The model's `kind_rank`: the phrase 3, passkeys (`pk...`) 2, owner-device
-/// keys (`ok...`) 1.
-fn kind_rank(name: &Value) -> u8 {
-    let n = name.as_str().unwrap();
-    if n == "phrase" {
-        3
-    } else if n.starts_with("pk") {
-        2
-    } else if n.starts_with("ok") {
-        1
-    } else {
-        0
-    }
+/// The model's HELD_ON: the device the cast's declaration of a key names.
+fn cast_holder(name: &Value) -> Option<String> {
+    let holder = match name.as_str().unwrap() {
+        "pkmac" | "okmac" => "mac",
+        "pkphone" | "okphone" => "phone",
+        "okT" => "eve",
+        _ => return None,
+    };
+    Some(holder.to_string())
 }
 
 /// An allowance; a `null` end stands until revoked.
@@ -208,9 +199,15 @@ fn object(v: &Value) -> Option<Object> {
     let k = a[0].as_str().unwrap();
     let last = a.last().unwrap();
     Some(match k {
-        // The rank is the credential's kind, never the rank an object states.
-        "genesis" => Object::Genesis { cred: st(&a[1]), rank: kind_rank(&a[1]) },
-        "cred_add" => Object::CredAdd { cred: st(&a[1]), rank: kind_rank(&a[1]), signer: signer(last) },
+        // A declaration: the rank of its declared kind, and the device it says
+        // holds the key (a 5-tuple names it; a 4-tuple takes the cast's).
+        "genesis" => Object::Genesis { cred: st(&a[1]), rank: a[2].as_u64().unwrap() as u8, held_on: cast_holder(&a[1]) },
+        "cred_add" => Object::CredAdd {
+            cred: st(&a[1]),
+            rank: a[2].as_u64().unwrap() as u8,
+            held_on: if a.len() == 5 { a[3].as_str().map(String::from) } else { cast_holder(&a[1]) },
+            signer: signer(last),
+        },
         "cred_rm" => Object::CredRm { cred: st(&a[1]), signer: signer(last) },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },

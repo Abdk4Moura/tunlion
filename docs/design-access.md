@@ -176,9 +176,21 @@ owner-device keys rank 1.
   laptop's owner-device key, say) suspends the primary key; the primary key's
   rank-2 freeze of that laptop then ends the rank-1 freeze, and the primary key
   counts again.
-- **Holding a key makes an owner device.** A device that holds an owner key of
-  any kind (an owner-device key, or a hardware passkey made on it) is an owner
-  device: closed to shell and explicit-only by default. A server that holds a
+- **Declarations decide rank and holder.** Each `Credential` add of a key is a
+  declaration of its kind (so its rank) and of the device holding it. The
+  live declarations decide, by tier: the phrase's, then the key's own (signed
+  by that key), then any other key's. Declarations that differ within the
+  deciding tier poison the key: it counts for nothing. No hash or arrival
+  order decides. A key that only other keys declared counts once it declares
+  itself, so every enrolment has the new key sign its own declaration (a key
+  the phrase declares needs none). So a thief cannot re-declare the stolen
+  Mac's key as held elsewhere to escape a freeze of the Mac, cannot
+  re-declare the owner's other keys, and a cut key's declarations make no
+  device an owner device.
+- **Holding a key makes an owner device.** A device that a live declaration
+  names as holding an owner key of any kind (an owner-device key, or a
+  hardware passkey made on it) is an owner device: closed to shell and
+  explicit-only by default. A server that holds a
   hardware passkey therefore takes no shell grant; only an allowance opens it.
 
 - **Genesis.** Always the phrase. It is never removed and never added again.

@@ -379,27 +379,35 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
     }
 }
 
-/// The model's credential by name. Its kind (and so its rank) follows the
-/// name, as the model's `kind_rank` does, never the rank a tuple states:
-/// `phrase`, passkeys `pk...` (`pkmac` and `pkphone` held on their devices,
-/// which decides liveness only), owner-device keys `ok...`.
-fn model_credential(name: &str) -> Credential {
-    let (key, _) = model_signer(name);
-    let kind = if name == "phrase" {
-        CredKind::Phrase
-    } else if name.starts_with("pk") {
-        CredKind::Passkey
-    } else {
-        CredKind::Device
-    };
-    let held_on = match name {
-        "okmac" | "pkmac" => Some(model_device_key("mac")),
-        "okphone" | "pkphone" => Some(model_device_key("phone")),
-        "okT" => Some(model_device_key("eve")),
-        _ if kind == CredKind::Device => Some(model_device_key(name)),
+/// The model's HELD_ON: the device the cast's declaration of a key names.
+fn cast_holder(name: &str) -> Option<&'static str> {
+    match name {
+        "pkmac" | "okmac" => Some("mac"),
+        "pkphone" | "okphone" => Some("phone"),
+        "okT" => Some("eve"),
         _ => None,
+    }
+}
+
+/// One declaration of the model's credential `name`: the kind its declared
+/// rank names (3 the phrase, 2 a passkey, 1 an owner-device key) and the
+/// device it says holds the key (a 5-tuple names it; a 4-tuple takes the
+/// cast's). An owner-device key always names one on the wire: where the model
+/// names none, it is held on a device of its own name, which no query asks
+/// about and nothing cuts.
+fn model_credential(name: &str, rank: u8, holder: Option<&str>) -> Option<Credential> {
+    let (key, _) = model_signer(name);
+    let kind = match rank {
+        3 => CredKind::Phrase,
+        2 => CredKind::Passkey,
+        _ => CredKind::Device,
     };
-    Credential { kind, key, label: name.to_string(), held_on }
+    let held_on = match kind {
+        CredKind::Phrase => None,
+        CredKind::Passkey => holder.map(model_device_key),
+        CredKind::Device => Some(model_device_key(holder.unwrap_or(name))),
+    };
+    Some(Credential { kind, key, label: name.to_string(), held_on })
 }
 
 fn py_json_str(v: &Json) -> String {
@@ -530,8 +538,15 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
     };
     let (signer_pk, signer_kp) = model_signer(signer_name);
     let obj = match k {
-        "genesis" => Object::Genesis { cred: model_credential(a[1].as_str().unwrap()) },
-        "cred_add" => Object::CredAdd { cred: model_credential(a[1].as_str().unwrap()) },
+        "genesis" => {
+            let name = a[1].as_str().unwrap();
+            Object::Genesis { cred: model_credential(name, a[2].as_u64().unwrap() as u8, cast_holder(name))? }
+        }
+        "cred_add" => {
+            let name = a[1].as_str().unwrap();
+            let holder = if a.len() == 5 { a[3].as_str() } else { cast_holder(name) };
+            Object::CredAdd { cred: model_credential(name, a[2].as_u64().unwrap() as u8, holder)? }
+        }
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
             Object::CredRm { key: target_pk }

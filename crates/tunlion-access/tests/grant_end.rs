@@ -18,7 +18,7 @@ fn engine_at(now: i64, objs: &[Object], local: &BTreeMap<String, Local>, world: 
 fn a_grant_is_dead_at_its_end_second() {
     let until = 1_000;
     let objs = vec![
-        Object::Genesis { cred: "phrase".into(), rank: 3 },
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
         Object::Mesh { until: FOREVER, signer: cred("phrase") },
         Object::Enrol { device: "dovm".into(), until: FOREVER, signer: cred("phrase") },
         Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("phrase") },
@@ -35,8 +35,6 @@ fn a_grant_is_dead_at_its_end_second() {
         ["dovm", "pop"].iter().map(|d| (d.to_string(), Local::default())).collect();
     let world = World {
         own_mesh: "M".into(),
-        owner_devices: Default::default(),
-        held_on: Default::default(),
         device_groups: Default::default(),
         listening: Default::default(),
         interfaces: Default::default(),

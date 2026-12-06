@@ -125,11 +125,13 @@ pub enum Revoked {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Object {
     /// The first credential of an identity (the recovery phrase); signed by
-    /// nobody. `rank` is always the credential kind's: 3 for the phrase, 2
-    /// for a passkey (the primary-device key among them), 1 for an
-    /// owner-device key.
-    Genesis { cred: Id, rank: u8 },
-    CredAdd { cred: Id, rank: u8, signer: Signer },
+    /// nobody. `rank` is the declared kind's: 3 for the phrase, 2 for a
+    /// passkey (the primary-device key among them), 1 for an owner-device
+    /// key. `held_on`: the device this declaration says holds the key.
+    Genesis { cred: Id, rank: u8, held_on: Option<Id> },
+    /// A declaration of a credential (KEYDECL): by the phrase, by the key
+    /// itself, or by another key; see the engine for which decides.
+    CredAdd { cred: Id, rank: u8, held_on: Option<Id>, signer: Signer },
     CredRm { cred: Id, signer: Signer },
     Mesh { until: Time, signer: Signer },
     Enrol { device: Id, until: Time, signer: Signer },
@@ -283,10 +285,6 @@ pub struct Interfaces {
 pub struct World {
     /// Our own mesh's id (`Grantee::Mesh` of it means Everyone).
     pub own_mesh: Id,
-    /// Devices holding an owner key: closed to shell and explicit-only by default.
-    pub owner_devices: BTreeSet<Id>,
-    /// Which device holds each device-held credential.
-    pub held_on: BTreeMap<Id, Id>,
     /// Groups whose members are devices (a service group never matches a device).
     pub device_groups: BTreeSet<Id>,
     /// Listening ports per device; a device not listed listens on nothing.

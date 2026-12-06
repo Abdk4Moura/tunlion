@@ -209,7 +209,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     if final_cut {
         return Err(err(
             ExitKind::Denied,
-            format!("{name} was frozen with the recovery phrase, or removed, which is final: add it back as a new device"),
+            format!("{name} was frozen with the recovery phrase (nothing lifts that), or removed: add it back as a new device"),
         ));
     }
     if !frozen {
