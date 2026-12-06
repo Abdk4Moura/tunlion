@@ -553,7 +553,7 @@ pub(crate) fn withdraw_cmd(caps: &UiCapability, selector: &str) -> Result<()> {
                 crate::exit_codes::ExitKind::Usage,
                 format!(
                     "name the invitation to withdraw, for example `tunlion add --withdraw {}`. Outstanding: {}",
-                    crate::refusal::word(&all[0].label()),
+                    crate::refusal::word(&all[0].name.clone().unwrap_or_else(|| all[0].id().to_string())),
                     names()
                 ),
             ));

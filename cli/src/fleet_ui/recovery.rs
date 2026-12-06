@@ -243,7 +243,7 @@ mod tests {
         let s = render_stolen_response();
         assert!(s.contains("recovers you from LOSS, not from THEFT"), "must contain the load-bearing honesty line");
         assert!(s.contains("no server to phone"), "must explain no central kill-switch");
-        assert!(s.contains("tunlion freeze <device>"), "must suggest a freeze");
+        assert!(s.contains("`tunlion freeze` with the lost device's name"), "must suggest a freeze");
         assert!(s.contains("tunlion pending confirm"), "the freeze needs owner proof");
         assert!(s.contains("tunlion identity rotate"), "must suggest rotate");
         assert!(s.contains("guardians"), "must mention guardians");

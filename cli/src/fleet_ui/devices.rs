@@ -310,7 +310,7 @@ pub fn render_invitations(list: &[crate::armed::Outstanding], now: u64) -> Optio
         Tone::Dim,
         &format!(
             "       withdraw one so it can never be claimed, by its name: tunlion add --withdraw {}",
-            crate::refusal::word(&list[0].label())
+            crate::refusal::word(&list[0].name.clone().unwrap_or_else(|| list[0].id().to_string()))
         ),
     ));
     lines.push(String::new());
@@ -563,7 +563,8 @@ mod tests {
         assert!(s.contains("alice") && s.contains("any number, not used yet"), "{s}");
         // Unnamed: listed by its id, which `add --withdraw` accepts.
         assert!(s.contains("(0123456789ab)") && s.contains("2 used"), "{s}");
-        assert!(s.contains("tunlion add --withdraw <name>"), "{s}");
+        // The way to withdraw names a real one, ready to run.
+        assert!(s.contains("tunlion add --withdraw ci"), "{s}");
         assert!(!s.contains('\u{2014}') && !s.contains('\u{2013}'), "no em or en dash: {s}");
         assert_eq!(render_invitations(&[], 1_000), None, "no section when there are none");
     }
