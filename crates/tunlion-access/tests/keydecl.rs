@@ -157,3 +157,21 @@ fn a_key_two_owner_keys_declared_lives_while_either_does() {
     one.push(freeze("phone"));
     check(one, |e| assert!(!live(e, "okZ")));
 }
+
+#[test]
+fn another_rank_2_keys_redeclaration_retires_no_more_than_its_removal() {
+    let enrol = Object::Enrol { device: "x1".into(), until: FOREVER, signer: cred("pk1") };
+    let redeclare = device("pk1", "mac", "pk2");
+    let remove = Object::CredRm { cred: "pk1".into(), signer: cred("pk2") };
+    check(vec![redeclare, enrol.clone()], |e| {
+        assert!(!live(e, "pk1"));
+        assert!(live(e, "pk2"));
+        assert!(!e.owner_enrolled("x1"));
+    });
+    check(vec![remove, enrol.clone()], |e| assert!(!live(e, "pk1") && !e.owner_enrolled("x1")));
+    // its own re-declaration retires nothing: a credential cannot remove itself
+    check(vec![device("pk1", "mac", "pk1"), enrol], |e| {
+        assert!(live(e, "pk1"));
+        assert!(e.owner_enrolled("x1"));
+    });
+}

@@ -279,15 +279,19 @@ class Engine:
         # holder; a disagreement retires it like a removal (so the phrase and
         # last-credential rules below still hold). Lower-rank declarations of a
         # rank-2 key count for nothing.
+        # A key's own declarations do not count here: a rank-2 key cannot
+        # remove itself, so it cannot retire itself either. Retiring P then
+        # needs another live rank-2 key, which could remove P anyway.
         auth = (r2 - removed) | {"OWNER"}
         poisoned = set()
         for c in r2:
-            tier1 = {(k, h) for k, h, sg, _ in self.decl.get(c, ()) if sg in auth}
+            tier1 = {(k, h) for k, h, sg, _ in self.decl.get(c, ()) if sg in auth and (sg != c or MUTANT == "rank2-self-retire")}
             if MUTANT == "foreign-redeclare-poisons":
                 tier1 = {(k, h) for k, h, sg, _ in self.decl.get(c, ()) if sg in auth or sg in self.decl}
             if len(tier1) > 1:
                 poisoned.add(c)
-        self.phrases = {c for c in r2 if any(k == "phrase" and sg in auth for k, _, sg, _ in self.decl.get(c, ()))}
+        self.phrases = {c for c in r2 if any(k == "phrase" and sg in auth and sg != c
+                                             for k, _, sg, _ in self.decl.get(c, ()))}
         gone = removed | poisoned
         passkeys_left = {c for c in r2 - gone if c not in self.phrases}
         if not passkeys_left:
@@ -1623,6 +1627,30 @@ def keydecl_check():
             if e.cred_ok("okZ") != counts or ("x1" in e.owner_devices) != owner:
                 return n, (f"KEYDECL violated: {name}: okZ {'counts' if e.cred_ok('okZ') else 'does not count'}, "
                            f"x1 {'is' if 'x1' in e.owner_devices else 'is not'} an owner device")
+        # Another rank-2 key T re-declaring a rank-2 key P differently retires
+        # no more than T's removal of P would: under the same phrase and
+        # last-credential rules, everything the removal keeps stays. P's own
+        # re-declaration retires nothing (a credential cannot remove itself).
+        r2keys = ["pk1", "pk2", "phrase"] if passkeys else ["phrase"]
+        for t in r2keys:
+            for p in r2keys:
+                for kind, holder in (("device", "mac"), ("phrase", None), ("passkey", None)):
+                    for extra in ([], [("cred_rm", "pk2", "pk1")] if passkeys else []):
+                        n += 1
+                        decl = ("cred_add", p, kind, holder, t)
+                        e = Engine(objs + extra + [decl], local, 10)
+                        if decl in objs or (kind, holder) == next(
+                                (o[2], o[3]) for o in objs if o[0] in ("genesis", "cred_add") and o[1] == p):
+                            continue
+                        same = Engine(objs + extra + ([("cred_rm", p, t)] if t != p else []), local, 10)
+                        # never more: what removal keeps, it keeps (once T is
+                        # removed its removals stand but its declarations count
+                        # for nothing; a re-declaration as the phrase can only
+                        # bring the phrase rule into play, keeping more)
+                        keys = r2keys + ["okmac", "okphone"]
+                        if not e.r2 >= same.r2 or any(same.cred_ok(c) and not e.cred_ok(c) for c in keys):
+                            return n, (f"KEYDECL violated: {t}'s re-declaration of {p} as {kind} does more than "
+                                       f"its removal would: {sorted(e.r2)} against {sorted(same.r2)}")
         # the highest authority re-declaring an owner-device key as a passkey
         # retires it; it is not promoted
         n += 1
@@ -2281,6 +2309,7 @@ KEYDECL_MUTANTS = [
     ("first-by-hash-wins", "FREEZE|KEYDECL", "of disagreeing declarations the one whose hash sorts first decides"),
     ("dead-declaration-makes-owner-device", "OWNERDEV", "every declared holder is an owner device"),
     ("foreign-only-live", "KEYDECL", "a key only foreign signers declared counts"),
+    ("rank2-self-retire", "KEYDECL", "a rank-2 key's own conflicting declaration retires it (it could not remove itself)"),
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
@@ -2392,6 +2421,15 @@ def fixture_rows():
             expect=(False, "NOCHAIN"))
         row("keydecl-rekind", objs + [("cred_add", "okmac", "passkey", None, g), ex1], local, 5, q,
             expect=(False, "NOCHAIN"))
+        if passkeys:
+            # another rank-2 key re-declaring pk1 retires it, as its removal
+            # would; pk1's own re-declaration retires nothing
+            e1 = ("enrol", "x1", FOREVER, "pk1")
+            row("keydecl-rank2-redeclare", objs + [("cred_add", "pk1", "device", "mac", "pk2"), e1], local, 5, q,
+                expect=(False, "NOCHAIN"))
+            row("keydecl-rank2-remove", objs + [("cred_rm", "pk1", "pk2"), e1], local, 5, q, expect=(False, "NOCHAIN"))
+            row("keydecl-rank2-self-redeclare", objs + [("cred_add", "pk1", "device", "mac", "pk1"), e1], local, 5, q,
+                expect=(True, "GRANT"))
         row("keydecl-rekind-foreign", objs + [("cred_add", g, "device", "mac", "okmac"), ("enrol", "x1", FOREVER, g)],
             local, 5, q, expect=(True, "GRANT"))
         shell_pop = ("grant", ("dev", "dovm"), "shell", ("dev", "pop"), FOREVER, "pop")

@@ -231,16 +231,18 @@ impl<'a> Engine<'a> {
                 _ => None,
             })
             .collect();
-        // A rank-2 key's declarations by the highest authority (genesis, or a
-        // rank-2 key not removed) must agree in kind and holder; if they do
-        // not, it is retired like a removal, so the phrase and last-credential
-        // rules below still hold. Lower-rank declarations of it count for
-        // nothing.
+        // A rank-2 key's declarations by the highest authority (genesis, or
+        // another rank-2 key not removed) must agree in kind and holder; if
+        // they do not, it is retired like a removal, so the phrase and
+        // last-credential rules below still hold. Its own declarations and
+        // lower-rank ones count for nothing here: retiring it takes another
+        // live rank-2 key, which could remove it anyway.
         let auth = |d: &Decl| d.signer.as_ref().is_none_or(|s| r2.contains(s) && !removed.contains(s));
         let mut gone = removed.clone();
         let mut phrases: BTreeSet<Id> = BTreeSet::new();
         for c in &r2 {
-            let tier1: Vec<&Decl> = self.decl.get(c).into_iter().flatten().filter(|d| auth(d)).collect();
+            let tier1: Vec<&Decl> =
+                self.decl.get(c).into_iter().flatten().filter(|d| auth(d) && d.signer.as_ref() != Some(c)).collect();
             if tier1.iter().any(|d| d.kind.1) {
                 phrases.insert(c.clone());
             }
@@ -365,7 +367,7 @@ impl<'a> Engine<'a> {
                 .get(c)
                 .into_iter()
                 .flatten()
-                .filter(|d| d.signer.as_ref().is_none_or(|s| self.r2.contains(s)))
+                .filter(|d| d.signer.as_ref().is_none_or(|s| s != c && self.r2.contains(s)))
                 .collect();
             ds.first()
                 .filter(|f| ds.iter().all(|d| d.kind == f.kind && d.holder == f.holder))
