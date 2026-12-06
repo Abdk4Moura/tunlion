@@ -309,13 +309,15 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    /// A transport that counts the frames it starts and finishes, each one
-    /// slow enough that a replacement lands while a write is in progress.
+    /// A transport that counts the frames it starts and finishes. While
+    /// `hold` is set a write stays in progress, so a test can replace the
+    /// stream exactly while one of its writes is underway.
     #[derive(Default)]
     struct Counting {
         started: AtomicUsize,
         frames: AtomicUsize,
         ends: AtomicUsize,
+        hold: AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -329,6 +331,9 @@ mod tests {
         async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> Result<()> {
             self.started.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(5)).await;
+            while self.hold.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
             self.frames.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
@@ -400,8 +405,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(old.frames.load(Ordering::SeqCst) > 0, "the first stream was sending");
 
-        // The receiver re-requests from 256 KiB on the same link.
+        // Park the first stream inside a write, then replace it there: the
+        // receiver re-requests from 256 KiB on the same link.
+        old.hold.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            old.started.load(Ordering::SeqCst) > old.frames.load(Ordering::SeqCst),
+            "the first stream is inside a write"
+        );
         tasks.start("t1".into(), |stop| spawn_stream(&outgoing, &new, 256 * 1024, stop));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        old.hold.store(false, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(30)).await;
         let at_replace = old.started.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(200)).await;
