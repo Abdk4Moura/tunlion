@@ -42,7 +42,6 @@ use std::sync::{Arc, Mutex};
 use filament_transport::clock::Instant;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 /// The code's own lifetime, matching the server's `pair-create` TTL.
 const CODE_TTL: Duration = Duration::from_secs(600);
@@ -413,7 +412,7 @@ pub async fn drive(
         ports.host.clone(),
     );
 
-    let mut stream_tasks = StreamTasks::default();
+    let mut stream_tasks = crate::send::stream::StreamTasks::default();
     let result = match cancel
         .run(drive_over(
             &request,
@@ -462,7 +461,7 @@ async fn drive_over(
     sess: &mut Session,
     rx: &mut mpsc::UnboundedReceiver<Ev>,
     conn: &mut Conn,
-    stream_tasks: &mut StreamTasks,
+    stream_tasks: &mut crate::send::stream::StreamTasks,
     outgoing: Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
     known_target: Option<(String, String)>,
 ) -> Result<SendSummary, SendFailure> {
@@ -1231,36 +1230,6 @@ fn no_peer_message(device: Option<&str>, use_code: bool) -> String {
     }
 }
 
-/// The send's stream tasks, at most ONE live per transfer. A second accept
-/// for a transfer that is still streaming (the receiver re-requests after a
-/// stall or a restart, on the same link) replaces the running stream: the
-/// old task is aborted before the new one starts, so the two never race
-/// each other or send the same bytes twice.
-#[derive(Default)]
-pub(crate) struct StreamTasks {
-    by_id: Vec<(String, JoinHandle<()>)>,
-}
-
-impl StreamTasks {
-    pub(crate) fn start(&mut self, id: String, task: JoinHandle<()>) {
-        if let Some(i) = self.by_id.iter().position(|(t, _)| *t == id) {
-            let (_, old) = self.by_id.swap_remove(i);
-            old.abort();
-        }
-        self.by_id.push((id, task));
-    }
-
-    /// Stream tasks of `id` not yet finished.
-    #[cfg(test)]
-    pub(crate) fn live(&self, id: &str) -> usize {
-        self.by_id.iter().filter(|(t, h)| t == id && !h.is_finished()).count()
-    }
-
-    pub(crate) fn drain(&mut self) -> impl Iterator<Item = JoinHandle<()>> + '_ {
-        self.by_id.drain(..).map(|(_, h)| h)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,26 +1254,5 @@ mod tests {
         let code = now.checked_sub(Duration::from_secs(1));
         assert!(claim_expired(false, now, claim, code));
         assert!(!claim_expired(false, now, claim, None));
-    }
-
-    /// A same-link re-accept replaces the running stream of that transfer:
-    /// one live stream per transfer, never two racing ones.
-    #[tokio::test]
-    async fn a_second_accept_replaces_the_running_stream() {
-        let mut tasks = StreamTasks::default();
-        let forever = || tokio::spawn(std::future::pending::<()>());
-        tasks.start("t1".into(), forever());
-        tasks.start("t2".into(), forever());
-        tasks.start("t1".into(), forever()); // the receiver re-requested t1
-        tokio::task::yield_now().await;
-        assert_eq!(tasks.live("t1"), 1, "one stream per transfer");
-        assert_eq!(tasks.live("t2"), 1, "another transfer is untouched");
-        let mut n = 0;
-        for h in tasks.drain() {
-            h.abort();
-            let _ = h.await;
-            n += 1;
-        }
-        assert_eq!(n, 2);
     }
 }

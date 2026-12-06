@@ -781,7 +781,10 @@ export class PeerLink {
     // Place by offset (placeChunk): after a resume on the same link the old
     // stream's in-flight bytes and the new stream overlap.
     const place = placeChunk({ received: entry.received, offset, length: payload.byteLength })
-    if (place.action === 'drop') return
+    if (place.action === 'drop') {
+      entry.overlap = (entry.overlap || 0) + payload.byteLength
+      return
+    }
     if (place.action === 'gap') {
       // Bytes before this one are missing: ask once per gap for the rest.
       if (entry.gapAt !== entry.received) {
@@ -792,6 +795,7 @@ export class PeerLink {
       }
       return
     }
+    if (place.skip) entry.overlap = (entry.overlap || 0) + place.skip
     const fresh = place.skip ? payload.subarray(place.skip) : payload
     entry.buffers.push(fresh)
     entry.received += fresh.byteLength
@@ -1107,6 +1111,7 @@ export class PeerLink {
       // INTACT: finalize, then tell the sender it landed whole (delivery-ack).
       finalize(blob)
       rlog.info('whole-file sha256 matched, finalizing + acking', id)
+      if (entry.overlap) rlog.info(`placed by offset: ${entry.overlap} overlapping bytes dropped`, id)
       this._control(deliveryAckMsg(id, sid))
       return
     }

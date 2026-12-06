@@ -12,6 +12,11 @@
 //                      after it started moving (needs ?test=1 in the room URL,
 //                      which exposes the live links). Each is logged as
 //                      "[pw] forced restartIce at <pct>%".
+// TSG_FORCE_RESUME=<at>:<from>, e.g. "0.5:0.25": when the transfer passes
+//                      fraction <at>, ask the sender (on the same link) to
+//                      stream again from fraction <from>, as the receiver does
+//                      after a gap or a short file-end. Logged as
+//                      "[pw] forced resume at <pct>% from <bytes>".
 // TSG_BROWSER_TRACE=1  the app's own trace log, timestamped, on this log.
 const { chromium } = require('playwright');
 const crypto = require('crypto');
@@ -97,6 +102,25 @@ async function serveDist(context, origin, dist) {
         console.log(`[pw] forced restartIce at ${pct}%`);
       }
     })().catch((e) => console.log('[pw] forced restart not reached:', String(e).slice(0, 160)));
+  }
+
+  const resume = (process.env.TSG_FORCE_RESUME || '').split(':').map(Number);
+  let resuming = Promise.resolve();
+  if (resume.length === 2 && resume[0] > 0) {
+    resuming = page.waitForFunction(([at, from]) => {
+      for (const l of window.__tunlionTestLinks?.values() || []) {
+        for (const t of l.transfers.values()) {
+          if (t.direction === 'receive' && t.status === 'transferring' && (t.progress ?? 0) >= at) {
+            const offset = Math.floor((t.size || 0) * from)
+            l._control({ type: 'file-accept', id: t.id, offset })
+            return [Math.round(t.progress * 100), offset]
+          }
+        }
+      }
+      return false
+    }, resume, { timeout: 300000, polling: 100 }).then((h) => h.jsonValue())
+      .then(([pct, off]) => console.log(`[pw] forced resume at ${pct}% from ${off}`))
+      .catch((e) => console.log('[pw] forced resume not reached:', String(e).slice(0, 160)));
   }
 
   const save = page.getByRole('button', { name: /^save$/i }).first();

@@ -38,8 +38,18 @@
 # asserts the bytes, that the prober never restarted ICE under the transfer
 # (it waits for idle), and that a forced restart reached the CLI (a second ICE
 # gathering round after connect): a restart that happens is survived.
+#   C12 tcp     CLI->browser  UDP dropped              a forced same-link resume
 #   C10 tcp     browser shell on a CLI `up` (desktop width)   ICE restarts, shell open
 #   C11 tcp     the same at phone width (Pixel 7 emulation)
+#
+# C12 sends RESTART_MIB MiB; at 50% the browser asks the sender, on the same
+# link, to stream again from 25% (what it does after a gap or a short
+# file-end), while the first stream is still running. It asserts the bytes,
+# that the sender resumed on the same link (no rebuild), that the browser
+# dropped the overlap (placement by offset was exercised), and that the
+# overlap stayed under half the file: the resumed stream replaced the running
+# one (two streams would overlap by about three quarters). A run in which the
+# resume did not happen fails as NOT EXERCISED.
 #
 # C10/C11: the CLI (in the ns) mints a pairing code through the interactive
 # `tunlion add` picker (driven in a pty), the browser redeems it as a
@@ -65,7 +75,7 @@ BIN="${TUNLION_BIN:?set TUNLION_BIN to the tunlion binary under test}"
 SERVER="${TUNLION_SERVER:-https://api.tunlion.autumated.com}"
 APP="${TUNLION_APP:-https://tunlion.autumated.com}"
 K="${TURN_GATE_K:-3}"
-CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11}"
+CELLS="${TURN_GATE_CELLS:-C1 C2 C3 C4 C5 C6 C7 C8 C9 C10 C11 C12}"
 APP_DIST="${TURN_GATE_APP_DIST:-}"
 RESTART_MIB="${RESTART_MIB:-80}"
 RESTART_MIB_TLS="${RESTART_MIB_TLS:-240}"
@@ -249,7 +259,7 @@ mkid "$R" turn-gate-receiver
 PAY="$WORK/payload.bin"
 head -c $((4 * 1024 * 1024 + 77)) /dev/urandom >"$PAY"
 PAYHASH="$(sha256sum "$PAY" | cut -d' ' -f1)"
-if want_cell C8; then
+if want_any C8 C12; then
   BIG_PAY_C8="$WORK/big-c8/payload.bin"; mkdir -p "$WORK/big-c8"
   head -c $((RESTART_MIB * 1024 * 1024 + 77)) /dev/urandom >"$BIG_PAY_C8"
   BIG_HASH_C8="$(sha256sum "$BIG_PAY_C8" | cut -d' ' -f1)"
@@ -322,11 +332,11 @@ cli_cell() {
 }
 
 browser_cell() {
-  local cell="$1" mode="$2" want="$3" query="${4:-}" force="${5:-}"
+  local cell="$1" mode="$2" want="$3" query="${4:-}" force="${5:-}" resume="${6:-}"
   say "$cell: CLI (ns, $mode) -> Chromium (host)"
   firewall "$mode"
   local room="tsg-$cell-$RANDOM$RANDOM"
-  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_BROWSER_TRACE="${force:+1}" \
+  ( cd "$HERE" && TSG_APP_DIST="$APP_DIST" TSG_FORCE_RESTARTS="$force" TSG_FORCE_RESUME="$resume" TSG_BROWSER_TRACE="${force:+1}${resume:+1}" \
       node turn-stream-browser.cjs "$APP/rooms/$room$query" "$WORK/dl-$cell" ) \
     >"$EVID/$cell-browser.log" 2>&1 &
   local bpid=$!; PIDS+=("$bpid")
@@ -408,6 +418,32 @@ restart_cell() {
   if [ "$regather" -gt 0 ]; then ok "$cell: a restart reached the CLI's ICE agent ($regather gathering round(s)) and the transfer survived it"
   else bad "$cell: no restart reached the CLI's ICE agent, the restart path was not exercised" "$cell"; fi
 }
+# resume_cell CELL: see C12 above.
+resume_cell() {
+  local cell="$1"
+  local pay="$PAY" hash="$PAYHASH"
+  PAY="$BIG_PAY_C8"; PAYHASH="$BIG_HASH_C8"
+  browser_cell "$cell" tcp 'relay \(TURN over tcp\)' '?test=1' '' 0.5:0.25
+  PAY="$pay"; PAYHASH="$hash"
+  local size forced resumed overlap builds
+  size=$((RESTART_MIB * 1024 * 1024 + 77))
+  forced=$(grep -c '^\[pw\] forced resume at' "$EVID/$cell-browser.log")
+  resumed=$(grep -c 'resuming at .* (the receiver kept the first part)' "$EVID/$cell-send.err")
+  overlap=$(grep -oh 'placed by offset: [0-9]* overlapping bytes dropped' "$EVID/$cell-browser.log" | grep -o '[0-9]*' | tail -1)
+  overlap=${overlap:-0}
+  builds=$(grep -c 'tunlion: ESTABLISH peer=' "$EVID/$cell-send.err")
+  note "forced resume=$forced sender resumes=$resumed overlap dropped=${overlap} of $size bytes link builds=$builds"
+  if [ "$forced" -eq 1 ] && [ "$resumed" -ge 1 ]; then
+    ok "$cell: the sender resumed on the same link while its first stream was running"
+  else bad "$cell: NOT EXERCISED: no same-link resume happened (forced=$forced resumed=$resumed)" "$cell"; fi
+  if [ "$overlap" -gt 0 ]; then ok "$cell: the browser dropped $overlap overlapping bytes (placement by offset exercised)"
+  else bad "$cell: NOT EXERCISED: no overlapping bytes reached the browser" "$cell"; fi
+  if [ "$overlap" -lt $((size / 2)) ]; then ok "$cell: the resumed stream replaced the running one (overlap under half the file)"
+  else bad "$cell: overlap $overlap of $size: the first stream kept sending beside the resumed one" "$cell"; fi
+  if [ "$builds" -eq 1 ]; then ok "$cell: one link build (a same-link resume, not a rebuild)"
+  else bad "$cell: the CLI built the link $builds times" "$cell"; fi
+}
+
 # shell_cell CELL FORM: see C10/C11 above.
 shell_cell() {
   local cell="$1" form="$2"
@@ -472,6 +508,7 @@ shell_cell() {
 
 if want_cell C8; then restart_cell C8 tcp 'relay \(TURN over tcp\)' 0.4,0.8; fi
 if want_cell C9; then restart_cell C9 tls443 'relay \(TURN over tls\)' t2,t16; fi
+if want_cell C12; then resume_cell C12; fi
 if want_cell C10; then shell_cell C10 desktop; fi
 if want_cell C11; then shell_cell C11 phone; fi
 
