@@ -26,12 +26,11 @@ const SOURCES: &[&str] = &[
 ];
 
 /// The explicit marker for a mention that names a command rather than showing
-/// a runnable example ("owner proof, `tunlion pending add grant`").
+/// a runnable example ("owner proof, `tunlion freeze`").
 const NAMES_MD: &str = "<!--names-->";
 const NAMES_JSX: &str = "{/*names*/}";
 /// Every marked mention, so a new one is a reviewed change, not a quiet skip.
 const NAMES: &[(&str, usize)] = &[
-    ("cli/skills/tunlion/SKILL.md", 2),
     ("frontend/src/dashboard/Dashboard.jsx", 2),
     ("frontend/public/about.html", 5),
 ];

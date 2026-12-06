@@ -510,6 +510,10 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   - Only a device enrolled with owner proof, and not cut, may record a
     redemption. Its membership is checked, not assumed. Records from a recorder
     that is later cut stop counting.
+  - So freezing or removing a device that recorded redemptions cuts every
+    device whose redemption it recorded, for example the device that records
+    the CI leases' redemptions. Recovery is enrolling those devices again with
+    a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
 - **Use counts** are settled by recorder time, never by an order an attacker
@@ -640,8 +644,9 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - `tl skill install` writes an agent skill generated from the same source, so
   it never drifts.
 - Every error names the next command to run.
-- Owner actions: an agent queues them (`tl pending add …`, or any owner command
-  with `--queue`), and the human confirms with one passkey tap. Agents never
+- Owner actions: an agent queues them (any owner command run with `--json`,
+  `--yes` or no terminal queues instead of signing, and exits 17), and the
+  human confirms with one passkey tap (`tl pending confirm`). Agents never
   hold owner proof.
 
 ## 12. Hubs, local data, browser, self-hosting
@@ -754,7 +759,10 @@ engine:
     use counts settled by recorder time);
   - batches;
   - requests (3,656 states);
-  - history chains;
+  - history chains, and the local history view (what of a device's history
+    counts here: a chain walked by `prev` with the held head on it; on a fork,
+    a break or a lost head, nothing counts), replayed from
+    `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
     address, including loopback, a Docker bridge and a public address;
