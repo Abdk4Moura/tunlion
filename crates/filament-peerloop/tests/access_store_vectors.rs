@@ -852,11 +852,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 466, "expected all 466 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 30, "expected 30 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 474, "expected all 474 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 39, "expected 39 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 43, "expected 43 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 60, "expected 60 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
