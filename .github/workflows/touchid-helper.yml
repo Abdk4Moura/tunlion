@@ -18,6 +18,8 @@ on:
       - "cli/src/touchid_digest.rs"
       - "cli/build.rs"
       - ".github/workflows/touchid-helper.yml"
+  push:
+    branches: ["ci/touchid-helper*"]
   workflow_dispatch:
 
 permissions:

@@ -20,6 +20,7 @@ case "$mode" in
       x86_64-apple-darwin) target=x86_64-apple-macos11 ;;
       *) echo "build.sh: no Touch ID helper for $triple" >&2; exit 2 ;;
     esac
+    mkdir -p "$(dirname "$out")"
     swiftc -O -target "$target" -o "$out" "$here/core.swift" "$here/main.swift"
     codesign --force --sign - --options runtime --identifier com.autumated.tunlion.touchid "$out"
     codesign --verify --strict "$out"
@@ -27,6 +28,7 @@ case "$mode" in
     ;;
   selftest)
     out=${2:?output path}
+    mkdir -p "$(dirname "$out")"
     swiftc -o "$out" "$here/core.swift" "$here/selftest/main.swift"
     ;;
   *)
