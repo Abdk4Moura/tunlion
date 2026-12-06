@@ -2332,7 +2332,7 @@ fn replace_spans(s: &str, open: char, close: char, with: &str) -> String {
 /// setting. tunlion cannot fill these in, so a printed command may hold them.
 const PERSON_ONLY: [&str; 19] = [
     "file", "path", "local-path", "remote-path", "command", "cmd", "code", "invitation",
-    "code-or-invitation", "your-words", "key", "value", "uid", "prefix", "n", "port", "id|path",
+    "code-or-invitation", "your-words", "setting", "value", "uid", "prefix", "n", "port", "id|path",
     "new-name", "new-group",
 ];
 
@@ -2350,7 +2350,7 @@ pub(crate) fn must_fill_in(cmd: &str) -> Vec<String> {
         let Some(b) = rest[a + 1..].find('>') else { break };
         let inner = &rest[a + 1..a + 1 + b];
         let placeholder = !inner.is_empty()
-            && inner.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || " |-_{}".contains(c));
+            && inner.chars().all(|c| c.is_ascii_alphanumeric() || " |-_{}.".contains(c));
         if placeholder && !PERSON_ONLY.contains(&inner) {
             out.push(format!("<{inner}>"));
         }
@@ -2533,10 +2533,19 @@ fn printed_hints_parse_as_typed() {
     // from the code that fills a hint in, which the scan above cannot see.
     // The owner's refusal did exactly that: `tunlion grant <64 hex> shell
     // --on <name-key>`, from a key lookup that fell back to a placeholder.
-    use crate::refusal::{Code, remedy_for_device};
+    use crate::refusal::{Code, PeerFacts, remedy_for};
+    // Every shape of what is known about the peer: only paired, a mesh
+    // member, a runner in one key group, a runner in several.
+    let shapes = [
+        PeerFacts::default(),
+        PeerFacts { in_mesh: true, key_groups: None },
+        PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into()]) },
+        PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into(), "lab".into()]) },
+    ];
     let mut rendered = vec![
-        crate::refusal::owner_grant_shell_on("ci-runner"),
+        crate::refusal::owner_grant_shell("ci-runner"),
         crate::refusal::owner_grant_shell_here("laptop"),
+        crate::grant_cmd::never_off_elsewhere("pop-os", &[0xab; 32], "shell"),
         crate::refusal::owner_grant_connect_on("ci-runner"),
         crate::refusal::shell_remedy_command("ci-runner"),
         crate::refusal::grant_shell_cmd(
@@ -2563,9 +2572,32 @@ fn printed_hints_parse_as_typed() {
         Code::Unrecognized,
     ] {
         for member in [false, true] {
-            let (text, cmd) = remedy_for_device(code, "ci-runner", "laptop", None, member);
-            rendered.push(text);
-            rendered.extend(cmd);
+            for f in &shapes {
+                let (text, cmd) = remedy_for(code, "ci-runner", "laptop", None, member, f);
+                rendered.push(text);
+                rendered.extend(cmd);
+            }
+        }
+    }
+    for f in &shapes {
+        rendered.push(crate::refusal::owner_grant_shell_text("ci-runner", f));
+    }
+    // `grant`'s own refusals for a device outside the mesh, both of them.
+    {
+        use tunlion_objects::{Grant, GrantVerb, Grantee, Target, Verb};
+        let store = tunlion_objects::Store::new([0u8; 32]);
+        let local = filament_peerloop::access_store::LocalState::default();
+        for device_layer in [false, true] {
+            let mut g = Grant {
+                intro: None,
+                from: Grantee::Device([0xcd; 32]),
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::Device([0xab; 32]),
+                until: None,
+            };
+            let e = crate::grant_cmd::attach_intro(&mut g, &store, &local, [0xab; 32], device_layer, &[], 1_800_000_000)
+                .expect_err("a device outside the mesh is refused");
+            rendered.push(e.to_string());
         }
     }
     for text in &rendered {

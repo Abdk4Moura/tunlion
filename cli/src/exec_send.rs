@@ -214,7 +214,7 @@ const EXEC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(12)
 pub(crate) fn ends_soon_line(peer: &str, ends: u64, now: u64) -> String {
     let mins = ends.saturating_sub(now).div_ceil(60).max(1);
     format!(
-        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: {}",
+        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
         filament_peerloop::consent::clock_text(ends, now),
         crate::access_ask::ask_cmd(peer)
     )

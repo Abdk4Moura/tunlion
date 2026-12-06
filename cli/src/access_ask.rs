@@ -152,18 +152,20 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     if let Some(a) = r.request.as_ref().filter(|a| a.status == "pending") {
         return format!("{}\n  {}", r.head, queued_text(&r.peer, a.id));
     }
-    let again = if verb == "exec" { " (or run the same exec again with --request after the device name)" } else { "" };
-    let grant = if crate::refusal::peer_in_my_mesh(&r.peer) {
-        format!("\n  (or its owner can grant it with owner proof: {})", crate::refusal::owner_grant_shell_on(&r.peer))
+    let f = crate::refusal::peer_facts(&r.peer);
+    let grant = if f.in_mesh {
+        format!("\n  Or its owner can grant it: {}", crate::refusal::owner_grant_shell_text(&r.peer, &f))
     } else {
         String::new()
     };
-    format!(
-        "{}\n  No shell access on '{peer}'. To ask its owner for it, run:\n    {ask}{again}{grant}",
-        r.head,
-        peer = r.peer,
-        ask = ask_cmd(&r.peer),
-    )
+    // A script's `exec` is asked for by the same exec with --request: that
+    // one runs the command once approved. `shell --request` opens a terminal.
+    let ask = if verb == "exec" {
+        format!("run the same exec again with --request after the device name, or:\n    {}", ask_cmd(&r.peer))
+    } else {
+        format!("run:\n    {}", ask_cmd(&r.peer))
+    };
+    format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = r.peer)
 }
 
 /// What the owner runs to answer request `id`. Pure.
@@ -333,8 +335,9 @@ where
     let Some(id) = refused.request.as_ref().filter(|a| a.status == "pending").map(|a| a.id) else {
         // The peer did not record it: an older build, or the device is barred.
         let peer = &refused.peer;
-        let then = if crate::refusal::peer_in_my_mesh(peer) {
-            format!("Its owner can grant it with owner proof ({})", crate::refusal::owner_grant_shell_on(peer))
+        let f = crate::refusal::peer_facts(peer);
+        let then = if f.in_mesh {
+            format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(peer, &f))
         } else {
             format!("'{peer}' can pair this device again with shell (`tunlion add --for person --allow transfer,shell` there)")
         };

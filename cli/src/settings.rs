@@ -1053,7 +1053,7 @@ pub async fn run_set(
     }
     if reset || unset_key {
         let Some(k) = key else {
-            bail!("name the setting to reset: tunlion set <key> --unset   reset all: tunlion set --reset");
+            bail!("name the setting to reset: tunlion set <setting> --unset   reset all: tunlion set --reset");
         };
         if value.is_some() {
             bail!("--unset/--reset take a key, not a value: tunlion set {k} --unset");
@@ -1391,7 +1391,7 @@ fn readout(json_out: bool) -> Result<()> {
     println!();
     println!(
         "{}",
-        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <key>   change: tunlion set <key> <value>   another device's: add --peer and its name   reset: tunlion set <key> --unset   reset all: tunlion set --reset")
+        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <setting>   change: tunlion set <setting> <value>   another device's: add --peer and its name   reset: tunlion set <setting> --unset   reset all: tunlion set --reset")
     );
     Ok(())
 }

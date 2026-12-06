@@ -1276,11 +1276,8 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                         &format!("tunlion shell {} --request", crate::refusal::word(peer))
                                     )
                                 ),
-                                if crate::refusal::peer_in_my_mesh(peer) {
-                                    format!(
-                                        "or its owner grants it outright, with owner proof: {}",
-                                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::owner_grant_shell_on(peer))
-                                    )
+                                if crate::refusal::peer_facts(peer).in_mesh {
+                                    format!("or its owner grants it outright, {}", crate::refusal::owner_grant_shell(peer))
                                 } else {
                                     format!(
                                         "or '{peer}' pairs this device again, with shell: {}",

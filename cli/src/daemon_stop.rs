@@ -372,9 +372,16 @@ pub(crate) fn election_holder() -> Option<u32> {
     match platform::instance_lock_holder(&lock) {
         platform::LockHolder::Held(Some(pid)) => Some(pid),
         platform::LockHolder::Free => None,
+        // The lock file keeps a dead daemon's pid, and a pid can be reused:
+        // only a live process whose executable is READ and is this one
+        // counts. An unreadable executable is not taken as a match here (it
+        // is in `still_ours`), so a reused pid never reads as starting.
         platform::LockHolder::Held(None) | platform::LockHolder::Unknown => {
-            let exe = std::env::current_exe().ok();
-            platform::InstanceLock::recorded_owner(&lock).filter(|p| still_ours(*p, exe.as_deref(), None))
+            let exe = std::env::current_exe().ok()?;
+            platform::InstanceLock::recorded_owner(&lock).filter(|p| {
+                platform::process_exists(*p)
+                    && platform::process_exe_path(*p).is_some_and(|live| crate::same_executable(&live, &exe))
+            })
         }
     }
 }

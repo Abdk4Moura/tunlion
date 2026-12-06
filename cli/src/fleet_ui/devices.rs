@@ -62,7 +62,7 @@ pub fn review_hint(name: &str, owner_here: bool) -> String {
     let add = if owner_here {
         format!("`tunlion add {n}`")
     } else {
-        format!("`tunlion add {n}` on the device that holds your identity")
+        format!("`tunlion add {n}` on your owner device")
     };
     format!(
         "\u{21b3} no certificate: paired by code, not one of your devices (an old browser pairing looks like this) \u{b7} remove it: `tunlion devices forget {n}` \u{b7} yours? {add} prints what to run on it"
@@ -505,11 +505,10 @@ mod tests {
         // Nothing to fill in: no `join <code>` placeholder.
         assert!(!after_row[1].contains('<'), "{s}");
         assert!(!after_row.get(2).is_some_and(|l| l.contains("\u{21b3}")), "a second hint line: {s}");
-        // On a device without the owner key, `add` is sent to the device
-        // that holds the identity.
+        // On a device without the owner key, `add` is sent to the owner device.
         let member = render_devices_for(&devices, 0, None, false);
-        assert!(member.contains("on the device that holds your identity"), "{member}");
-        assert!(!s.contains("on the device that holds your identity"), "{s}");
+        assert!(member.contains("on your owner device"), "{member}");
+        assert!(!s.contains("on your owner device"), "{s}");
     }
 
     /// Owner report: on a device with no identity, the owner that paired it

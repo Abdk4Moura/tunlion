@@ -263,7 +263,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // `ok` is the exit code's answer: true only when a daemon
                 // serves this config dir and answers. `error` names why not.
                 "ok": code == 0,
-                "error": departed_error(status_error(code, pid), crate::auth_keys::departed_at()),
+                "error": departed_error(status_error(code, pid, starting), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
                 "pid": pid,
                 // A daemon holds this config's election and is not serving
@@ -503,9 +503,19 @@ pub(crate) fn proxy_if_serving<T>(responding: Option<bool>, proxy: Option<T>) ->
 /// The `error` object `status --json` carries when it exits nonzero, in the
 /// shape every verb's failure envelope uses (`code` token, `exit`, `message`),
 /// or null when the daemon serves and answers. Pure.
-pub(crate) fn status_error(code: i32, pid: Option<u32>) -> Value {
+pub(crate) fn status_error(code: i32, pid: Option<u32>, starting: Option<u32>) -> Value {
     match code {
         0 => Value::Null,
+        // On its way up or down: not "no daemon", and not "wedged". The code
+        // and exit stay those of the state it is in.
+        _ if starting.is_some() && code != 9 => json!({
+            "code": if code == STATUS_NOT_RUNNING { "not_running" } else { "unreachable" },
+            "exit": code,
+            "message": format!(
+                "a daemon (pid {}) is starting or stopping for this config directory; ask again in a moment",
+                starting.unwrap_or_default()
+            ),
+        }),
         9 => json!({
             "code": "no_identity",
             "exit": code,
@@ -598,7 +608,7 @@ mod status_exit_tests {
         assert_eq!(id(0, false), 9, "answers, but no identity: the taxonomy's 9");
         assert_eq!(id(11, false), 11, "no daemon is the more urgent answer");
         assert_eq!(id(6, false), 6, "a frozen daemon is the more urgent answer");
-        let e = super::status_error(9, Some(1));
+        let e = super::status_error(9, Some(1), None);
         assert_eq!(e["code"], serde_json::json!("no_identity"));
         assert_eq!(e["exit"], serde_json::json!(9));
         // A device that left its mesh is told so, not to run init.
@@ -607,7 +617,7 @@ mod status_exit_tests {
         assert_eq!(d["exit"], serde_json::json!(9));
         assert_eq!(super::departed_error(e.clone(), None), e);
         // No daemon on a departed dir: departed too, with the status exit.
-        let down = super::departed_error(super::status_error(super::STATUS_NOT_RUNNING, None), Some(5));
+        let down = super::departed_error(super::status_error(super::STATUS_NOT_RUNNING, None, None), Some(5));
         assert_eq!(down["code"], serde_json::json!("departed"));
         assert_eq!(down["exit"], serde_json::json!(super::STATUS_NOT_RUNNING));
         assert_eq!(super::departed_error(serde_json::Value::Null, Some(5)), serde_json::Value::Null);
@@ -675,14 +685,19 @@ mod status_exit_tests {
     #[test]
     fn status_json_error_matches_the_exit_code() {
         use super::status_error;
-        assert!(status_error(0, Some(7)).is_null());
-        let down = status_error(status_exit_code(false, Some(false)), None);
+        assert!(status_error(0, Some(7), None).is_null());
+        let down = status_error(status_exit_code(false, Some(false)), None, None);
         assert_eq!(down["code"], "not_running");
         assert_eq!(down["exit"], 11);
-        let frozen = status_error(status_exit_code(true, Some(false)), Some(2830));
+        let frozen = status_error(status_exit_code(true, Some(false)), Some(2830), None);
         assert_eq!(frozen["code"], "unreachable");
         assert_eq!(frozen["exit"], 6);
         assert!(frozen["message"].as_str().unwrap().contains("2830"));
+        // Starting: the same code and exit, never "no daemon is running".
+        let starting = status_error(status_exit_code(false, Some(false)), None, Some(4242));
+        assert_eq!((starting["code"].as_str(), starting["exit"].as_i64()), (Some("not_running"), Some(11)));
+        let msg = starting["message"].as_str().unwrap();
+        assert!(msg.contains("starting") && msg.contains("4242") && !msg.contains("no daemon"), "{msg}");
     }
 }
 

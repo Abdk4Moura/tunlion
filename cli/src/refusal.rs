@@ -52,64 +52,86 @@ fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember
         .find(|m| filament_peerloop::petname::key_name_matches(peer, &m.device))
 }
 
-/// The key of the device this device knows as `peer`: its certificate's, or
-/// a key-joined member's.
-fn peer_key(peer: &str) -> Option<[u8; 32]> {
-    crate::device_view::device_cert_for(peer)
-        .map(|c| c.device_pub)
-        .or_else(|| key_member(peer).map(|m| m.device))
+/// What a remedy needs to know about `peer` beyond its name, as data: the
+/// hint is printed from it, and an offer to sign the grant can be built from
+/// the same facts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PeerFacts {
+    /// This device and `peer` are both members of this device's mesh, so an
+    /// owner-proof grant between them counts. A device that is only paired
+    /// with `peer` is not: a grant for it is made under the pairing, on
+    /// `peer`. A device that joined with an auth key is a member like an
+    /// enrolled one.
+    pub in_mesh: bool,
+    /// The groups of the auth key `peer` joined with, if it joined with one.
+    pub key_groups: Option<Vec<String>>,
 }
 
-/// Whether this device and `peer` are both members of this device's mesh, so
-/// an owner-proof grant between them counts. A device that is only paired
-/// with `peer` is not: a grant for it is made under the pairing, on `peer`.
-/// A device that joined with an auth key is a member like an enrolled one.
-pub(crate) fn peer_in_my_mesh(peer: &str) -> bool {
+/// [`PeerFacts`] for `peer`, read from this device's stores.
+pub(crate) fn peer_facts(peer: &str) -> PeerFacts {
     use filament_peerloop::access_store::{member_keys, PersistentAccessStore};
+    let member = key_member(peer);
+    let key_groups = member.as_ref().map(|m| m.groups.clone());
     let dir = crate::settings::config_dir();
-    let (Some(theirs), Ok(mine)) = (peer_key(peer), crate::overlay::overlay_pubkey_bytes()) else {
-        return false;
+    let theirs = crate::device_view::device_cert_for(peer).map(|c| c.device_pub).or(member.map(|m| m.device));
+    let (Some(theirs), Ok(mine)) = (theirs, crate::overlay::overlay_pubkey_bytes()) else {
+        return PeerFacts { in_mesh: false, key_groups };
     };
-    if !PersistentAccessStore::has_files(&dir) {
-        return false;
-    }
-    PersistentAccessStore::open(&dir).is_ok_and(|ps| {
-        let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
-        members.contains(&mine) && members.contains(&theirs)
-    })
+    let in_mesh = PersistentAccessStore::has_files(&dir)
+        && PersistentAccessStore::open(&dir).is_ok_and(|ps| {
+            let members = member_keys(ps.store(), Some(&mine), ps.local_state(), crate::identity::now_secs());
+            members.contains(&mine) && members.contains(&theirs)
+        });
+    PeerFacts { in_mesh, key_groups }
 }
 
 /// What lets THIS device open a shell on `peer`: for a device of the same
 /// mesh, the owner-proof grant; for one it is only paired with, the ask its
 /// owner approves there (which is made under the pairing).
 pub(crate) fn shell_remedy_command(peer: &str) -> String {
-    if peer_in_my_mesh(peer) {
-        owner_grant_shell_on(peer)
+    let f = peer_facts(peer);
+    if f.in_mesh {
+        owner_grant_shell_text(peer, &f)
     } else {
         format!("tunlion shell {} --request", word(peer))
     }
 }
 
 /// How a grant command names `peer` as its target: a device that joined
-/// with an auth key by the group the key put it in (one grant then covers it
-/// and every device that joins with that key later, as CI runners do), any
-/// other device by the name it has here. Both are names `grant` resolves;
-/// never a key, never a placeholder. Pure.
+/// with an auth key in exactly one group by that group (a runner's name lasts
+/// only as long as the runner); any other device by the name it has here,
+/// including a key-joined one in several groups, where picking one would be
+/// a guess. Both are names `grant` resolves; never a key, never a
+/// placeholder. Pure.
 pub(crate) fn grant_target_for(peer: &str, key_groups: Option<&[String]>) -> String {
-    match key_groups.and_then(<[String]>::first) {
-        Some(g) => word(&format!("group:{g}")),
-        None => word(peer),
+    match key_groups {
+        Some([g]) => word(&format!("group:{g}")),
+        _ => word(peer),
     }
 }
 
-fn grant_target(peer: &str) -> String {
-    grant_target_for(peer, key_member(peer).as_ref().map(|m| m.groups.as_slice()))
+/// The owner-proof grant that lets THIS device open a shell on `peer`, as
+/// the sentence every refusal prints: where to run it (here: the subject is
+/// this device's own name, which only resolves here), that it asks for owner
+/// proof (a passkey, the phrase, or the queue), the command, and, for a
+/// group, how far it reaches. `Engine::groups` puts in a group every device
+/// a tag puts there and every device any key joins into it, now and later.
+/// No trailing punctuation after the command, so it pastes as printed. Pure
+/// but for this device's name.
+pub(crate) fn owner_grant_shell_text(peer: &str, f: &PeerFacts) -> String {
+    let target = grant_target_for(peer, f.key_groups.as_deref());
+    let cmd = grant_shell_cmd(&word(&crate::display_name()), &target);
+    match target.strip_prefix("group:") {
+        Some(g) => format!(
+            "run here (it asks for owner proof): {cmd}  (this covers every device in group {g}, now and later, not only '{peer}')"
+        ),
+        None => format!("run here (it asks for owner proof): {cmd}"),
+    }
 }
 
-/// The owner-proof command that lets THIS device open a shell on `peer`,
-/// naming both by the names `grant` resolves here, so it runs as printed.
-pub(crate) fn owner_grant_shell_on(peer: &str) -> String {
-    grant_shell_cmd(&word(&crate::display_name()), &grant_target(peer))
+/// [`owner_grant_shell_text`] for `peer` as this device knows it.
+pub(crate) fn owner_grant_shell(peer: &str) -> String {
+    owner_grant_shell_text(peer, &peer_facts(peer))
 }
 
 /// The grant command that lets `subject` open a shell on `target` (each one
@@ -130,7 +152,11 @@ pub(crate) fn owner_grant_shell_here(subject: &str) -> String {
 /// group: a group target does not cover a device's services (only a
 /// `svcgroup:` does), so `--on group:ci` would grant nothing here.
 pub(crate) fn owner_grant_connect_on(peer: &str) -> String {
-    format!("tunlion grant {} connect --on {}", word(&crate::display_name()), word(peer))
+    format!(
+        "run here (it asks for owner proof): tunlion grant {} connect --on {}",
+        word(&crate::display_name()),
+        word(peer)
+    )
 }
 
 /// The remedy for a refusal by `peer`: (what to do, the exact command, if any).
@@ -184,13 +210,26 @@ pub(crate) fn remedy_code(code: Code, ever_a_member: bool) -> Code {
     }
 }
 
-/// [`remedy_with`] for a device whose mesh membership history is given. Pure.
+/// [`remedy_with`] for a device whose mesh membership history is given.
 pub(crate) fn remedy_for_device(
     code: Code,
     peer: &str,
     me: &str,
     reinvite: Option<&Reinvite>,
     ever_a_member: bool,
+) -> (String, Option<String>) {
+    remedy_for(code, peer, me, reinvite, ever_a_member, &peer_facts(peer))
+}
+
+/// [`remedy_for_device`] with what is known about `peer` given. Pure but for
+/// this device's name.
+pub(crate) fn remedy_for(
+    code: Code,
+    peer: &str,
+    me: &str,
+    reinvite: Option<&Reinvite>,
+    ever_a_member: bool,
+    facts: &PeerFacts,
 ) -> (String, Option<String>) {
     let code = remedy_code(code, ever_a_member);
     let me_w = word(me);
@@ -223,10 +262,11 @@ pub(crate) fn remedy_for_device(
         ),
         // A grant is a signed object: on that device (`tunlion grant <device>
         // shell` there), or with owner proof for a member of the mesh.
-        Code::ShellOff | Code::NotGranted if peer_in_my_mesh(peer) => (
+        Code::ShellOff | Code::NotGranted if facts.in_mesh => (
             format!(
-                "this device holds no shell grant on '{peer}'. Its owner can grant one with owner proof ({})."
-            , owner_grant_shell_on(peer)),
+                "this device holds no shell grant on '{peer}'. Its owner can grant one, {}",
+                owner_grant_shell_text(peer, facts)
+            ),
             None,
         ),
         // Only paired with it: an owner-proof grant would rest on no
@@ -234,14 +274,16 @@ pub(crate) fn remedy_for_device(
         // or pairing again with shell allowed.
         Code::ShellOff | Code::NotGranted => (
             format!(
-                "this device holds no shell grant on '{peer}'. Ask for one ({}), or have '{peer}' pair this device again with `tunlion add --for person --allow transfer,shell`."
-            , shell_remedy_command(peer)),
+                "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {} --request), or have '{peer}' pair this device again with `tunlion add --for person --allow transfer,shell`.",
+                word(peer)
+            ),
             None,
         ),
-        Code::TunnelOff if peer_in_my_mesh(peer) => (
+        Code::TunnelOff if facts.in_mesh => (
             format!(
-                "this device holds no grant to open that port on '{peer}'. Its owner can grant it what '{peer}' publishes, with owner proof ({})."
-            , owner_grant_connect_on(peer)),
+                "this device holds no grant to open that port on '{peer}'. Its owner can grant it what '{peer}' publishes, {}",
+                owner_grant_connect_on(peer)
+            ),
             None,
         ),
         Code::TunnelOff => (
@@ -360,7 +402,9 @@ pub(crate) fn reinvite_steps(peer: &str, me: &str, r: Option<&Reinvite>) -> Vec<
 pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64) -> String {
     let when = filament_peerloop::consent::clock_text(at, now);
     let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
-    let ask = if action == "shell" {
+    let ask = if action == "shell" && verb == "exec" {
+        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(peer))
+    } else if action == "shell" {
         crate::access_ask::ask_cmd(peer)
     } else {
         format!("ask its owner to grant {action} again, on '{peer}'")
@@ -533,7 +577,7 @@ mod tests {
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
-        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: tunlion shell mac --request");
+        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: the same exec with --request after the device name, or tunlion shell mac --request");
     }
 
 
