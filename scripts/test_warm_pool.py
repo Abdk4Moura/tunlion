@@ -379,5 +379,59 @@ class RunnerPrewarmTests(unittest.TestCase):
         self.assertEqual(self.cargo_calls(), [])
 
 
+class PoolModeTests(unittest.TestCase):
+    """`hold` stops leasing and keeps the leases that are up serving; `drain`
+    releases idle ones; `undrain` resumes leasing from either."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.p = pool.Pool(args(self.tmp))
+        self.released = []
+        self.p.release = lambda name, why: self.released.append((name, why))
+        self.provisioned = []
+        self.p.provision = lambda label: self.provisioned.append(label)
+        orig_thread = pool.threading.Thread
+
+        class SyncThread(orig_thread):
+            def start(inner):
+                inner.run()
+        pool.threading.Thread = SyncThread
+        self.addCleanup(setattr, pool.threading, "Thread", orig_thread)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        L = self.p.s["leases"]
+        L["r1"] = lease(1)
+        L["r2"] = lease(2, state="busy", job="j")
+
+    def test_hold_keeps_idle_leases_serving_and_requests_none(self):
+        self.p.apply_mode("hold")
+        for _ in range(3):
+            self.p.lease_tick()
+        self.assertEqual(self.released, [])
+        self.assertEqual(self.provisioned, [])
+        self.assertEqual(self.p.s["requests"], [])
+        self.assertEqual(self.p.s["leases"]["r1"]["state"], "ready")
+
+    def test_hold_still_retires_a_lease_at_its_deadline(self):
+        self.p.s["leases"]["r1"]["expires"] = time.time() + 60
+        self.p.apply_mode("hold")
+        self.p.lease_tick()
+        self.assertEqual(self.released, [("r1", "retired")])
+        self.assertEqual(self.provisioned, [])
+
+    def test_drain_releases_idle_leases_at_once(self):
+        self.p.apply_mode("drain")
+        self.p.lease_tick()
+        self.assertEqual(self.released, [("r1", "drained")])
+
+    def test_undrain_after_hold_leases_again(self):
+        self.p.apply_mode("hold")
+        self.p.lease_tick()
+        self.assertEqual(self.provisioned, [])
+        self.p.apply_mode("normal")
+        self.p.lease_tick()
+        self.assertEqual(len(self.provisioned), 1)
+        self.assertEqual(self.p.s["mode"], "normal")
+
+
 if __name__ == "__main__":
     unittest.main()
