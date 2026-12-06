@@ -309,7 +309,9 @@ class Engine:
         (signed by K), then foreign ones (any other signer); the first tier
         with a live declaration decides. Differing declarations within that
         tier poison K: it counts for nothing. No order of arrival or hash
-        decides. Liveness still follows every chain of keys that added K."""
+        decides. A key only other keys declared is not live: every key not
+        declared by the phrase declares itself (signs its own cred_add) when it
+        is enrolled. Liveness still follows every chain of keys that added K."""
         def drank(o):
             r = o[2]
             return 2 if MUTANT == "device-key-rank2" and r == 1 else r
@@ -378,6 +380,8 @@ class Engine:
             t1 = [d for d in ds if d not in t3 and d not in t2]
             tiers = [t3, t2, t1]
         top = next(t for t in tiers if t)
+        if top is tiers[-1] and len(tiers) == 3 and MUTANT != "foreign-only-live":
+            return None                             # only other keys declared it: it has not declared itself
         if len({(d[1], d[2]) for d in top}) > 1:
             return None                             # conflicting declarations poison the key
         return (top[0][1], top[0][2])
@@ -1024,7 +1028,7 @@ def random_action(rng, objs, now, thief, variant):
             c = rng.choice(("pk2", "pkphone", "okT", "pkT", "okZ"))
             # declared as its kind; re-declarations of another kind or holder
             # are the adversary's (thief_extras)
-            return ("obj", ("cred_add", c, kind_rank(c), rng.choice(creds)))
+            return ("enrol-key", ("cred_add", c, kind_rank(c), rng.choice(creds)), ("cred_add", c, kind_rank(c), c))
         return ("obj", ("cred_rm", rng.choice(("pk1", "pk2", "pkmac", "pkphone", "phrase", "okmac", "okphone", "okT")),
                         rng.choice(creds)))
     if r < 0.55:
@@ -1599,7 +1603,13 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
         dirty = set()
         for step in range(steps):
             act = random_action(rng, objs, now, thief, variant)
-            if act[0] == "obj":
+            if act[0] == "enrol-key":
+                # a key enrolled by another key declares itself in the same step
+                for o in act[1:]:
+                    objs.append(o)
+                    if thief and (o[-1] in THIEF_KEYS or act[1][-1] in THIEF_KEYS):
+                        dirty.add(o)
+            elif act[0] == "obj":
                 objs.append(act[1])
                 if thief and act[1][-1] in THIEF_KEYS:
                     dirty.add(act[1])
@@ -1734,6 +1744,8 @@ def thief_extras(variant):
     every subset of thief_objects."""
     k = mac_key(variant)
     x = [("cred_rm", "okphone", k),
+         # the keys the thief adds declare themselves
+         ("cred_add", "pkT", 2, "pkT"), ("cred_add", "okT", 1, "okT"), ("cred_add", "okZ", 1, "okZ"),
          # re-declarations (KEYDECL): the Mac's key about itself, held
          # elsewhere; about the owner's keys, another kind or holder; and a
          # key it adds held on a server
@@ -1825,6 +1837,14 @@ def adversarial_check():
     e = Engine(objs + [("freeze", "mac", "pk1")] + th + [("freeze", "mac", "phrase")], local, 10)
     if e.cut & {"pop", "phone", "dovm"}:
         return n, "FREEZE violated: the phrase's freeze did not end the thief's rank-2 freezes"
+    # a key only another key declared counts for nothing until it declares itself
+    e = Engine(objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")], local, 10)
+    if e.cred_ok("pkT") or e.member_until("x1") > 10:
+        return n, "KEYDECL violated: a key that never declared itself counts"
+    e = Engine(objs + [("cred_add", "pkT", 2, "pkmac"), ("cred_add", "pkT", 2, "pkT"),
+                       ("enrol", "x1", FOREVER, "pkT")], local, 10)
+    if not e.cred_ok("pkT") or e.member_until("x1") <= 10:
+        return n, "LIVE violated: a key that declared itself does not count"
     # a rank-2 freeze lapses when the phrase removes its key
     e = Engine(objs + [("freeze", "pop", "pkmac"), ("cred_rm", "pkmac", "phrase")], local, 10)
     if "pop" in e.cut:
@@ -2549,6 +2569,7 @@ ADVERSARIAL_MUTANTS = [
     ("foreign-redeclare-poisons", "ESCALATE", "another key's declaration about a key pinned by the phrase poisons it"),
     ("first-by-hash-wins", "ESCALATE|HELD|FREEZE", "of differing declarations, the one with the smallest hash decides"),
     ("dead-declaration-makes-owner-device", "KEYDECL", "a declaration by a cut key still makes its device an owner device"),
+    ("foreign-only-live", "KEYDECL", "a key only other keys declared counts, though it never declared itself"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
@@ -2643,8 +2664,12 @@ def fixture_rows():
             row("mutual-rank2-settled", objs + [("freeze", "mac", "pk1"), ("freeze", "dovm", "pkmac"),
                                                 ("freeze", "mac", "phrase")], local, 5,
                 ("pop", "dovm", "files", None), expect=(True, "GRANT"))
-            row("rank2-adds-rank2", objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")],
+            row("rank2-adds-rank2", objs + [("cred_add", "pkT", 2, "pkmac"), ("cred_add", "pkT", 2, "pkT"),
+                                            ("enrol", "x1", FOREVER, "pkT")],
                 local, 5, ("pop", "x1", "files", None), expect=(True, "GRANT"))
+            # a key another key enrolled counts only once it declared itself
+            row("foreign-only-not-live", objs + [("cred_add", "pkT", 2, "pkmac"), ("enrol", "x1", FOREVER, "pkT")],
+                local, 5, ("pop", "x1", "files", None), expect=(False, "NOCHAIN"))
             # a passkey held on the phone ranks 2 like any passkey: it freezes
             # the Mac at rank 2, and only the phrase lifts that
             pf = ("freeze", "mac", "pkphone")
