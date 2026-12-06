@@ -286,6 +286,7 @@ pub(crate) fn save_key(config_dir: &Path, key: &KeyFile) -> Result<()> {
 // ---- Imperative shell: the helper -------------------------------------------
 
 /// The helper process at a checked path.
+#[derive(Debug)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) struct Helper {
     path: PathBuf,
@@ -691,9 +692,10 @@ pub(crate) mod tests {
         let h = system_helper().expect("the helper beside this binary passes its checks");
         assert_eq!(h.run("version", json!({})).unwrap()["protocol"], 1);
         match h.create() {
-            // A CI runner is a VM without a Secure Enclave.
+            // A Mac without a Secure Enclave.
             Err(HelperError::NoEnclave) => {}
-            // A Mac with one: creating needs no prompt.
+            // A Mac with one (GitHub's arm64 runners report one): creating
+            // needs no prompt.
             Ok(c) => assert!(compress_x963(&c.x963).is_ok()),
             Err(e) => panic!("create: {e}"),
         }

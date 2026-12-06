@@ -1,9 +1,9 @@
 # The Mac's Touch ID owner-key helper (cli/macos/touchid, cli/src/touchid.rs).
 #
-# A macOS runner has no Secure Enclave and no Touch ID, so this checks what a
-# runner can: the helper builds for both architectures; its protocol core
+# A macOS runner has no Touch ID and nobody to answer a prompt, so this checks
+# what a runner can: the helper builds for both architectures; its protocol core
 # passes the self-test with a software key standing in for the enclave; the
-# built helper answers the protocol and reports the missing enclave; the
+# built helper answers the protocol, and with nobody present signs nothing; the
 # digest the CLI pins covers the same bytes after a re-signing and different
 # bytes after a one-byte change, and refuses a fat binary; and a tunlion
 # built with the pin runs the helper found beside it through all its checks.
@@ -47,7 +47,7 @@ jobs:
           shasum -a 256 out/arm64/tunlion-touchid out/x86_64/tunlion-touchid
       - name: Protocol self-test (software key)
         run: out/selftest
-      - name: The built helper answers and reports no enclave
+      - name: The built helper answers; with no one present it signs nothing
         run: |
           set -euo pipefail
           h=out/arm64/tunlion-touchid
@@ -55,9 +55,19 @@ jobs:
           rc=0; "$h" frobnicate </dev/null || rc=$?; test "$rc" = 5
           rc=0; echo 'not json' | "$h" create || rc=$?; test "$rc" = 5
           rc=0; echo '{}' | "$h" create >out/create.json || rc=$?
-          echo "create exit $rc"; cat out/create.json
-          # 3: no Secure Enclave (a VM). 0 would mean this runner has one.
+          echo "create exit $rc"
+          # 3: no Secure Enclave. 0: this runner has one (GitHub's arm64
+          # runners report one); then a signature needs user presence, which
+          # nobody can give here: the helper must fail and print nothing.
           test "$rc" = 3 -o "$rc" = 0
+          if [ "$rc" = 0 ]; then
+            sealed=$(jq -r .sealed out/create.json)
+            jq -n --arg s "$sealed" '{sealed: $s, message: "AAEC", reason: "CI: nobody is present"}' >out/sign.json
+            rc=0; perl -e 'alarm 120; exec @ARGV' "$h" sign <out/sign.json >out/sig.out 2>out/sig.err || rc=$?
+            echo "sign exit $rc"; cat out/sig.err
+            test "$rc" != 0
+            test ! -s out/sig.out
+          fi
       - name: Digest pin, re-signed and changed copies
         run: |
           set -euo pipefail
@@ -79,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           export TUNLION_TOUCHID_HELPER="$PWD/out/arm64/tunlion-touchid"
-          bins=$(cargo test --locked --profile ci-test -p tunlion --bin tunlion --no-run --message-format=json \
+          bins=$(cargo test --locked --profile ci-test -p tunlion --bin tunlion --no-run --message-format=json-render-diagnostics \
             | jq -r 'select(.profile.test == true and .executable != null) | .executable')
           echo "$bins"
           for t in $bins; do
