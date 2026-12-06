@@ -9,7 +9,9 @@
 # REV defaults to the webrtc-ice rev pinned in the workspace Cargo.toml.
 # Honors FORK_SUITE_TEST_SECS (default 60) and FORK_SUITE_WORK (scratch dir).
 # Prints one line per crate (tests run and passed at stock and at the pin) and
-# the tests that pass at stock but not at the pin; exits 1 if there are any.
+# the tests that pass at stock but fail or are missing at the pin; exits 1 if
+# there are any. Every test target of the crate runs (--tests: the lib and any
+# integration tests), each test named by its target.
 # Fails closed: a pinned fork that changes files but no crate this finds, or a
 # changed crate whose suite ran no test, exits 2 "NOT EXERCISED".
 set -euo pipefail
@@ -37,10 +39,11 @@ for d in $(printf '%s\n' "$changed" | cut -d/ -f1 | sort -u); do
 done
 [ "${#crates[@]}" -gt 0 ] || { echo "RESULT fork-suite NOT EXERCISED: the fork at $REV changes files but no crate was found: $changed"; exit 2; }
 
-# run_suite DIR CRATE LABEL: one result line per test, "ok NAME" or "FAIL(rc) NAME".
+# run_suite DIR CRATE LABEL: one result line per test, "ok TARGET::NAME" or
+# "FAIL(rc) TARGET::NAME", for every test target of the crate.
 run_suite() {
-  local dir=$1 crate=$2 label=$3 bin
-  bin=$(cd "$SRC" && cargo test -q -p "$crate" --lib --no-run --message-format=json 2>/dev/null \
+  local dir=$1 crate=$2 label=$3 bins bin target
+  bins=$(cd "$SRC" && cargo test -q -p "$crate" --tests --no-run --message-format=json 2>/dev/null \
     | python3 -c 'import sys, json
 for line in sys.stdin:
     try:
@@ -48,16 +51,18 @@ for line in sys.stdin:
     except ValueError:
         continue
     if m.get("profile", {}).get("test") and m.get("executable"):
-        print(m["executable"])' | tail -1)
-  [ -n "$bin" ] || { echo "could not build the $crate tests at $label"; exit 2; }
+        print(m["target"]["name"], m["executable"])')
+  [ -n "$bins" ] || { echo "could not build the $crate tests at $label"; exit 2; }
   : >"$WORK/$crate-$label.txt"
-  "$bin" --list 2>/dev/null | sed -n 's/: test$//p' | while read -r t; do
-    if (cd "$SRC/$dir" && timeout "$BOUND" "$bin" --exact "$t" -q >/dev/null 2>&1); then
-      echo "ok $t"
-    else
-      echo "FAIL($?) $t"
-    fi
-  done >"$WORK/$crate-$label.txt"
+  while read -r target bin; do
+    "$bin" --list 2>/dev/null | sed -n 's/: test$//p' | while read -r t; do
+      if (cd "$SRC/$dir" && timeout "$BOUND" "$bin" --exact "$t" -q </dev/null >/dev/null 2>&1); then
+        echo "ok $target::$t"
+      else
+        echo "FAIL($?) $target::$t"
+      fi
+    done
+  done <<<"$bins" >"$WORK/$crate-$label.txt"
 }
 
 new=0
@@ -73,12 +78,16 @@ for entry in "${crates[@]}"; do
   if [ "$s_all" -eq 0 ] || [ "$p_all" -eq 0 ]; then
     echo "RESULT fork-suite NOT EXERCISED: $crate ran no test (stock $s_all, pinned $p_all)"; exit 2
   fi
-  regressions=$(comm -12 <(sed -n 's/^ok //p' "$WORK/$crate-stock.txt" | sort) \
-    <(sed -n 's/^FAIL([0-9]*) //p' "$WORK/$crate-pinned.txt" | sort))
+  # Passed at stock and not passed at the pin: failed there, or gone.
+  regressions=$(comm -23 <(sed -n 's/^ok //p' "$WORK/$crate-stock.txt" | sort) \
+    <(sed -n 's/^ok //p' "$WORK/$crate-pinned.txt" | sort))
   if [ -n "$regressions" ]; then
-    echo "$crate: passes at stock, fails at ${REV:0:10}:"; printf '  %s\n' $regressions
+    echo "$crate: passes at stock, fails or is missing at ${REV:0:10}:"
+    for t in $regressions; do
+      grep -q "^FAIL([0-9]*) $t\$" "$WORK/$crate-pinned.txt" && echo "  $t (fails)" || echo "  $t (missing)"
+    done
     new=$((new + $(printf '%s\n' "$regressions" | wc -l)))
   fi
 done
 [ "$new" -eq 0 ] && echo "RESULT fork-suite PASS: no new failures" && exit 0
-echo "RESULT fork-suite FAIL: $new test(s) fail at the pinned rev and pass at stock"; exit 1
+echo "RESULT fork-suite FAIL: $new test(s) pass at stock and fail or are missing at the pinned rev"; exit 1
