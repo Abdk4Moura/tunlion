@@ -583,7 +583,7 @@ fn key_refusal(
             return Some("this device cannot admit auth keys");
         }
         let kid = key_id_str(key_id);
-        let summary = summarize_keys(store, engine, now, &BTreeMap::new())
+        let summary = summarize_keys(store, engine, now)
             .into_iter()
             .filter(|k| k.key_id == kid)
             .find(|k| k.signer_live);
