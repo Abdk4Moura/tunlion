@@ -12,7 +12,7 @@
 //   failed       -> connection/transfer error
 import { log } from './log.js'
 import * as linkdiag from './linkdiag.js'
-import { answerChallenge } from './deviceKey.js'
+import { respondToChallenge } from './deviceKey.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
@@ -900,14 +900,12 @@ export class PeerLink {
         // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
         // that holds no key answers so explicitly, and the device treats it
         // as an anonymous code transfer peer instead of waiting for a proof.
-        answerChallenge(msg, this.fingerprints())
-          .then((reply) => {
-            // Another version: send nothing; the hook decides whether this
-            // link is the code partner to stop (pakePartner versionMismatchAction).
-            if (reply.type === 'version-mismatch') { this.onVersion(reply.which); return }
-            this._control(reply)
-          })
-          .catch(() => this._control({ type: 'identity-unavailable', nonce: msg.nonce }))
+        // Another version: nothing is sent, and the hook decides whether
+        // this link is the code partner to stop (deviceKey respondToChallenge).
+        respondToChallenge(msg, this.fingerprints(), {
+          send: (frame) => this._control(frame),
+          onVersion: (which) => this.onVersion(which),
+        })
         return
       case 'caps':
         this.peerShell = !!msg.shell

@@ -155,6 +155,25 @@ export async function devicePubHex() {
   }
 }
 
+/// Answer a challenge on a link: `send(frame)` gets the proof (or the
+/// explicit identity-unavailable when making it failed), and a challenge of
+/// another version goes to `onVersion(which)` with NOTHING sent, ever: an
+/// error in that handler is swallowed here, so it can never fall through to
+/// the identity-unavailable answer (which an old device would take as an
+/// anonymous browser). Resolves when done.
+export function respondToChallenge(challenge, fps, { send, onVersion }) {
+  return answerChallenge(challenge, fps).then(
+    (reply) => {
+      if (reply.type === 'version-mismatch') {
+        try { onVersion(reply.which) } catch { /* nothing is sent either way */ }
+        return
+      }
+      send(reply)
+    },
+    () => send({ type: 'identity-unavailable', nonce: challenge?.nonce }),
+  )
+}
+
 /// The answer to an `identity-nonce-challenge` on a link with fingerprints
 /// `fps` ({mine, theirs}): a link-bound `identity-expose`, or
 /// `identity-unavailable` when this browser holds no key or the link's

@@ -18,7 +18,7 @@ import { devicesLoad, devicesStore, devicesStoreV2, devicesForget, devicesRename
 import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
 import { pakeReady, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
-import { answerChallenge, deviceKey } from './deviceKey.js'
+import { respondToChallenge, deviceKey } from './deviceKey.js'
 
 /// The status line for a peer on another tunlion version (Tunlion.jsx
 /// codeFeedback words it). Never a wrong-code message.
@@ -970,9 +970,9 @@ export function useTunlion() {
           if (partner) {
             // Without a single fingerprint pair this says so (`link`), and
             // the pairing fails with that reason rather than waiting.
-            answerChallenge(data, fps).then((reply) => {
-              if (reply.type === 'version-mismatch') { versionStopRef.current(from, reply.which); return }
-              sigRef.current?.signal(from, reply)
+            respondToChallenge(data, fps, {
+              send: (frame) => sigRef.current?.signal(from, frame),
+              onVersion: (which) => versionStopRef.current(from, which),
             })
           }
           return

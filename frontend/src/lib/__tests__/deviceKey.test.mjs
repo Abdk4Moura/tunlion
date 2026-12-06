@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 
-const { certCanonical, linkBinding, linkPossessionMessage, answerChallenge, hex, unhex } = await import('../deviceKey.js')
+const { certCanonical, linkBinding, linkPossessionMessage, answerChallenge, respondToChallenge, hex, unhex } = await import('../deviceKey.js')
 const v = JSON.parse(readFileSync(new URL('../../../../proofs/browser_key_vectors.json', import.meta.url), 'utf8'))
 
 const pub = unhex(v.device_pub)
@@ -36,4 +36,16 @@ assert.equal((await answerChallenge({ ...challenge, nonce: 'zz' }, fps)).type, '
 const older = { type: 'identity-nonce-challenge', nonce: v.nonce, receiver_device_pub: v.receiver_device_pub }
 assert.deepEqual(await answerChallenge(older, fps), { type: 'version-mismatch', which: 'older' })
 assert.deepEqual(await answerChallenge({ ...older, binding_type: 4 }, fps), { type: 'version-mismatch', which: 'newer' })
-console.log('deviceKey: 10 checks pass')
+// A mismatch is never answered, not even when its handler throws: it must not
+// fall through to identity-unavailable (an old device's anonymous path).
+{
+  const sent = []
+  let told = null
+  await respondToChallenge(older, fps, { send: (f) => sent.push(f), onVersion: (w) => { told = w; throw new Error('handler failed') } })
+  assert.equal(told, 'older')
+  assert.deepEqual(sent, [], 'nothing sent on a mismatch, even when the handler throws')
+  const sentOk = []
+  await respondToChallenge(challenge, fps, { send: (f) => sentOk.push(f), onVersion: () => { throw new Error('not a mismatch') } })
+  assert.equal(sentOk.length, 1, 'a current challenge is answered once')
+}
+console.log('deviceKey: 13 checks pass')
