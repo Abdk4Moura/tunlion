@@ -278,8 +278,8 @@ impl<'a> Engine<'a> {
             self.decls.iter().filter(|d| d.key == *c).filter(|d| self.decl_live(d, cut, gone, path)).collect();
         let by_phrase = |d: &Decl| d.signer.as_ref().is_none_or(|s| self.r3.contains(s));
         let own = |d: &Decl| d.signer.as_ref() == Some(c);
-        let phrase: Vec<&Decl> = live.iter().copied().filter(|d| by_phrase(d)).collect();
-        let selfs: Vec<&Decl> = live.iter().copied().filter(|d| !by_phrase(d) && own(d)).collect();
+        let phrase: Vec<&Decl> = live.iter().copied().filter(|d| by_phrase(*d)).collect();
+        let selfs: Vec<&Decl> = live.iter().copied().filter(|d| !by_phrase(*d) && own(*d)).collect();
         let top = if !phrase.is_empty() {
             phrase
         } else if !selfs.is_empty() {
@@ -364,15 +364,6 @@ impl<'a> Engine<'a> {
             })
             .filter_map(|c| self.effective(c, &self.cut, &self.gone, &mut Vec::new()).and_then(|(_, h)| h))
             .collect()
-    }
-
-    fn rank(&self, s: &Signer) -> u8 {
-        match cred(s) {
-            Some(c) if self.r3.contains(c) => 3,
-            Some(c) if self.r2_all.contains(c) => 2,
-            Some(c) if self.r1_all.contains(c) => 1,
-            _ => 0,
-        }
     }
 
     // --- freezes and removals: rank 3, then 2, then 1; monotone, no timestamps ---
