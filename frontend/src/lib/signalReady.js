@@ -46,6 +46,7 @@ export function signalGate() {
   return {
     get ready() { return latch.ready },
     get failed() { return latch.failed },
+    get retryable() { return !!setup },
     setSetup(fn) { setup = fn },
     opened(sig) {
       if (latch.ready || latch.failed) return false
@@ -72,13 +73,16 @@ export function signalGate() {
 // (a second code, the pair timeout) sends nothing. Resolves to
 //   'sent'        the claim went out (attempt.sent is set)
 //   'stale'       the attempt was no longer current
-//   'unreached'   the channel's setup failed; the code was not used
+//   'unreached'   the channel's setup failed; the code was not used, and a
+//                 retry sets it up again
+//   'final'       the setup failed after building its channel: no retry can
+//                 work on this page (reload)
 //   'send-failed' the channel threw on the send itself
 export async function claimOnce(gate, attempt, { isCurrent, onQueued, send }) {
   const latch = gate.current()
   if (!latch.ready) onQueued?.()
   let sig
-  try { sig = await latch.when() } catch { return 'unreached' }
+  try { sig = await latch.when() } catch { return gate.retryable ? 'unreached' : 'final' }
   if (!isCurrent()) return 'stale'
   try { send(sig) } catch (e) { attempt.sendError = e; return 'send-failed' }
   attempt.sent = true
@@ -101,4 +105,21 @@ export function waitForSignal(gate, ms) {
 // ('unreached': the code is unused) or one the other side did not finish.
 export function pairTimeoutReason(pending) {
   return pending?.claim && !pending.sent ? 'unreached' : 'timeout'
+}
+
+// Why an action bounded by a budget got no channel: 'final' when the setup
+// failed after building its channel (only a reload helps), else 'unreached'
+// (a timeout or a failed setup that a retry runs again).
+export function signalUnavailable(gate) {
+  return gate.failed && !gate.retryable ? 'final' : 'unreached'
+}
+
+// Early create clicks share one create only when they ask for the same code:
+// the key is the typed keyword, trimmed and lowercased, or null for a plain
+// "Create a code" (the UI passes the click event, not a string).
+export function createKey(keyword) {
+  return typeof keyword === 'string' ? keyword.trim().toLowerCase() : null
+}
+export function shareEarlyCreate(early, ready, keyword) {
+  return !ready && !!early && early.key === createKey(keyword)
 }

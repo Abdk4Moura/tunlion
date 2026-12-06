@@ -80,7 +80,7 @@ if (mod) {
     const gate = signalGate()
     gate.setupFailed(new Error('x'))
     const a = { nameplate: '5555', claim: true }; current = a
-    check('no re-runnable setup: the claim is unreached', (await claimOnce(gate, a, opts(a, []))) === 'unreached')
+    check('no re-runnable setup: the claim is final (reload), not a retry', (await claimOnce(gate, a, opts(a, []))) === 'final' && !gate.retryable)
   }
   // A send that throws is told apart from an unreachable server.
   {
@@ -109,10 +109,48 @@ if (mod) {
     const g3 = signalGate(); const w3 = waitForSignal(g3, 1000); g3.setupFailed(new Error('x'))
     check('waitForSignal gives null on a failed setup', (await w3) === null)
   }
+  // An action with a budget tells a final failure from a retryable one.
+  {
+    const final = signalGate(); final.setupFailed(new Error('x'))
+    check('no channel after a final failure: waitForSignal null, reason final', (await waitForSignal(final, 50)) === null && mod.signalUnavailable(final) === 'final')
+    const retry = signalGate(); retry.setSetup(() => {}); retry.setupFailed(new Error('x'))
+    check('a retryable failure is unreached, not final', mod.signalUnavailable(retry) === 'unreached')
+    const slow = signalGate()
+    check('a timeout is unreached, not final', (await waitForSignal(slow, 20)) === null && mod.signalUnavailable(slow) === 'unreached')
+  }
+  // Early create clicks share one create only for the same code.
+  {
+    const { createKey, shareEarlyCreate } = mod
+    const plain = { key: createKey({ type: 'click' }), p: 1 }
+    check('a plain create (a click event) keys as null', plain.key === null && createKey(undefined) === null)
+    check('a second plain early click shares the create', shareEarlyCreate(plain, null, { type: 'click' }) === true)
+    check('a chosen code does not share a plain create', shareEarlyCreate(plain, null, 'brave-otter') === false)
+    const chosen = { key: createKey(' Brave-Otter '), p: 2 }
+    check('the same chosen code, cased or spaced differently, shares', shareEarlyCreate(chosen, null, 'brave-otter') === true)
+    check('a different chosen code does not share', shareEarlyCreate(chosen, null, 'calm-heron') === false)
+    check('nothing is shared once the channel is ready', shareEarlyCreate(chosen, {}, 'brave-otter') === false)
+    check('nothing to share without an early create', shareEarlyCreate(null, null, null) === false)
+  }
+
   // The latch itself.
   {
     const latch = signalLatch(); latch.open({ a: 1 }); latch.open({ a: 2 })
     check('a latch keeps its first channel', latch.ready.a === 1)
+  }
+}
+
+// ---- The code box's text for these outcomes (ui/codeFeedback.js).
+{
+  let fb = null
+  try { fb = (await import('../../ui/codeFeedback.js')).codeFeedback } catch (e) { check(`codeFeedback.js loads (${e.code || e.message})`, false) }
+  if (fb) {
+    const broken = fb("this page couldn't set up its connection, so the code was not used. Reload the page and enter it again.")
+    check('a reload message reads as a sentence with a reload button', broken.tone === 'bad' && broken.reload === true && broken.action === 'Reload the page' && /^This page couldn't set up its connection/.test(broken.text) && /\.$/.test(broken.text))
+    const sendFail = fb("this page couldn't send the code, so it was not used. Reload the page and enter it again.")
+    check('a send failure also offers the reload', sendFail.reload === true && !sendFail.resubmit)
+    const unreached = fb("couldn't reach the tunlion server, so the code was not used. Check your connection and enter it again")
+    check('an unreachable server offers Try again (resubmit), not reload', unreached.resubmit === true && !unreached.reload)
+    check('the connecting states wait', fb('connecting').tone === 'wait' && fb('connecting-server').tone === 'wait')
   }
 }
 
@@ -140,6 +178,13 @@ if (mod) {
   check('the welcome opens the gate', /gateRef\.current\.opened\(sig\)/.test(src))
   check('a setup failure is ignored for a cleaned-up mount, then fails the gate', /if \(cancelled\) return[^\n]*\n[\s\S]{0,600}gateRef\.current\.setupFailed\(e\)/.test(src))
   check('the setup is re-runnable through the gate', /gateRef\.current\.setSetup\(runSetup\)/.test(src))
+  check('the run counts as built exactly when it stores its channel, after a cancelled check',
+    /const sig = await createSignaling\(cfg\)\n\s*if \(cancelled\) \{[^\n]*return \}[^\n]*\n\s*sigRef\.current = sig\n\s*run\.built = true/.test(src) && (src.match(/run\.built = true/g) || []).length === 1)
+  check('create and room switch say reload after a final failure', (src.match(/setPairStatus\(unavailableText\(\)\)/g) || []).length === 2
+    && /signalUnavailable\(gateRef\.current\) === 'final' \? SETUP_BROKEN_ACTION : NOT_RESPONDING/.test(src))
+  check('early creates are shared by key', /shareEarlyCreate\(early, gateRef\.current\.ready, keyword\)/.test(src) && /key: createKey\(keyword\)/.test(src))
+  check('a failure after the run built its channel is final, judged per run', /if \(run\.built\) gateRef\.current\.setSetup\(null\)/.test(src) && /run\.built = true/.test(src))
+  check('a final failure says to reload', /outcome === 'final'\) failPairing\(SETUP_BROKEN/.test(src))
   check('cleanup resets the gate', /gateRef\.current\.reset\(\)/.test(src))
   check('the pair timeout uses the queued reason', /pairTimeoutReason\(pendingPakeRef\.current\)/.test(src))
   check('create and room switch wait within a budget', (src.match(/waitForSignal\(gateRef\.current, SIGNAL_WAIT_MS\)/g) || []).length === 2)
