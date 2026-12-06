@@ -50,7 +50,9 @@
 # dropped the overlap (placement by offset was exercised), and that the
 # overlap stayed under half the file: the resumed stream replaced the running
 # one (two streams would overlap by about three quarters). A run in which the
-# resume did not happen fails as NOT EXERCISED.
+# resume did not happen fails as NOT EXERCISED. The page sends that file-accept
+# itself, so C12 skips the browser's own re-request wiring (gapAt and
+# awaitingRestream in webrtc.js); only their pure functions are unit-tested.
 #
 # C10/C11: the README demo inside the ns: the CLI runs `tunlion add --allow
 # shell --expires 10m` (in a pty, as a person would), the browser enters the
@@ -485,7 +487,8 @@ shell_cell() {
   else bad "$cell: the shell was not shown riding the TURN/TCP relay (${res:-no result})" "$cell"; fi
   if [ "$probed" -eq 0 ] && grep -q 'upgrade probe deferred' "$EVID/$cell-browser.log"; then
     ok "$cell: the upgrade prober came due and deferred: no ICE restart with the shell open"
-  else bad "$cell: the upgrade prober restarted ICE $probed time(s) with the shell open" "$cell"; fi
+  elif [ "$probed" -gt 0 ]; then bad "$cell: the upgrade prober restarted ICE $probed time(s) with the shell open" "$cell"
+  else bad "$cell: no upgrade probe deferral was logged (the prober never came due with the shell open)" "$cell"; fi
   if [ "$builds" -le 1 ]; then ok "$cell: the CLI never rebuilt the shell's link (builds=$builds)"
   else bad "$cell: the CLI built the shell's link $builds times" "$cell"; fi
 }
