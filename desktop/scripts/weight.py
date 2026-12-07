@@ -339,10 +339,29 @@ def main():
     # Measure the webview path first, whatever this platform's default for
     # "Open the dashboard in my browser" is.
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
-    # first_run_seen: the idle, closed and browser gates are the steady
-    # state. The first run opens the popover once (the owner's Q6) and it
-    # stays open on a display where nothing takes focus; that open popover
-    # is the open_popover gate's (popover_bench.py), not idle's.
+    # The first run (reported, not gated): the owner's Q6 opens the popover
+    # once after install, and on a display where nothing takes focus it
+    # stays open. Its cost is the popover's, gated by open_popover
+    # (popover_bench.py); it is shown here so it stays visible.
+    with open(os.path.join(env["TUNLION_DESKTOP_STATE"], "prefs.json"), "w") as f:
+        json.dump({"open_in_browser": False}, f)
+    first = subprocess.Popen([bins["tunlion-tray"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    settle(a.settle)
+    fapp, fdaemon = split_daemon(psutil.Process(first.pid))
+    res["first_run"] = weigh(fapp)
+    open(os.path.join(env["TUNLION_DESKTOP_STATE"], "quit.request"), "w").close()
+    try:
+        first.wait(40)
+    except subprocess.TimeoutExpired:
+        first.kill()
+    for p in fapp + fdaemon:
+        try:
+            p.kill()
+        except psutil.Error:
+            pass
+
+    # Then the steady state: idle, closed and browser are gated on it, so the
+    # first-run popover is marked seen.
     with open(os.path.join(env["TUNLION_DESKTOP_STATE"], "prefs.json"), "w") as f:
         json.dump({"open_in_browser": False, "first_run_seen": True}, f)
     tray = subprocess.Popen([bins["tunlion-tray"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
