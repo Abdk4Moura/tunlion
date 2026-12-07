@@ -50,7 +50,7 @@ COMMANDS
     grants                 list grants by the name revoke takes
     revoke <grant>         end a grant
     never <device> <verb>  a switch that wins over every grant
-    enrol <device-key>     enrol a device into your mesh (owner proof)
+    enrol <device>         enrol a device into your mesh (owner proof)
     freeze <device>        a lost device: its sessions close everywhere (owner proof)
     unfreeze <device>      undo a freeze you did not make
     remove <device>        remove it for good, keeping what you choose of what it added
@@ -898,8 +898,8 @@ pub(crate) enum Cmd {
     ///
     ///   tunlion grant laptop shell                    on this device
     ///   tunlion grant group:laptops shell --on group:servers
-    ///   tunlion grant phone route:192.168.1.0/24 --on pop-os
-    ///   tunlion grant mesh:<id> connect --on pop-os/jellyfin --until 2026-12-31
+    ///   tunlion grant phone route:192.168.1.0/24 --on studio
+    ///   tunlion grant mesh:<id> connect --on studio/jellyfin --until 2026-12-31
     Grant {
         /// Who: a device, group:<name>, everyone, or mesh:<id>
         #[arg(value_name = "FROM")]
@@ -952,10 +952,11 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Enrol a device into your mesh (owner proof), by its full key as
-    /// `tunlion join` prints it there.
+    /// Enrol a device into your mesh (owner proof): by a name you gave it,
+    /// or by its full key as `tunlion join` prints it there.
     Enrol {
-        /// The device's key (64 hex characters)
+        /// The device: a name you gave it, or its key (64 hex characters; a
+        /// unique prefix at a prompt)
         device: String,
         /// When the enrolment ends: never (default), a duration or a date
         #[arg(long, value_name = "WHEN")]
@@ -1421,8 +1422,10 @@ pub(crate) enum OwnerAction {
     },
     /// Remove an owner credential (requires another rank-2 owner key).
     Remove {
-        /// Credential public key hex (64 hex Ed25519 or 66 hex compressed P-256).
-        #[arg(value_name = "HEX")]
+        /// The credential: its label (`tunlion owner list`), a unique prefix
+        /// of its key, or its full key hex (64 hex Ed25519 or 66 hex
+        /// compressed P-256).
+        #[arg(value_name = "CREDENTIAL")]
         key: String,
         #[command(flatten)]
         auth: OwnerAuthArgs,
@@ -1536,8 +1539,8 @@ mod tests {
 
     /// Every `tunlion ...` line in README.md's fenced blocks is a command this
     /// build accepts, and does what its comment says where that is checkable.
-    /// The README had `tunlion forward 5432 dovm:5432` (does not parse),
-    /// `tunlion mount dovm:~/data ./data` (parses, mounts the wrong thing) and
+    /// The README had `tunlion forward 5432 dvps:5432` (does not parse),
+    /// `tunlion mount dvps:~/data ./data` (parses, mounts the wrong thing) and
     /// `tunlion up  # receive in the background` (runs attached).
     #[test]
     fn readme_commands_parse_and_mean_what_they_say() {
@@ -1614,7 +1617,7 @@ mod tests {
                 "key" => vec!["key", "revoke", "0011223344556677"],
                 "grant" => vec!["grant", "laptop", "shell"],
                 "revoke" => vec!["revoke", "abcdef12"],
-                "never" => vec!["never", "pop-os", "shell"],
+                "never" => vec!["never", "studio", "shell"],
                 "freeze" | "unfreeze" | "remove" | "enrol" => vec![name, "laptop"],
                 other => vec![other],
             }

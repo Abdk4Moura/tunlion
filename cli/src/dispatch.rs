@@ -221,8 +221,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     argv.insert(2, dev_port);
                 }
                 BareTarget::Shell => {
-                    // Bare device name = shell in. `tunlion dovm` opens an interactive
-                    // PTY. `tunlion dovm <cmd...>` runs a one-shot command over PTY
+                    // Bare device name = shell in. `tunlion dvps` opens an interactive
+                    // PTY. `tunlion dvps <cmd...>` runs a one-shot command over PTY
                     // (no sshd needed; the PTY protocol handles it).
                     argv.insert(1, "shell".into());
                 }
@@ -299,7 +299,10 @@ pub(crate) async fn async_main() -> Result<()> {
         && argv.get(2).map(String::as_str) == Some("remove")
     {
         eprintln!("tunlion: `devices remove` is not a command");
-        eprintln!("  did you mean `tunlion devices forget <name>`?");
+        match argv.get(3) {
+            Some(name) => eprintln!("  did you mean `tunlion devices forget {}`?", crate::refusal::word(name)),
+            None => eprintln!("  did you mean to forget a device? `tunlion devices` lists their names"),
+        }
         std::process::exit(2);
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
@@ -796,7 +799,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 match (crate::l3::local_mesh_name(), crate::l3::mesh_names().first()) {
                     (Some(m), _) => crate::outln!("{m}"),
                     (None, Some(label)) => ui::say(&format!(
-                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <name>` (gossiped in this mesh, never published)"
+                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <new-name>` (gossiped in this mesh, never published)"
                     )),
                     (None, None) => ui::say(crate::names_doctor::BEFORE_SETUP),
                 }
@@ -1045,6 +1048,14 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "this device holds a joined certificate that could not be read; `tunlion join` again from a clean device."
                                     ));
                                 }
+                            } else if let Some(view) = crate::status_cmd::id_key_member_view(
+                                crate::auth_keys::self_membership().as_ref(),
+                                &crate::display_name(),
+                                ui_caps.json,
+                            ) {
+                                // Joined with an auth key: a mesh member with no
+                                // owner key and no certificate. Say what it is.
+                                crate::outln!("{view}");
                             } else {
                                 return Err(crate::identity_flow::no_identity(ui_caps.json));
                             }
@@ -1669,11 +1680,22 @@ pub(crate) async fn async_main() -> Result<()> {
                             ),
                             crate::roster::RosterStaleness::None => None,
                         };
+                        // One name column for the whole screen: the device
+                        // list and the key-joined block line up.
+                        let entries = device_entries(warm.as_ref());
+                        let key_rows = devices_view::key_member_rows_here(warm.as_ref());
+                        let w = fleet_ui::devices::name_width(
+                            entries
+                                .iter()
+                                .map(|d| d.name.as_str())
+                                .chain(key_rows.iter().filter_map(|r| r["name"].as_str())),
+                        );
                         let rendered = fleet_ui::devices::render_devices_for(
-                            &device_entries(warm.as_ref()),
+                            &entries,
                             pending_request_count(pending.as_ref()),
                             roster_heading,
                             load_owner_key().is_some(),
+                            w,
                         );
                         // Outstanding invitations, beside the devices they may
                         // yet become: an invitation is access already handed
@@ -1686,8 +1708,8 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
-                        if let Some(block) = devices_view::key_members_block(warm.as_ref()) {
-                            crate::outln!("{block}");
+                        if !key_rows.is_empty() {
+                            crate::outln!("\n{}", devices_view::key_members_text(&key_rows, w));
                         }
                         // Read only: a device with no identity is told how to
                         // get one, and nothing is minted by looking.
@@ -1811,7 +1833,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     devices[selected].0.clone()
                 }
                 None => {
-                    crate::bail_usage!("shell needs a device in non-interactive mode: tunlion shell <device>")
+                    crate::bail_usage!("shell needs a device in non-interactive mode: name one after `tunlion shell` (`tunlion devices` lists them)")
                 }
             };
             require_known_device(&peer)?;
@@ -1861,7 +1883,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
                     verb: "shell",
-                    ask_cmd: crate::access_ask::shell_ask_cmd(&peer, &args),
                     request: request_window(request, for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
@@ -1896,7 +1917,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 None => {
                     crate::bail_usage!(
-                        "exec needs a device in non-interactive mode: tunlion exec <device> -- <cmd>"
+                        "exec needs a device in non-interactive mode: name one after `tunlion exec` (`tunlion devices` lists them)"
                     )
                 }
             };
@@ -1910,7 +1931,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             if argv.is_empty() {
-                crate::bail_usage!("exec needs a command: tunlion exec <device> -- <cmd>");
+                crate::bail_usage!("exec needs a command: tunlion exec {} -- <command>", crate::refusal::word(&peer));
             }
             // --shell wraps here, visibly, on the initiator side: the receiver
             // never invokes a shell on its own.
@@ -1922,7 +1943,6 @@ pub(crate) async fn async_main() -> Result<()> {
             let ctx = crate::access_ask::AskCtx {
                 peer: peer.clone(),
                 verb: "exec",
-                ask_cmd: crate::access_ask::exec_ask_cmd(&peer, &argv),
                 request: request_window(request, for_.as_deref())?,
                 interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
             };
@@ -1982,9 +2002,15 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {
             if socks {
-                crate::bail_usage!(
-                    "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward <device>:<port> --socks`"
-                );
+                match dev.as_deref() {
+                    Some(d) => crate::bail_usage!(
+                        "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward {}:<port> --socks`",
+                        crate::refusal::word(d)
+                    ),
+                    None => crate::bail_usage!(
+                        "`reach --socks` moved to `forward --socks`: reach now probes only. `tunlion forward` takes the device and port, then --socks"
+                    ),
+                }
             }
             let json = json || ui_caps.json;
             crate::exit_codes::set_json_mode(json, Some("reach"));
@@ -2014,7 +2040,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     }
                 }
                 None => crate::bail_usage!(
-                    "reach needs a device to probe: `tunlion reach <device>`. To tunnel a port use `tunlion forward <device>:<port>`."
+                    "reach needs a device to probe: name one after `tunlion reach` (`tunlion devices` lists them). To tunnel a port, `tunlion forward` takes the device and port."
                 ),
             }
         }

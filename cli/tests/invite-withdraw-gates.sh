@@ -103,7 +103,7 @@ fi
 say "W1: devices lists the invitation with its uses left"
 "${O_ENV[@]}" NO_COLOR=1 "$BIN" --server "$SERVER" devices >"$WORK/W1.out" 2>&1
 if grep -q "INVITATIONS" "$WORK/W1.out" \
-   && grep -E "^ +[^ ]+ +$NAME +your device .*19 of 20 left.*expires in" "$WORK/W1.out" >/dev/null; then
+   && grep -E "^ +$NAME +your device .*19 of 20 left.*expires in" "$WORK/W1.out" >/dev/null; then
   ok "gateW1: devices lists the '$NAME' invitation, 19 of 20 left, with its expiry"
 else
   cat "$WORK/W1.out"
@@ -260,7 +260,7 @@ rcA=$?
 rcB=$?
 if [ "$rcA" = "3" ] && grep -q "no outstanding invitation named 'nobody'" "$WORK/W10a.out" \
    && grep -q "outstanding: spare" "$WORK/W10a.out" \
-   && [ "$rcB" = "2" ] && grep -q "tunlion add --withdraw <name>" "$WORK/W10b.out"; then
+   && [ "$rcB" = "2" ] && grep -q "tunlion add --withdraw spare" "$WORK/W10b.out"; then
   ok "gateW10: an unknown name exits 3 naming what is outstanding; no name from a script exits 2 with the usage"
 else
   echo "-- unknown (rc=$rcA) --"; cat "$WORK/W10a.out"; echo "-- missing (rc=$rcB) --"; cat "$WORK/W10b.out"

@@ -97,7 +97,7 @@ fn sanitize_device_name_strips_escape_junk() {
     let dirty = "\u{1b}[?1;2c\u{1b}[?1;2c\u{1b}[>0;276;0cpixel";
     assert_eq!(sanitize_device_name(dirty), "pixel");
     assert_eq!(sanitize_device_name("  lap\u{7}top \n"), "laptop");
-    assert_eq!(sanitize_device_name("agboola@pop-os"), "agboola@pop-os");
+    assert_eq!(sanitize_device_name("someone@studio"), "someone@studio");
 }
 
 /// A record never goes by a device key name: a proposed name of 20 to 64 hex

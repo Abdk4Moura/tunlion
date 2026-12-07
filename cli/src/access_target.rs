@@ -50,6 +50,37 @@ pub(crate) fn store_devices(store: &Store) -> BTreeSet<DeviceKey> {
     out
 }
 
+/// The candidates of an ambiguous match, for a person: by name only when
+/// every name is distinct; where two share a name, each of those gets the
+/// shortest key prefix (at least 8 characters) that tells it from the
+/// others, and the line says why. `items` is (name, key hex). Pure.
+pub(crate) fn name_candidates(items: &[(String, String)]) -> String {
+    let shared = |n: &str| items.iter().filter(|(m, _)| m == n).count() > 1;
+    let prefix = |hex: &str| {
+        (8..=hex.len())
+            .map(|l| &hex[..l])
+            .find(|p| items.iter().filter(|(_, h)| h.starts_with(p)).count() == 1)
+            .unwrap_or(hex)
+            .to_string()
+    };
+    let list: Vec<String> = items
+        .iter()
+        .map(|(n, h)| if shared(n) { format!("{n} (key {})", prefix(h)) } else { n.clone() })
+        .collect();
+    let why = if items.iter().any(|(n, _)| shared(n)) { "; two share a name, so those are told apart by key" } else { "" };
+    format!("{}{why}", list.join(", "))
+}
+
+/// The name this device gave `dk`, if it gave one.
+pub(crate) fn petname_of(dk: &DeviceKey) -> Option<String> {
+    let id = device_id(dk);
+    crate::devices_store::store()
+        .devices_records()
+        .iter()
+        .find(|d| d["deviceCert"]["devicePub"].as_str().or_else(|| d["devicePub"].as_str()) == Some(id.as_str()))
+        .and_then(|d| d["name"].as_str().map(shown))
+}
+
 /// Resolve a device argument against the store's keys and local petnames.
 /// A key prefix is taken only when `prefix_ok`: the store's content decides
 /// which keys a prefix can reach, so a run nobody watches names the full key.
@@ -58,6 +89,7 @@ pub(crate) fn resolve_device_in(
     input: &str,
     known: &BTreeSet<DeviceKey>,
     petname: impl Fn(&str) -> Option<DeviceKey>,
+    name_of: impl Fn(&DeviceKey) -> String,
     prefix_ok: bool,
 ) -> Result<DeviceKey> {
     let t = input.trim();
@@ -80,7 +112,11 @@ pub(crate) fn resolve_device_in(
         match hits.as_slice() {
             [one] => return Ok(**one),
             [] => {}
-            _ => bail_usage!("'{t}' matches {} device keys here; give more of the key", hits.len()),
+            many => bail_usage!(
+                "'{t}' matches {} devices here: {}; name one of them",
+                many.len(),
+                name_candidates(&many.iter().map(|k| (name_of(k), device_id(k))).collect::<Vec<_>>())
+            ),
         }
     }
     bail_usage!("no device '{t}' here: use a name you gave it, or its key (at least {MIN_PREFIX} hex characters)")
@@ -104,21 +140,14 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
             }
             crate::owner_proof::resolve_expose_peer_device_key(n)
         },
+        label,
         at_prompt,
     )
 }
 
 /// The name this device gave `dk`, else its short key.
 pub(crate) fn label(dk: &DeviceKey) -> String {
-    let id = device_id(dk);
-    let records = crate::devices_store::store().devices_records();
-    records
-        .iter()
-        .find(|d| {
-            d["deviceCert"]["devicePub"].as_str().or_else(|| d["devicePub"].as_str()) == Some(id.as_str())
-        })
-        .and_then(|d| d["name"].as_str().map(shown))
-        .unwrap_or_else(|| id[..12].to_string())
+    petname_of(dk).unwrap_or_else(|| device_id(dk)[..12].to_string())
 }
 
 /// Longest text from an object or a record shown on a screen.
@@ -169,7 +198,7 @@ pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Sto
     }
     if let Some((dev, svc)) = t.split_once('/') {
         if svc.is_empty() || svc.contains('/') {
-            bail_usage!("a service is <device>/<service>, for example pop-os/jellyfin");
+            bail_usage!("a service is <device>/<service>, for example studio/jellyfin");
         }
         return Ok(Target::Service(resolve_device(dev, store)?, svc.to_string()));
     }
@@ -200,13 +229,14 @@ mod tests {
         let b = [0xac; 32];
         let known: BTreeSet<DeviceKey> = [a, b].into();
         let pet = |n: &str| (n == "laptop").then_some(b);
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, true).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet, true).unwrap(), b);
-        assert_eq!(resolve_device_in("abababab", &known, pet, true).unwrap(), a);
+        let nm = |k: &DeviceKey| if *k == b { "laptop".to_string() } else { device_id(k)[..12].to_string() };
+        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, nm, true).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, pet, nm, true).unwrap(), b);
+        assert_eq!(resolve_device_in("abababab", &known, pet, nm, true).unwrap(), a);
         // too short, unknown, or empty
-        assert!(resolve_device_in("abab", &known, pet, true).is_err());
-        assert!(resolve_device_in("ffffffff", &known, pet, true).is_err());
-        assert!(resolve_device_in("  ", &known, pet, true).is_err());
+        assert!(resolve_device_in("abab", &known, pet, nm, true).is_err());
+        assert!(resolve_device_in("ffffffff", &known, pet, nm, true).is_err());
+        assert!(resolve_device_in("  ", &known, pet, nm, true).is_err());
         // a prefix shared by two keys is refused, not guessed
         let c = {
             let mut c = a;
@@ -214,13 +244,27 @@ mod tests {
             c
         };
         let known2: BTreeSet<DeviceKey> = [a, c].into();
-        assert!(resolve_device_in("abababab", &known2, |_| None, true).is_err());
+        // Refused, not guessed, and the candidates are listed by name: only
+        // names when they are distinct, no key fragments.
+        let named = |k: &DeviceKey| if *k == a { "laptop".to_string() } else { "spare".to_string() };
+        let e = resolve_device_in("abababab", &known2, |_| None, named, true).unwrap_err().to_string();
+        // In key order: spare's key sorts first.
+        assert!(e.contains("matches 2 devices here: spare, laptop; name one of them"), "{e}");
+        assert!(!e.contains("abababababab"), "no key fragments when the names tell them apart: {e}");
+        // Two that share a name are told apart by the shortest prefix that
+        // does it, and the line says why.
+        let same = |_: &DeviceKey| "laptop".to_string();
+        let e = resolve_device_in("abababab", &known2, |_| None, same, true).unwrap_err().to_string();
+        assert!(e.contains("two share a name"), "{e}");
+        let p_a = &device_id(&a)[..63];
+        let p_c = &device_id(&c)[..63];
+        assert!(e.contains(&format!("laptop (key {p_a})")) && e.contains(&format!("laptop (key {p_c})")), "{e}");
         // with nobody at the prompt a prefix is refused; the full key and a
         // local name still resolve
-        let e = resolve_device_in("abababab", &known, pet, false).unwrap_err().to_string();
+        let e = resolve_device_in("abababab", &known, pet, nm, false).unwrap_err().to_string();
         assert!(e.contains("full key"), "{e}");
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, false).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet, false).unwrap(), b);
+        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, nm, false).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, pet, nm, false).unwrap(), b);
     }
 
     #[test]
@@ -237,7 +281,7 @@ mod tests {
             assert!(!s.contains('\u{202e}'), "{s:?}");
         }
         assert_eq!(shown("x\u{1b}]52;c;aGVsbG8=\u{7}y"), "x]52;c;aGVsbG8=y");
-        assert_eq!(shown("pop-os"), "pop-os");
+        assert_eq!(shown("studio"), "studio");
         let long = "a".repeat(500);
         assert_eq!(shown(&long).len(), MAX_SHOWN + 3);
     }

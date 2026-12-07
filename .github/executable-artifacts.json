@@ -1013,6 +1013,17 @@
       "invoked_by": []
     },
     {
+      "path": "proofs/join_sas_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/join_sas_model.py --self-test",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/wg_psk_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/wg_psk_model.py --self-test",

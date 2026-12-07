@@ -5,15 +5,15 @@
 ## Problem (diagnosed live, do not re-derive)
 Seamless `tunlion ssh` is unreliable cross-machine because the L2 link rides WebRTC,
 which gets `connection stuck while connecting → dropping peer` cross-machine **even over
-`--relay`** (verified do-vm↔pop-os). Meanwhile a plain file transfer over direct-QUIC to
-do-vm's PUBLIC IP is rock-solid (`route: direct-quic`, byte-exact).
+`--relay`** (verified dvps↔studio). Meanwhile a plain file transfer over direct-QUIC to
+dvps's PUBLIC IP is rock-solid (`route: direct-quic`, byte-exact).
 
 Root cause, pinned: the L2 initiator path `bring_up_to_known()` (`cli/src/l2.rs:399`) only
 ever calls `Peer::connect(...)` (WebRTC) on `Ev::KnownPeer`. It **never starts a direct
 attempt**. The `up` acceptor DOES (`start_direct` in `main.rs` sends a `transport-offer`
-with its candidates — we saw `DIRECT-OFFER sent to popos`), but with no dialer on the
+with its candidates — we saw `DIRECT-OFFER sent to studio`), but with no dialer on the
 initiator side, only the hard leg (acceptor → NAT'd initiator) is tried, which fails
-(`no authenticated QUIC in budget`). The initiator (pop-os) dialing do-vm's PUBLIC IP is
+(`no authenticated QUIC in budget`). The initiator (studio) dialing dvps's PUBLIC IP is
 the leg that works, and nothing performs it.
 
 ## The hard rule (must not break)
@@ -67,10 +67,10 @@ arm already does and should be replicated).
   reachable, and falls back to WebRTC where neither side is.
 - **Gates, no regression:** `cli/tests/ssh-gates.sh` (4), `l2-gates.sh` (5),
   `transport-gates.sh` rung-1 (4), and `gates.sh` send/recv (file transfer untouched).
-- **Live (human runs — agent can't reach pop-os):**
-  - do-vm: `TUNLION_L2=1 tunlion up`   (no TUNLION_DIRECT needed now)
-  - do-vm: `tunlion grant popos shell`  (already granted)
-  - pop-os: `tunlion ssh root@dovm 'hostname'`  → returns do-vm's hostname, route
+- **Live (human runs — agent can't reach studio):**
+  - dvps: `TUNLION_L2=1 tunlion up`   (no TUNLION_DIRECT needed now)
+  - dvps: `tunlion grant studio shell`  (already granted)
+  - studio: `tunlion ssh root@dvps 'hostname'`  → returns dvps's hostname, route
     direct-quic, no keys, no prompts.
 
 ## Durability / safety

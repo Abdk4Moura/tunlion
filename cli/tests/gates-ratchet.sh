@@ -20,7 +20,7 @@
 # does.
 #
 # MEASURE THE LIST WHERE THE RATCHET RUNS. The first version of this list was
-# measured on the do-vm host and asserted against GitHub runners, and one gate
+# measured on the dvps host and asserted against GitHub runners, and one gate
 # differed: "kill-resume: replacement receiver resumed" passes locally and fails
 # on a runner. It is deliberately NOT in the list below. The kill half works
 # there (the .part reached 20336640 bytes, so the gate's premise held); it is

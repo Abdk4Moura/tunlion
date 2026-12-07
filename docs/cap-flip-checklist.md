@@ -179,7 +179,7 @@ RECONCILE: WOULD remove` log lines), but is not a gating concern for this flip.
       detector-proof.
 - [x] Authoritative grant / evaluate / cap-status display: confirmed working under
       `TUNLION_CAP_AUTHORITATIVE=1`.
-- [~] Live-traffic authoritative ENFORCEMENT: PARTIAL, proven cross-machine (do-vm <->
+- [~] Live-traffic authoritative ENFORCEMENT: PARTIAL, proven cross-machine (dvps <->
       4-days-late/other-do over Tailscale, same DC, 2026-07-28). The same-box rig could
       not establish transport (a same-box/loopback limitation, NOT a cap issue); the
       cross-machine rig works. Demonstrated on real cross-machine traffic:
@@ -190,7 +190,7 @@ RECONCILE: WOULD remove` log lines), but is not a gating concern for this flip.
         * #19 real reason surfaced: "resource unprovisioned (no capability header); run
           tunlion grant/init" (the true cap cause, not a legacy assertion);
         * ROLLBACK: unsetting the flag returns to legacy gating, the transfer delivers again;
-        * SANDBOX HELD: the live destructive reconciler ran under sandboxed HOME; do-vm's
+        * SANDBOX HELD: the live destructive reconciler ran under sandboxed HOME; dvps's
           real ~/.ssh/authorized_keys byte-identical before/after.
       GRANTED->ALLOW now VERIFIED (2026-07-28, after #29 + #30): a granted peer's FIRST
       transfer under authoritative DELIVERS (cap-status transfer la_ok=1, "identity proven"

@@ -243,7 +243,7 @@ pub fn request_bar_refusal(id: u64, peer: &str, bar: RequestBar) -> String {
 
 /// A name as a command word the person can paste: unchanged when every
 /// character is shell-safe, else quoted so it stays ONE argument with every
-/// character intact (`Abdul's iPad` must not become `Abduls iPad`, which names
+/// character intact (`Alice's iPad` must not become `Alices iPad`, which names
 /// no device). POSIX shells get single quotes with `'\''` for a quote inside;
 /// Windows (PowerShell, where the hints are pasted) gets single quotes with
 /// the quote doubled. Pure. The one rule every hint that prints a device name
@@ -354,7 +354,7 @@ pub fn clock_text(at: u64, now: u64) -> String {
 }
 
 /// The daemon log line for an approval, by device name, so `tunlion logs |
-/// grep dovm` finds it (#881): "approved dovm shell for 1h, ends 16:05 UTC".
+/// grep dvps` finds it (#881): "approved dvps shell for 1h, ends 16:05 UTC".
 /// `held` is set when the device already held it at least as long and
 /// nothing changed. Pure.
 pub fn approval_log_line(peer: &str, cap: &str, expires: Option<u64>, held: Option<Option<u64>>, now: u64) -> String {
@@ -370,7 +370,7 @@ pub fn approval_log_line(peer: &str, cap: &str, expires: Option<u64>, held: Opti
     }
 }
 
-/// The daemon log line when a bounded grant reaches its end: "dovm shell
+/// The daemon log line when a bounded grant reaches its end: "dvps shell
 /// ended at 16:05 UTC". Pure.
 pub fn ended_log_line(name: &str, cap: &str, at: u64, now: u64) -> String {
     format!("{name} {cap} ended at {}", clock_text(at, now))
@@ -493,14 +493,14 @@ mod tests {
     #[test]
     fn a_name_is_quoted_only_when_it_needs_to_be() {
         assert_eq!(word("alpha"), "alpha");
-        assert_eq!(word("pop-os.home"), "pop-os.home");
+        assert_eq!(word("studio.home"), "studio.home");
         assert_eq!(word("two words"), "'two words'");
-        assert_eq!(word_posix("Abdul's iPad"), r"'Abdul'\''s iPad'");
+        assert_eq!(word_posix("Alice's iPad"), r"'Alice'\''s iPad'");
         assert_eq!(word_posix("it's"), r"'it'\''s'");
         assert_eq!(word_posix(""), "''");
         assert_eq!(word_posix("a\"b"), "'a\"b'");
         assert_eq!(word_posix("$(rm -rf ~)"), "'$(rm -rf ~)'");
-        assert_eq!(word_powershell("Abdul's iPad"), "'Abdul''s iPad'");
+        assert_eq!(word_powershell("Alice's iPad"), "'Alice''s iPad'");
         assert_eq!(word_powershell("two words"), "'two words'");
         assert_eq!(word_powershell("alpha"), "alpha");
     }
@@ -508,10 +508,10 @@ mod tests {
     /// The bar refusal names a device with an apostrophe so it can be pasted.
     #[test]
     fn a_refusal_quotes_an_apostrophe_name_intact() {
-        let r = request_bar_refusal(3, "Abdul's iPad", RequestBar::Revoked);
-        assert!(r.contains(&format!("tunlion devices forget {} -y", word("Abdul's iPad"))), "{r}");
-        assert!(r.contains(&format!("tunlion add --for {}", word("Abdul's iPad"))), "{r}");
-        assert!(!r.contains("Abduls"), "{r}");
+        let r = request_bar_refusal(3, "Alice's iPad", RequestBar::Revoked);
+        assert!(r.contains(&format!("tunlion devices forget {} -y", word("Alice's iPad"))), "{r}");
+        assert!(r.contains(&format!("tunlion add --for {}", word("Alice's iPad"))), "{r}");
+        assert!(!r.contains("Alices"), "{r}");
     }
 
     /// The stored shape uses the same JSON keys the CLI always wrote.
@@ -549,11 +549,11 @@ mod tests {
         // The default length itself is the CLI's api_types::accept_window,
         // the one rule every surface reads (#881). The log names it:
         let now = 1_796_731_200; // 2026-12-08 12:00:00 UTC
-        assert_eq!(approval_log_line("dovm", "shell", Some(now + 3600), None, now), "approved dovm shell for 1h, ends 13:00 UTC");
-        assert_eq!(approval_log_line("dovm", "mount", Some(now + 7 * 86400), None, now), "approved dovm mount for 7d, ends 2026-12-15 12:00 UTC");
-        assert_eq!(approval_log_line("dovm", "shell", None, None, now), "approved dovm shell with no end");
-        assert!(approval_log_line("dovm", "shell", Some(now + 60), Some(Some(now + 7200)), now).contains("already has it until 14:00 UTC; nothing changed"));
-        assert_eq!(ended_log_line("dovm", "shell", now - 5, now), "dovm shell ended at 11:59 UTC");
+        assert_eq!(approval_log_line("dvps", "shell", Some(now + 3600), None, now), "approved dvps shell for 1h, ends 13:00 UTC");
+        assert_eq!(approval_log_line("dvps", "mount", Some(now + 7 * 86400), None, now), "approved dvps mount for 7d, ends 2026-12-15 12:00 UTC");
+        assert_eq!(approval_log_line("dvps", "shell", None, None, now), "approved dvps shell with no end");
+        assert!(approval_log_line("dvps", "shell", Some(now + 60), Some(Some(now + 7200)), now).contains("already has it until 14:00 UTC; nothing changed"));
+        assert_eq!(ended_log_line("dvps", "shell", now - 5, now), "dvps shell ended at 11:59 UTC");
         assert_eq!(span_word(5400), "1h30m");
         assert_eq!(span_word(20), "1m");
         assert_eq!(Ask::from_json(&serde_json::json!("never")), Some(Ask::NoEnd));
@@ -565,22 +565,22 @@ mod tests {
     #[test]
     fn asking_twice_files_once_and_keeps_the_latest_window() {
         let mut reqs = Vec::new();
-        let a = file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::For(3600)), 10, 100);
-        let b = file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::For(86400)), 20, 100);
+        let a = file_ask(&mut reqs, "dvps", &[9; 32], "shell", Some(Ask::For(3600)), 10, 100);
+        let b = file_ask(&mut reqs, "dvps", &[9; 32], "shell", Some(Ask::For(86400)), 20, 100);
         assert_eq!(a, b);
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].ask(), Some(Ask::For(86400)));
-        file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::NoEnd), 25, 100);
+        file_ask(&mut reqs, "dvps", &[9; 32], "shell", Some(Ask::NoEnd), 25, 100);
         assert_eq!(reqs[0].ask(), Some(Ask::NoEnd));
-        file_ask(&mut reqs, "dovm", &[9; 32], "shell", Some(Ask::For(86400)), 26, 100);
+        file_ask(&mut reqs, "dvps", &[9; 32], "shell", Some(Ask::For(86400)), 26, 100);
         // A status poll (no window) leaves the window alone.
-        file_ask(&mut reqs, "dovm", &[9; 32], "shell", None, 30, 100);
+        file_ask(&mut reqs, "dvps", &[9; 32], "shell", None, 30, 100);
         assert_eq!(reqs[0].wants_secs, Some(86400));
         // A decided request is not reused: a new ask is a new request.
         reqs[0].status = "denied".into();
-        let c = file_ask(&mut reqs, "dovm", &[9; 32], "shell", None, 40, 100);
+        let c = file_ask(&mut reqs, "dvps", &[9; 32], "shell", None, 40, 100);
         assert_ne!(c, a);
-        assert_eq!(latest_ask(&reqs, "dovm", "shell").unwrap(), AskState { id: c, status: "pending".into() });
+        assert_eq!(latest_ask(&reqs, "dvps", "shell").unwrap(), AskState { id: c, status: "pending".into() });
         assert!(latest_ask(&reqs, "other", "shell").is_none());
     }
 

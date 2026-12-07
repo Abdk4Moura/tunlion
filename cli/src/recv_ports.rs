@@ -574,7 +574,7 @@ impl RecvServers for CliRecv {
                 .send_control(&json!({
                     "type": "l2-close",
                     "sid": sid,
-                    "err": "ssh certificate signing was removed; use `tunlion shell <device>`",
+                    "err": "ssh certificate signing was removed; use `tunlion shell` instead",
                 }))
                 .await;
         }

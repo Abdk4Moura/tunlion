@@ -51,7 +51,7 @@ release build failed and nothing was published under it.
   takes the panel down and `fg` puts it back, and a forward started with
   `&` or sent to the background with `bg` prints plain lines and leaves your
   prompt alone. It checks the far port once when a link comes up, so
-  "nothing is listening on dovm port 13389" shows before any client
+  "nothing is listening on dvps port 13389" shows before any client
   connects; it never probes on a timer, so a service that takes one
   connection (`nc -l`, a debugger waiting for its client) keeps it. Piped
   or under `-q`, it prints plain lines as before, but a refused port is
@@ -60,7 +60,7 @@ release build failed and nothing was published under it.
   that gets through says so, and the forward prints its counts when it
   stops. With a local daemon but no link to the peer yet, it says it is
   listening rather than ready. The ready line names each address once:
-  "Open localhost:13389 on this Mac to reach dovm's port 13389." The
+  "Open localhost:13389 on this Mac to reach dvps's port 13389." The
   internal `l2: link reader exited ...` line no longer appears in a
   forward's output (it shows with `-v`); the daemon log keeps it.
 

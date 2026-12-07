@@ -738,11 +738,11 @@ mod tests {
 
     #[test]
     fn binding_roundtrips_json() {
-        let b = Binding { port: 8080, target: "127.0.0.1:8080".into(), peers: Some(vec!["dovm".into()]) };
+        let b = Binding { port: 8080, target: "127.0.0.1:8080".into(), peers: Some(vec!["dvps".into()]) };
         let s = serde_json::to_string(&b).unwrap();
         let back: Binding = serde_json::from_str(&s).unwrap();
         assert_eq!(back.port, 8080);
         assert_eq!(back.target, "127.0.0.1:8080");
-        assert_eq!(back.peers.as_deref(), Some(&["dovm".to_string()][..]));
+        assert_eq!(back.peers.as_deref(), Some(&["dvps".to_string()][..]));
     }
 }

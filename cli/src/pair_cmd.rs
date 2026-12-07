@@ -490,7 +490,10 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             ui::caution(
                 &format!("{peer} did not answer whether this device is one of its owner's devices, so this is only a pairing"),
                 None,
-                &[format!("to make it one: on {peer} run `tunlion add <this device>`, then `tunlion join <code>` here")],
+                &[format!(
+                    "to make it one: on {peer} run `tunlion add {}`, then the `tunlion join` line it prints, here",
+                    crate::refusal::word(&crate::display_name())
+                )],
             );
             None
         }
@@ -498,7 +501,10 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             ui::caution(
                 &format!("{peer} sent a certificate this device could not accept, so this is only a pairing"),
                 Some(why.as_str()),
-                &[format!("on {peer}: `tunlion add <this device>`, then `tunlion join <code>` here")],
+                &[format!(
+                    "on {peer}: `tunlion add {}`, then the `tunlion join` line it prints, here",
+                    crate::refusal::word(&crate::display_name())
+                )],
             );
             Some(crate::exit_codes::reported_because(
                 crate::exit_codes::ExitKind::Other,
@@ -961,7 +967,7 @@ pub(crate) fn shell_not_granted_hint(
     match grant_vs_ceiling(ceiling, "shell", false) {
         GrantVsCeiling::AlreadyCovered => None,
         GrantVsCeiling::Proceed => Some(format!(
-            "shell was not granted to {}; its owner can grant one later with owner proof ({})",
+            "shell was not granted to {}; to grant it later, run here: {}",
             crate::refusal::word(name),
             crate::refusal::owner_grant_shell_here(name)
         )),
@@ -3024,13 +3030,12 @@ mod promise_tests {
         };
         let caps = default_device_ceiling();
 
-        // An owner's own device: no ceiling binds it, so a grant is the way,
-        // made with owner proof.
+        // An owner's own device: no ceiling binds it, so a grant here is the
+        // way, naming both devices by name.
         let hint = shell_not_granted_hint("p5-b", &caps, None).expect("a hint is printed");
-        // Copyable: the subject's and this device's keys, or a named placeholder.
-        assert!(hint.contains("tunlion grant "), "{hint}");
-        assert!(hint.contains(" shell --on "), "{hint}");
-        assert!(!hint.contains("<key>"), "an unnamed placeholder cannot be copied: {hint}");
+        assert!(hint.contains("tunlion grant p5-b shell --on "), "{hint}");
+        // Copyable as printed: no key and no placeholder to type in.
+        assert_eq!(crate::tests::hint_problems(&hint), Vec::<String>::new(), "{hint}");
         assert_eq!(grant_vs_ceiling(None, "shell", false), GrantVsCeiling::Proceed);
 
         // A delegated device whose ceiling excludes shell: `grant` refuses,
@@ -3079,10 +3084,10 @@ pub(crate) fn code_event(full: &str) -> Value {
 
 /// The rename hint printed after a pairing saved a device under a default
 /// name, with the name quoted so it pastes as ONE argument: a browser called
-/// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
+/// `Alice's iPad` used to print `tunlion devices rename Alice's iPad <name>`,
 /// which a shell reads as an unterminated quote. Pure.
 pub(crate) fn rename_hint(name: &str) -> String {
-    format!("tunlion devices rename {} <name>", crate::refusal::word(name))
+    format!("tunlion devices rename {} <new-name>", crate::refusal::word(name))
 }
 
 /// What to say when a pairing filed the peer as EXTERNAL because the two
@@ -3125,11 +3130,11 @@ pub(crate) fn external_pairing_notice(
 mod hint_quoting_tests {
     use super::rename_hint;
 
-    /// What a POSIX shell makes of a hint line: its argv, `<name>` filled in.
+    /// What a POSIX shell makes of a hint line: its argv, `<new-name>` filled in.
     /// Unix only, by a runtime check (the hints use PowerShell quoting on
     /// Windows, and platform cfg blocks belong in platform/).
     fn sh_argv(line: &str) -> Vec<String> {
-        let line = line.replace("<name>", "NewName");
+        let line = line.replace("<new-name>", "NewName");
         let out = crate::platform::command("sh")
             .arg("-c")
             .arg(format!("set -- {line}; for a; do printf '%s\\0' \"$a\"; done"))
@@ -3147,14 +3152,14 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        for name in ["Abdul's iPad", "laptop", "Kabir Laptop", "it's \"x\"", "$HOME;rm"] {
+        for name in ["Alice's iPad", "laptop", "Robin Laptop", "it's \"x\"", "$HOME;rm"] {
             let hint = rename_hint(name);
             let argv = sh_argv(&hint);
             assert_eq!(argv, ["tunlion", "devices", "rename", name, "NewName"], "{hint}");
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {hint}");
         }
-        assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <name>");
-        assert!(!rename_hint("Abdul's iPad").contains("Abduls"));
+        assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <new-name>");
+        assert!(!rename_hint("Alice's iPad").contains("Alices"));
     }
 
     /// The quoting rule itself: a real `sh` reads every name back intact, as
@@ -3164,7 +3169,7 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        for name in ["Abdul's iPad", "it's", "two  spaces", "a\"b", "$HOME `x` \\ ;|&", "Zo\u{eb}'s", "''", "plain-name"] {
+        for name in ["Alice's iPad", "it's", "two  spaces", "a\"b", "$HOME `x` \\ ;|&", "Zo\u{eb}'s", "''", "plain-name"] {
             let argv = sh_argv(&format!("x {}", crate::refusal::word(name)));
             assert_eq!(argv, ["x", name], "{name}");
         }
@@ -3177,21 +3182,21 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        let n = "Abdul's iPad";
+        let n = "Alice's iPad";
         let w = crate::refusal::word(n);
         let lines = [
             crate::reset_hints::offline_hint(n, None),
-            crate::reset_hints::offline_hint(n, Some("Abdul's iPad 2")),
+            crate::reset_hints::offline_hint(n, Some("Alice's iPad 2")),
             crate::reset_hints::name_taken_note(n, None),
-            crate::enrollment::renamed_note("Abdul's Mac", "abdul-s-mac-2").unwrap_or_default(),
+            crate::enrollment::renamed_note("Alice's Mac", "alice-s-mac-2").unwrap_or_default(),
         ];
         for l in &lines {
-            assert!(!l.contains("forget Abdul's iPad -y"), "unquoted: {l}");
-            assert!(!l.contains("Abduls"), "apostrophe dropped: {l}");
+            assert!(!l.contains("forget Alice's iPad -y"), "unquoted: {l}");
+            assert!(!l.contains("Alices"), "apostrophe dropped: {l}");
         }
         assert!(lines[0].contains(&format!("tunlion devices forget {w} -y")), "{}", lines[0]);
         assert!(lines[0].contains(&format!("tunlion add {w}")), "{}", lines[0]);
-        assert!(lines[1].contains(&format!("tunlion devices rename {} {w}", crate::refusal::word("Abdul's iPad 2"))), "{}", lines[1]);
+        assert!(lines[1].contains(&format!("tunlion devices rename {} {w}", crate::refusal::word("Alice's iPad 2"))), "{}", lines[1]);
         assert!(lines[2].contains(&format!("tunlion devices forget {w} -y")), "{}", lines[2]);
         // Each backticked command reads back as the exact name.
         for l in &lines {
@@ -3199,7 +3204,7 @@ mod hint_quoting_tests {
                 if i % 2 == 1 && seg.starts_with("tunlion ") {
                     for cmd in seg.split(" && ") {
                         let argv = sh_argv(cmd);
-                        assert!(argv.iter().all(|a| !a.contains("Abduls")), "{cmd} -> {argv:?}");
+                        assert!(argv.iter().all(|a| !a.contains("Alices")), "{cmd} -> {argv:?}");
                     }
                 }
             }
@@ -3337,7 +3342,7 @@ mod enrol_flow_tests {
     const DEVICE_FP: &str = "BB:22";
 
     fn offer(k: &[u8], dev: &Dev, key: [u8; 32]) -> Value {
-        build_enrol_offer(k, DEVICE_FP, OWNER_FP, CAPS, 1, key, "pop-os", &|m| dev.sign(m)).unwrap()
+        build_enrol_offer(k, DEVICE_FP, OWNER_FP, CAPS, 1, key, "studio", &|m| dev.sign(m)).unwrap()
     }
 
     #[test]
@@ -3511,8 +3516,8 @@ mod enrol_flow_tests {
     #[test]
     fn the_code_screen_says_what_the_device_will_become() {
         let caps = default_device_ceiling();
-        let own = ui::strip_ansi(&code_screen_promise(Some("pop-os"), true, false, true, &caps));
-        assert!(own.contains("pop-os will be one of YOUR devices"), "{own}");
+        let own = ui::strip_ansi(&code_screen_promise(Some("studio"), true, false, true, &caps));
+        assert!(own.contains("studio will be one of YOUR devices"), "{own}");
         assert!(own.contains("send you files"), "{own}");
         assert!(!own.contains("shared folder"), "mount is not in the default: {own}");
         let person = code_screen_promise(None, false, true, true, &caps);
@@ -3528,8 +3533,8 @@ mod enrol_flow_tests {
 
     #[test]
     fn the_question_names_the_device_and_the_stakes() {
-        let (q, stakes, items) = own_device_question("pop-os");
-        assert_eq!(q, "Is pop-os one of your devices?");
+        let (q, stakes, items) = own_device_question("studio");
+        assert_eq!(q, "Is studio one of your devices?");
         assert!(stakes.contains("owner key"), "{stakes}");
         assert_eq!(items.len(), 2);
         assert!(items[0].starts_with("Yes"), "{items:?}");

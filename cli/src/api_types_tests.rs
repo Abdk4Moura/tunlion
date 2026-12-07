@@ -89,26 +89,26 @@ fn an_accept_grants_what_was_asked_else_one_hour_never_no_end() {
         assert_eq!(a(Some(w)), None, "{w}");
     }
     assert!(valid_length("365d") && !valid_length("366d") && !valid_length("90s"));
-    let ask = Ask::new("1m ago".into(), "shell".into(), 3, "dovm".into(), Some("3d".into()));
+    let ask = Ask::new("1m ago".into(), "shell".into(), 3, "dvps".into(), Some("3d".into()));
     assert_eq!(ask.accept.as_deref(), Some("3d"));
     pin(
-        &Ask::new("1m ago".into(), "mount".into(), 6, "dovm".into(), None),
-        r#"{"accept":"1h","ago":"1m ago","capability":"mount","id":6,"peer":"dovm"}"#,
+        &Ask::new("1m ago".into(), "mount".into(), 6, "dvps".into(), None),
+        r#"{"accept":"1h","ago":"1m ago","capability":"mount","id":6,"peer":"dvps"}"#,
     );
     // The owner picks: null, which a reader tells apart from an older CLI's
     // row that has no field at all.
     pin(
-        &Ask::new("1m ago".into(), "mount".into(), 6, "dovm".into(), Some("45d".into())),
-        r#"{"accept":null,"ago":"1m ago","capability":"mount","id":6,"peer":"dovm","wants":"45d"}"#,
+        &Ask::new("1m ago".into(), "mount".into(), 6, "dvps".into(), Some("45d".into())),
+        r#"{"accept":null,"ago":"1m ago","capability":"mount","id":6,"peer":"dvps","wants":"45d"}"#,
     );
-    let old: Ask = from_str(r#"{"ago":"1m ago","capability":"mount","id":6,"peer":"dovm"}"#).unwrap();
+    let old: Ask = from_str(r#"{"ago":"1m ago","capability":"mount","id":6,"peer":"dvps"}"#).unwrap();
     assert_eq!(old.accept, None);
 }
 
 #[test]
 fn an_end_names_its_capability_and_says_when_to_warn() {
-    let e = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: 10_000, name: "dovm".into() };
-    pin(&e, r#"{"cap":"shell","caps":["shell"],"ends":10000,"name":"dovm"}"#);
+    let e = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: 10_000, name: "dvps".into() };
+    pin(&e, r#"{"cap":"shell","caps":["shell"],"ends":10000,"name":"dvps"}"#);
     assert!(e.heads_up(10_000 - 600));
     assert!(e.heads_up(10_000 - HEADS_UP_SECS));
     assert!(!e.heads_up(10_000 - HEADS_UP_SECS - 1));

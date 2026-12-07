@@ -123,7 +123,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOrPeer,
             env: None,
             daemon: true,
-            help: "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dovm",
+            help: "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dvps",
         },
         Setting {
             key: "shell-program",
@@ -1053,7 +1053,7 @@ pub async fn run_set(
     }
     if reset || unset_key {
         let Some(k) = key else {
-            bail!("name the setting to reset: tunlion set <key> --unset   reset all: tunlion set --reset");
+            bail!("name the setting to reset: tunlion set <setting> --unset   reset all: tunlion set --reset");
         };
         if value.is_some() {
             bail!("--unset/--reset take a key, not a value: tunlion set {k} --unset");
@@ -1093,7 +1093,7 @@ pub async fn run_set(
             let peer = match peers {
                 [] => None,
                 [one] => Some(one.as_str()),
-                _ => bail!("read one device's value at a time: tunlion set {} --peer <device>", s.key),
+                _ => bail!("read one device's value at a time: tunlion set {} --peer {}", s.key, crate::refusal::word(&peers[0])),
             };
             if crate::set_menu::opens_menu(peer.is_none(), json_out, crate::set_menu::Terminal::now()) {
                 Box::pin(crate::set_menu::edit_one(s, dry_run)).await
@@ -1428,7 +1428,7 @@ fn readout(json_out: bool) -> Result<()> {
     println!();
     println!(
         "{}",
-        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <key>   change: tunlion set <key> <value> [--peer <peer>]   reset: tunlion set <key> --unset   reset all: tunlion set --reset")
+        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <setting>   change: tunlion set <setting> <value>   another device's: add --peer and its name   reset: tunlion set <setting> --unset   reset all: tunlion set --reset")
     );
     Ok(())
 }

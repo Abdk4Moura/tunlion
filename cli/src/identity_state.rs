@@ -38,8 +38,8 @@ pub(crate) fn persisted_principal_for_cert(
 
 /// Reject a peer name that is not in the device store, and say what IS.
 ///
-/// #241: `reach DGMFA` on a name that had never been paired reported
-/// "unreachable, gave up at the establishing phase (~0ms) — DGMFA may be
+/// #241: `reach LAPTOP` on a name that had never been paired reported
+/// "unreachable, gave up at the establishing phase (~0ms) — LAPTOP may be
 /// offline, or not running `tunlion up`". It described a lookup miss as a
 /// reachability outcome and sent the user to go and check a machine that was
 /// not in their store. The `~0ms` was the tell: it gave up instantly because
@@ -501,7 +501,7 @@ mod tests {
         // Lone control chars dropped; surrounding whitespace trimmed.
         assert_eq!(sanitize_device_name("  lap\u{7}top \n"), "laptop");
         // A clean name is unchanged.
-        assert_eq!(sanitize_device_name("agboola@pop-os"), "agboola@pop-os");
+        assert_eq!(sanitize_device_name("someone@studio"), "someone@studio");
     }
 
     #[test]

@@ -11,28 +11,28 @@ fn cred(c: &str) -> Signer {
 }
 
 fn engine_at(now: i64, objs: &[Object], local: &BTreeMap<String, Local>, world: &World) -> bool {
-    Engine::new(objs, local, world, now).decide("dovm", "pop", &Ask::Use(Verb::Files)).0
+    Engine::new(objs, local, world, now).decide("dvps", "pop", &Ask::Use(Verb::Files)).0
 }
 
 #[test]
 fn a_grant_is_dead_at_its_end_second() {
     let until = 1_000;
     let objs = vec![
-        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false, held_on: None },
-        Object::Mesh { until: FOREVER, signer: cred("pk1") },
-        Object::Enrol { device: "dovm".into(), until: FOREVER, signer: cred("pk1") },
-        Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("pk1") },
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
+        Object::Enrol { device: "dvps".into(), until: FOREVER, signer: cred("phrase") },
+        Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("phrase") },
         Object::Grant(Grant {
             intro: None,
             from: Grantee::Device("pop".into()),
             verb: GrantVerb::Use(Verb::Files),
-            target: Target::Device("dovm".into()),
+            target: Target::Device("dvps".into()),
             until,
-            signer: cred("pk1"),
+            signer: cred("phrase"),
         }),
     ];
     let local: BTreeMap<String, Local> =
-        ["dovm", "pop"].iter().map(|d| (d.to_string(), Local::default())).collect();
+        ["dvps", "pop"].iter().map(|d| (d.to_string(), Local::default())).collect();
     let world = World {
         own_mesh: "M".into(),
         device_groups: Default::default(),

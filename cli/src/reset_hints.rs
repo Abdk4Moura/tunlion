@@ -125,6 +125,8 @@ mod tests {
             (name_taken_note("p9-b", None), vec!["tunlion devices forget p9-b -y"]),
         ];
         for (text, want) in hints {
+            // Nothing to type in: no key, no placeholder for a device.
+            assert_eq!(crate::tests::hint_problems(&text), Vec::<String>::new(), "{text}");
             let got = hint_commands(&text);
             assert_eq!(got, want, "{text}");
             for cmd in got.iter().filter(|c| c.split_whitespace().count() > 2) {
