@@ -1077,6 +1077,9 @@ pub const KEY_USED_UP: &str = "this key was used up";
 /// Why a key-joined device's membership ended: it left, its key expired or
 /// was revoked, or its admission lapsed.
 pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its auth key ended";
+/// Why a key-joined device's membership ended: a member recorded its departure
+/// (it left, or it went unheard long enough for a member to record the leave).
+pub const KEY_LEFT: &str = "this device left the mesh";
 
 /// A device that is a member of this mesh through an auth key right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1200,9 +1203,21 @@ pub fn lapsed_key_joined_devices(
                     .is_some_and(|r| r.iter().any(|(d, _, ok)| *d == did && !ok)),
                 _ => false,
             });
+            // Say WHY it ended: a departure record is a different event from a
+            // membership that lapsed for another reason, and the departing
+            // device is told which.
+            let departed = store.of_kind(Kind::Left).any(|(_, s)| {
+                matches!(&s.object, Object::Left { device, .. } if device == dk)
+            });
             out.push((
                 *dk,
-                if surplus { KEY_USED_UP } else { KEY_MEMBERSHIP_ENDED },
+                if surplus {
+                    KEY_USED_UP
+                } else if departed {
+                    KEY_LEFT
+                } else {
+                    KEY_MEMBERSHIP_ENDED
+                },
             ));
         }
         out

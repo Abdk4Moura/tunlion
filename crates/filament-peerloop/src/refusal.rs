@@ -538,6 +538,7 @@ pub fn code_from_reason(reason: &str) -> Option<Code> {
     if r.starts_with(MEMBERSHIP_ENDED_REASON)
         || r == crate::authkey_access::KEY_MEMBERSHIP_ENDED
         || r == crate::authkey_access::KEY_USED_UP
+        || r == crate::authkey_access::KEY_LEFT
     {
         return Some(Code::MembershipEnded);
     }
