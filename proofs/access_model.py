@@ -124,12 +124,12 @@ VERBS = ("files", "folders", "shell")
 MUTANT = None
 
 # The cast. Mesh M: mac and phone are owner devices (holding okmac, okphone),
-# pop and dovm are servers, x1 a device the owner or a thief may enrol, ci1 a
+# pop and dvps are servers, x1 a device the owner or a thief may enrol, ci1 a
 # CI runner joining by auth key. Rank-2 credentials: pk1, pk2 (passkeys) and the
 # phrase. Outsiders: ana (may be paired), bob (in mesh L, which may be linked;
 # pop may also join L), eve (never introduced). solo: a one-shot device.
 
-OWN = ("mac", "pop", "dovm", "phone", "x1", "ci1")
+OWN = ("mac", "pop", "dvps", "phone", "x1", "ci1")
 OUTSIDE = ("ana", "bob", "eve")
 DEVICES = OWN + OUTSIDE + ("solo",)
 OWNER_DEVICES = ("mac", "phone")   # the honest owner devices (local defaults and ground truth only)
@@ -140,8 +140,8 @@ HELD_ON = {"okmac": "mac", "okphone": "phone", "okT": "eve", "okZ": "x1"}
 RANK = {"passkey": 2, "phrase": 2, "device": 1}
 RANK2_NAMES = ("pk1", "pk2", "phrase", "pkT")
 GROUP_KIND = {"laptops": "devices", "servers": "devices", "ci": "devices", "media": "services"}
-SERVICES = {"pop": {"jellyfin": 8096, "ssh": 22}, "dovm": {"web": 8080}, "mac": {"dev": 3000}}
-LISTENING = {"pop": {8096, 22, 9000}, "dovm": {8080, 5432}, "mac": {3000, 22}}
+SERVICES = {"pop": {"jellyfin": 8096, "ssh": 22}, "dvps": {"web": 8080}, "mac": {"dev": 3000}}
+LISTENING = {"pop": {8096, 22, 9000}, "dvps": {8080, 5432}, "mac": {3000, 22}}
 ADDR = {d: f"100.64.0.{i + 1}" for i, d in enumerate(DEVICES)}
 ADDR6 = {d: f"fd7a:115c:a1e0::{i + 1:x}" for i, d in enumerate(DEVICES)}
 OVERLAYS = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
@@ -149,7 +149,7 @@ OVERLAYS = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 # (v4, v6), loopback, a Docker bridge, its LAN address and a public address.
 IFACE_ADDRS = {
     "pop": ("100.64.0.2", "fd7a:115c:a1e0::2", "127.0.0.1", "::1", "172.17.0.1", "192.168.1.9", "203.0.113.7"),
-    "dovm": ("100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"),
+    "dvps": ("100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"),
 }
 LAN_NETS = {"pop": ("192.168.1.0/24", "172.17.0.0/16")}   # for subnet broadcasts
 NEVER_ROUTED = ("127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10", "224.0.0.0/4", "ff00::/8",
@@ -904,9 +904,9 @@ def genesis(passkeys=True):
         objs = [("genesis", "phrase", "phrase", None, "OWNER"), ("cred_add", "okmac", "device", "mac", "phrase"),
                 ("cred_add", "okphone", "device", "phone", "phrase"), ("mesh", FOREVER, "phrase")]
         g = "phrase"
-    objs += [("enrol", d, FOREVER, g) for d in ("mac", "pop", "dovm", "phone")]
+    objs += [("enrol", d, FOREVER, g) for d in ("mac", "pop", "dvps", "phone")]
     objs += [("tag", "mac", "laptops", g), ("tag", "pop", "servers", g),
-             ("tag", "dovm", "servers", g), ("svctag", "pop", "jellyfin", "media", g),
+             ("tag", "dvps", "servers", g), ("svctag", "pop", "jellyfin", "media", g),
              ("publish", "pop", "jellyfin", "pop"), ("publish", "pop", "ssh", "pop"),
              ("lmember", "bob", "L"),
              ("grant", ("all",), "files", ("all",), FOREVER, g)]
@@ -931,7 +931,7 @@ def random_action(rng, objs, now, thief, passkeys, drng=None):
                           ("mesh", "M"), ("all",), ("mesh", "L")))
         if verb == "connect":
             tgt = rng.choice((("svc", "pop", "jellyfin"), ("svc", "pop", "ssh"), ("svcgroup", "media"),
-                              ("svc", "dovm", "web"), ("svc", "mac", "dev"), ("dev", t)))
+                              ("svc", "dvps", "web"), ("svc", "mac", "dev"), ("dev", t)))
         else:
             tgt = rng.choice((("dev", t), ("group", "servers"), ("group", "laptops"), ("all",)))
         if verb == "route":
@@ -1011,7 +1011,7 @@ def random_action(rng, objs, now, thief, passkeys, drng=None):
     if r < 0.76:
         return ("obj", ("tag", rng.choice(OWN), rng.choice(("laptops", "servers", "ci")), rng.choice(creds)))
     if r < 0.79:
-        d = rng.choice(("pop", "dovm", "mac"))
+        d = rng.choice(("pop", "dvps", "mac"))
         return ("obj", ("publish", d, rng.choice(list(SERVICES[d])), rng.choice((d, d, rng.choice(OWN)))))
     if r < 0.83:
         return ("steal",)
@@ -1035,10 +1035,10 @@ def apply_local(local, d, key, verb, now):
 
 
 QUERIES = [(t, s, verb, None) for t in OWN + ("solo",) for s in DEVICES for verb in VERBS if t != s] + \
-          [(t, s, "route", dst) for t in ("pop", "dovm") for s in DEVICES if t != s for dst in ROUTE_DSTS[:4] + ("224.0.0.251", "fd7a:115c:a1e0::5")] + \
-          [(t, s, "connect", svc) for t in ("pop", "dovm", "mac") for s in DEVICES if t != s
+          [(t, s, "route", dst) for t in ("pop", "dvps") for s in DEVICES if t != s for dst in ROUTE_DSTS[:4] + ("224.0.0.251", "fd7a:115c:a1e0::5")] + \
+          [(t, s, "connect", svc) for t in ("pop", "dvps", "mac") for s in DEVICES if t != s
            for svc in ("jellyfin", "ssh", "web", "dev", 9000, 5432, 3000, 22)] + \
-          [(t, s, "connect", ("lo", port)) for t in ("pop", "dovm", "mac") for s in DEVICES if t != s
+          [(t, s, "connect", ("lo", port)) for t in ("pop", "dvps", "mac") for s in DEVICES if t != s
            for port in (8096, 22, 9000, 8080, 5432, 3000)]
 
 
@@ -1315,7 +1315,7 @@ def intro_cases(objs, verb):
     query). Only "named" allows."""
     p1 = ("pair", "pop", "ana", 4, None, "pop")              # ended at 4
     p2 = ("pair", "pop", "ana", 9, None, "pop")              # the same key, paired again
-    forged = ("pair", "pop", "ana", 9, None, "dovm")         # another device's pair, named as pop's
+    forged = ("pair", "pop", "ana", 9, None, "dvps")         # another device's pair, named as pop's
     old = intro_grant(verb, p1)
     q = ("pop", "ana", verb, "jellyfin" if verb == "connect" else None)
     live = ("pair", "pop", "ana", 8, None, "pop")            # a live pairing, paired again below
@@ -1386,8 +1386,8 @@ def fixed_cases():
         return "LIVE violated: a device's own pair and grant ended with the mesh"
     # an ephemeral enrolment ends when an owner-enrolled member records the departure
     key = ("authkey", "k9", ("ci",), None, FOREVER, True, "pub-k9", "pk1")
-    red = ("redeem", "k9", "ci1", 1, 1, "sig:pub-k9", "dovm")
-    e = Engine(objs + [key, red, ("left", "ci1", 3, "dovm")], local, 5)
+    red = ("redeem", "k9", "ci1", 1, 1, "sig:pub-k9", "dvps")
+    e = Engine(objs + [key, red, ("left", "ci1", 3, "dvps")], local, 5)
     if e.member_until("ci1") > 5:
         return "KEYJOIN violated: an ephemeral device stayed a member after it left"
     e = Engine(objs + [key, red], local, 5)
@@ -1395,14 +1395,14 @@ def fixed_cases():
         return "LIVE violated: an ephemeral device that has not left lost its enrolment"
     # the device that left records its own departure: under its own view it is
     # no longer in its key's groups, so a grant to the group reaches it no more
-    gci = ("grant", ("dev", "dovm"), "shell", ("group", "ci"), FOREVER, "pk1")
+    gci = ("grant", ("dev", "dvps"), "shell", ("group", "ci"), FOREVER, "pk1")
     gone = {d: dict(x) for d, x in local.items()}
     gone["ci1"] = dict(gone["ci1"], left=3)
     e = Engine(objs + [key, red, gci], gone, 5)
-    if e.member_until("ci1") > 5 or e.decide("ci1", "dovm", "shell")[0]:
+    if e.member_until("ci1") > 5 or e.decide("ci1", "dvps", "shell")[0]:
         return "KEYJOIN violated: a device that left still serves under its key membership"
     e = Engine(objs + [key, red, gci], local, 5)
-    if not e.decide("ci1", "dovm", "shell")[0]:
+    if not e.decide("ci1", "dvps", "shell")[0]:
         return "LIVE violated: a group grant does not reach a key-joined device that has not left"
     # the device's clock may be behind its recorder's: a departure it
     # recorded "before" its redemption still ends the membership
@@ -1417,35 +1417,35 @@ def fixed_cases():
     if err:
         return err
     # an allow by a passkey exception names the exception's end
-    o = objs + [("never", "pop", "shell", "pk1"), ("exception", "pop", "dovm", "shell", 8, "pk1")]
+    o = objs + [("never", "pop", "shell", "pk1"), ("exception", "pop", "dvps", "shell", 8, "pk1")]
     e = Engine(o, local, 5)
-    err = check_until(e, o, local, 5, ("pop", "dovm", "shell", None), e.decide("pop", "dovm", "shell"), True)
+    err = check_until(e, o, local, 5, ("pop", "dvps", "shell", None), e.decide("pop", "dvps", "shell"), True)
     if err:
         return err
     # a route grant for a /24 does not cover the /16 that holds it
-    e = Engine(objs + [("grant", ("dev", "dovm"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")], local, 5)
-    err = check_route_prefix(e, "pop", "dovm", "192.168.0.0/16")
+    e = Engine(objs + [("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")], local, 5)
+    err = check_route_prefix(e, "pop", "dvps", "192.168.0.0/16")
     if err:
         return err
-    if not e.route_prefix_allowed("pop", "dovm", "192.168.1.128/25"):
+    if not e.route_prefix_allowed("pop", "dvps", "192.168.1.128/25"):
         return "LIVE violated: a route grant for a /24 does not cover a /25 inside it"
     # the unspecified address is never routed, even under a default route
-    e = Engine(objs + [("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop")], local, 5)
-    if e.decide("pop", "dovm", "route", "0.0.0.0")[0] or not e.decide("pop", "dovm", "route", "8.8.8.8")[0]:
+    e = Engine(objs + [("grant", ("dev", "dvps"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop")], local, 5)
+    if e.decide("pop", "dvps", "route", "0.0.0.0")[0] or not e.decide("pop", "dvps", "route", "8.8.8.8")[0]:
         return "FILTER violated: a default route reaches the unspecified address, or nothing at all"
     # a grant whose own end passed: refused for want of a grant, and the
     # refusal names when it ended; revoked, it names nothing
-    lapsed = ("grant", ("dev", "dovm"), "folders", ("dev", "pop"), 3, "pop")
+    lapsed = ("grant", ("dev", "dvps"), "folders", ("dev", "pop"), 3, "pop")
     e = Engine(objs + [lapsed], local, 5)
-    if e.decide("pop", "dovm", "folders") != (False, "NO-GRANT") or e.ended_at("pop", "dovm", "folders") != 3:
-        return f"ENDED violated: a lapsed grant reads {e.decide('pop', 'dovm', 'folders')} ended {e.ended_at('pop', 'dovm', 'folders')}"
+    if e.decide("pop", "dvps", "folders") != (False, "NO-GRANT") or e.ended_at("pop", "dvps", "folders") != 3:
+        return f"ENDED violated: a lapsed grant reads {e.decide('pop', 'dvps', 'folders')} ended {e.ended_at('pop', 'dvps', 'folders')}"
     e = Engine(objs + [lapsed, ("revoke", lapsed, "pop")], local, 5)
-    if e.ended_at("pop", "dovm", "folders") is not None:
+    if e.ended_at("pop", "dvps", "folders") is not None:
         return "ENDED violated: a revoked grant reads as one that ended"
-    e = Engine(objs + [lapsed, ("freeze", "dovm", "pk1")], local, 5)
-    if e.decide("pop", "dovm", "folders") != (False, "FREEZE"):
+    e = Engine(objs + [lapsed, ("freeze", "dvps", "pk1")], local, 5)
+    if e.decide("pop", "dvps", "folders") != (False, "FREEZE"):
         return "FREEZE violated: a frozen subject is not refused as frozen"
-    if e.ended_at("pop", "dovm", "folders") is not None:
+    if e.ended_at("pop", "dvps", "folders") is not None:
         return "ENDED violated: a frozen subject reads as an ended grant"
     return None
 
@@ -1551,7 +1551,7 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                                                 "query": list(q), "allow": got[0], "reason": got[1],
                                                 "until": enc_until(e.grant_until(*q)),
                                                 "ended": e.ended_at(*q)})
-            for t in ("pop", "dovm"):
+            for t in ("pop", "dvps"):
                 for s in DEVICES:
                     if s == t:
                         continue
@@ -1601,7 +1601,7 @@ def thief_objects(g):
         ("grant", ("dev", "mac"), "files", ("dev", "pop"), FOREVER, "mac"),
         ("enrol", "x1", FOREVER, "okT"),
         ("freeze", "phone", "okT"),
-        ("remove", "dovm", "okT"),
+        ("remove", "dvps", "okT"),
         ("authkey", "kT", ("ci",), None, FOREVER, False, "pub-kT", "okmac"),
         ("redeem", "kT", "ci1", 1, 5, "sig:pub-kT", "mac"),
     ] + redeclarations(g)
@@ -1638,13 +1638,13 @@ def adversarial_check():
                     return n, "FREEZE violated: the thief lifted the owner's freeze of the Mac"
                 if not honest2 <= e.r2 or "pkT" in e.r2:
                     return n, "ESCALATE violated: the thief changed the passkeys or the phrase"
-                if e.cut & {"pop", "phone", "dovm"}:
+                if e.cut & {"pop", "phone", "dvps"}:
                     return n, "FREEZE violated: a key the thief holds or added froze or removed a device"
                 if e.cred_ok("okT") or e.cred_ok("okmac") or not e.cred_ok("okphone"):
                     return n, "FREEZE violated: a key the thief holds still signs, or the thief removed okphone"
                 if e.member_until("x1") > 10 or e.member_until("ci1") > 10:
                     return n, "FREEZE violated: an enrolment by the thief's keys counts"
-                if e.decide("pop", "mac", "files")[0] or e.decide("dovm", "x1", "shell")[0]:
+                if e.decide("pop", "mac", "files")[0] or e.decide("dvps", "x1", "shell")[0]:
                     return n, "FREEZE violated: the stolen device or its additions are still allowed"
                 if not e.owner_devices <= set(OWNER_DEVICES):
                     return n, f"OWNERDEV violated: {sorted(e.owner_devices - set(OWNER_DEVICES))} made an owner device"
@@ -1861,7 +1861,7 @@ def stolen_check():
 
 def batch_check():
     objs, local = genesis()
-    items = (("grant", ("all",), "folders", ("all",), FOREVER, "-"), ("freeze", "dovm", "-"))
+    items = (("grant", ("all",), "folders", ("all",), FOREVER, "-"), ("freeze", "dvps", "-"))
     cases = [
         (items, H(items), True),
         (items, H(items[:1]), False),
@@ -1870,7 +1870,7 @@ def batch_check():
     for its, digest, applies in cases:
         digest = digest or H(its)
         e = Engine(objs + [("batch", its, digest, "pk2")], local, 0)
-        frozen = "dovm" in e.frozen
+        frozen = "dvps" in e.frozen
         granted = e.decide("pop", "phone", "folders")[0]
         if frozen != applies or granted != applies:
             return "BATCH violated: a batch applied in part, or a forbidden batch applied"
@@ -1887,9 +1887,9 @@ def authkey_check():
     use counts settled by recorder time."""
     objs, local = genesis()
     key = ("authkey", "k1", ("ci",), 1, 10, False, "pub-k1", "pk1")
-    recs = [("redeem", "k1", "ci1", 7, 3, "sig:pub-k1", "dovm"),
+    recs = [("redeem", "k1", "ci1", 7, 3, "sig:pub-k1", "dvps"),
             ("redeem", "k1", "x1", 3, 2, "sig:pub-k1", "pop"),          # earlier: wins the one use
-            ("redeem", "k1", "x1", 4, 3, "forged", "dovm"),
+            ("redeem", "k1", "x1", 4, 3, "forged", "dvps"),
             ("redeem", "k1", "ci1", 5, 3, "sig:pub-k1", "ci1"),          # recorded by itself
             ("redeem", "k1", "ci1", 6, 11, "sig:pub-k1", "pop")]         # after expiry
     n = 0
@@ -1900,7 +1900,7 @@ def authkey_check():
                 o = objs + [key] + list(subset) + ([("freeze", "pop", "pk1")] if freeze_pop else [])
                 e = Engine(o, local, 5)
                 admitted = {d for d in ("ci1", "x1") if e.key_join(d)}
-                good = [r for r in subset if r[5] == "sig:pub-k1" and r[4] < 10 and r[-1] in ("pop", "dovm")
+                good = [r for r in subset if r[5] == "sig:pub-k1" and r[4] < 10 and r[-1] in ("pop", "dvps")
                         and not (freeze_pop and r[-1] == "pop")]
                 for d in admitted:
                     mine = [r for r in good if r[2] == d]
@@ -1918,7 +1918,7 @@ def authkey_check():
 
 REQ_TTL = {"shell": 1, "files": 3}
 RATE, PERIOD, REQ_CLOCK = 2, 3, 6
-TARGETS = frozenset({"pop", "dovm"})
+TARGETS = frozenset({"pop", "dvps"})
 
 
 def request_check(mutant=None):
@@ -2086,14 +2086,14 @@ def resolve(objs, name, mutant=None):
 
 def item_names_check(mutant=None):
     objs, local = genesis()
-    shell = ("grant", ("device", "mac"), "files", ("device", "dovm"), FOREVER)
+    shell = ("grant", ("device", "mac"), "files", ("device", "dvps"), FOREVER)
     frz = ("freeze", "phone")
     batch_pk2 = ("batch", (shell + ("pop",), ("tag", "x1", "ci", "pop")), None, "pk2")
     batch_pk2 = batch_pk2[:2] + (H(batch_pk2[1]),) + batch_pk2[3:]
     batch_r1 = ("batch", (frz + ("mac",),), None, "okmac")
     batch_r1 = batch_r1[:2] + (H(batch_r1[1]),) + batch_r1[3:]
     # the same grant body signed on its own by the target device, and queued by it
-    standalone = shell + ("dovm",)
+    standalone = shell + ("dvps",)
     held = objs + [batch_pk2, batch_r1, standalone]
     n = 0
     names = object_names(held, mutant)
@@ -2113,7 +2113,7 @@ def item_names_check(mutant=None):
         e1 = Engine(held + [("revoke", g, "pk2")], local, 0)
         if g not in e1.revoked:
             return n, "ITEMNAME violated: a revoke naming a batch item does not end it"
-    elif e0.decide("dovm", "mac", "files")[0]:
+    elif e0.decide("dvps", "mac", "files")[0]:
         return n, "ITEMNAME violated: a grant confirmed in a batch cannot be revoked"
     # an unfreeze naming the batch item lifts the rank-1 freeze it names
     f = resolve(held, obj_name(frz + ("okmac",)), mutant)
@@ -2133,7 +2133,7 @@ ITEMNAME_MUTANTS = [
 
 # --- the history view: what counts locally ----------------------------------------------
 # Before a device shows another device's history, it verifies it locally (section 6,
-# section 13 "pop-os's history shows 10:02-10:20"). The held entries are walked from the
+# section 13 "studio's history shows 10:02-10:20"). The held entries are walked from the
 # lowest sequence number by `prev`: a gap, a fork (two entries at one sequence number), an
 # entry that does not name its predecessor, or an entry off the walk is a rewrite. The
 # head this device held from an earlier exchange must lie on the walk, else it is a
@@ -2316,7 +2316,7 @@ def packet_filter(eng, me, peer, src, dst, sport, dport, conntrack, icmp=None, m
 FILTER_DSTS = ("100.64.0.2", "fd7a:115c:a1e0::2", "127.0.0.1", "::1", "172.17.0.1", "192.168.1.9",
                "203.0.113.7", "100.64.0.3", "fd7a:115c:a1e0::5", "192.168.1.5", "8.8.8.8", "2001:db8::1",
                "169.254.1.1", "224.0.0.251", "255.255.255.255", "192.168.1.255", "ff02::1", "fe80::1")
-FLOW = ("8.8.8.8", 443, "100.64.0.2", 50000)            # pop opened this through dovm (its exit node)
+FLOW = ("8.8.8.8", 443, "100.64.0.2", 50000)            # pop opened this through dvps (its exit node)
 
 
 def filter_cases():
@@ -2324,7 +2324,7 @@ def filter_cases():
     out = []
     for explicit in (False, True):
         for paired in (False, True):
-            for peer in ("phone", "dovm", "ana", "bob", "eve"):
+            for peer in ("phone", "dvps", "ana", "bob", "eve"):
                 srcs = (ADDR[peer], ADDR6[peer], ADDR["mac"], "8.8.8.8", "10.9.9.9", "192.168.1.5")
                 for src in srcs:
                     for dst in FILTER_DSTS:
@@ -2345,7 +2345,7 @@ def filter_state(explicit, paired):
     o.append(("grant", ("dev", "ana"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, p, "pop"))   # outsiders route nothing
     o.append(("grant", ("dev", "phone"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"))
     o.append(("grant", ("dev", "phone"), "route:::/0", ("dev", "pop"), FOREVER, "pop"))
-    o.append(("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop"))
+    o.append(("grant", ("dev", "dvps"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER, "pop"))
     loc = {d: dict(x) for d, x in local.items()}
     loc["pop"]["explicit_only"] = explicit
     loc["pop"]["last_heard"] = 30
@@ -2362,7 +2362,7 @@ def filter_check(mutant=None, collect=None):
 
 def _filter_check(mutant=None, collect=None):
     global MUTANT
-    conntrack = {("dovm",) + FLOW}
+    conntrack = {("dvps",) + FLOW}
     engines = {}
     n = 0
     for case in filter_cases():
@@ -2514,18 +2514,18 @@ def fixture_rows():
             local[d]["last_heard"] = 5
         if passkeys:
             for verb in VERBS:
-                row("exception", objs + [("exception", "pop", "dovm", verb, 9, "pk1")], local, 5,
-                    ("pop", "dovm", verb, None))
-                row("exception-on-never", objs + [("exception", "pop", "dovm", verb, 9, "pk2"),
-                                                  ("never", "pop", verb, "pk1")], local, 5, ("pop", "dovm", verb, None))
-                row("exception-ended", objs + [("exception", "pop", "dovm", verb, 4, "pk1")], local, 5,
-                    ("pop", "dovm", verb, None))
-                row("exception-by-device-key", objs + [("exception", "pop", "dovm", verb, 9, "okmac")], local, 5,
-                    ("pop", "dovm", verb, None))
+                row("exception", objs + [("exception", "pop", "dvps", verb, 9, "pk1")], local, 5,
+                    ("pop", "dvps", verb, None))
+                row("exception-on-never", objs + [("exception", "pop", "dvps", verb, 9, "pk2"),
+                                                  ("never", "pop", verb, "pk1")], local, 5, ("pop", "dvps", verb, None))
+                row("exception-ended", objs + [("exception", "pop", "dvps", verb, 4, "pk1")], local, 5,
+                    ("pop", "dvps", verb, None))
+                row("exception-by-device-key", objs + [("exception", "pop", "dvps", verb, 9, "okmac")], local, 5,
+                    ("pop", "dvps", verb, None))
             row("owner-shell-exception", objs + [("exception", "mac", "pop", "shell", 9, "pk1")], local, 5,
                 ("mac", "pop", "shell", None))
-            row("rank2-freeze-never-lapses", objs + [("freeze", "dovm", "pk2"), ("cred_rm", "pk2", "pk1")], local, 5,
-                ("pop", "dovm", "files", None))
+            row("rank2-freeze-never-lapses", objs + [("freeze", "dvps", "pk2"), ("cred_rm", "pk2", "pk1")], local, 5,
+                ("pop", "dvps", "files", None))
         row("rank1-cannot-remove", objs + [("cred_rm", "okphone", "okmac"), ("enrol", "x1", FOREVER, "okphone")],
             local, 5, ("pop", "x1", "files", None))
         row("rank1-cut-key-void", objs + [("freeze", "mac", g), ("enrol", "x1", FOREVER, "okmac")], local, 5,
@@ -2542,43 +2542,43 @@ def fixture_rows():
         row("until-cascade", objs + [("enrol", "x1", 9, g),
                                      ("grant", ("dev", "x1"), "files", ("dev", "pop"), FOREVER, "pop")],
             local, 5, ("pop", "x1", "files", None))
-        row("until-grant", objs + [("grant", ("dev", "dovm"), "folders", ("dev", "pop"), 7, "pop")],
-            local, 5, ("pop", "dovm", "folders", None))
-        lapsed = ("grant", ("dev", "dovm"), "folders", ("dev", "pop"), 3, "pop")
-        row("ended-grant", objs + [lapsed], local, 5, ("pop", "dovm", "folders", None))
-        row("ended-revoked", objs + [lapsed, ("revoke", lapsed, "pop")], local, 5, ("pop", "dovm", "folders", None))
+        row("until-grant", objs + [("grant", ("dev", "dvps"), "folders", ("dev", "pop"), 7, "pop")],
+            local, 5, ("pop", "dvps", "folders", None))
+        lapsed = ("grant", ("dev", "dvps"), "folders", ("dev", "pop"), 3, "pop")
+        row("ended-grant", objs + [lapsed], local, 5, ("pop", "dvps", "folders", None))
+        row("ended-revoked", objs + [lapsed, ("revoke", lapsed, "pop")], local, 5, ("pop", "dvps", "folders", None))
         for dst in ("0.0.0.0", "8.8.8.8"):
-            row("route-unspecified-v4", objs + [("grant", ("dev", "dovm"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER,
-                                                 "pop")], local, 5, ("pop", "dovm", "route", dst))
+            row("route-unspecified-v4", objs + [("grant", ("dev", "dvps"), "route:0.0.0.0/0", ("dev", "pop"), FOREVER,
+                                                 "pop")], local, 5, ("pop", "dvps", "route", dst))
         for dst in ("::", "2001:db8::1"):
-            row("route-unspecified-v6", objs + [("grant", ("dev", "dovm"), "route:::/0", ("dev", "pop"), FOREVER,
-                                                 "pop")], local, 5, ("pop", "dovm", "route", dst))
-        # Rule 6 excludes localhost: a listener bound only to dovm's loopback
+            row("route-unspecified-v6", objs + [("grant", ("dev", "dvps"), "route:::/0", ("dev", "pop"), FOREVER,
+                                                 "pop")], local, 5, ("pop", "dvps", "route", dst))
+        # Rule 6 excludes localhost: a listener bound only to dvps's loopback
         # is not reached by the LAN rule; a published service on that port is
         # reached by grant only. The same port on all interfaces is LAN.
-        pub = ("publish", "dovm", "web", "dovm")
-        cgrant = ("grant", ("dev", "mac"), "connect", ("svc", "dovm", "web"), FOREVER, "dovm")
-        row("lan-all-interfaces", objs, local, 5, ("dovm", "mac", "connect", 5432), expect=(True, "LAN"))
-        row("loopback-unshared", objs, local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
-        row("loopback-shared-no-grant", objs + [pub], local, 5, ("dovm", "mac", "connect", ("lo", 8080)))
-        row("loopback-shared-granted", objs + [pub, cgrant], local, 5, ("dovm", "mac", "connect", ("lo", 8080)), expect=(True, "GRANT"))
-        cgrant_dev = ("grant", ("dev", "mac"), "connect", ("dev", "dovm"), FOREVER, "dovm")
-        row("loopback-connect-grant-unpublished", objs + [cgrant_dev], local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
-        sgrant = ("grant", ("dev", "mac"), "shell", ("dev", "dovm"), 8, "dovm")
-        row("loopback-by-shell", objs + [sgrant], local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(True, "GRANT"))
-        row("loopback-shell-frozen", objs + [sgrant, ("freeze", "mac", g)], local, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "FREEZE"))
-        # dovm's own never switch is local state (a device-signed never counts
+        pub = ("publish", "dvps", "web", "dvps")
+        cgrant = ("grant", ("dev", "mac"), "connect", ("svc", "dvps", "web"), FOREVER, "dvps")
+        row("lan-all-interfaces", objs, local, 5, ("dvps", "mac", "connect", 5432), expect=(True, "LAN"))
+        row("loopback-unshared", objs, local, 5, ("dvps", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
+        row("loopback-shared-no-grant", objs + [pub], local, 5, ("dvps", "mac", "connect", ("lo", 8080)))
+        row("loopback-shared-granted", objs + [pub, cgrant], local, 5, ("dvps", "mac", "connect", ("lo", 8080)), expect=(True, "GRANT"))
+        cgrant_dev = ("grant", ("dev", "mac"), "connect", ("dev", "dvps"), FOREVER, "dvps")
+        row("loopback-connect-grant-unpublished", objs + [cgrant_dev], local, 5, ("dvps", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
+        sgrant = ("grant", ("dev", "mac"), "shell", ("dev", "dvps"), 8, "dvps")
+        row("loopback-by-shell", objs + [sgrant], local, 5, ("dvps", "mac", "connect", ("lo", 5432)), expect=(True, "GRANT"))
+        row("loopback-shell-frozen", objs + [sgrant, ("freeze", "mac", g)], local, 5, ("dvps", "mac", "connect", ("lo", 5432)), expect=(False, "FREEZE"))
+        # dvps's own never switch is local state (a device-signed never counts
         # for nothing): it shuts shell, so the shell grant opens no loopback.
         never_shell = {d: dict(x, never=set(x["never"])) for d, x in local.items()}
-        never_shell["dovm"]["never"] = {"shell"}
-        row("loopback-shell-never", objs + [sgrant], never_shell, 5, ("dovm", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
+        never_shell["dvps"]["never"] = {"shell"}
+        row("loopback-shell-never", objs + [sgrant], never_shell, 5, ("dvps", "mac", "connect", ("lo", 5432)), expect=(False, "EXPOSE"))
         if passkeys:
             row("loopback-by-exception", objs + [("never", "pop", "shell", "pk1"),
-                                                 ("exception", "pop", "dovm", "shell", 8, "pk1")],
-                local, 5, ("pop", "dovm", "connect", ("lo", 9000)))
+                                                 ("exception", "pop", "dvps", "shell", 8, "pk1")],
+                local, 5, ("pop", "dvps", "connect", ("lo", 9000)))
             row("until-exception", objs + [("never", "pop", "shell", "pk1"),
-                                           ("exception", "pop", "dovm", "shell", 8, "pk1")],
-                local, 5, ("pop", "dovm", "shell", None))
+                                           ("exception", "pop", "dvps", "shell", 8, "pk1")],
+                local, 5, ("pop", "dvps", "shell", None))
         # KEYDECL: an owner key re-declaring itself, a key only foreign signers
         # declared, its own declaration, two of its own that disagree, a
         # re-kind by the highest authority; OWNERDEV: a foreign re-declaration's
@@ -2617,24 +2617,24 @@ def fixture_rows():
                 expect=(True, "GRANT"))
         row("keydecl-rekind-foreign", objs + [("cred_add", g, "device", "mac", "okmac"), ("enrol", "x1", FOREVER, g)],
             local, 5, q, expect=(True, "GRANT"))
-        shell_pop = ("grant", ("dev", "dovm"), "shell", ("dev", "pop"), FOREVER, "pop")
+        shell_pop = ("grant", ("dev", "dvps"), "shell", ("dev", "pop"), FOREVER, "pop")
         row("ownerdev-foreign-redeclare", objs + [("cred_add", "okphone", "device", "pop", "okmac"), shell_pop],
-            local, 5, ("pop", "dovm", "shell", None), expect=(True, "GRANT"))
-        shell_x1 = ("grant", ("dev", "dovm"), "shell", ("dev", "x1"), FOREVER, "x1")
+            local, 5, ("pop", "dvps", "shell", None), expect=(True, "GRANT"))
+        shell_x1 = ("grant", ("dev", "dvps"), "shell", ("dev", "x1"), FOREVER, "x1")
         row("ownerdev-self-declared", objs + [add, own, ("enrol", "x1", FOREVER, g), shell_x1],
-            local, 5, ("x1", "dovm", "shell", None), expect=(False, "OWNERSHELL"))
+            local, 5, ("x1", "dvps", "shell", None), expect=(False, "OWNERSHELL"))
         row("ownerdev-foreign-only", objs + [add, ("enrol", "x1", FOREVER, g), shell_x1],
-            local, 5, ("x1", "dovm", "shell", None), expect=(True, "GRANT"))
+            local, 5, ("x1", "dvps", "shell", None), expect=(True, "GRANT"))
         # an ephemeral key-joined device under its own view, before and after
         # it recorded its own departure (and one from before it joined)
         key = ("authkey", "k9", ("ci",), None, FOREVER, True, "pub-k9", g)
-        red = ("redeem", "k9", "ci1", 1, 1, "sig:pub-k9", "dovm")
-        gci = ("grant", ("dev", "dovm"), "shell", ("group", "ci"), FOREVER, g)
+        red = ("redeem", "k9", "ci1", 1, 1, "sig:pub-k9", "dvps")
+        gci = ("grant", ("dev", "dvps"), "shell", ("group", "ci"), FOREVER, g)
         for tag, left in (("key-joined-here", None), ("key-joined-left", 3), ("key-joined-left-before", 0)):
             loc = {d: dict(x) for d, x in local.items()}
             if left is not None:
                 loc["ci1"] = dict(loc["ci1"], left=left)
-            row(tag, objs + [key, red, gci], loc, 5, ("ci1", "dovm", "shell", None))
+            row(tag, objs + [key, red, gci], loc, 5, ("ci1", "dvps", "shell", None))
     return rows
 
 
@@ -2643,10 +2643,10 @@ def fixture_prefix_rows():
     objs, local = genesis()
     for d in local:
         local[d]["last_heard"] = 5
-    o = objs + [("grant", ("dev", "dovm"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")]
+    o = objs + [("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop")]
     e = Engine(o, local, 5)
     return [{"fixture": "route-prefix", "now": 5, "objects": enc(o), "local": enc_local(local),
-             "via": "pop", "subject": "dovm", "prefix": p, "allowed": e.route_prefix_allowed("pop", "dovm", p)}
+             "via": "pop", "subject": "dvps", "prefix": p, "allowed": e.route_prefix_allowed("pop", "dvps", p)}
             for p in ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0")]
 
 
@@ -2660,7 +2660,7 @@ def filter_vectors_text():
         for paired in (False, True):
             o, loc = filter_state(explicit, paired)
             states[f"{int(explicit)}{int(paired)}"] = {"objects": enc(o), "local": enc_local(loc), "now": 30}
-    head = json.dumps({"conntrack": [["dovm"] + list(FLOW)], "fields": [
+    head = json.dumps({"conntrack": [["dvps"] + list(FLOW)], "fields": [
         "explicit_only", "paired", "peer", "src", "dst", "sport", "dport", "icmp_embedded"],
         "me": "pop", "relayed": sorted(RELAYED["pop"]), "states": states})
     return '"filter_setup": %s,\n"filter": [\n%s\n]}\n' % (head, fbody)

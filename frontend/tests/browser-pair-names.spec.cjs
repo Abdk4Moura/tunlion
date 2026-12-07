@@ -1,14 +1,14 @@
 // Browser <-> browser pairing with human names, against the REAL built app and
 // the real Flask relay. Two Chromium contexts (two devices):
 //
-//   A = "Abdul's iPad"   creates a code
-//   B = "Kabir Laptop"   enters it with "Remember a device"
+//   A = "Alice's iPad"   creates a code
+//   B = "Robin Laptop"   enters it with "Remember a device"
 //
 // Both choose Remember. The gate then watches each side's Devices row for the
 // other device and the live peer tile for 40 s, and FAILS if the remembered
 // device is ever not online, or the tile disappears, after it first came up.
 // Then: a local petname rename on A ("iPad"), and a self rename on B
-// ("Kabir's Laptop"); each must keep the link online.
+// ("Robin's Laptop"); each must keep the link online.
 //
 //   node frontend/tests/browser-pair-names.spec.cjs   (dist built same-origin)
 
@@ -104,10 +104,10 @@ async function gotoTab(page, tab) {
   }
 
   const browser = await chromium.launch({ headless: true });
-  const A = await device(browser, 'A', "Abdul's iPad");
+  const A = await device(browser, 'A', "Alice's iPad");
   // BPN_SAME_ROOM=1 keeps both in the one auto room (same network), the
   // common home case; otherwise B starts in a room of its own.
-  const B = await device(browser, 'B', 'Kabir Laptop', process.env.BPN_SAME_ROOM === '1' ? '/' : '/rooms/bpn-' + Date.now());
+  const B = await device(browser, 'B', 'Robin Laptop', process.env.BPN_SAME_ROOM === '1' ? '/' : '/rooms/bpn-' + Date.now());
 
   // A creates a code; B enters it in remember mode.
   await A.page.getByTestId('create-code').click();
@@ -226,10 +226,10 @@ async function gotoTab(page, tab) {
     await B.page.keyboard.press('Escape');
     note('B known after rename: ' + JSON.stringify((await snapshot(B.page)).known));
   });
-  await phase('A: rename itself to "Abdul iPad Pro"', async () => {
+  await phase('A: rename itself to "Alice iPad Pro"', async () => {
     await gotoTab(A.page, 'Home');
     const inp = A.page.getByTestId('device-name-input');
-    await inp.fill('Abdul iPad Pro');
+    await inp.fill('Alice iPad Pro');
     await inp.press('Enter');
     await gotoTab(A.page, 'Devices');
   });

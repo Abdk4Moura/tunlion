@@ -899,8 +899,8 @@ pub(crate) enum Cmd {
     ///
     ///   tunlion grant laptop shell                    on this device
     ///   tunlion grant group:laptops shell --on group:servers
-    ///   tunlion grant phone route:192.168.1.0/24 --on pop-os
-    ///   tunlion grant mesh:<id> connect --on pop-os/jellyfin --until 2026-12-31
+    ///   tunlion grant phone route:192.168.1.0/24 --on studio
+    ///   tunlion grant mesh:<id> connect --on studio/jellyfin --until 2026-12-31
     Grant {
         /// Who: a device, group:<name>, everyone, or mesh:<id>
         #[arg(value_name = "FROM")]
@@ -1568,8 +1568,8 @@ mod tests {
 
     /// Every `tunlion ...` line in README.md's fenced blocks is a command this
     /// build accepts, and does what its comment says where that is checkable.
-    /// The README had `tunlion forward 5432 dovm:5432` (does not parse),
-    /// `tunlion mount dovm:~/data ./data` (parses, mounts the wrong thing) and
+    /// The README had `tunlion forward 5432 dvps:5432` (does not parse),
+    /// `tunlion mount dvps:~/data ./data` (parses, mounts the wrong thing) and
     /// `tunlion up  # receive in the background` (runs attached).
     #[test]
     fn readme_commands_parse_and_mean_what_they_say() {
@@ -1646,7 +1646,7 @@ mod tests {
                 "key" => vec!["key", "revoke", "0011223344556677"],
                 "grant" => vec!["grant", "laptop", "shell"],
                 "revoke" => vec!["revoke", "abcdef12"],
-                "never" => vec!["never", "pop-os", "shell"],
+                "never" => vec!["never", "studio", "shell"],
                 "freeze" | "unfreeze" | "remove" | "enrol" => vec![name, "laptop"],
                 other => vec![other],
             }

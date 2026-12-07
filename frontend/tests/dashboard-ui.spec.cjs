@@ -67,7 +67,7 @@ function seed() {
       { name: 'web-vps', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['shell', 'transfer'] },
       { name: 'jane-phone', state: 'active', online: false, status: 'offline', lastSeen: NOW - 3600, caps: ['transfer'] },
       { name: 'old-phone', state: 'revoked', online: false, status: 'offline', lastSeen: NOW - 40 * 86400, caps: [] },
-      { name: 'pop-os', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'] },
+      { name: 'studio', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'] },
       { name: 'nas', state: 'active', online: false, status: 'offline', lastSeen: NOW - 7200, caps: ['transfer'] },
       { name: 'sib', tier: 'MESH', state: 'active', online: null, status: null, lastSeen: 0, caps: [] },
       { name: 'ci-1', state: 'active', ephemeral: true, online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'], accessUntil: NOW + 3600 },
@@ -84,7 +84,7 @@ function seed() {
       { name: 'jane-phone', tier: 'EXTERNAL', caveats: [], caps: [
         { action: 'transfer', resource: 'self', source: 'enrolment ceiling', valid_until: NOW + 2 * 86400, effective: true }] },
       { name: 'old-phone', tier: 'EXTERNAL', caveats: [], caps: [] },
-      { name: 'pop-os', tier: 'NEEDS REVIEW', caveats: ['uncertified: pairing permissions only, not yet one of your devices. If it is yours: `tunlion add pop-os` on your owner device, then `tunlion join <code>` on pop-os'], caps: [
+      { name: 'studio', tier: 'NEEDS REVIEW', caveats: ['uncertified: pairing permissions only, not yet one of your devices. If it is yours: `tunlion add studio` on your owner device, then `tunlion join <code>` on studio'], caps: [
         { action: 'transfer', resource: 'self', source: 'pairing', valid_until: null, effective: null }] },
     ],
     invitations: [
@@ -102,7 +102,7 @@ function seed() {
       { id: 10, peer: 'ci-1', capability: 'mount', ago: '1m ago', wants: '7d', accept: '7d' },
       // Longer than 30 days: the CLI leaves the length to the owner (null);
       // the asked 45 days is on offer, never the default.
-      { id: 11, peer: 'pop-os', capability: 'mount', ago: '1m ago', wants: '45d', accept: null },
+      { id: 11, peer: 'studio', capability: 'mount', ago: '1m ago', wants: '45d', accept: null },
     ],
     history: ['2026-10-14 07:13:37 web-vps opened a shell', '2026-10-14 08:15:02 received notes.txt from jane-phone'],
   };
@@ -226,8 +226,8 @@ function startServer() {
   if (!(await card('nas').getByTestId('ask-ends').innerText()).includes(`Ends ${utc(NOW + 3 * 86400)}`)) fail('an asked 3 days does not name its end');
   await card('nas').getByRole('radio', { name: '7 days' }).click();
   if (!(await card('nas').getByTestId('ask-ends').innerText()).includes(`Ends ${utc(NOW + 7 * 86400)}`)) fail('picking 7 days does not move the end shown');
-  if ((await card('pop-os').getByRole('radio', { checked: true }).innerText()) !== '1 hour') fail('an ask past 30 days is not left at 1 hour');
-  if ((await card('pop-os').getByRole('radio').first().innerText()) !== '45 days (asked)') fail('an ask past 30 days is not offered as an explicit pick');
+  if ((await card('studio').getByRole('radio', { checked: true }).innerText()) !== '1 hour') fail('an ask past 30 days is not left at 1 hour');
+  if ((await card('studio').getByRole('radio').first().innerText()) !== '45 days (asked)') fail('an ask past 30 days is not offered as an explicit pick');
   const ci = card('ci-1').getByTestId('ask-ends');
   if ((await ci.getAttribute('data-clamped')) !== 'true' || !/when ci-1's access here ends/.test(await ci.innerText()) || !(await ci.innerText()).includes(utc(NOW + 3600))) fail(`a 7 day Accept clamped by an earlier end does not say so: ${await ci.innerText()}`);
   await card('jane-phone').getByRole('radio', { name: 'Today' }).click();
@@ -331,9 +331,9 @@ function startServer() {
   if (!risks.length || risks[0] !== 'high') fail(`exposure order ${risks}`);
   ok(`exposure lists high first (${risks.join(',')})`);
   // 10. the uncertified pairing, in the CLI's words, with its one-line fix.
-  const review = p.locator('[data-testid=exposure-item]', { hasText: 'pop-os is paired, not yet one of your devices' });
+  const review = p.locator('[data-testid=exposure-item]', { hasText: 'studio is paired, not yet one of your devices' });
   if (!(await review.count())) fail('the uncertified pairing is not named "paired, not yet one of your devices"');
-  if (!(await review.getByText(/tunlion add pop-os/).count())) fail('the review item does not carry the one-line fix');
+  if (!(await review.getByText(/tunlion add studio/).count())) fail('the review item does not carry the one-line fix');
   if ((await p.evaluate(() => document.body.innerText)).includes('trusted without a certified identity')) fail('the old jargon title is still shown');
   ok('an uncertified pairing reads "paired, not yet one of your devices" with the fix');
   await shot('exposure'); await noEmDash('exposure');
@@ -341,9 +341,9 @@ function startServer() {
   // 10b. on a device with no identity (the CLI reports its pairing as EXTERNAL there), nothing is flagged for review.
   const saved = state.data;
   state.data = JSON.parse(JSON.stringify(saved));
-  state.data.me = { name: 'pop-os', owner: false, identity: false };
-  state.data.devices = [{ name: 'dovm', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'] }];
-  state.data.perms = [{ name: 'dovm', tier: 'EXTERNAL', caveats: [], caps: [{ action: 'transfer', resource: 'self', source: 'pairing', valid_until: null, effective: null }] }];
+  state.data.me = { name: 'studio', owner: false, identity: false };
+  state.data.devices = [{ name: 'dvps', state: 'active', online: true, status: 'online', lastSeen: NOW - 5, caps: ['transfer'] }];
+  state.data.perms = [{ name: 'dvps', tier: 'EXTERNAL', caveats: [], caps: [{ action: 'transfer', resource: 'self', source: 'pairing', valid_until: null, effective: null }] }];
   state.data.requests = [];
   await p.reload();
   await p.locator('nav[aria-label=Dashboard]').getByRole('button', { name: /^Exposure/ }).click();

@@ -110,7 +110,7 @@ message (`dg_relay`, which older peers discard silently).
 ## What the two-machine experiment changed (2026-09-01)
 
 The design above was complete and every unit test passed while the feature did
-not work at all. Running it between two real machines (do-vm and a KVM VPS,
+not work at all. Running it between two real machines (dvps and a KVM VPS,
 `experiments/subnet-route-e2e.sh`) found six defects, five of which no unit test
 could have caught because each lived in the seam between two components that
 were individually correct.

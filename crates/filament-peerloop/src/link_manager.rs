@@ -127,10 +127,10 @@ pub fn eligible(l: &LinkObs<'_>, peer: &str) -> bool {
 ///
 /// A link that proved the right identity can still end at a command process
 /// of that device rather than at its daemon: on 2026-11-29 a `tunlion shell
-/// dovm` running on pop-os held three direct links to dovm, all proven as
-/// 'pop-os', while pop-os's daemon held a WebRTC one. dovm's warm `send` to
-/// pop-os was placed on a shell client's link (direct beats relay), the
-/// client never answered the offer, and the send failed after 60 s; dovm's
+/// dvps` running on studio held three direct links to dvps, all proven as
+/// 'studio', while studio's daemon held a WebRTC one. dvps's warm `send` to
+/// studio was placed on a shell client's link (direct beats relay), the
+/// client never answered the offer, and the send failed after 60 s; dvps's
 /// warm `exec` was placed there too, missed its preflight pong, and dropped
 /// the link as a zombie, cutting the user's shell. A link whose peer never
 /// said it is a daemon is not a place for a request; a cold dial reaches the
@@ -329,7 +329,7 @@ pub enum WarmDecision {
 /// (#246: a build mid-establish, or a `shell`/`forward` command process of
 /// the device on a link of its own) does not stand for the device: on
 /// 2026-12-01 a never-answering sid's ladder and a FleetSibling CLI link
-/// each kept dovm from dialling the Mac's daemon (#892). Such a link is still
+/// each kept dvps from dialling the Mac's daemon (#892). Such a link is still
 /// never re-dialled or torn down from here; its sid is just not a candidate.
 ///
 /// Otherwise dial one of the sids actually present for the device that has
@@ -704,30 +704,30 @@ mod tests {
         // `tunlion shell` it runs holds a younger DIRECT one, both proven as
         // the same device. The request goes to the daemon's link, in either
         // order, though direct and age would both have picked the client.
-        let mut daemon = obs("daemon", Some("pop-os"));
+        let mut daemon = obs("daemon", Some("studio"));
         daemon.age_ms = Some(140_000);
-        let mut shell = obs("shell", Some("pop-os"));
+        let mut shell = obs("shell", Some("studio"));
         shell.direct = true;
         shell.age_ms = Some(18_000);
         shell.peer_daemon = false;
         for links in [[daemon.clone(), shell.clone()], [shell.clone(), daemon.clone()]] {
             assert_eq!(
-                place(Work::Interactive, "pop-os", &links),
+                place(Work::Interactive, "studio", &links),
                 Placement::Reuse { pid: "daemon".into() }
             );
         }
         // An older client link does not win on age either.
         shell.age_ms = Some(900_000);
         assert_eq!(
-            place(Work::Interactive, "pop-os", &[shell.clone(), daemon]),
+            place(Work::Interactive, "studio", &[shell.clone(), daemon]),
             Placement::Reuse { pid: "daemon".into() }
         );
         // With only the client's link, the request dials the daemon cold.
         for w in [Work::Interactive, Work::Bulk { bytes: 23 << 20 }, Work::Mesh] {
-            assert_eq!(place(w, "pop-os", &[shell.clone()]), Placement::Establish);
+            assert_eq!(place(w, "studio", &[shell.clone()]), Placement::Establish);
         }
         // The client's link still reaches the device (dedup), it just serves nothing.
-        assert!(eligible(&shell, "pop-os") && !serves_requests(&shell, "pop-os"));
+        assert!(eligible(&shell, "studio") && !serves_requests(&shell, "studio"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A deterministic flaky-link TCP proxy — the local stand-in for the unstable
-Colab->do-vm WAN path that breaks the GPU job-runner.
+Colab->dvps WAN path that breaks the GPU job-runner.
 
 It sits between the tunlion CLI clients and the LOCAL signaling backend and,
 on command, severs every proxied connection (and refuses new ones) for a window,

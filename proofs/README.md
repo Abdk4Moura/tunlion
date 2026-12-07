@@ -297,7 +297,7 @@ Thief    N=3 cuts=1 atomic -> 75313  N=3 cuts=2 atomic -> 164842
 ```
 
 0 safety violations, 0 trap states. Tiers 0 to 2 and the mutants: about 8 s
-and 130 MB. Tier 3: about 12 s and 840 MB (run by CI, too large for do-vm).
+and 130 MB. Tier 3: about 12 s and 840 MB (run by CI, too large for dvps).
 
 `--full` (nightly job `fleet-automesh-full`), measured on a 16 GB lease:
 

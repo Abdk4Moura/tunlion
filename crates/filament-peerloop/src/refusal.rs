@@ -684,7 +684,7 @@ mod tests {
 
     #[test]
     fn a_request_rides_the_close_frame_and_reads_back() {
-        let mut r = Refusal::new(Code::ShellOff, Some("dovm".into()));
+        let mut r = Refusal::new(Code::ShellOff, Some("dvps".into()));
         assert!(r.close_frame(7).get("request").is_none(), "no ask, no request field");
         r.request = Some(crate::consent::AskState { id: 4, status: "pending".into() });
         let f = r.close_frame(7);
@@ -739,7 +739,7 @@ mod owner_grant_ended_tests {
     fn a_verdict_maps_to_the_code_its_remedy_needs() {
         use crate::access_gate::Verdict;
         use tunlion_access::Reason;
-        let r = |reason| Refusal::from_verdict(Verdict::refused(reason), "shell", Some("dovm".into()));
+        let r = |reason| Refusal::from_verdict(Verdict::refused(reason), "shell", Some("dvps".into()));
         assert_eq!(r(Reason::Freeze).code, Code::CertRevoked);
         // An ended membership, enrolment or introduction is its own cause,
         // never an invitation's end (whose remedy resets the asking device).
@@ -761,7 +761,7 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::OwnerShell).code, Code::Revoked);
         let none = r(Reason::NoGrant);
         assert_eq!(none.code, Code::NotGranted);
-        assert!(none.reason.starts_with("shell not granted to 'dovm' here"), "{}", none.reason);
+        assert!(none.reason.starts_with("shell not granted to 'dvps' here"), "{}", none.reason);
         assert_eq!(code_from_reason(&none.reason), Some(Code::NotGranted));
     }
 }

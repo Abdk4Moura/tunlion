@@ -139,7 +139,7 @@ When the commit under test has `scripts/ci_impact.py` (Project 1, #817), the cra
 ## The warm pool (scripts/warm-pool/)
 
 ```
- owner box (dovm): pool.py  -- coordinator only, never runs cargo
+ owner box (dvps): pool.py  -- coordinator only, never runs cargo
    |  git ls-remote every 1.5 s      -> new branch heads become jobs
    |  gh workflow run ci-dogfood.yml -> leases (worker mode, TUNLION_CI_AUTH_KEY)
    |  tunlion exec                   -> runner.sh on a lease
@@ -200,7 +200,7 @@ Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a5
 |---|---|---|
 | rebuild on the new lease before admission (used) | 6.6 to 14.5 min of lease time, zero job latency, no shared storage | robust, free |
 | Actions cache of the target dir | restore measured at 16 s for 3 GB, but the repo's Actions cache is at its 10 GB limit (11.7 GB in use), a 4 to 6 GB entry would evict the final boss's caches, it saves only when a lease ends at its deadline, and a fresh checkout's mtimes make cargo rebuild every workspace crate unless the checkout is pinned to the cached commit first | rejected |
-| copy the target dir old lease -> new lease | leases cannot reach each other without a vouch, and relaying GBs through dovm is the heavy work dovm must not do | rejected |
+| copy the target dir old lease -> new lease | leases cannot reach each other without a vouch, and relaying GBs through dvps is the heavy work dvps must not do | rejected |
 | R2 sccache (rbuild) | helps only third-party crates; its credentials are rbuild's, not this repo's | not used |
 
 ### The remaining gap to ~12 s
@@ -208,6 +208,6 @@ Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a5
 The floor on a 4-core lease is build plus the slowest test binary: 4.4 s + 8.5 s for a CLI change, and for peerloop three parallel builds that share four cores. What would close it:
 
 1. **An always-on box with more cores** (16+). The three builds stop contending and the CLI unit tests' 22.6 s of total test time spreads across more threads (the longest single test is 4.1 s). Expected: cli about 9 s, peerloop about 12 s, plus 2.5 s of round trips. This also removes leases, invite uses and the 15-minute warm-up.
-2. **A push hook instead of polling** (a webhook to dovm): saves the 0.75 s average poll delay.
+2. **A push hook instead of polling** (a webhook to dvps): saves the 0.75 s average poll delay.
 3. **Virtual time in the slow unit tests** (section 4.2): `transfer_history::tests::concurrent_process_append_preserves_both_outcomes` (4.1 s) and the `l2::h1_tests` sessions (2.0 s, 0.8 s) bound the CLI set; peerloop's `warm_identity_tests` (5.1 s, 3.0 s) bound its set.
 4. **Cranelift for the workspace crates** (section 1.2: 4.2 s rebuilds) once the CLI's clap stack overflow and the crypto AVX-512 abort are handled.

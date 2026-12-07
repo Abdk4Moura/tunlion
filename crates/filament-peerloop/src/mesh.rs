@@ -55,7 +55,7 @@ pub struct L3Status {
     pub reason: Option<String>,
     /// A kernel endpoint can be live (IPv6 + routes) while its native IPv4
     /// address failed to install, and then IPv4 overlay traffic cannot use the
-    /// adapter even though a derived v4 address still prints (incident: dgmfa).
+    /// adapter even though a derived v4 address still prints (incident: a Windows device).
     /// The cause, when that happened; absent when v4 is fine or not applicable.
     #[serde(default, rename = "v4Problem", skip_serializing_if = "Option::is_none")]
     pub v4_problem: Option<String>,
@@ -181,7 +181,7 @@ pub fn sanitize_host(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// `Kabir-MacBook.local` -> `kabir-macbook`: the first DNS label, lowercased,
+/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
 /// DNS label. Falls back to "device" when nothing usable is left.
 pub fn short_host_label(host: &str) -> String {

@@ -24,7 +24,7 @@ use std::time::Duration;
 /// configured peers so `tunlion reach`/`ssh` is instant.
 ///
 /// Design:
-/// - EXPLICIT peers: from `tunlion set warm-peers dovm,popos` (always connected)
+/// - EXPLICIT peers: from `tunlion set warm-peers dvps,studio` (always connected)
 /// - RECENT peers: LRU of last 5 peers used for send/ssh/ping (auto-connected)
 /// - RECONNECT: exponential backoff (1s, 2s, 4s, 8s, 16s, 30s cap) on drop
 /// - DORMANT: go dormant after 5 failed attempts; resume on peer presence
@@ -244,33 +244,33 @@ mod warm_hold_tests {
     #[test]
     fn should_connect_configured() {
         let mut wh = WarmHold::default();
-        wh.configured.insert("dovm".into());
-        assert!(wh.should_connect("dovm"));
-        assert!(!wh.should_connect("popos"));
+        wh.configured.insert("dvps".into());
+        assert!(wh.should_connect("dvps"));
+        assert!(!wh.should_connect("studio"));
     }
 
     #[test]
     fn should_connect_l3() {
         let mut wh = WarmHold::default();
-        wh.auto.insert("dovm".into());
-        assert!(wh.should_connect("dovm"));
-        assert!(!wh.should_connect("popos"));
+        wh.auto.insert("dvps".into());
+        assert!(wh.should_connect("dvps"));
+        assert!(!wh.should_connect("studio"));
     }
 
     #[test]
     fn should_connect_recent_not_dormant() {
         let mut wh = WarmHold::default();
-        wh.note_use("dovm");
-        assert!(wh.should_connect("dovm"));
+        wh.note_use("dvps");
+        assert!(wh.should_connect("dvps"));
     }
 
     #[test]
     fn should_connect_false_for_dormant() {
         let mut wh = WarmHold::default();
         for _ in 0..WARM_DORMANT_THRESHOLD {
-            wh.note_failure("dovm");
+            wh.note_failure("dvps");
         }
-        assert!(!wh.should_connect("dovm"));
+        assert!(!wh.should_connect("dvps"));
     }
 
     #[test]
@@ -327,67 +327,67 @@ mod warm_hold_tests {
     #[test]
     fn auto_disabled_clears_set() {
         let mut wh = WarmHold::default();
-        wh.auto.insert("dovm".into());
-        wh.auto.insert("popos".into());
-        assert!(wh.should_connect("dovm"));
+        wh.auto.insert("dvps".into());
+        wh.auto.insert("studio".into());
+        assert!(wh.should_connect("dvps"));
         // Simulate auto-warm disabled
         wh.auto.clear();
-        assert!(!wh.should_connect("dovm"));
-        assert!(!wh.should_connect("popos"));
+        assert!(!wh.should_connect("dvps"));
+        assert!(!wh.should_connect("studio"));
     }
 
     #[test]
     fn note_failure_backoff_doubling() {
         let mut wh = WarmHold::default();
-        wh.note_failure("dovm");
-        assert_eq!(wh.backoff["dovm"].duration, Duration::from_secs(2));
-        wh.note_failure("dovm");
-        assert_eq!(wh.backoff["dovm"].duration, Duration::from_secs(4));
-        wh.note_failure("dovm");
-        assert_eq!(wh.backoff["dovm"].duration, Duration::from_secs(8));
+        wh.note_failure("dvps");
+        assert_eq!(wh.backoff["dvps"].duration, Duration::from_secs(2));
+        wh.note_failure("dvps");
+        assert_eq!(wh.backoff["dvps"].duration, Duration::from_secs(4));
+        wh.note_failure("dvps");
+        assert_eq!(wh.backoff["dvps"].duration, Duration::from_secs(8));
     }
 
     #[test]
     fn note_failure_caps_at_30s() {
         let mut wh = WarmHold::default();
         for _ in 0..10 {
-            wh.note_failure("dovm");
+            wh.note_failure("dvps");
         }
-        assert_eq!(wh.backoff["dovm"].duration, WARM_MAX_BACKOFF);
+        assert_eq!(wh.backoff["dvps"].duration, WARM_MAX_BACKOFF);
     }
 
     #[test]
     fn note_failure_dormant_after_threshold() {
         let mut wh = WarmHold::default();
         for _ in 0..WARM_DORMANT_THRESHOLD {
-            wh.note_failure("dovm");
+            wh.note_failure("dvps");
         }
-        assert!(wh.backoff["dovm"].dormant);
-        assert!(wh.is_dormant("dovm"));
+        assert!(wh.backoff["dvps"].dormant);
+        assert!(wh.is_dormant("dvps"));
     }
 
     #[test]
     fn note_use_clears_backoff() {
         let mut wh = WarmHold::default();
         for _ in 0..WARM_DORMANT_THRESHOLD {
-            wh.note_failure("dovm");
+            wh.note_failure("dvps");
         }
-        assert!(wh.is_dormant("dovm"));
-        wh.note_use("dovm");
-        assert!(!wh.is_dormant("dovm"));
-        assert_eq!(wh.backoff["dovm"].duration, Duration::from_secs(1));
-        assert_eq!(wh.backoff["dovm"].failures, 0);
+        assert!(wh.is_dormant("dvps"));
+        wh.note_use("dvps");
+        assert!(!wh.is_dormant("dvps"));
+        assert_eq!(wh.backoff["dvps"].duration, Duration::from_secs(1));
+        assert_eq!(wh.backoff["dvps"].failures, 0);
     }
 
     #[test]
     fn resume_clears_dormant() {
         let mut wh = WarmHold::default();
         for _ in 0..WARM_DORMANT_THRESHOLD {
-            wh.note_failure("dovm");
+            wh.note_failure("dvps");
         }
-        assert!(wh.is_dormant("dovm"));
-        wh.resume("dovm");
-        assert!(!wh.is_dormant("dovm"));
+        assert!(wh.is_dormant("dvps"));
+        wh.resume("dvps");
+        assert!(!wh.is_dormant("dvps"));
     }
 
     /// CI GUARDRAIL: warm peers should be instantly connectable.
@@ -397,15 +397,15 @@ mod warm_hold_tests {
     fn warm_peer_allows_instant_connection() {
         let mut wh = WarmHold::default();
         // Simulate a warm peer (configured + auto)
-        wh.configured.insert("dovm".into());
-        wh.auto.insert("dovm".into());
-        wh.note_use("dovm");
+        wh.configured.insert("dvps".into());
+        wh.auto.insert("dvps".into());
+        wh.note_use("dvps");
         // All paths should return true
-        assert!(wh.should_connect("dovm"));
-        assert!(!wh.is_dormant("dovm"));
+        assert!(wh.should_connect("dvps"));
+        assert!(!wh.is_dormant("dvps"));
         // Peer is in warm sets
-        assert!(wh.configured.contains("dovm"));
-        assert!(wh.auto.contains("dovm"));
+        assert!(wh.configured.contains("dvps"));
+        assert!(wh.auto.contains("dvps"));
     }
 
     #[test]
@@ -414,8 +414,8 @@ mod warm_hold_tests {
         // No backoff entry -> always due
         assert!(wh.due("unknown"));
         // After one failure, not due until backoff window passes
-        wh.note_failure("dovm");
-        assert!(!wh.due("dovm")); // 1s window, just failed
+        wh.note_failure("dvps");
+        assert!(!wh.due("dvps")); // 1s window, just failed
     }
 
     #[test]
@@ -423,14 +423,14 @@ mod warm_hold_tests {
         let mut wh = WarmHold::default();
         // Make peer dormant
         for _ in 0..WARM_DORMANT_THRESHOLD {
-            wh.note_failure("dovm");
+            wh.note_failure("dvps");
         }
-        assert!(wh.is_dormant("dovm"));
+        assert!(wh.is_dormant("dvps"));
         // Not due immediately
-        assert!(!wh.due("dovm"));
+        assert!(!wh.due("dvps"));
         // After WARM_DORMANT_RETRY, would be due (can't easily test Instant::elapsed
         // without injecting time, so just verify the dormant flag is set)
-        assert!(wh.backoff["dovm"].dormant);
+        assert!(wh.backoff["dvps"].dormant);
     }
 
     /// A warm dial that only STARTED a build used to count as neither success

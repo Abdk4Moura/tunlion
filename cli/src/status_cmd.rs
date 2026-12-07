@@ -1435,13 +1435,13 @@ mod approve_window_tests {
     #[test]
     fn an_end_clamped_by_an_earlier_one_says_so() {
         use super::clamped_line;
-        assert_eq!(clamped_line("dovm", Some(NOW + 3600), Some(Some(NOW + 3600))), None);
-        assert_eq!(clamped_line("dovm", Some(NOW + 3600), Some(Some(NOW + 7200))), None);
-        let l = clamped_line("dovm", Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
-        assert!(l.contains("ends earlier") && l.contains("dovm's access here ends then"), "{l}");
-        assert!(clamped_line("dovm", None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
-        assert_eq!(clamped_line("dovm", None, Some(None)), None);
-        assert_eq!(clamped_line("dovm", Some(NOW + 60), None), None);
+        assert_eq!(clamped_line("dvps", Some(NOW + 3600), Some(Some(NOW + 3600))), None);
+        assert_eq!(clamped_line("dvps", Some(NOW + 3600), Some(Some(NOW + 7200))), None);
+        let l = clamped_line("dvps", Some(NOW + 7 * 86400), Some(Some(NOW + 3600))).unwrap();
+        assert!(l.contains("ends earlier") && l.contains("dvps's access here ends then"), "{l}");
+        assert!(clamped_line("dvps", None, Some(Some(NOW + 3600))).is_some(), "no end, clamped by a deadline");
+        assert_eq!(clamped_line("dvps", None, Some(None)), None);
+        assert_eq!(clamped_line("dvps", Some(NOW + 60), None), None);
     }
 
     /// #881: the CLI's bare approve and every other surface read ONE rule
