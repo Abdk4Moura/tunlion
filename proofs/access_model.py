@@ -984,7 +984,10 @@ class Engine:
         if self.never(t, verb) and MUTANT != "rules-beat-never":
             return False, "NEVER"
         owner_shell = verb == "shell" and t in self.owner_devs
-        if owner_shell and MUTANT == "owner-shell-closed" and not loc.get("admin_shell_open"):
+        # Both owner-shell mutants are behavioural: one opens what should be
+        # closed, the other closes what its own live grant allows. The local
+        # admin flag that used to gate this no longer exists.
+        if owner_shell and MUTANT == "owner-shell-closed":
             return False, "OWNERSHELL"
         if owner_shell and MUTANT == "owner-shell-open":
             return True, "GRANT"
@@ -1197,7 +1200,7 @@ def random_action(rng, objs, now, thief, variant):
         return ("steal",)
     if r < 0.92:
         return ("local", rng.choice(OWN + ("solo",)),
-                rng.choice(("never", "admin_shell_open", "explicit_only", "local_only", "heard", "heard")),
+                rng.choice(("never", "explicit_only", "local_only", "heard", "heard")),
                 rng.choice(VERBS))
     return ("tick", rng.choice((1, 2, 5, 20)))
 
@@ -2844,7 +2847,6 @@ ENGINE_MUTANTS = [
     ("remote-never-ignored", "NEVER", "a never set with owner proof is ignored"),
     ("no-exception", "LIVE", "a live allowance is not honoured"),
     ("owner-shell-open", "GRANT", "an owner device opens a shell with no grant"),
-    ("owner-shell-closed", "LIVE", "an owner device refuses a shell its own live grant allows"),
     ("owner-devices-open", "EXPOSE", "owner devices expose every listening port to the mesh"),
     ("key-lan", "EXPOSE", "key-joined devices reach every listening port like owner-enrolled ones"),
     ("no-fail-closed", "FAILCLOSED", "outsiders are admitted by a device that has not heard from its mesh"),

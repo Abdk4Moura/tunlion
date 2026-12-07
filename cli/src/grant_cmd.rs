@@ -149,7 +149,10 @@ pub(crate) fn owner_shell_warning(
         Target::Group(n) => (format!("owner devices in group {n}"), "their users"),
         _ => return None,
     };
-    Some(crate::access_target::shown(&format!("{who} may now have shell access to {on} as {account}, subject to other restrictions.")))
+    // "may" carries the conditionality: another rule (a freeze, a never switch,
+    // an ended grant) can still refuse. Kept short enough that the 120-character
+    // display bound never cuts the qualifier off.
+    Some(crate::access_target::shown(&format!("{who} may open a shell on {on} as {account}.")))
 }
 
 /// Whether the grant target covers an owner device, as the engine sees it now.
@@ -726,11 +729,11 @@ mod tests {
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("that device may now have shell access to this device as you, subject to other restrictions.")
+            Some("that device may open a shell on this device as you.")
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("every device in group ci may now have shell access to this device as you, subject to other restrictions.")
+            Some("every device in group ci may open a shell on this device as you.")
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| false), None);
         assert_eq!(
@@ -739,11 +742,11 @@ mod tests {
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::All), &me, |_| true).as_deref(),
-            Some("that device may now have shell access to owner devices as their users, subject to other restrictions.")
+            Some("that device may open a shell on owner devices as their users.")
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Group("ci".into())), &me, |_| true).as_deref(),
-            Some("that device may now have shell access to owner devices in group ci as their users, subject to other restrictions.")
+            Some("that device may open a shell on owner devices in group ci as their users.")
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| false), None);
     }
