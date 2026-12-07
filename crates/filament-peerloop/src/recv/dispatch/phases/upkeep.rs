@@ -503,9 +503,9 @@ impl RecvLoop<'_> {
                         );
                         if ps.insert_signed(&signed).is_ok() {
                             log_for_lane.say(&format!(
-                                "ephemeral device {} left (unheard for {} minutes); departure recorded by this device {}",
+                                "ephemeral device {} left (unheard for {}s); departure recorded by this device {}",
                                 &crate::access_store::device_id(&dk)[..16],
-                                crate::authkey_access::EPHEMERAL_UNHEARD_SECS / 60,
+                                crate::test_hooks::ephemeral_unheard_secs(),
                                 &crate::access_store::device_id(&sk)[..16],
                             ));
                         }

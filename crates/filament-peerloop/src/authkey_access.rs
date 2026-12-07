@@ -929,7 +929,7 @@ pub fn due_ephemeral_departures(
                     .unwrap_or(0)
                     .max(watch_start)
                     .max(first.max(0) as u64);
-                if now.saturating_sub(heard) >= EPHEMERAL_UNHEARD_SECS {
+                if now.saturating_sub(heard) >= crate::test_hooks::ephemeral_unheard_secs() {
                     due.push(dk);
                 }
             }

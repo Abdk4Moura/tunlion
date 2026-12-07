@@ -5,6 +5,16 @@
 
 #[cfg(feature = "test-hooks")]
 mod on {
+    /// Shorten the "unheard before a member records a departure" window, so a
+    /// two-machine arm that needs a departure does not have to wait half an
+    /// hour per arm. Test-only: the production twin returns the real const.
+    pub fn ephemeral_unheard_secs() -> u64 {
+        std::env::var("TUNLION_TEST_EPHEMERAL_UNHEARD_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v >= 1)
+            .unwrap_or(crate::authkey_access::EPHEMERAL_UNHEARD_SECS)
+    }
     /// P1: force every WebRTC link relay-only (models a hard-NAT peer).
     pub fn webrtc_relay_only() -> bool {
         std::env::var("TUNLION_TEST_WEBRTC_RELAY_ONLY")
@@ -276,6 +286,12 @@ mod on {
 
 #[cfg(not(feature = "test-hooks"))]
 mod off {
+    /// No hook in a release build: the env is NEVER read, so setting it there
+    /// changes nothing (pinned by `the_unheard_hook_is_inert_without_the_feature`).
+    #[inline]
+    pub fn ephemeral_unheard_secs() -> u64 {
+        crate::authkey_access::EPHEMERAL_UNHEARD_SECS
+    }
     #[inline]
     pub fn webrtc_relay_only() -> bool {
         false
@@ -465,3 +481,15 @@ pub(crate) use on::*;
 pub(crate) use budget_off::LoopBudget;
 #[cfg(any(feature = "test-hooks", feature = "sim"))]
 pub(crate) use budget_on::LoopBudget;
+
+#[cfg(all(test, not(feature = "test-hooks")))]
+mod hook_inertness {
+    /// A release build must ignore the test env var completely: this test only
+    /// exists where the hook is compiled out.
+    #[test]
+    fn the_unheard_hook_is_inert_without_the_feature() {
+        std::env::set_var("TUNLION_TEST_EPHEMERAL_UNHEARD_SECS", "5");
+        assert_eq!(super::ephemeral_unheard_secs(), crate::authkey_access::EPHEMERAL_UNHEARD_SECS);
+        std::env::remove_var("TUNLION_TEST_EPHEMERAL_UNHEARD_SECS");
+    }
+}
