@@ -96,6 +96,7 @@ impl View {
                 listening: Default::default(),
                 interfaces: Default::default(),
                 overlays: st.own.overlays.clone(),
+                seen: BTreeMap::new(),
                 window: 0,
             },
             local: BTreeMap::new(),

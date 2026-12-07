@@ -331,9 +331,12 @@ def expand(objs, mutant=None):
 class Engine:
     """The reference decision. Pure: held objects, local settings, now."""
 
-    def __init__(self, objs, local, now):
+    def __init__(self, objs, local, now, seen=None):
         self.now = now
         self.local = local
+        # What THIS device has heard from each peer (not the peer's own view,
+        # which `local` holds): a departure is judged against it.
+        self.seen = dict(seen or {})
         self.objs = expand(objs, MUTANT)
         self.set = set(self.objs)
         self.by = {}
@@ -720,7 +723,7 @@ class Engine:
                 lefts = [x[2] for x in self.of("left") if x[1] == d and x[2] >= firsts[d]
                          and self.owner_enrolled(x[-1])
                          and (MUTANT == "departure-after-heard"
-                              or self.local.get(d, {}).get("last_heard", 0) <= x[2])]
+                              or self.seen.get(d, 0) <= x[2])]
                 if lefts:
                     until = min(until, min(lefts))
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
@@ -2354,7 +2357,7 @@ def departure_check(mutant=None):
     for n, (heard, survives) in enumerate(cases, 1):
         loc = {d: dict(v) for d, v in local.items()}
         loc["x1"]["last_heard"] = heard
-        joins = Engine(objs + [key, red, left], loc, 8).key_join("x1")
+        joins = Engine(objs + [key, red, left], loc, 8, seen={"x1": heard}).key_join("x1")
         live = joins is not None and joins[0] > 8
         if live != survives:
             return n, ("DEPARTURE violated: a departure ended a membership this device "

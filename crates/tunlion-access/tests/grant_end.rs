@@ -39,6 +39,7 @@ fn a_grant_is_dead_at_its_end_second() {
         listening: Default::default(),
         interfaces: Default::default(),
         overlays: Vec::new(),
+        seen: Default::default(),
         window: 24,
     };
     assert!(engine_at(until - 1, &objs, &local, &world), "the grant allows before its end");

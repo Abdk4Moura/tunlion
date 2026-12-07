@@ -293,6 +293,10 @@ pub struct World {
     pub interfaces: BTreeMap<Id, Interfaces>,
     /// The overlay ranges, IPv4 and IPv6. Never routed.
     pub overlays: Vec<Prefix>,
+    /// When THIS device last heard from each peer, by device ID. A departure
+    /// record counts only for a member this device has not heard since
+    /// (DEPARTURE); it is never the peer's own view, which `Local` holds.
+    pub seen: BTreeMap<Id, Time>,
     /// How long a mesh device may go without hearing from its mesh before it
     /// refuses outsiders.
     pub window: Time,

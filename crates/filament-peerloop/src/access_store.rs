@@ -343,16 +343,14 @@ pub fn bridge_store(
             },
         );
     }
-    // What this device has heard from each peer: a departure record it has
-    // since contradicted must not end that peer's membership.
-    for (id, at) in &local_state.seen {
-        local
-            .entry(id.clone())
-            .or_insert_with(|| Local { last_heard: (*at).min(i64::MAX as u64) as i64, ..Local::default() });
-    }
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
+        seen: local_state
+            .seen
+            .iter()
+            .map(|(id, at)| (id.clone(), (*at).min(i64::MAX as u64) as i64))
+            .collect(),
         device_groups,
         listening,
         interfaces,
@@ -2836,6 +2834,27 @@ impl PersistentAccessStore {
             return Ok(());
         }
         self.local_state.last_heard = self.local_state.last_heard.max(now);
+        self.revision = self.revision.saturating_add(1);
+        write_local_state(&self.local_path, &self.local_state)
+    }
+
+    /// Record what this device has heard from each peer. This is the evidence a
+    /// departure record is judged against (DEPARTURE): it comes from authenticated
+    /// traffic of any kind (a link from that device key, gossip or exec), never
+    /// from the peer's own claim, and only advances.
+    pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>) -> Result<()> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        let mut dirty = false;
+        for (dk, at) in seen {
+            let id = device_id(dk);
+            if self.local_state.seen.get(&id).is_none_or(|t| *at > *t) {
+                self.local_state.seen.insert(id, *at);
+                dirty = true;
+            }
+        }
+        if !dirty {
+            return Ok(());
+        }
         self.revision = self.revision.saturating_add(1);
         write_local_state(&self.local_path, &self.local_state)
     }

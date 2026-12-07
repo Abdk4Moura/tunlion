@@ -56,6 +56,7 @@ fn world() -> World {
             .into_iter()
             .collect(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],
+        seen: Default::default(),
         window: 24,
     }
 }
@@ -202,9 +203,10 @@ fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
     o.push(Object::Left { device: "x1".into(), at: 5, signer: "pop".into() });
 
     let heard_at = |at: i64| {
-        let mut local = base.clone();
-        local.insert("x1".into(), Local { last_heard: at, ..Local::default() });
-        Engine::new(&o, &local, &w, 8).key_join("x1").map(|(until, _)| until)
+        // The evidence lives in the world (what THIS device heard), not in the
+        // peer's own Local: a departure is judged against our own hearing.
+        let w = World { seen: [("x1".to_string(), at)].into_iter().collect(), ..w.clone() };
+        Engine::new(&o, &base, &w, 8).key_join("x1").map(|(until, _)| until)
     };
 
     // Heard at 7, after the departure at 5: the membership continues.

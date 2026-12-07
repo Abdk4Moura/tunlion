@@ -476,6 +476,11 @@ impl RecvLoop<'_> {
         store_lane.write(move || {
             match cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
+                // The SAME liveness map the departure recorder uses, persisted
+                // so the engine can tell a contradicted departure from a real
+                // one. This is the only writer, and it covers key-joined
+                // members, which never gossip with us.
+                let _ = ps.record_seen(&last_seen_snap);
                 if let Some(sk) = self_key {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),
