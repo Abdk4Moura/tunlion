@@ -11,6 +11,8 @@
 //!
 //! One test in its own process: the testing platform is installed once.
 #![cfg(unix)]
+#[cfg(not(feature = "renders"))]
+compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
 
 use slint::ComponentHandle;
 use std::os::unix::fs::PermissionsExt;
