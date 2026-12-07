@@ -1666,11 +1666,22 @@ pub(crate) async fn async_main() -> Result<()> {
                             ),
                             crate::roster::RosterStaleness::None => None,
                         };
+                        // One name column for the whole screen: the device
+                        // list and the key-joined block line up.
+                        let entries = device_entries(warm.as_ref());
+                        let key_rows = devices_view::key_member_rows_here(warm.as_ref());
+                        let w = fleet_ui::devices::name_width(
+                            entries
+                                .iter()
+                                .map(|d| d.name.as_str())
+                                .chain(key_rows.iter().filter_map(|r| r["name"].as_str())),
+                        );
                         let rendered = fleet_ui::devices::render_devices_for(
-                            &device_entries(warm.as_ref()),
+                            &entries,
                             pending_request_count(pending.as_ref()),
                             roster_heading,
                             load_owner_key().is_some(),
+                            w,
                         );
                         // Outstanding invitations, beside the devices they may
                         // yet become: an invitation is access already handed
@@ -1683,8 +1694,8 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
-                        if let Some(block) = devices_view::key_members_block(warm.as_ref()) {
-                            crate::outln!("{block}");
+                        if !key_rows.is_empty() {
+                            crate::outln!("\n{}", devices_view::key_members_text(&key_rows, w));
                         }
                         // Read only: a device with no identity is told how to
                         // get one, and nothing is minted by looking.

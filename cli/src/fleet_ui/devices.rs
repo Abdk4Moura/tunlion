@@ -16,13 +16,25 @@ pub struct DeviceEntry {
     /// The held link's route word when it is not the ordinary one: `lan` for
     /// a link met by local discovery with no server.
     pub route: Option<String>,
-    /// A short plain state, empty when there is nothing to say: "no access
-    /// (revoked)", "no certificate". What it may do is in `devices --json`.
+    /// The row's verdict when something is wrong (revoked, expired, review,
+    /// ...): its one word, in place of liveness. None for a healthy row.
+    pub verdict: Option<Verdict>,
+    /// A few plain words that go with the verdict: "no certificate",
+    /// "certificate expired Dec 3". What it may do is in `devices --json`.
     pub detail: String,
     /// When its access ends, e.g. "access ends in 3d"; empty for none. Not a
     /// certificate's expiry, which is in `devices --json`.
     pub countdown: String,
     pub last_seen: Option<String>, // e.g. "2h ago"
+}
+
+/// A row's verdict: the word, its severity, and whether the device's access
+/// has ended (an ended CI worker is counted, not listed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verdict {
+    pub word: &'static str,
+    pub tone: Tone,
+    pub ended: bool,
 }
 
 /// Device tier (fleet / external / needs-review / mesh-roster).
@@ -48,48 +60,70 @@ pub enum DeviceTier {
 /// `render_devices_for` on the owner device.
 #[cfg(test)]
 pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize, roster_heading: Option<String>) -> String {
-    render_devices_for(devices, pending_requests, roster_heading, true)
+    render_devices_for(devices, pending_requests, roster_heading, true, name_width(devices.iter().map(|d| d.name.as_str())))
 }
 
-/// The one hint under the NEEDS REVIEW section, said once for the section:
-/// what such a row is (a pairing by code with no certificate; an old browser
-/// pairing is one), how to remove one, and how to make it one of yours, each
-/// with a real name from the section. `owner_here`: this device holds the
-/// owner key, so `add` here is the step that certifies; `add` prints the
-/// `join` line to run on the device. Pure.
-pub fn review_hint(names: &[&str], owner_here: bool) -> String {
-    let n = crate::refusal::word(names.first().copied().unwrap_or_default());
-    let which = if names.len() == 1 { "it" } else { "one" };
-    let wher = if owner_here { "" } else { " on your owner device" };
-    format!(
-        "no certificate: paired by code, not one of your devices (an old browser pairing looks like this). Remove {which}: tunlion devices forget {n} \u{b7} yours? Run{wher}: tunlion add {n} (it prints what to run on the device)"
-    )
+/// The one fix line under the NEEDS REVIEW section, said once for the
+/// section, in prose: what the rows are and what to do, naming the actions
+/// and no command to paste (the owner's rule for this screen). `owner_here`:
+/// this device holds the owner key, so adding happens here. Pure.
+pub fn review_hint(owner_here: bool) -> &'static str {
+    if owner_here {
+        "paired by code, not yet yours: forget strangers, add the ones that are yours"
+    } else {
+        "paired by code, not yet yours: forget strangers, add yours on your owner device"
+    }
 }
 
-/// The section heading: plain words, the section's name then what it holds.
+/// The width of the name column: the longest name, at least 12, at most 32
+/// (a longer name ends in an ellipsis). Shared by every block of the list so
+/// the columns line up. Pure.
+pub fn name_width<'a>(names: impl IntoIterator<Item = &'a str>) -> usize {
+    names.into_iter().map(|n| n.chars().count()).max().unwrap_or(0).clamp(12, 32)
+}
+
+/// A name in a column `w` wide: padded, or cut with an ellipsis. Pure.
+pub fn name_cell(name: &str, w: usize) -> String {
+    if name.chars().count() > w {
+        let cut: String = name.chars().take(w - 1).collect();
+        format!("{cut}\u{2026}")
+    } else {
+        format!("{name:<w$}")
+    }
+}
+
+/// A section heading, `doctor`'s way: the name in bold, then what it holds,
+/// dim. Rows sit indented under it.
 fn heading(name: &str, what: &str) -> String {
-    format!("  {name}  {}", ui::paint(Tone::Dim, what))
+    format!("  {}  {}", ui::paint(Tone::Bold, name), ui::paint(Tone::Dim, what))
 }
 
-/// Render the full device list, `doctor`'s way: a heading per section in
-/// plain words, then one row per device: the name in an aligned column, ONE
-/// status word (the only colour, and only for state), then a short plain
-/// detail. Capabilities, addresses and certificate expiry are in `devices
-/// --json`. `roster_heading` is the already-honest heading for the
-/// mesh-roster section (epoch + when received, or the expired note); `Some`
-/// renders the section, `None` omits it. `owner_here` picks where the NEEDS
-/// REVIEW hint sends you (see `review_hint`).
+/// One status cell: the word in its colour, padded to the column.
+pub fn status_cell(word: &str, tone: Tone) -> String {
+    format!("{}{}", ui::paint(tone, word), " ".repeat(9usize.saturating_sub(word.len())))
+}
+
+/// Render the full device list, `doctor`'s way: a bold heading per section,
+/// then one row per device: the name in an aligned column, ONE status word,
+/// the row's verdict coloured by severity (revoked, expired, review, ...) or,
+/// when nothing is wrong, its liveness, then a short plain detail.
+/// Capabilities, addresses and a valid certificate's expiry are in `devices
+/// --json`. `w` is the name column's width (`name_width` over every name the
+/// screen shows). `roster_heading` is the already-honest heading for the
+/// mesh-roster section; `Some` renders it, `None` omits it. `owner_here`
+/// picks where the NEEDS REVIEW fix line sends you (see `review_hint`).
 pub fn render_devices_for(
     devices: &[DeviceEntry],
     pending_requests: usize,
     roster_heading: Option<String>,
     owner_here: bool,
+    w: usize,
 ) -> String {
     if devices.is_empty() && pending_requests == 0 && roster_heading.is_none() {
         return render_empty();
     }
-    let w = devices.iter().map(|d| d.name.chars().count()).max().unwrap_or(0).clamp(12, 32);
-    let mut lines = vec![];
+    // One bold title, as `doctor` opens with.
+    let mut lines = vec![ui::paint(Tone::Bold, "tunlion devices: who this device knows"), String::new()];
 
     if devices.is_empty() && roster_heading.is_none() {
         lines.push(ui::paint(Tone::Dim, "  No devices yet."));
@@ -107,18 +141,20 @@ pub fn render_devices_for(
 
     section(&mut lines, "FLEET", "your devices", tier(DeviceTier::Fleet).collect());
 
-    // CI leases and borrowed boxes. The ones whose access ended are counted,
-    // not listed: a busy CI leaves dozens.
-    let (ended, live): (Vec<&DeviceEntry>, Vec<&DeviceEntry>) =
-        tier(DeviceTier::Ephemeral).partition(|d| d.detail.starts_with("no access"));
+    // CI leases and borrowed boxes. The ones whose access ended and that are
+    // not online are counted, not listed: a busy CI leaves dozens. One that
+    // ended but still connects keeps its row: that is worth seeing.
+    let (ended, live): (Vec<&DeviceEntry>, Vec<&DeviceEntry>) = tier(DeviceTier::Ephemeral)
+        .partition(|d| d.verdict.is_some_and(|v| v.ended) && d.online != Some(true));
     if !live.is_empty() || !ended.is_empty() {
         lines.push(heading("EPHEMERAL", "CI and borrowed boxes, removed when they end"));
         lines.extend(live.iter().map(|d| render_device_row(d, w)));
         if !ended.is_empty() {
             let n = ended.len();
             lines.push(format!(
-                "  {:<w$} {}",
-                format!("{n} ended"),
+                "    {} {}{}",
+                name_cell(&format!("{n} ended"), w),
+                status_cell("ended", Tone::Dim),
                 ui::paint(Tone::Dim, if n == 1 { "no access; removed when its record lapses" } else { "no access; removed when their records lapse" })
             ));
         }
@@ -135,7 +171,7 @@ pub fn render_devices_for(
         lines.push(heading(name, what));
         let rows: Vec<_> = tier(DeviceTier::MeshRoster).collect();
         if rows.is_empty() {
-            lines.push(ui::paint(Tone::Dim, "  (no other devices listed)"));
+            lines.push(ui::paint(Tone::Dim, "    (no other devices listed)"));
         }
         lines.extend(rows.iter().map(|d| render_device_row(d, w)));
         lines.push(String::new());
@@ -143,12 +179,13 @@ pub fn render_devices_for(
 
     section(&mut lines, "PAIRED", "you can send each other files", tier(DeviceTier::Paired).collect());
 
-    // One hint for the section, not one per row.
+    // One fix line for the section, under the detail column, as `doctor`
+    // writes its fixes.
     let review: Vec<_> = tier(DeviceTier::NeedsReview).collect();
     if !review.is_empty() {
-        let names: Vec<&str> = review.iter().map(|d| d.name.as_str()).collect();
-        section(&mut lines, "NEEDS REVIEW", "paired, not yet one of your devices", review);
-        lines.insert(lines.len() - 1, format!("  {}", ui::paint(Tone::Dim, &review_hint(&names, owner_here))));
+        section(&mut lines, "NEEDS REVIEW", "paired by code, no certificate (an old browser pairing is one)", review);
+        let fix = format!("    {} {}{}", " ".repeat(w), " ".repeat(9), ui::paint(Tone::Warn, review_hint(owner_here)));
+        lines.insert(lines.len() - 1, fix);
     }
 
     if pending_requests > 0 {
@@ -164,21 +201,36 @@ pub fn render_devices_for(
     lines.join("\n")
 }
 
-/// One row: name, one status word, a short plain detail. The status word is
-/// the only colour: online or offline (#217: unknown liveness says so and is
-/// never "offline").
-fn render_device_row(d: &DeviceEntry, w: usize) -> String {
-    let (word, tone) = match d.online {
+/// One row: name, one status word, a short plain detail. The word is the
+/// row's verdict in its severity colour when something is wrong, else its
+/// liveness (#217: unknown liveness says so and is never "offline"); where
+/// the verdict takes the word, liveness moves into the detail.
+fn liveness(d: &DeviceEntry) -> (&'static str, Tone) {
+    match d.online {
         Some(true) => ("online", Tone::Ok),
         Some(false) if d.tier != DeviceTier::MeshRoster => ("offline", Tone::Dim),
         _ => ("unknown", Tone::Dim),
-    };
+    }
+}
+
+/// A row's one word and its colour: the verdict when there is one, else the
+/// liveness. Pure.
+pub fn row_word(d: &DeviceEntry) -> (&'static str, Tone) {
+    d.verdict.map_or_else(|| liveness(d), |v| (v.word, v.tone))
+}
+
+fn render_device_row(d: &DeviceEntry, w: usize) -> String {
+    let (live, _) = liveness(d);
+    let (word, tone) = row_word(d);
     let mut detail: Vec<String> = Vec::new();
     if !d.detail.is_empty() {
         detail.push(d.detail.clone());
     }
     if !d.countdown.is_empty() {
         detail.push(d.countdown.clone());
+    }
+    if d.verdict.is_some() && d.online.is_some() {
+        detail.push(live.to_string());
     }
     if d.online == Some(true) && d.route.as_deref() == Some("lan") {
         detail.push("on the LAN".to_string());
@@ -188,8 +240,7 @@ fn render_device_row(d: &DeviceEntry, w: usize) -> String {
             detail.push(format!("last seen {seen}"));
         }
     }
-    let name: String = d.name.chars().take(w).collect();
-    format!("  {name:<w$} {}{} {}", ui::paint(tone, word), " ".repeat(8 - word.len()), ui::paint(Tone::Dim, &detail.join(", ")))
+    format!("    {} {}{}", name_cell(&d.name, w), status_cell(word, tone), ui::paint(Tone::Dim, &detail.join(", ")))
         .trim_end()
         .to_string()
 }
@@ -207,7 +258,7 @@ pub fn invitation_kind_word(kind: Option<&str>) -> &'static str {
 /// One INVITATIONS row: name, kind, ceiling, uses left, expiry, age. Pure but
 /// for paint.
 pub fn render_invitation_row(o: &crate::armed::Outstanding, now: u64) -> String {
-    format!("  {}", invitation_row_text(o, now))
+    format!("    {}", invitation_row_text(o, now))
 }
 
 /// The row's text without its indent and glyph, for a picker. Pure but for
@@ -258,7 +309,7 @@ pub fn render_invitations(list: &[crate::armed::Outstanding], now: u64) -> Optio
     lines.push(ui::paint(
         Tone::Dim,
         &format!(
-            "  withdraw one so it can never be claimed, by its name: tunlion add --withdraw {}",
+            "    withdraw one so it can never be claimed, by its name: tunlion add --withdraw {}",
             crate::refusal::word(&list[0].name.clone().unwrap_or_else(|| list[0].id().to_string()))
         ),
     ));
@@ -298,6 +349,7 @@ mod tests {
             DeviceEntry {
                 name: "pixel-7".into(),
                 tier: DeviceTier::Fleet,
+                verdict: None,
                 online: Some(true),
                 route: None,
                 detail: String::new(),
@@ -307,6 +359,7 @@ mod tests {
             DeviceEntry {
                 name: "carol".into(),
                 tier: DeviceTier::External,
+                verdict: None,
                 online: Some(true),
                 route: None,
                 detail: String::new(),
@@ -327,6 +380,7 @@ mod tests {
             DeviceEntry {
                 name: "laptop".into(),
                 tier: DeviceTier::Fleet,
+                verdict: None,
                 online: Some(true),
                 route: None,
                 detail: String::new(),
@@ -336,6 +390,7 @@ mod tests {
             DeviceEntry {
                 name: "ci-worker-3".into(),
                 tier: DeviceTier::Ephemeral,
+                verdict: None,
                 online: Some(true),
                 route: None,
                 detail: String::new(),
@@ -357,6 +412,7 @@ mod tests {
             DeviceEntry {
                 name: "old-laptop".into(),
                 tier: DeviceTier::NeedsReview,
+                verdict: None,
                 online: Some(false),
                 route: None,
                 detail: "no certificate".into(),
@@ -374,20 +430,23 @@ mod tests {
         // condition and prescribe no action it cannot deliver.
         assert!(!s.contains("promote"), "must not prescribe a verb that does not exist: {s}");
         assert!(!s.contains("legacy trust"), "must not leak internal jargon: {s}");
-        // Eval item 7: the hint names the exact command that resolves it.
-        assert!(s.contains("tunlion add old-laptop"), "must give the exact command: {s}");
         assert!(!s.contains("trusted in full"), "must not claim full trust: {s}");
-        assert!(!s.contains("re-pair to scope it"), "a hint with no command: {s}");
-        // Said once for the section, not once per row, and with no backtick
-        // commands: plain text with the real names filled in.
+        // The heading says what such a row is, in words.
+        assert!(s.contains("paired by code, no certificate") && s.contains("old browser pairing"), "{s}");
+        // One fix line for the section, not one per row: short prose that
+        // names the actions, with no command to paste.
         let two = vec![devices[0].clone(), DeviceEntry { name: "old-tab".into(), ..devices[0].clone() }];
         let s2 = ui::strip_ansi(&render_devices(&two, 0, None));
-        assert_eq!(s2.matches("no certificate: paired by code").count(), 1, "one hint per section: {s2}");
-        let hint = s2.lines().find(|l| l.contains("paired by code")).unwrap();
-        assert!(hint.contains("tunlion devices forget old-laptop") && hint.contains("yours? Run: tunlion add old-laptop (it prints"), "{hint}");
-        assert!(hint.contains("browser pairing") && !hint.contains('`') && !hint.contains('<'), "{hint}");
-        // On a device without the owner key, `add` is sent to the owner device.
-        let member = render_devices_for(&devices, 0, None, false);
+        assert_eq!(s2.matches("forget strangers").count(), 1, "one fix line per section: {s2}");
+        let fix = s2.lines().find(|l| l.contains("forget strangers")).unwrap();
+        assert!(fix.trim().chars().count() < 80, "short: {fix}");
+        assert!(!fix.contains("tunlion") && !fix.contains('`') && !fix.contains('<'), "no command to paste: {fix}");
+        // At the fix-line indent, under the detail column, as doctor writes it.
+        let row = s2.lines().find(|l| l.contains("old-laptop")).unwrap();
+        let detail_col = row.find("no certificate").unwrap();
+        assert_eq!(fix.find("paired by code").unwrap(), detail_col, "{s2}");
+        // On a device without the owner key, adding happens on the owner device.
+        let member = render_devices_for(&devices, 0, None, false, 12);
         assert!(member.contains("on your owner device"), "{member}");
         assert!(!s.contains("on your owner device"), "{s}");
     }
@@ -399,6 +458,7 @@ mod tests {
         let devices = vec![DeviceEntry {
             name: "dovm".into(),
             tier: DeviceTier::Paired,
+            verdict: None,
             online: Some(true),
             route: None,
             detail: "files".into(),
@@ -454,6 +514,7 @@ mod tests {
         let devices = vec![DeviceEntry {
             name: "laptop".into(),
             tier: DeviceTier::Fleet,
+            verdict: None,
             online: Some(true),
             route: None,
             detail: String::new(),
@@ -476,6 +537,7 @@ mod tests {
         let row = |name: &str, tier, online, detail: &str| DeviceEntry {
             name: name.into(),
             tier,
+            verdict: None,
             online,
             route: None,
             detail: detail.into(),
@@ -509,25 +571,63 @@ mod tests {
         assert!(s.lines().any(|l| l.contains("sib") && l.contains("unknown")), "{s}");
     }
 
-    /// CI workers whose access ended are counted on one line, not listed.
+    /// CI workers whose access ended, and that are not online, are counted
+    /// on one line, not listed. One that ended but still connects keeps its
+    /// row, with its verdict.
     #[test]
     fn ended_ci_workers_collapse_to_one_line() {
-        let ended = |n: u8| DeviceEntry {
-            name: format!("ci-worker-{n}"),
+        let ended = Verdict { word: "expired", tone: Tone::Err, ended: true };
+        let row = |n: &str, online, verdict| DeviceEntry {
+            name: n.into(),
             tier: DeviceTier::Ephemeral,
-            online: Some(false),
+            verdict,
+            online,
             route: None,
-            detail: "no access (expired)".into(),
+            detail: String::new(),
             countdown: String::new(),
             last_seen: None,
         };
-        let mut devices: Vec<DeviceEntry> = (1..=5).map(ended).collect();
-        devices.push(DeviceEntry { name: "ci-live".into(), detail: String::new(), online: Some(true), ..ended(9) });
-        devices[1].detail = "no access (revoked)".into();
+        let mut devices: Vec<DeviceEntry> = (1..=5).map(|n| row(&format!("ci-worker-{n}"), Some(false), Some(ended))).collect();
+        devices.push(row("ci-live", Some(true), None));
+        devices.push(row("ci-revoked-online", Some(true), Some(Verdict { word: "revoked", tone: Tone::Err, ended: true })));
         let s = ui::strip_ansi(&render_devices(&devices, 0, None));
         assert!(s.contains("5 ended") && s.contains("no access"), "{s}");
-        assert!(!s.contains("ci-worker-1") && !s.contains("ci-worker-2"), "{s}");
+        assert!(!s.contains("ci-worker-1") && !s.contains("ci-worker-5"), "{s}");
         assert!(s.contains("ci-live"), "a live worker keeps its row: {s}");
+        assert!(s.contains("ci-revoked-online"), "an ended worker that still connects keeps its row: {s}");
+    }
+
+    /// The status word is the row's VERDICT, as in doctor: a revoked,
+    /// expired or review device never shows a green "online"; its liveness
+    /// moves into the detail.
+    #[test]
+    fn the_word_is_the_verdict_not_liveness() {
+        let d = DeviceEntry {
+            name: "stolen".into(),
+            tier: DeviceTier::Fleet,
+            verdict: Some(Verdict { word: "revoked", tone: Tone::Err, ended: true }),
+            online: Some(true),
+            route: None,
+            detail: String::new(),
+            countdown: String::new(),
+            last_seen: None,
+        };
+        assert_eq!(row_word(&d), ("revoked", Tone::Err), "the verdict, coloured by severity");
+        let w = 12;
+        let row = ui::strip_ansi(&render_device_row(&d, w));
+        assert!(row[4 + w + 1..].starts_with("revoked"), "{row}");
+        assert!(row.ends_with("online"), "liveness in the detail: {row}");
+        // A healthy row's word is its liveness.
+        assert_eq!(row_word(&DeviceEntry { verdict: None, ..d.clone() }), ("online", Tone::Ok));
+    }
+
+    /// A name longer than the column ends in an ellipsis, so a cut name is
+    /// never mistaken for the whole name.
+    #[test]
+    fn a_long_name_ends_in_an_ellipsis() {
+        assert_eq!(name_cell("short", 8), "short   ");
+        assert_eq!(name_cell("a-name-that-is-far-too-long", 8), "a-name-\u{2026}");
+        assert_eq!(name_width(["a".repeat(40).as_str()]), 32);
     }
 
     #[test]

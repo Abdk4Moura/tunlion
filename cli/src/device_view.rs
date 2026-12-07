@@ -355,11 +355,62 @@ pub(crate) fn own_access_expired_label(expired_at: u64) -> String {
     format!("your access expired {}", crate::format_approval_expiry(expired_at))
 }
 
+/// What decides a `devices` row's verdict. Pure data.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowFacts {
+    pub revoked: bool,
+    pub removed_by_owner: bool,
+    /// This device's own access under that owner ended, at this time.
+    pub own_access_ended: Option<u64>,
+    /// The gate's state word for ended access: "expired" or "lapsed".
+    pub access_ended: Option<&'static str>,
+    pub uncertified: bool,
+    pub cert_expires: Option<u64>,
+}
+
+/// How soon a certificate's end is worth a warning on the row ("expiring").
+const EXPIRING_SOON_SECS: u64 = 7 * 86_400;
+
+/// A row's verdict, `doctor`'s way: the worst state as one word with its
+/// severity (None for a healthy row, whose word is its liveness), and the
+/// detail that goes with it. Worst first: revoked, removed, expired (access
+/// or certificate), lapsed, review, expiring. Pure.
+pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::Verdict>, String) {
+    use fleet_ui::devices::Verdict as V;
+    let v = |word, tone, ended| Some(V { word, tone, ended });
+    if f.revoked {
+        return (v("revoked", ui::Tone::Err, true), String::new());
+    }
+    if f.removed_by_owner {
+        return (v("removed", ui::Tone::Err, true), "by your owner".to_string());
+    }
+    if let Some(at) = f.own_access_ended {
+        return (v("expired", ui::Tone::Err, true), own_access_expired_label(at));
+    }
+    if let Some(word) = f.access_ended {
+        return (v(word, ui::Tone::Err, true), String::new());
+    }
+    if f.uncertified {
+        return (v("review", ui::Tone::Warn, false), "no certificate".to_string());
+    }
+    match f.cert_expires {
+        Some(at) if at <= now => (
+            v("expired", ui::Tone::Err, true),
+            format!("certificate expired {}", crate::format_approval_expiry(at)),
+        ),
+        Some(at) if at - now <= EXPIRING_SOON_SECS => (
+            v("expiring", ui::Tone::Warn, false),
+            format!("certificate expires in {}", remaining_span(at - now)),
+        ),
+        _ => (None, String::new()),
+    }
+}
+
 /// The tier `devices` renders TODAY from a stored certificate. Deliberately
 /// takes `device_cert_for`'s output, which skips expiry, so an expired cert
-/// still files as FLEET here; the caps view says "cert expired" beside it
-/// rather than silently re-tiering (docs/design-relationship-ux.md §2.2 is
-/// the planned change, not this).
+/// still files as FLEET here, and its row's verdict says "expired" (see
+/// `row_verdict`) rather than silently re-tiering
+/// (docs/design-relationship-ux.md §2.2 is the planned change, not this).
 /// A record the owner invited as a PERSON (`add --for person`) holds an
 /// owner-signed certificate like a device's, and is still someone else's: it
 /// files as EXTERNAL, never as one of the owner's devices.
@@ -542,22 +593,26 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .and(cert.as_ref())
                 .filter(|c| same_owner.as_ref() == Some(&c.user_pub) && load_owner_key().is_none())
                 .map(|c| c.device_pub);
-            // The row says the state in a few plain words, or nothing. What
-            // it may do, its address and its certificate's expiry are in
-            // `devices --json` (`caps`, `address`, `certExpires`).
-            let detail = if revoked {
-                "no access (revoked)".to_string()
-            } else if sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)) {
-                "no access (removed by your owner)".to_string()
-            } else if let Some(own) = own_ended_here {
-                own_access_expired_label(own.expires)
-            } else if let Some(st) = &ended {
-                format!("no access ({st})")
-            } else if tier == fleet_ui::devices::DeviceTier::NeedsReview {
-                "no certificate".to_string()
-            } else {
-                String::new()
+            // The row's verdict, as `doctor` gives one: the worst state, in
+            // a word and a severity, and a few plain words of detail. What it
+            // may do, its address and a valid certificate's expiry date are
+            // in `devices --json` (`caps`, `address`, `certExpires`).
+            let facts = RowFacts {
+                revoked,
+                removed_by_owner: sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)),
+                own_access_ended: own_ended_here.map(|own| own.expires),
+                access_ended: ended.as_deref().map(|st| if st == "lapsed" { "lapsed" } else { "expired" }),
+                uncertified: tier == fleet_ui::devices::DeviceTier::NeedsReview,
+                // A paired device's certificate is its owner's business.
+                cert_expires: cert.as_ref().filter(|_| tier != fleet_ui::devices::DeviceTier::Paired).map(|c| c.expires),
             };
+            let (verdict, detail) = row_verdict(&facts, now);
+            // An access deadline keeps its severity colour; it is not said
+            // twice when the verdict already says it ("revoked", "expired").
+            let countdown = delegated_device_state(&name, cert.as_ref(), now, &records)
+                .filter(|(text, _)| !verdict.as_ref().is_some_and(|v| text.starts_with(v.word)))
+                .map(|(text, tone)| ui::paint(tone, &text))
+                .unwrap_or_default();
             fleet_ui::devices::DeviceEntry {
                 name: name.clone(),
                 tier,
@@ -567,10 +622,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // rendering "offline" for every device always (`presence`).
                 online,
                 route: crate::warm_device_route(warm, &name),
+                verdict,
                 detail,
-                countdown: delegated_device_state(&name, cert.as_ref(), now, &records)
-                    .map(|(text, _)| text)
-                    .unwrap_or_default(),
+                countdown,
                 last_seen,
             }
         })
@@ -607,6 +661,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                             }
                             let detail = roster_row_label(&name, &my_name).to_string();
                             Some(fleet_ui::devices::DeviceEntry {
+                                verdict: None,
                                 name,
                                 tier: fleet_ui::devices::DeviceTier::MeshRoster,
                                 online: None, // unknown liveness (#217), never idle/offline
@@ -621,6 +676,34 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .unwrap_or_default(),
         )
         .collect()
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::{RowFacts, row_verdict};
+
+    /// The row's verdict is the worst state, in order; an expired
+    /// certificate is a state (only a valid one's date is left to --json),
+    /// and one that ends within a week says so.
+    #[test]
+    fn the_verdict_is_the_worst_state_and_an_expired_certificate_shows() {
+        let now = 1_800_000_000;
+        let word = |f: &RowFacts| row_verdict(f, now).0.map(|v| v.word);
+        assert_eq!(word(&RowFacts::default()), None);
+        assert_eq!(word(&RowFacts { cert_expires: Some(now + 90 * 86_400), ..Default::default() }), None);
+        let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now - 60), ..Default::default() }, now);
+        assert_eq!(v.map(|v| (v.word, v.ended)), Some(("expired", true)));
+        assert!(detail.starts_with("certificate expired"), "{detail}");
+        let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now + 3 * 86_400), ..Default::default() }, now);
+        assert_eq!(v.map(|v| v.word), Some("expiring"));
+        assert!(detail.contains("3d"), "{detail}");
+        assert_eq!(word(&RowFacts { uncertified: true, ..Default::default() }), Some("review"));
+        assert_eq!(word(&RowFacts { access_ended: Some("lapsed"), uncertified: true, ..Default::default() }), Some("lapsed"));
+        assert_eq!(
+            word(&RowFacts { revoked: true, access_ended: Some("expired"), cert_expires: Some(now - 1), ..Default::default() }),
+            Some("revoked")
+        );
+    }
 }
 
 #[cfg(test)]
