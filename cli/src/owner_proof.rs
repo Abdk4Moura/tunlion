@@ -5373,9 +5373,10 @@ mod tests {
             cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(pub_bytes), label: "old".into(), held_on: Some(dev) },
         };
         ps.insert_signed(&Signed::sign(old, adder, |m| adder_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        assert!(!declare_own_key_as(&dir.0, &dev), "before setup finished nothing is written");
+        ps.mark_setup_complete_and_activate(&dev).unwrap();
         drop(ps);
-        assert!(!declare_own_key_as(&dir.0, &dev), "before setup finished (no active marker) nothing is written");
-        std::fs::write(dir.0.join("access").join(filament_peerloop::access_store::ACTIVE_MARKER), b"").unwrap();
         assert!(declare_own_key_as(&dir.0, &dev));
         assert!(!declare_own_key_as(&dir.0, &dev), "declared twice");
         let ps = PersistentAccessStore::open(&dir.0).unwrap();
