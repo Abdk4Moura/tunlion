@@ -300,8 +300,9 @@ impl Gate {
             }
             st.view.as_ref().expect("built above").may_reach_published(peer_key)
         };
+        let scan = Arc::clone(&self.scan);
         let bound = audience
-            && (self.scan)().is_ok_and(|l| l.iter().any(|b| b.addr == p.dst && b.proto == proto && b.port == dport));
+            && scan().is_ok_and(|l| l.iter().any(|b| b.addr == p.dst && b.proto == proto && b.port == dport));
         if bound {
             let mut flows = self.overlay_flows.lock().unwrap_or_else(|e| e.into_inner());
             if flows.len() > 4096 {
