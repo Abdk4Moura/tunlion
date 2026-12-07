@@ -542,8 +542,8 @@ pub struct Link {
 impl Link {
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
-    /// (e.g.) `dovm` everywhere instead of flipping between the petname and the
-    /// peer's broadcast display name (`name`, e.g. `Abdul's server`). The
+    /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
+    /// peer's broadcast display name (`name`, e.g. `Alice's server`). The
     /// broadcast name is the fallback only for an unverified / unknown peer.
     pub fn shown(&self) -> &str {
         self.verified_name.as_deref().unwrap_or(&self.name)

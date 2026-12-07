@@ -105,10 +105,13 @@ import access_model as am  # noqa: E402  (the authority for object semantics)
 
 R = 4  # copies A sends before its deadline (the real budget allows ~30)
 F_ = am.FOREVER
-ROOT = "pk1"                 # the genesis credential the join code names
+# The root the join code names. A rank-2 passkey here for brevity: the
+# product's genesis is always the phrase (rank 3), and nothing this model checks
+# (delivery and the receiver's check) depends on the rank above 2.
+ROOT = "pk1"
 JOINER = "pop"               # B for an enrol
 PEER, ME = "pop", "ana"      # A and B for a pair: A's key was confirmed
-_MESH = (("genesis", ROOT, "passkey", None, "OWNER"), ("mesh", F_, ROOT))
+_MESH = (("genesis", ROOT, 2, "OWNER"), ("mesh", F_, ROOT))
 GOOD = {
     "enrol": _MESH + (("enrol", JOINER, F_, ROOT),),
     "pair": (("pair", PEER, ME, F_, None, PEER),),
@@ -116,16 +119,16 @@ GOOD = {
 BAD = {
     "enrol": {
         "unsigned": _MESH + (("enrol", JOINER, F_, "okT"),),
-        "cut-signer": _MESH + (("cred_add", "okmac", "device", "mac", ROOT), ("freeze", "mac", ROOT),
+        "cut-signer": _MESH + (("cred_add", "okmac", 1, ROOT), ("freeze", "mac", ROOT),
                                ("enrol", JOINER, F_, "okmac")),
-        "other-subject": _MESH + (("enrol", "dovm", F_, ROOT),),
-        "other-mesh": (("genesis", "pk2", "passkey", None, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
+        "other-subject": _MESH + (("enrol", "dvps", F_, ROOT),),
+        "other-mesh": (("genesis", "pk2", 2, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
         "expired-enrol": _MESH + (("enrol", JOINER, 0, ROOT),),
-        "ended-mesh": (("genesis", ROOT, "passkey", None, "OWNER"), ("mesh", 0, ROOT), ("enrol", JOINER, F_, ROOT)),
+        "ended-mesh": (("genesis", ROOT, 2, "OWNER"), ("mesh", 0, ROOT), ("enrol", JOINER, F_, ROOT)),
         # a key join is membership, not an enrolment with owner proof
-        "key-joined": _MESH + (("enrol", "dovm", F_, ROOT),
+        "key-joined": _MESH + (("enrol", "dvps", F_, ROOT),
                                ("authkey", "kid1", ("ci",), None, F_, False, "pubk", ROOT),
-                               ("redeem", "kid1", JOINER, "n1", 0, "sig:pubk", "dovm")),
+                               ("redeem", "kid1", JOINER, "n1", 0, "sig:pubk", "dvps")),
     },
     "pair": {
         "unsigned": (("pair", PEER, ME, F_, None, "eve"),),

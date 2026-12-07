@@ -1397,12 +1397,12 @@ mod tests {
         use std::sync::Arc;
         let host: Arc<dyn crate::host::HostServices> = Arc::new(NoHost);
         let mut l = crate::shell_gate::link_fixture::link(host.clone(), None, None);
-        l.name = "dovm-sim".into();
+        l.name = "dvps-sim".into();
         l.verified_name = None;
         assert_eq!(super::anchor_name(Some(&l)), None, "a presence name is no anchor");
-        assert_eq!(l.shown(), "dovm-sim", "the name the old path looked records up by");
-        l.verified_name = Some("dovm-sim".into());
-        assert_eq!(super::anchor_name(Some(&l)).as_deref(), Some("dovm-sim"), "a proved petname is");
+        assert_eq!(l.shown(), "dvps-sim", "the name the old path looked records up by");
+        l.verified_name = Some("dvps-sim".into());
+        assert_eq!(super::anchor_name(Some(&l)).as_deref(), Some("dvps-sim"), "a proved petname is");
         assert_eq!(super::anchor_name(None), None);
     }
 

@@ -833,21 +833,21 @@ fn require_known_device_names_the_known_devices() {
     std::fs::write(
         &p,
         serde_json::to_string(&json!([
-            {"name": "popos", "secret": sec},
+            {"name": "homebox", "secret": sec},
             {"name": "pixel", "secret": "c".repeat(64)},
         ]))
         .unwrap(),
     )
     .unwrap();
 
-    assert!(require_known_device("popos").is_ok());
+    assert!(require_known_device("homebox").is_ok());
     let err = require_known_device("zzz-not-a-device").unwrap_err();
     let msg = err.to_string();
     assert!(
         msg.contains("no device named 'zzz-not-a-device'"),
         "got: {msg}"
     );
-    assert!(msg.contains("popos"), "known names missing: {msg}");
+    assert!(msg.contains("homebox"), "known names missing: {msg}");
     assert!(msg.contains("pixel"), "known names missing: {msg}");
 
     unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") };
@@ -856,8 +856,8 @@ fn require_known_device_names_the_known_devices() {
 
 #[test]
 fn device_names_resolve_forgivingly_against_the_real_store() {
-    // Owner report: `add "pop os"` stored a name with a space, and `popos`
-    // could not find `pop-os`. Selecting verbs resolve to the stored spelling
+    // Owner report: `add "home box"` stored a name with a space, and `homebox`
+    // could not find `home-box`. Selecting verbs resolve to the stored spelling
     // when exactly one device matches; a legacy spaced name still resolves.
     use crate::device_names::canonicalize_cmd;
     let _guard = lock_test_config();
@@ -867,7 +867,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     std::fs::write(
         dir.join("devices.json"),
         serde_json::to_string(&json!([
-            {"name": "pop-os", "secret": "b".repeat(64)},
+            {"name": "home-box", "secret": "b".repeat(64)},
             {"name": "old box", "secret": "c".repeat(64)},
         ]))
         .unwrap(),
@@ -878,8 +878,8 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
         Ok(_) => unreachable!(),
         Err(e) => Err(e),
     };
-    for typed in ["pop-os", "popos", "PopOS", "pop os"] {
-        assert_eq!(shell(typed).unwrap(), "pop-os", "{typed}");
+    for typed in ["home-box", "homebox", "HomeBox", "home box"] {
+        assert_eq!(shell(typed).unwrap(), "home-box", "{typed}");
     }
     assert_eq!(shell("old box").unwrap(), "old box");
     assert_eq!(shell("old-box").unwrap(), "old box");
@@ -889,38 +889,38 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
     assert!(raw.contains("\"old box\""), "{raw}");
     // A forward target keeps its port.
     match canonicalize_cmd(Cmd::Forward {
-        target: "PopOS:5432".into(), lport: None, stdio: false, socks: false,
+        target: "HomeBox:5432".into(), lport: None, stdio: false, socks: false,
         port: 1080, bind: "127.0.0.1".into(), http_port: 0, allow_remote: false,
     }).unwrap() {
-        Cmd::Forward { target, .. } => assert_eq!(target, "pop-os:5432"),
+        Cmd::Forward { target, .. } => assert_eq!(target, "home-box:5432"),
         _ => unreachable!(),
     }
     // Two devices sharing the key: refused with both names, exit 3.
     std::fs::write(
         dir.join("devices.json"),
         serde_json::to_string(&json!([
-            {"name": "pop-os", "secret": "b".repeat(64)},
-            {"name": "pop-o-s", "secret": "c".repeat(64)},
+            {"name": "home-box", "secret": "b".repeat(64)},
+            {"name": "home-b-ox", "secret": "c".repeat(64)},
         ]))
         .unwrap(),
     )
     .unwrap();
-    let err = shell("PopOS").unwrap_err();
+    let err = shell("HomeBox").unwrap_err();
     assert_eq!(crate::exit_codes::classify(&err).code(), 3, "{err}");
     let msg = err.to_string();
-    assert!(msg.contains("pop-os") && msg.contains("pop-o-s"), "{msg}");
-    // A name being GIVEN is normalized: `devices rename x "Pop OS 2"`.
+    assert!(msg.contains("home-box") && msg.contains("home-b-ox"), "{msg}");
+    // A name being GIVEN is normalized: `devices rename x "Home Box 2"`.
     match canonicalize_cmd(Cmd::Devices {
-        action: Some(DevicesAction::Rename { old: "pop-os".into(), new: "Pop OS 2".into() }),
+        action: Some(DevicesAction::Rename { old: "home-box".into(), new: "Home Box 2".into() }),
         json: false,
     }).unwrap() {
         Cmd::Devices { action: Some(DevicesAction::Rename { old, new }), .. } => {
-            assert_eq!(old, "pop-os");
-            assert_eq!(new, "pop-os-2");
+            assert_eq!(old, "home-box");
+            assert_eq!(new, "home-box-2");
         }
         _ => unreachable!(),
     }
-    // `add "pop os"` names the new device pop-os-style, kind words untouched.
+    // `add "home box"` names the new device home-box-style, kind words untouched.
     match canonicalize_cmd(Cmd::Add {
         who: Some("Travel Laptop".into()), name: None, word: None, for_: Some(String::new()),
         allow: vec![], expires: None, reuse: None, out: None, via: None, withdraw: None, nearby: false,
@@ -1436,7 +1436,7 @@ fn devices_store_collision_increments_suffix() {
 #[test]
 fn known_peer_first_event_connects() {
     let mut saw: HashSet<String> = HashSet::new();
-    let n = "popos";
+    let n = "homebox";
     assert!(!saw.contains(n), "first event should connect");
     saw.insert(n.to_string());
     assert!(saw.contains(n));
@@ -1445,7 +1445,7 @@ fn known_peer_first_event_connects() {
 #[test]
 fn known_peer_repeat_while_seen_is_ignored() {
     let mut saw: HashSet<String> = HashSet::new();
-    let n = "dovm";
+    let n = "dvps";
     saw.insert(n.to_string());
     for _ in 0..5 {
         assert!(saw.contains(n), "repeat KnownPeer must be ignored");
@@ -1465,13 +1465,13 @@ fn known_peer_uses_device_name_not_pid() {
 #[test]
 fn known_peer_different_devices_not_skipped() {
     let mut saw: HashSet<String> = HashSet::new();
-    saw.insert("dovm".to_string());
+    saw.insert("dvps".to_string());
     assert!(
-        !saw.contains("popos"),
+        !saw.contains("homebox"),
         "different device must not be skipped"
     );
-    saw.insert("popos".to_string());
-    assert!(saw.contains("popos"));
+    saw.insert("homebox".to_string());
+    assert!(saw.contains("homebox"));
 }
 
 #[test]
@@ -2327,6 +2327,110 @@ fn replace_spans(s: &str, open: char, close: char, with: &str) -> String {
     out
 }
 
+/// Placeholders for what only the person knows: a file, a path, a command of
+/// their own, a code another device shows them, a new name they choose, a
+/// setting. tunlion cannot fill these in, so a printed command may hold them.
+const PERSON_ONLY: [&str; 19] = [
+    "file", "path", "local-path", "remote-path", "command", "cmd", "code", "invitation",
+    "code-or-invitation", "your-words", "setting", "value", "uid", "prefix", "n", "port", "id|path",
+    "new-name", "new-group",
+];
+
+/// What a person must type in before a printed command runs, though tunlion
+/// knows it: a `<...>` placeholder for a device, a peer, a key, a group, a
+/// service, a verb or "this device", and any 64-hex key. Empty when the
+/// command runs as printed. The owner was told `tunlion grant <64 hex> shell
+/// --on <ci-runner-key>` on a refusal: a key to copy and a placeholder zsh
+/// cannot even parse. Text that is not a placeholder (`</code>`, `<!--`) is
+/// not counted. Pure.
+pub(crate) fn must_fill_in(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = cmd;
+    while let Some(a) = rest.find('<') {
+        let Some(b) = rest[a + 1..].find('>') else { break };
+        let inner = &rest[a + 1..a + 1 + b];
+        let placeholder = !inner.is_empty()
+            && inner.chars().all(|c| c.is_ascii_alphanumeric() || " |-_{}.".contains(c));
+        if placeholder && !PERSON_ONLY.contains(&inner) {
+            out.push(format!("<{inner}>"));
+        }
+        rest = &rest[a + 1 + b + 1..];
+    }
+    let mut run = 0;
+    for c in cmd.chars() {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run == 64 {
+            out.push("a 64-hex key".to_string());
+        }
+    }
+    out
+}
+
+/// Every `tunlion <verb> ...` a line of text prints, each cut where our prose
+/// closes an inline command (see `printed_hints_parse_as_typed`).
+fn printed_commands(line: &str) -> Vec<&str> {
+    const STOPS: [&str; 18] = [
+        "`",
+        "'",
+        "\"",
+        "\\",
+        "  ",
+        " / ",
+        " && ",
+        ", ",
+        ": ",
+        "; ",
+        ". ",
+        ")",
+        " (",
+        " \u{b7}",
+        " \u{2014}",
+        " - ",
+        " to ",
+        " then ",
+    ];
+    let mut out = Vec::new();
+    for (i, _) in line.match_indices("tunlion ") {
+        // "tunlion" inside a longer word or a path is not a command.
+        if line[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || "_-/.".contains(c)) {
+            continue;
+        }
+        let rest = &line[i + "tunlion ".len()..];
+        let end = STOPS.iter().filter_map(|s| rest.find(s)).min().unwrap_or(rest.len());
+        out.push(&rest[..end]);
+    }
+    out
+}
+
+/// A rendered hint's commands, each run through clap and [`must_fill_in`]:
+/// the problems, one line each. Shared by every test that renders hints.
+pub(crate) fn hint_problems(text: &str) -> Vec<String> {
+    use clap::Parser;
+    let mut bad = Vec::new();
+    for line in text.lines() {
+        for hint in printed_commands(line) {
+            let fill = must_fill_in(hint);
+            if !fill.is_empty() {
+                bad.push(format!("`tunlion {hint}` needs {} typed in", fill.join(", ")));
+                continue;
+            }
+            // Pasted as printed, a period or comma glued to the last word
+            // becomes part of the argument (`--on laptop.`).
+            if hint.trim_end().ends_with(['.', ',', ';', ':']) {
+                bad.push(format!("`tunlion {hint}` ends in punctuation that would be pasted with it"));
+                continue;
+            }
+            let argv: Vec<&str> = std::iter::once("tunlion").chain(hint.split_whitespace()).collect();
+            if argv.len() > 2 {
+                if let Err(e) = Cli::try_parse_from(&argv) {
+                    bad.push(format!("`tunlion {hint}` does not parse: {}", e.to_string().lines().next().unwrap_or("")));
+                }
+            }
+        }
+    }
+    bad
+}
+
 #[test]
 fn printed_hints_parse_as_typed() {
     // The two scanners below each check ONE property of a printed hint: that
@@ -2370,52 +2474,34 @@ fn printed_hints_parse_as_typed() {
         })
         .collect();
 
-    const STOPS: [&str; 18] = [
-        "`",
-        "'",
-        "\"",
-        "\\",
-        "  ",
-        " / ",
-        " && ",
-        ", ",
-        ": ",
-        "; ",
-        ". ",
-        ")",
-        " (",
-        " \u{b7}",
-        " \u{2014}",
-        " - ",
-        " to ",
-        " then ",
-    ];
+    // Usage screens, not hints: they show a command's shape before anything
+    // is named, so a device placeholder there is the point. Each one listed.
+    const USAGE_SCREENS: [(&str, &str); 2] = [("src/mount.rs", "<peer>"), ("src/mount.rs", "<name>")];
 
     let mut bad = Vec::new();
     let mut checked = 0usize;
     for (rel, text) in product_sources() {
+        // A file that is test code throughout is not product text.
+        let test_only = text.lines().any(|l| l.trim() == "#![cfg(test)]");
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            for (i, _) in line.match_indices("tunlion ") {
-                // "tunlion" inside a longer word or a path is not a command.
-                if line[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || "_-/.".contains(c))
-                {
-                    continue;
-                }
-                let rest = &line[i + "tunlion ".len()..];
-                let end = STOPS
-                    .iter()
-                    .filter_map(|s| rest.find(s))
-                    .min()
-                    .unwrap_or(rest.len());
-                let hint = &rest[..end];
+            for hint in printed_commands(line) {
                 if hint.contains("...") {
                     continue;
+                }
+                let fill: Vec<String> = must_fill_in(hint)
+                    .into_iter()
+                    .filter(|p| !USAGE_SCREENS.contains(&(rel.as_str(), p.as_str())))
+                    .collect();
+                if !fill.is_empty() && !test_only {
+                    bad.push(format!(
+                        "  {rel}:{}: `tunlion {hint}` needs {} typed in; fill it in or name it in words\n    {}",
+                        n + 1,
+                        fill.join(", "),
+                        line.trim()
+                    ));
                 }
                 let hint = replace_spans(hint, '[', ']', " ");
                 let hint = replace_spans(&hint, '{', '}', "1");
@@ -2449,6 +2535,82 @@ fn printed_hints_parse_as_typed() {
             }
         }
     }
+    // The hints as RENDERED on this device: a key or a placeholder can come
+    // from the code that fills a hint in, which the scan above cannot see.
+    // The owner's refusal did exactly that: `tunlion grant <64 hex> shell
+    // --on <name-key>`, from a key lookup that fell back to a placeholder.
+    use crate::refusal::{Code, PeerFacts, remedy_for};
+    // Every shape of what is known about the peer: only paired, a mesh
+    // member, a runner in one key group, a runner in several.
+    let shapes = [
+        PeerFacts::default(),
+        PeerFacts { in_mesh: true, key_groups: None },
+        PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into()]) },
+        PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into(), "lab".into()]) },
+    ];
+    let mut rendered = vec![
+        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::owner_grant_shell_here("laptop"),
+        crate::grant_cmd::never_off_elsewhere("home-box", &[0xab; 32], "shell"),
+        crate::refusal::owner_grant_connect_on("ci-runner"),
+        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::grant_shell_cmd(
+            &crate::refusal::word(&crate::display_name()),
+            &crate::refusal::grant_target_for("a1b2c3d4e5f6a7b8c9d0", Some(&["ci".to_string()])),
+        ),
+        crate::access_ask::ask_cmd("mac"),
+        crate::exec_send::ends_soon_line("mac", 1_800_000_600, 1_800_000_000),
+        crate::refusal::ended_text("exec", "mac", "shell", 1_800_000_000, 1_800_000_060),
+        crate::fleet_ui::devices::review_hint(true).to_string(),
+        crate::fleet_ui::devices::review_hint(false).to_string(),
+        crate::fleet_ui::requests::render_approve_guard(3, "shell"),
+    ];
+    for code in [
+        Code::Expired,
+        Code::MembershipEnded,
+        Code::ShellOff,
+        Code::NotGranted,
+        Code::TunnelOff,
+        Code::Revoked,
+        Code::CertRevoked,
+        Code::Ceiling,
+        Code::UserDropUnavailable,
+        Code::Unrecognized,
+    ] {
+        for member in [false, true] {
+            for f in &shapes {
+                let (text, cmd) = remedy_for(code, "ci-runner", "laptop", None, member, f);
+                rendered.push(text);
+                rendered.extend(cmd);
+            }
+        }
+    }
+    for f in &shapes {
+        rendered.push(crate::refusal::owner_grant_shell_text("ci-runner", f));
+    }
+    // `grant`'s own refusals for a device outside the mesh, both of them.
+    {
+        use tunlion_objects::{Grant, GrantVerb, Grantee, Target, Verb};
+        let store = tunlion_objects::Store::new([0u8; 32]);
+        let local = filament_peerloop::access_store::LocalState::default();
+        for device_layer in [false, true] {
+            let mut g = Grant {
+                intro: None,
+                from: Grantee::Device([0xcd; 32]),
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::Device([0xab; 32]),
+                until: None,
+            };
+            let e = crate::grant_cmd::attach_intro(&mut g, &store, &local, [0xab; 32], device_layer, &[], 1_800_000_000)
+                .expect_err("a device outside the mesh is refused");
+            rendered.push(e.to_string());
+        }
+    }
+    for text in &rendered {
+        for p in hint_problems(text) {
+            bad.push(format!("  rendered: {p}\n    {text}"));
+        }
+    }
     assert!(
         checked >= 50,
         "parsed only {checked} printed hints; the extraction drifted from the \
@@ -2456,7 +2618,7 @@ fn printed_hints_parse_as_typed() {
     );
     assert!(
         bad.is_empty(),
-        "printed hints that clap rejects when typed as shown:\n{}",
+        "printed hints that do not run as typed (clap rejects them, or they need a key or a placeholder typed in):\n{}",
         bad.join("\n")
     );
 }
@@ -3847,9 +4009,9 @@ fn bare_code_width_decides_pair_vs_recv() {
 /// A bare known device name routes to pty.
 #[test]
 fn bare_known_device_is_shell() {
-    let known: std::collections::HashSet<String> = ["dovm"].iter().map(|s| s.to_string()).collect();
+    let known: std::collections::HashSet<String> = ["dvps"].iter().map(|s| s.to_string()).collect();
     assert_eq!(
-        classify_bare_token("dovm", &|_| false, &|t| known.contains(t), None),
+        classify_bare_token("dvps", &|_| false, &|t| known.contains(t), None),
         BareTarget::Shell
     );
 }
@@ -4312,8 +4474,8 @@ fn tour_screen_never_mints_an_identity() {
 fn the_default_device_name_is_the_short_hostname() {
     use crate::short_host_label as l;
     assert_eq!(l("laptop"), "laptop");
-    assert_eq!(l("Kabir-MacBook-Pro.local"), "kabir-macbook-pro");
-    assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
+    assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
+    assert_eq!(l("box123.example.net"), "box123");
     assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
     // Characters a DNS label cannot carry become single dashes, never
     // leading or trailing ones.

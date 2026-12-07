@@ -334,7 +334,7 @@ Held as a fallback only, not planned: forking webrtc-ice for in-WebRTC TCP/TLS c
 
 ## 11. Verification (the rig gate — nothing ships on "it compiles")
 
-On the do-vm ↔ other-do cross-machine rig:
+On the dvps ↔ other-do cross-machine rig:
 
 - **Baseline:** a transfer + a shell open succeed normally (UDP available), unchanged.
 - **UDP blocked:** `iptables`-DROP all UDP on the test box; assert a transfer and a shell

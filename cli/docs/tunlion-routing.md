@@ -28,7 +28,7 @@ the overlay. It is *not* "local"; the bytes still cross the internet, via Tailsc
 tunlion uses one word per concept, and **the word it prints is the word you type
 back**:
 
-- **peer** / **device**: a machine you connect to (`dovm`, `ipad`).
+- **peer** / **device**: a machine you connect to (`dvps`, `ipad`).
 - **route**: the path used, printed as *mode over interface*.
 - **mode**: `direct` or `relay`.
 - **interface**: a network interface: `eth0`, `wl1`, `tailscale0`, … (friendly
@@ -89,14 +89,14 @@ Any of these apply globally, or to one peer via `--peer`:
 
 ```
 tunlion set avoid tailscale              # global
-tunlion set avoid tailscale --peer dovm  # only when connecting to dovm
+tunlion set avoid tailscale --peer dvps  # only when connecting to dvps
 ```
 
-Per‑peer is the common case. Example: **dovm** has a public IP, so the Tailscale
-overlay is a slower detour for it. Avoid it just for dovm:
+Per‑peer is the common case. Example: **dvps** has a public IP, so the Tailscale
+overlay is a slower detour for it. Avoid it just for dvps:
 
 ```
-tunlion set avoid tailscale --peer dovm
+tunlion set avoid tailscale --peer dvps
 ```
 
 ## THREE WAYS, SAME THING: interactive, flags, JSON
@@ -107,7 +107,7 @@ Every setting can be driven three ways, all carrying identical information:
   interfaces (with the current ones pre‑checked); `tunlion set prefer` lets you
   reorder and toggle hard/soft with a keypress. The picker renders inline and
   leaves your scrollback intact.
-- **Flags** (scripts): `tunlion set avoid tailscale --peer dovm`,
+- **Flags** (scripts): `tunlion set avoid tailscale --peer dvps`,
   `tunlion set prefer wl1 --hard`.
 - **JSON** (agents): `tunlion set --json` prints the settings, valid values, and
   current state; an incomplete command prints machine‑readable guidance and exits
@@ -120,13 +120,13 @@ equivalent flat command so you learn it.
 ## EXAMPLES
 
 ```
-tunlion set avoid tailscale --peer dovm   # dovm: skip the Tailscale overlay
+tunlion set avoid tailscale --peer dvps   # dvps: skip the Tailscale overlay
 tunlion set only wifi                      # only ever use Wi‑Fi interfaces
 tunlion set prefer eth0 --hard             # always use wired when it's up
-tunlion set relay never --peer dovm        # dovm: direct only, never relay
-tunlion set avoid --peer dovm              # (terminal) pick interfaces to avoid, for dovm
+tunlion set relay never --peer dvps        # dvps: direct only, never relay
+tunlion set avoid --peer dvps              # (terminal) pick interfaces to avoid, for dvps
 tunlion get avoid                          # show the current membership
-tunlion unset avoid --peer dovm            # clear dovm's override
+tunlion unset avoid --peer dvps            # clear dvps's override
 ```
 
 ## SEE ALSO

@@ -776,12 +776,12 @@ mod tests {
         let relay = settings::find("relay").unwrap();
         assert!(!actions(relay, "auto", &Origin::Default, None, true).contains(&Action::Reset), "nothing stored, nothing to reset");
         assert!(!actions(relay, "auto", &Origin::Default, None, false).contains(&Action::Devices), "no devices to choose");
-        let on_device = actions(relay, "never", &Origin::Peer("dovm".into()), Some("dovm"), true);
+        let on_device = actions(relay, "never", &Origin::Peer("dvps".into()), Some("dvps"), true);
         assert!(on_device.contains(&Action::Reset));
         assert!(!on_device.contains(&Action::Devices), "a device's screen does not nest devices");
-        assert!(!actions(relay, "auto", &Origin::Global, Some("dovm"), true).contains(&Action::Reset), "inherited, not its own");
+        assert!(!actions(relay, "auto", &Origin::Global, Some("dvps"), true).contains(&Action::Reset), "inherited, not its own");
         assert_eq!(
-            action_label(&Action::Reset, relay, "never", Some("dovm"), "auto"),
+            action_label(&Action::Reset, relay, "never", Some("dvps"), "auto"),
             "Use the value for all devices \u{b7} auto"
         );
         let global_only = settings::find("wireguard").unwrap();

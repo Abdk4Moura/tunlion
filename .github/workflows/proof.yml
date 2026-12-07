@@ -63,6 +63,8 @@ jobs:
         run: python3 proofs/link_manager_model.py
       - name: Model-check the WireGuard preshared key (derivable, installed before up, rotation agreement; with mutants)
         run: python3 proofs/wg_psk_model.py --self-test
+      - name: Model-check the join matching code (commitment before reveal, MITM holding the code; with mutants)
+        run: python3 proofs/join_sas_model.py --self-test
       - name: Access model reference, fast tier (40 scenarios, exhaustive checks, vector rows, mutants)
         run: python3 proofs/access_model.py --fast --self-test
       - name: Model-check local discovery (ADMIT/REACH/GUARD/OFF/QUIET/BLIND/HELLO, with mutants)

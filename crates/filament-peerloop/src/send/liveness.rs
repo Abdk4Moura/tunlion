@@ -613,7 +613,7 @@ mod tests {
     }
 
     /// The 2026-11-28 replay of send-warm-link-lost-during-outage on the first
-    /// version of this fix (987027d8c, ci-worker-dovm-4, 3 of 24 still O2):
+    /// version of this fix (987027d8c, ci-worker-dvps-4, 3 of 24 still O2):
     /// the warm send rode the daemon's repaired local-network link, bravo's
     /// state frames kept arriving now and then, and the re-offer was never
     /// answered. A receiver that talks but does not answer the offer it owes

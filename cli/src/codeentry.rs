@@ -951,7 +951,7 @@ pub fn run_accept(prompt: &str) -> std::io::Result<Outcome> {
 // ------------------------------------------------------------- line prompt --
 //
 // The one reader behind every free-text question the CLI asks at a terminal
-// ("Shared path on dovm [.]:", "Press Enter to join, or type cancel:", the
+// ("Shared path on dvps [.]:", "Press Enter to join, or type cancel:", the
 // recovery phrase). A cooked `read_line` hands Esc to the terminal, which
 // echoes it as `^[` and leaves Ctrl-C as the only way out; in raw mode Esc
 // cancels, Ctrl-C interrupts, and both restore the terminal first.
@@ -1215,7 +1215,7 @@ mod tests {
 
     #[test]
     fn line_redraw_counts_visible_columns_and_rows() {
-        assert_eq!(visible_width("\x1b[1mdovm\x1b[0m [.]: "), 10);
+        assert_eq!(visible_width("\x1b[1mdvps\x1b[0m [.]: "), 10);
         assert_eq!(rows_below(0, 80), 0);
         assert_eq!(rows_below(80, 80), 0);
         assert_eq!(rows_below(81, 80), 1);
@@ -1475,10 +1475,10 @@ mod accept_tests {
 
     #[test]
     fn a_path_is_drawn_as_typed_and_judged_by_existence() {
-        let raw = typed("./Pop-OS.invite");
-        assert_eq!(accept_display(&raw), "./Pop-OS.invite");
+        let raw = typed("./Studio.invite");
+        assert_eq!(accept_display(&raw), "./Studio.invite");
         assert_eq!(judge_accept(&raw, &none).level, Level::Incomplete);
-        assert_eq!(judge_accept(&raw, &|p| p == "./Pop-OS.invite").level, Level::Ready);
+        assert_eq!(judge_accept(&raw, &|p| p == "./Studio.invite").level, Level::Ready);
     }
 
     #[test]

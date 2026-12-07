@@ -29,14 +29,14 @@ use crate::owner_proof::{confirm_yes_no, describe_object, open_initialized_store
 use crate::owner_sign::{self, Mode};
 use crate::ui;
 
-/// What the engine says about `dev` now: (frozen, cut at rank 2, cut).
+/// What the engine says about `dev` now: (frozen, cut for good, cut).
 fn cut_state(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> (bool, bool, bool) {
     let clock = now_utc_secs();
     let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
     let e = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let id = device_id(dev);
-    (e.is_frozen(&id), e.is_cut_at_rank2(&id), !e.device_ok(&id))
+    (e.is_frozen(&id), e.is_cut_final(&id), !e.device_ok(&id))
 }
 
 /// The open auth keys whose record a credential held on `dev` signed. Pure.
@@ -150,21 +150,23 @@ fn revoke_note(keys: &[String]) -> String {
     if keys.is_empty() { String::new() } else { format!(", auth keys revoked: {}", keys.join(", ")) }
 }
 
-/// `tunlion enrol <device-key> [--until <when>]`: enrol a device into the
-/// mesh with owner proof. The device is named by its full key, as `tunlion
-/// join` prints it on that device, so the screen compares exactly what is
-/// signed.
+/// `tunlion enrol <device> [--until <when>]`: enrol a device into the mesh
+/// with owner proof. The device is named the way `grant` and `freeze` name
+/// one: a name this device gave it, its full key (as `tunlion join` prints it
+/// there), or, with a person at the prompt, a unique key prefix; an ambiguous
+/// prefix is refused with the candidates listed by name. The screen shows the
+/// full key next to the name, so what is signed is compared exactly.
 pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
-    let dev = filament_peerloop::access_store::parse_device_id(device.trim()).ok_or_else(|| {
-        err(ExitKind::Usage, "name the device by its full key (64 hex characters), as `tunlion join` prints it there")
-    })?;
+    let mode = owner_sign::mode_here(json_out, yes, &auth)?;
+    let dev = crate::access_target::resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     let until = crate::grant_cmd::grant_until(until.as_deref(), now_utc_secs())?;
     let object = Object::Enrol { device: dev, until };
     let id = device_id(&dev);
-    match owner_sign::mode_here(json_out, yes, &auth)? {
+    let name = crate::access_target::label(&dev);
+    match mode {
         Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
         Mode::Queue => {
             let (added, count, review) = owner_sign::queue(&[object], me)?;
@@ -180,7 +182,7 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
             Err(owner_sign::queued_exit())
         }
         Mode::Sign => {
-            ui::say(&format!("Enrol this device into your mesh?\n  {id}"));
+            ui::say(&format!("Enrol this device into your mesh?\n  {name}  {id}"));
             ui::say("  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.");
             if !confirm_yes_no("  Enrol it? [y/N]: ", false)? {
                 return Err(err(ExitKind::Usage, "cancelled"));
@@ -189,7 +191,7 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
             if json_out {
                 ui::json_out(&json!({ "ok": true, "action": "enrol", "device": id, "hash": hash_id(&signed.hash()) }));
             } else {
-                ui::say(&format!("{} {} is enrolled", ui::paint(ui::Tone::Ok, "ok"), &id[..12]));
+                ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok")));
             }
             Ok(())
         }
@@ -205,11 +207,11 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
-    let (frozen, rank2, _) = cut_state(&ps, &me, &dev);
-    if rank2 {
+    let (frozen, final_cut, _) = cut_state(&ps, &me, &dev);
+    if final_cut {
         return Err(err(
             ExitKind::Denied,
-            format!("{name} was frozen or removed with a passkey or the recovery phrase, which is final: add it back as a new device"),
+            format!("{name} was frozen with the recovery phrase (nothing lifts that), or removed: add it back as a new device"),
         ));
     }
     if !frozen {
@@ -248,7 +250,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
                 }));
             } else if still {
                 ui::say(&format!(
-                    "  signed, but {name} is still frozen: a freeze needs owner proof of at least its own rank, not held on {name}"
+                    "  signed, but {name} is still frozen: a freeze made with a passkey is lifted only with the recovery phrase, and one made with an owner-device key by owner proof not held on {name}"
                 ));
             } else {
                 ui::say(&format!("{} {name} is no longer frozen", ui::paint(ui::Tone::Ok, "ok")));
@@ -327,8 +329,8 @@ pub(crate) fn plan_keep(
 }
 
 /// Whether re-signing `objects` needs rank-2 owner proof: a kept freeze or
-/// removal is re-signed at rank 2, so it never lapses with a rank-1 key
-/// (design section 4). `objects[0]` is the removal itself. Pure.
+/// removal is re-signed at rank 2 or more, so it does not lapse with a
+/// rank-1 key (design section 4). `objects[0]` is the removal itself. Pure.
 pub(crate) fn needs_rank2(objects: &[Object]) -> bool {
     objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
 }

@@ -95,7 +95,7 @@ def due(applied, failed, failed_want, want, now, m=frozenset()):
 
 KEYS = ["k1", "k2"]
 ADDRS = ["a1", "a2"]
-NAMES = ["dovm", "mac"]
+NAMES = ["dvps", "mac"]
 
 
 def worlds():
@@ -103,12 +103,12 @@ def worlds():
     is remembered and under which name, whether it is a member; hosts file,
     previous verdicts and the fresh check result per name."""
     dev_states = []
-    for live in [None, "dovm", "mac"]:
-        for known in [None, "dovm", "mac"]:
+    for live in [None, "dvps", "mac"]:
+        for known in [None, "dvps", "mac"]:
             for member in [False, True]:
                 dev_states.append((live, known, member))
     for d1, d2 in itertools.product(dev_states, repeat=2):
-        for hosts in [frozenset(), frozenset(["dovm"])]:
+        for hosts in [frozenset(), frozenset(["dvps"])]:
             for prev in itertools.product([None, ABSENT, RESOLVES], repeat=2):
                 for fresh in itertools.product([ABSENT, RESOLVES, UNKNOWN], repeat=2):
                     for mesh in [None, "lion"]:

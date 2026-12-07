@@ -162,7 +162,7 @@ pub fn render_approve_guard(request_id: u64, cap: &str) -> String {
     format!(
         "{err} request {request_id} asks for {label}, which is deliberate access. Name it and bound it:\n  {fix}",
         err = ui::paint(Tone::Err, ui::glyph_err()),
-        fix = format!("tunlion requests approve {request_id} --allow <capability> --for 1h"),
+        fix = format!("tunlion requests approve {request_id} --allow {} --for 1h", crate::refusal::word(cap)),
     )
 }
 
@@ -338,7 +338,7 @@ mod tests {
     fn entry(id: u64, wants: Option<filament_peerloop::consent::Ask>) -> RequestEntry {
         RequestEntry {
             id,
-            peer: "macs-macbook-pro".into(),
+            peer: "work-macbook-pro".into(),
             capability: "shell".into(),
             ago: "12m ago".into(),
             via: None,

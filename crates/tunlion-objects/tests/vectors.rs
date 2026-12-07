@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 38);
+    assert_eq!(objs.len(), 41);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -87,7 +87,7 @@ fn objects_built_here_match_the_reference_bytes() {
     let d = doc();
     let by_name = |n: &str| objects(&d).into_iter().find(|o| o.0 == n).unwrap().1;
     let now = d["now"].as_u64().unwrap();
-    let (phrase, mac, pop, dovm, ci1, ana) = (key(1).1, key(10).1, key(11).1, key(12).1, key(14).1, key(20).1);
+    let (phrase, mac, pop, dvps, ci1, ana) = (key(1).1, key(10).1, key(11).1, key(12).1, key(14).1, key(20).1);
 
     let genesis = Object::Genesis {
         cred: Credential {
@@ -157,7 +157,7 @@ fn objects_built_here_match_the_reference_bytes() {
     let request =
         sign(Object::Request { grant: jellyfin(now + 4 * 86_400), at: now, note: Some("for movie night".into()) }, 20);
     assert_eq!(request.encode(), by_name("request"));
-    let pair = sign(Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dovm) }, 11);
+    let pair = sign(Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dvps) }, 11);
     assert_eq!(pair.encode(), by_name("pair-introduced"));
     // The answer's scope is the grant it makes, under ana's pair.
     let scope = Grant { intro: Some(pair.hash()), ..jellyfin(now + 2 * 86_400) };
@@ -181,6 +181,13 @@ fn objects_built_here_match_the_reference_bytes() {
         prev: chain::ZERO,
     };
     assert_eq!(sign(h0, 11).encode(), by_name("history-0"));
+
+    // A removal keeping nothing encodes as before keep existed; one that
+    // keeps keys sends them in canonical order, whatever order it was given.
+    let okmac = PublicKey::ed25519(key(3).1);
+    assert_eq!(sign(Object::CredRm { key: okmac.clone(), keep: vec![] }, 1).encode(), by_name("cred-rm"));
+    let keep = vec![PublicKey::ed25519(x1), PublicKey::ed25519(ana), PublicKey::ed25519(x1)];
+    assert_eq!(sign(Object::CredRm { key: okmac, keep }, 1).encode(), by_name("cred-rm-keep"));
 }
 
 #[test]
@@ -190,7 +197,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 38);
+    assert_eq!(st.len(), 41);
     assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -211,14 +218,14 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 21);
+    assert_eq!(refusals.len(), 28);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 38);
+    assert_eq!(st.len(), 41);
 }
 
 #[test]

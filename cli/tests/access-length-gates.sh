@@ -6,7 +6,7 @@
 #   TUNLION_BIN=/path/to/tunlion ./access-length-gates.sh
 #
 # The owner (alpha) enrols two of its devices: charlie, the device being
-# reached (the owner's Mac on 2026-12-01), and bravo, the one asking (dovm).
+# reached (the owner's Mac on 2026-12-01), and bravo, the one asking (dvps).
 # A device of the owner's own fleet holds no shell on another until it is
 # granted, so bravo's shell on charlie comes only from an ask charlie's owner
 # approves, filed by bravo's real `exec --request`. charlie holds an access

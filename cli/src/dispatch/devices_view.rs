@@ -195,36 +195,66 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// The human `devices` block for members through an auth key, or `None`
-/// when there are none.
-pub(crate) fn key_members_block(warm: Option<&Value>) -> Option<String> {
+/// The `--json` rows for members through an auth key that have no record
+/// here, for the human `devices` block. Temporary ones are counted there,
+/// not listed; `devices --json` lists each one.
+pub(crate) fn key_member_rows_here(warm: Option<&Value>) -> Vec<Value> {
     let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
-    let rows = key_member_rows(&records, warm);
-    (!rows.is_empty()).then(|| key_members_text(&rows))
+    key_member_rows(&records, warm)
 }
 
-/// The text of that block, from the `--json` rows. Pure.
-pub(crate) fn key_members_text(rows: &[Value]) -> String {
-    let mut out = vec!["  KEY-JOINED  /  members through an auth key".to_string()];
+fn key_member_groups(r: &Value) -> Vec<&str> {
+    r["membership"]["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// The text of that block, from the `--json` rows. Temporary members (CI
+/// runners, which come and go by the dozen under one key) are one line per
+/// group, "6 runners (temporary, group ci), 2 online"; `devices --json`
+/// lists each one (a `-v` view would mix debug logging into the list). Pure.
+pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
+    use crate::fleet_ui::devices::{name_cell, status_cell};
+    let mut out = vec![format!(
+        "  {}  {}",
+        ui::paint(ui::Tone::Bold, "KEY-JOINED"),
+        ui::paint(ui::Tone::Dim, "members through an auth key")
+    )];
+    let mut temporary: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
     for r in rows {
-        let status = r["status"].as_str().unwrap_or("");
-        let groups: Vec<&str> = r["membership"]["groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let groups = key_member_groups(r);
+        if r["ephemeral"].as_bool() == Some(true) {
+            let e = temporary.entry(groups.join(",")).or_default();
+            e.0 += 1;
+            e.1 += usize::from(r["status"].as_str() == Some("online"));
+            continue;
+        }
+        // `doctor`'s shape: name, one status word (the only colour), a
+        // short detail. Its key and membership are in `devices --json`.
+        let (word, tone) = match r["status"].as_str() {
+            Some("online") => ("online", ui::Tone::Ok),
+            Some("offline") => ("offline", ui::Tone::Dim),
+            _ => ("unknown", ui::Tone::Dim),
+        };
         out.push(format!(
-            "     {}  {}  groups: {}  key {}{}",
-            r["name"].as_str().unwrap_or(""),
-            status,
-            groups.join(","),
-            r["membership"]["keyId"].as_str().unwrap_or(""),
-            if r["ephemeral"].as_bool() == Some(true) { "  ephemeral" } else { "" },
+            "    {} {}{}",
+            name_cell(r["name"].as_str().unwrap_or(""), w),
+            status_cell(word, tone),
+            ui::paint(ui::Tone::Dim, &format!("group {}", groups.join(", "))),
         ));
+    }
+    for (groups, (n, online)) in &temporary {
+        let what = if *n == 1 { "runner" } else { "runners" };
+        let group = match groups.as_str() {
+            "" => String::new(),
+            g if g.contains(',') => format!(", groups {g}"),
+            g => format!(", group {g}"),
+        };
+        out.push(format!("    {n} {what} (temporary{group}), {online} online"));
+    }
+    if !temporary.is_empty() {
+        out.push(ui::paint(ui::Tone::Dim, "    each one: tunlion devices --json"));
     }
     out.join("\n")
 }
@@ -342,6 +372,30 @@ mod split_by_ping_tests {
         assert_eq!(key_member_online("k", false, &set(&[]), &set(&[])), None);
     }
 
+    /// Temporary key members are counted per group, not listed one by one:
+    /// the owner's list held a line per CI runner. `--json` lists each.
+    #[test]
+    fn temporary_key_members_are_one_line_per_group() {
+        let member = |b: u8, groups: &[&str], ephemeral: bool| filament_peerloop::authkey_access::KeyMember {
+            device: [b; 32],
+            key_id: "79f5a8270fccf810".into(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+            until: 1_900_000_000,
+            ephemeral,
+        };
+        let mut rows: Vec<Value> = (1..=6u8)
+            .map(|b| key_member_row(&member(b, &["ci"], true), &format!("runner{b}"), Some(b <= 2), None))
+            .collect();
+        rows.push(key_member_row(&member(9, &["lab"], false), "lab-box", Some(true), None));
+        let s = ui::strip_ansi(&key_members_text(&rows, 20));
+        assert!(s.contains("6 runners (temporary, group ci), 2 online"), "{s}");
+        assert!(!s.contains("runner1"), "no per-runner line: {s}");
+        assert!(s.contains("lab-box"), "a standing member keeps its line: {s}");
+        assert!(s.contains("tunlion devices --json"), "{s}");
+        // The JSON rows still carry every runner, one row each.
+        assert_eq!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).count(), 6);
+    }
+
     fn warm(names: &[&str]) -> Value {
         json!({ "ok": true, "links": names.iter().map(|n| json!({ "name": n, "warm": true })).collect::<Vec<_>>() })
     }
@@ -356,10 +410,10 @@ mod split_by_ping_tests {
     #[test]
     fn answered_and_command_process_links_are_kept() {
         let v = split_by_ping(
-            warm(&["pop-os", "mac"]),
-            &[("pop-os".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
+            warm(&["studio", "mac"]),
+            &[("studio".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
         );
-        assert_eq!(kept(&v), vec!["mac".to_string(), "pop-os".to_string()]);
+        assert_eq!(kept(&v), vec!["mac".to_string(), "studio".to_string()]);
         assert!(silent_names(Some(&v)).is_empty());
     }
 

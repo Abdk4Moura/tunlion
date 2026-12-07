@@ -32,7 +32,7 @@ optimization wireguard-go added. Confirmed structural ceilings:
 3. Single core: one task pumps the TUN for the whole node (`l3.rs:216`); one task
    per link drains datagrams to the TUN (`l3.rs:376`). Classic one-flow-one-core.
 4. UDP-only, so it eats the same UDP rate policer we measured on the
-   do-vm <-> other-do link (TCP 2.0 Gbps, UDP throttled ~1.3 Gbps). Relay links
+   dvps <-> other-do link (TCP 2.0 Gbps, UDP throttled ~1.3 Gbps). Relay links
    carry no L3 at all. Default overlay MTU ~1280, which maximizes packet count.
 
 ### Why it was built this way (the real reason, not a strawman)
@@ -270,7 +270,7 @@ name; that is worth a separate fix and is not done.
 
 ## 2026-09-07, correction: kernel-direct works, and my rig said otherwise
 
-Plain kernel WireGuard between do-vm and the KVM VPS, no tunlion involved:
+Plain kernel WireGuard between dvps and the KVM VPS, no tunlion involved:
 
     endpoint: 162.35.114.254:51999
     latest handshake: 11 seconds ago

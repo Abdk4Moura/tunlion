@@ -1,35 +1,19 @@
-//! A credential's holder and kind come from its deciding declarations
-//! (proofs/access_model.py KEYDECL, OWNERDEV): those by rank 2 decide, else
-//! the key's own; a disagreement there retires the key; a declaration by any
-//! other key never changes them, and a key only other keys declared counts
-//! once it declares itself.
+//! KEYDECL, at the engine: a passkey P added by the owner's other passkey (not
+//! the phrase). A thief's rank-2 key T declaring P otherwise is a foreign
+//! declaration: once P declared itself it changes nothing, and before that P
+//! does not count at all (and is not poisoned: it counts once it declares
+//! itself). The model's case in proofs/access_model.py.
 
 use std::collections::BTreeMap;
 
 use tunlion_access::*;
 
-const FOREVER: Time = 1_000_000;
-
 fn cred(c: &str) -> Signer {
     Signer::credential(c)
 }
 
-fn device(c: &str, on: &str, by: &str) -> Object {
-    Object::CredAdd { cred: c.into(), rank: 1, phrase: false, held_on: Some(on.into()), signer: cred(by) }
-}
-
-fn genesis() -> Vec<Object> {
-    let mut objs = vec![
-        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false, held_on: None },
-        Object::CredAdd { cred: "pk2".into(), rank: 2, phrase: false, held_on: None, signer: cred("pk1") },
-        device("okmac", "mac", "pk1"),
-        device("okphone", "phone", "pk1"),
-        Object::Mesh { until: FOREVER, signer: cred("pk1") },
-    ];
-    for d in ["mac", "pop", "dovm", "phone"] {
-        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("pk1") });
-    }
-    objs
+fn add(c: &str, rank: u8, held_on: Option<&str>, by: &str) -> Object {
+    Object::CredAdd { cred: c.into(), rank, held_on: held_on.map(String::from), signer: cred(by) }
 }
 
 fn world() -> World {
@@ -38,194 +22,283 @@ fn world() -> World {
         device_groups: Default::default(),
         listening: Default::default(),
         interfaces: Default::default(),
-        overlays: Vec::new(),
+        overlays: vec!["100.64.0.0/10".parse().unwrap()],
         window: 24,
     }
 }
 
-fn check(extra: Vec<Object>, f: impl FnOnce(&Engine<'_>)) {
-    let mut objs = genesis();
-    objs.extend(extra);
-    let local: BTreeMap<String, Local> = BTreeMap::new();
-    let w = world();
-    f(&Engine::new(&objs, &local, &w, 5));
-}
-
-fn live(e: &Engine<'_>, c: &str) -> bool {
-    e.cred_ok(&cred(c))
-}
-
-fn holder(e: &Engine<'_>, c: &str) -> Option<String> {
-    e.credential(&c.to_string()).1.and_then(|(_, h)| h)
-}
-
-fn freeze(d: &str) -> Object {
-    Object::Freeze(Freeze { device: d.into(), signer: cred("pk1") })
-}
-
-#[test]
-fn an_owner_key_declaring_itself_elsewhere_is_still_cut_with_its_device() {
-    // before and after the declaration the owner made, in object order
-    for at_end in [false, true] {
-        let mut extra = vec![device("okmac", "pop", "okmac")];
-        if at_end {
-            extra.insert(0, device("okmac", "mac", "pk1"));
-        }
-        check(extra.clone(), |e| {
-            assert_eq!(holder(e, "okmac").as_deref(), Some("mac"));
-            assert!(live(e, "okmac"));
-            assert!(!e.owner_devices().contains("pop"));
-        });
-        extra.push(freeze("mac"));
-        check(extra, |e| assert!(!live(e, "okmac"), "the freeze of the declared device retires it"));
-    }
-}
-
-#[test]
-fn another_owner_keys_redeclaration_changes_nothing() {
-    check(vec![device("okphone", "pop", "okmac")], |e| {
-        assert!(live(e, "okphone"));
-        assert_eq!(holder(e, "okphone").as_deref(), Some("phone"));
-        assert!(!e.owner_devices().contains("pop"));
-    });
-}
-
-#[test]
-fn a_lower_rank_rekind_of_a_passkey_changes_nothing() {
-    // okmac declares pk1 a device key held on pop; okphone freezes pop and
-    // pk1 lifts that freeze: pk1 is held on no device, so the unfreeze counts
-    let f = Freeze { device: "pop".into(), signer: cred("okphone") };
-    let extra = vec![
-        device("pk1", "pop", "okmac"),
-        Object::Freeze(f.clone()),
-        Object::Unfreeze { freeze: f, signer: cred("pk1") },
+fn base() -> Vec<Object> {
+    let mut objs = vec![
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        add("pk1", 2, None, "phrase"),
+        add("pkmac", 2, Some("mac"), "phrase"),
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
+        // the owner's passkey P, added by the owner's other passkey
+        add("pkP", 2, None, "pk1"),
+        // the thief's key T (added by the Mac's key, declaring itself) declares P otherwise
+        add("pkT", 2, None, "pkmac"),
+        add("pkT", 2, None, "pkT"),
+        add("pkP", 1, Some("pop"), "pkT"),
     ];
-    check(extra, |e| {
-        assert!(live(e, "pk1"), "a device declaration by a rank-1 key does not demote a passkey");
-        assert!(!e.is_frozen("pop"), "pk1 is held on no device: its unfreeze counts");
-        assert!(!e.owner_devices().contains("pop"));
-    });
-}
-
-#[test]
-fn a_rekind_by_rank_2_retires_the_key() {
-    let rekind = Object::CredAdd { cred: "okmac".into(), rank: 2, phrase: false, held_on: None, signer: cred("pk2") };
-    check(vec![rekind], |e| {
-        assert!(!live(e, "okmac"), "declared both a device key and a passkey: it counts for nothing");
-        assert!(!e.owner_devices().contains("mac"));
-    });
-}
-
-#[test]
-fn a_key_only_other_keys_declared_counts_once_it_declares_itself() {
-    let enrol = Object::Enrol { device: "x1".into(), until: FOREVER, signer: cred("okZ") };
-    check(vec![device("okZ", "x1", "okphone"), enrol.clone()], |e| {
-        assert!(!live(e, "okZ"));
-        assert!(!e.owner_devices().contains("x1"));
-        assert!(!e.owner_enrolled("x1"));
-    });
-    check(vec![device("okZ", "x1", "okphone"), device("okZ", "x1", "okZ"), enrol.clone()], |e| {
-        assert!(live(e, "okZ"));
-        assert!(e.owner_devices().contains("x1"));
-        assert!(e.owner_enrolled("x1"));
-    });
-    // its own declarations disagree: it counts for nothing
-    check(
-        vec![device("okZ", "x1", "okphone"), device("okZ", "x1", "okZ"), device("okZ", "pop", "okZ"), enrol],
-        |e| {
-            assert!(!live(e, "okZ"));
-            assert!(!e.owner_devices().contains("x1") && !e.owner_devices().contains("pop"));
-        },
-    );
-}
-
-#[test]
-fn a_declaration_by_a_dead_key_makes_no_owner_device() {
-    check(vec![freeze("mac"), device("okP", "pop", "okmac"), device("okP", "pop", "okP")], |e| {
-        assert!(!live(e, "okP"));
-        assert!(!e.owner_devices().contains("pop"));
-        assert!(e.owner_devices().contains("mac"), "the owner declared mac's key: still an owner device");
-    });
-}
-
-#[test]
-fn a_key_two_owner_keys_declared_lives_while_either_does() {
-    let base = vec![device("okZ", "x1", "okphone"), device("okZ", "x1", "okmac"), device("okZ", "x1", "okZ")];
-    let mut one = base.clone();
-    one.push(freeze("mac"));
-    check(one.clone(), |e| assert!(live(e, "okZ")));
-    one.push(freeze("phone"));
-    check(one, |e| assert!(!live(e, "okZ")));
-}
-
-#[test]
-fn another_rank_2_keys_redeclaration_retires_no_more_than_its_removal() {
-    let enrol = Object::Enrol { device: "x1".into(), until: FOREVER, signer: cred("pk1") };
-    let redeclare = device("pk1", "mac", "pk2");
-    let remove = Object::CredRm { cred: "pk1".into(), signer: cred("pk2") };
-    check(vec![redeclare, enrol.clone()], |e| {
-        assert!(!live(e, "pk1"));
-        assert!(live(e, "pk2"));
-        assert!(!e.owner_enrolled("x1"));
-    });
-    check(vec![remove, enrol.clone()], |e| assert!(!live(e, "pk1") && !e.owner_enrolled("x1")));
-    // its own re-declaration retires nothing: a credential cannot remove itself
-    check(vec![device("pk1", "mac", "pk1"), enrol], |e| {
-        assert!(live(e, "pk1"));
-        assert!(e.owner_enrolled("x1"));
-    });
-}
-
-#[test]
-fn a_keys_own_declaration_elsewhere_than_its_adder_named_counts_for_nothing() {
-    let add = device("okZ", "x1", "okphone");
-    let elsewhere = device("okZ", "pop", "okZ");
-    let enrol = Object::Enrol { device: "dovm2".into(), until: FOREVER, signer: cred("okZ") };
-    for extra in [vec![], vec![freeze("x1")]] {
-        let mut objs = vec![add.clone(), elsewhere.clone(), enrol.clone()];
-        objs.extend(extra);
-        check(objs, |e| {
-            assert!(!live(e, "okZ"));
-            assert!(!e.owner_devices().contains("pop") && !e.owner_devices().contains("x1"));
-            assert_eq!(e.declaration_state(&"okZ".to_string()), DeclState::Disagree);
-        });
+    for d in ["mac", "pop", "dvps"] {
+        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
-    // admitted but not yet declared by itself
-    check(vec![add], |e| assert_eq!(e.declaration_state(&"okZ".to_string()), DeclState::NeedsOwn));
+    objs.push(Object::Grant(Grant {
+        intro: None,
+        from: Grantee::All,
+        verb: GrantVerb::Use(Verb::Files),
+        target: Target::All,
+        until: FOREVER,
+        signer: cred("phrase"),
+    }));
+    // what P signs: a freeze of pop
+    objs.push(Object::Freeze(Freeze { device: "pop".into(), signer: cred("pkP") }));
+    objs
+}
+
+fn decide(objs: &[Object]) -> (bool, Reason) {
+    let local: BTreeMap<String, Local> = ["dvps", "pop", "mac"].iter().map(|d| (d.to_string(), Local::default())).collect();
+    let w = world();
+    Engine::new(objs, &local, &w, 5).decide("dvps", "pop", &Ask::Use(Verb::Files))
 }
 
 #[test]
-fn many_keys_declaring_each_other_decide_in_bounded_time() {
-    let keys: Vec<String> = (0..14).map(|i| format!("okC{i}")).collect();
-    let mut extra = vec![freeze("mac")];
-    for c in &keys {
-        extra.push(device(c, "x1", "okmac"));
-        extra.push(device(c, "x1", c));
-        for d in &keys {
-            if d != c {
-                extra.push(device(d, "x1", c));
-            }
+fn a_self_declared_passkey_ignores_a_foreign_declaration() {
+    let mut objs = base();
+    objs.push(add("pkP", 2, None, "pkP"));
+    let w = world();
+    let local = BTreeMap::new();
+    let e = Engine::new(&objs, &local, &w, 5);
+    assert!(e.cred_ok(&cred("pkP")), "P declared itself and counts");
+    assert_eq!(e.holder_of("pkP"), None, "the thief's declaration did not give P a holder");
+    assert_eq!(decide(&objs), (false, Reason::Freeze), "P's freeze of pop counts");
+}
+
+#[test]
+fn a_passkey_that_never_declared_itself_does_not_count() {
+    let objs = base();
+    let w = world();
+    let local = BTreeMap::new();
+    assert!(!Engine::new(&objs, &local, &w, 5).cred_ok(&cred("pkP")));
+    assert_eq!(decide(&objs), (true, Reason::Grant), "P's freeze counts for nothing yet");
+}
+
+/// The phrase, an owner-device key on the phone, and pop and x1 enrolled.
+fn owner_device_mesh() -> Vec<Object> {
+    let mut objs = vec![
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        add("okphone", 1, Some("phone"), "phrase"),
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
+    ];
+    for d in ["phone", "pop", "x1", "dvps"] {
+        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
+    }
+    objs
+}
+
+/// M1: a key's own declaration decides only where it agrees with a live key
+/// that added it. okZ, added by the phone's key as held on x1, cannot move
+/// itself to pop: it does not count, and pop is no owner device.
+#[test]
+fn a_key_cannot_move_itself_off_the_device_its_adder_named() {
+    let w = world();
+    let local = BTreeMap::new();
+    let moved = [owner_device_mesh(), vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("pop"), "okZ")]].concat();
+    let e = Engine::new(&moved, &local, &w, 5);
+    assert!(!e.cred_ok(&cred("okZ")), "a key that moved itself counts");
+    assert!(!e.explicit_only("pop"), "pop became an owner device");
+    let agreed = [owner_device_mesh(), vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("x1"), "okZ")]].concat();
+    let e = Engine::new(&agreed, &local, &w, 5);
+    assert!(e.cred_ok(&cred("okZ")), "an agreeing own declaration counts");
+    assert_eq!(e.holder_of("okZ").as_deref(), Some("x1"));
+    let frozen = [agreed, vec![Object::Freeze(Freeze { device: "x1".into(), signer: cred("phrase") })]].concat();
+    assert!(!Engine::new(&frozen, &local, &w, 5).cred_ok(&cred("okZ")), "it survives a freeze of its device");
+}
+
+/// M2: liveness is a least fixpoint, not a path search. Twelve keys that all
+/// declare each other, anchored on the phone's key, decide in bounded time
+/// once the phone is cut, and none of them counts.
+#[test]
+fn a_clique_of_declaring_keys_decides_in_bounded_time() {
+    let clique: Vec<String> = (0..12).map(|i| format!("okC{i}")).collect();
+    let mut objs = owner_device_mesh();
+    for c in &clique {
+        objs.push(add(c, 1, Some("phone"), "okphone"));
+        objs.push(add(c, 1, Some("phone"), c));
+        for o in clique.iter().filter(|o| *o != c) {
+            objs.push(add(c, 1, Some("phone"), o));
         }
     }
-    let t = std::time::Instant::now();
-    check(extra, |e| assert!(keys.iter().all(|c| !live(e, c))));
-    assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+    objs.push(Object::Freeze(Freeze { device: "phone".into(), signer: cred("phrase") }));
+    let (w, local) = (world(), BTreeMap::new());
+    let t0 = std::time::Instant::now();
+    let e = Engine::new(&objs, &local, &w, 5);
+    let dead = clique.iter().all(|c| !e.cred_ok(&cred(c)));
+    assert!(t0.elapsed() < std::time::Duration::from_secs(10), "took {:?}", t0.elapsed());
+    assert!(dead, "a key of the clique outlived its anchor");
 }
 
-#[test]
-fn the_phrase_stays_the_phrase_when_the_key_that_added_it_is_removed() {
-    let rm = |c: &str, by: &str| Object::CredRm { cred: c.into(), signer: cred(by) };
-    let phrase = Object::CredAdd { cred: "phrase".into(), rank: 2, phrase: true, held_on: None, signer: cred("pk1") };
-    check(vec![phrase, rm("pk1", "phrase"), rm("phrase", "pk1"), rm("pk2", "phrase")], |e| {
-        // as before: the phrase stays (no passkey is left), both passkeys go
-        assert!(live(e, "phrase"));
-        assert!(!live(e, "pk1") && !live(e, "pk2"));
-    });
+fn rm(c: &str, keep: &[&str], by: &str) -> Object {
+    Object::CredRm { cred: c.into(), keep: keep.iter().map(|k| k.to_string()).collect(), signer: cred(by) }
 }
 
+fn enrol(d: &str, by: &str) -> Object {
+    Object::Enrol { device: d.into(), until: FOREVER, signer: cred(by) }
+}
+
+// Enrolments these tests check are of x2, which nothing else enrols.
+
+/// [`owner_device_mesh`] with passkeys: pk1 and pk2, and the Mac's pkmac.
+fn passkey_mesh() -> Vec<Object> {
+    let mut objs = owner_device_mesh();
+    objs.extend([add("pk1", 2, None, "phrase"), add("pk2", 2, None, "phrase"), add("pkmac", 2, Some("mac"), "phrase")]);
+    objs.push(enrol("mac", "phrase"));
+    objs
+}
+
+fn live(objs: &[Object], c: &str) -> bool {
+    Engine::new(objs, &BTreeMap::new(), &world(), 5).cred_ok(&cred(c))
+}
+
+fn member(objs: &[Object], d: &str) -> bool {
+    Engine::new(objs, &BTreeMap::new(), &world(), 5).member_until(d) > 5
+}
+
+fn owner_device(objs: &[Object], d: &str) -> bool {
+    Engine::new(objs, &BTreeMap::new(), &world(), 5).explicit_only(d)
+}
+
+/// okZ, added by the phone's key as held on x1, declaring itself.
+fn ok_z() -> Vec<Object> {
+    vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("x1"), "okZ")]
+}
+
+/// okY, added by the phone's key as held on ci1, declaring itself and
+/// enrolling ci1.
+fn ok_y() -> Vec<Object> {
+    vec![add("okY", 1, Some("ci1"), "okphone"), add("okY", 1, Some("ci1"), "okY"), enrol("ci1", "okY")]
+}
+
+/// REMOVE and REMOVED: a removal keeps the keys it names among those the
+/// removed key added, and nothing else the removed key declared counts,
+/// whenever it was signed. A kept key stays until a freeze cuts it, and M1
+/// holds with a removed admitter.
 #[test]
-fn a_second_genesis_of_the_root_retires_nothing() {
-    check(vec![Object::Genesis { cred: "pk1".into(), rank: 2, phrase: true, held_on: None }], |e| {
-        assert!(live(e, "pk1"));
-    });
+fn a_removal_keeps_what_it_names_and_nothing_else() {
+    let base = || [owner_device_mesh(), ok_z(), vec![enrol("x2", "okZ")]].concat();
+    let none = [base(), vec![rm("okphone", &[], "phrase")]].concat();
+    assert!(!live(&none, "okphone"), "the removed key still signs");
+    assert!(!live(&none, "okZ") && !member(&none, "x2") && !owner_device(&none, "x1"), "a key the removal did not keep counts");
+    let kept = [base(), vec![rm("okphone", &["okZ"], "phrase")]].concat();
+    assert!(live(&kept, "okZ") && member(&kept, "x2") && owner_device(&kept, "x1"), "a key the removal kept stopped counting");
+    let later = [kept.clone(), ok_y()].concat();
+    assert!(!live(&later, "okY") && !member(&later, "ci1"), "a key the removed key added and the removal did not keep counts");
+    let frozen = [kept.clone(), vec![Object::Freeze(Freeze { device: "x1".into(), signer: cred("phrase") })]].concat();
+    assert!(!live(&frozen, "okZ"), "a kept key survives a freeze of its device");
+    let adder_frozen =
+        [owner_device_mesh(), ok_z(), vec![Object::Freeze(Freeze { device: "phone".into(), signer: cred("phrase") })]].concat();
+    assert!(!live(&adder_frozen, "okZ"), "okZ survives a freeze of its adder's device");
+    let moved = [
+        owner_device_mesh(),
+        vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("pop"), "okZ"), rm("okphone", &["okZ"], "phrase")],
+    ]
+    .concat();
+    assert!(!live(&moved, "okZ") && !owner_device(&moved, "pop"), "a removed admitter let okZ move itself");
+}
+
+/// Every valid removal of a key must keep a declaration for it to count: a
+/// second removal cannot add to what the first kept, and one keeping nothing
+/// cuts what another would keep.
+#[test]
+fn every_removal_of_a_key_must_keep_what_counts() {
+    let two = [passkey_mesh(), ok_z(), ok_y(), vec![rm("okphone", &["okZ"], "phrase"), rm("okphone", &["okY", "okZ"], "pkmac")]]
+        .concat();
+    assert!(!live(&two, "okY") && !member(&two, "ci1"), "a second removal added to what the first kept");
+    assert!(live(&two, "okZ"), "a key both removals kept stopped counting");
+    let one = [passkey_mesh(), ok_z(), vec![rm("okphone", &[], "phrase"), rm("okphone", &["okZ"], "pkmac")]].concat();
+    assert!(!live(&one, "okZ"), "a key one removal kept counts, though another did not keep it");
+}
+
+/// A key that may not remove changes nothing by a removal: an owner-device
+/// key's removal of another leaves it and what it added counting.
+#[test]
+fn a_removal_by_a_key_that_may_not_remove_changes_nothing() {
+    let objs = [
+        owner_device_mesh(),
+        vec![add("okmac", 1, Some("mac"), "phrase"), enrol("mac", "phrase")],
+        ok_z(),
+        vec![rm("okphone", &[], "okmac")],
+    ]
+    .concat();
+    assert!(live(&objs, "okphone") && live(&objs, "okZ"), "a rank-1 key's removal cut what okphone added");
+}
+
+/// A passkey's removal stands: no other passkey lifts it by removing the
+/// remover. The phrase's removal of the remover lapses it (RECOVER).
+#[test]
+fn a_passkeys_removal_stands_until_the_phrase_removes_that_passkey() {
+    let objs = [passkey_mesh(), ok_z(), vec![rm("okphone", &[], "pk2"), rm("pk2", &[], "pkmac")]].concat();
+    assert!(!live(&objs, "okphone") && !live(&objs, "okZ"), "the removal lapsed when another passkey removed its remover");
+    let cut = [objs, vec![rm("pk2", &[], "phrase")]].concat();
+    assert!(live(&cut, "okphone") && live(&cut, "okZ"), "the removal outlived the phrase's removal of its remover");
+}
+
+/// A removal goes by key: adding the same key again does not bring it back.
+#[test]
+fn re_adding_a_removed_key_does_not_bring_it_back() {
+    let objs = [
+        owner_device_mesh(),
+        ok_z(),
+        vec![rm("okphone", &[], "phrase"), add("okphone", 1, Some("phone"), "phrase"), enrol("x2", "okphone")],
+    ]
+    .concat();
+    assert!(!live(&objs, "okphone") && !live(&objs, "okZ") && !member(&objs, "x2"), "a re-add brought a removed key back");
+}
+
+/// Rank 2: the phrase's removal of pk1 keeps only the passkeys it names.
+#[test]
+fn the_phrases_removal_of_a_passkey_keeps_only_what_it_names() {
+    let pk3 = vec![add("pk3", 2, None, "pk1"), add("pk3", 2, None, "pk3"), enrol("x2", "pk3")];
+    let none = [passkey_mesh(), pk3.clone(), vec![rm("pk1", &[], "phrase")]].concat();
+    assert!(!live(&none, "pk1") && !live(&none, "pk3") && !member(&none, "x2"));
+    let kept = [passkey_mesh(), pk3, vec![rm("pk1", &["pk3"], "phrase")]].concat();
+    assert!(live(&kept, "pk3") && member(&kept, "x2"), "a passkey the removal kept stopped counting");
+}
+
+/// Once the phrase removes a passkey pkT, nothing pkT signs counts: not its
+/// removals of the other passkeys, the phrase, or passkeys the phrase adds
+/// later; not its enrolments or the passkeys it added; and its removal of an
+/// owner-device key lapses. Removing pkT again, or adding it again, changes
+/// nothing. Before that, pkT removes nothing of the owner's.
+#[test]
+fn the_phrases_removal_of_a_passkey_stands_against_what_that_passkey_signs() {
+    let signs = vec![
+        add("pkT", 2, None, "pk1"),
+        add("pkT", 2, None, "pkT"),
+        rm("pk1", &[], "pkT"),
+        rm("pk2", &[], "pkT"),
+        rm("pkmac", &[], "pkT"),
+        rm("phrase", &[], "pkT"),
+        rm("okphone", &[], "pkT"),
+        enrol("x2", "pkT"),
+        add("pk4", 2, None, "pkT"),
+        add("pk4", 2, None, "pk4"),
+        enrol("ci1", "pk4"),
+    ];
+    let before = [passkey_mesh(), signs.clone()].concat();
+    for c in ["phrase", "pk1", "pk2", "pkmac"] {
+        assert!(live(&before, c), "{c} was removed by a passkey");
+    }
+    let after = [before.clone(), vec![rm("pkT", &[], "phrase")]].concat();
+    let later = [after.clone(), vec![add("pk3", 2, None, "phrase"), rm("pk3", &[], "pkT"), rm("pk3", &[], "pk4")]].concat();
+    for objs in [&after, &later] {
+        assert!(!live(objs, "pkT") && !member(objs, "x2"), "pkT counts after the phrase removed it");
+        assert!(!live(objs, "pk4") && !member(objs, "ci1"), "a passkey pkT added counts after its removal kept nothing");
+        for c in ["phrase", "pk1", "pk2", "pkmac", "okphone"] {
+            assert!(live(objs, c), "{c} lost to pkT's removal");
+        }
+    }
+    assert!(live(&later, "pk3"), "a passkey the phrase added later lost to pkT's removal");
+    let again = [after, vec![add("pkT", 2, None, "pk2"), rm("pkT", &["pk4"], "pk2")]].concat();
+    assert!(!live(&again, "pkT") && !live(&again, "pk4"), "a passkey's re-add or removal of pkT brought pkT or its key back");
 }

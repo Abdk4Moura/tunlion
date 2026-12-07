@@ -384,48 +384,48 @@ async fn a_stale_gathering_report_touches_no_newer_attempt() {
 /// even though the link stays untrusted and un-Proven. A revoked record
 /// (which the store keeps, WITH its pair secret) must resolve nothing even
 /// before the next sweep, and its LAN MAC key must not be offered.
-/// 2026-11-29, dovm -> pop-os: pop-os's daemon held a WebRTC link to dovm and
-/// a `tunlion shell dovm` on pop-os held a younger DIRECT one, both proven as
-/// 'pop-os'. Warm `send` rode the shell client's link (its offer was never
+/// 2026-11-29, dvps -> studio: studio's daemon held a WebRTC link to dvps and
+/// a `tunlion shell dvps` on studio held a younger DIRECT one, both proven as
+/// 'studio'. Warm `send` rode the shell client's link (its offer was never
 /// answered, 60 s stall) and warm `exec` dropped it as a zombie. A request
 /// rides only the link whose far end said, in its `caps`, that it is the
-/// daemon; the client's link still counts as "a link to pop-os" for dedup.
+/// daemon; the client's link still counts as "a link to studio" for dedup.
 #[tokio::test]
 async fn warm_reuse_rides_only_the_link_whose_far_end_is_the_daemon() {
     let (mut conn, _far, _rx) = test_conn().await;
-    let mut daemon = relay_link("sid-daemon", "pop-os", "agboola@pop-os", FakeQuic::flowing());
+    let mut daemon = relay_link("sid-daemon", "studio", "someone@studio", FakeQuic::flowing());
     daemon.established_at = Some(Instant::now() - Duration::from_secs(140));
     conn.links.insert("sid-daemon".into(), daemon);
     conn.links.insert(
         "sid-shell".into(),
-        direct_link("sid-shell", "pop-os", "agboola@pop-os", FakeQuic::flowing()),
+        direct_link("sid-shell", "studio", "someone@studio", FakeQuic::flowing()),
     );
 
     // Neither far end has said what it is: nothing is placed, but the device
     // is linked.
-    assert!(warm_link_for(&conn, "pop-os").is_none());
-    assert!(conn.has_link_to("pop-os"));
+    assert!(warm_link_for(&conn, "studio").is_none());
+    assert!(conn.has_link_to("studio"));
 
     // The shell client runs no receive loop; even a `caps` without the daemon
     // flag (a `recv`) does not make a link a place for requests.
     conn.note_peer_caps("sid-shell", &json!({ "type": "caps", "shell": false, "daemon": false }));
     conn.note_peer_caps("sid-shell", &json!({ "type": "caps", "shell": true }));
-    assert!(warm_link_for(&conn, "pop-os").is_none());
+    assert!(warm_link_for(&conn, "studio").is_none());
 
     // The daemon's `caps`: its relayed link wins over the direct client link.
     conn.note_peer_caps("sid-daemon", &json!({ "type": "caps", "shell": true, "daemon": true }));
-    assert_eq!(warm_link_for(&conn, "pop-os").map(|(pid, _)| pid).as_deref(), Some("sid-daemon"));
+    assert_eq!(warm_link_for(&conn, "studio").map(|(pid, _)| pid).as_deref(), Some("sid-daemon"));
     // Sticky for the pid: a later caps without the flag does not unsay it.
     conn.note_peer_caps("sid-daemon", &json!({ "type": "caps", "shell": false }));
-    assert_eq!(warm_link_for(&conn, "pop-os").map(|(pid, _)| pid).as_deref(), Some("sid-daemon"));
+    assert_eq!(warm_link_for(&conn, "studio").map(|(pid, _)| pid).as_deref(), Some("sid-daemon"));
     // A caps for a pid with no link changes nothing.
     conn.note_peer_caps("sid-gone", &json!({ "type": "caps", "daemon": true }));
     assert!(!conn.links.contains_key("sid-gone"));
 
     // The daemon's link gone: the request dials cold rather than ride the client.
     conn.links.remove("sid-daemon");
-    assert!(warm_link_for(&conn, "pop-os").is_none());
-    assert!(conn.has_link_to("pop-os"));
+    assert!(warm_link_for(&conn, "studio").is_none());
+    assert!(conn.has_link_to("studio"));
 }
 
 #[tokio::test]
@@ -535,7 +535,7 @@ async fn an_exact_lan_device_binding_resolves_for_reach_and_send_without_trust()
 async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     let (mut conn, _far, _rx) = test_conn_with_host(Arc::new(TestHost::default())).await;
     let pid = "access-link";
-    let mut link = direct_link(pid, "ci-runner", "dovm", FakeQuic::flowing());
+    let mut link = direct_link(pid, "ci-runner", "dvps", FakeQuic::flowing());
     link.trusted = false;
     link.verified_name = None;
     link.expected_secret = None;
@@ -549,7 +549,7 @@ async fn a_link_known_only_by_its_announced_key_is_reached_by_its_key_name() {
     assert_eq!(warm_link_for(&conn, &kn).map(|(p, _)| p).as_deref(), Some(pid));
     assert_eq!(warm_link_for(&conn, &hex::encode(key)).map(|(p, _)| p).as_deref(), Some(pid));
     assert_eq!(conn.link_peer_name(pid).as_deref(), Some(kn.as_str()), "the reach-pong keys it by its key name");
-    for presence in ["dovm", "ci-runner"] {
+    for presence in ["dvps", "ci-runner"] {
         assert!(warm_link_for(&conn, presence).is_none(), "{presence}: a presence name reaches nothing");
     }
 }

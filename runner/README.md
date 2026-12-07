@@ -15,7 +15,7 @@ structural reframing argued in
 (see §3 for the *why* and §4 for the contract).
 
 > **Control plane: FILE-DRIVEN (default).** The v1 runner drove the box over a
-> long-lived interactive **PTY** (`ctl` channel); on the unstable Colab→do-vm WAN
+> long-lived interactive **PTY** (`ctl` channel); on the unstable Colab→dvps WAN
 > link that stream dropped every few seconds and the host hung forever in
 > `open_session()` (see [`../docs/runner/jobrunner-challenges.md`](../docs/runner/jobrunner-challenges.md)).
 > The runner now uses **only discrete file transfers** — which the diagnosis
@@ -232,7 +232,7 @@ because TURN isn't available on localhost; the bring-up and host default to
 runner/sim/flaky_sim_test.sh        # FILJOB_KEEP=1 to keep the work dir + logs
 ```
 
-Reproduces the three failure modes that broke the runner over the real Colab→do-vm
+Reproduces the three failure modes that broke the runner over the real Colab→dvps
 WAN link and proves the resilience fixes recover from each — **all locally**. A
 stdlib TCP proxy (`runner/sim/flaky_proxy.py`) sits between every tunlion client
 and the local backend and severs the signaling link on command (plus a background

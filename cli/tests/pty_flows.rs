@@ -1462,7 +1462,7 @@ fn the_set_menu_flips_a_toggle_and_a_pipe_still_reads_rows() {
     assert!(!t.text()[at..].contains("SETTINGS"), "a pipe opened the menu; screen:\n{}", tail(&t.text()));
 }
 
-/// Esc at a line prompt cancels it. The mount prompt ("Shared path on dovm
+/// Esc at a line prompt cancels it. The mount prompt ("Shared path on dvps
 /// [.]:") read a cooked line, so the terminal echoed Esc as `^[` and only
 /// Ctrl-C got out. Every line prompt shares one reader, so this one stands for
 /// all of them; Ctrl-C at the same prompt still exits 130.
@@ -1471,8 +1471,8 @@ fn the_set_menu_flips_a_toggle_and_a_pipe_still_reads_rows() {
 fn esc_cancels_a_line_prompt_and_ctrl_c_still_interrupts() {
     let (mut t, exe) = fresh_term("esc-line");
     let at = t.text().len();
-    t.send(&format!("\"{exe}\" mount dovm; echo RC=$?\r"));
-    assert!(t.wait_for_from(at, "Shared path on dovm", 20), "mount never asked for the path; screen:\n{}", tail(&t.text()));
+    t.send(&format!("\"{exe}\" mount dvps; echo RC=$?\r"));
+    assert!(t.wait_for_from(at, "Shared path on dvps", 20), "mount never asked for the path; screen:\n{}", tail(&t.text()));
     t.settle(300, 3);
     t.send("abc\u{1b}");
     let rc = rc_after(&t, at, 8);
@@ -1482,8 +1482,8 @@ fn esc_cancels_a_line_prompt_and_ctrl_c_still_interrupts() {
     assert!(!screen.contains("^["), "Esc was echoed; screen:\n{}", tail(&screen));
 
     let at = t.text().len();
-    t.send(&format!("\"{exe}\" mount dovm; echo RC=$?\r"));
-    assert!(t.wait_for_from(at, "Shared path on dovm", 20), "mount never asked for the path; screen:\n{}", tail(&t.text()));
+    t.send(&format!("\"{exe}\" mount dvps; echo RC=$?\r"));
+    assert!(t.wait_for_from(at, "Shared path on dvps", 20), "mount never asked for the path; screen:\n{}", tail(&t.text()));
     t.settle(300, 3);
     t.send("\u{3}");
     assert_eq!(rc_after(&t, at, 8), Some(130), "Ctrl-C at a line prompt did not exit 130; screen:\n{}", tail(&t.text()));

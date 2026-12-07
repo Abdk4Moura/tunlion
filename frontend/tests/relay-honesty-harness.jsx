@@ -32,7 +32,7 @@ const baseState = {
     // alongside REMEMBERED + SHELL (relay honesty exception in the tile).
     { id: 'peer-relay-1', name: 'pixel-7', color: '#FF8AD6', status: 'ready', route: 'relayed', lastSeen: 'now', known: 'pixel-7', shell: true },
     // A second relayed peer — exercises the global "2 on relay" count.
-    { id: 'peer-relay-2', name: 'do-vm', color: '#FFC857', status: 'ready', route: 'relayed', lastSeen: 'now' },
+    { id: 'peer-relay-2', name: 'dvps', color: '#FFC857', status: 'ready', route: 'relayed', lastSeen: 'now' },
     // A direct peer — MUST carry no relay warning at all.
     { id: 'peer-direct', name: 'my-laptop', color: '#5BE7FF', status: 'ready', route: 'direct', lastSeen: 'now', known: 'my-laptop' },
   ],

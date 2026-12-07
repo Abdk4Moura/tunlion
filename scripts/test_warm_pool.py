@@ -32,7 +32,7 @@ OLD = "b" * 40
 def args(state_dir, **kw):
     a = argparse.Namespace(state_dir=state_dir, size=3, max_leases=5, max_leases_per_day=20, max_inflight=2,
                            lease_minutes=330, replace_margin_min=35, drain_margin_min=8, stagger_min=40,
-                           breaker=4, poll_s=1.5, job_timeout_s=60, lease_ref="ci/x", host_name="dovm",
+                           breaker=4, poll_s=1.5, job_timeout_s=60, lease_ref="ci/x", host_name="dvps",
                            exclude="^$", json=False, prewarm=1)
     for k, v in kw.items():
         setattr(a, k, v)

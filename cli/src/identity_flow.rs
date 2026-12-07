@@ -1176,6 +1176,9 @@ mod first_run_tests {
             if argv.len() < 2 {
                 continue;
             }
+            // Runs as printed: nothing tunlion knows is left to type in.
+            let fill = crate::tests::must_fill_in(&cmd);
+            assert!(fill.is_empty(), "hint `{cmd}` needs {fill:?} typed in");
             crate::Cli::try_parse_from(&argv)
                 .unwrap_or_else(|e| panic!("hint `{cmd}` does not parse: {e}"));
             n += 1;
@@ -1238,9 +1241,9 @@ mod first_run_tests {
     fn the_no_identity_answer_names_two_commands_that_parse() {
         assert!(NO_IDENTITY_MSG.starts_with("no identity yet"));
         // The paired-only hint never sends a paired device to `init`.
-        let hint = paired_only_hint("pop-os");
+        let hint = paired_only_hint("studio");
         assert!(!hint.contains("init"), "{hint}");
-        assert!(hint.contains("tunlion add pop-os") && hint.contains("tunlion join <code>"), "{hint}");
+        assert!(hint.contains("tunlion add studio") && hint.contains("tunlion join <code>"), "{hint}");
         assert_eq!(assert_commands_parse(NO_IDENTITY_MSG), 2);
     }
 

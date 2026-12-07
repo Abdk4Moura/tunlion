@@ -730,7 +730,7 @@ pub async fn handle_warm_open(
     // the client. Open the stream and wait for the first inbound frame (sshd's
     // banner - the byte we needed anyway, so a healthy link pays ~1 RTT and nothing
     // extra), then accept. A zombie link (alive at the QUIC layer but black-holing
-    // new streams - the popos hang) yields nothing within the window, so we DROP it
+    // new streams - the studio hang) yields nothing within the window, so we DROP it
     // (the loop re-forms a healthy one, keeping warm-reuse fast) and REJECT, which
     // makes the client's `try_open` return None and fall straight through to a fresh
     // establish. Verifying before accepting is what makes the fallback INSTANT: an
@@ -1327,11 +1327,11 @@ mod listed_name_tests {
     #[test]
     fn a_link_is_listed_by_its_proved_name_else_its_key_name() {
         let k = [0xcd; 32];
-        assert_eq!(listed_link_name(Some("pop-os"), true, Some(&k)).as_deref(), Some("pop-os"));
+        assert_eq!(listed_link_name(Some("studio"), true, Some(&k)).as_deref(), Some("studio"));
         assert_eq!(listed_link_name(None, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
         assert_eq!(listed_link_name(None, true, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
         // An untrusted link with a name and no key, or nothing at all: not listed.
-        assert_eq!(listed_link_name(Some("pop-os"), false, None), None);
+        assert_eq!(listed_link_name(Some("studio"), false, None), None);
         assert_eq!(listed_link_name(None, false, None), None);
     }
 }

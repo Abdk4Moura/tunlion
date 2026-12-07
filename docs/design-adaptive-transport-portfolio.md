@@ -6,7 +6,7 @@ generalizing every ad-hoc transport decision in the codebase.
 
 ## 1. Why (the empirical motivation)
 
-Measured on a real DO sister-pair (do-vm <-> other-do, 2026-07-24):
+Measured on a real DO sister-pair (dvps <-> other-do, 2026-07-24):
 
 | Transport / path | Throughput | Note |
 |---|---|---|
