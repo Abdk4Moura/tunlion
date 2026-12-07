@@ -101,6 +101,28 @@ fn the_popover_draws_the_mockups_states() {
     assert_eq!(picks.borrow().last().map(|p| p.1), Some(2), "Down, Down, Return picks the third length: {:?}", picks.borrow());
     assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "choosing closed the lengths");
 
+    // An answered ask keeps its height: the asks below do not move under
+    // the pointer (the shell warning and the note stay).
+    let ui = state("B/notif", false);
+    let below: Vec<(String, f32)> = ElementQuery::from_root(&ui)
+        .match_accessible_role(AccessibleRole::Button)
+        .find_all()
+        .into_iter()
+        .filter_map(|e| Some((e.accessible_label()?.to_string(), e.absolute_position().y)))
+        .collect();
+    let asks = ui.get_asks();
+    let mut first = asks.row_data(0).unwrap();
+    let peer = first.peer.to_string();
+    assert!(first.warn != "" || first.note != "", "the first ask has a warning or a note to keep");
+    first.done = "Accepted for 1 hour".into();
+    asks.set_row_data(0, first);
+    let others: Vec<_> = below.iter().filter(|(l, _)| !l.contains(peer.as_str())).collect();
+    assert!(others.iter().any(|(l, _)| l.starts_with("Accept ")), "an ask below to watch: {others:?}");
+    for (label, y) in others {
+        let now = by(&ui, label, AccessibleRole::Button).map(|e| e.absolute_position().y);
+        assert_eq!(now, Some(*y), "{label} moved when the first ask was answered");
+    }
+
     // The noend render: the second step, in place.
     let ui = state("B/noend", false);
     assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");

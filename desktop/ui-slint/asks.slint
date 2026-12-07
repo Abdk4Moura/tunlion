@@ -215,13 +215,15 @@ export component AskCard inherits Rectangle {
                 }
             }
         }
-        if root.ask.done == "" && root.ask.note != "": Text {
+        // The note and the warning stay once the ask is answered, so the
+        // row keeps its height and nothing below moves under the pointer.
+        if root.ask.note != "": Text {
             text: root.ask.note;
             font-size: TypeSize.small;
             color: Theme.sub;
             wrap: word-wrap;
         }
-        if root.ask.done == "" && root.ask.warn != "" && !root.no-end-step: HorizontalLayout {
+        if root.ask.warn != "" && !root.no-end-step: HorizontalLayout {
             spacing: Space.s4 + 2px;
             accessible-role: AccessibleRole.text;
             accessible-label: root.ask.warn;
