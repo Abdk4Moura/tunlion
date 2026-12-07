@@ -152,6 +152,38 @@ pub(crate) fn membership_json(m: Option<&(SelfMembership, String)>) -> Value {
     }
 }
 
+/// What `id` says on a device that holds no owner key and no certificate but
+/// joined its mesh with an auth key: what it is, instead of "no identity yet".
+/// `None` for anything else, which keeps the no-identity answer. The text
+/// names no key, device or mesh ID; `--json` carries the same `membership`
+/// object as `status --json`. Pure.
+pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &str, json: bool) -> Option<String> {
+    let (SelfMembership::Key(k), _) = m? else { return None };
+    if json {
+        let v = json!({
+            "ok": true,
+            "verb": "id",
+            "name": name,
+            "configured": true,
+            "identity": Value::Null,
+            "role": "key-joined",
+            "membership": membership_json(m),
+        });
+        return Some(serde_json::to_string_pretty(&v).unwrap_or_default());
+    }
+    let at = (k.until != tunlion_access::FOREVER).then(|| format_approval_expiry(k.until.max(0) as u64));
+    let ends = match (k.ephemeral, at) {
+        (true, Some(t)) => format!("ephemeral: ends on `tunlion down`, or at {t}"),
+        (true, None) => "ephemeral: ends on `tunlion down`".to_string(),
+        (false, Some(t)) => format!("ends at {t}"),
+        (false, None) => "no end set".to_string(),
+    };
+    let groups = if k.groups.is_empty() { "none".to_string() } else { k.groups.join(", ") };
+    Some(format!(
+        "  role:              mesh member by auth key (no owner signing key)\n  groups:            {groups}\n  membership:        {ends}"
+    ))
+}
+
 /// The fingerprint of an owner public key, as `UserKey::fingerprint` renders
 /// it. Pure.
 pub(crate) fn owner_fingerprint(user_pub: &[u8; 32]) -> String {
@@ -648,6 +680,45 @@ mod status_exit_tests {
         let d = super::device_json(Some(&[7; 32]));
         assert_eq!(d["keyName"], serde_json::json!("07070707070707070707"));
         assert_eq!(super::device_json(None), serde_json::Value::Null);
+    }
+
+    /// `id` on an auth-key member says what it is, with no key, device or
+    /// mesh ID in the text; on a device that is no member it gives nothing,
+    /// so the caller keeps the no-identity answer.
+    #[test]
+    fn id_describes_a_key_member_and_leaves_no_identity_alone() {
+        use filament_peerloop::authkey_access::{KeyMember, SelfMembership};
+        let k = |until, ephemeral| KeyMember {
+            device: [7; 32],
+            key_id: "79f5a8270fccf810".into(),
+            groups: vec!["ci".into()],
+            until,
+            ephemeral,
+        };
+        let mesh = "ed746647ec436dda".to_string();
+        let m = (SelfMembership::Key(k(tunlion_access::FOREVER, true)), mesh.clone());
+        let text = super::id_key_member_view(Some(&m), "box", false).expect("a key member is described");
+        assert!(text.contains("mesh member by auth key"), "{text}");
+        assert!(text.contains("groups:            ci"), "{text}");
+        assert!(text.contains("ephemeral: ends on `tunlion down`"), "{text}");
+        for id in ["79f5a827", "ed746647", "0707070707"] {
+            assert!(!text.contains(id), "{id} in {text}");
+        }
+        let timed = (SelfMembership::Key(k(1_800_000_000, false)), mesh.clone());
+        let text = super::id_key_member_view(Some(&timed), "box", false).unwrap();
+        assert!(text.contains("ends at 2027-01-15 08:00 UTC"), "{text}");
+        let v: serde_json::Value =
+            serde_json::from_str(&super::id_key_member_view(Some(&m), "box", true).unwrap()).unwrap();
+        assert_eq!(v["ok"], serde_json::json!(true));
+        assert_eq!(v["role"], serde_json::json!("key-joined"));
+        assert_eq!(v["identity"], serde_json::Value::Null);
+        assert_eq!(v["membership"]["groups"], serde_json::json!(["ci"]));
+        assert_eq!(v["membership"]["ephemeral"], serde_json::json!(true));
+        // No membership, or an owner-enrolled one: not this answer.
+        assert_eq!(super::id_key_member_view(None, "box", false), None);
+        assert_eq!(super::id_key_member_view(None, "box", true), None);
+        let owner = (SelfMembership::Owner { until: 5 }, mesh);
+        assert_eq!(super::id_key_member_view(Some(&owner), "box", false), None);
     }
 
     #[test]
