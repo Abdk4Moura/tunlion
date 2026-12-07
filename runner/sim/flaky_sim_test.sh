@@ -2,7 +2,7 @@
 # DETERMINISTIC FLAKY-LINK SIMULATION for the file-driven tunlion job-runner.
 #
 # Reproduces — LOCALLY, with NO real remote box — the three failure modes that
-# break the runner over the real Colab->do-vm WAN link, and proves the resilience
+# break the runner over the real Colab->dvps WAN link, and proves the resilience
 # fixes recover from each:
 #
 #   (a) discovery race  : the link is DOWN when the host first pushes the job, so a

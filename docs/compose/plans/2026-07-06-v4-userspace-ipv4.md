@@ -355,7 +355,7 @@ Expected: All tests pass
 
 - [ ] **Step 2: Run live verification**
 
-Deploy to dovm + other-do and verify IPv4 overlay connectivity.
+Deploy to dvps + other-do and verify IPv4 overlay connectivity.
 
 - [ ] **Step 3: Final commit if needed**
 

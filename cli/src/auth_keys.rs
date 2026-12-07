@@ -423,12 +423,10 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         return Ok(());
     }
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
+    // No key, device or mesh ID in this output: `up` runs in CI logs. `status
+    // --json` names them for a caller that needs them.
     if !json_output {
-        ui::say(&format!(
-            "  joining with auth key {} as {}",
-            filament_peerloop::access_store::key_id_str(&token.key_id),
-            filament_peerloop::petname::key_name(&self_key)
-        ));
+        ui::say("  joining with an auth key");
     }
     let outcome = filament_peerloop::recv::join_authkey::join_with_authkey(
         server,
@@ -446,9 +444,8 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
     .map_err(|e| err(ExitKind::Denied, format!("auth key join refused: {e}")))?;
     if !json_output {
         ui::say(&format!(
-            "  {} joined mesh {} (groups: {}{})",
+            "  {} joined the key's mesh (groups: {}{})",
             ui::paint(ui::Tone::Ok, "ok"),
-            &hash_id(&outcome.root)[..16],
             outcome.groups.join(", "),
             if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
         ));

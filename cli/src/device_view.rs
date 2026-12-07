@@ -219,13 +219,13 @@ mod presence_tests {
         assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW, NOW), Some(false));
     }
 
-    /// No daemon link at all: a command process here (`tunlion shell dovm` on
-    /// the Mac, whose daemon has no link to dovm) stamps the device it holds
+    /// No daemon link at all: a command process here (`tunlion shell dvps` on
+    /// the Mac, whose daemon has no link to dvps) stamps the device it holds
     /// a link to. It was "seen 43m ago" while the owner typed into it.
     #[test]
     fn with_no_daemon_link_a_fresh_stamp_is_online() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dovm", NOW - 3, NOW), Some(true));
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dovm", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - 3, NOW), Some(true));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
     }
 
     #[test]

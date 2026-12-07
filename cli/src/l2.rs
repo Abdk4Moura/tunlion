@@ -585,7 +585,7 @@ const PRESENCE_STAMP: Duration = Duration::from_secs(10);
 /// it, stamp the device's `lastSeen` every [`PRESENCE_STAMP`].
 ///
 /// Only the daemon stamped it, and only for links the daemon holds. A
-/// `tunlion shell dovm` on a Mac whose daemon had no link to dovm left dovm
+/// `tunlion shell dvps` on a Mac whose daemon had no link to dvps left dvps
 /// "seen 43m ago" in the Mac's tray while the owner was typing into it.
 /// `devices` counts a fresh stamp as online (device_view::presence), so every
 /// surface on this device now sees what this process sees. Holds the
@@ -777,7 +777,7 @@ async fn bring_up_to_known_in_span(
     // cross-NAT path that nominates a srflx/relay pair): the budget fired before
     // the real candidate finished, every rotation got cut at 4s, and the link
     // never came up ("establishment timed out", reproduced live as a consistent
-    // pop-os -> do-vm failure that 7s/12s established cleanly). Back to 7s, which
+    // home-box -> dvps failure that 7s/12s established cleanly). Back to 7s, which
     // clears the real ICE time with margin; field-overridable via
     // TUNLION_L2_CANDIDATE_SECS. It rotates only a SILENT candidate: one that has
     // answered keeps its connection until its hard bound, the C3 watchdog time
@@ -2182,7 +2182,7 @@ async fn bridge_streams<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
 /// original behavior. The warm path also sidesteps the single-link credit caveat:
 /// each connection is an independent stream over the daemon's link.
 /// Normalize a device name for self-comparison: lowercase, alphanumerics only, so
-/// "pop-os", "popos", and "Pop_OS" all compare equal.
+/// "home-box", "homebox", and "Home_Box" all compare equal.
 fn norm_device_name(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())

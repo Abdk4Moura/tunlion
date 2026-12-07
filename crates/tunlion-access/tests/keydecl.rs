@@ -26,7 +26,7 @@ fn genesis() -> Vec<Object> {
         device("okphone", "phone", "pk1"),
         Object::Mesh { until: FOREVER, signer: cred("pk1") },
     ];
-    for d in ["mac", "pop", "dovm", "phone"] {
+    for d in ["mac", "pop", "dvps", "phone"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("pk1") });
     }
     objs
@@ -180,7 +180,7 @@ fn another_rank_2_keys_redeclaration_retires_no_more_than_its_removal() {
 fn a_keys_own_declaration_elsewhere_than_its_adder_named_counts_for_nothing() {
     let add = device("okZ", "x1", "okphone");
     let elsewhere = device("okZ", "pop", "okZ");
-    let enrol = Object::Enrol { device: "dovm2".into(), until: FOREVER, signer: cred("okZ") };
+    let enrol = Object::Enrol { device: "dvps2".into(), until: FOREVER, signer: cred("okZ") };
     for extra in [vec![], vec![freeze("x1")]] {
         let mut objs = vec![add.clone(), elsewhere.clone(), enrol.clone()];
         objs.extend(extra);

@@ -6,7 +6,7 @@
 #
 #   TUNLION_BIN=/path/to/tunlion ./direct-flap-gates.sh
 #
-# The field shape (dovm's log, 2026-12-01): direct QUIC to the owner's Mac on a
+# The field shape (dvps's log, 2026-12-01): direct QUIC to the owner's Mac on a
 # mobile carrier came up, carried a few frames and died to the 21 s idle timeout
 # 22-33 s later, 37 times out of 51, and every re-dial chose direct again, while
 # WebRTC to the same Mac held for 12+ minutes. Here two paired daemons on

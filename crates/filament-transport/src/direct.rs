@@ -2267,11 +2267,11 @@ mod instance_context_tests {
         // is exercised explicitly and stays independent per root. Both peer
         // expectations again put a later input address first.
         assert_eq!(
-            candidates(&a, Some("dovm")),
+            candidates(&a, Some("dvps")),
             vec!["172.16.1.1", "192.168.1.2", "127.0.0.1"]
         );
         assert_eq!(
-            candidates(&b, Some("dovm")),
+            candidates(&b, Some("dvps")),
             vec!["192.168.1.2", "10.1.2.3", "127.0.0.1"]
         );
         assert!(a_reads.setting.load(Ordering::Relaxed) > 0);

@@ -265,7 +265,7 @@ pub(crate) fn remedy_for(
         // What the access rested on ended: a key membership (a runner that
         // left, a key that expired, an admission that lapsed), an enrolment
         // or an introduction. Nothing to run on THIS device, and never a
-        // reset: this device may be an enrolled member (do-vm), and a reset
+        // reset: this device may be an enrolled member (dvps), and a reset
         // would wipe it. The owner restores access, or a new runner joins.
         Code::MembershipEnded => (
             format!(
@@ -503,12 +503,12 @@ mod tests {
         let r = Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
             "shell",
-            Some("dovm".into()),
+            Some("dvps".into()),
         );
         assert_eq!(r.code, Code::Expired);
         assert_eq!(code_from_reason(&r.reason), Some(Code::Expired));
         let (text, cmd) =
-            remedy_for_device(r.code, "e6d8ea7639d488fdb004", "dovm", reinvite_from_reason(&r.reason).as_ref(), true);
+            remedy_for_device(r.code, "e6d8ea7639d488fdb004", "dvps", reinvite_from_reason(&r.reason).as_ref(), true);
         assert!(cmd.is_none());
         for bad in ["reset", "join --invite-file", "invitation", "tunlion down"] {
             assert!(!text.contains(bad), "{bad}: {text}");
@@ -575,23 +575,23 @@ mod tests {
     fn a_lapse_reads_as_an_end_and_only_a_cert_revoke_as_a_revoked_certificate() {
         let now = 1_796_032_800; // Mon 30 Nov 10:00 UTC
         let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
-        let lapse = explain("exec", "macs-macbook-pro", &reason, Some(Code::NotGranted), Some("dovm"));
-        assert!(lapse.starts_with("'macs-macbook-pro' refused exec: your shell access on 'macs-macbook-pro' ended at "), "{lapse}");
-        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell macs-macbook-pro --request"), "{lapse}");
+        let lapse = explain("exec", "work-macbook-pro", &reason, Some(Code::NotGranted), Some("dvps"));
+        assert!(lapse.starts_with("'work-macbook-pro' refused exec: your shell access on 'work-macbook-pro' ended at "), "{lapse}");
+        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell work-macbook-pro --request"), "{lapse}");
         assert!(!lapse.contains("froze"), "{lapse}");
         assert_eq!(
             ended_text("exec", "mac", "shell", now - 300, now).lines().next().unwrap(),
             "'mac' refused exec: your shell access on 'mac' ended at 09:55 UTC"
         );
         // The live close for a withdrawn grant: a revoke of the grant.
-        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dovm"));
+        let withdrawn = explain("exec", "mac", crate::capability::REVOKED_REASON, None, Some("dvps"));
         assert!(withdrawn.contains("shell for this device was revoked on 'mac'"), "{withdrawn}");
         assert!(!withdrawn.contains("froze"), "{withdrawn}");
         // A freeze or revoked certificate, and only that, says so.
-        let cert = explain("exec", "mac", "device revoked", None, Some("dovm"));
+        let cert = explain("exec", "mac", "device revoked", None, Some("dvps"));
         assert!(cert.contains("froze or revoked this device") && cert.contains("owner proof"), "{cert}");
         // Never granted: the plain missing grant.
-        let never = explain("exec", "mac", "shell not granted to 'dovm' here", None, None);
+        let never = explain("exec", "mac", "shell not granted to 'dvps' here", None, None);
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);

@@ -1105,14 +1105,14 @@ mod proxy_auth_tests {
     #[test]
     fn proxied_hosts_that_name_devices() {
         use super::{bare_name_is_ours, device_label};
-        assert_eq!(device_label("dovm.home", &["home".to_string()]), Some(("dovm".into(), false)));
-        assert_eq!(device_label("DOVM.Home.", &["home".to_string()]), Some(("dovm".into(), false)));
-        assert_eq!(device_label("dovm", &["home".to_string()]), Some(("dovm".into(), true)));
-        assert_eq!(device_label("dovm", &[]), Some(("dovm".into(), true)));
+        assert_eq!(device_label("dvps.home", &["home".to_string()]), Some(("dvps".into(), false)));
+        assert_eq!(device_label("DVPS.Home.", &["home".to_string()]), Some(("dvps".into(), false)));
+        assert_eq!(device_label("dvps", &["home".to_string()]), Some(("dvps".into(), true)));
+        assert_eq!(device_label("dvps", &[]), Some(("dvps".into(), true)));
         // Other suffixes, the retired fixed suffix, and addresses are not devices.
-        assert_eq!(device_label("dovm.mesh", &["home".to_string()]), None);
+        assert_eq!(device_label("dvps.mesh", &["home".to_string()]), None);
         assert_eq!(device_label("example.com", &["home".to_string()]), None);
-        assert_eq!(device_label("a.dovm.home", &["home".to_string()]), None);
+        assert_eq!(device_label("a.dvps.home", &["home".to_string()]), None);
         assert_eq!(device_label("10.0.0.1", &[]), None);
         assert_eq!(device_label(".home", &["home".to_string()]), None);
         // A bare name is ours only when it resolves to nothing, or to overlay

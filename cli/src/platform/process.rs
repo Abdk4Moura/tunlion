@@ -468,7 +468,7 @@ pub fn process_start_token(pid: u32) -> Option<String> {
 
 /// What asking a Windows daemon to stop achieved. Windows has no SIGTERM and
 /// no `kill` program, so a `down` there used to fail with "program not found"
-/// and leave the daemon running (incident: dgmfa). The daemon instead waits on
+/// and leave the daemon running (incident: a Windows device). The daemon instead waits on
 /// a named event keyed by its pid, and `down` sets it: the same graceful
 /// shutdown a ctrl-c gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

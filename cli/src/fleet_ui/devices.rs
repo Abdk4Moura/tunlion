@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn a_device_with_no_identity_says_paired() {
         let devices = vec![DeviceEntry {
-            name: "dovm".into(),
+            name: "dvps".into(),
             tier: DeviceTier::Paired,
             verdict: None,
             online: Some(true),
@@ -480,7 +480,7 @@ mod tests {
         let s = ui::strip_ansi(&render_devices(&devices, 0, None));
         assert!(s.contains("PAIRED  you can send each other files"), "{s}");
         assert!(!s.contains("EXTERNAL") && !s.contains("other people"), "{s}");
-        assert!(s.contains("dovm"), "{s}");
+        assert!(s.contains("dvps"), "{s}");
     }
 
     fn invitation(name: Option<&str>, kind: &str, total: Option<Option<u64>>, uses: u64) -> crate::armed::Outstanding {
@@ -557,7 +557,7 @@ mod tests {
             last_seen: Some("2h ago".into()),
         };
         let devices = vec![
-            row("pop-os", DeviceTier::Fleet, Some(true), ""),
+            row("studio", DeviceTier::Fleet, Some(true), ""),
             row("a-much-longer-name", DeviceTier::Fleet, Some(false), ""),
             row("carol", DeviceTier::External, Some(true), ""),
             row("old-laptop", DeviceTier::NeedsReview, Some(false), "no certificate"),
@@ -574,11 +574,11 @@ mod tests {
             let l = s.lines().find(|l| l.trim_start().starts_with(name)).unwrap();
             ["online", "offline", "unknown"].iter().filter_map(|w| l.find(w)).min()
         };
-        assert_eq!(col("pop-os"), col("a-much-longer-name"), "{s}");
-        assert_eq!(col("pop-os"), col("old-laptop"), "{s}");
+        assert_eq!(col("studio"), col("a-much-longer-name"), "{s}");
+        assert_eq!(col("studio"), col("old-laptop"), "{s}");
         // Offline says when it was last seen; online does not.
         assert!(s.lines().any(|l| l.contains("a-much-longer-name") && l.contains("last seen 2h ago")), "{s}");
-        assert!(!s.lines().any(|l| l.contains("pop-os") && l.contains("last seen")), "{s}");
+        assert!(!s.lines().any(|l| l.contains("studio") && l.contains("last seen")), "{s}");
         // Unknown liveness is never "offline" (#217).
         assert!(s.lines().any(|l| l.contains("sib") && l.contains("unknown")), "{s}");
     }

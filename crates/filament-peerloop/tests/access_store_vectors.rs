@@ -122,18 +122,18 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     let (mut store, now) = load_vector_store();
     let mac = seed_key(10).1;
     let pop = seed_key(11).1;
-    let dovm = seed_key(12).1;
+    let dvps = seed_key(12).1;
     let x1 = seed_key(13).1;
     let ci1 = seed_key(14).1;
     let ana = seed_key(20).1;
     let eve = seed_key(99).1;
 
-    // Enrol DOVM (and tag it "laptops") and pair EVE so batch, grant-folders-all, never,
-    // redeem (recorded by DOVM), pair-introduced (introduced_by DOVM), and outsider/fail-closed
+    // Enrol DVPS (and tag it "laptops") and pair EVE so batch, grant-folders-all, never,
+    // redeem (recorded by DVPS), pair-introduced (introduced_by DVPS), and outsider/fail-closed
     // paths all exercise real bridged objects from proofs/object_vectors.json.
     for raw in [
-        sign_as(Object::Enrol { device: dovm, until: None }, 1),
-        sign_as(Object::Tag { device: dovm, group: "laptops".into() }, 1),
+        sign_as(Object::Enrol { device: dvps, until: None }, 1),
+        sign_as(Object::Tag { device: dvps, group: "laptops".into() }, 1),
         sign_as(
             Object::Pair { subject: eve, until: Some(now + 10_000), introduced_by: None },
             11,
@@ -158,7 +158,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     );
     let pop_id = device_id(&pop);
     let mac_id = device_id(&mac);
-    let dovm_id = device_id(&dovm);
+    let dvps_id = device_id(&dvps);
     let ci1_id = device_id(&ci1);
     let x1_id = device_id(&x1);
     let ana_id = device_id(&ana);
@@ -166,25 +166,25 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
 
     let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, (now + 100) as i64);
 
-    // Owner-enrolled DOVM gets Folders (grant-folders-all) and Files (from Batch second item).
+    // Owner-enrolled DVPS gets Folders (grant-folders-all) and Files (from Batch second item).
     assert_eq!(
-        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Folders)),
+        eng.decide(&pop_id, &dvps_id, &Ask::Use(Verb::Folders)),
         (true, Reason::Grant),
     );
     assert_eq!(
-        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Files)),
+        eng.decide(&pop_id, &dvps_id, &Ask::Use(Verb::Files)),
         (true, Reason::Grant),
     );
-    // Owner Never(POP, Shell) refuses DOVM even if grant-shell-group exists.
+    // Owner Never(POP, Shell) refuses DVPS even if grant-shell-group exists.
     assert_eq!(
-        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Shell)),
+        eng.decide(&pop_id, &dvps_id, &Ask::Use(Verb::Shell)),
         (false, Reason::Never),
     );
     // Un-granted route fails closed (and grant-route-v4 + revoke keeps MAC refused).
     assert_eq!(
         eng.decide(
             &pop_id,
-            &dovm_id,
+            &dvps_id,
             &Ask::Route(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)))
         ),
         (false, Reason::NoGrant),
@@ -225,7 +225,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         (false, Reason::FailClosed),
     );
 
-    // Key-joined CI1 (groups: ["ci", "runners"]) via authkey + redeem (recorded by DOVM):
+    // Key-joined CI1 (groups: ["ci", "runners"]) via authkey + redeem (recorded by DVPS):
     // Grantee::All (`grant-folders-all`) applies only to owner-enrolled devices (`everyone`),
     // so before a group grant CI1 gets NoGrant (not NoChain/FailClosed), proving it is in-mesh.
     assert_eq!(
@@ -295,7 +295,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
 // ---- proofs/access_vectors.json replay through Store + bridge_store ----
 
 const MODEL_DEVICES: [&str; 10] =
-    ["mac", "pop", "dovm", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
+    ["mac", "pop", "dvps", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
 
 struct ReplayVerifier;
 
@@ -494,7 +494,7 @@ fn model_service_port(dev: &str, svc: &str) -> u16 {
     match (dev, svc) {
         ("pop", "jellyfin") => 8096,
         ("pop", "ssh") => 22,
-        ("dovm", "web") => 8080,
+        ("dvps", "web") => 8080,
         ("mac", "dev") => 3000,
         other => panic!("unexpected model service {other:?}"),
     }
@@ -677,7 +677,7 @@ fn model_world_inputs() -> (BTreeMap<String, Ports>, BTreeMap<String, Interfaces
         },
     );
     interfaces.insert(
-        device_id(&model_device_key("dovm")),
+        device_id(&model_device_key("dvps")),
         Interfaces {
             addrs: ips(&["100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"]),
             subnets: vec![],
@@ -685,7 +685,7 @@ fn model_world_inputs() -> (BTreeMap<String, Ports>, BTreeMap<String, Interfaces
     );
     let listening = [
         (device_id(&model_device_key("pop")), ports(&[8096, 22, 9000])),
-        (device_id(&model_device_key("dovm")), ports(&[8080, 5432])),
+        (device_id(&model_device_key("dvps")), ports(&[8080, 5432])),
         (device_id(&model_device_key("mac")), ports(&[3000, 22])),
     ]
     .into_iter()

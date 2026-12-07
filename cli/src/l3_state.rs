@@ -154,7 +154,7 @@ pub fn not_ready_note(state: &Value) -> Option<String> {
 }
 
 /// Warnings for a READY endpoint that still is not what a person expects from
-/// "native" overlay access (incident: dgmfa). Pure, testable without a daemon.
+/// "native" overlay access (incident: a Windows device). Pure, testable without a daemon.
 /// - userspace mode: tunlion's own commands reach the overlay, but other apps on
 ///   this machine (a browser, curl) cannot, because no adapter carries it;
 /// - kernel mode with native IPv4 missing: the v4 address prints but is not

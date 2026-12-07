@@ -198,7 +198,7 @@ pub(crate) fn parse_target(input: Option<&str>, self_dev: DeviceKey, store: &Sto
     }
     if let Some((dev, svc)) = t.split_once('/') {
         if svc.is_empty() || svc.contains('/') {
-            bail_usage!("a service is <device>/<service>, for example pop-os/jellyfin");
+            bail_usage!("a service is <device>/<service>, for example studio/jellyfin");
         }
         return Ok(Target::Service(resolve_device(dev, store)?, svc.to_string()));
     }
@@ -281,7 +281,7 @@ mod tests {
             assert!(!s.contains('\u{202e}'), "{s:?}");
         }
         assert_eq!(shown("x\u{1b}]52;c;aGVsbG8=\u{7}y"), "x]52;c;aGVsbG8=y");
-        assert_eq!(shown("pop-os"), "pop-os");
+        assert_eq!(shown("studio"), "studio");
         let long = "a".repeat(500);
         assert_eq!(shown(&long).len(), MAX_SHOWN + 3);
     }

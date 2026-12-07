@@ -23,7 +23,7 @@ Everything is discrete FILE TRANSFERS — no long-lived interactive stream to dr
 A box-side `watcher.py` picks the job up off the inbox, runs it, and sends the
 manifest + outputs back (manifest LAST = completion signal). `--relay` is forced
 on for stability. This replaces the v1 PTY control plane that hung on the flaky
-Colab->do-vm link (docs/runner/jobrunner-challenges.md).
+Colab->dvps link (docs/runner/jobrunner-challenges.md).
 
 LEGACY (PTY control, DEPRECATED for WAN) — `RunnerBox`, kept for reference/local
 parity. A tunlion "device" is a pair secret; a petname is a local alias. It used
@@ -578,7 +578,7 @@ class RunnerBox:
 # ============================================================================
 #
 # The PTY-based RunnerBox above keeps ONE long-lived interactive stream up for the
-# whole job; on the flaky Colab->do-vm link that stream drops every few seconds and
+# whole job; on the flaky Colab->dvps link that stream drops every few seconds and
 # the host hangs forever in open_session() (docs/runner/jobrunner-challenges.md).
 #
 # FileRunnerBox uses ONLY discrete file transfers, which the diagnosis proved
