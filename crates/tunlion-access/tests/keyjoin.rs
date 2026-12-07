@@ -187,3 +187,30 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     assert!(!e.decide("pop", "ci1", &Ask::Use(Verb::Files)).0);
     assert!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)).0);
 }
+
+/// A departure record ends an ephemeral membership only when this device has
+/// not heard the member after it was signed. A member that slept while this
+/// device kept hearing the lease must not end the lease (the field defect that
+/// ended a fleet's CI memberships in 2026-12-07).
+#[test]
+fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
+    let (objs, base) = genesis();
+    let w = world();
+    let mut o = objs;
+    o.push(authkey("k1", Some(1), 10, true));
+    o.push(redeem("k1", &("x1", 3, 2, true, "pop")));
+    o.push(Object::Left { device: "x1".into(), at: 5, signer: "pop".into() });
+
+    let heard_at = |at: i64| {
+        let mut local = base.clone();
+        local.insert("x1".into(), Local { last_heard: at, ..Local::default() });
+        Engine::new(&o, &local, &w, 8).key_join("x1").map(|(until, _)| until)
+    };
+
+    // Heard at 7, after the departure at 5: the membership continues.
+    assert_eq!(heard_at(7), Some(10), "a contradicted departure must not end the membership");
+    // Heard at 4, before it: the departure stands and ends the membership at 5.
+    assert_eq!(heard_at(4), Some(5), "a genuine departure still ends the membership");
+    // Never heard: the departure stands.
+    assert_eq!(heard_at(0), Some(5), "with no hearing since, the departure stands");
+}

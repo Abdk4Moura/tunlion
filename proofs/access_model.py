@@ -713,8 +713,14 @@ class Engine:
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or after 30 minutes unheard by any
                 # owner-enrolled member; the member signs the departure
+                # A departure ends an ephemeral membership only when this
+                # device has not heard the member since it was signed: a member
+                # that slept while others kept hearing the device must not end
+                # it (DEPARTURE).
                 lefts = [x[2] for x in self.of("left") if x[1] == d and x[2] >= firsts[d]
-                         and self.owner_enrolled(x[-1])]
+                         and self.owner_enrolled(x[-1])
+                         and (MUTANT == "departure-after-heard"
+                              or self.local.get(d, {}).get("last_heard", 0) <= x[2])]
                 if lefts:
                     until = min(until, min(lefts))
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
@@ -2337,6 +2343,24 @@ def batch_check():
 
 
 # --- auth keys: redemption, recorders, use counts ---------------------------------------
+
+def departure_check(mutant=None):
+    """One ephemeral membership, one departure, two histories of hearing it."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), 1, 10, True, "pub-k1", "pk1")   # ephemeral
+    red = ("redeem", "k1", "x1", 3, 2, "sig:pub-k1", "pop")          # admitted at seq clock 3
+    left = ("left", "x1", 5, "pop")                                   # pop signs a departure at 5
+    cases = ((4, False), (7, True))                 # last_heard: after the departure or not
+    for n, (heard, survives) in enumerate(cases, 1):
+        loc = {d: dict(v) for d, v in local.items()}
+        loc["x1"]["last_heard"] = heard
+        joins = Engine(objs + [key, red, left], loc, 8).key_join("x1")
+        live = joins is not None and joins[0] > 8
+        if live != survives:
+            return n, ("DEPARTURE violated: a departure ended a membership this device "
+                       "had heard the member on the far side of")
+    return len(cases), None
+
 
 def authkey_check():
     """Exhaustive over small sets of redemptions: forged proofs, recorders that
@@ -4213,7 +4237,8 @@ def main(argv):
         return 0
     checks = [("owner shell", owner_shell_grant_check), ("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
-              ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
+              ("authkeys", authkey_check), ("departure", departure_check),
+              ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check)]
@@ -4287,6 +4312,12 @@ def main(argv):
             ok &= report(m + " (allowance)", "ALLOWANCE", what, with_mutant(m, allowance_check)[1])
         for m, what in AUTHKEY_MUTANTS:
             ok &= report(m + " (keys)", "KEYJOIN", what, with_mutant(m, authkey_check)[1])
+        ok &= report(
+            "departure-after-heard",
+            "DEPARTURE",
+            "a departure signed while others kept hearing the member ends its membership",
+            with_mutant("departure-after-heard", departure_check)[1],
+        )
         ok &= report("keep-all", "STOLEN", "the removal keeps what the thief added", with_mutant("keep-all", stolen_check))
         for m, what in BATCH_MUTANTS:
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))

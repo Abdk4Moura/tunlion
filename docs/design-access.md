@@ -587,7 +587,11 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   `--ephemeral`; `--group <g>...`.
   - **Ephemeral** means the enrolment ends when the device leaves: on
     `tunlion down`, or after 30 minutes unheard by any owner-enrolled member.
-    That member signs the departure, and the enrolment ends at its time.
+    That member signs the departure, and the enrolment ends at its time. A
+    departure is honoured only by a device that has not heard the member after
+    the record's time, so a member that slept while others kept hearing the
+    lease cannot end it; cross-member liveness is not gossiped yet, and a
+    device that never heard the member honours the record locally.
 - **Scope.** Key-joined devices belong only to the key's groups: not to
   Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
   never count as "heard from the mesh", and get no history gossip. A key never
