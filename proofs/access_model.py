@@ -2678,6 +2678,59 @@ def history_vectors_text():
 
 
 # --- the inbound filter (stateful) -----------------------------------------------------
+# A service bound SPECIFICALLY to this device's overlay address publishes itself
+# to the mesh (owner decision, 2026-12-07): a wildcard bind (0.0.0.0, ::) and a
+# loopback bind publish nothing, because sshd and the like bind wildcard. The
+# observation is a local fact, not a signed object, so it is taken FRESH for a
+# new connection instead of from the periodic access snapshot. The residual is
+# the time between that lookup and the kernel delivering the SYN; stated in
+# CONTRACT.md, and only members already allowed to connect can reach it.
+def overlay_bound(me, dst, proto, port, sockets, mutant=None):
+    """Is `dst` an exact overlay address of `me` served by a socket bound to it?
+
+    `sockets` is the fresh lookup: (local address, protocol, port) triples. A
+    wildcard or loopback address in the list is not a bind to the overlay."""
+    if dst not in (ADDR[me], ADDR6[me]):
+        return False
+    wildcard = "0.0.0.0" if ipaddress.ip_address(dst).version == 4 else "::"
+    return any(p == port and (protocol == proto or mutant == "overlay-wrong-protocol") and
+               (address == dst or (mutant == "wildcard-counts" and address == wildcard))
+               for address, protocol, p in sockets)
+
+
+# What a fresh lookup of pop's sockets returns in the fixed world, and what a
+# stale CACHE of it holds (a service that has since closed: the
+# `stale-listener-admits` mutant consults the cache).
+OVERLAY_SOCKETS = {"pop": {(ADDR["pop"], "tcp", 8123), (ADDR6["pop"], "tcp", 22), ("0.0.0.0", "tcp", 50000)}}
+OVERLAY_CACHE = {"pop": OVERLAY_SOCKETS["pop"] | {(ADDR["pop"], "tcp", 9999)}}
+
+
+def overlay_socket_check(mutant=None):
+    """The rule's own controls: exact address, protocol, scope, freshness."""
+    objects, local = genesis()
+    engine = Engine(objects, local, 5)
+    frozen = Engine(objects + [("freeze", "phone", "phrase")], local, 5)
+    addr4, addr6 = ADDR["pop"], ADDR6["pop"]
+    cases = [
+        (engine, "phone", addr4, "tcp", [(addr4, "tcp", 8123)], True),
+        (engine, "phone", addr6, "udp", [(addr6, "udp", 8123)], True),
+        (engine, "phone", addr4, "tcp", [("0.0.0.0", "tcp", 8123)], False),
+        (engine, "phone", addr6, "tcp", [("::", "tcp", 8123)], False),
+        (engine, "phone", addr4, "tcp", [("127.0.0.1", "tcp", 8123)], False),
+        (engine, "phone", addr4, "tcp", [(addr4, "udp", 8123)], False),
+        (engine, "phone", addr6, "tcp", [(addr4, "tcp", 8123)], False),
+        (engine, "phone", addr4, "tcp", [(addr4, "tcp", 9999)], False),
+        (engine, "ana", addr4, "tcp", [(addr4, "tcp", 8123)], False),
+        (frozen, "phone", addr4, "tcp", [(addr4, "tcp", 8123)], False),
+    ]
+    for n, (e, subject, dst, proto, sockets, expected) in enumerate(cases, 1):
+        inside = e.shares_mesh("pop", subject) == "M"
+        audience = e.device_ok("pop") and e.device_ok(subject) and inside and e.everyone(subject)
+        got = audience and overlay_bound("pop", dst, proto, 8123, sockets, mutant)
+        if got != expected:
+            return n, "OVERLAYSOCKET violated: exact address, protocol, membership or freshness"
+    return len(cases), None
+
 # A packet arrives at `me` from link peer P: (src, dst, sport, dport, icmp),
 # where `icmp` is None or the header embedded in an ICMP/ICMPv6 error
 # (fragmentation needed / packet too big, unreachable).
@@ -2722,6 +2775,15 @@ def packet_filter(eng, me, peer, src, dst, sport, dport, conntrack, icmp=None, m
             return (peer,) + icmp in conntrack or mutant == "filter-icmp-any"
         return (peer, src, sport, dst, dport) in conntrack
     if dst in ours:
+        # A service bound specifically to our overlay address publishes itself
+        # to the mesh (owner decision). The lookup is fresh for each new
+        # connection: a cache could admit a port that has since closed, or a
+        # wildcard bind the fresh lookup would exclude.
+        sockets = OVERLAY_CACHE.get(me, ()) if mutant == "stale-listener-admits" else OVERLAY_SOCKETS.get(me, ())
+        if dport not in RELAYED.get(me, ()) and eng.shares_mesh(me, peer) == "M" \
+                and eng.device_ok(me) and eng.device_ok(peer) and eng.everyone(peer) \
+                and overlay_bound(me, dst, "tcp", dport, sockets, mutant):
+            return True
         # A packet to our loopback reaches only a listener bound to localhost:
         # never by the LAN rule (rule 6), only a published service by grant.
         # A port our overlay address relays to localhost is the same question.
@@ -2748,7 +2810,8 @@ def filter_cases():
                 srcs = (ADDR[peer], ADDR6[peer], ADDR["mac"], "8.8.8.8", "10.9.9.9", "192.168.1.5")
                 for src in srcs:
                     for dst in FILTER_DSTS:
-                        for sport, dport in ((443, 50000), (40000, 8096), (40000, 22), (40000, 9000)):
+                        for sport, dport in ((443, 50000), (40000, 8096), (40000, 22), (40000, 9000),
+                                             (40000, 8123), (40000, 9999)):
                             out.append((explicit, paired, peer, src, dst, sport, dport, None))
                 # ICMP errors: one embedding our flow, one embedding a flow we never opened
                 for src in ("10.9.9.9", "8.8.8.8"):
@@ -2780,6 +2843,13 @@ def filter_check(mutant=None, collect=None):
         MUTANT = None
 
 
+def oracle_overlay_ok(eng, me, peer, dst, dport):
+    """The rule, restated for the oracle: a fresh exact-address bind, in scope."""
+    return (dport not in RELAYED.get(me, ()) and eng.shares_mesh(me, peer) == "M"
+            and eng.device_ok(me) and eng.device_ok(peer) and eng.everyone(peer)
+            and overlay_bound(me, dst, "tcp", dport, OVERLAY_SOCKETS.get(me, ())))
+
+
 def _filter_check(mutant=None, collect=None):
     global MUTANT
     conntrack = {("dvps",) + FLOW}
@@ -2802,7 +2872,8 @@ def _filter_check(mutant=None, collect=None):
             if tracked:
                 return n, "FILTER violated: the return of our own flow (or its ICMP error) was dropped"
             if peer_src(peer, src) and dst in IFACE_ADDRS["pop"] and \
-                    eng.decide("pop", peer, "connect", own_ask(dst, dport))[0]:
+                    (eng.decide("pop", peer, "connect", own_ask(dst, dport))[0]
+                     or oracle_overlay_ok(eng, "pop", peer, dst, dport)):
                 return n, "FILTER violated: allowed traffic was dropped"
             continue
         if not peer_src(peer, src):
@@ -2810,7 +2881,8 @@ def _filter_check(mutant=None, collect=None):
                 return n, f"FILTER violated: {peer} passed a foreign source {src} that is no flow of ours"
             continue
         if dst in IFACE_ADDRS["pop"]:
-            if not eng.decide("pop", peer, "connect", own_ask(dst, dport))[0]:
+            if not (eng.decide("pop", peer, "connect", own_ask(dst, dport))[0]
+                    or oracle_overlay_ok(eng, "pop", peer, dst, dport)):
                 return n, f"FILTER violated: {peer} reached pop's own address {dst} on port {dport}"
             continue
         # routed: never special addresses, never for outsiders, only under a grant
@@ -2920,6 +2992,8 @@ FILTER_MUTANTS = [
     ("filter-no-dst", "packets for other addresses pass without a route grant"),
     ("filter-route-own", "a route grant reaches one of the router's own addresses, bypassing its port rules"),
     ("filter-relay-lan", "a port the overlay address relays to localhost is asked by the LAN rule"),
+    ("wildcard-counts", "a wildcard bind counts as a service bound to the overlay address"),
+    ("stale-listener-admits", "a cached socket list admits a service that has since closed"),
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
@@ -3235,7 +3309,12 @@ def filter_vectors_text():
             states[f"{int(explicit)}{int(paired)}"] = {"objects": enc(o), "local": enc_local(loc), "now": 30}
     head = json.dumps({"conntrack": [["dvps"] + list(FLOW)], "fields": [
         "explicit_only", "paired", "peer", "src", "dst", "sport", "dport", "icmp_embedded"],
-        "me": "pop", "relayed": sorted(RELAYED["pop"]), "states": states})
+        "me": "pop", "relayed": sorted(RELAYED["pop"]),
+        # The fresh lookup a new connection makes: (address, protocol, port).
+        # A wildcard or loopback address is present only to prove it does NOT
+        # publish. The Rust replay admits on exactly this list.
+        "overlay_sockets": [list(x) for x in sorted(OVERLAY_SOCKETS["pop"])],
+        "states": states})
     return '"filter_setup": %s,\n"filter": [\n%s\n]}\n' % (head, fbody)
 
 
@@ -3318,7 +3397,8 @@ def main(argv):
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
-              ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check)]
+              ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check),
+              ("overlay-socket", overlay_socket_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -3390,6 +3470,8 @@ def main(argv):
             ok &= report(m, "HISTVIEW", what, history_view_check(m)[1])
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])
+        for m in ("wildcard-counts", "overlay-wrong-protocol"):
+            ok &= report(m, "OVERLAYSOCKET", "the socket must match the exact address and protocol", overlay_socket_check(m)[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1
 
