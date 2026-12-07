@@ -35,6 +35,9 @@
 set -uo pipefail
 BIN=${TUNLION_BIN:-/tmp/sr-bin/tunlion}
 PEER=${PEER:?set PEER to the remote device name}
+case "$PEER" in
+  [!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) echo "SETUP: PEER='$PEER' is not a plain device name"; exit 2 ;;
+esac
 LOCAL_BIN=${LOCAL_BIN:-$HOME/.local/bin/tunlion}
 W=/tmp/cr-e2e; RDIR=/tmp/cr-peer; RBIN=/tmp/sr-peer-bin/tunlion
 TTL=300; MYNAME=cr-owner
@@ -154,15 +157,48 @@ run_arm() {
   done
   [ "${J:-0}" != "0" ] || { bad "device never joined in '$label'"; return 1; }
 
+  # The identity the joined device reports for itself, from its own log. Match
+  # the owner's roster to that name: "the first online row" can pick another
+  # device, and presence can lag the join.
+  local joinline joined
+  joinline=$(rsh "grep -m1 'joined as' $RDIR/up.log 2>/dev/null" 60 | tail -1)
+  joined=$(printf '%s\n' "$joinline" | sed -nE "s/.*joined as '?([A-Za-z0-9._-]+).*/\1/p")
+  [ -n "$joined" ] || { bad "could not read the joined device name in '$label'"; return 1; }
+
+  # Wait, boundedly, for the owner to list that exact device as online.
+  local dev="" i
+  for i in $(seq 1 20); do
+    dev=$(own devices --json 2>/dev/null | python3 -c 'import json, sys
+try:
+    devs = json.load(sys.stdin)["data"]["devices"]
+except Exception:
+    sys.exit(0)
+print(next((d["name"] for d in devs if d.get("name") == sys.argv[1] and d.get("online") is True), ""))' "$joined")
+    [ -n "$dev" ] && break
+    sleep 3
+  done
+  [ -n "$dev" ] || { bad "joined device '$joined' never showed online on the owner in '$label'"; return 1; }
+
   local before; before=$(peer_expiry)
-  # The joined device is the one the owner sees online that is not itself.
-  local dev; dev=$(own devices --json 2>/dev/null | python3 -c 'import json, sys
-devs = json.load(sys.stdin).get("data", {}).get("devices", [])
-print(next((d["name"] for d in devs if d.get("online") and d.get("name") != sys.argv[1]), ""))' "$MYNAME")
-  echo "  joined as ${dev:-<none>}, certificate expires at $before"
+  echo "  joined as $dev, certificate expires at $before"
 
   if [ "$revoke" = "yes" ]; then
-    own demote "$dev" --to cut --yes 2>&1 | tail -1
+    # `devices forget` is how a device is cut off (the old `demote` verb is
+    # gone). It records the key as refused before dropping the record and
+    # returns non-zero unless the running daemon confirms, so a success is the
+    # cut; checking it is what makes the expiry below evidence.
+    local out rc
+    out=$(own devices forget "$dev" -y 2>&1); rc=$?
+    printf '%s\n' "$out" | tail -1 | sed 's/^/  /'
+    [ "$rc" -eq 0 ] || { bad "could not cut '$dev' off (exit $rc)"; return 1; }
+    local live
+    live=$(own devices --json 2>/dev/null | python3 -c 'import json, sys
+try:
+    devs = json.load(sys.stdin)["data"]["devices"]
+except Exception:
+    sys.exit(0)
+print("yes" if any(d.get("name") == sys.argv[1] and d.get("caps") for d in devs) else "no")' "$dev")
+    [ "$live" = "no" ] || { bad "'$dev' still holds capabilities after the cut"; return 1; }
     echo "  certificate revoked on the owner"
   fi
 
