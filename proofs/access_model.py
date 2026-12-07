@@ -65,6 +65,11 @@ Invariants:
               key's device ends that freeze
   NEVER       a device's own never (or a remote never set with owner proof)
               refuses, unless a live allowance names that subject and verb
+  REMOVE      removing a key retires that key alone (owner decision, removal
+              option (a)): the keys it added keep counting, and their devices
+              stay owner devices; only a freeze of a device cuts what its keys
+              did. A key's own declaration still needs an agreeing declaration
+              by a key that is live or only removed (KEYDECL's M1)
   OWNERSHELL  owner devices refuse shell unless admin opened it there, or a live
               allowance names that subject
   ALLOWANCE   an allowance (Exception) opens only what it names, for a member
@@ -406,19 +411,23 @@ class Engine:
     def live_set(self, cut, gone):
         """The keys live against `cut` and `gone`: the least fixpoint, cached
         per cut. A key is live when its deciding declarations are anchored on
-        the genesis or on a live admitter, and the device they hold it on is
-        not cut."""
+        the genesis or on an admitter that is live or was only removed, and the
+        device they hold it on is not cut. A removal retires the removed key
+        alone (owner decision, removal option (a)): what it declared keeps
+        counting, and only a freeze cuts that. So the fixpoint runs without
+        the removals, and the removed keys are taken out after."""
         memo_key = (frozenset(cut), frozenset(gone))
         cache = self.__dict__.setdefault("_live_cache", {})
         if memo_key in cache:
-            return cache[memo_key]
+            return cache[memo_key][0]
         L = set(self.r3)
         keys = sorted({d[0] for d in self.decls} - self.r3)
+        skip = gone if MUTANT == "removal-cuts-added" else ()
         grew = True
         while grew:
             grew = False
             for c in keys:
-                if c in L or c in gone:
+                if c in L or c in skip:
                     continue
                 eff = self.deciding(c, L)
                 if eff is None:
@@ -431,12 +440,18 @@ class Engine:
                         or anchors & L:
                     L.add(c)
                     grew = True
-        cache[memo_key] = L
-        return L
+        cache[memo_key] = (L - set(gone), L)
+        return L - set(gone)
+
+    def anchor_set(self, cut, gone):
+        """The live keys and the removed ones that would be live: those whose
+        declarations still decide and admit (a removal retires the key only)."""
+        self.live_set(cut, gone)
+        return self._live_cache[(frozenset(cut), frozenset(gone))][1]
 
     def effective(self, c, cut, gone, seen=()):
         """(rank, holder) of key c as its live deciding declarations say."""
-        eff = self.deciding(c, self.live_set(cut, gone))
+        eff = self.deciding(c, self.anchor_set(cut, gone))
         return eff[:2] if eff else None
 
     def live(self, c, cut, gone, seen=(), rank=None):
@@ -444,10 +459,9 @@ class Engine:
         credentials in `gone`, at rank `rank` or more."""
         if c in self.r3:
             return True
-        L = self.live_set(cut, gone)
-        if c not in L:
+        if c not in self.live_set(cut, gone):
             return False
-        eff = self.deciding(c, L)
+        eff = self.deciding(c, self.anchor_set(cut, gone))
         return eff is not None and (rank is None or eff[0] >= rank)
 
     def rank(self, c):
@@ -465,7 +479,7 @@ class Engine:
         """Devices holding an owner key, by live deciding declarations of keys
         anchored on the genesis or a live admitter only."""
         out = set()
-        L = self.live_set(self.cut, self.gone)
+        L = self.anchor_set(self.cut, self.gone)
         for c in {d[0] for d in self.decls}:
             if MUTANT == "dead-declaration-makes-owner-device":
                 out |= {d[2] for d in self.decls if d[0] == c and d[2]}
@@ -1805,11 +1819,45 @@ def thief_extras(variant):
     return x
 
 
+def removal_check():
+    """REMOVE (owner decision, removal option (a)): removing a key retires
+    that key alone; what it declared keeps counting (keys it added stay, and
+    their devices stay owner devices); only a freeze of the key's device, or
+    of the added key's, cuts them. M1 still holds: a key's own declaration
+    needs an agreeing declaration by a key that is live or only removed."""
+    objs, local = genesis("devices")
+    for d in local:
+        local[d]["last_heard"] = 10
+    g = "phrase"
+    add = ("cred_add", "okZ", 1, "x1", "okphone")
+    own = ("cred_add", "okZ", 1, "x1", "okZ")
+    e = Engine(objs + [("cred_rm", "okphone", g), add, own], local, 10)
+    if e.cred_ok("okphone"):
+        return "REMOVE violated: a removed key still signs"
+    if not e.cred_ok("okZ") or "x1" not in e.owner_devs:
+        return "REMOVE violated: removing the key that added okZ cut okZ"
+    e = Engine(objs + [("cred_rm", "okphone", g), add, own, ("freeze", "x1", g)], local, 10)
+    if e.cred_ok("okZ"):
+        return "FREEZE violated: okZ counts after its device was frozen"
+    e = Engine(objs + [add, own, ("freeze", "phone", g)], local, 10)
+    if e.cred_ok("okZ"):
+        return "FREEZE violated: okZ counts after its adder's device was frozen"
+    # M1: removed or not, the admitter must agree with the key's own declaration
+    moved = objs + [("cred_rm", "okphone", g), add, ("cred_add", "okZ", 1, "pop", "okZ")]
+    e = Engine(moved, local, 10)
+    if e.cred_ok("okZ") or "pop" in e.owner_devs:
+        return "KEYDECL violated: a key's own declaration picked a holder its removed admitter did not name"
+    return None
+
+
 def adversarial_check():
     """Every subset of what the thief signs, against the owner's rank-3 freeze
     of the Mac (everything it signed lapses), and before the owner acts (it
     never touches the phrase or the owner's other rank-2 keys)."""
-    n = 0
+    n = 1
+    err = removal_check()
+    if err:
+        return n, err
     thief_creds = ("okT", "okmac", "pkmac", "pkT", "okZ")
     for variant in VARIANTS:
         objs, local = genesis(variant)
@@ -2656,6 +2704,7 @@ ADVERSARIAL_MUTANTS = [
     # its declaration counting is also what KEYDECL sees (a server made an owner device)
     ("adder-not-followed", "FREEZE|KEYDECL", "a key the thief added keeps signing after the freeze"),
     ("rank2-removes-phrase", "ESCALATE", "a rank-2 key removes the phrase"),
+    ("removal-cuts-added", "REMOVE", "removing a key also cuts the keys it added"),
     ("rank2-removes-rank2", "ESCALATE", "a rank-2 key removes another rank-2 key"),
     ("rank2-freeze-final", "FREEZE", "a rank-2 freeze or removal outlives the rank-3 cut of its key"),
     ("rank-order", "ESCALATE|FREEZE", "rank-2 keys are evaluated before the rank-3 cuts"),
@@ -2801,6 +2850,14 @@ def fixture_rows():
         own = ("cred_add", "okZ", 1, "x1", "okZ")
         ez = ("enrol", "x1", FOREVER, "okZ")
         row("keydecl-foreign-only", objs + [add, ez], local, 5, q, expect=(False, "NOCHAIN"))
+        row("keydecl-self-only", objs + [own, ez], local, 5, q, expect=(False, "NOCHAIN"))
+        row("keydecl-adder-cut", objs + [add, own, ("freeze", "phone", g), ez], local, 5, q, expect=(False, "NOCHAIN"))
+        # removal option (a): removing the key that added okZ retires that key
+        # only; okZ and x1's owner-device standing stay; a freeze cuts them
+        rm_phone = ("cred_rm", "okphone", g)
+        row("keydecl-adder-removed", objs + [rm_phone, add, own, ez], local, 5, q, expect=(True, "GRANT"))
+        row("keydecl-adder-removed-cut", objs + [rm_phone, add, own, ("freeze", "x1", g), ez], local, 5, q,
+            expect=(False, "FREEZE"))
         row("keydecl-self-declared", objs + [add, own, ez], local, 5, q, expect=(True, "GRANT"))
         row("keydecl-self-disagrees", objs + [add, own, ("cred_add", "okZ", 1, "pop", "okZ"), ez], local, 5, q)
         row("keydecl-rekind-foreign", objs + [("cred_add", g, 1, "mac", "okphone"), ("enrol", "x1", FOREVER, g)],
@@ -2813,6 +2870,8 @@ def fixture_rows():
             local, 5, ("x1", "dovm", "shell", None), expect=(False, "OWNERSHELL"))
         row("ownerdev-foreign-only", objs + [add, ("enrol", "x1", FOREVER, g), shell_x1],
             local, 5, ("x1", "dovm", "shell", None), expect=(True, "GRANT"))
+        row("ownerdev-adder-removed", objs + [rm_phone, add, own, ("enrol", "x1", FOREVER, g), shell_x1],
+            local, 5, ("x1", "dovm", "shell", None), expect=(False, "OWNERSHELL"))
         if variant in ("devices", "both"):
             ex1 = ("enrol", "x1", FOREVER, "okmac")
             redecl = ("cred_add", "okmac", 1, "pop", "okmac")
@@ -2820,6 +2879,10 @@ def fixture_rows():
                 expect=(False, "NOCHAIN"))
             row("keydecl-self-redeclare-live", objs + [redecl, ex1], local, 5, q, expect=(True, "GRANT"))
             row("keydecl-rekind", objs + [("cred_add", "okmac", 2, g), ex1], local, 5, q, expect=(False, "NOCHAIN"))
+            # two keys added okZ: it counts while either does (as on main)
+            two = objs + [add, own, ("cred_add", "okZ", 1, "x1", "okmac"), ("freeze", "mac", g), ez]
+            row("keydecl-two-adders", two, local, 5, q, expect=(True, "GRANT"))
+            row("keydecl-two-adders-cut", two + [("freeze", "phone", g)], local, 5, q, expect=(False, "NOCHAIN"))
         if passkeys:
             # a passkey's re-declaration of another rank-2 key, or of itself,
             # decides nothing: the phrase's declaration does
