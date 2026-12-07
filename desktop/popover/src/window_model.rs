@@ -925,8 +925,9 @@ fn terminal_command(os: &str, term: &str, line: &str, tl: &str, device: &str) ->
 pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
     // A device name can come from a peer, and any name opens a shell: sh
     // gets it single-quoted (then AppleScript-escaped on macOS); Windows
-    // never runs it through cmd. A control character is no device's name.
-    if device.is_empty() || device.chars().any(char::is_control) {
+    // never runs it through cmd. A control character is no device's name,
+    // and a leading `-` would reach tl as an option, not a name.
+    if device.is_empty() || device.starts_with('-') || device.chars().any(char::is_control) {
         return vec![];
     }
     // Windows runs tl by its full path to the .exe: never a .cmd/.bat shim
@@ -1225,18 +1226,22 @@ mod tests {
         // Any name opens a shell, and none is ever parsed as a command: on
         // Windows no cmd and no wt for a name that is not plain (the name is
         // one argument of tl itself); on sh it is one quoted word.
-        for name in ["a&calc", "a|b", "a^b", "a\"b", "a'b", "Kabir Laptop 2", "a;b", "$(x)", "a`b`", "-e", ".x", "a%PATH%"] {
+        for name in ["a&calc", "a|b", "a^b", "a\"b", "a'b", "Kabir Laptop 2", "a;b", "$(x)", "a`b`", ".x", "a%PATH%"] {
             let win = terminal_commands("windows", r"C:\tl\tunlion.exe", name, Some("wt"), None);
             assert_eq!(win, [(r"C:\tl\tunlion.exe".to_string(), vec!["shell".to_string(), name.to_string()])], "{name:?}: no cmd, no wt");
-            for os in ["linux", "macos"] {
-                let c = terminal_commands(os, "tl", name, None, Some("kitty"));
-                assert!(!c.is_empty(), "{os}: {name:?} cannot open a shell");
-                let quoted = sh_quote(name);
-                assert!(quoted.starts_with('\''), "{name:?} not quoted: {quoted}");
-                assert!(c.iter().all(|(_, a)| a.iter().any(|x| x.contains(&quoted) || x.contains(&quoted.replace('\\', "\\\\").replace('"', "\\\""))) ), "{os}: {name:?}");
-            }
+            // sh: one word, quoted whenever it holds anything but name
+            // characters; macOS: that line, escaped for AppleScript.
+            let word = sh_quote(name);
+            assert!(word.starts_with('\'') || name.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c)), "{name:?} not quoted: {word}");
+            let lin = terminal_commands("linux", "tl", name, None, Some("kitty"));
+            assert_eq!(lin[0].1.last().unwrap(), &format!("tl shell {word}"));
+            let mac = terminal_commands("macos", "tl", name, None, None);
+            assert!(mac[0].1[1].contains(&format!("tl shell {word}").replace('\\', "\\\\").replace('"', "\\\"")), "{name:?}: {}", mac[0].1[1]);
         }
-        assert!(terminal_commands("windows", "tl", "a\nb", None, None).is_empty(), "a control character is no name");
+        assert!(terminal_commands("windows", r"C:\tl\tunlion.exe", "a\nb", None, None).is_empty(), "a control character is no name");
+        for os in ["windows", "linux", "macos"] {
+            assert!(terminal_commands(os, r"C:\tl\tunlion.exe", "--request", None, None).is_empty(), "{os}: a leading - reaches tl as an option");
+        }
         assert_eq!(terminal_commands("windows", "tl", "dvps", Some("wt"), None)[0].0, "wt", "a plain name may use Windows Terminal");
         assert!(shell_name_ok("dvps.lion") && shell_name_ok("media-pc") && shell_name_ok("old_laptop"));
         let lin = terminal_commands("linux", "/usr/bin/tunlion", "dvps.lion", None, Some("kitty"));
