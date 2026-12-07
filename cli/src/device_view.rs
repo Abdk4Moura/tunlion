@@ -278,9 +278,8 @@ pub(crate) fn roster_row_label(petname: &str, my_name: &str) -> &'static str {
     }
 }
 
-/// THE device-expiry sentence. `devices` and the dashboard both print it, so
-/// one device never reads "cert expires in 90d" on one screen and "no
-/// expiry" on the other. Pure.
+/// THE device-expiry sentence, so one device never reads "cert expires in
+/// 90d" on one screen and "no expiry" on another. Pure.
 pub(crate) fn cert_expiry_text(cert_expires: Option<u64>, now: u64) -> String {
     let Some(expires) = cert_expires else {
         return "no certificate".to_string();
@@ -354,9 +353,7 @@ fn device_caps_summary(caps: &[String], tier: fleet_ui::devices::DeviceTier) -> 
 /// The key that identifies "same mesh as me": my own owner key if I have one,
 /// else the issuer key held in my own device certificate (the owner I joined
 /// under). A device whose cert chains to THIS key is fleet, not external; so
-/// a spoke stops filing its owner under "other people". Shared by `devices`
-/// and the dashboard's permission rows so the two cannot disagree on who is
-/// fleet.
+/// a spoke stops filing its owner under "other people". Used by `devices`.
 pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
     load_owner_key()
         .map(|key| key.public_key_bytes())
@@ -404,7 +401,7 @@ pub(crate) fn tier_for(
 /// The tier the `devices` LIST shows. A device with no identity of its own
 /// (paired by code, never joined anyone) has nobody to call "other people",
 /// so a peer that holds an identity is simply paired there.
-/// The dashboard's permission rows keep `tier_for`. Pure.
+/// Pure.
 pub(crate) fn list_tier(
     cert: Option<&identity::DeviceCert>,
     same_owner: Option<&[u8; 32]>,
@@ -430,7 +427,7 @@ pub(crate) const PRESENCE_FRESH_SECS: u64 = 25;
 const PRESENCE_CLOCK_SLACK_SECS: u64 = 5;
 
 /// Is `name` online? The one rule every surface uses (`devices`, its
-/// `--json`, the dashboard, the tray through `requests --json`, the ladder
+/// `--json`, the window and the tray through `requests --json`, the ladder
 /// picker). Pure.
 ///
 /// - Online when the daemon holds a link to it whose peer is there now

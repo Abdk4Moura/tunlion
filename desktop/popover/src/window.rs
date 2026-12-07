@@ -1,7 +1,7 @@
 //! The app window (`tunlion-popover --window`), drawn natively with Slint in
-//! the popover's process type. Where it can run it is the app's window (the
-//! owner's Q1); the browser dashboard stays for headless machines and for
-//! the screens the window does not have, which open there.
+//! the popover's process type: this device's control panel, and the owner's
+//! actions on other devices. Headless machines are managed from here or the
+//! CLI.
 //!
 //! Data comes only from the CLI's `--json`, through the binary the tray
 //! chose (`common::cli_command`, #899): `set name`, `devices`, `devices
@@ -9,9 +9,10 @@
 //! `keys` and `reach`. Every action is one CLI verb: `requests
 //! approve|deny` after a fresh read finds the same ask still waiting
 //! (`common::answer::plan`), `set`, `grant`/`revoke` for Extend and
-//! End now, `mount`, `shell --request`. Open a shell starts the system
-//! terminal running `tl shell NAME` (Q4). No daemon API, no second reader of
-//! tunlion's files, no second signer.
+//! End now, `mount`, `shell --request`, `add --via code --json` (Make a
+//! code), `join` (I have a code), `devices rename`. Open a shell starts the
+//! system terminal running `tl shell NAME` (Q4). No daemon API, no second
+//! reader of tunlion's files, no second signer.
 
 use crate::window_model as wm;
 use crate::{AppWindow, AskRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, SettingRow, WhoPart, model};
@@ -108,6 +109,38 @@ pub struct State {
     home: Option<String>,
     /// A `--preview` render: the states whose commands have not landed show.
     show_preview: bool,
+    /// Make a code's `tunlion add`, while it runs.
+    code: Option<CodeJob>,
+}
+
+/// Make a code's running `tunlion add --via code --json`. It ends on Cancel
+/// code (SIGTERM on Unix, the kill on Windows), when the window closes, and
+/// with this process (common::spawn_tied).
+struct CodeJob {
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CodeJob {
+    fn stop(&self) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(c) = self.child.lock().unwrap().as_mut() {
+            common::stop(c);
+        }
+    }
+}
+
+impl Drop for CodeJob {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_file(common::state_file(common::BUSY));
+    }
+}
+
+/// What Make a code's reader thread hands the window.
+enum CodeMsg {
+    Code(String),
+    End { exit: Option<i32>, result: Option<Value>, cancelled: bool },
 }
 
 impl State {
@@ -148,6 +181,7 @@ impl State {
             preview: None,
             show_preview: false,
             home: home(),
+            code: None,
         }
     }
 
@@ -656,7 +690,7 @@ fn render_fleet(ui: &AppWindow, s: &State) {
         s.fleet
             .lines
             .iter()
-            .map(|(l, c, sub, a)| FleetRow { label: l.into(), count: c.into(), sub: sub.into(), action: a.into() })
+            .map(|(l, c, sub)| FleetRow { label: l.into(), count: c.into(), sub: sub.into() })
             .collect(),
     ));
 }
@@ -725,11 +759,10 @@ fn render_settings(ui: &AppWindow, s: &State) {
     sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.name.clone().into() }).collect(), |m| {
         ui.set_device_choices(m)
     });
-    // The tray's two settings, through the tray.
+    // Start at login, through the tray.
     let shared: common::Shared = common::read_json(&common::state_file("state.json")).unwrap_or_default();
     ui.set_tray_here(s.preview.is_some() || (common::tray_running() && !shared.no_tray));
     ui.set_set_login(shared.autostart.unwrap_or(s.preview.is_some()));
-    ui.set_set_open_window(!common::browser_mode());
 }
 
 fn render(ui: &AppWindow, s: &State) {
@@ -924,12 +957,17 @@ impl Ctx {
     /// Run one CLI verb off the UI thread, then say what it said and read
     /// again.
     fn run(&self, argv: Vec<String>, done: impl Fn(&Ctx, Option<(i32, String)>) + 'static) {
+        self.run_for(argv, Duration::from_secs(20), done)
+    }
+
+    /// `run`, waiting at most `limit` for the verb.
+    fn run_for(&self, argv: Vec<String>, limit: Duration, done: impl Fn(&Ctx, Option<(i32, String)>) + 'static) {
         let generation = self.st.borrow_mut().begin();
         let c = self.clone();
         crate::off_thread(
             move || {
                 let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-                let r = common::run_cli_said(&a, Duration::from_secs(20));
+                let r = common::run_cli_said(&a, limit);
                 (r, read(Want { me: false, settings: true, fleet: false, grants: false, view: None }))
             },
             move |out| {
@@ -1047,10 +1085,152 @@ fn spawn_first(cmds: &[(String, Vec<String>)]) -> bool {
     })
 }
 
-/// Ask the tray to open the browser dashboard on `route` (a screen the
-/// window does not have).
-fn open_in_browser(route: &str) {
-    let _ = common::write_atomic(&common::state_file(common::OPEN_BROWSER_REQUEST), route.as_bytes());
+/// Open a sheet with its field set (Make a code's name, the code, the new
+/// name).
+fn open_sheet(c: &Ctx, sheet: &str, entry: &str) {
+    if let Some(ui) = c.ui.upgrade() {
+        ui.set_menu_open(false);
+        ui.set_entry(entry.into());
+        if sheet == "make" {
+            ui.set_make_name("".into());
+        }
+        ui.set_sheet(sheet.into());
+    }
+}
+
+/// Make a code: run `tunlion add --via code --json` and show the code from
+/// its first line; then wait for its result. The CLI mints the words.
+fn make_code(c: &Ctx, kind: i32, name: String) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    if c.st.borrow().code.is_some() {
+        return;
+    }
+    let done = |tone: i32, line: String| {
+        ui.set_make_tone(tone);
+        ui.set_make_line(line.into());
+        ui.set_sheet("mdone".into());
+    };
+    let Some(argv) = wm::code_args(kind, &name) else {
+        return done(2, "Use a plain name: letters and numbers, not starting with -.".into());
+    };
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let mut cmd = common::cli_command(&a);
+    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut child = match common::spawn_tied(cmd) {
+        Ok(ch) => ch,
+        Err(e) => return done(2, format!("No code was made: could not start tunlion ({e}).")),
+    };
+    let Some(out) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return done(2, "No code was made: no output from tunlion.".into());
+    };
+    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default() };
+    let (slot, cancelled) = (job.child.clone(), job.cancelled.clone());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut result = None;
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            match wm::code_line(&line) {
+                wm::CodeLine::Code(code) => {
+                    let _ = tx.send(CodeMsg::Code(code));
+                }
+                wm::CodeLine::Result(v) => result = Some(v),
+                wm::CodeLine::Other => {}
+            }
+        }
+        let child = slot.lock().unwrap().take();
+        let exit = child.and_then(|mut ch| ch.wait().ok()).and_then(|s| s.code());
+        let _ = tx.send(CodeMsg::End { exit, result, cancelled: cancelled.load(std::sync::atomic::Ordering::SeqCst) });
+    });
+    c.st.borrow_mut().code = Some(job);
+    // The tray's icon pulses while a code waits on someone.
+    let _ = common::write_atomic(&common::state_file(common::BUSY), b"code");
+    ui.set_make_name(name.trim().into());
+    ui.set_sheet("making".into());
+    let t = Rc::new(slint::Timer::default());
+    let (k, c2) = (t.clone(), c.clone());
+    let shown = std::cell::Cell::new(false);
+    t.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
+        let Some(ui) = c2.ui.upgrade() else {
+            k.stop();
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(CodeMsg::Code(code)) => {
+                    shown.set(true);
+                    ui.set_sheet_code(code.into());
+                    ui.set_sheet("mcode".into());
+                }
+                Ok(CodeMsg::End { exit, result, cancelled }) => {
+                    k.stop();
+                    drop(c2.st.borrow_mut().code.take());
+                    let (tone, line) = wm::code_end(exit, result.as_ref(), cancelled, shown.get(), kind, &ui.get_make_name());
+                    ui.set_make_tone(tone);
+                    ui.set_make_line(line.into());
+                    ui.set_sheet_code("".into());
+                    ui.set_sheet("mdone".into());
+                    if tone == 1 {
+                        c2.load(false, false, false);
+                    }
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    k.stop();
+                    drop(c2.st.borrow_mut().code.take());
+                    return;
+                }
+            }
+        }
+    });
+    crate::keep(t);
+}
+
+/// I have a code: `tunlion join CODE`, then a fresh read.
+fn join_code(c: &Ctx, code: String) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let Some(argv) = wm::join_args(&code) else {
+        c.say(2, "That is not a code: type it as the other device shows it, with no spaces.");
+        return;
+    };
+    ui.set_entry(code.trim().into());
+    ui.set_sheet("joining".into());
+    c.run_for(argv, Duration::from_secs(120), move |c, r| {
+        if let Some(ui) = c.ui.upgrade() {
+            ui.set_sheet("".into());
+        }
+        match r {
+            Some((0, _)) => c.say(1, "Joined with the code."),
+            Some((_, said)) => c.say(2, format!("Didn't join: {}", wm::failure(&said))),
+            None => c.say(2, "The join did not finish in 2 minutes; tunlion devices shows whether it did."),
+        }
+    });
+}
+
+/// Rename: `tunlion devices rename OLD NEW`, then the device's page under
+/// its new name.
+fn rename_device(c: &Ctx, new: String) {
+    let old = c.st.borrow().sel.clone();
+    let Some(argv) = wm::rename_args(&old, &new) else {
+        c.say(2, "Use a new, plain name: letters and numbers, not starting with -.");
+        return;
+    };
+    let new = new.trim().to_string();
+    if let Some(ui) = c.ui.upgrade() {
+        ui.set_sheet("".into());
+    }
+    c.say(3, format!("Renaming {old}…"));
+    c.run(argv, move |c, r| match r {
+        Some((0, _)) => {
+            c.say(1, format!("Renamed {old} to {new}."));
+            c.select(&new);
+        }
+        Some((_, said)) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
+        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old}'s name.")),
+    });
 }
 
 /// What Accept or Decline on a card runs: a consent-store ask goes
@@ -1262,8 +1442,9 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if spawn_first(&cmds) {
                 c.say(3, format!("Opened a terminal with tl shell {name}."));
             } else {
-                open_in_browser(&format!("device={name}"));
-                c.toast(format!("No terminal found. Pick one in Settings. Meanwhile {name}'s page opens in the browser."), wm::PICK_TERMINAL, false);
+                // TODO(Q4, open): the fallback when no terminal starts. Until
+                // the owner settles it, the window points at the web shell.
+                c.toast(format!("No terminal found. Pick one in Settings, or open {name}'s shell at tunlion.autumated.com."), wm::PICK_TERMINAL, false);
             }
         });
     }
@@ -1377,17 +1558,18 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // What the window does not have opens the browser on that device.
-        ui.on_menu_item(move |item| {
-            let name = c.st.borrow().sel.clone();
-            if item == "Copy details" {
+        // The device menu: Rename (`devices rename`) and Copy details.
+        ui.on_menu_item(move |item| match item.as_str() {
+            "Copy details" => {
                 if let Some(ui) = c.ui.upgrade() {
                     ui.invoke_copy_details();
                 }
-                return;
             }
-            open_in_browser(&format!("device={name}"));
-            c.say(3, format!("{} {name} opens in the browser.", item.trim_end_matches('…')));
+            "Rename…" => {
+                let name = c.st.borrow().sel.clone();
+                open_sheet(&c, "rename", &name);
+            }
+            _ => {}
         });
     }
     {
@@ -1521,17 +1703,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_connect_device(move || {
-            crate::ask_tray("code");
-            c.say(3, "Connect another device opens Make a code.");
-        });
+        ui.on_connect_device(move || open_sheet(&c, "make", ""));
     }
     {
         let c = c.clone();
-        ui.on_have_code(move || {
-            open_in_browser("codes");
-            c.say(3, "Codes open in the browser.");
-        });
+        ui.on_have_code(move || open_sheet(&c, "join", ""));
     }
     {
         let c = c.clone();
@@ -1547,14 +1723,6 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_retry(move || c.load(false, false, false));
-    }
-    {
-        let c = c.clone();
-        ui.on_fleet_action(move |label| {
-            let route = if label == "Join keys" { "codes" } else { "devices" };
-            open_in_browser(route);
-            c.say(3, format!("{label} opens in the browser."));
-        });
     }
     {
         let c = c.clone();
@@ -1612,26 +1780,35 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // Codes from the window need a `pair --json` that prints the code
-        // line first; until then Show code opens Make a code.
-        let f = move || {
-            if let Some(ui) = c.ui.upgrade() {
-                ui.set_sheet("".into());
-            }
-            crate::ask_tray("code");
-            c.say(3, "Make a code opens in its own window.");
-        };
+        // Let someone in's codes (temporary access) have no `--json` code
+        // line yet; Show code opens Make a code, which has.
+        let f = move || open_sheet(&c, "make", "");
         let f2 = f.clone();
         ui.on_show_code(f);
         ui.on_long_code(f2);
     }
     {
         let c = c.clone();
+        // A code being made ends (the sheet then says "Code cancelled");
+        // any other sheet just closes.
         ui.on_cancel_code(move || {
-            if let Some(ui) = c.ui.upgrade() {
+            let running = c.st.borrow().code.as_ref().map(CodeJob::stop).is_some();
+            if !running && let Some(ui) = c.ui.upgrade() {
                 ui.set_sheet("".into());
             }
         });
+    }
+    {
+        let c = c.clone();
+        ui.on_make_code(move |kind, name| make_code(&c, kind, name.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_join_code(move |code| join_code(&c, code.to_string()));
+    }
+    {
+        let c = c.clone();
+        ui.on_rename_device(move |name| rename_device(&c, name.to_string()));
     }
     {
         let c = c.clone();
@@ -1675,14 +1852,13 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let _ = common::write_atomic(&common::state_file(common::TRAY_SET_REQUEST), format!("{what} {}", if on { "on" } else { "off" }).as_bytes());
             c.say(3, "Asked the menu bar app…");
             let c2 = c.clone();
-            let what = what.to_string();
             // The tray applies it on its next tick and reports it in
             // state.json on its next poll (every 5 s).
             slint::Timer::single_shot(Duration::from_secs(6), move || {
                 let Some(ui) = c2.ui.upgrade() else { return };
                 render_settings(&ui, &c2.st.borrow());
                 let shared: common::Shared = common::read_json(&common::state_file("state.json")).unwrap_or_default();
-                let now_on = if what == "login" { shared.autostart == Some(true) } else { !common::browser_mode() };
+                let now_on = shared.autostart == Some(true);
                 if now_on == on {
                     c2.say(1, "Saved.");
                 } else {
@@ -1801,6 +1977,8 @@ pub fn route(r: &str) -> (String, Option<i32>) {
         "requests" | "asks" => ("requests".into(), None),
         "activity" | "history" => ("activity".into(), None),
         "settings" | "fleet" | "this" => (r.to_string(), None),
+        // Make a code (the tray's menu, the popover) is This Mac's sheet.
+        "code" => ("this".into(), None),
         _ => ("this".into(), None),
     }
 }
@@ -1824,6 +2002,9 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
+    if link.as_deref().map(str::trim) == Some("code") {
+        open_sheet(&c, "make", "");
+    }
     // Polling: every 5 s while focused, every 30 s when not, none while
     // minimized; the pulse stops when unfocused.
     let poll = Rc::new(slint::Timer::default());
@@ -1909,7 +2090,10 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
             },
         );
     }
-    ui.run()
+    let r = ui.run();
+    // A code still waiting ends with the window.
+    drop(st.borrow_mut().code.take());
+    r
 }
 
 #[cfg(feature = "renders")]
@@ -1964,6 +2148,13 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/remote", true),
     ("C/rwait", true),
     ("C/rcode", true),
+    ("C/make", false),
+    ("C/making", false),
+    ("C/mcode", false),
+    ("C/mdone", false),
+    ("C/cancelled", false),
+    ("A/join", false),
+    ("A/rename", false),
 ];
 
 #[cfg(feature = "renders")]
@@ -2105,7 +2296,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "offline" => sel(&c, "old-laptop", true),
         "jane" | "janeend" => sel(&c, "jane", false),
         "sam" | "samend" => sel(&c, "sam", false),
-        "this" => sel(&c, "this", false),
+        "this" | "join" => sel(&c, "this", false),
         "pinned" => {
             sel(&c, "studio", true);
             c.st.borrow_mut().pinned = Some(key_of(7));
@@ -2129,6 +2320,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "joined" | "ended" => sel(&c, "kim", false),
         "remote" | "rwait" | "rcode" => sel(&c, "dvps", true),
+        "rename" => sel(&c, "studio", true),
         _ => {}
     }
     if key == "noend" {
@@ -2200,6 +2392,31 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             ui.set_sheet_what(2);
         }
         "code" => ui.set_sheet("code".into()),
+        // Make a code (`add --via code --json`), live: the form, the CLI
+        // working, the code it printed, and how it ended.
+        "make" | "making" | "mcode" | "mdone" | "cancelled" => {
+            ui.set_make_kind(0);
+            ui.set_make_name("phone".into());
+            match key {
+                "make" => ui.set_sheet("make".into()),
+                "making" => ui.set_sheet("making".into()),
+                "mcode" => ui.set_sheet("mcode".into()),
+                _ => {
+                    let (tone, line) = if key == "mdone" { wm::code_end(Some(0), None, false, true, 0, "phone") } else { wm::code_end(None, None, true, true, 0, "phone") };
+                    ui.set_make_tone(tone);
+                    ui.set_make_line(line.into());
+                    ui.set_sheet("mdone".into());
+                }
+            }
+        }
+        "join" => {
+            ui.set_entry(v.pointer("/preview/code").and_then(Value::as_str).unwrap_or_default().into());
+            ui.set_sheet("join".into());
+        }
+        "rename" => {
+            ui.set_entry("studio-mini".into());
+            ui.set_sheet("rename".into());
+        }
         "long" => {
             ui.set_sheet("long".into());
             ui.set_sheet_code(v.pointer("/preview/long_code").and_then(Value::as_str).unwrap_or_default().into());
@@ -2244,6 +2461,7 @@ mod tests {
         assert_eq!(route("asks"), ("requests".to_string(), None));
         assert_eq!(route(""), ("this".to_string(), None));
         assert_eq!(route("ask=x"), ("this".to_string(), None), "a malformed id opens This Mac");
+        assert_eq!(route("code"), ("this".to_string(), None), "Make a code is This Mac's sheet");
     }
 
     #[test]

@@ -988,7 +988,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                                     "ok": true,
                                                     "verb": "id",
                                                     // This device's own name, as `tunlion devices` on another
-                                                    // device and the dashboard call it.
+                                                    // device and the window call it.
                                                     "name": crate::display_name(),
                                                     "configured": true,
                                                     "identity": fingerprint,
@@ -1033,7 +1033,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                             "ok": true,
                                             "verb": "id",
                                             // This device's own name, as `tunlion devices` on another
-                                            // device and the dashboard call it.
+                                            // device and the window call it.
                                             "name": crate::display_name(),
                                             "configured": false,
                                             "identity": Value::Null,
@@ -1069,7 +1069,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "ok": true,
                                         "verb": "id",
                                         // This device's own name, as `tunlion devices` on another
-                                        // device and the dashboard call it.
+                                        // device and the window call it.
                                         "name": crate::display_name(),
                                         "configured": true,
                                         "identity": uk.fingerprint(),
@@ -2214,7 +2214,6 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
         Cmd::Requests { action } => requests_cmd(action).await,
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
-        Cmd::Dashboard { no_open, port } => crate::dashboard::dashboard_cmd(no_open, port, &server, ui_caps.json || cli.json).await,
         Cmd::Demo { auto, step, speed, reduced_motion } => {
             crate::demo::demo_cmd(crate::demo::Opts { auto, step, speed, reduced_motion }).await
         }

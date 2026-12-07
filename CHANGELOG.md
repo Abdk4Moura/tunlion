@@ -13,6 +13,12 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- `tunlion dashboard` is gone. The desktop app's native window is this
+  device's control panel, tunlion.autumated.com is the browser client, and a
+  headless machine is managed from the owner's window or the CLI.
+  `tunlion add --via code --json` now prints the pairing code as one event
+  line, `{"event":"code","code":"..."}`, ahead of the result.
+
 - tunlion no longer touches the system ssh setup on any device. It never
   writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`
   block, no `TrustedUserCAKeys` or principals lines), never adds a line to

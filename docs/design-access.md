@@ -667,7 +667,7 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
 - **Self-hosting:** passkeys on the self-hoster's own domain.
-- The dashboard's "Exposure" page becomes "what's open to outsiders".
+- The window's "Exposure" page becomes "what's open to outsiders".
 
 ## 13. Stolen-laptop walkthrough
 
@@ -844,7 +844,7 @@ never authority; nothing received changes a local setting.
 - **One pure access engine**, a crate with no I/O (`tunlion-access`). It takes
   the held signed objects, local settings, the request and the time, and returns
   a decision with its reason. It is the only place rules live; the CLI, the
-  daemon, the inbound filter, the dashboard and the desktop app call it. Its
+  daemon, the inbound filter and the desktop app call it. Its
   tests replay `proofs/access_vectors.json`.
 - **Functional core, imperative shell.** Signing, verification, the store and
   gossip are thin adapters around the engine.

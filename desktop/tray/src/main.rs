@@ -66,8 +66,6 @@ fn main() {
     // `--open VIEW`: the launcher started this tray and wants a window, too.
     if let Some(i) = args.iter().position(|a| a == "--open") {
         match args.get(i + 1).map(String::as_str) {
-            // No tray icon here: the tray view is the main window, a webview.
-            Some("tray") => core.open_launcher_tray(),
             Some("send") => core.open(&model::View::Send),
             Some("code") => core.open(&model::View::Code),
             // The popover as a click opens it, optionally on an ask and at a

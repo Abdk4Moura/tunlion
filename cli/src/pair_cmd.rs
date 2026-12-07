@@ -3016,15 +3016,15 @@ mod promise_tests {
     }
 }
 
-/// The rename hint printed after a pairing saved a device under a default
-/// name, with the name quoted so it pastes as ONE argument: a browser called
-/// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
-/// which a shell reads as an unterminated quote. Pure.
 /// The `--json` event that carries a pairing code: `{"event":"code","code":...}`.
 pub(crate) fn code_event(full: &str) -> Value {
     json!({ "event": "code", "code": full })
 }
 
+/// The rename hint printed after a pairing saved a device under a default
+/// name, with the name quoted so it pastes as ONE argument: a browser called
+/// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
+/// which a shell reads as an unterminated quote. Pure.
 pub(crate) fn rename_hint(name: &str) -> String {
     format!("tunlion devices rename {} <name>", crate::refusal::word(name))
 }

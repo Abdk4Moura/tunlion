@@ -7,7 +7,7 @@
 //! Data and actions take the same paths as the tray menu and the
 //! notifications: `tunlion requests --json`, then `requests approve <id>
 //! --allow <cap> --for <w>` or `requests deny <id>`, each after a fresh read
-//! that finds the same ask still pending. Windows (the dashboard, Send,
+//! that finds the same ask still pending. Windows (the app window, Send,
 //! Make a code) are opened by the tray, through OPEN_VIEW_REQUEST.
 //!
 //! Its look comes from desktop/ui-slint (tokens and components), which the
@@ -432,7 +432,7 @@ thread_local! {
     static WAITERS: RefCell<Vec<Rc<slint::Timer>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn keep(t: Rc<slint::Timer>) {
+pub(crate) fn keep(t: Rc<slint::Timer>) {
     WAITERS.with(|l| {
         let mut l = l.borrow_mut();
         l.retain(|t| t.running());
@@ -728,7 +728,7 @@ thread_local! {
 }
 
 /// The popover could not be shown: say why, end the event loop, and make
-/// the process exit non-zero, so the tray opens the webview popover.
+/// the process exit non-zero; the tray logs it.
 fn fail(why: &str) {
     eprintln!("tunlion-popover: {why}");
     note(why);
@@ -823,7 +823,7 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     }
     // Focus loss closes a popover, once it has had focus (a window can
     // report "unfocused" before it is first focused); a framed window stays.
-    // TUNLION_DESKTOP_POPOVER_STAYS keeps it, as for the webview popover
+    // TUNLION_DESKTOP_POPOVER_STAYS keeps it
     // (benchmarks, where a CI desktop gives a new window no focus).
     {
         let h = hooks.clone();
@@ -1006,9 +1006,8 @@ fn round_corners_win11(w: &winit::window::Window) {
     }
 }
 
-/// Ask the tray to open `what` (`window ROUTE`, `send`, `code`). The tray
-/// decides how: the browser or the app's window for the dashboard, as the
-/// person chose. Only a screen name crosses, never a link.
+/// Ask the tray to open `what` (`window ROUTE`, `send`, `code`). Only a
+/// screen name crosses, never a link.
 pub fn ask_tray(what: &str) {
     let _ = common::write_atomic(&common::state_file(common::OPEN_VIEW_REQUEST), what.as_bytes());
 }

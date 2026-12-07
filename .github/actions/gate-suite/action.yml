@@ -152,10 +152,6 @@ runs:
           # 4: P1 preview, J1 join, J2 local cert/name and no owner key,
           # J3 the owner records the same transfer-only ceiling.
           [cli/tests/core-invitation-join-gates.sh]=4
-          # 12: H O S U A W I G C C2 J X (feat/dashboard; C2: the owner holds a
-          # code claimer's certificate; J: dashboard --json, one line; U: another
-          # local user is refused).
-          [cli/tests/dashboard-gates.sh]=11
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).
@@ -218,7 +214,6 @@ runs:
               cli/tests/core-invitation-join-gates.sh
               cli/tests/pair-bystander-gates.sh
               cli/tests/promote-mbb-gates.sh
-              cli/tests/dashboard-gates.sh
               cli/tests/demo-gates.sh
               cli/tests/concurrent-code-gates.sh
               cli/tests/rc-polish-gates.sh

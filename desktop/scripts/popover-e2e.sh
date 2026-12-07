@@ -13,7 +13,7 @@
 #   reports it as a notification.
 # - Only the popover the tray started can ask it to grant: a request file
 #   dropped in the state dir is never acted on.
-# - Details asks the tray for the dashboard's asks screen and closes;
+# - Details asks the tray for the window's asks screen and closes;
 #   Escape and focus loss close it.
 #
 #   desktop/scripts/popover-e2e.sh path/to/tunlion-popover path/to/tunlion-tray

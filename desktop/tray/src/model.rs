@@ -1,18 +1,19 @@
 //! The tray menu as data: built from the last poll, rendered by the platform
 //! backend (ksni on Linux, muda on Windows and macOS). Text items and
 //! submenus only, so the same menu works on every Linux indicator host.
-//! Send and Make a code open a small window. Pure, so it is tested here.
+//! Send opens a small window; Make a code opens the app's window on it. Pure, so it is tested here.
 
 use tunlion_desktop_common::DaemonStatus;
 use tunlion_desktop_common::api_types::RequestsReport;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
-    /// The popover body (tray.html). On Linux it is a small normal window.
+    /// The popover (`tunlion-popover`), under the icon at `at`.
     Tray { at: Option<(i32, i32)> },
-    /// The dashboard window, on a screen (`asks`, `device=<name>`, ...).
+    /// The native window, on a screen (`asks`, `device=<name>`, ...).
     Window(String),
     Send,
+    /// The window's Make a code sheet.
     Code,
     /// The popover, focused on ask `id`: where a notification's body click
     /// lands. `at` as for Tray.
@@ -30,7 +31,6 @@ pub enum Cmd {
     Extend { device: String, capability: String, window: String },
     Decline(u64),
     ToggleAutostart,
-    ToggleBrowser,
     AddToPath,
     RestartOnBundled,
     /// macOS: open System Settings at Notifications (#903).
@@ -106,8 +106,6 @@ pub struct Ctx<'a> {
     pub autostart: Option<bool>,
     pub path: &'a PathState,
     pub starting: bool,
-    /// "Open tunlion in the browser".
-    pub browser: bool,
     /// The app updates itself here (not a .deb or .rpm).
     pub updates: bool,
     /// macOS: notifications are denied, or were asked for and never
@@ -202,7 +200,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len())));
             for a in &r.asks {
                 // One-click Accept only for a window that passes the
-                // dashboard's own check and is at most 30 days; otherwise
+                // CLI's own check and is at most 30 days; otherwise
                 // the popover asks how long.
                 let accept = match accept_window(a.wants.as_deref()) {
                     Some(window) => Item::Action { label: format!("Accept for {}", window_words(&window)), cmd: Cmd::Accept { id: a.id, capability: a.capability.clone(), window } },
@@ -269,9 +267,6 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     m.push(Item::Action { label: "Open tunlion".into(), cmd: Cmd::Open(View::Window(String::new())) });
     if let Some(on) = c.autostart {
         m.push(Item::Check { label: "Start at login".into(), checked: on, cmd: Cmd::ToggleAutostart });
-    }
-    {
-        m.push(Item::Check { label: "Open tunlion in the browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
     }
     if c.updates {
         m.push(Item::Action { label: "Check for updates".into(), cmd: Cmd::CheckUpdate });
@@ -345,7 +340,7 @@ mod tests {
     #[test]
     fn stopped_offers_start() {
         let snap = Snapshot::default();
-        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true, notifications_off: false });
+        let m = build(&Ctx { snap: &snap, mode: "stopped", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false });
         assert_eq!(labels(&m)[..3], ["tunlion isn't running", "-", "Start tunlion"]);
     }
 
@@ -371,7 +366,7 @@ mod tests {
             now: 100,
             ..Default::default()
         };
-        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, browser: false, updates: true, notifications_off: false });
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false });
         let l = labels(&m);
         assert_eq!(l[0], "tunlion on laptop · 1 of 2 online");
         assert!(l.contains(&"Waiting on you (2)".to_string()));
@@ -380,7 +375,7 @@ mod tests {
         assert!(l.contains(&"Ending soon".to_string()));
         assert!(l.contains(&"Send a file…".to_string()));
         assert_eq!(l.last().unwrap(), "Quit tunlion");
-        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: false });
+        let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false });
         assert_eq!(labels(&attached).last().unwrap(), "Quit app (tunlion keeps running)");
         assert!(!labels(&attached).contains(&"Add tunlion to the command line".to_string()));
     }
@@ -392,7 +387,7 @@ mod tests {
             api_version: 0, installed_version: None, pid: 7, sha: "s".into(), stale_binary: false,
             supervised: Some("systemd".into()), version: "0.9.3".into() });
         let snap = Snapshot { status: Some(s), ..Default::default() };
-        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: false }));
+        let l = labels(&build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false }));
         assert_eq!(l[1], "Running tunlion (0.9.3) is older than this app");
         assert_eq!(l[2], "Update the tunlion systemd runs");
         assert!(!l.iter().any(|x| x.starts_with("Restart it")));
@@ -411,7 +406,7 @@ mod tests {
         let snap = Snapshot { status: Some(s), cli_skew: Some(tunlion_desktop_common::which_cli::SKEW_LINE.into()), ..Default::default() };
         let other = PathState::Other { path: "/Users/someone/.local/bin/tunlion".into(), from: Some("install.sh".into()) };
         for mode in ["app", "cli"] {
-            let l = labels(&build(&Ctx { snap: &snap, mode, autostart: Some(true), path: &other, starting: false, browser: true, updates: true, notifications_off: true }));
+            let l = labels(&build(&Ctx { snap: &snap, mode, autostart: Some(true), path: &other, starting: false, updates: true, notifications_off: true }));
             assert!(l.contains(&NOTIFICATIONS_OFF.to_string()) && l.contains(&tunlion_desktop_common::which_cli::SKEW_LINE.to_string()), "{l:?}");
             assert!(!l.iter().any(|x| x.contains("/Users/someone")), "{l:?}");
             for x in &l {
@@ -432,7 +427,7 @@ mod tests {
                 stale_binary: false, supervised: None, version: "0.9.5".into() }),
             ..up()
         };
-        let ctx = |snap, off| labels(&build(&Ctx { snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: off }));
+        let ctx = |snap, off| labels(&build(&Ctx { snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: off }));
         let said = |l: &[String]| l.iter().any(|x| x == SKEW_LINE || x == NOTIFICATIONS_OFF || x == NOTIFICATIONS_TURN_ON);
         let plain = Snapshot { status: Some(current.clone()), ..Default::default() };
         let l = ctx(&plain, false);
@@ -442,7 +437,7 @@ mod tests {
         assert_eq!(l[1], "This app's tunlion is older than the running one");
         assert_eq!(l[2], "Notifications are off for tunlion");
         assert_eq!(l[3], "Turn them on in System Settings…");
-        let m = build(&Ctx { snap: &skewed, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: true, notifications_off: true });
+        let m = build(&Ctx { snap: &skewed, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: true });
         assert!(m.contains(&Item::Action { label: NOTIFICATIONS_TURN_ON.into(), cmd: Cmd::NotificationSettings }));
         // Not running: neither line (nothing to read, no asks to miss).
         let l = ctx(&Snapshot { cli_skew: skewed.cli_skew.clone(), ..Default::default() }, true);
@@ -481,7 +476,7 @@ mod tests {
             now,
             ..Default::default()
         };
-        let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: false, notifications_off: false });
+        let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, updates: false, notifications_off: false });
         let l = labels(&m);
         assert!(l.contains(&"dvps's shell ends in 10 min · Extend 1 hour".to_string()), "{l:?}");
         assert!(!l.iter().any(|x| x.starts_with("studio's")), "{l:?}");
@@ -513,7 +508,7 @@ mod tests {
 
     #[test]
     fn a_long_or_odd_window_gets_no_one_click_accept_and_is_said_in_words() {
-        // What the dashboard would refuse, or longer than 30 days.
+        // What the CLI would refuse, or longer than 30 days.
         for w in ["31535999s", "90s", "31d", "5w", "100000m", "0h", "01h", "1y", "h"] {
             assert_eq!(accept_window(Some(w)), None, "{w}");
         }
@@ -535,7 +530,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let m = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, browser: true, updates: true, notifications_off: false });
+        let m = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false });
         let sub = m.iter().find_map(|i| match i { Item::Sub { label, items } if label.starts_with("jane asks") => Some(items.clone()), _ => None }).unwrap();
         assert!(!sub.iter().any(|i| matches!(i, Item::Action { cmd: Cmd::Accept { .. }, .. })), "{sub:?}");
         assert!(sub.iter().any(|i| matches!(i, Item::Action { cmd: Cmd::Open(View::Ask { id: 5, .. }), .. })));

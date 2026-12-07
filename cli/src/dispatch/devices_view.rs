@@ -1,5 +1,5 @@
 //! The `devices --json` rows and envelope, and the daemon's answering links
-//! that decide each row's online state. Shared with the dashboard.
+//! that decide each row's online state. Shared with `requests --json`.
 
 use super::*;
 
@@ -68,7 +68,8 @@ pub(crate) fn silent_names(warm: Option<&Value>) -> std::collections::HashSet<St
 
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
 /// the gate enforces now, liveness from the daemon's answering links, and the
-/// address. Shared by `devices --json` and the dashboard so both say the same.
+/// address. Shared by `devices --json` and `requests --json` so both say the
+/// same.
 pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
     let warm = answering_links(ctl::try_list_warm().await).await;
     let entries = device_entries(warm.as_ref());
@@ -285,7 +286,7 @@ pub(crate) fn key_member_row(
     })
 }
 
-/// The row's tier in the words the dashboard's perms use. `MESH` is one of
+/// The row's tier in the words the window's rows use. `MESH` is one of
 /// your devices known only from your owner's roster.
 /// `capEnds` for a `devices --json` row: each capability in `caps` that ends
 /// on its own, with the end the gates hold it to (the earliest end applies),
