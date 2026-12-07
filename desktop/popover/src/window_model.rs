@@ -1226,7 +1226,7 @@ mod tests {
         // Any name opens a shell, and none is ever parsed as a command: on
         // Windows no cmd and no wt for a name that is not plain (the name is
         // one argument of tl itself); on sh it is one quoted word.
-        for name in ["a&calc", "a|b", "a^b", "a\"b", "a'b", "Kabir Laptop 2", "a;b", "$(x)", "a`b`", ".x", "a%PATH%"] {
+        for name in ["a&calc", "a|b", "a^b", "a\"b", "a'b", "Den Laptop 2", "a;b", "$(x)", "a`b`", ".x", "a%PATH%"] {
             let win = terminal_commands("windows", r"C:\tl\tunlion.exe", name, Some("wt"), None);
             assert_eq!(win, [(r"C:\tl\tunlion.exe".to_string(), vec!["shell".to_string(), name.to_string()])], "{name:?}: no cmd, no wt");
             // sh: one word, quoted whenever it holds anything but name
