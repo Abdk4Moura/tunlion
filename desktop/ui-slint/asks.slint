@@ -219,26 +219,29 @@ export component AskCard inherits Rectangle {
         // row keeps its height and nothing below moves under the pointer.
         if root.ask.note != "": Text {
             text: root.ask.note;
+            accessible-role: root.ask.done == "" ? AccessibleRole.text : AccessibleRole.none;
             font-size: TypeSize.small;
             color: Theme.sub;
             wrap: word-wrap;
         }
+        // Once answered, the warning is muted and silent: it keeps its
+        // place but is not read again beside the outcome.
         if root.ask.warn != "" && !root.no-end-step: HorizontalLayout {
             spacing: Space.s4 + 2px;
-            accessible-role: AccessibleRole.text;
-            accessible-label: root.ask.warn;
+            accessible-role: root.ask.done == "" ? AccessibleRole.text : AccessibleRole.none;
+            accessible-label: root.ask.done == "" ? root.ask.warn : "";
             VerticalLayout {
                 alignment: center;
                 Icon {
                     size: 13px;
                     commands: Icons.warn;
-                    tone: Theme.warn;
+                    tone: root.ask.done == "" ? Theme.warn : Theme.sub;
                 }
             }
             Text {
                 text: root.ask.warn;
                 font-size: TypeSize.small;
-                color: Theme.warn;
+                color: root.ask.done == "" ? Theme.warn : Theme.sub;
                 horizontal-stretch: 1;
                 wrap: word-wrap;
                 accessible-role: none;

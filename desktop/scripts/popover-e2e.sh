@@ -70,6 +70,9 @@ want() { # want PATTERN WHAT [FILE]: a line matching PATTERN shows up
   for _ in $(seq 100); do grep -qE "$1" "$f" 2>/dev/null && { echo "ok: $2"; return; }; sleep 0.1; done
   echo "FAIL: $2 (no line matching '$1' in $(basename "$f")):"; cat "$f" 2>/dev/null; fails=$((fails + 1))
 }
+fresh() { # fresh ID [WHAT]: the last approve of ID came right after a requests --json
+  grep -B1 "^requests approve $1 " "$calls" | tail -2 | head -1 | grep -q '^requests --json$' && echo "ok: a fresh read before the command${2:+ ($2)}" || { echo "FAIL: no fresh read before approve $1${2:+ ($2)}"; fails=$((fails + 1)); }
+}
 never() { # never PATTERN WHAT: no such call within 3 s
   sleep 3
   if grep -qE "$1" "$calls"; then echo "FAIL: $2:"; cat "$calls"; fails=$((fails + 1)); else echo "ok: $2"; fi
@@ -109,7 +112,7 @@ start stays
 echo "popover window: $(xdotool getwindowgeometry "$win" | sed -n 's/.*Geometry: //p')"
 click $ROW1_ACCEPT   # row 1 (jane, shell, asked nothing): Accept
 want '^requests approve 3 --allow shell --for 1h$' "Accept grants the default, 1 hour"
-grep -B1 '^requests approve 3' "$calls" | head -1 | grep -q '^requests --json$' && echo "ok: a fresh read before the command" || { echo "FAIL: no fresh read before approve"; fails=$((fails + 1)); }
+fresh 3
 settle
 click $ROW2_DECLINE   # row 2 (phone, files, asked 3 days): Decline
 want '^requests deny 4$' "Decline runs requests deny"
@@ -129,6 +132,7 @@ keys Down Down Return
 sleep 0.3
 click $ROW3_ACCEPT   # row 3: Accept
 want '^requests approve 5 --allow mount --for 7d$' "the length picked from the keyboard (7 days) is granted"
+fresh 5 keyboard
 stop
 
 # The same pick with the mouse: the chevron, then 7 days in the list.
@@ -140,6 +144,7 @@ click $ROW3_SEVEN_DAYS
 sleep 0.3
 click $ROW3_ACCEPT
 want '^requests approve 5 --allow mount --for 7d$' "the length picked with the mouse (7 days) is granted"
+fresh 5 mouse
 stop
 
 # Rows A, B, C. Decline A; while its answer is out (slowed to 2 s) and the
@@ -158,6 +163,7 @@ settle
 sleep 0.6
 click $ROW2_ACCEPT   # row 2 (B): Accept, after the refresh
 want '^requests approve 4 --allow transfer --for 3d$' "B is granted after the refresh"
+fresh 4 "after the refresh"
 never '^requests approve 5' "C is never granted by a click meant for B"
 [ "$(grep -c '^requests approve 4' "$calls")" = 1 ] && echo "ok: B is granted once" || { echo "FAIL: B granted $(grep -c '^requests approve 4' "$calls") times"; fails=$((fails + 1)); }
 stop

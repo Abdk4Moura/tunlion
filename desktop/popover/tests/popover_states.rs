@@ -95,7 +95,25 @@ fn the_popover_draws_the_mockups_states() {
     // The chevron keeps the keyboard: Return opens the list again.
     key(&ui, Key::Return);
     assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "Return on the chevron opens the lengths");
+    // A screen reader hears where the keyboard is: the list's value is
+    // the row it is on, and that row is the selected item.
+    let heard = |ui: &pop::Popover| by(ui, "Lengths", AccessibleRole::List).and_then(|l| l.accessible_value()).map(|v| v.to_string());
+    let selected = |ui: &pop::Popover| {
+        ElementQuery::from_root(ui)
+            .match_accessible_role(AccessibleRole::ListItem)
+            .find_all()
+            .into_iter()
+            .filter(|e| e.accessible_item_selected() == Some(true))
+            .filter_map(|e| e.accessible_label().map(|l| l.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let first = heard(&ui);
+    assert_eq!(first.as_deref(), Some("1 hour"), "the list opens on the current length, and says so");
     key(&ui, Key::DownArrow);
+    let then = heard(&ui);
+    assert_ne!(then, first, "Down changes what the reader hears");
+    assert_eq!(then.as_deref(), Some("Today"), "Down moves to the next length");
+    assert_eq!(selected(&ui), vec!["Today".to_string()], "the keyboard's row is the selected item");
     key(&ui, Key::DownArrow);
     key(&ui, Key::Return);
     assert_eq!(picks.borrow().last().map(|p| p.1), Some(2), "Down, Down, Return picks the third length: {:?}", picks.borrow());
@@ -126,8 +144,12 @@ fn the_popover_draws_the_mockups_states() {
     let mut first = asks.row_data(i).unwrap();
     let peer = first.peer.to_string();
     let its_y = below.iter().filter(|(l, _)| l.contains(peer.as_str())).map(|(_, y)| *y).fold(f32::MIN, f32::max);
+    let warn = first.warn.to_string();
     first.done = "Accepted for 1 hour".into();
     asks.set_row_data(i, first);
+    if !warn.is_empty() {
+        assert!(by(&ui, &warn, AccessibleRole::Text).is_none(), "an answered ask's warning is not read again");
+    }
     let others: Vec<_> = below.iter().filter(|(l, y)| !l.contains(peer.as_str()) && *y > its_y).collect();
     assert!(others.iter().any(|(l, _)| l.starts_with("Accept ")), "an ask below to watch: {others:?}");
     for (label, y) in others {
