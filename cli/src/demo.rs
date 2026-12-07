@@ -107,7 +107,7 @@ pub(crate) static STEPS: &[Step] = &[
             Out("   claiming mushy-beagle-2643..."),
             Out("OK code accepted, connecting"),
             Out("OK laptop mutually remembered, verified end-to-end"),
-            Out("   remembered as 'laptop' (rename: tunlion devices rename laptop <name>)"),
+            Out("   remembered as 'laptop' (rename: tunlion devices rename laptop <new-name>)"),
             Say("Keep the server reachable in the background:"),
             Run { on: "web-vps", cmd: "tunlion up --detach" },
             Out("OK daemon detached and serving (pid 4182)"),

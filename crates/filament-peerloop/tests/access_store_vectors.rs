@@ -831,7 +831,7 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 351, "expected all 351 vector rows replayed, got {replayed}");
+    assert_eq!(replayed, 354, "expected all 354 vector rows replayed, got {replayed}");
     assert_eq!(linked_mesh_checked, 30, "expected 30 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.

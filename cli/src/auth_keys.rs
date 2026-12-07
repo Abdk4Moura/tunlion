@@ -217,7 +217,7 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
         return Ok(());
     }
     if keys.is_empty() {
-        ui::say("No auth keys. Create one with `tunlion key create --group <name>`.");
+        ui::say("No auth keys. Create one with `tunlion key create --group <new-group>`.");
         return Ok(());
     }
     for k in &keys {

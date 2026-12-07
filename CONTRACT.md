@@ -1363,7 +1363,14 @@ device's local settings or switches.
   in kind or holder, the key counts for nothing (at rank 2 only another
   rank-2 key's declaration can cause that, and it is a removal, so the phrase
   and last-credential rules still apply). Owner devices are the holders those
-  live declarations name (model: KEYDECL, OWNERDEV). Rank-2 freezes and removals never lapse; a
+  live declarations name (model: KEYDECL, OWNERDEV). A removed owner-device
+  key adds nothing that counts: the keys it added stop counting, and so do the
+  keys they added, unless a key that still counts added them (model:
+  REMOVED). As with a passkey's removal of a passkey, a removal by a rank-2
+  credential (a passkey or the phrase) counts even if that credential was
+  itself removed, since there is no order. A removal goes by key: adding the
+  same key again does not bring it back; the remedy is a new owner-device key.
+  Rank-2 freezes and removals never lapse; a
   rank-1 key's lapse when it is cut or removed, unless re-signed at rank 2.
   Credential changes are never batched.
 - A3 **Freeze is monotone.** No timestamp decides it. Rank-2 freezes and
@@ -1371,7 +1378,10 @@ device's local settings or switches.
   unless its device was cut at rank 2. An unfreeze names the freeze's hash and
   is signed by a credential of at least its rank not held on the frozen device;
   a passkey freeze is final (the device returns only as a new key). Nothing a
-  cut device's keys sign counts otherwise.
+  cut device's keys sign counts otherwise. Removing an owner-device key also
+  drops what it and the keys that count only through it did: their freezes,
+  device removals, enrolments and grants (`owner remove` lists the devices
+  whose freezes and removals it lifts before signing).
 - A4 **Grants only allow.** Yes if any live, unrevoked grant allows it, unless
   the target's never switch is on. A grant counts when signed by the target for
   itself, or with owner proof (unless the device takes only local decisions).

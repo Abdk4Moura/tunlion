@@ -2327,6 +2327,110 @@ fn replace_spans(s: &str, open: char, close: char, with: &str) -> String {
     out
 }
 
+/// Placeholders for what only the person knows: a file, a path, a command of
+/// their own, a code another device shows them, a new name they choose, a
+/// setting. tunlion cannot fill these in, so a printed command may hold them.
+const PERSON_ONLY: [&str; 19] = [
+    "file", "path", "local-path", "remote-path", "command", "cmd", "code", "invitation",
+    "code-or-invitation", "your-words", "setting", "value", "uid", "prefix", "n", "port", "id|path",
+    "new-name", "new-group",
+];
+
+/// What a person must type in before a printed command runs, though tunlion
+/// knows it: a `<...>` placeholder for a device, a peer, a key, a group, a
+/// service, a verb or "this device", and any 64-hex key. Empty when the
+/// command runs as printed. The owner was told `tunlion grant <64 hex> shell
+/// --on <ci-runner-key>` on a refusal: a key to copy and a placeholder zsh
+/// cannot even parse. Text that is not a placeholder (`</code>`, `<!--`) is
+/// not counted. Pure.
+pub(crate) fn must_fill_in(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = cmd;
+    while let Some(a) = rest.find('<') {
+        let Some(b) = rest[a + 1..].find('>') else { break };
+        let inner = &rest[a + 1..a + 1 + b];
+        let placeholder = !inner.is_empty()
+            && inner.chars().all(|c| c.is_ascii_alphanumeric() || " |-_{}.".contains(c));
+        if placeholder && !PERSON_ONLY.contains(&inner) {
+            out.push(format!("<{inner}>"));
+        }
+        rest = &rest[a + 1 + b + 1..];
+    }
+    let mut run = 0;
+    for c in cmd.chars() {
+        run = if c.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run == 64 {
+            out.push("a 64-hex key".to_string());
+        }
+    }
+    out
+}
+
+/// Every `tunlion <verb> ...` a line of text prints, each cut where our prose
+/// closes an inline command (see `printed_hints_parse_as_typed`).
+fn printed_commands(line: &str) -> Vec<&str> {
+    const STOPS: [&str; 18] = [
+        "`",
+        "'",
+        "\"",
+        "\\",
+        "  ",
+        " / ",
+        " && ",
+        ", ",
+        ": ",
+        "; ",
+        ". ",
+        ")",
+        " (",
+        " \u{b7}",
+        " \u{2014}",
+        " - ",
+        " to ",
+        " then ",
+    ];
+    let mut out = Vec::new();
+    for (i, _) in line.match_indices("tunlion ") {
+        // "tunlion" inside a longer word or a path is not a command.
+        if line[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric() || "_-/.".contains(c)) {
+            continue;
+        }
+        let rest = &line[i + "tunlion ".len()..];
+        let end = STOPS.iter().filter_map(|s| rest.find(s)).min().unwrap_or(rest.len());
+        out.push(&rest[..end]);
+    }
+    out
+}
+
+/// A rendered hint's commands, each run through clap and [`must_fill_in`]:
+/// the problems, one line each. Shared by every test that renders hints.
+pub(crate) fn hint_problems(text: &str) -> Vec<String> {
+    use clap::Parser;
+    let mut bad = Vec::new();
+    for line in text.lines() {
+        for hint in printed_commands(line) {
+            let fill = must_fill_in(hint);
+            if !fill.is_empty() {
+                bad.push(format!("`tunlion {hint}` needs {} typed in", fill.join(", ")));
+                continue;
+            }
+            // Pasted as printed, a period or comma glued to the last word
+            // becomes part of the argument (`--on laptop.`).
+            if hint.trim_end().ends_with(['.', ',', ';', ':']) {
+                bad.push(format!("`tunlion {hint}` ends in punctuation that would be pasted with it"));
+                continue;
+            }
+            let argv: Vec<&str> = std::iter::once("tunlion").chain(hint.split_whitespace()).collect();
+            if argv.len() > 2 {
+                if let Err(e) = Cli::try_parse_from(&argv) {
+                    bad.push(format!("`tunlion {hint}` does not parse: {}", e.to_string().lines().next().unwrap_or("")));
+                }
+            }
+        }
+    }
+    bad
+}
+
 #[test]
 fn printed_hints_parse_as_typed() {
     // The two scanners below each check ONE property of a printed hint: that
@@ -2370,52 +2474,34 @@ fn printed_hints_parse_as_typed() {
         })
         .collect();
 
-    const STOPS: [&str; 18] = [
-        "`",
-        "'",
-        "\"",
-        "\\",
-        "  ",
-        " / ",
-        " && ",
-        ", ",
-        ": ",
-        "; ",
-        ". ",
-        ")",
-        " (",
-        " \u{b7}",
-        " \u{2014}",
-        " - ",
-        " to ",
-        " then ",
-    ];
+    // Usage screens, not hints: they show a command's shape before anything
+    // is named, so a device placeholder there is the point. Each one listed.
+    const USAGE_SCREENS: [(&str, &str); 2] = [("src/mount.rs", "<peer>"), ("src/mount.rs", "<name>")];
 
     let mut bad = Vec::new();
     let mut checked = 0usize;
     for (rel, text) in product_sources() {
+        // A file that is test code throughout is not product text.
+        let test_only = text.lines().any(|l| l.trim() == "#![cfg(test)]");
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            for (i, _) in line.match_indices("tunlion ") {
-                // "tunlion" inside a longer word or a path is not a command.
-                if line[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric() || "_-/.".contains(c))
-                {
-                    continue;
-                }
-                let rest = &line[i + "tunlion ".len()..];
-                let end = STOPS
-                    .iter()
-                    .filter_map(|s| rest.find(s))
-                    .min()
-                    .unwrap_or(rest.len());
-                let hint = &rest[..end];
+            for hint in printed_commands(line) {
                 if hint.contains("...") {
                     continue;
+                }
+                let fill: Vec<String> = must_fill_in(hint)
+                    .into_iter()
+                    .filter(|p| !USAGE_SCREENS.contains(&(rel.as_str(), p.as_str())))
+                    .collect();
+                if !fill.is_empty() && !test_only {
+                    bad.push(format!(
+                        "  {rel}:{}: `tunlion {hint}` needs {} typed in; fill it in or name it in words\n    {}",
+                        n + 1,
+                        fill.join(", "),
+                        line.trim()
+                    ));
                 }
                 let hint = replace_spans(hint, '[', ']', " ");
                 let hint = replace_spans(&hint, '{', '}', "1");
@@ -2449,6 +2535,82 @@ fn printed_hints_parse_as_typed() {
             }
         }
     }
+    // The hints as RENDERED on this device: a key or a placeholder can come
+    // from the code that fills a hint in, which the scan above cannot see.
+    // The owner's refusal did exactly that: `tunlion grant <64 hex> shell
+    // --on <name-key>`, from a key lookup that fell back to a placeholder.
+    use crate::refusal::{Code, PeerFacts, remedy_for};
+    // Every shape of what is known about the peer: only paired, a mesh
+    // member, a runner in one key group, a runner in several.
+    let shapes = [
+        PeerFacts::default(),
+        PeerFacts { in_mesh: true, key_groups: None },
+        PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into()]) },
+        PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into(), "lab".into()]) },
+    ];
+    let mut rendered = vec![
+        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::owner_grant_shell_here("laptop"),
+        crate::grant_cmd::never_off_elsewhere("pop-os", &[0xab; 32], "shell"),
+        crate::refusal::owner_grant_connect_on("ci-runner"),
+        crate::refusal::shell_remedy_command("ci-runner"),
+        crate::refusal::grant_shell_cmd(
+            &crate::refusal::word(&crate::display_name()),
+            &crate::refusal::grant_target_for("a1b2c3d4e5f6a7b8c9d0", Some(&["ci".to_string()])),
+        ),
+        crate::access_ask::ask_cmd("mac"),
+        crate::exec_send::ends_soon_line("mac", 1_800_000_600, 1_800_000_000),
+        crate::refusal::ended_text("exec", "mac", "shell", 1_800_000_000, 1_800_000_060),
+        crate::fleet_ui::devices::review_hint(true).to_string(),
+        crate::fleet_ui::devices::review_hint(false).to_string(),
+        crate::fleet_ui::requests::render_approve_guard(3, "shell"),
+    ];
+    for code in [
+        Code::Expired,
+        Code::MembershipEnded,
+        Code::ShellOff,
+        Code::NotGranted,
+        Code::TunnelOff,
+        Code::Revoked,
+        Code::CertRevoked,
+        Code::Ceiling,
+        Code::UserDropUnavailable,
+        Code::Unrecognized,
+    ] {
+        for member in [false, true] {
+            for f in &shapes {
+                let (text, cmd) = remedy_for(code, "ci-runner", "laptop", None, member, f);
+                rendered.push(text);
+                rendered.extend(cmd);
+            }
+        }
+    }
+    for f in &shapes {
+        rendered.push(crate::refusal::owner_grant_shell_text("ci-runner", f));
+    }
+    // `grant`'s own refusals for a device outside the mesh, both of them.
+    {
+        use tunlion_objects::{Grant, GrantVerb, Grantee, Target, Verb};
+        let store = tunlion_objects::Store::new([0u8; 32]);
+        let local = filament_peerloop::access_store::LocalState::default();
+        for device_layer in [false, true] {
+            let mut g = Grant {
+                intro: None,
+                from: Grantee::Device([0xcd; 32]),
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::Device([0xab; 32]),
+                until: None,
+            };
+            let e = crate::grant_cmd::attach_intro(&mut g, &store, &local, [0xab; 32], device_layer, &[], 1_800_000_000)
+                .expect_err("a device outside the mesh is refused");
+            rendered.push(e.to_string());
+        }
+    }
+    for text in &rendered {
+        for p in hint_problems(text) {
+            bad.push(format!("  rendered: {p}\n    {text}"));
+        }
+    }
     assert!(
         checked >= 50,
         "parsed only {checked} printed hints; the extraction drifted from the \
@@ -2456,7 +2618,7 @@ fn printed_hints_parse_as_typed() {
     );
     assert!(
         bad.is_empty(),
-        "printed hints that clap rejects when typed as shown:\n{}",
+        "printed hints that do not run as typed (clap rejects them, or they need a key or a placeholder typed in):\n{}",
         bad.join("\n")
     );
 }

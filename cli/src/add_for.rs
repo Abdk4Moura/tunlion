@@ -552,7 +552,8 @@ pub(crate) fn withdraw_cmd(caps: &UiCapability, selector: &str) -> Result<()> {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::Usage,
                 format!(
-                    "name the invitation to withdraw: `tunlion add --withdraw <name>`. Outstanding: {}",
+                    "name the invitation to withdraw, for example `tunlion add --withdraw {}`. Outstanding: {}",
+                    crate::refusal::word(&all[0].name.clone().unwrap_or_else(|| all[0].id().to_string())),
                     names()
                 ),
             ));
@@ -585,7 +586,7 @@ pub(crate) fn withdraw_cmd(caps: &UiCapability, selector: &str) -> Result<()> {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::UnknownDevice,
                 format!(
-                    "no outstanding invitation named '{selector}' ({known}). A used-up or expired one cannot be claimed anyway; to cut off a device that joined, `tunlion devices forget <device>`."
+                    "no outstanding invitation named '{selector}' ({known}). A used-up or expired one cannot be claimed anyway; to cut off a device that joined, forget it by the name `tunlion devices` lists."
                 ),
             ));
         }
