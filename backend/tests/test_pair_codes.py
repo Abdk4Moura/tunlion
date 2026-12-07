@@ -543,6 +543,63 @@ _PAKE_WORDS = _PAKE_ADJ | _PAKE_ANIMAL | {
 }
 
 
+# Fields the server fills with random identifiers (socket ids, generations).
+# They carry no part of a code, and a random id can contain a short word
+# ("ox") by chance: the leak check below looked at them and failed a few
+# percent of runs with no leak at all.
+_RANDOM_ID_FIELDS = {"sid", "creator", "gen"}
+
+
+def _without_random_ids(v):
+    """`v` with every random-identifier field dropped, at any depth."""
+    if isinstance(v, dict):
+        return {k: _without_random_ids(x) for k, x in v.items() if k not in _RANDOM_ID_FIELDS}
+    if isinstance(v, list):
+        return [_without_random_ids(x) for x in v]
+    return v
+
+
+def _server_view(log, *event_lists):
+    """What the server saw that could carry a code: each TEL record and each
+    event, with the random identifiers dropped; any other log line as is."""
+    out = []
+    for line in log.splitlines():
+        if line.startswith("TEL "):
+            try:
+                out.append(_json.dumps(_without_random_ids(_json.loads(line[4:]))))
+                continue
+            except ValueError:
+                pass
+        out.append(line)
+    for evs in event_lists:
+        out.append(_json.dumps(_without_random_ids(evs)))
+    return "\n".join(out)
+
+
+def _leaked_words(text):
+    """Every code word in `text` as a whole word (not inside a longer run of
+    letters), with what surrounds it, so a real leak prints what matched."""
+    hits = []
+    for w in sorted(_PAKE_WORDS):
+        for m in re.finditer(r"(?<![A-Za-z])" + re.escape(w) + r"(?![A-Za-z])", text):
+            hits.append(f"{w!r} in {text[max(0, m.start() - 30):m.end() + 30]!r}")
+    return hits
+
+
+class LeakCheck(unittest.TestCase):
+    """The leak check itself must be able to fail: a code's words in an event
+    or a TEL record are found; a random id that happens to contain one is not."""
+
+    def test_words_are_found_and_random_ids_are_not(self):
+        leak = _server_view('TEL {"ev":"pair-claim","code":"brave-otter-314","sid":"x"}', [])
+        self.assertTrue(any("'otter'" in h for h in _leaked_words(leak)), _leaked_words(leak))
+        evs = [{"name": "pair-ok", "args": [{"note": "swift ox"}]}]
+        self.assertTrue(_leaked_words(_server_view("", evs)))
+        quiet = _server_view('TEL {"ev":"join","sid":"8N0PHboxV3BnBAAAA","gen":"oxA_C35j8"}',
+                             [{"name": "pair-used", "args": [{"creator": "_onaLVhSoxlYlLu0AAAA"}]}])
+        self.assertEqual(_leaked_words(quiet), [])
+
+
 class PakeV2Nameplate(unittest.TestCase):
     """L1-a: v2-only nameplate allocation. The server only sees the numeric
     nameplate and NEVER the password words."""
@@ -607,9 +664,9 @@ class PakeV2Nameplate(unittest.TestCase):
         self.assertIn("pair-matched", cl_names, f"claimer should be matched, got {cl_names}")
         self.assertIn("pair-used", {e["name"] for e in creator_evs}, "creator told code was used")
 
-        server_saw = buf.getvalue() + _json.dumps(creator_evs) + _json.dumps(claimer_evs)
-        leaked = sorted(w for w in _PAKE_WORDS if w in server_saw)
-        self.assertEqual(leaked, [], f"PASSWORD LEAKED to the server: {leaked}")
+        server_saw = _server_view(buf.getvalue(), creator_evs, claimer_evs)
+        leaked = _leaked_words(server_saw)
+        self.assertEqual(leaked, [], "PASSWORD LEAKED to the server:\n" + "\n".join(leaked))
         self.assertNotRegex(server_saw, r"[a-z]{3,10}-[a-z]{3,10}-[0-9]{3,5}",
                             "a full minted code (words+nameplate) leaked server-side")
 
