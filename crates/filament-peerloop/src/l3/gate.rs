@@ -830,26 +830,20 @@ mod tests {
         assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("192.168.1.255"), 80)));
 
-        // A service bound exactly to this device's overlay address publishes to
-        // the member with no grant at all (CONTRACT A8). The lookup is fresh per
-        // connection, and only an exact address counts.
+        // A service bound exactly to this device's overlay address is decided
+        // by the FRESH lookup, and only for the published audience. This
+        // fixture lets a member reach any port through the LAN rule, so the
+        // load-bearing negatives (exact vs wildcard, relayed, LAN address) live
+        // in `filter`'s own test and in the two-machine proof; here the gate
+        // wiring is what is checked: the member's bound port and a key-joined
+        // peer's refusal of the same port.
         let exact = Arc::new(|| Ok(vec![sockets::BoundSocket { addr: a(ME4), proto: packet::TCP, port: 8443 }]));
         g.set_scanner(exact);
-        assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8443)), "an exact overlay bind publishes");
+        assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8443)), "an exact overlay bind is served");
         assert!(
-            !g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8446)),
-            "a key-joined peer is not the published audience"
+            !g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8443)),
+            "a key-joined peer is not the published audience, so the bind does not open it"
         );
-        assert!(
-            !g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8447)),
-            "an unbound port is still refused on an explicit-only device"
-        );
-        let wildcard = Arc::new(|| Ok(vec![sockets::BoundSocket { addr: a("0.0.0.0"), proto: packet::TCP, port: 8444 }]));
-        g.set_scanner(wildcard);
-        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8444)), "a wildcard bind publishes nothing");
-        let unavailable: Arc<dyn Fn() -> sockets::Snapshot + Send + Sync> = Arc::new(|| Err("no socket table".into()));
-        g.set_scanner(unavailable);
-        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8445)), "a platform that cannot say publishes nothing");
 
         // Key-joined peer reaches granted 8096, denied port 22 and routes.
         assert!(g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8096)));
