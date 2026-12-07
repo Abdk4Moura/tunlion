@@ -1034,6 +1034,17 @@ fn copy_text(text: &str) -> bool {
 fn spawn_first(cmds: &[(String, Vec<String>)]) -> bool {
     cmds.iter().any(|(p, a)| {
         let mut c = std::process::Command::new(p);
+        // Windows' own console for `tl shell NAME` run directly (no cmd);
+        // everything else starts without one.
+        #[cfg(windows)]
+        if a.first().is_some_and(|x| x == "shell") {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            c.creation_flags(CREATE_NEW_CONSOLE);
+        } else {
+            common::no_window(&mut c);
+        }
+        #[cfg(not(windows))]
         common::no_window(&mut c);
         c.args(a).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
     })
@@ -1248,10 +1259,6 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         let c = c.clone();
         ui.on_open_shell(move || {
             let name = c.st.borrow().sel.clone();
-            if !wm::shell_name_ok(&name) {
-                c.say(2, format!("{name}'s name has characters a terminal's command line could misread, so the window does not start one. Run tl shell in a terminal."));
-                return;
-            }
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
