@@ -37,7 +37,7 @@ pub enum Reason {
     Expose,
     /// Refused: the target's never switch.
     Never,
-    /// Refused: owner devices are closed to shell.
+    /// Refused: a shell to an owner device with no live grant.
     OwnerShell,
 }
 
@@ -391,6 +391,12 @@ impl<'a> Engine<'a> {
     /// keys that stand ([`Engine::anchor_set`]), less the removed ones.
     fn live_set(&self, anchors: &BTreeSet<Id>, gone: &BTreeSet<Id>) -> BTreeSet<Id> {
         anchors.difference(gone).cloned().collect()
+    }
+
+    /// Whether `d` holds an owner key (explicit-only by default; a shell there
+    /// with no grant is refused as `OwnerShell`).
+    pub fn is_owner_device(&self, d: &str) -> bool {
+        self.owner_devs.contains(d)
     }
 
     /// The device `c`'s deciding declaration holds it on, if any.
@@ -1174,10 +1180,13 @@ impl<'a> Engine<'a> {
                 if self.never(t, *verb) {
                     return (false, Reason::Never);
                 }
-                if *verb == Verb::Shell && self.owner_devs.contains(t) && !self.local(t).admin_shell_open {
+                // An owner device opens a shell by grant like any device; with
+                // no grant its refusal says it is an owner device.
+                let d = self.by_grant(t, s, ask);
+                if d == (false, Reason::NoGrant) && *verb == Verb::Shell && self.owner_devs.contains(t) {
                     return (false, Reason::OwnerShell);
                 }
-                self.by_grant(t, s, ask)
+                d
             }
         }
     }

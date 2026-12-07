@@ -488,7 +488,7 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
     match reason {
         Reason::Freeze => Code::CertRevoked,
         Reason::Cascade => Code::Expired,
-        Reason::Never | Reason::OwnerShell => Code::Revoked,
+        Reason::Never => Code::Revoked,
         _ => Code::NotGranted,
     }
 }
@@ -758,7 +758,7 @@ mod owner_grant_ended_tests {
         // so the open may wait for that proof.
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
         assert_eq!(r(Reason::Never).code, Code::Revoked);
-        assert_eq!(r(Reason::OwnerShell).code, Code::Revoked);
+        assert_eq!(r(Reason::OwnerShell).code, Code::NotGranted);
         let none = r(Reason::NoGrant);
         assert_eq!(none.code, Code::NotGranted);
         assert!(none.reason.starts_with("shell not granted to 'dvps' here"), "{}", none.reason);

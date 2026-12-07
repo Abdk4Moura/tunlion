@@ -142,7 +142,7 @@ pub struct LocalState {
     pub last_heard: u64,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
-    /// Admin rights opened this owner device to shell.
+    /// Unused: an owner device opens a shell by grant.
     pub admin_shell_open: bool,
     /// "Only accept decisions made on this device".
     pub local_only: bool,
@@ -3931,8 +3931,8 @@ mod tests {
     }
 
     /// A device holding a hardware passkey (rank 2) is an owner device, like
-    /// one holding an owner-device key: shell into it is closed unless an
-    /// allowance opens it, whatever the grants say.
+    /// one holding an owner-device key; a shell into it rests on a grant or
+    /// an allowance, as on any device.
     #[test]
     fn a_server_holding_a_passkey_is_an_owner_device() {
         let dir = TempDir::new("held-passkey");
@@ -3968,6 +3968,7 @@ mod tests {
         };
         // Control: a server with no owner key takes the shell grant.
         assert_eq!(shell(&ps), (true, Reason::Grant));
+        assert!(!owner_device_here(&ps, &srv, &srv));
         let mut p256 = vec![0x02];
         p256.extend_from_slice(&[7u8; 32]);
         let passkey = PublicKey { alg: Alg::P256, key: p256 };
@@ -3976,7 +3977,8 @@ mod tests {
             Object::CredAdd { cred: cred(CredKind::Passkey, passkey, Some(srv)) },
         ))
         .unwrap();
-        assert_eq!(shell(&ps), (false, Reason::OwnerShell), "a server holding a passkey is closed to shell");
+        assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is an owner device");
+        assert_eq!(shell(&ps), (true, Reason::Grant), "an owner device takes a shell grant like any device");
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None },
@@ -4017,6 +4019,12 @@ mod tests {
     fn engine_decides(ps: &PersistentAccessStore, me: &DeviceKey, t: &DeviceKey, s: &DeviceKey, verb: AccessVerb) -> (bool, Reason) {
         let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
         Engine::new(&b.objects, &b.local, &b.world, 2500).decide(&device_id(t), &device_id(s), &Ask::Use(verb))
+    }
+
+    /// Whether `d` is an owner device in `me`'s view.
+    fn owner_device_here(ps: &PersistentAccessStore, me: &DeviceKey, d: &DeviceKey) -> bool {
+        let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        Engine::new(&b.objects, &b.local, &b.world, 2500).is_owner_device(&device_id(d))
     }
 
     /// KEYDECL: a key re-declaring itself as held elsewhere does not escape
@@ -4071,21 +4079,21 @@ mod tests {
             ps.insert_signed(&sign_ed(&okmac_kp, o)).unwrap();
         }
         // Declared only by another key, w does not count, so pop is no owner device.
-        assert_eq!(engine_decides(&ps, &mac, &pop, &mac, AccessVerb::Shell), (true, Reason::Grant));
+        assert!(!owner_device_here(&ps, &mac, &pop));
         // w declares itself: now it counts, and pop holds an owner key.
         ps.insert_signed(&sign_ed(
             &w_kp,
             Object::CredAdd { cred: Credential { kind: CredKind::Device, key: w, label: "w".into(), held_on: Some(pop) } },
         ))
         .unwrap();
-        assert_eq!(engine_decides(&ps, &mac, &pop, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
+        assert!(owner_device_here(&ps, &mac, &pop));
         // Freeze the Mac with the phone's key: the phrase's declaration holds
         // the phone's key on the phone, so the Mac's declaration did not move it.
         ps.insert_signed(&sign_ed(&okphone_kp, Object::Freeze { device: mac })).unwrap();
         assert_eq!(engine_decides(&ps, &phone, &phone, &mac, AccessVerb::Shell).1, Reason::Freeze);
         // The Mac is cut: its declarations die, w with them, and pop is no
         // owner device again.
-        assert_eq!(engine_decides(&ps, &phone, &pop, &phone, AccessVerb::Shell), (true, Reason::Grant));
+        assert!(!owner_device_here(&ps, &phone, &pop));
     }
 
     /// An allowance confirmed in a batch is revoked by a revoke naming its
@@ -4096,8 +4104,10 @@ mod tests {
         let (_, srv) = gen_ed25519();
         let (_, mac) = gen_ed25519();
         let (mut ps, phrase, _okmac_kp) = keydecl_mesh(&dir, &[srv, mac]);
-        // srv holds the owner key here (it is the "Mac" of this mesh): closed.
-        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
+        // srv holds the owner key here (it is the "Mac" of this mesh); the
+        // shell grant to all opens it until the allowance does.
+        assert!(owner_device_here(&ps, &srv, &srv));
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (true, Reason::Grant));
         let allowance = Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None };
         let batch = Object::Batch { items: vec![BatchItem { queued_by: srv, object: allowance.clone() }] };
         ps.insert_signed(&sign_phrase(&phrase, batch)).unwrap();
@@ -4105,7 +4115,7 @@ mod tests {
         let name = Signed::item_name(&allowance, &phrase.signing_key().public_key());
         let revoke = Object::Batch { items: vec![BatchItem { queued_by: srv, object: Object::Revoke { grant: name } }] };
         ps.insert_signed(&sign_phrase(&phrase, revoke)).unwrap();
-        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (false, Reason::OwnerShell));
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (true, Reason::Grant));
     }
 
     /// The mesh label is the same on the owner after setup, after a restart,
@@ -4342,7 +4352,7 @@ mod tests {
         assert_eq!(eng.decide(&device_id(&srv_dev), &device_id(&ci_dev), &Ask::Connect(Service::Named("metrics".into()))), (true, Reason::Grant));
         // Key-joined peer is explicit-only (denied LAN port 22).
         assert_eq!(eng.decide(&device_id(&srv_dev), &device_id(&ci_dev), &Ask::Connect(Service::Port(22))), (false, Reason::Expose));
-        // Owner device (mac) is closed to shell by default.
+        // Owner device (mac) refuses a shell no grant allows.
         let b_mac = pstore.bridge(Some(&mac_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
         let eng_mac = Engine::new(&b_mac.objects, &b_mac.local, &b_mac.world, 2500);
         assert_eq!(eng_mac.decide(&device_id(&mac_dev), &device_id(&srv_dev), &Ask::Use(AccessVerb::Shell)), (false, Reason::OwnerShell));

@@ -1126,7 +1126,7 @@ pub(crate) enum Cmd {
     /// Open a shell on a device.
     ///
     /// Default: Tunlion's native PTY. The peer must hold a grant to open a
-    /// shell there (owner devices are closed to shell unless opened locally).
+    /// shell there (an owner device too).
     /// With `--ssh`: runs your own ssh client over the data channel via
     /// ProxyCommand, with your keys, agent and ~/.ssh/config. tunlion installs
     /// nothing on the device (no key, no sshd change), so your key must

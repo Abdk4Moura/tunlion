@@ -7,8 +7,10 @@
 //! needs owner proof (see [`crate::owner_sign`]). A remote never can only be
 //! switched on; only the device itself switches its never off.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
-use filament_peerloop::access_store::{GrantRow, device_id, grant_rows, hash_id, now_utc_secs};
+use filament_peerloop::access_store::{GrantRow, PersistentAccessStore, device_id, grant_rows, hash_id, now_utc_secs};
 use serde_json::{Value, json};
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Object, Target, Verb};
 use tunlion_owner_proof::OwnerVerifier;
@@ -122,6 +124,43 @@ pub(crate) fn grant_text(g: &Grant) -> String {
     ))
 }
 
+/// The one line a shell grant on an owner device prints after "ok grant":
+/// who may now open a shell there, in names, never keys. `None` for any other
+/// grant. Pure but for the names this device gave.
+pub(crate) fn owner_shell_warning(
+    g: &Grant,
+    me: &DeviceKey,
+    owner_device: impl Fn(&DeviceKey) -> bool,
+) -> Option<String> {
+    let (GrantVerb::Use(Verb::Shell), Target::Device(t)) = (&g.verb, &g.target) else { return None };
+    if !owner_device(t) {
+        return None;
+    }
+    let named = |d: &DeviceKey, none: &str| crate::access_target::petname_of(d).unwrap_or_else(|| none.to_string());
+    let who = match &g.from {
+        Grantee::Device(d) => named(d, "that device"),
+        Grantee::Group(n) => format!("every device in group {n}"),
+        Grantee::All => "every device".into(),
+        Grantee::Mesh(_) => "every device in that mesh".into(),
+    };
+    let on = if t == me { "this device".to_string() } else { named(t, "that owner device") };
+    Some(crate::access_target::shown(&format!("{who} can now open a shell on {on} as you.")))
+}
+
+/// Whether `dev` is an owner device, as the engine sees it now.
+fn is_owner_device(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> bool {
+    let now = now_utc_secs();
+    let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let e = tunlion_access::Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    e.is_owner_device(&device_id(dev))
+}
+
+fn say_warning(warning: Option<String>, json_out: bool) {
+    if let (Some(w), false) = (warning, json_out) {
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &w)));
+    }
+}
+
 fn self_dev() -> Result<DeviceKey> {
     crate::overlay::overlay_pubkey_bytes()
 }
@@ -158,10 +197,13 @@ pub(crate) async fn grant_cmd(
     let queued_enrols = queued_enrolments(&config_dir)?;
     attach_intro(&mut grant, ps.store(), ps.local_state(), me, device_layer, &queued_enrols, now)?;
     let text = grant_text(&grant);
+    let warning = owner_shell_warning(&grant, &me, |t| is_owner_device(&ps, &me, t));
     let object = Object::Grant(grant.clone());
     if device_layer {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
-        return report_signed("grant", &text, signed.hash(), "this device", json_out);
+        report_signed("grant", &text, signed.hash(), "this device", json_out)?;
+        say_warning(warning, json_out);
+        return Ok(());
     }
     match owner_sign::mode_here(json_out, yes, &auth)? {
         Mode::Challenge => owner_sign::challenge(&ps, &[object], me, &auth, json_out),
@@ -176,7 +218,9 @@ pub(crate) async fn grant_cmd(
                 return Err(err(ExitKind::Usage, "cancelled"));
             }
             let signed = owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
-            report_signed("grant", &text, signed.hash(), "owner proof", json_out)
+            report_signed("grant", &text, signed.hash(), "owner proof", json_out)?;
+            say_warning(warning, json_out);
+            Ok(())
         }
     }
 }
@@ -659,6 +703,30 @@ mod tests {
         );
         assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A shell grant on an owner device prints one line naming who may now
+    /// open a shell there; any other grant prints none.
+    #[test]
+    fn a_shell_grant_on_an_owner_device_warns_once() {
+        let me = [1; 32];
+        let other = [2; 32];
+        let g = |from, verb, target| Grant { intro: None, from, verb, target, until: None };
+        let shell = GrantVerb::Use(Verb::Shell);
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
+            Some("that device can now open a shell on this device as you.")
+        );
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
+            Some("every device in group ci can now open a shell on this device as you.")
+        );
+        assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| false), None);
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::Device(other), GrantVerb::Use(Verb::Files), Target::Device(me)), &me, |_| true),
+            None
+        );
+        assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| true), None);
     }
 
     #[test]
