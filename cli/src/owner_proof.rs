@@ -176,6 +176,60 @@ pub(crate) fn decode_p256_compressed_hex(s: &str, label: &str) -> Result<[u8; 33
     Ok(raw.try_into().expect("checked length 33"))
 }
 
+/// The owner credential `input` names among `creds`: its full key hex, its
+/// label, or (only when `prefix_ok`: a person is at the prompt, as for
+/// `enrol`) a unique prefix of its key, at least 8 hex characters. A removed
+/// credential's label does not count. A label or prefix that matches more
+/// than one credential is refused, and so is a hex-looking label that is also
+/// another credential's prefix: the candidates are listed by label. Pure.
+pub(crate) fn resolve_cred(input: &str, creds: &[CredentialSummary], prefix_ok: bool) -> Result<PublicKey> {
+    let t = input.trim();
+    if t.len() == 64 || t.len() == 66 {
+        if let Ok(pk) = decode_cred_public_key_hex(t) {
+            return Ok(pk);
+        }
+    }
+    let by_label: Vec<&CredentialSummary> = creds.iter().filter(|c| !c.removed && c.label == t).collect();
+    let lower = t.to_ascii_lowercase();
+    let hexish = lower.len() >= 8 && lower.chars().all(|c| c.is_ascii_hexdigit());
+    let by_prefix: Vec<&CredentialSummary> =
+        if hexish { creds.iter().filter(|c| c.key_hex.starts_with(&lower)).collect() } else { Vec::new() };
+    if !prefix_ok && by_label.is_empty() && !by_prefix.is_empty() {
+        bail_usage!("'{t}' is part of a key: without a person at the prompt, give the credential's label or its full key");
+    }
+    let mut hits = by_label;
+    if prefix_ok || hits.is_empty() {
+        for c in by_prefix {
+            if !hits.iter().any(|h| h.key == c.key) {
+                hits.push(c);
+            }
+        }
+    }
+    match hits.as_slice() {
+        [one] => Ok(one.key.clone()),
+        [] => bail_usage!(
+            "no owner credential '{t}' here: give its label, its full key, or at a prompt at least 8 hex characters of it (`tunlion owner list` shows them)"
+        ),
+        many => bail_usage!(
+            "'{t}' matches {} owner credentials: {}; name one of them",
+            many.len(),
+            crate::access_target::name_candidates(&many.iter().map(|c| (c.label.clone(), c.key_hex.clone())).collect::<Vec<_>>())
+        ),
+    }
+}
+
+/// How a hint names the owner credential with key `key_hex` and label
+/// `label` so `owner remove` takes it as typed: its label when no other live
+/// credential has that label, else its full key (a prefix needs a person at
+/// the prompt). `creds` may or may not include the credential itself. Pure.
+pub(crate) fn cred_word(creds: &[CredentialSummary], key_hex: &str, label: &str) -> String {
+    if creds.iter().any(|c| !c.removed && c.label == label && c.key_hex != key_hex) {
+        key_hex.to_string()
+    } else {
+        crate::refusal::word(label)
+    }
+}
+
 pub(crate) fn decode_cred_public_key_hex(s: &str) -> Result<PublicKey> {
     let raw = hex::decode(s.trim()).context("invalid credential public key hex")?;
     match raw.len() {
@@ -568,6 +622,70 @@ pub(crate) fn check_cred_removal_allowed(
     Ok(())
 }
 
+/// The one line `owner remove` adds when the removed owner-device key had
+/// added other keys: a removed owner-device key adds nothing that counts, so
+/// they stop counting too (unless a key that stays also added them). Pure.
+pub(crate) fn removed_key_hint(store: &Store, target: &PublicKey) -> Option<&'static str> {
+    let device_key = store.iter().any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } | Object::CredAdd { cred }
+            if cred.key == *target && cred.kind == CredKind::Device)
+    });
+    let added = store
+        .iter()
+        .any(|(_, s)| s.signer == *target && matches!(&s.object, Object::CredAdd { cred } if cred.key != *target));
+    (device_key && added)
+        .then_some("keys it added stop counting too, and so do the keys they added, unless a key that still counts added them")
+}
+
+/// The devices whose freezes and device removals lapse when owner-device key
+/// `target` is removed: those signed by it, or by a key that counts only
+/// through it (added by it, or by such a key, and by no other key). At
+/// least these: a key that a second adder also added is left out, though it
+/// lapses too when that adder does not count either. What those keys
+/// enrolled and granted stops counting too. Empty for a passkey: rank-2
+/// freezes and removals never lapse. Pure.
+pub(crate) fn cuts_lapsing_with(store: &Store, target: &PublicKey) -> Vec<DeviceKey> {
+    let is_device_key = store.iter().any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } | Object::CredAdd { cred }
+            if cred.key == *target && cred.kind == CredKind::Device)
+    });
+    if !is_device_key {
+        return Vec::new();
+    }
+    let mut through: BTreeSet<PublicKey> = BTreeSet::from([target.clone()]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        let candidates: Vec<PublicKey> = store
+            .iter()
+            .filter_map(|(_, s)| match &s.object {
+                Object::CredAdd { cred } if through.contains(&s.signer) && !through.contains(&cred.key) => Some(cred.key.clone()),
+                _ => None,
+            })
+            .collect();
+        for k in candidates {
+            let other_adder = store.iter().any(|(_, s)| {
+                matches!(&s.object, Object::CredAdd { cred } if cred.key == k)
+                    && s.signer != k
+                    && !through.contains(&s.signer)
+            }) || store.iter().any(|(_, s)| matches!(&s.object, Object::Genesis { cred } if cred.key == k));
+            if !other_adder && through.insert(k) {
+                grew = true;
+            }
+        }
+    }
+    let mut out: Vec<DeviceKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Freeze { device } | Object::Remove { device } if through.contains(&s.signer) => Some(*device),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     let s = s.trim();
     match s.to_ascii_lowercase().as_str() {
@@ -768,10 +886,11 @@ fn add_local_owner_device_key(
             let path = owner_device_key_path(config_dir);
             let msg = if kept.live {
                 format!(
-                    "the key file {} holds the key of live owner credential '{}' ({}); remove that credential first with `tunlion owner remove {hex}`",
+                    "the key file {} holds the key of live owner credential '{}' ({}); remove that credential first with `tunlion owner remove {}`",
                     path.display(),
                     kept.label,
-                    &hex[..16]
+                    &hex[..16],
+                    cred_word(&creds, &hex, &kept.label)
                 )
             } else {
                 format!(
@@ -802,7 +921,7 @@ fn add_local_owner_device_key(
         format!(
             "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
             &hex::encode(pub_bytes)[..16],
-            hex::encode(pub_bytes)
+            cred_word(&creds, &hex::encode(pub_bytes), label)
         )
     });
     Ok(LocalKeyAdd { signed, public: pub_bytes, key_file })
@@ -816,8 +935,8 @@ fn remote_key_by_device_key_refusal(auth: &OwnerAuthArgs) -> Option<String> {
     auth.owner_device.then(|| {
         "a key added by an owner-device key counts only once it declares itself, which a key held on another \
          device cannot do here; approve it with a passkey or the recovery phrase instead: \
-         `tunlion owner add-device --public-key <64-hex> --device-key <64-hex> --phrase-file -` \
-         (or `--assertion-file <path>`)"
+         run the same `owner add-device` with `--phrase-file -` (or `--assertion-file` and the passkey's \
+         assertion) in place of `--owner-device`"
             .to_string()
     })
 }
@@ -2715,17 +2834,34 @@ pub(crate) async fn owner_cmd(
         OwnerAction::Remove { key, auth } => {
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
-            let target_pk = decode_cred_public_key_hex(&key)?;
+            let creds = collect_credentials(
+                ps.store(),
+                crate::overlay::overlay_pubkey_bytes().ok().as_ref(),
+                ps.local_state(),
+                now_utc_secs(),
+            );
+            // A key prefix only with a person at the prompt (as `enrol`).
+            let target_pk = resolve_cred(&key, &creds, !yes && interactive_allowed())?;
+            let target_label = creds.iter().find(|c| c.key == target_pk).map(|c| c.label.clone());
             let obj = Object::CredRm { key: target_pk.clone() };
             if auth.challenge {
                 return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
             }
 
+            let lapsing = cuts_lapsing_with(ps.store(), &target_pk);
+            if !lapsing.is_empty() && !json_output {
+                let names: Vec<String> = lapsing.iter().map(crate::access_target::label).collect();
+                ui::say(&format!(
+                    "  Removing it also lifts the freezes and device removals that it, or keys that count only through it, made on: {}",
+                    names.join(", ")
+                ));
+            }
             if !yes {
                 if !interactive_allowed() {
                     bail_usage!("removing an owner credential in non-interactive mode requires --yes");
                 }
-                if !confirm_yes_no(&format!("  Remove owner credential {}? [y/N]: ", cred_id(&target_pk)), false)? {
+                let named = target_label.as_deref().map(|l| format!("'{l}' ")).unwrap_or_default();
+                if !confirm_yes_no(&format!("  Remove owner credential {named}({})? [y/N]: ", cred_id(&target_pk)), false)? {
                     bail!("cancelled");
                 }
             }
@@ -2750,6 +2886,8 @@ pub(crate) async fn owner_cmd(
                     "action": "remove",
                     "object_hash": hash_id(&signed.hash()),
                     "removed_key": cred_id(&target_pk),
+                    "hint": removed_key_hint(ps.store(), &target_pk),
+                    "cuts_lifted": lapsing.iter().map(device_id).collect::<Vec<_>>(),
                 }));
             } else {
                 ui::say(&format!(
@@ -2757,6 +2895,9 @@ pub(crate) async fn owner_cmd(
                     ui::paint(ui::Tone::Ok, "ok"),
                     cred_id(&target_pk)
                 ));
+                if let Some(hint) = removed_key_hint(ps.store(), &target_pk) {
+                    ui::say(&format!("  {hint}"));
+                }
             }
             Ok(())
         }
@@ -3986,6 +4127,70 @@ pub(crate) async fn pending_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `owner remove` takes a credential by its label, a unique prefix of its
+    /// key, or its full key; an ambiguous label or prefix is refused with the
+    /// candidates listed by label.
+    #[test]
+    fn owner_remove_names_a_credential_by_label_or_prefix() {
+        let cred = |label: &str, b: u8| {
+            let key = PublicKey::ed25519([b; 32]);
+            CredentialSummary {
+                kind: CredKind::Device,
+                rank: CredKind::Device.rank(),
+                label: label.into(),
+                key_hex: hex::encode(&key.key),
+                key,
+                alg: "ed25519",
+                held_on: None,
+                live: true,
+                removed: false,
+                state: "live",
+            }
+        };
+        let mut c2 = cred("laptop", 0xab);
+        c2.key = PublicKey::ed25519({ let mut k = [0xab; 32]; k[31] = 0; k });
+        c2.key_hex = hex::encode(&c2.key.key);
+        c2.label = "spare".into();
+        let creds = vec![cred("laptop", 0xab), cred("phone", 0xcd), c2.clone(), cred("twin", 0x11), cred("twin", 0x22)];
+        let at_prompt = true;
+        assert_eq!(resolve_cred("phone", &creds, at_prompt).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        assert_eq!(resolve_cred("cdcdcdcd", &creds, at_prompt).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        assert_eq!(resolve_cred(&hex::encode([0xcd; 32]), &creds, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // Without a person at the prompt (`--yes`, a script) a bare prefix
+        // is refused, as for `enrol`; a label and the full key still work.
+        let e = resolve_cred("cdcdcdcd", &creds, false).unwrap_err().to_string();
+        assert!(e.contains("part of a key"), "{e}");
+        assert_eq!(resolve_cred("phone", &creds, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // Ambiguous: listed by label; two that share a label are told apart
+        // by the shortest key prefix that does it, and the line says why.
+        let e = resolve_cred("twin", &creds, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("matches 2") && e.contains("twin (key 11111111)") && e.contains("twin (key 22222222)"), "{e}");
+        assert!(e.contains("two share a name"), "{e}");
+        let e = resolve_cred("abababab", &creds, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("laptop, spare;") && !e.contains("abababababab"), "distinct labels, no key fragments: {e}");
+        assert!(resolve_cred("nobody", &creds, at_prompt).is_err());
+        // A removed credential's label does not count.
+        let mut gone = cred("phone", 0x33);
+        gone.removed = true;
+        gone.live = false;
+        let with_gone = [creds.clone(), vec![gone]].concat();
+        assert_eq!(resolve_cred("phone", &with_gone, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // A hex-looking label that is also another credential's key prefix
+        // is refused as ambiguous, not taken silently.
+        let hexy = [creds.clone(), vec![cred("cdcdcdcd", 0x44)]].concat();
+        let e = resolve_cred("cdcdcdcd", &hexy, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("matches 2"), "{e}");
+        // The hint names it by its label when no other credential has it,
+        // else by its full key, and either resolves as printed.
+        assert_eq!(cred_word(&creds, &creds[1].key_hex, "phone"), "phone");
+        assert_eq!(cred_word(&creds, &creds[3].key_hex, "twin"), "1".repeat(64));
+        assert_eq!(cred_word(&creds, &hex::encode([0x55; 32]), "fresh"), "fresh", "a new key's unique label");
+        for (k, l) in [(&creds[1].key_hex, "phone"), (&creds[3].key_hex, "twin")] {
+            let printed = cred_word(&creds, k, l);
+            assert_eq!(hex::encode(&resolve_cred(&printed, &creds, false).unwrap().key), *k, "{printed}");
+        }
+    }
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
     use sha2::{Digest, Sha256};
 
@@ -4998,6 +5203,61 @@ mod tests {
             add_local_owner_device_key(&dir.0, ps, "laptop", dev, |_ps, obj| Ok((sign_phrase(phrase, obj), None))).unwrap();
         added.key_file.unwrap();
         added.public
+    }
+
+    /// `owner remove` of a key that added others says once that they stop
+    /// counting too; nothing for a key that added none.
+    #[test]
+    fn removing_a_key_that_added_others_says_they_stop_counting() {
+        let dir = TempDir::new("remove-hint");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, _) = read_owner_device_key(&dir.0).expect("key file");
+        assert_eq!(removed_key_hint(ps.store(), &PublicKey::ed25519(first)), None);
+        let (_z_kp, z_pub) = gen_ed();
+        let (_d2, dev2) = gen_ed();
+        let z = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(z, PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        assert!(removed_key_hint(ps.store(), &PublicKey::ed25519(first)).is_some_and(|h| h.contains("stop counting")));
+        // freezes by the key, or by a key that counts only through it, lift with it
+        assert!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)).is_empty());
+        let (_d3, frozen_dev) = gen_ed();
+        let z_kp = _z_kp;
+        ps.insert_signed(&Signed::sign(Object::Freeze { device: frozen_dev }, PublicKey::ed25519(z_pub), |m| {
+            z_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)), vec![frozen_dev]);
+        // a grandchild's device removal lapses too
+        let (y_kp, y_pub) = gen_ed();
+        let (_d4, removed_dev) = gen_ed();
+        let y = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(y_pub), label: "y".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(y, PublicKey::ed25519(z_pub), |m| z_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Remove { device: removed_dev }, PublicKey::ed25519(y_pub), |m| {
+            y_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        let mut want = vec![frozen_dev, removed_dev];
+        want.sort();
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)), want);
+        // a key that a second adder (the phrase) also added counts through it,
+        // so its freeze is not listed
+        let (w_kp, w_pub) = gen_ed();
+        let (_d5, w_frozen) = gen_ed();
+        let w = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(w_pub), label: "w".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(w.clone(), PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, w)).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Freeze { device: w_frozen }, PublicKey::ed25519(w_pub), |m| {
+            w_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        assert!(!cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)).contains(&w_frozen));
     }
 
     fn file_key(dir: &TempDir) -> [u8; 32] {

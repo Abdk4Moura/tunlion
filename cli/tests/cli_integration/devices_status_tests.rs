@@ -94,16 +94,19 @@ fn devices_shows_table_headers() {
         stdout
     );
 
-    // Should contain the address
+    // The address is not on the human row: like a capability or a
+    // certificate's expiry, it is in `devices --json` (`address`). The row is
+    // `doctor`'s shape: name, one status word, a short state.
     assert!(
-        stdout.contains("fd00::1"),
-        "Expected address 'fd00::1' in output, got: {}",
+        !stdout.contains("fd00::1"),
+        "the address belongs to devices --json, not the human row, got: {}",
         stdout
     );
 
+    // The closing "local index" note is cut; no dots anywhere.
     assert!(
-        stdout.contains("This is a local index; each device's own capability list is authoritative."),
-        "Expected the authoritative-list note, got: {}",
+        !stdout.contains("local index") && !stdout.contains('\u{25cf}') && !stdout.contains('\u{25d0}'),
+        "the list must read like doctor, got: {}",
         stdout
     );
 

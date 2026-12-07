@@ -184,7 +184,7 @@ async fn shell_bootstrap(
                     } else if why == crate::capability::SHELL_OFF_REASON {
                         String::new()
                     } else {
-                        format!(" For a shell on '{peer}': {}.", crate::refusal::shell_remedy_command(peer))
+                        format!(" For a shell on '{peer}': {}", crate::refusal::shell_remedy_command(peer))
                     };
                     break Err(anyhow!("shell refused by '{peer}': {why}.{fix}"));
                 }

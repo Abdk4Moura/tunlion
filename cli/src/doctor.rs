@@ -522,7 +522,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
                 "state": word,
                 "detail": detail,
                 "fix": fix,
-                "local_names": names.mesh,
+                "local_names": names.names.join(", <device>."),
             }),
             None => json!(null),
         };
@@ -727,7 +727,7 @@ fn signaling_failure_kind(error: &str) -> ExitKind {
 
 fn print_history(h: &diag::Summary) {
     if h.considered == 0 {
-        crate::outln!("  {}", ui::paint(Tone::Dim, "no recorded connect attempts yet (send, shell, exec and forward to a known device record them; `tunlion doctor <device>` measures one now)"));
+        crate::outln!("  {}", ui::paint(Tone::Dim, "no recorded connect attempts yet (send, shell, exec and forward to a known device record them; `tunlion doctor` with a device name measures one now)"));
         return;
     }
     crate::outln!("  attempts     {}", h.considered);

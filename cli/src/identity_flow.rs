@@ -1176,6 +1176,9 @@ mod first_run_tests {
             if argv.len() < 2 {
                 continue;
             }
+            // Runs as printed: nothing tunlion knows is left to type in.
+            let fill = crate::tests::must_fill_in(&cmd);
+            assert!(fill.is_empty(), "hint `{cmd}` needs {fill:?} typed in");
             crate::Cli::try_parse_from(&argv)
                 .unwrap_or_else(|e| panic!("hint `{cmd}` does not parse: {e}"));
             n += 1;

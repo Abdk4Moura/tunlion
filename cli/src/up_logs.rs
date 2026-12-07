@@ -735,6 +735,17 @@ pub(crate) fn launch_report(
 /// control socket. Measured in CI: five racing `up --detach` on one config dir.
 const DAEMON_START_GRACE: Duration = Duration::from_secs(10);
 
+/// The pidfile was written less than [`DAEMON_START_GRACE`] ago: its daemon
+/// may still be opening its control socket, so not answering yet is
+/// starting, not wedged. `up` (below) and `status` read it the same way.
+pub(crate) fn pidfile_is_young() -> bool {
+    std::fs::metadata(crate::pidfile())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < DAEMON_START_GRACE)
+}
+
 /// What the running daemon `pid` reports via `cap-status`, waiting for one that
 /// is still starting.
 ///
@@ -750,12 +761,7 @@ async fn running_daemon_status(pid: u32) -> Option<serde_json::Value> {
         if let Some(st) = crate::ctl::try_cap_status().await {
             return Some(st);
         }
-        let starting = std::fs::metadata(crate::pidfile())
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < DAEMON_START_GRACE);
-        if !starting || daemon_alive() != Some(pid) {
+        if !pidfile_is_young() || daemon_alive() != Some(pid) {
             return None;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

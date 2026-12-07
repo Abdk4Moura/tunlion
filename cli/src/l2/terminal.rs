@@ -1199,7 +1199,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                     }
                     None => format!(
                         "if this device should have a shell there: {}",
-                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::shell_remedy_command(peer))
+                        crate::refusal::paint_command(&crate::refusal::shell_remedy_command(peer))
                     ),
                 };
                 // A capacity refusal is not a missing grant: its reason already
@@ -1265,6 +1265,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                         // A refused open queues nothing: asking is the person's
                         // choice. Name the command that asks, and the one that
                         // answers an ask on the other side.
+                        let facts = crate::refusal::peer_facts(peer);
                         crate::ui::problem(
                             &format!("tunlion shell: '{peer}' refused the shell"),
                             &reason,
@@ -1276,10 +1277,10 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                         &format!("tunlion shell {} --request", crate::refusal::word(peer))
                                     )
                                 ),
-                                if crate::refusal::peer_in_my_mesh(peer) {
+                                if facts.in_mesh {
                                     format!(
-                                        "or its owner grants it outright, with owner proof: {}",
-                                        crate::ui::paint(crate::ui::Tone::Brand, &crate::refusal::owner_grant_shell_on(peer))
+                                        "or its owner grants it outright: {}",
+                                        crate::refusal::paint_command(&crate::refusal::owner_grant_shell_text(peer, &facts))
                                     )
                                 } else {
                                     format!(

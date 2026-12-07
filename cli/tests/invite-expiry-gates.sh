@@ -403,8 +403,9 @@ fi
 say "X10: both device lists say the access expired, with no capability badge"
 "${O_ENV[@]}" "$BIN" devices >"$WORK/X10-owner.out" 2>&1
 "${G_ENV[@]}" "$BIN" devices >"$WORK/X10-guest.out" 2>&1
-GROW=$(grep -E "^\s+\S+ $GUEST\b" "$WORK/X10-owner.out" | head -1)
-AROW=$(grep -E "^\s+\S+ alpha\b" "$WORK/X10-guest.out" | head -1)
+# Rows are `doctor`'s shape (name first, no glyph column).
+GROW=$(grep -E "^\s+$GUEST\b" "$WORK/X10-owner.out" | head -1)
+AROW=$(grep -E "^\s+alpha\b" "$WORK/X10-guest.out" | head -1)
 echo "## owner row: $GROW"; echo "## guest row: $AROW"
 if [ -n "$GROW" ] && echo "$GROW" | grep -q "expired" && ! echo "$GROW" | grep -q "OWNER-EQUIVALENT" \
    && ! echo "$GROW" | grep -q "lapsed" \
