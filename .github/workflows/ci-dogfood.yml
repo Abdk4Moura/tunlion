@@ -155,15 +155,22 @@ jobs:
           else
             "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive 2>&1 | tee "$RUNNER_TEMP/up.out"
           fi
-          # Who this box is, for the pool: the device ID `up` printed when it
-          # redeemed the key. The pool takes the one device redeemed into `ci`
-          # with this ID, never a device by its (self-chosen) name.
-          id=$(sed -n 's/.*joining with auth key [0-9a-f]* as \([0-9a-f]\{16,64\}\).*/\1/p' "$RUNNER_TEMP/up.out" | head -n1)
-          if [ -z "$id" ]; then
-            echo "::error::up did not report the device it joined as"
+          # Who this box is, for the pool: the first 20 hex of this device's
+          # key, read from `status --json` (main's `up` no longer prints it,
+          # #1058) and never printed to this log. The pool takes the one device
+          # redeemed into `ci` whose key starts with it, never a device by its
+          # (self-chosen) name.
+          id=""
+          for _ in $(seq 1 30); do
+            id=$("$TUNLION_BIN" status --json 2>/dev/null | jq -r '.device.key // empty' || true)
+            [[ "$id" =~ ^[0-9a-f]{64}$ ]] && break
+            sleep 2
+          done
+          if ! [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::status --json did not name this device's key"
             exit 7
           fi
-          printf '%s\n' "$id" > "$RUNNER_TEMP/lease-identity/device-id"
+          printf '%s\n' "${id:0:20}" > "$RUNNER_TEMP/lease-identity/device-id"
           if (( WORKER_MINUTES > 0 )); then
             # A lease that joins but never serves must fail HERE, not sleep for
             # two hours. status --json exits 0 only while the daemon answers;
