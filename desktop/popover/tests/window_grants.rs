@@ -137,7 +137,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     fake.arm("queued", true);
     let ui = sam_page();
     btn(&ui, "End sam's access now").invoke_accessible_default_action();
-    until("the queued line", || ui.get_status_text().starts_with("Waiting for owner approval"));
+    until("the queued line", || ui.get_status_text().starts_with("Waiting for your primary device to confirm"));
     assert_eq!(ui.get_toast().as_str(), "", "a queued revoke offered Undo");
 
     // Refused: the CLI's whole message, no toast.
@@ -159,7 +159,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     fake.arm("queued", true);
     let ui = sam_page();
     btn(&ui, "Extend 1 hour").invoke_accessible_default_action();
-    until("the queued line", || ui.get_status_text().starts_with("Waiting for owner approval"));
+    until("the queued line", || ui.get_status_text().starts_with("Waiting for your primary device to confirm"));
     assert_eq!(argv(&fake.dir).len(), 1, "the old grant is kept while the new one waits");
 
     // Without access grants in the CLI (main before #1002) the buttons wait.
