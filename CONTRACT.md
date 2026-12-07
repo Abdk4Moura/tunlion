@@ -1430,14 +1430,30 @@ device's local settings or switches.
   and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose
   "only what I expose", the default on owner devices; key-joined devices reach
-  only what grants name. The stateful per-peer inbound filter enforces this: a
+  only what grants name. **A socket bound exactly to this device's overlay
+  address, in the same address family, protocol and port, publishes that port
+  to owner-enrolled members of the same mesh.** A wildcard bind (`0.0.0.0`,
+  `::`) and a loopback bind (`127.0.0.0/8`, `::1`) never publish: sshd and
+  other daemons bind wildcard, and a service reached only through loopback is
+  reached only when it is shared. Each new connection gets a FRESH lookup of
+  the listening sockets; a cached snapshot is never the authority. The only
+  residual is the window between that lookup and the kernel delivering the
+  connection, and only members already allowed to connect can use it. Where a
+  platform cannot enumerate listening sockets reliably, nothing is
+  auto-published there, `expose` is still required, and the CLI says so in
+  prose; `expose` itself binds the overlay in both families where the kernel
+  overlay is in use. A port published by `expose` follows expose's own
+  audience (every member unless `--peer` names devices). The stateful per-peer
+  inbound filter enforces this: a
   foreign source passes only as the return of a flow we opened through that
   peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface
-  addresses (enumerated live, both families) get the engine's port decision;
+  addresses (enumerated live, both families) get the engine's port decision,
+  or the overlay-bind decision above for an exact overlay address;
   other overlay addresses are dropped; anything else needs a route grant held
   by one of our devices, and nothing is routed to our own addresses, the
   overlay (v4, v6), loopback, link-local, multicast or broadcast; strict
-  parsing; drops counted.
+  parsing; drops counted (model: FILTER, mutants `wildcard-counts`,
+  `stale-listener-admits`).
 - A9 **Fail closed for outsiders.** A mesh device that has not heard from its
   mesh (a verified object or gossip exchange from a current member enrolled
   with owner proof) within the

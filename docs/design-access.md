@@ -90,12 +90,18 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    - **Yes if any rule allows it, unless that device switched it off.**
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
-   your mesh it works like a home LAN: anything listening on `tunlion0` is
-   reachable by a device you **enrolled with owner proof**. That covers
-   listeners on the device's overlay address or on all interfaces, **never
-   localhost**: a service bound only to `127.0.0.1` or `::1` is reached only
-   when it is explicitly shared (a published service and a grant naming it),
-   and that includes a `forward` to a loopback target. A port the device
+   your mesh it works like a home LAN: a service **bound exactly to the
+   device's overlay address** (same family, protocol and port) is reachable by
+   a device you **enrolled with owner proof**. Binding to `0.0.0.0`, `::` or
+   a loopback address publishes nothing: sshd and the like bind wildcard, and
+   a service bound only to `127.0.0.1` or `::1` is reached only when it is
+   explicitly shared (a published service and a grant naming it), and that
+   includes a `forward` to a loopback target. Each new connection is decided by
+   a **fresh lookup** of the listening sockets, never a cache; the only
+   residual is the window between the lookup and the kernel delivering the
+   connection, and only members already allowed to connect can use it. Where a
+   platform cannot enumerate listening sockets reliably, nothing is
+   auto-published there and `expose` is still required. A port the device
    relays from its overlay address to such a service (`tl expose`) is the same
    question: `expose <port> --peer a,b` publishes the port and grants exactly
    the devices it names (every member when it names none), and `unexpose`
@@ -106,8 +112,8 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    the never switch shuts out of shell, gets nothing. A key-joined device
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
    device can switch to "only what I explicitly expose", and **owner devices
-   default to it** (so even ssh to an owner device over the mesh needs
-   `tl share 22`).
+   default to it**, which still leaves their exact overlay-address binds
+   published.
    - **Enforcement point: the per-peer inbound filter**, part of the access
      engine, stateful. For a packet arriving from peer P:
      - a source that is not P's overlay address (v4 or v6) passes only as the
@@ -117,7 +123,8 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
        works through exit nodes;
      - a packet to any of our own interface addresses (enumerated live, both
        families: overlay, loopback, Docker bridges, LAN, public) is decided by
-       the engine for that port;
+       the engine for that port, or allowed by the overlay-bind rule above when
+       the address is exactly one of our overlay addresses;
      - a packet to another overlay address is dropped;
      - a packet to anything else passes only if P is one of our devices and
        holds a route grant on us whose prefix contains it. Nothing is ever
