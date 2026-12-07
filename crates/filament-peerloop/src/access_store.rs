@@ -1112,6 +1112,9 @@ pub fn history_view(links: &[chain::Link], held: Option<Head>) -> HistoryView {
 pub enum HistoryAudit {
     Unchanged,
     Advanced(Head),
+    /// The history we hold has a gap, so nothing is recorded, nothing advances
+    /// and nothing is accused until the missing entries arrive.
+    Incomplete { seq: u64 },
     Tampered { seq: u64, kind: &'static str },
 }
 
@@ -1170,16 +1173,30 @@ pub fn audit_peer_history_at(
                 ChainCheck::Rewritten { seq } => {
                     return HistoryAudit::Tampered { seq, kind: "rewritten" };
                 }
+                ChainCheck::Incomplete { seq } => return HistoryAudit::Incomplete { seq },
             }
         } else {
             let empty = Head { len: 0, hash: CHAIN_ZERO };
-            if let ChainCheck::Rewritten { seq } = chain::check(&empty, &links) {
-                return HistoryAudit::Tampered { seq, kind: "rewritten" };
+            match chain::check(&empty, &links) {
+                ChainCheck::Rewritten { seq } => {
+                    return HistoryAudit::Tampered { seq, kind: "rewritten" };
+                }
+                ChainCheck::Incomplete { seq } => return HistoryAudit::Incomplete { seq },
+                _ => {}
             }
         }
     } else {
         for i in 1..links.len() {
-            if links[i].seq != links[i - 1].seq + 1 || links[i].prev != links[i - 1].hash {
+            if links[i].seq != links[i - 1].seq + 1 {
+                // A repeat or a step backwards contradicts what we hold; a step
+                // ahead is a gap, which is not evidence of anything.
+                return if links[i].seq <= links[i - 1].seq {
+                    HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" }
+                } else {
+                    HistoryAudit::Incomplete { seq: links[i - 1].seq + 1 }
+                };
+            }
+            if links[i].prev != links[i - 1].hash {
                 return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
             }
         }
@@ -2969,6 +2986,9 @@ impl PersistentAccessStore {
                     .insert(pid, StoredHead::from_head(head, now));
                 true
             }
+            // A gap is not a finding: record nothing, keep the held head as it
+            // is, and raise no alert. The missing entries re-arrive.
+            HistoryAudit::Incomplete { .. } => false,
             HistoryAudit::Tampered { seq, kind } => {
                 let after_time = self
                     .local_state
@@ -4658,6 +4678,59 @@ mod tests {
         b.insert_signed(&forked).unwrap();
         let fork_audit = b.audit_and_record_peer_history(&a_dev, None, 230).unwrap();
         assert!(matches!(fork_audit, HistoryAudit::Tampered { kind: "rewritten", .. }));
+    }
+
+    /// A peer's history arriving out of order must not be accused: entries
+    /// still in flight leave a gap, and a gap is not a rewrite (the field bug
+    /// that raised a false tamper alert for a whole fleet's primary device).
+    #[test]
+    fn a_gap_in_a_peers_history_is_recorded_as_incomplete_and_raises_no_alert() {
+        let dir_a = TempDir::new("gap-a");
+        let dir_b = TempDir::new("gap-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "denied", |m| a_kp.sign(m).as_ref().to_vec())
+                .unwrap();
+        }
+        let links = a.store().history(&a_dev);
+        let head = chain::head(&links).unwrap();
+        assert_eq!(head.len, 4);
+
+        // B holds 0..3 but is missing seq 2.
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for (_, s) in a.store().iter() {
+            if let Object::History { seq, .. } = &s.object {
+                if *seq == 2 {
+                    continue;
+                }
+            }
+            b.insert_signed(s).unwrap();
+        }
+        let gap = b.audit_and_record_peer_history(&a_dev, Some(head), 200).unwrap();
+        assert_eq!(gap, HistoryAudit::Incomplete { seq: 2 }, "a gap is not an accusation");
+        assert!(
+            b.local_state().tamper_alerts.is_empty(),
+            "a partial delivery must not raise a tamper alert"
+        );
+        assert!(
+            !b.local_state().held_heads.contains_key(&device_id(&a_dev)),
+            "the held head must not advance past a gap"
+        );
+
+        // The missing entry arrives: the chain extends and the head advances.
+        for (_, s) in a.store().iter() {
+            if let Object::History { seq, .. } = &s.object {
+                if *seq == 2 {
+                    b.insert_signed(s).unwrap();
+                }
+            }
+        }
+        let advanced = b.audit_and_record_peer_history(&a_dev, Some(head), 210).unwrap();
+        assert_eq!(advanced, HistoryAudit::Advanced(head));
+        assert!(b.local_state().tamper_alerts.is_empty());
     }
 
     #[test]
