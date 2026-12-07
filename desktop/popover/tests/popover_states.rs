@@ -75,6 +75,32 @@ fn the_popover_draws_the_mockups_states() {
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
     assert!(no_end.borrow().is_empty() && accept.borrow().is_empty(), "Return pressed Yes, no end");
 
+    // The keyboard picks a length too: the chevron takes Return, the list
+    // opens with the keyboard on the current length, Down steps, Return
+    // chooses, and Escape closes it without choosing.
+    let ui = state("B/person", false);
+    let picks: Rc<RefCell<Vec<(i32, i32)>>> = Rc::default();
+    let pk = picks.clone();
+    ui.on_pick(move |id, k| pk.borrow_mut().push((id, k)));
+    let key = |ui: &pop::Popover, k: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+    };
+    let chev = button(&ui, "Change how long jane gets shell, now 1 hour");
+    chev.mock_single_click(PointerEventButton::Left);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "a click opens the lengths");
+    key(&ui, Key::Escape);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "Escape closed the lengths");
+    assert!(picks.borrow().is_empty(), "Escape chose a length");
+    // The chevron keeps the keyboard: Return opens the list again.
+    key(&ui, Key::Return);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "Return on the chevron opens the lengths");
+    key(&ui, Key::DownArrow);
+    key(&ui, Key::DownArrow);
+    key(&ui, Key::Return);
+    assert_eq!(picks.borrow().last().map(|p| p.1), Some(2), "Down, Down, Return picks the third length: {:?}", picks.borrow());
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "choosing closed the lengths");
+
     // The noend render: the second step, in place.
     let ui = state("B/noend", false);
     assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");

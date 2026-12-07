@@ -79,6 +79,14 @@ component SplitAccept inherits HorizontalLayout {
         }
     }
     if root.has-lengths: Rectangle {
+        // When the lengths close (a choice, Escape), the keyboard comes
+        // back to the chevron, not nowhere.
+        property <bool> open: root.choosing;
+        changed open => {
+            if (!self.open) {
+                cfs.focus();
+            }
+        }
         width: 28px;
         height: Control.height;
         border-radius: Radius.control;
@@ -385,9 +393,13 @@ export component AskCard inherits Rectangle {
             }
         }
         if root.choosing && root.live: SelectList {
+            take-focus: true;
             choices: root.ask.lengths;
             picked: root.ask.picked;
             spoken: "Lengths";
+            dismissed => {
+                root.choosing = false;
+            }
             chosen(i) => {
                 root.pick(i);
                 root.choosing = false;

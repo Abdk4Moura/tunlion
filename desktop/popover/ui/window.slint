@@ -598,6 +598,9 @@ component SettingItem inherits Rectangle {
                 choices: root.setting.choices;
                 picked: root.enum-pick;
                 spoken: root.setting.key;
+                dismissed => {
+                    root.choosing = false;
+                }
                 chosen(i) => {
                     root.choosing = false;
                     root.stepped = -1;
@@ -641,6 +644,9 @@ component SettingItem inherits Rectangle {
                     width: 100px;
                     choices: [{ value: "soft", label: "Soft" }, { value: "hard", label: "Hard" }];
                     picked: root.strength-pick;
+                    dismissed => {
+                        root.choosing-strength = false;
+                    }
                     chosen(i) => {
                         root.strength-pick = i;
                         root.choosing-strength = false;
@@ -742,6 +748,9 @@ component SettingItem inherits Rectangle {
                     choices: root.devices;
                     picked: root.add-device;
                     spoken: "Devices";
+                    dismissed => {
+                        root.choosing-device = false;
+                    }
                     chosen(i) => {
                         root.add-device = i;
                         root.choosing-device = false;
@@ -751,6 +760,9 @@ component SettingItem inherits Rectangle {
                     width: 120px;
                     choices: root.add-choices;
                     picked: root.add-pick;
+                    dismissed => {
+                        root.choosing-add = false;
+                    }
                     chosen(i) => {
                         root.add-pick = i;
                         root.choosing-add = false;
@@ -2144,6 +2156,9 @@ export component AppWindow inherits Window {
                                             choices: root.auto-accept-choices;
                                             picked: root.auto-accept;
                                             spoken: "Accept files without asking";
+                                            dismissed => {
+                                                root.choosing-auto = false;
+                                            }
                                             chosen(i) => {
                                                 root.choosing-auto = false;
                                                 root.set-value("auto-accept", root.auto-accept-choices[i].value, "", "");
@@ -2218,6 +2233,9 @@ export component AppWindow inherits Window {
                                             choices: root.relay-choices;
                                             picked: root.set-relay;
                                             spoken: "Connection";
+                                            dismissed => {
+                                                root.choosing-relay = false;
+                                            }
                                             chosen(i) => {
                                                 root.choosing-relay = false;
                                                 root.set-value("relay", root.relay-choices[i].value, "", "");
@@ -2248,6 +2266,9 @@ export component AppWindow inherits Window {
                                             choices: root.terminal-choices;
                                             picked: root.term-picked;
                                             spoken: "Open a shell in";
+                                            dismissed => {
+                                                root.choosing-terminal = false;
+                                            }
                                             chosen(i) => {
                                                 root.choosing-terminal = false;
                                                 root.set-terminal(root.terminal-choices[i].value);
@@ -2849,6 +2870,9 @@ export component AppWindow inherits Window {
                                 width: 250px;
                                 choices: root.sheet-devs;
                                 picked: root.sheet-dev;
+                                dismissed => {
+                                    root.choosing-dev = false;
+                                }
                                 chosen(i) => {
                                     root.sheet-dev = i;
                                     root.choosing-dev = false;
@@ -2885,6 +2909,9 @@ export component AppWindow inherits Window {
                                 width: 110px;
                                 choices: root.sheet-lens;
                                 picked: root.sheet-len;
+                                dismissed => {
+                                    root.choosing-len = false;
+                                }
                                 chosen(i) => {
                                     root.sheet-len = i;
                                     root.choosing-len = false;

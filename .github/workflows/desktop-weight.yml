@@ -289,8 +289,9 @@ jobs:
         shell: bash
         run: xvfb-run -a -s "-screen 0 1920x1080x24" bash desktop/scripts/popover-e2e.sh ${{ steps.lay.outputs.popover }} ${{ steps.lay.outputs.tray }}
       # What a screen reader gets (UI Automation, read by NVDA and
-      # Narrator): the asks as list items, the length as a combobox with its
-      # value, and buttons that say whose ask they answer.
+      # Narrator): each ask as a list item saying who asks, for what, where,
+      # when and how long; the shell warning; and buttons that say whose ask
+      # they answer, the length an Accept grants, and the length now picked.
       - name: Popover screen-reader tree (Windows UI Automation)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -310,11 +311,16 @@ jobs:
           $tree | Set-Content uia-popover.txt
           $tree
           $want = @(
-            "ListItem 'jane asks for shell on bench, asked 1m ago, from the notification'",
-            "ComboBox 'How long jane gets shell' value=1 hour",
+            "ListItem 'jane asks to open a shell on this PC, asked 1m ago, from the notification'",
+            "Text 'A shell lets jane do anything you can on this PC.'",
             "Button 'Decline jane's ask for shell'",
-            "Button 'Accept jane for 1 hour'",
-            "ComboBox 'How long phone gets files' value=3 days",
+            "Button 'Accept jane for shell for 1 hour'",
+            "Button 'Change how long jane gets shell, now 1 hour'",
+            "ListItem 'phone asks to send files on this PC, asked 4m ago, wants 3 days'",
+            "Button 'Accept phone for files for 3 days'",
+            "Button 'Change how long phone gets files, now 3 days'",
+            "ListItem 'web asks to open folders on this PC, asked 9m ago, wants no end'",
+            "Button 'Accept web for folders for 1 hour'",
             "Button 'Details for jane's ask, in the window'"
           )
           $missing = $want | Where-Object { -not ($tree | Select-String -SimpleMatch $_) }
