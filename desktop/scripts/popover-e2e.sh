@@ -14,7 +14,7 @@
 #   reports it as a notification.
 # - Only the popover the tray started can ask it to grant: a request file
 #   dropped in the state dir is never acted on.
-# - Details asks the tray for the window's asks screen and closes;
+# - Details asks the tray for the window on that ask and closes;
 #   Escape and focus loss close it.
 #
 #   desktop/scripts/popover-e2e.sh path/to/tunlion-popover path/to/tunlion-tray
@@ -185,14 +185,15 @@ want '^requests approve 3 --allow shell --for 1h$' "the answer still lands after
 want 'popover answer 3: reported by notification' "and its outcome is shown as a notification" "$traylog"
 fixture
 
-# Details: the tray is asked for the asks screen, and the popover closes.
+# Details: the tray is asked for the window on that ask (its deep link,
+# ask=ID), and the popover closes.
 start
 rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
 kill -STOP "$tray_pid"  # so the request file stays to be read here
 sleep 0.2
 click $ROW2_DETAILS   # row 2: Details
 gone "Details closes the popover"
-if [ "$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)" = "window asks" ]; then echo "ok: Details asks the tray for the asks screen"; else echo "FAIL: open-view.request is '$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)'"; fails=$((fails + 1)); fi
+if [ "$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)" = "window ask=4" ]; then echo "ok: Details asks the tray for the window on that ask"; else echo "FAIL: open-view.request is '$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)'"; fails=$((fails + 1)); fi
 rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
 kill -CONT "$tray_pid"
 
