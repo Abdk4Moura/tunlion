@@ -24,7 +24,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(feature = "renders")]
 use tunlion_desktop_common::answer;
+#[cfg(feature = "renders")]
 use tunlion_desktop_common::api_types::RequestsReport;
 use tunlion_popover as pop;
 
@@ -37,20 +39,29 @@ fn main() {
     }
     // Every state a render can show, one a line: `A/pop live` or `A/jane
     // preview` (its command has not landed).
-    if args.states {
-        for (st, p) in pop::window::STATES {
-            println!("{st} {}", if *p { "preview" } else { "live" });
-        }
-        return;
-    }
-    if let Some(out) = args.get("--png") {
-        std::process::exit(match if args.window { window_png(&out, &args) } else { png(&out, &args) } {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("{e}");
-                1
+    #[cfg(feature = "renders")]
+    {
+        if args.states {
+            for (st, p) in pop::window::STATES {
+                println!("{st} {}", if *p { "preview" } else { "live" });
             }
-        });
+            return;
+        }
+        if let Some(out) = args.get("--png") {
+            std::process::exit(match if args.window { window_png(&out, &args) } else { png(&out, &args) } {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            });
+        }
+    }
+    // Release builds carry no renders (the `renders` feature).
+    #[cfg(not(feature = "renders"))]
+    if args.states || args.get("--png").is_some() {
+        eprintln!("tunlion-popover: renders are not in this build (the `renders` feature)");
+        std::process::exit(2);
     }
     if args.window {
         if let Err(e) = pop::init_backend(false) {
@@ -104,6 +115,7 @@ fn main() {
     }
 }
 
+#[cfg(feature = "renders")]
 /// A headless render of fixture asks to a PNG, with no window and no display.
 fn png(out: &str, args: &pop::Args) -> Result<(), String> {
     let window = pop::headless::install();
@@ -137,6 +149,7 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "renders")]
 /// A headless render of the app window from fixtures/window.json, in one
 /// of the mockup's states.
 fn window_png(out: &str, args: &pop::Args) -> Result<(), String> {
@@ -155,6 +168,7 @@ fn window_png(out: &str, args: &pop::Args) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "renders")]
 const FIXTURE: &str = r#"{"api_version":1,"asks":[
  {"ago":"1m ago","capability":"shell","id":3,"peer":"jane"},
  {"ago":"4m ago","capability":"transfer","id":4,"peer":"phone","wants":"3d"},

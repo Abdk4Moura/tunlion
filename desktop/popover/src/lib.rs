@@ -13,6 +13,7 @@
 //! Its look comes from desktop/ui-slint (tokens and components), which the
 //! app's native window (`window`, `--window`) shares.
 
+#[cfg(feature = "renders")]
 pub mod headless;
 pub mod model;
 pub mod window;
@@ -1012,6 +1013,7 @@ pub fn ask_tray(what: &str) {
     let _ = common::write_atomic(&common::state_file(common::OPEN_VIEW_REQUEST), what.as_bytes());
 }
 
+#[cfg(feature = "renders")]
 /// Fixture data for headless renders: a RequestsReport, `me`, the clicked
 /// ask and a confirmation line.
 pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, now: Option<u64>, ui: &Popover) {
@@ -1026,6 +1028,7 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
     }
 }
 
+#[cfg(feature = "renders")]
 /// The popover beside the window in one of the mockup's B states, from the
 /// window's fixture (fixtures/window.json). `preview` allows the states
 /// whose commands have not landed (a file offer, Receive now).

@@ -1912,10 +1912,12 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     ui.run()
 }
 
+#[cfg(feature = "renders")]
 /// The sample data a headless render shows (fixtures/window.json): the
 /// CLI's `--json` for each verb, with the mockup's sample devices.
 pub const FIXTURE: &str = include_str!("../fixtures/window.json");
 
+#[cfg(feature = "renders")]
 /// The states a render can show: the mockup's (window-mock/index.html),
 /// as `SCREEN/STATE`. `true`: it needs `--preview` (its command has not
 /// landed; the fixture's `preview` block draws it).
@@ -1964,6 +1966,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/rcode", true),
 ];
 
+#[cfg(feature = "renders")]
 /// Fill `ui` from the fixture, as a live window would from the CLI, in the
 /// mockup's `state` (`A/pop`). `preview` allows the states whose commands
 /// have not landed. Times are the fixture's.
@@ -2276,6 +2279,7 @@ mod tests {
         assert!(s.plan_answer(SIGNED_KEYS, false, false, 10_000).is_some(), "Decline needs no second step");
     }
 
+    #[cfg(feature = "renders")]
     #[test]
     fn every_state_has_a_render_and_the_previews_say_so() {
         let v: Value = serde_json::from_str(FIXTURE).unwrap();

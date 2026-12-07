@@ -13,6 +13,8 @@
 //! - every button says what it does to a screen reader.
 //!
 //! One test in its own process: the testing platform is installed once.
+#[cfg(not(feature = "renders"))]
+compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::ComponentHandle;

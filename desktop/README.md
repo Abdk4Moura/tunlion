@@ -223,6 +223,9 @@ desktop-window-design.md with the owner's settled answers.
   `popover/fixtures/window.json`; `--window --states` lists them. States
   whose command has not landed (send-as-request, Touch ID, codes made in
   the window) need `--preview`, and their files say so.
+  Renders are the `renders` cargo feature (the headless renderer, the
+  fixtures, `--png` and `--states`); release builds leave it out, and
+  the tests and CI build with it.
 
 ### Open tunlion in the browser
 
@@ -448,9 +451,9 @@ The popover on its own, for development:
 ```sh
 cd desktop
 cargo run -p tunlion-popover -- --ask 3 --at 900,40              # a live popover on this machine's asks
-cargo run -p tunlion-popover -- --png out.png --theme dark       # a headless render of fixture asks
+cargo run -p tunlion-popover --features renders -- --png out.png --theme dark   # a headless render of fixture asks
 cargo run -p tunlion-popover -- --window                         # the app window, on this machine's tunlion
-cargo run -p tunlion-popover -- --window --png out.png --state B/notif   # a headless render
+cargo run -p tunlion-popover --features renders -- --window --png out.png --state B/notif   # a headless render
 python3 scripts/popover_bench.py --direct target/release/tunlion-popover --idle-tray target/release/tunlion-tray --label dev
 ```
 

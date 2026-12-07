@@ -56,7 +56,7 @@ jobs:
         run: python3 desktop/scripts/check-deps.py
       - name: Unit tests (common, tray model and icon, popover rules and placement)
         working-directory: desktop
-        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray -p tunlion-popover
+        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray -p tunlion-popover --features tunlion-popover/renders
       # Headless renders of the popover (no display), light and dark, from a
       # fixture: checked here, uploaded for review.
       - name: Popover renders, light and dark
@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           mkdir -p ../popover-renders
           bin=target/debug/tunlion-popover
-          cargo build --locked -p tunlion-popover
+          cargo build --locked -p tunlion-popover --features renders
           $bin --png ../popover-renders/light.png --theme light
           $bin --png ../popover-renders/dark.png --theme dark
           $bin --png ../popover-renders/applied-dark.png --theme dark --status ok

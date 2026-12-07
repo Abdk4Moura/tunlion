@@ -36,8 +36,14 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # gives focus events, the monitor list, native handles and the macOS
 # activation policy; Slint may change that module in any minor release.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility", "software-renderer-path", "unstable-winit-030"] }
-# Headless renders to PNG (--png), for review and CI.
-png = "0.18"
+# Headless renders to PNG (--png), for review and CI only: the `renders`
+# feature, which release builds leave out.
+png = { version = "0.18", optional = true }
+
+[features]
+# The review and CI harness: `--png`, `--states`, the mockup fixtures and the
+# headless renderer. Not in release builds; the tests need it.
+renders = ["dep:png"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
