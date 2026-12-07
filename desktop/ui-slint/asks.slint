@@ -216,32 +216,58 @@ export component AskCard inherits Rectangle {
             }
         }
         // The note and the warning stay once the ask is answered, so the
-        // row keeps its height and nothing below moves under the pointer.
-        if root.ask.note != "": Text {
+        // row keeps its height and nothing below moves under the pointer;
+        // answered, they are muted and silent, not read again beside the
+        // outcome.
+        if root.ask.note != "" && root.ask.done == "": Text {
             text: root.ask.note;
-            accessible-role: root.ask.done == "" ? AccessibleRole.text : AccessibleRole.none;
             font-size: TypeSize.small;
             color: Theme.sub;
             wrap: word-wrap;
         }
-        // Once answered, the warning is muted and silent: it keeps its
-        // place but is not read again beside the outcome.
-        if root.ask.warn != "" && !root.no-end-step: HorizontalLayout {
+        if root.ask.note != "" && root.ask.done != "": Text {
+            text: root.ask.note;
+            accessible-role: none;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+        }
+        if root.ask.warn != "" && !root.no-end-step && root.ask.done == "": HorizontalLayout {
             spacing: Space.s4 + 2px;
-            accessible-role: root.ask.done == "" ? AccessibleRole.text : AccessibleRole.none;
-            accessible-label: root.ask.done == "" ? root.ask.warn : "";
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.warn;
             VerticalLayout {
                 alignment: center;
                 Icon {
                     size: 13px;
                     commands: Icons.warn;
-                    tone: root.ask.done == "" ? Theme.warn : Theme.sub;
+                    tone: Theme.warn;
                 }
             }
             Text {
                 text: root.ask.warn;
                 font-size: TypeSize.small;
-                color: root.ask.done == "" ? Theme.warn : Theme.sub;
+                color: Theme.warn;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+        if root.ask.warn != "" && !root.no-end-step && root.ask.done != "": HorizontalLayout {
+            spacing: Space.s4 + 2px;
+            accessible-role: none;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: 13px;
+                    commands: Icons.warn;
+                    tone: Theme.sub;
+                }
+            }
+            Text {
+                text: root.ask.warn;
+                font-size: TypeSize.small;
+                color: Theme.sub;
                 horizontal-stretch: 1;
                 wrap: word-wrap;
                 accessible-role: none;
