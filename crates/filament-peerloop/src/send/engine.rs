@@ -299,6 +299,20 @@ fn may_carry(use_code: bool, direct: bool, lan: bool, proven: bool) -> bool {
     use_code || direct || lan || proven
 }
 
+/// Is `offered` the peer's proof of the pairing secret over THIS link? The MAC
+/// covers the prover's uid and both DTLS fingerprints, so a proof made for
+/// another link, or by a session that does not hold the secret, does not match.
+fn peer_proof_ok(
+    secret: &str,
+    peer_uid: &str,
+    my_uid: &str,
+    my_fp: &str,
+    their_fp: &str,
+    offered: &str,
+) -> bool {
+    offered == proof_for(secret, peer_uid, peer_uid, my_uid, my_fp, their_fp)
+}
+
 async fn offer_unfinished(
     outgoing: &Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
     t: &Arc<dyn Transport>,
@@ -1219,8 +1233,8 @@ async fn drive_over(
                     }
                     let peer_uid = l.uid.clone().unwrap_or_default();
                     let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await else { continue };
-                    let want = proof_for(&secret, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp);
-                    if v["mac"].as_str() != Some(want.as_str()) {
+                    let Some(offered) = v["mac"].as_str() else { continue };
+                    if !peer_proof_ok(&secret, &peer_uid, &conn.my_uid, &my_fp, &their_fp, offered) {
                         continue;
                     }
                     peer_proven.insert(pid.clone());
@@ -1561,5 +1575,37 @@ mod carrier_gate_tests {
         assert!(may_carry(false, true, false, false), "a direct link is born verified");
         assert!(may_carry(false, false, true, false), "a LAN link is authenticated by its reservation");
         assert!(may_carry(true, false, false, false), "a code ceremony authenticates the session");
+    }
+}
+
+#[cfg(test)]
+mod incident_sequence_tests {
+    use super::{peer_proof_ok, proof_for};
+
+    /// The 2026-12-07 sequence: a signalling session carries the device's
+    /// channel hash, so the sending side believes it is the device. It must not
+    /// become the target, and a proof it invents must not pass; only the real
+    /// device's proof, made over this link's fingerprints, may.
+    #[test]
+    fn a_session_that_carries_the_channel_but_not_the_secret_cannot_activate() {
+        let (secret, my_uid, peer_uid) = ("device-pair-secret", "uid-me", "uid-them");
+        let (my_fp, their_fp) = ("FP-AAAA", "FP-BBBB");
+
+        // The real device's proof, over this link.
+        let real = proof_for(secret, peer_uid, peer_uid, my_uid, my_fp, their_fp);
+        assert!(peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &real));
+
+        // An impostor that does not hold the secret cannot produce it.
+        let forged = proof_for("some-other-secret", peer_uid, peer_uid, my_uid, my_fp, their_fp);
+        assert!(!peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &forged));
+
+        // A proof replayed from another link (different fingerprints) fails, so
+        // a recording of the real device's proof is useless here.
+        let elsewhere = proof_for(secret, peer_uid, peer_uid, my_uid, "FP-CCCC", "FP-DDDD");
+        assert!(!peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &elsewhere));
+
+        // A proof made for a different pairing (different prover uid) fails too.
+        let other_uid = proof_for(secret, "uid-someone-else", "uid-someone-else", my_uid, my_fp, their_fp);
+        assert!(!peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &other_uid));
     }
 }
