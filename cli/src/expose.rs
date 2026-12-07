@@ -594,6 +594,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reports_bound_families_and_partial_errors() {
+        let both = Families { ipv4: true, ipv6: true, errors: vec![] };
+        assert_eq!(family_text(Some(&both)), "bound on IPv4 and IPv6");
+        let partial = Families { ipv4: false, ipv6: true, errors: vec!["IPv4: address in use".into()] };
+        assert_eq!(family_text(Some(&partial)), "bound on IPv6 only: IPv4: address in use");
+        assert_eq!(family_text(None), "bound; address families unknown");
+    }
+
+    #[test]
     fn target_resolution() {
         assert_eq!(resolve_target(8080, &None), "127.0.0.1:8080");
         assert_eq!(resolve_target(8080, &Some("9090".into())), "127.0.0.1:9090");
