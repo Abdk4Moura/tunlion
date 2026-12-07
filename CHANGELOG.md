@@ -16,8 +16,12 @@ release build failed and nothing was published under it.
 - `tunlion dashboard` is gone. The desktop app's native window is this
   device's control panel, tunlion.autumated.com is the browser client, and a
   headless machine is managed from the owner's window or the CLI.
-  `tunlion add --via code --json` now prints the pairing code as one event
-  line, `{"event":"code","code":"..."}`, ahead of the result.
+  `tunlion add --for device|person --via code --json` runs with no
+  terminal (a program shows the code): it prints the code as one event
+  line, `{"event":"code","code":"..."}`, then a result line whose
+  `outcome` says what the pairing became (`member`, `paired`, `browser`,
+  `unconfirmed`). When its stdin is a pipe and the pipe closes, the code is
+  withdrawn. Temporary access (`add --allow`) keeps its terminal.
 
 - tunlion no longer touches the system ssh setup on any device. It never
   writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`

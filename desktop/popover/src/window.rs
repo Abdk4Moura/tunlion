@@ -114,11 +114,14 @@ pub struct State {
 }
 
 /// Make a code's running `tunlion add --via code --json`. It ends on Cancel
-/// code (SIGTERM on Unix, the kill on Windows), when the window closes, and
-/// with this process (common::spawn_tied).
+/// code (SIGTERM on Unix, the kill on Windows) and when the window closes.
+/// It also ends when this process does, however it ends: the CLI withdraws
+/// the code when its stdin pipe, held here, closes (every OS), and
+/// common::spawn_tied adds the Linux death signal and the Windows job.
 struct CodeJob {
     child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _stdin: Option<std::process::ChildStdin>,
 }
 
 impl CodeJob {
@@ -1085,17 +1088,24 @@ fn spawn_first(cmds: &[(String, Vec<String>)]) -> bool {
     })
 }
 
-/// Open a sheet with its field set (Make a code's name, the code, the new
-/// name).
+/// Open a sheet with its field set (the code, the new name).
 fn open_sheet(c: &Ctx, sheet: &str, entry: &str) {
     if let Some(ui) = c.ui.upgrade() {
         ui.set_menu_open(false);
         ui.set_entry(entry.into());
-        if sheet == "make" {
-            ui.set_make_name("".into());
-        }
         ui.set_sheet(sheet.into());
     }
+}
+
+/// Open Make a code, for `kind` (0 a device of mine, 1 a person), with an
+/// empty name and `note` above the form ("" for none).
+fn open_make(c: &Ctx, kind: i32, note: &str) {
+    if let Some(ui) = c.ui.upgrade() {
+        ui.set_make_kind(kind);
+        ui.set_make_name("".into());
+        ui.set_make_note(note.into());
+    }
+    open_sheet(c, "make", "");
 }
 
 /// Make a code: run `tunlion add --via code --json` and show the code from
@@ -1115,7 +1125,7 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
     };
     let a: Vec<&str> = argv.iter().map(String::as_str).collect();
     let mut cmd = common::cli_command(&a);
-    cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     let mut child = match common::spawn_tied(cmd) {
         Ok(ch) => ch,
         Err(e) => return done(2, format!("No code was made: could not start tunlion ({e}).")),
@@ -1125,7 +1135,8 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
         let _ = child.wait();
         return done(2, "No code was made: no output from tunlion.".into());
     };
-    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default() };
+    let stdin = child.stdin.take();
+    let job = CodeJob { child: std::sync::Arc::new(std::sync::Mutex::new(Some(child))), cancelled: Default::default(), _stdin: stdin };
     let (slot, cancelled) = (job.child.clone(), job.cancelled.clone());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1140,8 +1151,25 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                 wm::CodeLine::Other => {}
             }
         }
-        let child = slot.lock().unwrap().take();
-        let exit = child.and_then(|mut ch| ch.wait().ok()).and_then(|s| s.code());
+        // Its output ended; wait for it to exit without taking it from the
+        // slot, so Cancel code can still end a command that closed its
+        // output first.
+        let exit = loop {
+            let mut g = slot.lock().unwrap();
+            match g.as_mut().map(|ch| ch.try_wait()) {
+                Some(Ok(Some(st))) => {
+                    g.take();
+                    break st.code();
+                }
+                Some(Ok(None)) => {}
+                _ => {
+                    g.take();
+                    break None;
+                }
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(50));
+        };
         let _ = tx.send(CodeMsg::End { exit, result, cancelled: cancelled.load(std::sync::atomic::Ordering::SeqCst) });
     });
     c.st.borrow_mut().code = Some(job);
@@ -1154,6 +1182,8 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
     let shown = std::cell::Cell::new(false);
     t.start(slint::TimerMode::Repeated, Duration::from_millis(50), move || {
         let Some(ui) = c2.ui.upgrade() else {
+            // The window is gone: its code goes with it.
+            drop(c2.st.borrow_mut().code.take());
             k.stop();
             return;
         };
@@ -1167,7 +1197,7 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                 Ok(CodeMsg::End { exit, result, cancelled }) => {
                     k.stop();
                     drop(c2.st.borrow_mut().code.take());
-                    let (tone, line) = wm::code_end(exit, result.as_ref(), cancelled, shown.get(), kind, &ui.get_make_name());
+                    let (tone, line) = wm::code_end(exit, result.as_ref(), cancelled, shown.get(), &ui.get_make_name());
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet_code("".into());
@@ -1703,7 +1733,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_connect_device(move || open_sheet(&c, "make", ""));
+        ui.on_connect_device(move || open_make(&c, 0, ""));
     }
     {
         let c = c.clone();
@@ -1780,9 +1810,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        // Let someone in's codes (temporary access) have no `--json` code
-        // line yet; Show code opens Make a code, which has.
-        let f = move || open_sheet(&c, "make", "");
+        // Let someone in's codes (temporary access) are not made from the
+        // window yet (`add --allow` keeps its terminal). Show code opens Make
+        // a code for a person, never one of your devices, and says that the
+        // access and length picked are not applied.
+        let f = move || open_make(&c, 1, "A code from Let someone in pairs them with this device. What they can do and for how long are not applied yet.");
         let f2 = f.clone();
         ui.on_show_code(f);
         ui.on_long_code(f2);
@@ -2003,7 +2035,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
     if link.as_deref().map(str::trim) == Some("code") {
-        open_sheet(&c, "make", "");
+        open_make(&c, 0, "");
     }
     // Polling: every 5 s while focused, every 30 s when not, none while
     // minimized; the pulse stops when unfocused.
@@ -2402,7 +2434,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 "making" => ui.set_sheet("making".into()),
                 "mcode" => ui.set_sheet("mcode".into()),
                 _ => {
-                    let (tone, line) = if key == "mdone" { wm::code_end(Some(0), None, false, true, 0, "phone") } else { wm::code_end(None, None, true, true, 0, "phone") };
+                    let member = serde_json::json!({"ok": true, "verb": "add", "outcome": "member"});
+                    let (tone, line) = if key == "mdone" { wm::code_end(Some(0), Some(&member), false, true, "phone") } else { wm::code_end(None, None, true, true, "phone") };
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet("mdone".into());

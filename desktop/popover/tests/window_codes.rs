@@ -1,0 +1,216 @@
+//! Make a code, I have a code and Rename run their CLI verbs through a fake
+//! `tunlion` that answers each way the CLI can:
+//! - `add --via code --json` prints the code event, then a result line
+//!   naming the outcome (member, paired, browser, unconfirmed), or an error,
+//!   or a second code (a re-mint), or waits on its stdin;
+//! - `join` and `devices rename` record their argv.
+//! The window must show the code it was given, say only what the result line
+//! says, end the command on Cancel code (no process left) and when the window
+//! goes, open Let someone in's code for a person only, and refuse what is not
+//! a pairing code before running anything.
+//!
+//! One test in its own process: the testing platform is installed once.
+#![cfg(unix)]
+
+use slint::ComponentHandle;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use tunlion_popover as pop;
+
+const FAKE: &str = r#"#!/bin/sh
+d="$FAKE_DIR"
+echo "$*" >> "$d/argv.log"
+case "$1" in
+  add)
+    echo $$ > "$d/add.pid"
+    case "$(cat "$d/mode")" in
+      error) echo '{"ok":false,"error":{"code":"other","exit":1,"message":"no owner key here"}}'; exit 1 ;;
+      remint) echo '{"event":"code","code":"first-word-111"}'; sleep 0.3; echo '{"event":"code","code":"second-word-222"}'; exec cat > /dev/null ;;
+      wait) echo '{"event":"code","code":"brave-otter-1234"}'; exec cat > /dev/null ;;
+      silent) echo '{"event":"code","code":"brave-otter-1234"}'; sleep 0.2; exit 0 ;;
+      *) echo '{"event":"code","code":"brave-otter-1234"}'; sleep 0.2; echo "{\"ok\":true,\"verb\":\"add\",\"name\":\"phone\",\"outcome\":\"$(cat "$d/mode")\"}"; exit 0 ;;
+    esac ;;
+  join) echo '{"ok":true}' ;;
+  devices)
+    if [ "$2" = rename ]; then echo '{"ok":true}'; else cat "$d/devices.json"; fi ;;
+  requests) cat "$d/requests.json" ;;
+  status) cat "$d/status.json" ;;
+  *) exit 2 ;;
+esac
+"#;
+
+/// Let timers and the worker threads run until `f` holds.
+fn until(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..600 {
+        if f() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+struct Fake {
+    dir: PathBuf,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let dir = std::env::temp_dir().join(format!("tl-window-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v: serde_json::Value = serde_json::from_str(pop::window::FIXTURE).unwrap();
+        for (f, k) in [("devices.json", "devices"), ("requests.json", "requests"), ("status.json", "status")] {
+            std::fs::write(dir.join(f), v[k].to_string()).unwrap();
+        }
+        let exe = dir.join("tunlion");
+        std::fs::write(&exe, FAKE).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // SAFETY: set before any thread of this test reads the environment.
+        unsafe {
+            std::env::set_var("TUNLION_DESKTOP_CLI", &exe);
+            std::env::set_var("FAKE_DIR", &dir);
+            std::env::set_var("TUNLION_DESKTOP_STATE", dir.join("state"));
+        }
+        Fake { dir }
+    }
+
+    fn arm(&self, mode: &str) {
+        std::fs::write(self.dir.join("mode"), mode).unwrap();
+        let _ = std::fs::remove_file(self.dir.join("argv.log"));
+        let _ = std::fs::remove_file(self.dir.join("add.pid"));
+    }
+
+    fn argv(&self) -> Vec<String> {
+        argv(&self.dir)
+    }
+
+    fn pid(&self) -> String {
+        std::fs::read_to_string(self.dir.join("add.pid")).unwrap_or_default().trim().to_string()
+    }
+}
+
+fn argv(d: &Path) -> Vec<String> {
+    let all = std::fs::read_to_string(d.join("argv.log")).unwrap_or_default();
+    all.lines().filter(|l| l.starts_with("add ") || l.starts_with("join ") || l.starts_with("devices rename")).map(str::to_string).collect()
+}
+
+fn window(state: &str) -> pop::AppWindow {
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, state, false).unwrap();
+    ui.show().unwrap();
+    ui
+}
+
+/// Make a code for `kind` and `name` with the fake in `mode`; returns the
+/// window once it ended.
+fn made(fake: &Fake, mode: &str, kind: i32) -> pop::AppWindow {
+    fake.arm(mode);
+    let ui = window("A/this");
+    ui.invoke_connect_device();
+    assert_eq!(ui.get_sheet().as_str(), "make");
+    ui.invoke_make_code(kind, "phone".into());
+    until("the result", || ui.get_sheet() == "mdone");
+    ui
+}
+
+#[test]
+fn codes_join_and_rename_say_only_what_the_cli_said() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fake = Fake::new();
+
+    // The window asks for a device of mine by default, through --json, and
+    // shows the CLI's code; the result line decides what it says.
+    let ui = made(&fake, "member", 0);
+    assert_eq!(fake.argv(), ["add --for device --name phone --via code --json"]);
+    assert_eq!(ui.get_make_tone(), 1);
+    assert_eq!(ui.get_make_line().as_str(), "They used the code. phone is one of your devices now.");
+
+    let ui = made(&fake, "browser", 0);
+    assert!(ui.get_make_line().contains("can't be one of your devices"), "{}", ui.get_make_line());
+    assert!(!ui.get_make_line().contains("is one of your devices now"));
+
+    let ui = made(&fake, "unconfirmed", 0);
+    assert_eq!(ui.get_make_tone(), 2, "an unconfirmed certificate is not done");
+
+    let ui = made(&fake, "paired", 1);
+    assert_eq!(fake.argv(), ["add --for person --name phone --via code --json"]);
+    assert!(ui.get_make_line().contains("phone is paired with this device"), "{}", ui.get_make_line());
+
+    // Exit 0 with no result line claims nothing.
+    let ui = made(&fake, "silent", 0);
+    assert!(!ui.get_make_line().contains("one of your devices"), "{}", ui.get_make_line());
+
+    // An error before any code: said, nothing shown as a code.
+    let ui = made(&fake, "error", 0);
+    assert_eq!(ui.get_make_line().as_str(), "No code was made: no owner key here");
+
+    // The code on screen is the CLI's, and a re-mint replaces it.
+    fake.arm("remint");
+    let ui = window("A/this");
+    ui.invoke_make_code(0, "phone".into());
+    until("the second code", || ui.get_sheet_code() == "second-word-222");
+    assert_eq!(ui.get_sheet().as_str(), "mcode");
+
+    // Cancel code ends the command: no process left, and the sheet says so.
+    let pid = fake.pid();
+    assert!(alive(&pid), "the fake add is not running");
+    ui.invoke_cancel_code();
+    until("the cancel", || ui.get_sheet() == "mdone");
+    assert_eq!(ui.get_make_line().as_str(), "Code cancelled. Nobody can use it now.");
+    assert!(!alive(&pid), "Cancel code left `tunlion add` running");
+
+    // The window going ends a code being shown.
+    fake.arm("wait");
+    let ui = window("A/this");
+    ui.invoke_make_code(0, "phone".into());
+    until("the code", || ui.get_sheet() == "mcode");
+    let pid = fake.pid();
+    assert!(alive(&pid));
+    ui.hide().unwrap();
+    drop(ui);
+    // The window's state goes with its last handle (the callbacks hold it).
+    until("the add to end", || !alive(&pid));
+
+    // Let someone in > Show code: a person, never one of my devices, and
+    // the note that its access and length are not applied.
+    let ui = window("C/sheet");
+    ui.invoke_connect_device();
+    ui.set_make_kind(0);
+    ui.invoke_show_code();
+    assert_eq!(ui.get_sheet().as_str(), "make");
+    assert_eq!(ui.get_make_kind(), 1, "Let someone in opened a code for a device of mine");
+    assert!(ui.get_make_note().contains("not applied"), "{}", ui.get_make_note());
+    ui.invoke_long_code();
+    assert_eq!(ui.get_make_kind(), 1);
+    // Connect another device is the plain form again.
+    ui.invoke_connect_device();
+    assert_eq!((ui.get_make_kind(), ui.get_make_note().as_str()), (0, ""));
+
+    // I have a code: only a pairing code runs, after `--`.
+    fake.arm("member");
+    let ui = window("A/this");
+    ui.invoke_have_code();
+    assert_eq!(ui.get_sheet().as_str(), "join");
+    ui.invoke_join_code("laptop.invite".into());
+    ui.invoke_join_code("tljoin1-abc-123".into());
+    assert!(fake.argv().is_empty(), "a path or a mesh code ran: {:?}", fake.argv());
+    ui.invoke_join_code("Brave-Otter-1234".into());
+    until("the join", || ui.get_status() == 1);
+    assert_eq!(fake.argv(), ["join -y --json -- brave-otter-1234"]);
+
+    // Rename runs `devices rename -- OLD NEW` and shows the new name.
+    fake.arm("member");
+    let ui = window("A/pop");
+    let old = ui.get_sel().to_string();
+    ui.invoke_menu_item("Rename…".into());
+    assert_eq!((ui.get_sheet().as_str(), ui.get_entry().as_str()), ("rename", old.as_str()));
+    ui.invoke_rename_device("studio-mini".into());
+    until("the rename", || ui.get_status() == 1);
+    assert_eq!(fake.argv(), [format!("devices rename -- {old} studio-mini")]);
+}

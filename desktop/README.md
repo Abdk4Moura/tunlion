@@ -189,11 +189,17 @@ desktop-window-design.md with the owner's settled answers.
   and Show code runs `tunlion add --for device|person --name NAME --via
   code --json`. The CLI mints the words; its first line,
   `{"event":"code","code":"..."}`, is drawn large, with Copy code and Copy
-  link, while the window waits for the result line. Cancel code, Escape or
-  closing the window ends the command (SIGTERM on Unix, the kill on
-  Windows) and says "Code cancelled". Let someone in's Show code opens it
-  too, until temporary-access codes print their code line.
-- **I have a code** runs `tunlion join CODE -y --json`.
+  link, while the window waits for the result line, whose `outcome`
+  (member, paired, browser, unconfirmed) is all the window says about
+  what the pairing became. Cancel code, Escape or closing the window ends
+  the command (SIGTERM on Unix, the kill on Windows) and says "Code
+  cancelled". However the window ends, even killed, the code goes with
+  it: the window holds the command's stdin as a pipe, and the CLI
+  withdraws the code when that pipe closes. Let someone in's Show code
+  opens it for a person only, and says that the access and length picked
+  are not applied (temporary-access codes are not made from the window).
+- **I have a code** runs `tunlion join -y --json -- CODE`, for a pairing
+  code only (not a file path or a `tljoin1-` mesh code).
 - **Fleet** is read-only: owner keys, what waits for your OK, join keys.
 - **Requests** use the popover's ask card: a sentence ("studio asks to
   open folders"), Decline, then Accept, whose button names the length.
@@ -469,8 +475,9 @@ signing.
 - **Requests this device sent** have no store, as noted above.
 - **Lost or stolen, and Remove** (`tunlion freeze`, `tunlion remove`) need
   owner proof the window cannot give yet. They are hidden from the device
-  menu until the one-touch freeze card lands (Touch ID, #1037, and the
-  requests work). Until then, run them in a terminal.
+  menu as an interim gap, and are a **launch item**: they come back at
+  launch as one-touch actions on the device's card, once Touch ID (#1037)
+  and the requests work land. Until then, run them in a terminal.
 - **Make a code, cancelled:** ending `tunlion add` with SIGTERM does not
   release the code's nameplate on the server, which holds it until its
   timeout.
@@ -479,36 +486,44 @@ signing.
 
 ## Weight
 
-Measured in CI at 055ffb2da on GitHub runners (ubuntu-22.04, windows-latest,
-macos-latest arm64), in MB.
-- **Private memory**, which the gates judge: PSS on Linux, USS on Windows,
-  and the physical footprint from `vmmap` on macOS.
-- **RSS** is shown too, but it counts every shared page once per process.
-- Each row is the app plus its webview plus the dashboard child. The daemon
-  is reported apart.
+**Now: the native popover and window.** Measured in CI on GitHub runners
+(ubuntu-22.04, windows-latest, macos-latest arm64) for #919 with the
+dashboard retired (#1055, b56c2b1da), against main (b6b1aeb89, when the
+popover and window were still the webview). Private memory in MB: PSS on
+Linux, USS on Windows, the `vmmap` physical footprint on macOS. Each row is
+the app's processes; the daemon is reported apart.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Idle (tray only) | 2.4 (main 2.3) | 2.1 (2.3) | 9.7 (9.7) |
+| Popover open | 15.2 (main, webview: 189.4) | 7.8 (128.5) | 26.7 (59.2) |
+| Window open | 17.1 (main, webview: 197.0) | 12.4 (143.4) | 35.6 (73.2) |
+| Send open (the one webview left) | 174.6 | 130.1 | 80.4 |
+| Closed again | 2.4 | 2.2 | 9.6 |
+| Installed MB | 50.5 (main 46.5) | 50.5 (47.2) | 37.6 (34.7) |
+| Installer MB | deb/rpm 23.1 (21.83), AppImage 95.78 (94.75) | 14.69 (13.93) | 18.38 (17.33) |
+| tunlion-popover binary MB | 15.44 (11.36) | 10.85 (7.58) | 10.05 (7.06) |
+
+- The window and the popover are about a tenth of the webview they
+  replaced on Linux and Windows, and about half on macOS.
+- The sizes grew with the native window in tunlion-popover, and are over
+  `weight-budget.json`'s size limits; that budget is the owner's to set.
+- Linux ran under Xvfb with no GPU. macOS RSS counts the shared AppKit and
+  dyld cache in every process, so private memory is the number to read.
+
+**History: the retired webview** (CI at 055ffb2da, MB). Each row was the
+app plus its webview plus the dashboard child; none of these states exist
+now.
 
 | | Linux RSS | Linux PSS | Windows RSS | Windows USS | macOS RSS | macOS footprint |
 |---|---|---|---|---|---|---|
 | Idle (tray only) | 3.9 | 2.1 | 11.1 | 2.2 | 65.5 | 10.3 |
-| Popover open | 356 | 195 | 325 | 131 | 276 | 65.3 |
+| Webview popover open | 356 | 195 | 325 | 131 | 276 | 65.3 |
 | Dashboard window open | 375 | 201 | 387 | 141 | 296 | 79.3 |
 | Browser mode open | 15.9 | 8.2 | 26.1 | 4.2 | 73.7 | 13.8 |
 | Electron, same dashboard page | 541 | 241 | 308 | 90 | 359 | 116 |
 | Electron, hello-world | 496 | 215 | 263 | 80 | 318 | 90 |
 | Daemon (apart) | 22.1 | 19.8 | 23.8 | 12.4 | 20.7 | 5.8 |
-
-What the table says:
-- **Idle and browser mode,** the defaults, are a few MB of private memory on
-  every OS.
-- **With the app's own window open:**
-  - On Linux and macOS the app is below Electron showing the same page.
-  - On Windows it is above it: WebView2 runs seven processes to Electron's
-    four.
-  - Hence the default: the dashboard opens in your browser.
-- **Notes on the measurement:**
-  - Linux ran under Xvfb with no GPU.
-  - macOS RSS counts the shared AppKit and dyld cache in every process,
-    which is why its idle RSS is 65 MB while its footprint is 10 MB.
 
 **WebView2 arguments (measured, none kept).** Can extra WebView2 browser
 arguments bring the Windows window close to Electron's same-page 90 MB?
@@ -526,9 +541,7 @@ dashboard window and the popover:
   screenshots.
 - **Best result:** `--in-process-gpu` saves about 1.7 MB and one process.
   That still leaves it about 44 MB above same-page Electron.
-- **Verdict: keep none.**
-  - The Windows ratchet stays where it is.
-  - The Windows default stays browser mode, which adds about 4 MB.
+- **Verdict: keep none.** (Moot now: the window is native.)
 
 **The Slint popover** (private memory, MB; the popover process alone, with
 three asks; the tray beside it idles unchanged):
@@ -543,7 +556,7 @@ three asks; the tray beside it idles unchanged):
 
 CI measures it on every PR (`open_popover`, in the job summary).
 
-**Sizes:**
+**Sizes then** (055ffb2da; today's are in the table at the top):
 - Installers: deb and rpm 14.8 MB, AppImage 88 MB, Windows NSIS 9.9 MB,
   macOS dmg 12.2 MB.
 - Installed: 32.7 MB on Linux, 36.7 MB on Windows, 25.7 MB on macOS.

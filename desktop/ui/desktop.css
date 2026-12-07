@@ -1,5 +1,5 @@
-/* The small windows (Send a file, Make a code). Tokens follow the tray body
-   (frontend/src/tray/Tray.jsx): system fonts, no CDN. */
+/* The Send window. Tokens follow desktop/ui-slint/tokens.slint and the
+   browser client's theme: system fonts, no CDN. */
 :root {
   --bg: #ffffff; --ink: #1d1c1a; --sub: #5d5a53; --rule: #dedad0; --soft: #efede6;
   --acc: #d55c13; --ok: #137738; --bad: #af3b43; --inv: #ffffff;

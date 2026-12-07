@@ -591,6 +591,7 @@ impl Core {
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         if self.window.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
             self.window = None;
+            clear_code_busy();
         }
         self.first_run_popover();
         // The native window's requests: start tunlion, and Start at login.
@@ -739,6 +740,7 @@ impl Core {
         if let Some(mut w) = self.window.take() {
             let _ = w.kill();
             let _ = w.wait();
+            clear_code_busy();
         }
         let mut c = std::process::Command::new(exe);
         common::no_window(&mut c);
@@ -887,11 +889,12 @@ impl Core {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&req);
-        // The native window ends its own children (a code being made) when
-        // it ends.
+        // A code the native window was making ends with it: the CLI
+        // withdraws the code when the window's pipe to it closes.
         if let Some(mut w) = self.window.take() {
             let _ = w.kill();
             let _ = w.wait();
+            clear_code_busy();
         }
     }
 
@@ -1079,6 +1082,16 @@ struct Popover {
 
 /// How long the menu shows the last answer's outcome.
 const SAID_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// The icon pulses while the window shows a code (`busy` says `code`). A
+/// window the tray has reaped shows nothing, so the pulse stops with it,
+/// however the window ended.
+fn clear_code_busy() {
+    let p = common::state_file(common::BUSY);
+    if std::fs::read(&p).is_ok_and(|b| b == b"code") {
+        let _ = std::fs::remove_file(p);
+    }
+}
 
 /// Is an answer from a popover this tray started? `launch` is the number
 /// its stdout reader was given (0: none, as for a file or another

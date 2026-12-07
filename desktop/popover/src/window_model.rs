@@ -1040,31 +1040,55 @@ pub fn failure(said: &str) -> String {
 }
 
 /// How Make a code ended, as (tone, line): 1 done, 2 not done, 3
-/// cancelled. `shown`: the code was on screen. Pure.
-pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, shown: bool, kind: i32, name: &str) -> (i32, String) {
+/// cancelled. `shown`: the code was on screen. The result line's `outcome`
+/// (`member`, `paired`, `browser`, `unconfirmed`) says what the pairing
+/// became; nothing is claimed that it does not say. Pure.
+pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, shown: bool, name: &str) -> (i32, String) {
     if cancelled {
         return (3, "Code cancelled. Nobody can use it now.".into());
     }
     if exit == Some(0) {
-        return (1, if kind == 1 { format!("They used the code. You and {name} are paired.") } else { format!("They used the code. {name} is one of your devices now.") });
+        let outcome = result.and_then(|r| r["outcome"].as_str());
+        return match outcome {
+            Some("member") => (1, format!("They used the code. {name} is one of your devices now.")),
+            Some("paired") => (1, format!("They used the code. {name} is paired with this device.")),
+            Some("browser") => (1, format!("A browser used the code. {name} is paired with this device, but a browser can't be one of your devices.")),
+            Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If tunlion devices on {name} doesn't list your devices, make a code again.")),
+            _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
+        };
     }
     let why = result.and_then(|r| r.pointer("/error/message")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| "tunlion stopped without saying why.".into());
     (2, if shown { format!("The code ended: {why}") } else { format!("No code was made: {why}") })
 }
 
-/// I have a code: `tunlion join CODE -y --json`. None for anything that is
-/// not one plain word. Pure.
+/// Is `code` a spoken pairing code: words, dashes, then the trailing number
+/// group (the nameplate, as the CLI's split_code reads it)? Not a file path
+/// (an invitation, whose summary `--json` would skip) and not a `tljoin1-`
+/// mesh code. Pure.
+pub fn pairing_code_shape(code: &str) -> bool {
+    let parts: Vec<&str> = code.split('-').collect();
+    let Some((last, words)) = parts.split_last() else { return false };
+    code.len() <= 64
+        && !code.starts_with("tljoin")
+        && !words.is_empty()
+        && (1..=8).contains(&last.len())
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// I have a code: `tunlion join -y --json -- CODE`. None for anything that
+/// is not a pairing code. Pure.
 pub fn join_args(code: &str) -> Option<Vec<String>> {
-    let code = code.trim();
-    (!code.is_empty() && code.len() <= 256 && !code.starts_with('-') && !code.chars().any(|c| c.is_whitespace() || c.is_control()))
-        .then(|| ["join", code, "-y", "--json"].map(String::from).to_vec())
+    let code = code.trim().to_ascii_lowercase();
+    pairing_code_shape(&code).then(|| ["join", "-y", "--json", "--", &code].map(String::from).to_vec())
 }
 
 /// Rename: `tunlion devices rename OLD NEW`, this device's own name for
 /// another. None when the new name is not plain or is the same. Pure.
 pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
     let new = new.trim();
-    (plain_name(new) && new != old && !old.is_empty()).then(|| ["devices", "rename", old, new].map(String::from).to_vec())
+    // `--`: a peer may have announced a name that looks like a flag.
+    (plain_name(new) && new != old && !old.is_empty()).then(|| ["devices", "rename", "--", old, new].map(String::from).to_vec())
 }
 
 #[cfg(test)]
@@ -1392,21 +1416,28 @@ mod tests {
 
     #[test]
     fn a_code_ends_in_one_true_line() {
-        assert_eq!(code_end(None, None, true, true, 0, "phone").0, 3, "a cancel is said as a cancel, whatever the exit");
-        assert_eq!(code_end(Some(0), None, false, true, 0, "phone"), (1, "They used the code. phone is one of your devices now.".into()));
-        assert!(code_end(Some(0), None, false, true, 1, "dana").1.contains("You and dana are paired"));
+        let out = |o: &str| json!({"ok": true, "verb": "add", "outcome": o});
+        assert_eq!(code_end(None, None, true, true, "phone").0, 3, "a cancel is said as a cancel, whatever the exit");
+        assert_eq!(code_end(Some(0), Some(&out("member")), false, true, "phone"), (1, "They used the code. phone is one of your devices now.".into()));
+        assert!(code_end(Some(0), Some(&out("paired")), false, true, "dana").1.contains("dana is paired with this device"));
+        let browser = code_end(Some(0), Some(&out("browser")), false, true, "phone").1;
+        assert!(browser.contains("can't be one of your devices"), "a browser claim is never membership: {browser}");
+        assert_eq!(code_end(Some(0), Some(&out("unconfirmed")), false, true, "phone").0, 2, "an unconfirmed certificate is not done");
+        let silent = code_end(Some(0), None, false, true, "phone").1;
+        assert!(!silent.contains("one of your devices"), "exit 0 alone claims nothing: {silent}");
         let err = json!({"ok": false, "error": {"message": "the code expired"}});
-        assert_eq!(code_end(Some(1), Some(&err), false, true, 0, "p").1, "The code ended: the code expired");
-        assert!(code_end(Some(1), None, false, false, 0, "p").1.starts_with("No code was made"));
+        assert_eq!(code_end(Some(1), Some(&err), false, true, "p").1, "The code ended: the code expired");
+        assert!(code_end(Some(1), None, false, false, "p").1.starts_with("No code was made"));
     }
 
     #[test]
     fn join_and_rename_are_one_verb_each() {
-        assert_eq!(join_args(" brave-otter-1234 ").unwrap(), ["join", "brave-otter-1234", "-y", "--json"]);
-        assert_eq!(join_args("-x"), None);
-        assert_eq!(join_args("two words"), None);
-        assert_eq!(join_args(""), None);
-        assert_eq!(rename_args("studio", "studio-2").unwrap(), ["devices", "rename", "studio", "studio-2"]);
+        assert_eq!(join_args(" Brave-Otter-1234 ").unwrap(), ["join", "-y", "--json", "--", "brave-otter-1234"]);
+        for not_a_code in ["-x", "two words", "", "laptop.invite", "/tmp/a-1", "./x-1", "tljoin1-abc-123", "brave-otter", "1234", "brave--1"] {
+            assert_eq!(join_args(not_a_code), None, "{not_a_code:?}");
+        }
+        assert_eq!(rename_args("studio", "studio-2").unwrap(), ["devices", "rename", "--", "studio", "studio-2"]);
+        assert_eq!(rename_args("--help", "laptop").unwrap()[3], "--help", "a flag-like old name stays a name");
         assert_eq!(rename_args("studio", "studio"), None);
         assert_eq!(rename_args("studio", "--x"), None);
         assert_eq!(failure("noise\n{\"ok\":false,\"error\":{\"message\":\"no such code\"}}"), "no such code");

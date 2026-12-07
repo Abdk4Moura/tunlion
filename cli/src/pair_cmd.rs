@@ -78,6 +78,31 @@ fn malformed_entry_banner(arg: &str) {
 /// not silently re-filed.
 pub(crate) static FOR_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by `add --for KIND --via code --json`: a program shows the code (the
+/// desktop app's Make a code), so no terminal is needed, the code is one
+/// event line, and the result line names the outcome. That program holds
+/// this command's stdin as a pipe: when it closes (the program ended, by any
+/// means), the code is withdrawn.
+pub(crate) static FOR_PROGRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static STDIN_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STDIN_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The `--json` result word for how a code pairing ended, for the program
+/// that showed the code: `member` (one of this owner's devices), `paired`,
+/// `browser` (a browser claimed it: paired, never a member) or `unconfirmed`
+/// (certified, but the device did not confirm it). None for an outcome that
+/// is an error. Pure.
+pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_here: bool) -> Option<&'static str> {
+    match o {
+        EnrolOutcome::Fine if owner_asked_own || certified_here => Some("member"),
+        EnrolOutcome::Fine | EnrolOutcome::DeviceNoAnswer => Some("paired"),
+        EnrolOutcome::OwnerBrowserNotFleet => Some("browser"),
+        EnrolOutcome::OwnerUnconfirmed => Some("unconfirmed"),
+        EnrolOutcome::OwnerNotEnrolled { .. } | EnrolOutcome::DeviceGrantRefused(_) => None,
+    }
+}
+
 /// Whether the "filed as EXTERNAL" notice applies: only when this side asked
 /// for one of its own devices and the peer turned out to hold a different
 /// identity. Pure.
@@ -1081,9 +1106,11 @@ async fn pair_with_purpose(
             );
         }
     }
-    // Under --json a program is there to read the code (its event line) and
-    // show it to the person, so it is not refused for want of a terminal.
-    if code.is_none() && word.is_none() && !interactive_allowed() && !crate::exit_codes::json_mode() {
+    // `add --for KIND --via code --json`: a program is there to read the code
+    // (its event line) and show it to the person, so it is not refused for
+    // want of a terminal. Temporary access and a plain pair still are.
+    let for_program = crate::exit_codes::json_mode() && FOR_PROGRAM.load(std::sync::atomic::Ordering::Relaxed) && temporary_spec.is_none();
+    if code.is_none() && word.is_none() && !interactive_allowed() && !for_program {
         let (message, exit_code) = fleet_ui::pair_ui::err_pair_interactive();
         eprintln!("{message}");
         std::process::exit(exit_code);
@@ -1959,6 +1986,14 @@ async fn pair_with_purpose(
                             grant_refused: grant_refused.clone(),
                         });
                         let failed = report_enrolment_outcome(&outcome, &n);
+                        // The program that showed the code learns what the
+                        // pairing became, in the result line.
+                        if for_program && failed.is_none() {
+                            let owner_asked_own = internal && load_owner_key().is_some();
+                            if let Some(w) = outcome_word(&outcome, owner_asked_own, issued_cert.is_some()) {
+                                ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
+                            }
+                        }
                         if expose_x.should_linger() {
                             // We acknowledged the peer's certificate, and that
                             // acknowledgement may be lost: answer re-sent copies
@@ -2102,7 +2137,12 @@ async fn pair_with_purpose(
         } else {
             poll_interval
         };
-        let ev = match tokio::time::timeout(poll_interval, rx.recv()).await {
+        let ev = tokio::time::timeout(poll_interval, rx.recv()).await;
+        if STDIN_CLOSED.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = sio.disconnect().await;
+            bail!("the program showing the code went away (its pipe closed), so the code was withdrawn");
+        }
+        let ev = match ev {
             Ok(Some(ev)) => ev,
             Ok(None) => bail!("signaling closed"),
             Err(_) => continue,
@@ -2140,6 +2180,18 @@ async fn pair_with_purpose(
                 // `send --json` does for its code.
                 if crate::exit_codes::json_mode() {
                     ui::json_event(&code_event(&full));
+                }
+                // The program showing the code holds our stdin: its end
+                // (the window closed, crashed or was killed) withdraws the
+                // code, so no code outlives the screen that shows it.
+                if for_program && crate::platform::stdin_is_pipe() && !STDIN_WATCHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::spawn(|| {
+                        use std::io::Read;
+                        let mut sink = [0u8; 256];
+                        let mut stdin = std::io::stdin();
+                        while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
+                        STDIN_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
                 }
                 ui::clipboard(&full);
                 ui::say("");
@@ -3433,6 +3485,16 @@ mod enrol_flow_tests {
         assert!(!browser_hint(&json!({
             "type": "description", "direct": false, "client": "browser"
         })));
+    }
+
+    #[test]
+    fn the_json_result_names_what_a_code_pairing_became() {
+        use super::{EnrolOutcome as O, outcome_word as w};
+        assert_eq!(w(&O::Fine, true, true), Some("member"));
+        assert_eq!(w(&O::Fine, false, false), Some("paired"), "a person, or a device here with no owner key");
+        assert_eq!(w(&O::OwnerBrowserNotFleet, true, false), Some("browser"), "a browser claim is never a member");
+        assert_eq!(w(&O::OwnerUnconfirmed, true, true), Some("unconfirmed"));
+        assert_eq!(w(&O::OwnerNotEnrolled { offer_seen: false, failed_proof: false }, true, false), None, "an error, not a result");
     }
 
     #[test]

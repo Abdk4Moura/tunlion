@@ -919,6 +919,9 @@ export component AppWindow inherits Window {
     // Make a code's who: 0 a device of mine, 1 a person.
     in-out property <int> make-kind;
     in-out property <string> make-name;
+    // A line above the form, and the form locked to a person (Show code
+    // from Let someone in); "" for the plain Make a code.
+    in property <string> make-note;
     // How the code ended: its line, and 1 done, 2 not done, 3 cancelled.
     in property <string> make-line;
     in property <int> make-tone;
@@ -2573,7 +2576,13 @@ export component AppWindow inherits Window {
                         font-weight: 650;
                         color: Theme.ink;
                     }
-                    if root.sheet == "make": VerticalLayout {
+                    if root.sheet == "make" && root.make-note != "": Text {
+                        text: root.make-note;
+                        font-size: TypeSize.small;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "make" && root.make-note == "": VerticalLayout {
                         spacing: 6px;
                         Text {
                             text: "WHO IS IT FOR";
@@ -2656,9 +2665,13 @@ export component AppWindow inherits Window {
                             y: Space.s12;
                             width: parent.width - 2 * Space.s12;
                             height: self.preferred-height;
-                            text: root.make-kind == 0
-                                ? "Whoever uses this code joins your devices as " + (root.make-name != "" ? root.make-name : "the name above") + ". The code works once."
-                                : "Whoever uses this code is paired with " + root.this-lower + " as " + (root.make-name != "" ? root.make-name : "the name above") + ". The code works once.";
+                            property <string> who: root.make-name != "" ? root.make-name : "the name above";
+                            // Only a device that holds a live owner key here
+                            // (Fleet shows) can make another one of yours.
+                            text: (root.make-kind == 0 && root.fleet-here
+                                ? "Whoever uses this code joins your devices as " + self.who + "."
+                                : "Whoever uses this code is paired with " + root.this-lower + " as " + self.who + (root.make-kind == 0 ? ". Only a device that holds your owner key can make it one of your devices." : "."))
+                                + " The code works once, and only proves someone typed it, not whose device it is.";
                             color: Theme.ink;
                             wrap: word-wrap;
                             vertical-alignment: center;
@@ -2930,7 +2943,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.sheet == "sheet" && !root.sheet-live && !body.remote: Text {
-                        text: "Codes from this window are not available yet: Show code opens the code page instead.";
+                        text: "These codes are not made from this window yet: Show code pairs them with " + root.this-lower + " as a person, without this access and length.";
                         font-size: TypeSize.small;
                         color: Theme.sub;
                         wrap: word-wrap;
@@ -3147,7 +3160,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.sheet == "mcode": Text {
-                        text: root.make-kind == 0 ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
+                        text: root.make-kind == 0 && root.fleet-here ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
                         font-size: TypeSize.small;
                         color: Theme.sub;
                     }

@@ -488,7 +488,8 @@ fn die_with_us(child: &std::process::Child) {
 /// Start `cmd` as a child that ends with this process: on Linux the death
 /// signal (SIGTERM) follows the spawning THREAD, so call it from one that
 /// lives as long as the child should; on Windows a kill-on-close Job Object
-/// ends it. Elsewhere the caller ends it (`stop`).
+/// ends it. Elsewhere the caller ends it (`stop`); Make a code also holds
+/// the child's stdin, whose close withdraws the code on every OS.
 pub fn spawn_tied(mut cmd: Command) -> std::io::Result<std::process::Child> {
     #[cfg(target_os = "linux")]
     unsafe {
