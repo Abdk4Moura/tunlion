@@ -248,7 +248,8 @@ mod tests {
         // names when they are distinct, no key fragments.
         let named = |k: &DeviceKey| if *k == a { "laptop".to_string() } else { "spare".to_string() };
         let e = resolve_device_in("abababab", &known2, |_| None, named, true).unwrap_err().to_string();
-        assert!(e.contains("matches 2 devices here: laptop, spare; name one of them"), "{e}");
+        // In key order: spare's key sorts first.
+        assert!(e.contains("matches 2 devices here: spare, laptop; name one of them"), "{e}");
         assert!(!e.contains("abababababab"), "no key fragments when the names tell them apart: {e}");
         // Two that share a name are told apart by the shortest prefix that
         // does it, and the line says why.
