@@ -135,6 +135,8 @@ pub fn available() -> Option<String> {
 mod tests {
     use super::*;
 
+    const TCP_PROTO: u8 = crate::packet::TCP;
+
     const TCP_TABLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0000 100 0 0 10 0
    1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0000 100 0 0 10 0
@@ -143,15 +145,13 @@ mod tests {
 
     #[test]
     fn a_listener_bound_to_an_exact_address_is_visible_and_a_wildcard_is_not() {
-        let rows = parse_table(TCP_TABLE, TCP, false, true).expect("parse");
+        let rows = parse_table(TCP_TABLE, TCP_PROTO, false, true).expect("parse");
         assert_eq!(
             rows,
-            vec![BoundSocket { addr: "127.0.0.1".parse().unwrap(), proto: TCP, port: 8080 }],
+            vec![BoundSocket { addr: "127.0.0.1".parse().unwrap(), proto: TCP_PROTO, port: 8080 }],
             "only the exact-address LISTEN row; the wildcard and the established row are not bound services"
         );
     }
-
-    const TCP_PROTO: u8 = crate::packet::TCP;
 
     #[test]
     fn a_malformed_row_is_an_error_not_a_partial_table() {
