@@ -1081,7 +1081,9 @@ async fn pair_with_purpose(
             );
         }
     }
-    if code.is_none() && word.is_none() && !interactive_allowed() {
+    // Under --json a program is there to read the code (its event line) and
+    // show it to the person, so it is not refused for want of a terminal.
+    if code.is_none() && word.is_none() && !interactive_allowed() && !crate::exit_codes::json_mode() {
         let (message, exit_code) = fleet_ui::pair_ui::err_pair_interactive();
         eprintln!("{message}");
         std::process::exit(exit_code);

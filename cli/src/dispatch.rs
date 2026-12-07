@@ -1488,7 +1488,9 @@ pub(crate) async fn async_main() -> Result<()> {
                 // before the ceremony so a bad value fails before a code shows.
                 let enrol_ttl = crate::pair_cmd::code_pair_ttl(expires.as_deref())?;
                 let quick = ui_caps.interactive && who_given && via_defaulted;
-                if code.is_none() && word.is_none() && !crate::interactive_allowed() {
+                // Under --json the code is one event line for a program to
+                // show (the desktop app's Make a code), so no terminal is needed.
+                if code.is_none() && word.is_none() && !crate::interactive_allowed() && !crate::exit_codes::json_mode() {
                     return Err(add_code_needs_people(named.as_deref()));
                 }
                 pair_cmd(
@@ -1512,7 +1514,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 // `pair_cmd` refuses a non-terminal with the message for a BARE
                 // `add`. If arguments were given, answer what was typed instead.
                 let args_given = via.is_some() || name.is_some() || !allow.is_empty() || expires.is_some();
-                if args_given && code.is_none() && word.is_none() && !crate::interactive_allowed() {
+                if args_given && code.is_none() && word.is_none() && !crate::interactive_allowed() && !crate::exit_codes::json_mode() {
                     return Err(add_code_needs_people(name.as_deref()));
                 }
                 pair_cmd(&server, code, name, word, relay, false, allow, pair_ttl, false, nearby).await
