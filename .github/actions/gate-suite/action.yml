@@ -110,7 +110,7 @@ runs:
         set -uo pipefail
         declare -A EXPECT=(
           [cli/tests/roster-gates.sh]=8
-          [cli/tests/shell-gates.sh]=9
+          [cli/tests/shell-gates.sh]=10
           [cli/tests/whoami-candidate-gates.sh]=8
           [cli/tests/warm-hold-idle-gates.sh]=9
           # 29: per topology learn, reach-lan, send-lan, denied; plus
