@@ -880,7 +880,7 @@ export component AppWindow inherits Window {
     in property <[Choice]> relay-choices;
     // The terminal Open a shell starts (Q4): "System default" first, then
     // the ones found here.
-    in property <int> set-terminal;
+    in property <int> term-picked;
     in property <[Choice]> terminal-choices;
     // `auto-accept` is in the CLI (send-as-request): 0 Nobody, 1 My devices,
     // 2 Chosen devices.
@@ -1487,18 +1487,19 @@ export component AppWindow inherits Window {
                                                 horizontal-stretch: 1;
                                             }
                                         }
-                                        Text {
+                                        // The switch is `tunlion never`; it shows only once a
+                                        // read says its state truthfully (no CLI read does yet).
+                                        if root.allowed-live: Text {
                                             text: "Allowed here";
                                             font-size: TypeSize.small;
                                             color: Theme.sub;
                                             vertical-alignment: center;
                                         }
-                                        VerticalLayout {
+                                        if root.allowed-live: VerticalLayout {
                                             alignment: center;
                                             Toggle {
                                                 checked: l.allowed;
-                                                enabled: root.allowed-live;
-                                                spoken: l.label + ": allowed here" + (root.allowed-live ? "" : ", not available yet");
+                                                spoken: l.label + ": allowed here";
                                                 toggled(v) => {
                                                     root.allow-here(l.cap, v);
                                                 }
@@ -1510,12 +1511,6 @@ export component AppWindow inherits Window {
                                         height: 1px;
                                         background: Theme.rule;
                                     }
-                                }
-                                if !root.allowed-live: Text {
-                                    text: "The Allowed here switches arrive with access rules on this device.";
-                                    font-size: TypeSize.small;
-                                    color: Theme.sub;
-                                    wrap: word-wrap;
                                 }
                                 HorizontalLayout {
                                     padding-top: Space.s16;
@@ -2093,10 +2088,11 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    SetRow {
+                                    // Shown once `set --json` lists auto-accept (send-as-request).
+                                    if root.auto-accept-live: SetRow {
                                         label: "Accept files without asking";
-                                        sub: !root.auto-accept-live ? "Not available yet: it arrives with send-as-request." : root.auto-accept == 0 ? "Every send asks first, even from your devices" : root.auto-accept == 1 ? "Your devices send straight in. Others still ask." : "Only the devices you chose send straight in.";
-                                        command: root.auto-accept-live ? "tl set auto-accept " + root.auto-accept-choices[root.auto-accept].value : "";
+                                        sub: root.auto-accept == 0 ? "Every send asks first, even from your devices" : root.auto-accept == 1 ? "Your devices send straight in. Others still ask." : "Only the devices you chose send straight in.";
+                                        command: "tl set auto-accept " + root.auto-accept-choices[root.auto-accept].value;
                                         copy(c) => {
                                             root.copy(c);
                                         }
@@ -2106,7 +2102,7 @@ export component AppWindow inherits Window {
                                                 width: 190px;
                                                 choices: root.auto-accept-choices;
                                                 picked: root.auto-accept;
-                                                enabled: root.auto-accept-live && root.busy-key == "";
+                                                enabled: root.busy-key == "";
                                                 spoken: "Accept files without asking";
                                                 open <=> root.choosing-auto;
                                                 pick(i) => {
@@ -2210,6 +2206,10 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
+                                    // TODO(W6): Lockdown ("Locked down: no remote access to this
+                                    // device") and shell into the primary device belong here,
+                                    // on the primary only, once W6 lands its `tunlion set` key.
+                                    // No row until then: no switch that does nothing.
                                     SetRow {
                                         label: "Connection";
                                         sub: root.set-relay == 0 ? "Direct when it can, the relay when it must" : "";
@@ -2249,13 +2249,13 @@ export component AppWindow inherits Window {
                                     }
                                     SetRow {
                                         label: "Open a shell in";
-                                        sub: root.set-terminal == 0 ? "The terminal this computer opens by default" : "";
+                                        sub: root.term-picked == 0 ? "The terminal this computer opens by default" : "";
                                         VerticalLayout {
                                             alignment: center;
                                             SelectField {
                                                 width: 190px;
                                                 choices: root.terminal-choices;
-                                                picked: root.set-terminal;
+                                                picked: root.term-picked;
                                                 spoken: "Open a shell in";
                                                 open <=> root.choosing-terminal;
                                                 pick(i) => {
@@ -2269,7 +2269,7 @@ export component AppWindow inherits Window {
                                         SelectList {
                                             width: 190px;
                                             choices: root.terminal-choices;
-                                            picked: root.set-terminal;
+                                            picked: root.term-picked;
                                             spoken: "Open a shell in";
                                             chosen(i) => {
                                                 root.choosing-terminal = false;
@@ -2686,7 +2686,10 @@ export component AppWindow inherits Window {
                     }
                     if root.sheet == "sheet": HorizontalLayout {
                         spacing: Space.s16;
-                        VerticalLayout {
+                        // Another device's code needs owner proof from this
+                        // window, which has not landed: with only this
+                        // device to pick, there is no picker.
+                        if root.sheet-devs.length > 1: VerticalLayout {
                             spacing: 6px;
                             Text {
                                 text: "ON WHICH DEVICE";

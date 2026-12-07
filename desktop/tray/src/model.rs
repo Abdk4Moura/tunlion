@@ -495,7 +495,7 @@ mod tests {
         assert!(bad.title.contains("Could not extend dvps's shell") && bad.body == "no grant to extend here", "the CLI's own words");
         assert!(crate::notice::extend_result("dvps", "shell", &Outcome::Signed).title.contains("extended by 1 hour"));
         let q = crate::notice::extend_result("dvps", "shell", &Outcome::Queued);
-        assert!(q.title.contains("waits for you") && q.body.contains("pending confirm"), "queued is never reported as done");
+        assert!(q.title.contains("waits for you") && q.body.contains("Waiting for your primary device to confirm"), "queued is never reported as done");
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }
 

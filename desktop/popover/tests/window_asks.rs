@@ -7,8 +7,8 @@
 //! - Return never presses Accept; Space does;
 //! - "No end" is two steps in place;
 //! - an ask for another device never offers a plain Accept;
-//! - the curated Settings rows: "Accept files without asking" says it is
-//!   not available yet and writes nothing; a switch writes its key;
+//! - the curated Settings rows: "Accept files without asking" is absent until
+//!   auto-accept lands; a switch writes its key;
 //! - Fleet is absent without an owner key here, not disabled;
 //! - every button says what it does to a screen reader.
 //!
@@ -108,16 +108,25 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     assert_eq!(st.borrow().answer_argv(8, true).unwrap(), ["requests", "approve", "8", "--allow", "shell", "--for", "never"]);
 
     // dvps asks for a shell on studio (a signed request, #964's shape): the
-    // owner answers it with proof, which this window cannot give yet. No
-    // plain Accept, and the button that names the proof is disabled.
+    // owner answers it with proof, which this window cannot give yet, so a
+    // live window shows no card for it at all (no button that cannot act).
+    // Only a --preview render draws it, with the proof button disabled.
+    assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "B/other", false).is_err(), "B/other renders only as a preview");
     let ui = pop::AppWindow::new().unwrap();
-    let st = pop::window::fixture(&ui, "B/other", false).unwrap();
+    pop::window::fixture(&ui, "B/notif", false).unwrap();
+    show(&ui);
+    assert!(
+        !ui_buttons(&ui).any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID"))),
+        "a live window shows another device's request"
+    );
+    let ui = pop::AppWindow::new().unwrap();
+    let st = pop::window::fixture(&ui, "B/other", true).unwrap();
     show(&ui);
     let calls = spy(&ui);
     assert!(by(&ui, "Accept dvps for shell for 1 hour", AccessibleRole::Button).is_none());
     let proof = ui_buttons(&ui)
         .find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available yet")))
-        .expect("the owner-proof button");
+        .expect("the owner-proof button, in the preview");
     assert_eq!(proof.accessible_enabled(), Some(false));
     proof.invoke_accessible_default_action();
     assert!(calls.borrow().accept.is_empty(), "a disabled button answered");
@@ -129,10 +138,7 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     pop::window::fixture(&ui, "A/settings", false).unwrap();
     show(&ui);
     let calls = spy(&ui);
-    let auto = by(&ui, "Accept files without asking", AccessibleRole::Combobox).expect("the auto-accept row");
-    assert_eq!(auto.accessible_enabled(), Some(false), "send-as-request has not landed: the row says so and does nothing");
-    auto.invoke_accessible_default_action();
-    assert!(calls.borrow().set.is_empty());
+    assert!(by(&ui, "Accept files without asking", AccessibleRole::Combobox).is_none(), "auto-accept has not landed: no row that does nothing");
     by(&ui, "Unpack received archives", AccessibleRole::Switch).unwrap().invoke_accessible_default_action();
     assert_eq!(calls.borrow().set, [("auto-extract".to_string(), "off".to_string())]);
     // Stepping the Connection select writes nothing; a choice does.
@@ -160,15 +166,14 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     // Fleet is in the sidebar: this Mac holds a live owner key.
     assert!(by(&ui, "Fleet", AccessibleRole::Tab).is_some());
 
-    // Let someone in, for another device, in a live build: asking that
-    // device for a code is not built, so its proof button is disabled and
-    // no command that does not exist is offered.
+    // Let someone in, in a live build: a code for another device needs owner
+    // proof, which has not landed, so there is no device to pick and no
+    // proof button; and no copy row for a command that does not exist.
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "C/sheet", false).unwrap();
     show(&ui);
-    ui.set_sheet_dev(1);
-    let remote = button(&ui, "Confirm with Touch ID, not available yet");
-    assert_eq!(remote.accessible_enabled(), Some(false), "a live Touch ID button that does something else");
+    assert!(by(&ui, "On which device", AccessibleRole::Combobox).is_none(), "a picker with nothing else to pick");
+    assert!(!ui_buttons(&ui).any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID"))));
     assert!(by(&ui, "tl pair --long-code --for 1h", AccessibleRole::Text).is_none(), "no copy row for a command that does not exist");
     assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "C/remote", false).is_err(), "C/remote renders only as a preview");
 

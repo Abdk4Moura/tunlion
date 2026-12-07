@@ -103,6 +103,8 @@ pub struct State {
     preview: Option<Value>,
     /// The home directory, shown as `~`.
     home: Option<String>,
+    /// A `--preview` render: the states whose commands have not landed show.
+    show_preview: bool,
 }
 
 impl State {
@@ -140,6 +142,7 @@ impl State {
             grants: None,
             grant_busy: false,
             preview: None,
+            show_preview: false,
             home: home(),
         }
     }
@@ -298,7 +301,11 @@ fn card_rows(s: &State) -> Vec<AskRow> {
             row
         })
         .collect();
-    for r in &s.signed {
+    // Another device's request needs owner proof from this window (Touch
+    // ID, Q5) and the one request model's routing. Neither has landed
+    // (#964 and the requests lane), so outside a --preview render such a
+    // card is not shown at all: no button that cannot act.
+    for r in s.signed.iter().filter(|r| r.req.here || s.show_preview) {
         out.push(signed_card(s, r));
     }
     if let Some(o) = s.preview.as_ref().and_then(|p| p.get("offer_live")) {
@@ -431,7 +438,7 @@ fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[wm::Signed], next_key: &mut 
 
 fn render_asks(ui: &AppWindow, s: &State) {
     ui.set_grants_live(s.grants.is_some());
-    let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none()).count();
+    let waiting = s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none() && (r.req.here || s.show_preview)).count();
     ui.set_waiting(waiting as i32 + i32::from(s.preview.as_ref().is_some_and(|p| p.get("offer_live").is_some())));
     sync_model(&s.asks, card_rows(s));
     let ending = s.report.as_ref().map(|r| r.ending_soon.as_slice()).unwrap_or_default();
@@ -695,7 +702,7 @@ fn render_settings(ui: &AppWindow, s: &State) {
     // Open a shell in (Q4): a render shows a fixed list, not this machine's.
     let terms = if s.preview.is_some() { wm::terminal_choices(os_key(), |t| t == "Terminal" || t == "gnome-terminal") } else { wm::terminal_choices(os_key(), terminal_here) };
     let picked = if s.preview.is_some() { String::new() } else { common::prefs().terminal.unwrap_or_default() };
-    ui.set_set_terminal(terms.iter().position(|(v, _)| *v == picked).unwrap_or(0) as i32);
+    ui.set_term_picked(terms.iter().position(|(v, _)| *v == picked).unwrap_or(0) as i32);
     ui.set_terminal_choices(list(terms.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()));
     sync(ui.get_advanced(), s.settings.iter().map(setting_row).collect(), |m| ui.set_advanced(m));
     sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.name.clone().into() }).collect(), |m| {
@@ -1899,7 +1906,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/person", false),
     ("B/noend", false),
     ("B/files", true),
-    ("B/other", false),
+    ("B/other", true),
     ("B/touch", true),
     ("B/answered", false),
     ("B/ending", false),
@@ -1928,6 +1935,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     let st = Rc::new(RefCell::new(State::new(v["me"].as_str().unwrap_or("this device").into(), now)));
     st.borrow_mut().here = "This Mac".into();
     st.borrow_mut().home = Some("/Users/you".into());
+    st.borrow_mut().show_preview = preview;
     let c = wire(ui, &st);
     ui.global::<crate::Motion>().set_still(true);
     ui.global::<crate::Words>().set_proof("Touch ID".into());
@@ -2120,7 +2128,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         .zip(["this", "dvps", "studio", "nas"])
         .map(|(l, v)| Choice { value: v.into(), label: (*l).into() })
         .collect();
-    ui.set_sheet_devs(list(devs));
+    // Only a preview offers other devices (their codes need owner proof).
+    ui.set_sheet_devs(list(if preview { devs } else { devs.into_iter().take(1).collect() }));
     ui.set_sheet_lens(list(["1 hour", "8 hours", "1 day", "1 week"].iter().map(|l| Choice { value: (*l).into(), label: (*l).into() }).collect()));
     ui.set_sheet_untils(list(["15:35", "22:35", "tomorrow 14:35", "11 Dec"].iter().map(|s| SharedString::from(*s)).collect()));
     ui.set_sheet_code(v.pointer("/preview/code").and_then(Value::as_str).unwrap_or_default().into());

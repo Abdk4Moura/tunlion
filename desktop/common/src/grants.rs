@@ -143,7 +143,7 @@ pub fn outcome(exit: Option<i32>, out: &str) -> Outcome {
 }
 
 /// The line a queued change shows: it has not happened.
-pub const QUEUED_LINE: &str = "Waiting for owner approval: run `tunlion pending confirm`. Nothing has changed yet.";
+pub const QUEUED_LINE: &str = "Waiting for your primary device to confirm. Nothing has changed yet.";
 
 #[cfg(test)]
 mod tests {

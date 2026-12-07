@@ -339,8 +339,12 @@ def main():
     # Measure the webview path first, whatever this platform's default for
     # "Open the dashboard in my browser" is.
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
+    # first_run_seen: the idle, closed and browser gates are the steady
+    # state. The first run opens the popover once (the owner's Q6) and it
+    # stays open on a display where nothing takes focus; that open popover
+    # is the open_popover gate's (popover_bench.py), not idle's.
     with open(os.path.join(env["TUNLION_DESKTOP_STATE"], "prefs.json"), "w") as f:
-        json.dump({"open_in_browser": False}, f)
+        json.dump({"open_in_browser": False, "first_run_seen": True}, f)
     tray = subprocess.Popen([bins["tunlion-tray"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(a.settle)
     tp = psutil.Process(tray.pid)
