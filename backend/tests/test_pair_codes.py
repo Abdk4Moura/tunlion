@@ -543,25 +543,46 @@ _PAKE_WORDS = _PAKE_ADJ | _PAKE_ANIMAL | {
 }
 
 
-# Fields the server fills with random identifiers (socket ids, generations).
-# They carry no part of a code, and a random id can contain a short word
-# ("ox") by chance: the leak check below looked at them and failed a few
-# percent of runs with no leak at all.
-_RANDOM_ID_FIELDS = {"sid", "creator", "gen"}
+# A random identifier the server fills in (a socket id, a generation): 8 to
+# 32 URL-safe base64 characters with at least one capital letter. Codes are
+# lowercase words and digits joined by hyphens; a string of that shape with
+# a hyphen-separated part that is a code word (any case, or two run
+# together) is not masked either. A random id can contain a short word ("ox", "gnu") by chance: the
+# leak check used to look inside them and failed a few percent of clean runs.
+# Masked by SHAPE, never by field name, so a code written into a field such
+# as `sid` is still caught.
+_RANDOM_ID = re.compile(r"^(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{8,32}$")
 
 
 def _without_random_ids(v):
-    """`v` with every random-identifier field dropped, at any depth."""
+    """`v` with every string that has a random id's shape masked, at any
+    depth and under any key."""
     if isinstance(v, dict):
-        return {k: _without_random_ids(x) for k, x in v.items() if k not in _RANDOM_ID_FIELDS}
+        return {k: _without_random_ids(x) for k, x in v.items()}
     if isinstance(v, list):
         return [_without_random_ids(x) for x in v]
+    if isinstance(v, str) and _RANDOM_ID.match(v) and not any(_code_word(part) for part in v.split("-")):
+        return "<id>"
     return v
 
 
+def _code_word(run):
+    """The code word(s) a run of letters is, in any case: one word, or two run
+    together ("braveotter"); None for anything else."""
+    run = run.lower()
+    if not run.isalpha():
+        return None
+    if run in _PAKE_WORDS:
+        return repr(run)
+    for k in range(2, len(run) - 1):
+        if run[:k] in _PAKE_WORDS and run[k:] in _PAKE_WORDS:
+            return f"{run[:k]!r}+{run[k:]!r}"
+    return None
+
+
 def _server_view(log, *event_lists):
-    """What the server saw that could carry a code: each TEL record and each
-    event, with the random identifiers dropped; any other log line as is."""
+    """What the server saw: each TEL record and each event with the random
+    ids masked; any other log line as is."""
     out = []
     for line in log.splitlines():
         if line.startswith("TEL "):
@@ -577,26 +598,36 @@ def _server_view(log, *event_lists):
 
 
 def _leaked_words(text):
-    """Every code word in `text` as a whole word (not inside a longer run of
-    letters), with what surrounds it, so a real leak prints what matched."""
+    """Every code word in `text`, in any case: as a whole word (not inside a
+    longer run of letters), or two code words run together ("braveotter").
+    Each with what surrounds it, so a real leak prints what matched."""
     hits = []
-    for w in sorted(_PAKE_WORDS):
-        for m in re.finditer(r"(?<![A-Za-z])" + re.escape(w) + r"(?![A-Za-z])", text):
-            hits.append(f"{w!r} in {text[max(0, m.start() - 30):m.end() + 30]!r}")
+
+    def show(m):
+        return text[max(0, m.start() - 30):m.end() + 30]
+
+    for m in re.finditer(r"[A-Za-z]+", text):
+        word = _code_word(m.group(0))
+        if word:
+            hits.append(f"{word} in {show(m)!r}")
     return hits
 
 
 class LeakCheck(unittest.TestCase):
-    """The leak check itself must be able to fail: a code's words in an event
-    or a TEL record are found; a random id that happens to contain one is not."""
+    """The leak check itself must be able to fail: a code's words are found in
+    an event or a TEL record, in any case, joined, or written into a field
+    such as `sid`; a random id that happens to contain a word is not."""
 
     def test_words_are_found_and_random_ids_are_not(self):
         leak = _server_view('TEL {"ev":"pair-claim","code":"brave-otter-314","sid":"x"}', [])
         self.assertTrue(any("'otter'" in h for h in _leaked_words(leak)), _leaked_words(leak))
         evs = [{"name": "pair-ok", "args": [{"note": "swift ox"}]}]
         self.assertTrue(_leaked_words(_server_view("", evs)))
+        self.assertTrue(_leaked_words(_server_view("", [{"args": [{"n": "Brave-Otter"}]}])), "any case")
+        self.assertTrue(_leaked_words(_server_view("", [{"args": [{"n": "braveotter"}]}])), "joined")
+        self.assertTrue(_leaked_words(_server_view('TEL {"ev":"join","sid":"brave-otter-5151"}', [])), "in an id field")
         quiet = _server_view('TEL {"ev":"join","sid":"8N0PHboxV3BnBAAAA","gen":"oxA_C35j8"}',
-                             [{"name": "pair-used", "args": [{"creator": "_onaLVhSoxlYlLu0AAAA"}]}])
+                             [{"name": "pair-used", "args": [{"creator": "_onaLVhSgnuYlLu0AAAA"}]}])
         self.assertEqual(_leaked_words(quiet), [])
 
 
