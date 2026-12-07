@@ -746,7 +746,7 @@ impl<'a> Engine<'a> {
                             if device == d
                                 && *at >= mine
                                 && self.owner_enrolled(signer)
-                                && self.local(d).last_heard <= *at =>
+                                && self.world.seen.get(d).copied().unwrap_or(0) <= *at =>
                         {
                             Some(*at)
                         }
