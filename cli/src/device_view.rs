@@ -366,6 +366,11 @@ pub(crate) struct RowFacts {
     pub access_ended: Option<&'static str>,
     pub uncertified: bool,
     pub cert_expires: Option<u64>,
+    /// One of the owner's own devices (FLEET). Only for one of those is a
+    /// certificate's near end worth a warning: a CI lease's certificate is
+    /// short by design (6 h by default), and the delegated countdown already
+    /// states a guest's deadline.
+    pub fleet: bool,
 }
 
 /// How soon a certificate's end is worth a warning on the row ("expiring").
@@ -388,7 +393,8 @@ pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::
         return (v("expired", ui::Tone::Err, true), own_access_expired_label(at));
     }
     if let Some(word) = f.access_ended {
-        return (v(word, ui::Tone::Err, true), String::new());
+        let tone = if word == "lapsed" { ui::Tone::Warn } else { ui::Tone::Err };
+        return (v(word, tone, true), String::new());
     }
     if f.uncertified {
         return (v("review", ui::Tone::Warn, false), "no certificate".to_string());
@@ -398,7 +404,7 @@ pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::
             v("expired", ui::Tone::Err, true),
             format!("certificate expired {}", crate::format_approval_expiry(at)),
         ),
-        Some(at) if at - now <= EXPIRING_SOON_SECS => (
+        Some(at) if f.fleet && at - now <= EXPIRING_SOON_SECS => (
             v("expiring", ui::Tone::Warn, false),
             format!("certificate expires in {}", remaining_span(at - now)),
         ),
@@ -605,6 +611,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 uncertified: tier == fleet_ui::devices::DeviceTier::NeedsReview,
                 // A paired device's certificate is its owner's business.
                 cert_expires: cert.as_ref().filter(|_| tier != fleet_ui::devices::DeviceTier::Paired).map(|c| c.expires),
+                fleet: tier == fleet_ui::devices::DeviceTier::Fleet,
             };
             let (verdict, detail) = row_verdict(&facts, now);
             // An access deadline keeps its severity colour; it is not said
@@ -694,9 +701,16 @@ mod verdict_tests {
         let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now - 60), ..Default::default() }, now);
         assert_eq!(v.map(|v| (v.word, v.ended)), Some(("expired", true)));
         assert!(detail.starts_with("certificate expired"), "{detail}");
-        let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now + 3 * 86_400), ..Default::default() }, now);
+        let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now + 3 * 86_400), fleet: true, ..Default::default() }, now);
         assert_eq!(v.map(|v| v.word), Some("expiring"));
         assert!(detail.contains("3d"), "{detail}");
+        // A CI lease's 6 h certificate is short by design: no verdict, so a
+        // live runner never reads amber. Only an owner's device warns.
+        assert_eq!(word(&RowFacts { cert_expires: Some(now + 6 * 3600), ..Default::default() }), None);
+        // Lapsed is amber; expired and revoked are red.
+        let tone = |f: &RowFacts| row_verdict(f, now).0.map(|v| v.tone);
+        assert_eq!(tone(&RowFacts { access_ended: Some("lapsed"), ..Default::default() }), Some(crate::ui::Tone::Warn));
+        assert_eq!(tone(&RowFacts { access_ended: Some("expired"), ..Default::default() }), Some(crate::ui::Tone::Err));
         assert_eq!(word(&RowFacts { uncertified: true, ..Default::default() }), Some("review"));
         assert_eq!(word(&RowFacts { access_ended: Some("lapsed"), uncertified: true, ..Default::default() }), Some("lapsed"));
         assert_eq!(

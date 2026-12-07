@@ -69,9 +69,9 @@ pub fn render_devices(devices: &[DeviceEntry], pending_requests: usize, roster_h
 /// this device holds the owner key, so adding happens here. Pure.
 pub fn review_hint(owner_here: bool) -> &'static str {
     if owner_here {
-        "paired by code, not yet yours: forget strangers, add the ones that are yours"
+        "forget strangers; add the ones that are yours"
     } else {
-        "paired by code, not yet yours: forget strangers, add yours on your owner device"
+        "forget strangers; add yours on your owner device"
     }
 }
 
@@ -123,7 +123,7 @@ pub fn render_devices_for(
         return render_empty();
     }
     // One bold title, as `doctor` opens with.
-    let mut lines = vec![ui::paint(Tone::Bold, "tunlion devices: who this device knows"), String::new()];
+    let mut lines = vec![ui::paint(Tone::Bold, TITLE), String::new()];
 
     if devices.is_empty() && roster_heading.is_none() {
         lines.push(ui::paint(Tone::Dim, "  No devices yet."));
@@ -184,7 +184,10 @@ pub fn render_devices_for(
     let review: Vec<_> = tier(DeviceTier::NeedsReview).collect();
     if !review.is_empty() {
         section(&mut lines, "NEEDS REVIEW", "paired by code, no certificate (an old browser pairing is one)", review);
-        let fix = format!("    {} {}{}", " ".repeat(w), " ".repeat(9), ui::paint(Tone::Warn, review_hint(owner_here)));
+        // Under the detail column, unless that would run past 80 columns.
+        let hint = review_hint(owner_here);
+        let indent = (4 + w + 1 + 9).min(80 - hint.chars().count());
+        let fix = format!("{}{}", " ".repeat(indent), ui::paint(Tone::Warn, hint));
         lines.insert(lines.len() - 1, fix);
     }
 
@@ -325,11 +328,16 @@ pub fn with_invitations(rendered: &str, block: &str) -> String {
 /// Render the empty devices list.
 pub fn render_empty() -> String {
     format!(
-        "No devices yet.\n\
+        "{TITLE}\n\n\
+         No devices yet.\n\
          Add in person:        tunlion add\n\
-         Invite securely:      tunlion add --for person"
+         Invite securely:      tunlion add --for person",
+        TITLE = ui::paint(Tone::Bold, TITLE)
     )
 }
+
+/// The list's one title, as `doctor` opens with its own.
+const TITLE: &str = "tunlion devices: who this device knows";
 
 #[cfg(test)]
 mod tests {
@@ -439,12 +447,16 @@ mod tests {
         let s2 = ui::strip_ansi(&render_devices(&two, 0, None));
         assert_eq!(s2.matches("forget strangers").count(), 1, "one fix line per section: {s2}");
         let fix = s2.lines().find(|l| l.contains("forget strangers")).unwrap();
-        assert!(fix.trim().chars().count() < 80, "short: {fix}");
+        assert!(fix.chars().count() <= 80, "fits 80 columns with its indent: {fix:?}");
         assert!(!fix.contains("tunlion") && !fix.contains('`') && !fix.contains('<'), "no command to paste: {fix}");
         // At the fix-line indent, under the detail column, as doctor writes it.
         let row = s2.lines().find(|l| l.contains("old-laptop")).unwrap();
         let detail_col = row.find("no certificate").unwrap();
-        assert_eq!(fix.find("paired by code").unwrap(), detail_col, "{s2}");
+        assert_eq!(fix.find("forget strangers").unwrap(), detail_col, "{s2}");
+        // A wide name column moves it left rather than past 80 columns.
+        let wide = vec![DeviceEntry { name: "x".repeat(32), ..devices[0].clone() }];
+        let s3 = ui::strip_ansi(&render_devices(&wide, 0, None));
+        assert!(s3.lines().all(|l| !l.contains("forget strangers") || l.chars().count() <= 80), "{s3}");
         // On a device without the owner key, adding happens on the owner device.
         let member = render_devices_for(&devices, 0, None, false, 12);
         assert!(member.contains("on your owner device"), "{member}");
@@ -525,8 +537,8 @@ mod tests {
         assert!(!list.contains("local index"), "the closing note is cut: {list}");
         let out = with_invitations(&list, "BLOCK");
         assert_eq!(out.lines().last(), Some("BLOCK"), "{out}");
-        let empty = with_invitations(&render_empty(), "BLOCK");
-        assert!(empty.starts_with("No devices yet.") && empty.ends_with("BLOCK"), "{empty}");
+        let empty = ui::strip_ansi(&with_invitations(&render_empty(), "BLOCK"));
+        assert!(empty.starts_with("tunlion devices: who this device knows") && empty.contains("No devices yet.") && empty.ends_with("BLOCK"), "{empty}");
     }
 
     /// `doctor`'s shape: plain headings, an aligned name column, one status
