@@ -11,7 +11,7 @@
 //!
 //! One test in its own process: the testing platform is installed once.
 
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::{ComponentHandle, Model};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use std::cell::RefCell;
@@ -78,7 +78,9 @@ fn the_popover_draws_the_mockups_states() {
     assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");
 
     // Receive now has not landed: no button for it in a live popover.
-    assert!(!ElementHandle::find_by_accessible_label(&ui, "Receive now").any(|_| true) && !ElementHandle::find_by_accessible_label(&ui, "Receive now, not available yet").any(|_| true), "a Receive now that cannot act");
+    let receive = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().filter(|e| e.accessible_label().is_some_and(|l| l.starts_with("Receiv"))).count();
+    assert_eq!(receive, 0, "a Receive now that cannot act");
+    assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Send"))), "the query finds the footer's buttons");
 
     // Ending soon: Let it end, Extend 1 hour.
     let ui = state("B/ending", false);
