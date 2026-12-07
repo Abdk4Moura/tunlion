@@ -372,17 +372,25 @@ class Engine:
         # declares nothing that decides a rank-2 key
         self.removals = self.valid_removals(self.r2_all)
 
+    def may_remove(self, c, sg, s2):
+        """Whether sg may remove credential c, given the live rank-2 keys s2:
+        the phrase any key; a live rank-2 key a rank-1 key outside s2; never
+        itself. The one rule for removals: it decides which keys are gone and
+        which removals restrict what a removed key declared. Only the phrase
+        removes a passkey for now; the passkey family changes this rule."""
+        return sg != c and (sg in self.r3 or (c in self.r1_all and c not in s2 and sg in s2))
+
     def valid_removals(self, s2):
-        """REMOVED: for each removed key, the keep sets of its valid removals.
-        A removal is valid when its signer may remove that key: the phrase any
-        key; a live rank-2 key (in s2) a rank-1 key outside s2; never the key
-        itself. A removal by a passkey the phrase cut is not valid (RECOVER)."""
+        """REMOVED: for each removed key, the keep sets of its valid removals
+        (may_remove). A removal by a passkey the phrase cut is not valid
+        (RECOVER)."""
         out = {}
         for o in self.of("cred_rm"):
             c, sg = o[1], o[-1]
             keep = frozenset(o[2]) if len(o) == 4 else frozenset()
-            by2 = self.r2_all if MUTANT == "rank2-removal-survives-phrase-cut" else s2
-            valid = sg != c and (sg in self.r3 or (c in self.r1_all and c not in s2 and sg in by2))
+            valid = self.may_remove(c, sg, s2)
+            if MUTANT == "rank2-removal-survives-phrase-cut":
+                valid = sg != c and (sg in self.r3 or (c in self.r1_all and c not in s2 and sg in self.r2_all))
             if MUTANT == "invalid-removal-counts":
                 valid = sg != c
             if valid:
@@ -552,7 +560,7 @@ class Engine:
         cut3 = f3 | rem3
         # rank 2: only rank 3 removes a rank-2 key; a rank-2 key lapses when a
         # rank-3 cut removes it (or the device it is held on, or its adder)
-        gone2 = {o[1] for o in self.of("cred_rm") if o[1] in self.r2_all and o[-1] in self.r3}
+        gone2 = {o[1] for o in self.of("cred_rm") if o[1] in self.r2_all and self.may_remove(o[1], o[-1], self.r2_all)}
         s2 = {c for c in self.r2_all
               if self.live(c, set() if MUTANT == "rank-order" else cut3, gone2, rank=2)}
         if MUTANT == "rank2-removes-rank2":
@@ -569,7 +577,7 @@ class Engine:
         # rank 1: as before, against the rank-3 and rank-2 cuts
         s1a = {c for c in self.r1_all - s2 if self.live(c, cut32, gone2, rank=1)}
         gone1 = {o[1] for o in self.of("cred_rm") if o[1] in s1a and o[-1] != o[1]
-                 and (o[-1] in self.r3 or o[-1] in s2 or (MUTANT == "rank1-removes" and o[-1] in s1a))}
+                 and (self.may_remove(o[1], o[-1], s2) or (MUTANT == "rank1-removes" and o[-1] in s1a))}
         s1 = s1a - gone1
 
         def unfrozen(f):
@@ -3051,6 +3059,12 @@ def fixture_rows():
                                                              ephone], local, 5, q, expect=(False, "NOCHAIN"))
             row("keydecl-removal-lapses-on-phrase-cut", objs + [("cred_rm", "okphone", "pk2"),
                                                                  ("cred_rm", "pk2", "phrase"), ephone], local, 5, q,
+                expect=(True, "GRANT"))
+            # ... and so do the keys it added (RECOVER): okZ counts again
+            row("keydecl-removal-by-passkey-cuts-added", objs + [add, own, ez, ("cred_rm", "okphone", "pk2")], local, 5, q,
+                expect=(False, "NOCHAIN"))
+            row("keydecl-removal-lapses-on-phrase-cut-added", objs + [add, own, ez, ("cred_rm", "okphone", "pk2"),
+                                                                       ("cred_rm", "pk2", "phrase")], local, 5, q,
                 expect=(True, "GRANT"))
             # rank 2: the phrase's removal of pk1 keeps only the passkeys it names
             add3 = [("cred_add", "pk3", 2, "pk1"), ("cred_add", "pk3", 2, "pk3"), ("enrol", "x1", FOREVER, "pk3")]
