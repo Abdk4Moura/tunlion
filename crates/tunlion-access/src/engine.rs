@@ -105,6 +105,9 @@ pub struct Engine<'a> {
     /// the full cut.
     live_empty: BTreeSet<Id>,
     live_full: BTreeSet<Id>,
+    /// The keys whose declarations stand: the live ones and the removed ones
+    /// that would be live (a removal retires the removed key alone).
+    anchor_full: BTreeSet<Id>,
     /// Rank-2 and rank-1 credentials live against the cuts of higher ranks.
     s2: BTreeSet<Id>,
     s1: BTreeSet<Id>,
@@ -175,6 +178,7 @@ impl<'a> Engine<'a> {
             owner_devs: BTreeSet::new(),
             live_empty: BTreeSet::new(),
             live_full: BTreeSet::new(),
+            anchor_full: BTreeSet::new(),
             s2: BTreeSet::new(),
             s1: BTreeSet::new(),
             gone: BTreeSet::new(),
@@ -187,7 +191,7 @@ impl<'a> Engine<'a> {
             mesh_until: 0,
         };
         e.ranks();
-        e.live_empty = e.live_set(&BTreeSet::new(), &BTreeSet::new());
+        e.live_empty = e.anchor_set(&BTreeSet::new());
         e.cuts();
         e.mesh_until = e
             .objs
@@ -308,19 +312,22 @@ impl<'a> Engine<'a> {
         (!admitters.is_empty()).then_some(Decided { rank, holder, admitters: Some(admitters) })
     }
 
-    /// The keys live against the devices in `cut` and the removed credentials
-    /// in `gone`: the least fixpoint. A key is live when its deciding
-    /// declarations are anchored on the genesis or the phrase, or on a live
-    /// admitter, and the device they hold it on is not cut. Linear in keys
-    /// times declarations per round, whatever the shape of who declared whom.
-    fn live_set(&self, cut: &BTreeSet<Id>, gone: &BTreeSet<Id>) -> BTreeSet<Id> {
+    /// The keys whose declarations stand against the devices in `cut`: the
+    /// least fixpoint. A key stands when its deciding declarations are
+    /// anchored on the genesis or the phrase, or on an admitter that stands,
+    /// and the device they hold it on is not cut. Removals play no part: a
+    /// removal retires the removed key alone, and what it declared keeps
+    /// counting until a freeze cuts it (owner decision, removal option (a)).
+    /// Linear in keys times declarations per round, whatever the shape of who
+    /// declared whom.
+    fn anchor_set(&self, cut: &BTreeSet<Id>) -> BTreeSet<Id> {
         let mut live: BTreeSet<Id> = self.r3.clone();
         let keys: BTreeSet<&Id> = self.decls.iter().map(|d| &d.key).collect();
         let mut grew = true;
         while grew {
             grew = false;
             for c in &keys {
-                if live.contains(*c) || gone.contains(*c) {
+                if live.contains(*c) {
                     continue;
                 }
                 let Some(d) = self.deciding(c, &live) else { continue };
@@ -334,6 +341,12 @@ impl<'a> Engine<'a> {
             }
         }
         live
+    }
+
+    /// The keys live against `cut` and the removed credentials in `gone`: the
+    /// keys that stand ([`Engine::anchor_set`]), less the removed ones.
+    fn live_set(&self, anchors: &BTreeSet<Id>, gone: &BTreeSet<Id>) -> BTreeSet<Id> {
+        anchors.difference(gone).cloned().collect()
     }
 
     /// The device `c`'s deciding declaration holds it on, if any.
@@ -352,7 +365,7 @@ impl<'a> Engine<'a> {
     /// How `c`'s declarations stand, for display: agreed, disagreeing, or
     /// admitted by a live key but not yet declared by itself.
     pub fn declaration_state(&self, c: &Id) -> DeclState {
-        let live = &self.live_full;
+        let live = &self.anchor_full;
         let ds: Vec<&Decl> = self.decls.iter().filter(|d| d.key == *c).collect();
         let by_phrase: Vec<&Decl> =
             ds.iter().copied().filter(|d| d.signer.as_ref().is_none_or(|s| self.r3.contains(s))).collect();
@@ -380,7 +393,7 @@ impl<'a> Engine<'a> {
         if !self.live_full.contains(c) {
             return 0;
         }
-        self.deciding(c, &self.live_full).map_or(0, |d| d.rank)
+        self.deciding(c, &self.anchor_full).map_or(0, |d| d.rank)
     }
 
     /// Devices holding an owner key: holders named by live deciding
@@ -389,8 +402,8 @@ impl<'a> Engine<'a> {
     fn owner_devices(&self) -> BTreeSet<Id> {
         let keys: BTreeSet<&Id> = self.decls.iter().map(|d| &d.key).collect();
         keys.into_iter()
-            .filter_map(|c| self.deciding(c, &self.live_full))
-            .filter(|d| d.admitters.as_ref().is_none_or(|a| a.iter().any(|x| self.live_full.contains(x))))
+            .filter_map(|c| self.deciding(c, &self.anchor_full))
+            .filter(|d| d.admitters.as_ref().is_none_or(|a| a.iter().any(|x| self.anchor_full.contains(x))))
             .filter_map(|d| d.holder)
             .collect()
     }
@@ -439,11 +452,12 @@ impl<'a> Engine<'a> {
         // rank 2: only rank 3 removes a rank-2 key; a rank-2 key lapses when a
         // rank-3 cut removes it, the device holding it, or its adder
         let gone2 = self.removed_creds(&self.r2_all, &self.r3);
-        let live3 = self.live_set(&cut3, &gone2);
+        let anchors3 = self.anchor_set(&cut3);
+        let live3 = self.live_set(&anchors3, &gone2);
         let s2: BTreeSet<Id> = self
             .r2_all
             .iter()
-            .filter(|c| live3.contains(*c) && self.deciding(c, &live3).is_some_and(|d| d.rank >= 2))
+            .filter(|c| live3.contains(*c) && self.deciding(c, &anchors3).is_some_and(|d| d.rank >= 2))
             .cloned()
             .collect();
         let (f2, rem2) = self.cuts_by(&s2);
@@ -459,11 +473,12 @@ impl<'a> Engine<'a> {
             .collect();
         let cut32: BTreeSet<Id> = cut3.iter().chain(&f2).chain(&rem2).cloned().collect();
         // rank 1: against the rank-3 and rank-2 cuts; removed by rank 2 or 3
-        let live32 = self.live_set(&cut32, &gone2);
+        let anchors32 = self.anchor_set(&cut32);
+        let live32 = self.live_set(&anchors32, &gone2);
         let s1a: BTreeSet<Id> = self
             .r1_all
             .difference(&s2)
-            .filter(|c| live32.contains(*c) && self.deciding(c, &live32).is_some_and(|d| d.rank >= 1))
+            .filter(|c| live32.contains(*c) && self.deciding(c, &anchors32).is_some_and(|d| d.rank >= 1))
             .cloned()
             .collect();
         let above1: BTreeSet<Id> = self.r3.union(&s2).cloned().collect();
@@ -491,7 +506,8 @@ impl<'a> Engine<'a> {
         self.gone = gone2.union(&gone1).cloned().collect();
         self.s2 = s2;
         self.s1 = s1;
-        self.live_full = self.live_set(&self.cut, &self.gone);
+        self.anchor_full = self.anchor_set(&self.cut);
+        self.live_full = self.live_set(&self.anchor_full, &self.gone);
         self.owner_devs = self.owner_devices();
     }
 

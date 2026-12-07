@@ -137,3 +137,32 @@ fn a_clique_of_declaring_keys_decides_in_bounded_time() {
     assert!(t0.elapsed() < std::time::Duration::from_secs(10), "took {:?}", t0.elapsed());
     assert!(dead, "a key of the clique outlived its anchor");
 }
+
+/// REMOVE (owner decision, removal option (a)): removing the key that added
+/// okZ retires that key alone. okZ keeps counting and x1 stays an owner
+/// device; a freeze of x1, or of the adder's device, cuts okZ. M1 holds
+/// with a removed admitter: okZ still cannot move itself off x1.
+#[test]
+fn removing_the_adder_retires_it_alone() {
+    let w = world();
+    let local = BTreeMap::new();
+    let rm = Object::CredRm { cred: "okphone".into(), signer: cred("phrase") };
+    let pair = vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("x1"), "okZ")];
+    let removed = [owner_device_mesh(), pair.clone(), vec![rm.clone()]].concat();
+    let e = Engine::new(&removed, &local, &w, 5);
+    assert!(!e.cred_ok(&cred("okphone")), "the removed key still signs");
+    assert!(e.cred_ok(&cred("okZ")), "removing its adder cut okZ");
+    assert!(e.explicit_only("x1"), "x1 stopped being an owner device");
+    let frozen = [removed.clone(), vec![Object::Freeze(Freeze { device: "x1".into(), signer: cred("phrase") })]].concat();
+    assert!(!Engine::new(&frozen, &local, &w, 5).cred_ok(&cred("okZ")), "okZ survives a freeze of x1");
+    let adder_frozen =
+        [owner_device_mesh(), pair, vec![Object::Freeze(Freeze { device: "phone".into(), signer: cred("phrase") })]].concat();
+    assert!(!Engine::new(&adder_frozen, &local, &w, 5).cred_ok(&cred("okZ")), "okZ survives a freeze of its adder's device");
+    let moved = [
+        owner_device_mesh(),
+        vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("pop"), "okZ"), rm],
+    ]
+    .concat();
+    let e = Engine::new(&moved, &local, &w, 5);
+    assert!(!e.cred_ok(&cred("okZ")) && !e.explicit_only("pop"), "a removed admitter let okZ move itself");
+}

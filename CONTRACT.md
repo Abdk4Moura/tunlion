@@ -1358,7 +1358,10 @@ device's local settings or switches.
   added only by a signer of at least its rank. Only rank 3 removes a rank-2
   key; rank 2 or 3 removes a rank-1 key; nothing removes itself. Ranks are
   evaluated rank 3, then 2, then 1. A key is cut when its device, or every key
-  that added it, is cut, back to the genesis. The phrase's freezes and removals
+  that added it, is cut, back to the genesis. Removing a key retires that key
+  alone: the keys it added keep counting (as do their devices' owner-device
+  standing), and only a freeze of a device cuts what its keys did; `owner
+  remove` says so in one line when the removed key had added keys. The phrase's freezes and removals
   never lapse; a rank-2 key's lapse when a rank-3 cut removes it (its removal,
   or a freeze or removal of the device holding it or of its adder), and a
   rank-1 key's when it is cut or removed, unless re-signed at a higher rank.

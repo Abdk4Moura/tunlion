@@ -472,7 +472,13 @@ pub(crate) fn collect_credentials(
         if shown.is_empty() {
             shown = ds.clone();
         }
-        shown.sort_by(|a, b| (&a.label, a.kind, &a.held_on).cmp(&(&b.label, b.kind, &b.held_on)));
+        // Undecided (its declarations disagree, or none decides): show the
+        // highest rank any declaration states, so a removal pre-check asks
+        // for the strictest proof, never the lowest.
+        shown.sort_by(|a, b| {
+            (std::cmp::Reverse(a.kind.rank()), &a.label, a.kind, &a.held_on)
+                .cmp(&(std::cmp::Reverse(b.kind.rank()), &b.label, b.kind, &b.held_on))
+        });
         let cred = shown[0];
         let removed = !live && explicitly_removed.contains(&cred.key);
         let state = if live {
@@ -552,6 +558,26 @@ pub(crate) fn check_cred_removal_allowed(
         ));
     }
     Ok(())
+}
+
+/// The one line `owner remove` adds when the removed key had added other
+/// keys: a removal retires that key alone, and only a freeze cuts what it
+/// added (owner decision, removal option (a)). `name` names a device. Pure.
+pub(crate) fn removed_key_hint(store: &Store, target: &PublicKey, name: impl Fn(&DeviceKey) -> String) -> Option<String> {
+    let added_any = store.iter().any(|(_, s)| {
+        matches!(&s.object, Object::CredAdd { cred } if cred.key != *target) && s.signer == *target
+    });
+    if !added_any {
+        return None;
+    }
+    let holder = store.iter().find_map(|(_, s)| match &s.object {
+        Object::Genesis { cred } | Object::CredAdd { cred } if cred.key == *target => cred.held_on,
+        _ => None,
+    });
+    Some(match holder {
+        Some(d) => format!("keys it added still count; to cut them, freeze {}", name(&d)),
+        None => "keys it added still count; to cut them, freeze the devices that hold them".to_string(),
+    })
 }
 
 pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
@@ -878,12 +904,17 @@ fn self_declaration(obj: Object, kp: &Ed25519KeyPair) -> Signed {
 /// or key that cannot be read declares nothing. Returns whether a
 /// declaration was written.
 pub(crate) fn declare_own_key_here(config_dir: &Path) -> bool {
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    declare_own_key_as(config_dir, &me)
+}
+
+/// [`declare_own_key_here`] for the device `me`.
+fn declare_own_key_as(config_dir: &Path, me: &DeviceKey) -> bool {
     if !PersistentAccessStore::has_files(config_dir) || !owner_device_key_path(config_dir).exists() {
         return false;
     }
-    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
     let Ok(mut ps) = open_initialized_store_only(config_dir, OwnerVerifier::tunlion()) else { return false };
-    record_own_declaration(config_dir, &mut ps, &me)
+    record_own_declaration(config_dir, &mut ps, me)
 }
 
 fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
@@ -2793,6 +2824,7 @@ pub(crate) async fn owner_cmd(
                     "action": "remove",
                     "object_hash": hash_id(&signed.hash()),
                     "removed_key": cred_id(&target_pk),
+                    "hint": removed_key_hint(ps.store(), &target_pk, crate::access_target::label),
                 }));
             } else {
                 ui::say(&format!(
@@ -2800,6 +2832,9 @@ pub(crate) async fn owner_cmd(
                     ui::paint(ui::Tone::Ok, "ok"),
                     cred_id(&target_pk)
                 ));
+                if let Some(hint) = removed_key_hint(ps.store(), &target_pk, crate::access_target::label) {
+                    ui::say(&format!("  {hint}"));
+                }
             }
             Ok(())
         }
@@ -5315,6 +5350,60 @@ mod tests {
     /// declaration from its key file (at store open and at `up`), and that
     /// survives reopening the store; nothing is written for a key the phrase
     /// declared.
+    /// `up`'s wrapper: an initialized store and a waiting key file here make
+    /// it write the key's own declaration once; with no key file, or before
+    /// setup finished, it writes nothing.
+    #[test]
+    fn up_wrapper_declares_once_and_only_when_set_up() {
+        let dir = TempDir::new("up-wrapper");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        assert!(!declare_own_key_as(&dir.0, &dev), "no key file: nothing to declare");
+        let (adder_kp, adder_pub) = gen_ed();
+        let adder = PublicKey::ed25519(adder_pub);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: adder.clone(), label: "adder".into(), held_on: Some(dev) },
+            },
+        ))
+        .unwrap();
+        let (pkcs8, pub_bytes) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        let old = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(pub_bytes), label: "old".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&Signed::sign(old, adder, |m| adder_kp.sign(m).as_ref().to_vec())).unwrap();
+        drop(ps);
+        assert!(!declare_own_key_as(&dir.0, &dev), "before setup finished (no active marker) nothing is written");
+        std::fs::write(dir.0.join("access").join(filament_peerloop::access_store::ACTIVE_MARKER), b"").unwrap();
+        assert!(declare_own_key_as(&dir.0, &dev));
+        assert!(!declare_own_key_as(&dir.0, &dev), "declared twice");
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)));
+    }
+
+    /// `owner remove` of a key that added others says once that they still
+    /// count and which device to freeze; nothing for a key that added none.
+    #[test]
+    fn removing_a_key_that_added_others_hints_the_freeze() {
+        let dir = TempDir::new("remove-hint");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, _) = read_owner_device_key(&dir.0).expect("key file");
+        let name = |_: &DeviceKey| "laptop".to_string();
+        assert_eq!(removed_key_hint(ps.store(), &PublicKey::ed25519(first), name), None);
+        let (_z_kp, z_pub) = gen_ed();
+        let (_d2, dev2) = gen_ed();
+        let z = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(z, PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        assert_eq!(
+            removed_key_hint(ps.store(), &PublicKey::ed25519(first), name).as_deref(),
+            Some("keys it added still count; to cut them, freeze laptop")
+        );
+    }
+
     #[test]
     fn up_declares_the_key_this_device_holds() {
         let dir = TempDir::new("declare-own");
