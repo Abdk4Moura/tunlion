@@ -2133,6 +2133,12 @@ async fn pair_with_purpose(
                 // from OUR OWN local mint (the server never echoed any words).
                 let full = format!("{my_words}-{my_nameplate}");
                 ui::timing("pairing code shown");
+                // Under --json, a program shows the code (the desktop app's
+                // Make a code): one event line ahead of the result, as
+                // `send --json` does for its code.
+                if crate::exit_codes::json_mode() {
+                    ui::json_event(&code_event(&full));
+                }
                 ui::clipboard(&full);
                 ui::say("");
                 ui::say(&format!(
@@ -3014,6 +3020,11 @@ mod promise_tests {
 /// name, with the name quoted so it pastes as ONE argument: a browser called
 /// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
 /// which a shell reads as an unterminated quote. Pure.
+/// The `--json` event that carries a pairing code: `{"event":"code","code":...}`.
+pub(crate) fn code_event(full: &str) -> Value {
+    json!({ "event": "code", "code": full })
+}
+
 pub(crate) fn rename_hint(name: &str) -> String {
     format!("tunlion devices rename {} <name>", crate::refusal::word(name))
 }
@@ -3420,6 +3431,13 @@ mod enrol_flow_tests {
         assert!(!browser_hint(&json!({
             "type": "description", "direct": false, "client": "browser"
         })));
+    }
+
+    #[test]
+    fn a_pairing_code_is_one_json_event_line() {
+        let v = code_event("brave-otter-1234");
+        assert_eq!((v["event"].as_str(), v["code"].as_str()), (Some("code"), Some("brave-otter-1234")));
+        assert_eq!(v.as_object().unwrap().len(), 2, "nothing else on the line");
     }
 
     #[test]

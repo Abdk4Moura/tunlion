@@ -445,6 +445,40 @@ else
   tail -5 "$WORK/k4.err"; tail -5 "$WORK/k4-recv.log"
 fi
 
+say "K6: add --via code --json prints the pairing code on stdout first, and the code works"
+DK6="$WORK/cfg-K6"; mkdir -p "$DK6"
+env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" add --for person --name pal --via code --json \
+  >"$WORK/k6.json" 2>"$WORK/k6.err" &
+K6PID=$!
+CODE6=""
+for _ in $(seq 1 30); do
+  CODE6=$("$PYV" -c 'import json,sys
+l=open(sys.argv[1]).readline()
+d=json.loads(l) if l.strip() else {}
+print(d.get("code","") if d.get("event")=="code" else "")' "$WORK/k6.json" 2>/dev/null)
+  [ -n "$CODE6" ] && break
+  sleep 0.5
+done
+echo "## code from stdout: '$CODE6'"
+[ -n "$CODE6" ] && env TUNLION_CONFIG_DIR="$DK6" timeout 60 "$BIN" --server "$SERVER" join "$CODE6" -y \
+  >"$WORK/k6-join.log" 2>&1
+jrc=$?
+wait "$K6PID"; rc=$?
+echo "## add rc=$rc join rc=$jrc"; cat "$WORK/k6.json"
+if [ -n "$CODE6" ] && [ "$rc" = 0 ] && [ "$jrc" = 0 ] && "$PYV" - "$WORK/k6.json" "$CODE6" <<'PY'
+import json, sys
+docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ev = docs[0]
+assert ev == {"event": "code", "code": sys.argv[2]}, ev
+assert all("event" not in d for d in docs[1:]), docs
+PY
+then
+  ok "K6: add --via code --json: the code event first on stdout; joining with it pairs"
+else
+  bad "K6: add --via code --json (rc=$rc join=$jrc code='$CODE6')"
+  tail -5 "$WORK/k6.err"; tail -5 "$WORK/k6-join.log"
+fi
+
 # ========================================================================= sum =
 echo
 echo "==========================================="
