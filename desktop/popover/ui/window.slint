@@ -1257,8 +1257,10 @@ export component AppWindow inherits Window {
                     Flickable {
                         vertical-stretch: 1;
                         // tunlion stopped or a read failed: the data stays,
-                        // dimmed (design section 4), still readable.
-                        opacity: root.banner != 0 ? 0.7 : 1;
+                        // dimmed (design section 4), still readable: at 0.85
+                        // the secondary text keeps 4.5:1 on the panel (light
+                        // 4.74, dark 4.95); at 0.7 it fell to 3.4.
+                        opacity: root.banner != 0 ? 0.85 : 1;
                         content-height: page.preferred-height;
                         content-y <=> root.page-y;
                         page := VerticalLayout {

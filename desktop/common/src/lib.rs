@@ -233,6 +233,35 @@ fn command_with(exe: &Path, args: &[&str]) -> Command {
     c
 }
 
+/// Start `c` in a console of its own that it really uses: on Windows a new
+/// console (CREATE_NEW_CONSOLE) with NULL standard handles, so the child
+/// takes the new console's. std always passes the three handles: NUL
+/// (`Stdio::null`) or the handles inherited from a GUI parent the tray
+/// started with NUL would leave `tl shell` reading EOF in a blank window
+/// (measured on a Windows runner: GetConsoleMode fails on those, succeeds
+/// with NULL handles). Elsewhere it is [`no_window`] with null stdio.
+pub fn own_console(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        c.creation_flags(CREATE_NEW_CONSOLE);
+        // SAFETY: a NULL handle owns nothing; std passes it as is, and the
+        // new console replaces it.
+        unsafe {
+            c.stdin(Stdio::from_raw_handle(std::ptr::null_mut()))
+                .stdout(Stdio::from_raw_handle(std::ptr::null_mut()))
+                .stderr(Stdio::from_raw_handle(std::ptr::null_mut()));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        no_window(c);
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    }
+}
+
 /// Keep a console (and its conhost.exe) away from every child on Windows.
 pub fn no_window(c: &mut Command) {
     #[cfg(windows)]

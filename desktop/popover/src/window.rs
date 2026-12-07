@@ -1034,19 +1034,16 @@ fn copy_text(text: &str) -> bool {
 fn spawn_first(cmds: &[(String, Vec<String>)]) -> bool {
     cmds.iter().any(|(p, a)| {
         let mut c = std::process::Command::new(p);
-        // Windows' own console for `tl shell NAME` run directly (no cmd);
-        // everything else starts without one.
-        #[cfg(windows)]
-        if a.first().is_some_and(|x| x == "shell") {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            c.creation_flags(CREATE_NEW_CONSOLE);
+        // `tl shell NAME` run directly (Windows, no cmd): a console of its
+        // own that it really reads and writes. Everything else starts
+        // without one, with null stdio.
+        if cfg!(windows) && a.first().is_some_and(|x| x == "shell") {
+            common::own_console(&mut c);
         } else {
             common::no_window(&mut c);
+            c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         }
-        #[cfg(not(windows))]
-        common::no_window(&mut c);
-        c.args(a).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok()
+        c.args(a).spawn().is_ok()
     })
 }
 
@@ -1407,8 +1404,9 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 // Undo re-grants each with its own end, as `grants --json`
                 // says it. An end the CLI did not say is never read as no
                 // end: then there is no Undo at all.
-                let caps: Option<Vec<(String, Option<u64>)>> =
-                    mine.iter().filter_map(|g| common::grants::cap_of(g).map(|v| (v, g.until))).map(|(v, until)| until.map(|u| (v.to_string(), u))).collect();
+                // A grant whose verb Undo cannot name (a route) withholds
+                // Undo too: it would not come back.
+                let caps: Option<Vec<(String, Option<u64>)>> = mine.iter().map(|g| Some((common::grants::cap_of(g)?.to_string(), g.until?))).collect();
                 (d.name.clone(), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
             };
             let (name, steps, caps) = plan;
