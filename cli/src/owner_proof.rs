@@ -736,7 +736,7 @@ pub(crate) fn removed_key_hint(
     }
     if kept.is_empty() {
         return Some(
-            "The keys it added stop counting, and so do the keys they added, unless another key that still counts added them."
+            "Nothing it added was kept: the keys it added stop counting, and so do the keys they added, unless another key that still counts added them."
                 .to_string(),
         );
     }
@@ -843,6 +843,18 @@ fn cred_label(store: &Store, k: &PublicKey) -> Option<String> {
         .collect();
     labels.sort();
     labels.first().map(|l| crate::access_target::shown(l))
+}
+
+/// Whether `owner remove` keeps one key the removed key added (owner
+/// decision): at a terminal the person's answer, keep by default; with
+/// `--yes`, `--json` or no terminal (`ask` false), never, so automation
+/// does not quietly keep what a removed key added.
+pub(crate) fn keep_answer(ask: bool, answer: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if ask {
+        answer()
+    } else {
+        Ok(false)
+    }
 }
 
 /// Splits the keys the removed key added into kept and dropped, asking
@@ -3094,7 +3106,11 @@ pub(crate) async fn owner_cmd(
             let names = added_key_names(&added, crate::access_target::label);
             let ask = !yes && !json_output && interactive_allowed();
             if !added.is_empty() && !json_output {
-                ui::say("  Keys it added keep counting unless you drop them here:");
+                ui::say(if ask {
+                    "  Keys it added keep counting unless you drop them here:"
+                } else {
+                    "  Keys it added, which stop counting with it (it keeps them only when you answer at a terminal):"
+                });
                 for (k, n) in added.iter().zip(&names) {
                     ui::say(&format!("    {}", added_key_line(k, n, crate::access_target::label)));
                 }
@@ -3105,10 +3121,7 @@ pub(crate) async fn owner_cmd(
             let mut asked = names.iter();
             let (kept, dropped) = choose_keep(&added, |_| {
                 let n = asked.next().cloned().unwrap_or_default();
-                if !ask {
-                    return Ok(true);
-                }
-                confirm_yes_no(&format!("  Keep '{n}'? [Y/n]: "), true)
+                keep_answer(ask, || confirm_yes_no(&format!("  Keep '{n}'? [Y/n]: "), true))
             })?;
             let keep: BTreeSet<PublicKey> = kept.iter().map(|k| k.key.clone()).collect();
             let obj = Object::CredRm { key: target_pk.clone(), keep: keep.iter().cloned().collect() };
@@ -5879,7 +5892,7 @@ mod tests {
         assert_eq!(names, ["z", "yubikey"]);
         assert_eq!(
             removed_key_hint(&added, &names, &[], name).as_deref(),
-            Some("The keys it added stop counting, and so do the keys they added, unless another key that still counts added them.")
+            Some("Nothing it added was kept: the keys it added stop counting, and so do the keys they added, unless another key that still counts added them.")
         );
         assert_eq!(
             removed_key_hint(&added, &names, &added, name).as_deref(),
@@ -5899,6 +5912,12 @@ mod tests {
         assert_eq!((kept, dropped), (vec![z.clone()], vec![p.clone()]));
         let (kept, dropped) = choose_keep(&added, |_| Ok(true)).unwrap();
         assert_eq!((kept, dropped.len()), (added.clone(), 0));
+        // owner decision: at a terminal the answer decides, keep by default;
+        // with --yes, --json or no terminal nothing is kept, and nothing asked
+        assert!(keep_answer(true, || Ok(true)).unwrap());
+        assert!(!keep_answer(true, || Ok(false)).unwrap());
+        let (kept, dropped) = choose_keep(&added, |_| keep_answer(false, || panic!("asked without a terminal"))).unwrap();
+        assert_eq!((kept.len(), dropped), (0, added.clone()));
         assert_eq!(added_key_line(&z, "z", name), "z on laptop");
         assert_eq!(added_key_line(&p, "yubikey", name), "yubikey");
         assert!(stale_view(0, 86_401) && !stale_view(10, 86_410));

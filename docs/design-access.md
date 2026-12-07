@@ -208,8 +208,9 @@ owner-device keys rank 1.
   key; a rank-1 key may add rank-1 keys but never remove one.
 - **What a removal keeps.** A removal names the keys, among those the removed
   key added, that keep counting. `tunlion owner remove` lists the keys it added
-  that this device knows, keeps each unless you drop it, and shows what lifts
-  with the others, before you sign. Nothing else the removed key declared
+  that this device knows and, at a terminal, keeps each unless you drop it;
+  with `--yes`, `--json` or no terminal it keeps none. It shows what lifts
+  with the keys it does not keep, before you sign. Nothing else the removed key declared
   counts, whenever it was signed: a key it adds later never counts. When a key
   is removed more than once, a key counts only if every removal keeps it. A
   passkey's removal of an owner-device key stands until the phrase removes

@@ -1368,9 +1368,11 @@ device's local settings or switches.
   kept. A kept key's own declaration still needs its removed adder's
   agreeing one, and a freeze still cuts it. A removal goes by key: adding the
   same key again does not bring it back; the remedy is a new key. `owner
-  remove` lists the keys the removed key added that this device knows,
-  keeps them unless the person drops one, and lists the freezes and device
-  removals that lift with the keys it does not keep, all before signing
+  remove` lists the keys the removed key added that this device knows; at a
+  terminal it keeps each unless the person drops it, and with `--yes`,
+  `--json` or no terminal it keeps none. It lists the freezes, device
+  removals and credential removals that lift with the keys it does not
+  keep, all before signing
   (model: REMOVE, REMOVED). The phrase's freezes and removals
   never lapse; a rank-2 key's lapse when a rank-3 cut removes it (its removal,
   or a freeze or removal of the device holding it or of its adder; model:
