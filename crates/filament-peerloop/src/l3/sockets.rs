@@ -42,6 +42,14 @@ pub fn parse_table(text: &str, proto: u8, v6: bool, tcp: bool) -> Result<Vec<Bou
         if tcp && f[3] != "0A" {
             continue; // not a listener
         }
+        if !tcp {
+            // A connected UDP socket has a remote peer: it is a client, not a
+            // service offered on this address, so it publishes nothing.
+            let remote_port = f[2].split_once(':').map_or("", |(_, p)| p);
+            if remote_port != "0000" {
+                continue;
+            }
+        }
         let (addr, port) = f[1].split_once(':').ok_or_else(|| format!("row {n}: no port"))?;
         let port = u16::from_str_radix(port, 16).map_err(|e| format!("row {n}: port: {e}"))?;
         if port == 0 {
@@ -163,10 +171,10 @@ mod tests {
     }
 
     #[test]
-    fn a_udp_endpoint_needs_no_listen_state_but_a_wildcard_still_does_not_publish() {
-        let text = "  sl  local_address rem_address   st\n   0: 0100007F:0035 00000000:0000 07\n   1: 00000000:0035 00000000:0000 07\n";
+    fn a_udp_endpoint_needs_no_listen_state_but_a_wildcard_or_a_client_does_not_publish() {
+        let text = "  sl  local_address rem_address   st\n   0: 0100007F:0035 00000000:0000 07\n   1: 00000000:0035 00000000:0000 07\n   2: 0100007F:C350 08080808:01BB 01\n";
         let rows = parse_table(text, crate::packet::UDP, false, false).expect("parse");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 1, "the bound service only: not the wildcard, not the client's connected socket");
         assert_eq!(rows[0].proto, crate::packet::UDP);
         assert_eq!(rows[0].port, 53);
     }
