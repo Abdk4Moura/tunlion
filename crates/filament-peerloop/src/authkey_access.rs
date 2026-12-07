@@ -425,7 +425,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySu
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
-            created_on: engine.credential(&creator_id).1.and_then(|(_, h)| h),
+            created_on: engine.holder_of(&creator_id),
         });
     }
     out

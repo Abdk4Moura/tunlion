@@ -29,14 +29,14 @@ use crate::owner_proof::{confirm_yes_no, describe_object, open_initialized_store
 use crate::owner_sign::{self, Mode};
 use crate::ui;
 
-/// What the engine says about `dev` now: (frozen, cut at rank 2, cut).
+/// What the engine says about `dev` now: (frozen, cut for good, cut).
 fn cut_state(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> (bool, bool, bool) {
     let clock = now_utc_secs();
     let now = effective_now(clock, ps.store(), Some(me), ps.local_state());
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), clock);
     let e = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let id = device_id(dev);
-    (e.is_frozen(&id), e.is_cut_at_rank2(&id), !e.device_ok(&id))
+    (e.is_frozen(&id), e.is_cut_final(&id), !e.device_ok(&id))
 }
 
 /// The open auth keys whose record a credential held on `dev` signed. Pure.
@@ -207,11 +207,11 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
     let dev = resolve_device_as(&device, ps.store(), mode == Mode::Sign)?;
     other_device(&dev, &me, "unfreeze")?;
     let name = label(&dev);
-    let (frozen, rank2, _) = cut_state(&ps, &me, &dev);
-    if rank2 {
+    let (frozen, final_cut, _) = cut_state(&ps, &me, &dev);
+    if final_cut {
         return Err(err(
             ExitKind::Denied,
-            format!("{name} was frozen or removed with a passkey or the recovery phrase, which is final: add it back as a new device"),
+            format!("{name} was frozen with the recovery phrase (nothing lifts that), or removed: add it back as a new device"),
         ));
     }
     if !frozen {
@@ -250,7 +250,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
                 }));
             } else if still {
                 ui::say(&format!(
-                    "  signed, but {name} is still frozen: a freeze needs owner proof of at least its own rank, not held on {name}"
+                    "  signed, but {name} is still frozen: a freeze made with a passkey is lifted only with the recovery phrase, and one made with an owner-device key by owner proof not held on {name}"
                 ));
             } else {
                 ui::say(&format!("{} {name} is no longer frozen", ui::paint(ui::Tone::Ok, "ok")));
@@ -329,8 +329,8 @@ pub(crate) fn plan_keep(
 }
 
 /// Whether re-signing `objects` needs rank-2 owner proof: a kept freeze or
-/// removal is re-signed at rank 2, so it never lapses with a rank-1 key
-/// (design section 4). `objects[0]` is the removal itself. Pure.
+/// removal is re-signed at rank 2 or more, so it does not lapse with a
+/// rank-1 key (design section 4). `objects[0]` is the removal itself. Pure.
 pub(crate) fn needs_rank2(objects: &[Object]) -> bool {
     objects.iter().skip(1).any(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. }))
 }

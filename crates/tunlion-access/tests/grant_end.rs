@@ -18,17 +18,17 @@ fn engine_at(now: i64, objs: &[Object], local: &BTreeMap<String, Local>, world: 
 fn a_grant_is_dead_at_its_end_second() {
     let until = 1_000;
     let objs = vec![
-        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false, held_on: None },
-        Object::Mesh { until: FOREVER, signer: cred("pk1") },
-        Object::Enrol { device: "dvps".into(), until: FOREVER, signer: cred("pk1") },
-        Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("pk1") },
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
+        Object::Enrol { device: "dvps".into(), until: FOREVER, signer: cred("phrase") },
+        Object::Enrol { device: "pop".into(), until: FOREVER, signer: cred("phrase") },
         Object::Grant(Grant {
             intro: None,
             from: Grantee::Device("pop".into()),
             verb: GrantVerb::Use(Verb::Files),
             target: Target::Device("dvps".into()),
             until,
-            signer: cred("pk1"),
+            signer: cred("phrase"),
         }),
     ];
     let local: BTreeMap<String, Local> =
