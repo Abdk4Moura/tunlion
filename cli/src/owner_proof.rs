@@ -816,8 +816,8 @@ fn remote_key_by_device_key_refusal(auth: &OwnerAuthArgs) -> Option<String> {
     auth.owner_device.then(|| {
         "a key added by an owner-device key counts only once it declares itself, which a key held on another \
          device cannot do here; approve it with a passkey or the recovery phrase instead: \
-         `tunlion owner add-device --public-key <64-hex> --device-key <64-hex> --phrase-file -` \
-         (or `--assertion-file <path>`)"
+         run the same `owner add-device` with `--phrase-file -` (or `--assertion-file` and the passkey's \
+         assertion) in place of `--owner-device`"
             .to_string()
     })
 }

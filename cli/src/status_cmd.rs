@@ -87,7 +87,10 @@ pub(crate) fn tour_cmd() -> Result<()> {
         act("tunlion add", "add a device or person");
     } else {
         act("tunlion mount", "open files from another device");
-        act("tunlion shell <device>", "open an authorized terminal");
+        // A real name from this device's list, so the line runs as printed.
+        if let Some((first, _)) = devices_load().first() {
+            act(&format!("tunlion shell {}", crate::refusal::word(first)), "open an authorized terminal");
+        }
     }
     act("tunlion receive", "receive once");
     act("tunlion up", "serve: receive, mount, shell (each as its grants allow)");
@@ -175,6 +178,20 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     };
     // Suspended (SIGSTOP) is told apart from wedged where the kernel says so.
     let suspended = pid_alive.is_some_and(|p| crate::platform::process_stopped(p) == Some(true));
+    // A daemon on its way up (or down) is neither "not running" nor wedged.
+    // `up` takes the election lock first and writes its pidfile only after
+    // the inbox and the sweep of what a previous daemon left, and it opens
+    // its control socket after that. A `status` in the first window found no
+    // pidfile and said "not running" right after `launchctl kickstart`; in
+    // the second it found a pid that did not answer and said "wedged". The
+    // first is the lock held with no pidfile (a daemon that is stopping is
+    // in it too: it removes its pidfile before it lets go of the lock); the
+    // second is a pidfile younger than the start grace `up` itself allows.
+    let starting = match pid_alive {
+        None => crate::daemon_stop::election_holder(),
+        Some(p) if responding == Some(false) && !suspended && crate::up_logs::pidfile_is_young() => Some(p),
+        Some(_) => None,
+    };
     // Answering is not serving either: a daemon whose signaling link is down
     // or flapping answers here while no peer can reach it. It reports its link.
     // Nor does a daemon whose store reads have stopped coming back (its read
@@ -239,17 +256,20 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         // reads it with one `readline`, and `| head -1` is the whole document.
         // It was pretty-printed over ~40 lines.
         let names_json = {
-            let (n, r) = crate::names_doctor::status_inputs();
-            crate::names_doctor::status_names_json(&n, r)
+            crate::names_doctor::status_names_json(std::env::consts::OS, &crate::names_doctor::facts())
         };
         ui::json_out(&json!({
                 "verb": "status",
                 // `ok` is the exit code's answer: true only when a daemon
                 // serves this config dir and answers. `error` names why not.
                 "ok": code == 0,
-                "error": departed_error(status_error(code, pid), crate::auth_keys::departed_at()),
+                "error": departed_error(status_error(code, pid, starting), crate::auth_keys::departed_at()),
                 "running": pid.is_some(),
                 "pid": pid,
+                // A daemon holds this config's election and is not serving
+                // yet: it is starting (or, with no pidfile, stopping). The
+                // exit code and `error` are unchanged; ask again shortly.
+                "starting": starting,
                 // false: a process holds the pidfile but does not answer on its
                 // control socket. null: this platform cannot ask.
                 "responding": responding,
@@ -323,6 +343,18 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         ui::say(&format!("  {} {why}", ui::paint(ui::Tone::Dim, "·")));
     }
     match pid_alive {
+        _ if starting.is_some() => {
+            let pid = starting.unwrap_or_default();
+            let what = if pid_alive.is_some() {
+                "starting: its control socket is not open yet"
+            } else {
+                "starting or stopping: it holds this config's daemon lock and has no pidfile"
+            };
+            ui::say(&format!(
+                "  {} {what} (pid {pid}); `tunlion status` again in a moment",
+                ui::paint(ui::Tone::Warn, "!"),
+            ))
+        }
         Some(pid) if responding == Some(false) && suspended => ui::say(&format!(
             "  {} running but not responding (pid {pid}): it is suspended (SIGSTOP), so it serves nothing. `kill -CONT {pid}` resumes it; `tunlion down` stops it",
             ui::paint(ui::Tone::Err, ui::glyph_err()),
@@ -391,8 +423,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         n,
         if n == 1 { "" } else { "s" }
     ));
-    let (names, registered) = crate::names_doctor::status_inputs();
-    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &names, registered)));
+    ui::say(&format!("  {}", crate::names_doctor::status_names_line(std::env::consts::OS, &crate::names_doctor::facts())));
     // An inbox deleted under a running daemon refused every file with a bare
     // "No such file or directory"; say so here rather than at the next send.
     // Only for a running daemon: before the first `up` there is no inbox yet,
@@ -472,9 +503,19 @@ pub(crate) fn proxy_if_serving<T>(responding: Option<bool>, proxy: Option<T>) ->
 /// The `error` object `status --json` carries when it exits nonzero, in the
 /// shape every verb's failure envelope uses (`code` token, `exit`, `message`),
 /// or null when the daemon serves and answers. Pure.
-pub(crate) fn status_error(code: i32, pid: Option<u32>) -> Value {
+pub(crate) fn status_error(code: i32, pid: Option<u32>, starting: Option<u32>) -> Value {
     match code {
         0 => Value::Null,
+        // On its way up or down: not "no daemon", and not "wedged". The code
+        // and exit stay those of the state it is in.
+        _ if starting.is_some() && code != 9 => json!({
+            "code": if code == STATUS_NOT_RUNNING { "not_running" } else { "unreachable" },
+            "exit": code,
+            "message": format!(
+                "a daemon (pid {}) is starting or stopping for this config directory; ask again in a moment",
+                starting.unwrap_or_default()
+            ),
+        }),
         9 => json!({
             "code": "no_identity",
             "exit": code,
@@ -567,7 +608,7 @@ mod status_exit_tests {
         assert_eq!(id(0, false), 9, "answers, but no identity: the taxonomy's 9");
         assert_eq!(id(11, false), 11, "no daemon is the more urgent answer");
         assert_eq!(id(6, false), 6, "a frozen daemon is the more urgent answer");
-        let e = super::status_error(9, Some(1));
+        let e = super::status_error(9, Some(1), None);
         assert_eq!(e["code"], serde_json::json!("no_identity"));
         assert_eq!(e["exit"], serde_json::json!(9));
         // A device that left its mesh is told so, not to run init.
@@ -576,7 +617,7 @@ mod status_exit_tests {
         assert_eq!(d["exit"], serde_json::json!(9));
         assert_eq!(super::departed_error(e.clone(), None), e);
         // No daemon on a departed dir: departed too, with the status exit.
-        let down = super::departed_error(super::status_error(super::STATUS_NOT_RUNNING, None), Some(5));
+        let down = super::departed_error(super::status_error(super::STATUS_NOT_RUNNING, None, None), Some(5));
         assert_eq!(down["code"], serde_json::json!("departed"));
         assert_eq!(down["exit"], serde_json::json!(super::STATUS_NOT_RUNNING));
         assert_eq!(super::departed_error(serde_json::Value::Null, Some(5)), serde_json::Value::Null);
@@ -644,14 +685,19 @@ mod status_exit_tests {
     #[test]
     fn status_json_error_matches_the_exit_code() {
         use super::status_error;
-        assert!(status_error(0, Some(7)).is_null());
-        let down = status_error(status_exit_code(false, Some(false)), None);
+        assert!(status_error(0, Some(7), None).is_null());
+        let down = status_error(status_exit_code(false, Some(false)), None, None);
         assert_eq!(down["code"], "not_running");
         assert_eq!(down["exit"], 11);
-        let frozen = status_error(status_exit_code(true, Some(false)), Some(2830));
+        let frozen = status_error(status_exit_code(true, Some(false)), Some(2830), None);
         assert_eq!(frozen["code"], "unreachable");
         assert_eq!(frozen["exit"], 6);
         assert!(frozen["message"].as_str().unwrap().contains("2830"));
+        // Starting: the same code and exit, never "no daemon is running".
+        let starting = status_error(status_exit_code(false, Some(false)), None, Some(4242));
+        assert_eq!((starting["code"].as_str(), starting["exit"].as_i64()), (Some("not_running"), Some(11)));
+        let msg = starting["message"].as_str().unwrap();
+        assert!(msg.contains("starting") && msg.contains("4242") && !msg.contains("no daemon"), "{msg}");
     }
 }
 

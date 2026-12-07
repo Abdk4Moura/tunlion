@@ -19,60 +19,54 @@ pub(crate) fn registers_how(os: &str) -> &'static str {
     }
 }
 
-/// Said when the system resolver does not hold the names (no daemon, a
-/// non-root Linux daemon, no service, no helper), in this OS's terms. Pure.
-pub(crate) fn tools_only(os: &str) -> String {
-    format!("only tunlion's own commands resolve them here (`tunlion shell`, the proxy); {}, `tunlion doctor` says more", registers_how(os))
-}
-
-/// `status`'s names line: the local names, or when they start; and, when the
-/// OS does not hold them, that only tunlion's own commands resolve them.
-/// `meshes` is `l3::mesh_names()` (the label, then the local mesh name). Pure.
-pub(crate) fn status_names_line(os: &str, meshes: &[String], registered: bool) -> String {
-    if meshes.is_empty() {
+/// `status`'s names line, read from the doctor's row so the two can never
+/// disagree: the local names, or when they start; and, unless the OS holds
+/// them, the row's own word and reason. Pure.
+pub(crate) fn status_names_line(os: &str, f: &Facts) -> String {
+    let Some((_, word, detail, _)) = row(os, f) else {
         return BEFORE_SETUP.to_string();
-    }
-    let names = meshes.iter().map(|m| format!("<device>.{m}")).collect::<Vec<_>>().join(", ");
-    match registered {
-        true => format!("local names: <device>, {names}"),
-        false => format!("local names: <device>, {names}; {}", tools_only(os)),
+    };
+    let names = f.names.iter().map(|m| format!("<device>.{m}")).collect::<Vec<_>>().join(", ");
+    if word == SYSTEM_WIDE {
+        format!("local names: <device>, {names} (system-wide)")
+    } else {
+        format!("local names: <device>, {names}; {}: {detail} (`tunlion doctor` says more)", word.to_lowercase())
     }
 }
 
-/// The names and whether the OS holds them, for `status`: the OS is asked
-/// only once this device is in a mesh.
-pub(crate) fn status_inputs() -> (Vec<String>, bool) {
-    let names = crate::l3::mesh_names();
-    let registered = !names.is_empty() && crate::platform::names_facts::resolver().registered;
-    (names, registered)
-}
-
-/// `status --json`'s `names`. Pure.
-pub(crate) fn status_names_json(meshes: &[String], registered: bool) -> serde_json::Value {
-    match meshes.split_first() {
+/// `status --json`'s `names`: `system_wide` is the doctor's verdict. Pure.
+pub(crate) fn status_names_json(os: &str, f: &Facts) -> serde_json::Value {
+    match f.names.split_first() {
         None => serde_json::json!({ "started": false, "note": BEFORE_SETUP }),
         Some((label, rest)) => serde_json::json!({
             "started": true,
             "label": label,
             "local_name": rest.first(),
-            "system_wide": registered,
+            "system_wide": row(os, f).is_some_and(|r| r.1 == SYSTEM_WIDE),
         }),
     }
 }
 
-/// What decides whether names reach the system resolver here.
+/// The doctor's word when the OS resolves the names.
+const SYSTEM_WIDE: &str = "system-wide";
+
+/// What decides whether names reach the system resolver here. `doctor` and
+/// `status` both read these, once, through [`row`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
-    /// Every local name (the label, then the local mesh name), joined for
-    /// display; `None` before this device is in a mesh.
-    pub mesh: Option<String>,
+    /// Every local name (the label, then the local mesh name); empty before
+    /// this device is in a mesh.
+    pub names: Vec<String>,
     pub resolver: crate::platform::names_facts::Resolver,
 }
 
 /// The doctor row: tone, word, detail, and what to do; no row before this
 /// device is in a mesh. `os` is `std::env::consts::OS`. Pure.
 pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Option<String>)> {
-    let m = f.mesh.as_deref()?;
+    if f.names.is_empty() {
+        return None;
+    }
+    let m = f.names.join(", <device>.");
     const TOOLS: &str = "device names work only in tunlion's own commands (`tunlion shell`, the proxy)";
     let r = &f.resolver;
     if os == "linux" && !r.resolved {
@@ -94,14 +88,19 @@ pub(crate) fn row(os: &str, f: &Facts) -> Option<(Tone, &'static str, String, Op
     if !r.registered {
         return Some((Tone::Warn, "NOT REGISTERED", format!("{TOOLS}: {}", registers_how(os)), None));
     }
-    Some((Tone::Ok, "system-wide", format!("local names <device> and <device>.{m}"), None))
+    Some((Tone::Ok, SYSTEM_WIDE, format!("local names <device> and <device>.{m}"), None))
 }
 
-/// The facts on this host.
+/// The facts on this host. The OS is asked only once this device is in a
+/// mesh (before that there is nothing to register).
 pub(crate) fn facts() -> Facts {
     let names = crate::l3::mesh_names();
-    let mesh = (!names.is_empty()).then(|| names.join(", <device>."));
-    Facts { mesh, resolver: crate::platform::names_facts::resolver() }
+    let resolver = if names.is_empty() {
+        Default::default()
+    } else {
+        crate::platform::names_facts::resolver()
+    };
+    Facts { names, resolver }
 }
 
 #[cfg(test)]
@@ -110,7 +109,7 @@ mod tests {
 
     fn ok() -> Facts {
         Facts {
-            mesh: Some("lion".into()),
+            names: vec!["lion".into()],
             resolver: crate::platform::names_facts::Resolver { resolved: true, in_path: true, registered: true },
         }
     }
@@ -122,24 +121,46 @@ mod tests {
     }
 
     /// `status` says when names start, before setup; the local names after;
-    /// and one sentence when only tunlion's own commands resolve them.
+    /// and, unless the OS holds them, the doctor's word and reason. The owner
+    /// saw `status` say "only tunlion's own commands" while `doctor` said
+    /// "system-wide": two checks of the same thing. Now there is one, and
+    /// `status` reads the doctor's row for every resolver state.
     #[test]
     fn status_says_names_start_after_setup() {
-        let line = status_names_line("linux", &[], false);
-        assert_eq!(line, BEFORE_SETUP);
-        assert!(line.contains("device names start after `tunlion setup`") && !line.contains("mesh-name"));
-        assert_eq!(status_names_json(&[], false)["started"], false);
-        let after = vec!["aerukz4jvp".to_string(), "lion".to_string()];
-        assert_eq!(status_names_line("linux", &after, true), "local names: <device>, <device>.aerukz4jvp, <device>.lion");
-        assert_eq!(status_names_json(&after, true)["label"], "aerukz4jvp");
-        assert_eq!(status_names_json(&after, true)["local_name"], "lion");
-        assert!(!status_names_line("linux", &after, true).contains("tunlion.net"));
+        let none = Facts::default();
+        assert_eq!(status_names_line("linux", &none), BEFORE_SETUP);
+        assert!(BEFORE_SETUP.contains("device names start after `tunlion setup`") && !BEFORE_SETUP.contains("mesh-name"));
+        assert_eq!(status_names_json("linux", &none)["started"], false);
+        let after = Facts { names: vec!["aerukz4jvp".to_string(), "lion".to_string()], ..ok() };
+        assert_eq!(status_names_line("linux", &after), "local names: <device>, <device>.aerukz4jvp, <device>.lion (system-wide)");
+        assert_eq!(status_names_json("linux", &after)["label"], "aerukz4jvp");
+        assert_eq!(status_names_json("linux", &after)["local_name"], "lion");
+        assert!(!status_names_line("linux", &after).contains("tunlion.net"));
+        // status and doctor agree on every resolver state, on every system.
+        for os in ["linux", "windows", "macos"] {
+            for (resolved, in_path, registered) in
+                [(true, true, true), (true, true, false), (true, false, true), (false, true, true), (false, false, false)]
+            {
+                let f = Facts {
+                    resolver: crate::platform::names_facts::Resolver { resolved, in_path, registered },
+                    ..after.clone()
+                };
+                let (_, word, detail, _) = row(os, &f).unwrap();
+                let line = status_names_line(os, &f);
+                let wide = word == SYSTEM_WIDE;
+                assert_eq!(status_names_json(os, &f)["system_wide"], wide, "{os} {f:?}");
+                assert_eq!(line.ends_with("(system-wide)"), wide, "{os}: {line}");
+                if !wide {
+                    assert!(line.contains(&word.to_lowercase()) && line.contains(&detail), "{os}: {line}");
+                }
+            }
+        }
         // The sentence names what registers names on THIS system.
+        let unregistered = |os| status_names_line(os, &with(|r| r.registered = false));
         for (os, how, not) in [("linux", "running as root", "--install"), ("windows", "--install --system", "root"), ("macos", "network helper", "root")] {
-            let tools = status_names_line(os, &after, false);
+            let tools = unregistered(os);
             assert!(tools.contains(how) && !tools.contains(not), "{os}: {tools}");
         }
-        assert_eq!(status_names_json(&after, false)["system_wide"], false);
     }
 
     #[test]
@@ -163,7 +184,7 @@ mod tests {
             assert!(detail.contains(how) && !detail.contains("polkit"), "{os}: {detail}");
             assert_eq!(row(os, &ok()).unwrap().1, "system-wide", "{os}");
         }
-        assert_eq!(row("linux", &Facts { mesh: None, ..ok() }), None);
+        assert_eq!(row("linux", &Facts { names: vec![], ..ok() }), None);
         assert_eq!(row("windows", &Facts::default()), None);
     }
 }

@@ -463,7 +463,10 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             ui::caution(
                 &format!("{peer} did not answer whether this device is one of its owner's devices, so this is only a pairing"),
                 None,
-                &[format!("to make it one: on {peer} run `tunlion add <this device>`, then `tunlion join <code>` here")],
+                &[format!(
+                    "to make it one: on {peer} run `tunlion add {}`, then the `tunlion join` line it prints, here",
+                    crate::refusal::word(&crate::display_name())
+                )],
             );
             None
         }
@@ -471,7 +474,10 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             ui::caution(
                 &format!("{peer} sent a certificate this device could not accept, so this is only a pairing"),
                 Some(why.as_str()),
-                &[format!("on {peer}: `tunlion add <this device>`, then `tunlion join <code>` here")],
+                &[format!(
+                    "on {peer}: `tunlion add {}`, then the `tunlion join` line it prints, here",
+                    crate::refusal::word(&crate::display_name())
+                )],
             );
             Some(crate::exit_codes::reported_because(
                 crate::exit_codes::ExitKind::Other,
@@ -934,7 +940,7 @@ pub(crate) fn shell_not_granted_hint(
     match grant_vs_ceiling(ceiling, "shell", false) {
         GrantVsCeiling::AlreadyCovered => None,
         GrantVsCeiling::Proceed => Some(format!(
-            "shell was not granted to {}; its owner can grant one later with owner proof ({})",
+            "shell was not granted to {}; to grant it later, run here: {}",
             crate::refusal::word(name),
             crate::refusal::owner_grant_shell_here(name)
         )),
@@ -2962,13 +2968,12 @@ mod promise_tests {
         };
         let caps = default_device_ceiling();
 
-        // An owner's own device: no ceiling binds it, so a grant is the way,
-        // made with owner proof.
+        // An owner's own device: no ceiling binds it, so a grant here is the
+        // way, naming both devices by name.
         let hint = shell_not_granted_hint("p5-b", &caps, None).expect("a hint is printed");
-        // Copyable: the subject's and this device's keys, or a named placeholder.
-        assert!(hint.contains("tunlion grant "), "{hint}");
-        assert!(hint.contains(" shell --on "), "{hint}");
-        assert!(!hint.contains("<key>"), "an unnamed placeholder cannot be copied: {hint}");
+        assert!(hint.contains("tunlion grant p5-b shell --on "), "{hint}");
+        // Copyable as printed: no key and no placeholder to type in.
+        assert_eq!(crate::tests::hint_problems(&hint), Vec::<String>::new(), "{hint}");
         assert_eq!(grant_vs_ceiling(None, "shell", false), GrantVsCeiling::Proceed);
 
         // A delegated device whose ceiling excludes shell: `grant` refuses,
@@ -3015,7 +3020,7 @@ mod promise_tests {
 /// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
 /// which a shell reads as an unterminated quote. Pure.
 pub(crate) fn rename_hint(name: &str) -> String {
-    format!("tunlion devices rename {} <name>", crate::refusal::word(name))
+    format!("tunlion devices rename {} <new-name>", crate::refusal::word(name))
 }
 
 /// What to say when a pairing filed the peer as EXTERNAL because the two
@@ -3058,11 +3063,11 @@ pub(crate) fn external_pairing_notice(
 mod hint_quoting_tests {
     use super::rename_hint;
 
-    /// What a POSIX shell makes of a hint line: its argv, `<name>` filled in.
+    /// What a POSIX shell makes of a hint line: its argv, `<new-name>` filled in.
     /// Unix only, by a runtime check (the hints use PowerShell quoting on
     /// Windows, and platform cfg blocks belong in platform/).
     fn sh_argv(line: &str) -> Vec<String> {
-        let line = line.replace("<name>", "NewName");
+        let line = line.replace("<new-name>", "NewName");
         let out = crate::platform::command("sh")
             .arg("-c")
             .arg(format!("set -- {line}; for a; do printf '%s\\0' \"$a\"; done"))
@@ -3086,7 +3091,7 @@ mod hint_quoting_tests {
             assert_eq!(argv, ["tunlion", "devices", "rename", name, "NewName"], "{hint}");
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {hint}");
         }
-        assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <name>");
+        assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <new-name>");
         assert!(!rename_hint("Abdul's iPad").contains("Abduls"));
     }
 
