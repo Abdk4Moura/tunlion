@@ -649,7 +649,6 @@ fn credential(v: &Value) -> Result<Credential, Refusal> {
     Ok(c)
 }
 
-/// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
 /// The most keys one removal keeps.
 pub const MAX_KEEP: usize = 256;
 
@@ -679,6 +678,7 @@ fn keep_list(v: &Value) -> Result<Vec<PublicKey>, Refusal> {
     xs.iter().map(PublicKey::from_value).collect()
 }
 
+/// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
 fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
     let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
     let gs = xs.iter().map(get_text).collect::<Result<Vec<_>, _>>()?;
