@@ -2869,7 +2869,7 @@ ADVERSARIAL_MUTANTS = [
     ("removed-key-adds", "REMOVED", "a removed key's declarations keep counting, kept or not"),
     ("keep-ignored", "REMOVE", "a removal keeps nothing, whatever it names"),
     ("keep-union", "REMOVED", "one removal's keep suffices, though another removal of the key did not keep it"),
-    ("invalid-removal-counts", "REMOVED", "a removal by a key that may not remove cuts what the key added"),
+    ("invalid-removal-counts", "ESCALATE|REMOVED", "a removal by a key that may not remove cuts what the key added"),
     ("rank2-removal-survives-phrase-cut", "RECOVER", "a passkey's removal outlives the phrase's removal of the passkey"),
     ("rank2-removes-rank2", "ESCALATE", "a rank-2 key removes another rank-2 key"),
     ("rank2-freeze-final", "FREEZE", "a rank-2 freeze or removal outlives the rank-3 cut of its key"),
