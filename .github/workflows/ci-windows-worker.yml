@@ -174,7 +174,6 @@ jobs:
           Get-CimInstance Win32_Process -Filter "Name = 'tunlion.exe'" |
             Select-Object ProcessId, ParentProcessId | Format-Table | Out-String | Write-Host
           "up --detach pid: $($p.Id)" | Write-Host
-          & tunlion.exe id 2>&1 | Select-Object -First 3
 
       - name: Name this box to its caller
         uses: actions/upload-artifact@v4

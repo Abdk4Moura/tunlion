@@ -42,7 +42,6 @@ use std::sync::{Arc, Mutex};
 use filament_transport::clock::Instant;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 /// The code's own lifetime, matching the server's `pair-create` TTL.
 const CODE_TTL: Duration = Duration::from_secs(600);
@@ -413,7 +412,7 @@ pub async fn drive(
         ports.host.clone(),
     );
 
-    let mut stream_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut stream_tasks = crate::send::stream::StreamTasks::default();
     let result = match cancel
         .run(drive_over(
             &request,
@@ -440,7 +439,7 @@ pub async fn drive(
     // then drops the WebRTC/QUIC transports, and `Signaling::shutdown` sends the
     // Socket.IO disconnect, closes the websocket, and joins the reader and
     // forwarder. The forwarder's own timeout bounds a peer that ignores Close.
-    for task in stream_tasks {
+    for task in stream_tasks.drain() {
         task.abort();
         let _ = task.await;
     }
@@ -462,7 +461,7 @@ async fn drive_over(
     sess: &mut Session,
     rx: &mut mpsc::UnboundedReceiver<Ev>,
     conn: &mut Conn,
-    stream_tasks: &mut Vec<JoinHandle<()>>,
+    stream_tasks: &mut crate::send::stream::StreamTasks,
     outgoing: Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
     known_target: Option<(String, String)>,
 ) -> Result<SendSummary, SendFailure> {
@@ -1121,7 +1120,9 @@ async fn drive_over(
                     let source_failed = source_failed.clone();
                     let log = ports.log.clone();
                     let present = ports.present.clone();
-                    stream_tasks.push(tokio::spawn(async move {
+                    let stream_id = id.clone();
+                    stream_tasks.start(stream_id, |stop| tokio::spawn(async move {
+                        let replaced = stop.clone();
                         match crate::send::stream::stream_one(
                             out,
                             transports,
@@ -1132,9 +1133,12 @@ async fn drive_over(
                             tx2.clone(),
                             log,
                             present,
+                            stop,
                         )
                         .await
                         {
+                            // Replaced by a later accept: the new stream reports.
+                            _ if replaced.load(std::sync::atomic::Ordering::SeqCst) => {}
                             Ok(()) => {
                                 let _ = tx2.send(Ev::TransferDone(id));
                             }
@@ -1231,7 +1235,7 @@ async fn drive_over(
     // The success path joins every transfer it started before reporting the
     // summary; an error/cancel path leaves them to `drive`'s teardown, which
     // aborts and joins the same vector.
-    for task in stream_tasks.drain(..) {
+    for task in stream_tasks.drain() {
         let _ = task.await;
     }
     let out = outgoing.lock().await;

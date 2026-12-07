@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createSignaling } from './signaling.js'
+import { signalGate, claimOnce, waitForSignal, pairTimeoutReason, signalUnavailable, shareEarlyCreate, createKey } from './signalReady.js'
 import { createSession } from './session.js'
 import { PeerLink, politeRole, legacyPoliteRole } from './webrtc.js'
 import { api } from './api.js'
@@ -26,7 +27,7 @@ export const versionStatus = (which) => (which === 'newer'
   ? 'the other side runs a newer tunlion; update this one'
   : 'the other side runs an older tunlion; update it')
 // APPLICATION/resilience-manager — pure recovery decisions (Phase 2).
-import { decideStallEscalation, decideStuckRecovery, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
+import { decideStallEscalation, decideStuckRecovery, applyRotation, shouldRebuildLink, linkIsLive, reconcileDigest } from '../net/app/recovery.js'
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
@@ -43,6 +44,15 @@ function hueFor(seed) {
   return h
 }
 const colorFor = (seed) => `hsl(${hueFor(seed)} 70% 55%)`
+
+// What a person sees when an action of theirs could not reach the server.
+const UNREACHED = "couldn't reach the tunlion server, so the code was not used. Check your connection and enter it again"
+const NOT_RESPONDING = "the server isn't responding. Check your connection and try again."
+const SEND_FAILED = "this page couldn't send the code, so it was not used. Reload the page and enter it again."
+const SETUP_BROKEN = "this page couldn't set up its connection, so the code was not used. Reload the page and enter it again."
+const SETUP_BROKEN_ACTION = "this page couldn't set up its connection. Reload the page and try again."
+// The budget an early create or room switch waits for the channel.
+const SIGNAL_WAIT_MS = 12000
 
 function roomFromUrl() {
   const m = window.location.pathname.match(/^\/rooms\/([^/]+)/)
@@ -84,6 +94,18 @@ export function useTunlion() {
   const [superseded, setSuperseded] = useState(null)
 
   const sigRef = useRef(null)
+  // Opens with the channel once its first room join is welcomed. A user action
+  // that needs the channel (claim, create, room switch) waits on it; nothing
+  // that a person started may find sigRef empty and silently do nothing.
+  const gateRef = useRef(null)
+  if (!gateRef.current) gateRef.current = signalGate()
+  const createWaitRef = useRef(null) // an early create in flight (one code per burst of clicks)
+  // What an action that got no channel within its budget says: reload when
+  // no retry can work on this page, else check the connection and try again.
+  const unavailableText = () => (signalUnavailable(gateRef.current) === 'final' ? SETUP_BROKEN_ACTION : NOT_RESPONDING)
+  // The page's last away/back hint, kept so one given before the channel
+  // exists is sent when it opens instead of being dropped.
+  const awayWantedRef = useRef(false)
   const sessionRef = useRef(null) // C30 convergent session, owns the repair loop
   // Live socket truth for non-render code paths (state in closures goes
   // stale). Set everywhere setConnected is.
@@ -119,6 +141,7 @@ export function useTunlion() {
   const attemptsRef = useRef(new Map()) // peerId -> watchdog retry count (#8)
   const relayedRef = useRef(new Map()) // peerId -> relay-preferred rebuild count (P1: at-most-once escalation)
   const makeLinkRef = useRef(null) // lets onStuck re-create a link without closure cycles
+  const rotationsRef = useRef(new Map()) // peerId -> recent rotation rebuild timestamps (budget)
   const prevScopeRef = useRef('auto') // restore the discovery bar after a code is used
 
   // ---- snapshot helpers (keep React state in sync with the live PeerLinks) --
@@ -638,6 +661,26 @@ export function useTunlion() {
           link.close()
           makeLinkRef.current?.({ id, name, uid, relayOnly: true })
         },
+        // The peer rebuilt its peer connection (its answer carries a new pc
+        // tag): this one can never reach the new DTLS endpoint. Replace it; the
+        // hook-owned stores resume any unfinished transfer, and the PTY
+        // reattaches by its session id, on the fresh link.
+        // Budgeted (decideRotation): past it the peer fails.
+        onRotated: () => {
+          if (linksRef.current.get(id) !== link) return
+          linksRef.current.delete(id)
+          link.close()
+          applyRotation({
+            store: rotationsRef.current,
+            id,
+            now: Date.now(),
+            rebuild: () => makeLinkRef.current?.({ id, name, uid, relayOnly }),
+            fail: () => {
+              log.warn('rtc: peer keeps answering from rebuilt connections, giving up on it', id.slice(-6))
+              updatePeer(id, { status: 'failed' })
+            },
+          })
+        },
         onStuck: () => {
           linksRef.current.delete(id)
           link.close()
@@ -703,7 +746,9 @@ export function useTunlion() {
         }
       }
     } catch {}
-    ;(async () => {
+    // Re-runnable: a failed setup is run again when the person retries (a
+    // fresh latch per run, see signalGate), never on its own.
+    const setup = async (run) => {
       // Auto room ('people near you' via shared network) unless the URL pins one.
       // Both requests go out together: the room does not depend on the config,
       // and in series they cost one extra round trip before the socket opens.
@@ -732,7 +777,9 @@ export function useTunlion() {
       setRoomScope(scope)
 
       const sig = await createSignaling(cfg)
+      if (cancelled) { sig.leave?.(); sig.suspend?.(); return } // a cleaned-up mount keeps no channel
       sigRef.current = sig
+      run.built = true // from here a failure is final: a second channel would fight this one
       installTel(tabUid())
       linkdiag.installEnv() // link-diagnostics: env/network taps (vis, online, conn, pagehide)
       const myName = myNameRef.current || loadDeviceName()
@@ -804,6 +851,9 @@ export function useTunlion() {
         setMe({ id, name: myNameRef.current || myName, color: colorFor(id) })
         setConnected(true)
         connectedRef.current = true
+        // The room join is answered: a code typed before this is claimed now,
+        // and an away hint given before it is sent.
+        if (gateRef.current.opened(sig) && awayWantedRef.current) sig.away?.(true)
         existing.forEach((p) => makeLink({ id: p.id, name: p.name, uid: p.uid }))
         subscribeKnown() // re-introduce any known device the wipe-era logic lost
       })
@@ -971,7 +1021,7 @@ export function useTunlion() {
             // Without a single fingerprint pair this says so (`link`), and
             // the pairing fails with that reason rather than waiting.
             respondToChallenge(data, fps, {
-              send: (frame) => sigRef.current?.signal(from, frame),
+              send: (frame) => sigRef.current.signal(from, frame),
               onVersion: (which) => versionStopRef.current(from, which),
             })
           }
@@ -1060,13 +1110,32 @@ export function useTunlion() {
       sig.join(room, myName, uidRef.current, genRef.current)
       session.kick() // independent of subscribeKnown (which no-ops with 0 devices)
       subscribeKnown()
-    })()
+    }
+    const runSetup = () => {
+      const run = { built: false } // per run: a remount's stale sigRef must not count
+      setup(run).catch((e) => {
+        if (cancelled) return // a cleaned-up mount's failure is not this page's
+        // /api/config or /api/room failed: no channel on this run. Anything
+        // waiting for it is told so instead of waiting in silence.
+        log.warn('signalling setup failed:', e?.message || e)
+        tel('signalling-setup-failed', {})
+        // Only a run that failed before building its channel can be re-run;
+        // a second channel on this page would fight the first.
+        if (run.built) gateRef.current.setSetup(null)
+        gateRef.current.setupFailed(e)
+      })
+    }
+    gateRef.current.setSetup(runSetup)
+    runSetup()
     return () => {
       cancelled = true
       sessionRef.current?.stop() // clear the 5s loop (HMR/unmount leak otherwise)
       if (pakeTickRef.current) clearInterval(pakeTickRef.current)
       pakeTickRef.current = null
       sigRef.current?.leave()
+      // A remount (dev StrictMode, HMR) builds a new channel: a ready or failed
+      // latch is replaced; a pending one carries its queued claim over.
+      gateRef.current.reset()
       linksRef.current.forEach((l) => l.close())
       linksRef.current.clear()
     }
@@ -1113,9 +1182,10 @@ export function useTunlion() {
   // ---- room switching (Part B: pair across networks with a code) -----------
   // (referenced from the bootstrap pair-matched handler via ref)
   // Reuses the live socket: drop the current peers, leave, and re-join. No reload.
+  // Callers hold a ready channel (the pair-matched handler, useAutoRoom after
+  // waiting for it), so a missing one is a bug that throws, never a no-op.
   const rejoin = useCallback((newRoomId, scope) => {
     const sig = sigRef.current
-    if (!sig) return
     linksRef.current.forEach((l) => l.close())
     linksRef.current.clear()
     setPeers([])
@@ -1269,7 +1339,7 @@ export function useTunlion() {
       claimer: !!cfg.claim,
       // Read the bound sid at call time: a partner that rejoined under a
       // fresh sid is rebound in peer-joined, and the ceremony follows it.
-      sendSignal: (payload) => sigRef.current?.signal(pakePeerRef.current || peerId, payload),
+      sendSignal: (payload) => sigRef.current.signal(pakePeerRef.current || peerId, payload),
       getFingerprints: () => linksRef.current.get(pakePeerRef.current || peerId)?.fingerprints() || null,
       getStaleFingerprints: () => {
         const sid = pakePeerRef.current || peerId
@@ -1359,8 +1429,32 @@ export function useTunlion() {
     if (pairTimerRef.current) clearTimeout(pairTimerRef.current)
     pairTimerRef.current = setTimeout(() => {
       pairTimerRef.current = null
+      // A claim still waiting for the channel never reached the server: the
+      // code is unused, so say that rather than blame the other device.
+      if (pairTimeoutReason(pendingPakeRef.current) === 'unreached') {
+        failPairing(UNREACHED, 'no-signalling')
+        return
+      }
       failPairing('the other device did not finish pairing. Nothing was stored. Check the code and ask for a fresh one if it was already used.', 'timeout')
     }, ms)
+  }, [failPairing])
+
+  // Claim a typed code's nameplate exactly once, as soon as the channel is
+  // ready. Until then the box says it is connecting; the pair timeout armed by
+  // the caller still bounds the whole attempt. A failed channel, or a
+  // superseded attempt, sends nothing; the former says why.
+  const claimWhenReady = useCallback((attempt) => {
+    setPairStatus('pairing')
+    claimOnce(gateRef.current, attempt, {
+      isCurrent: () => pendingPakeRef.current === attempt,
+      onQueued: () => { setPairStatus('connecting'); tel('pair-claim-queued', {}) },
+      send: (sig) => { sig.pairClaimV2(attempt.nameplate); setPairStatus('pairing') },
+    }).then((outcome) => {
+      if (pendingPakeRef.current !== attempt) return
+      if (outcome === 'unreached') failPairing(UNREACHED, 'no-signalling')
+      else if (outcome === 'final') failPairing(SETUP_BROKEN, 'setup-broken')
+      else if (outcome === 'send-failed') failPairing(SEND_FAILED, 'send-failed')
+    })
   }, [failPairing])
 
   const pairWithCode = useCallback(async (code) => {
@@ -1393,11 +1487,11 @@ export function useTunlion() {
       setPairStatus('that does not look like a full code. Type the whole thing, e.g. brave-otter-3141')
       return
     }
-    pendingPakeRef.current = { nameplate, password, claim: true }
-    setPairStatus('pairing')
+    const attempt = { nameplate, password, claim: true }
+    pendingPakeRef.current = attempt
     armPairTimeout(60000)
-    sigRef.current?.pairClaimV2(nameplate)
-  }, [armPairTimeout])
+    claimWhenReady(attempt)
+  }, [armPairTimeout, claimWhenReady])
 
   // L1-a: RECEIVE WITH CODE, claim a transfer code, run the SAME ephemeral
   // SPAKE2 ceremony as pairWithCode, but DISCARD the agreed secret (it only
@@ -1426,20 +1520,32 @@ export function useTunlion() {
     }
     // `ephemeral:true` is the only difference from pairWithCode: the agreed
     // secret authenticates this transfer and is then discarded (never stored).
-    pendingPakeRef.current = { nameplate, password, ephemeral: true, claim: true }
-    setPairStatus('pairing')
+    const attempt = { nameplate, password, ephemeral: true, claim: true }
+    pendingPakeRef.current = attempt
     armPairTimeout(60000)
-    sigRef.current?.pairClaimV2(nameplate)
-  }, [armPairTimeout])
+    claimWhenReady(attempt)
+  }, [armPairTimeout, claimWhenReady])
 
   // Mint a single-use speakable code (or register a chosen keyword). We STAY in
   // the current room while waiting; the big code is shown until it's claimed.
-  const generateCode = useCallback(async (keyword) => {
-    const sig = sigRef.current
-    if (!sig) return null
+  const generateCodeNow = useCallback(async (keyword) => {
     const kw = typeof keyword === 'string' ? keyword : null // UI passes the click event
     const t0 = Date.now()
-    tel('pair-create-click', { up: connectedRef.current })
+    tel('pair-create-click', { up: connectedRef.current, ready: !!gateRef.current.ready })
+    // A click while the page still loads waits for the channel, within the
+    // same budget a known-down socket gets below, and says so either way: a
+    // create that finds no channel must not just do nothing.
+    let sig = gateRef.current.ready
+    if (!sig) {
+      setPairStatus('connecting-server')
+      sig = await waitForSignal(gateRef.current, SIGNAL_WAIT_MS)
+      if (!sig) {
+        tel('pair-create-blocked', { afterMs: Date.now() - t0, before: 'signalling' })
+        setPairStatus(unavailableText())
+        return null
+      }
+      setPairStatus((s) => (s === 'connecting-server' ? null : s))
+    }
     // C24 zombie fix, measured live: a hidden mobile tab's socket dies ~5s
     // after hiding and takes ~4.3s to recover after refocus, exactly when
     // people tap CREATE CODE. So: if the socket is known-dead, reconnect and
@@ -1472,6 +1578,7 @@ export function useTunlion() {
       if (!(await waitUp(12000))) {
         tel('pair-create-blocked', { afterMs: Date.now() - t0 })
         telFlush()
+        setPairStatus(NOT_RESPONDING)
         return null
       }
     }
@@ -1548,7 +1655,7 @@ export function useTunlion() {
           } else {
             tel('pair-create-timeout', { afterMs: Date.now() - t0 })
             telFlush()
-            setPairStatus("the server isn't responding. Check your connection and try again.")
+            setPairStatus(NOT_RESPONDING)
             finish(null)
           }
         }, 5000)
@@ -1596,10 +1703,31 @@ export function useTunlion() {
     })
   }, [])
 
+  // Clicks before the channel is ready share one create, so a burst of early
+  // clicks mints one code, not one per click, once it opens.
+  const generateCode = useCallback((keyword) => {
+    const early = createWaitRef.current
+    if (shareEarlyCreate(early, gateRef.current.ready, keyword)) return early.p
+    const p = generateCodeNow(keyword)
+    if (!gateRef.current.ready) {
+      const entry = { key: createKey(keyword), p }
+      createWaitRef.current = entry
+      p.finally(() => { if (createWaitRef.current === entry) createWaitRef.current = null })
+    }
+    return p
+  }, [generateCodeNow])
+
   rejoinRef.current = rejoin
 
   const useAutoRoom = useCallback(async () => {
     setRoomCode(null)
+    // A room switch needs the channel it switches: wait for it within the
+    // create budget, showing that, and say so if it does not come.
+    if (!gateRef.current.ready) {
+      setPairStatus('connecting-server')
+      if (!(await waitForSignal(gateRef.current, SIGNAL_WAIT_MS))) { setPairStatus(unavailableText()); return }
+      setPairStatus((s) => (s === 'connecting-server' ? null : s))
+    }
     const auto = await fetch(api('/api/room')).then((r) => r.json())
     setNetwork(auto.network)
     rejoin(auto.room, 'auto')
@@ -1687,12 +1815,16 @@ export function useTunlion() {
         runRecovery()
       }, 250)
     }
+    const sayAway = (on) => {
+      awayWantedRef.current = on
+      gateRef.current.ready?.away?.(on) // not ready yet: sent when it opens
+    }
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        sigRef.current?.away?.(false)
+        sayAway(false)
         recover()
       } else {
-        sigRef.current?.away?.(true)
+        sayAway(true)
         for (const link of linksRef.current.values()) link.sendBrb?.(120)
       }
     }
@@ -1702,7 +1834,7 @@ export function useTunlion() {
     // running. Capture phase: the file inputs stop the click's propagation.
     const onPickerClick = (e) => {
       const el = e.target
-      if (el && el.tagName === 'INPUT' && el.type === 'file') sigRef.current?.away?.(true)
+      if (el && el.tagName === 'INPUT' && el.type === 'file') sayAway(true)
     }
     document.addEventListener('click', onPickerClick, true)
     // M3: a network change is a full recovery trigger, not just a relay probe. On

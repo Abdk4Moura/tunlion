@@ -21,6 +21,7 @@ import { mintNameplate } from '../lib/words.js'
 import { deviceRowKey, devicesDedupe } from '../lib/devices.js'
 import { oneRowPerDevice } from '../net/app/peerRows.js'
 import { secondsLeft, durationLabel } from '../net/app/temporaryAccess.js'
+import { codeFeedback } from './codeFeedback.js'
 
 // Relay honesty (transport-resilience P1, §3.5). Relay (TURN) is still
 // end-to-end encrypted but is NOT a direct link; the "no middleman on the wire"
@@ -61,27 +62,6 @@ const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'u
 
 function peerName(p) {
   return p.known || p.verified || p.name
-}
-
-// Turn the hook's pairStatus into the design's failure text (B7): what happened,
-// then one next action. Anything not recognised is shown as the hook wrote it.
-function codeFeedback(ps) {
-  if (!ps) return null
-  if (ps === 'pairing') return { tone: 'wait', text: 'Checking the code…' }
-  if (ps === 'paired') return { tone: 'ok', text: 'Code accepted. Both sides proved they hold the same code.' }
-  if (ps === 'connected') return { tone: 'ok', text: 'Code accepted. Waiting for the file.' }
-  if (ps === 'temporary') return { tone: 'ok', text: 'Code accepted. This code gives temporary access, shown below.' }
-  if (ps === 'received') return { tone: 'ok', text: 'Received. Save the file from the list below.' }
-  const s = String(ps)
-  if (/key confirmation failed/i.test(s)) return { tone: 'bad', text: "That code didn't match. Check the words and try again.", action: 'Try again' }
-  if (/did not work|expired|already used/i.test(s)) return { tone: 'bad', text: "That code didn't work. It may be mistyped, already used (codes work once), or expired. Ask for a new one.", action: 'Enter another code' }
-  if (/left before/i.test(s)) return { tone: 'bad', text: 'The other device left before you connected. Ask for a new code.', action: 'Enter another code' }
-  if (/did not finish/i.test(s)) return { tone: 'bad', text: "The other device didn't finish. Nothing was kept. Ask for a new code.", action: 'Enter another code' }
-  if (/too many attempts/i.test(s)) return { tone: 'bad', text: 'Too many tries. Wait a moment, then try again.', action: 'Try again' }
-  if (/missing its number|full code|not valid/i.test(s)) return { tone: 'bad', text: 'That is not a full code. A code is words and a number, like brave-otter-3141.', action: 'Try again' }
-  if (/runs an? (older|newer) tunlion/i.test(s)) return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) + '. Nothing was kept.' }
-  if (/older version/i.test(s)) return { tone: 'bad', text: 'The other device runs an older tunlion and cannot connect securely. Update it. Nothing was kept.' }
-  return { tone: 'bad', text: s.charAt(0).toUpperCase() + s.slice(1) }
 }
 
 // Temporary access redeemed by code: what the other device offers, for how
@@ -451,6 +431,8 @@ function CodeBox({ state, onPairWithCode, onReceiveWithCode, initialCode, openEn
   const fb = ps && (submitted || ps !== 'pairing') ? codeFeedback(ps) : null
   const invalid = fb && fb.tone === 'bad'
   const retry = () => {
+    if (fb && fb.resubmit) { submit(); return }
+    if (fb && fb.reload) { try { window.location.reload() } catch (e) {} ; return }
     if (fb && fb.action === 'Enter another code') setCode('')
     setSubmitted(false)
     try { inputRef.current && inputRef.current.focus() } catch (e) {}
@@ -957,7 +939,7 @@ export default function Tunlion(props) {
   const createCustom = (typed) => { setCustomizing(false); onGenerateCode && onGenerateCode(typed) }
 
   const scope = state.roomScope || 'auto'
-  const waiting = scope === 'code' || state.pairStatus === 'pairing' || peers.some((p) => p.status === 'connecting')
+  const waiting = scope === 'code' || state.pairStatus === 'pairing' || state.pairStatus === 'connecting' || state.pairStatus === 'connecting-server' || peers.some((p) => p.status === 'connecting')
   const asks = (state.pendingKeeps || []).length + (state.pendingPakeKeep || []).length
 
   // ---- header ---------------------------------------------------------------
