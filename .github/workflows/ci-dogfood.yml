@@ -123,7 +123,7 @@ jobs:
           echo "== provenance"
           echo "date=$(date -u +%FT%TZ)"; sha256sum "$TUNLION_BIN" | cut -c1-16; "$TUNLION_BIN" --version
           echo "== joining (foreground, isolated dir, debug, 120 s)"
-          TUNLION_LOG=debug RUST_LOG=debug timeout 120 "$TUNLION_BIN" up --userspace --dir "$job/dir" --no-interactive >"$LOG" 2>&1
+          TUNLION_LOG=debug RUST_LOG=debug TUNLION_DEBUG=1 timeout 120 "$TUNLION_BIN" up --userspace --dir "$job/dir" --no-interactive >"$LOG" 2>&1
           echo "up rc=$?"
           echo "== frames, with direction"
           grep -E "ctl rx .*(l3-nonce|fleet-hello|authkey)" "$LOG" | mask | sed 's/^/IN   /' | head -40
@@ -135,6 +135,7 @@ jobs:
           if grep -qE "fleet-hello (decision|sent)|hello over" "$LOG"; then echo "hello_sent=yes"; else echo "hello_sent=NO"; fi
           if grep -qE "fleet verified|fleet-verified" "$LOG"; then echo "verified=yes"; else echo "verified=NO"; fi
           grep -E "authkey-redeem|membership|no member answered|Error" "$LOG" | mask | tail -6 | sed 's/^/redeem /'
+          echo "== full joiner log (masked)"; mask <"$LOG" | head -60
           echo "== log line count: $(wc -l <"$LOG")"
           exit 1
       - name: Join and serve with one command
