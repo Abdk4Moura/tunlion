@@ -540,8 +540,7 @@ import json, sys
 docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 assert docs[0].get("event") == "code", docs
 last = docs[-1]
-assert last.get("outcome") != "member", docs
-assert last.get("outcome") == "external" or last.get("ok") is False, docs
+assert last.get("ok") is True and last.get("outcome") == "external", docs
 PY
 then
   ok "K6c: a joiner of another owner is never reported as member"
