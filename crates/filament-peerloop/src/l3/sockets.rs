@@ -11,8 +11,6 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::packet::{TCP, UDP};
-
 /// A socket bound to one local address and port, with its transport protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoundSocket {
@@ -35,8 +33,8 @@ pub fn parse_table(text: &str, proto: u8, v6: bool, tcp: bool) -> Result<Vec<Bou
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let f: Vec<&str> = line.split_whitespace().collect();
-        if n == 0 || f.first().is_some_and(|s| *s == "sl") {
-            continue; // the header
+        if f.first().is_some_and(|s| *s == "sl") {
+            continue; // the header row
         }
         if f.len() < 4 {
             return Err(format!("row {n}: {} fields", f.len()));
@@ -88,6 +86,8 @@ fn v6_addr(s: &str) -> Result<Ipv6Addr, String> {
 /// Every socket bound on this host, freshly read.
 #[cfg(target_os = "linux")]
 pub fn snapshot() -> Snapshot {
+    use crate::packet::{TCP, UDP};
+
     let mut out = Vec::new();
     for (path, proto, v6, tcp) in [
         ("/proc/net/tcp", TCP, false, true),
