@@ -88,9 +88,9 @@ fn signers_by_kind() {
     assert!(st.insert(&okmac.raw(r1), &Ed25519).is_ok());
     let r2 = Object::CredAdd { cred: cred(CredKind::Passkey, Key::new(5).pk(), None) };
     assert_eq!(st.insert(&okmac.raw(r2.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
-    let rm = Object::CredRm { key: Key::new(4).pk() };
+    let rm = Object::CredRm { key: Key::new(4).pk(), keep: vec![] };
     assert_eq!(st.insert(&okmac.raw(rm.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
-    let exc = Object::Exception { device: [6; 32], subject: [7; 32], verb: Verb::Shell, until: 9 };
+    let exc = Object::Exception { device: [6; 32], subject: [7; 32], verb: Verb::Shell, until: Some(9) };
     assert_eq!(st.insert(&okmac.raw(exc.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
     for o in [r2, rm, exc] {
         assert!(st.insert(&phrase.raw(o), &Ed25519).is_ok());
@@ -138,7 +138,7 @@ fn a_second_signature_scheme_plugs_in() {
     assert_eq!(st.insert(&freeze.encode(), &Ed25519), Err(Refusal::Signature));
     assert!(matches!(st.insert(&freeze.encode(), &WithStandIn), Ok(Inserted::New(_))));
     // a passkey is rank 2: it may remove a credential
-    let rm = Signed::sign(Object::CredRm { key: Key::new(3).pk() }, passkey.clone(), stand_in_sig);
+    let rm = Signed::sign(Object::CredRm { key: Key::new(3).pk(), keep: vec![] }, passkey.clone(), stand_in_sig);
     assert!(st.insert(&rm.encode(), &WithStandIn).is_ok());
     // a P-256 key is never a device key
     let publish = Signed::sign(Object::Publish { service: "web".into(), port: 80 }, passkey, stand_in_sig);
