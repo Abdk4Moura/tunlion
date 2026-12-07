@@ -1472,9 +1472,9 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if spawn_first(&cmds) {
                 c.say(3, format!("Opened a terminal with tl shell {name}."));
             } else {
-                // TODO(Q4, open): the fallback when no terminal starts. Until
-                // the owner settles it, the window points at the web shell.
-                c.toast(format!("No terminal found. Pick one in Settings, or open {name}'s shell at tunlion.autumated.com."), wm::PICK_TERMINAL, false);
+                // The owner's answer: when no terminal starts, say so and
+                // offer Settings; a pointer to the web shell comes later.
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
             }
         });
     }

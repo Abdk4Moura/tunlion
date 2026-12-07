@@ -174,11 +174,10 @@ desktop-window-design.md with the owner's settled answers.
   never reorder on a poll. Status is words beside a dot ("online · via
   relay", "offline · seen 3d ago"), never a button.
 - **A device's page** leads with its verbs: Open a shell (the system
-  terminal running `tl shell NAME`; the window never hosts a shell; the
-  browser's web shell when no terminal starts), Send files, Open folders
-  (`tl mount`, then the folder in Finder or Explorer). When no terminal
-  starts, the window says to pick one in Settings, or to open the shell at
-  tunlion.autumated.com (Q4's fallback is still open). Then the plain lines
+  terminal running `tl shell NAME`; the window never hosts a shell), Send
+  files, Open folders (`tl mount`, then the folder in Finder or Explorer).
+  When no terminal starts, the window says "No terminal found; pick one in
+  Settings", with Open Settings. Then the plain lines
   ("studio can use this Mac for: files, folders"; the other direction only
   where `devices NAME --json` says it), a reachability sentence with Check
   now (`reach --json`), recent activity, and Details folded away. A `⋯`
