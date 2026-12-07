@@ -626,7 +626,9 @@ pub(crate) fn check_cred_removal_allowed(
         return Err(err(ExitKind::Denied, "a credential cannot remove itself"));
     }
     // Only the phrase (rank 3) removes a passkey or a primary-device key
-    // (rank 2); rank 2 or more removes an owner-device key (rank 1).
+    // (rank 2); rank 2 or more removes an owner-device key (rank 1). The
+    // engine's rule (`may_remove`) decides what counts; this check refuses
+    // early. Interim: the passkey family lets a passkey remove another.
     let needs = if target.rank >= 2 { 3 } else { 2 };
     if signer.rank < needs {
         return Err(err(
@@ -660,7 +662,8 @@ pub(crate) fn keys_added_by(store: &Store, target: &PublicKey) -> Vec<AddedKey> 
             if s.signer == *target && cred.key != *target {
                 out.entry(cred.key.clone()).or_insert_with(|| AddedKey {
                     key: cred.key.clone(),
-                    label: cred.label.clone(),
+                    // a label is signed text: made safe to print
+                    label: crate::access_target::shown(&cred.label),
                     held_on: cred.held_on,
                 });
             }
@@ -670,32 +673,36 @@ pub(crate) fn keys_added_by(store: &Store, target: &PublicKey) -> Vec<AddedKey> 
 }
 
 /// The one line `owner remove` prints after signing when the removed key had
-/// added keys: which it kept and how to cut those, or that they stop
-/// counting. `name` names a device. Pure.
+/// added keys: which it kept and what still cuts them, or that they stop
+/// counting. Plain prose naming keys and devices, no command. `name` names a
+/// device. Pure.
 pub(crate) fn removed_key_hint(added: &[AddedKey], kept: &[AddedKey], name: impl Fn(&DeviceKey) -> String) -> Option<String> {
     if added.is_empty() {
         return None;
     }
     if kept.is_empty() {
         return Some(
-            "keys it added stop counting, and so do the keys they added, unless a key that still counts added them"
+            "The keys it added stop counting, and so do the keys they added, unless another key that still counts added them."
                 .to_string(),
         );
     }
-    let labels: Vec<&str> = kept.iter().map(|k| k.label.as_str()).collect();
+    let list = |ks: &[&AddedKey]| ks.iter().map(|k| k.label.as_str()).collect::<Vec<_>>().join(", ");
+    let all: Vec<&AddedKey> = kept.iter().collect();
+    let mut line = format!("Kept {}.", list(&all));
     let mut devices: Vec<String> = kept.iter().filter_map(|k| k.held_on.as_ref().map(&name)).collect();
     devices.sort();
     devices.dedup();
-    let unheld: Vec<&str> = kept.iter().filter(|k| k.held_on.is_none()).map(|k| k.label.as_str()).collect();
-    let mut cut = Vec::new();
     if !devices.is_empty() {
-        cut.push(format!("freeze {}", devices.join(", ")));
+        line.push_str(&format!(" Freezing {} stops what it holds from counting.", devices.join(", ")));
     }
+    let unheld: Vec<&AddedKey> = kept.iter().filter(|k| k.held_on.is_none()).collect();
     if !unheld.is_empty() {
-        cut.push(format!("remove {} with the recovery phrase", unheld.join(", ")));
+        line.push_str(&format!(" {} stops counting only when your recovery phrase removes it.", list(&unheld)));
     }
-    let dropped = if kept.len() < added.len() { "; the others stop counting" } else { "" };
-    Some(format!("kept: {}; to cut them, {}{dropped}", labels.join(", "), cut.join(", or ")))
+    if kept.len() < added.len() {
+        line.push_str(" The other keys it added stop counting.");
+    }
+    Some(line)
 }
 
 /// The devices whose freezes and device removals lapse when `target` is
@@ -743,11 +750,12 @@ pub(crate) fn cuts_lapsing_with(store: &Store, target: &PublicKey, keep: &BTreeS
     out
 }
 
-/// One line naming a key `owner remove` may keep: its label, id and device.
+/// How `owner remove` names a key it may keep: its label, and the device
+/// that holds it by name. Pure.
 pub(crate) fn added_key_line(k: &AddedKey, name: impl Fn(&DeviceKey) -> String) -> String {
     match &k.held_on {
-        Some(d) => format!("{} ({}) on {}", k.label, cred_id(&k.key), name(d)),
-        None => format!("{} ({})", k.label, cred_id(&k.key)),
+        Some(d) => format!("{} on {}", k.label, name(d)),
+        None => k.label.clone(),
     }
 }
 
@@ -3004,14 +3012,14 @@ pub(crate) async fn owner_cmd(
                     ui::say(&format!("    {}", added_key_line(k, crate::access_target::label)));
                 }
                 if stale_view(ps.local_state().last_heard, now_utc_secs()) {
-                    ui::say("  This device has not heard from your other devices for over a day: keys it added that this device has not received are not kept.");
+                    ui::say("  This device has not heard from your other devices for over a day, so keys it added that have not reached this device are not kept.");
                 }
             }
             let (kept, dropped) = choose_keep(&added, |k| {
                 if !ask {
                     return Ok(true);
                 }
-                confirm_yes_no(&format!("  Keep '{}' ({})? [Y/n]: ", k.label, cred_id(&k.key)), true)
+                confirm_yes_no(&format!("  Keep {}? [Y/n]: ", added_key_line(k, crate::access_target::label)), true)
             })?;
             let keep: BTreeSet<PublicKey> = kept.iter().map(|k| k.key.clone()).collect();
             let obj = Object::CredRm { key: target_pk.clone(), keep: keep.iter().cloned().collect() };
@@ -5769,15 +5777,15 @@ mod tests {
         let added = vec![z.clone(), p.clone()];
         assert_eq!(
             removed_key_hint(&added, &[], name).as_deref(),
-            Some("keys it added stop counting, and so do the keys they added, unless a key that still counts added them")
+            Some("The keys it added stop counting, and so do the keys they added, unless another key that still counts added them.")
         );
         assert_eq!(
             removed_key_hint(&added, &added, name).as_deref(),
-            Some("kept: z, yubikey; to cut them, freeze laptop, or remove yubikey with the recovery phrase")
+            Some("Kept z, yubikey. Freezing laptop stops what it holds from counting. yubikey stops counting only when your recovery phrase removes it.")
         );
         assert_eq!(
             removed_key_hint(&added, std::slice::from_ref(&z), name).as_deref(),
-            Some("kept: z; to cut them, freeze laptop; the others stop counting")
+            Some("Kept z. Freezing laptop stops what it holds from counting. The other keys it added stop counting.")
         );
         let mut asked = Vec::new();
         let (kept, dropped) = choose_keep(&added, |k| {
@@ -5789,7 +5797,8 @@ mod tests {
         assert_eq!((kept, dropped), (vec![z.clone()], vec![p.clone()]));
         let (kept, dropped) = choose_keep(&added, |_| Ok(true)).unwrap();
         assert_eq!((kept, dropped.len()), (added.clone(), 0));
-        assert_eq!(added_key_line(&z, name), format!("z ({}) on laptop", cred_id(&z.key)));
+        assert_eq!(added_key_line(&z, name), "z on laptop");
+        assert_eq!(added_key_line(&p, name), "yubikey");
         assert!(stale_view(0, 86_401) && !stale_view(10, 86_410));
     }
 

@@ -286,19 +286,24 @@ impl<'a> Engine<'a> {
         self.removals = self.valid_removals(&self.r2_all);
     }
 
-    /// REMOVED: for each removed key, the keep sets of its valid removals. A
-    /// removal is valid when its signer may remove that key: the phrase any
-    /// key; a live rank-2 key (in `s2`) a rank-1 key outside `s2`; never the
-    /// key itself. A removal by a passkey the phrase cut is not valid
-    /// (RECOVER).
+    /// Whether `sg` may remove credential `c`, given the live rank-2 keys
+    /// `s2`: the phrase any key; a live rank-2 key a rank-1 key outside `s2`;
+    /// never itself. The one rule for removals: it decides which keys are
+    /// gone and which removals restrict what a removed key declared. Only the
+    /// phrase removes a passkey for now; the passkey family changes this rule.
+    fn may_remove(&self, c: &Id, sg: &Id, s2: &BTreeSet<Id>) -> bool {
+        sg != c && (self.r3.contains(sg) || (self.r1_all.contains(c) && !s2.contains(c) && s2.contains(sg)))
+    }
+
+    /// REMOVED: for each removed key, the keep sets of its valid removals
+    /// ([`Engine::may_remove`]). A removal by a passkey the phrase cut is not
+    /// valid (RECOVER).
     fn valid_removals(&self, s2: &BTreeSet<Id>) -> BTreeMap<Id, Vec<BTreeSet<Id>>> {
         let mut out: BTreeMap<Id, Vec<BTreeSet<Id>>> = BTreeMap::new();
         for o in &self.objs {
             let Object::CredRm { cred: c, keep, signer } = o else { continue };
             let Some(sg) = cred(signer) else { continue };
-            let valid = sg != c
-                && (self.r3.contains(sg) || (self.r1_all.contains(c) && !s2.contains(c) && s2.contains(sg)));
-            if valid {
+            if self.may_remove(c, sg, s2) {
                 out.entry(c.clone()).or_default().push(keep.clone());
             }
         }
@@ -469,15 +474,15 @@ impl<'a> Engine<'a> {
         (freezes, removed)
     }
 
-    /// The credentials in `among` that a `cred_rm` signed by a credential in
-    /// `by` removes.
-    fn removed_creds(&self, among: &BTreeSet<Id>, by: &BTreeSet<Id>) -> BTreeSet<Id> {
+    /// The credentials in `among` that a `cred_rm` removes, by a signer that
+    /// may remove them ([`Engine::may_remove`]) given the live rank-2 keys `s2`.
+    fn removed_creds(&self, among: &BTreeSet<Id>, s2: &BTreeSet<Id>) -> BTreeSet<Id> {
         self.objs
             .iter()
             .filter_map(|o| match o {
-                Object::CredRm { cred: c, signer, .. } => {
-                    (among.contains(c) && cred(signer) != Some(c) && Self::signed_in(signer, by)).then(|| c.clone())
-                }
+                Object::CredRm { cred: c, signer, .. } => (among.contains(c)
+                    && cred(signer).is_some_and(|sg| self.may_remove(c, sg, s2)))
+                .then(|| c.clone()),
                 _ => None,
             })
             .collect()
@@ -490,7 +495,7 @@ impl<'a> Engine<'a> {
         let cut3: BTreeSet<Id> = f3.union(&rem3).cloned().collect();
         // rank 2: only rank 3 removes a rank-2 key; a rank-2 key lapses when a
         // rank-3 cut removes it, the device holding it, or its adder
-        let gone2 = self.removed_creds(&self.r2_all, &self.r3);
+        let gone2 = self.removed_creds(&self.r2_all, &self.r2_all);
         let anchors3 = self.anchor_set(&cut3);
         let live3 = self.live_set(&anchors3, &gone2);
         let s2: BTreeSet<Id> = self
@@ -525,7 +530,7 @@ impl<'a> Engine<'a> {
             .cloned()
             .collect();
         let above1: BTreeSet<Id> = self.r3.union(&s2).cloned().collect();
-        let gone1 = self.removed_creds(&s1a, &above1);
+        let gone1 = self.removed_creds(&s1a, &s2);
         let s1: BTreeSet<Id> = s1a.difference(&gone1).cloned().collect();
         let unfreezers: BTreeSet<Id> = above1.union(&s1).cloned().collect();
         let unfrozen = |f: &Freeze| {
