@@ -1967,7 +1967,7 @@ def removal_check():
     return None
 
 
-def f3_check():
+def removed_passkey_check():
     """THIEF-OUT, OWNER-KEEPS and RECOVER against a passkey pkT the thief got
     added: the phrase's removal of pkT keeps it out for good, whatever pkT
     signs (it removes every other passkey, and the phrase, and passkeys the
@@ -2183,7 +2183,7 @@ def adversarial_check():
     if err:
         return n, err
     n += 1
-    return n, f3_check()
+    return n, removed_passkey_check()
 
 
 # --- ALLOWANCE: a standing owner-shell allowance, exactly as scoped ------------------
@@ -3064,14 +3064,14 @@ def fixture_rows():
             tsigns = [("cred_rm", "pk1", "pkT"), ("cred_rm", "pk2", "pkT"), ("cred_rm", "okphone", "pkT"),
                       ("cred_add", "pk4", 2, "pkT"), ("cred_add", "pk4", 2, "pk4")]
             rmT = ("cred_rm", "pkT", "phrase")
-            row("f3-thief-out", objs + addT + tsigns + [rmT, ("enrol", "x1", FOREVER, "pkT")], local, 5, q,
+            row("removed-passkey-out", objs + addT + tsigns + [rmT, ("enrol", "x1", FOREVER, "pkT")], local, 5, q,
                 expect=(False, "NOCHAIN"))
-            row("f3-thief-added-out", objs + addT + tsigns + [rmT, ("enrol", "x1", FOREVER, "pk4")], local, 5, q,
+            row("removed-passkey-added-out", objs + addT + tsigns + [rmT, ("enrol", "x1", FOREVER, "pk4")], local, 5, q,
                 expect=(False, "NOCHAIN"))
-            row("f3-owner-keeps", objs + addT + tsigns + [rmT, ("cred_add", "pk3", 2, "phrase"), ("cred_rm", "pk3", "pkT"),
+            row("removed-passkey-owner-keeps", objs + addT + tsigns + [rmT, ("cred_add", "pk3", 2, "phrase"), ("cred_rm", "pk3", "pkT"),
                                                           ("enrol", "x1", FOREVER, "pk3")], local, 5, q,
                 expect=(True, "GRANT"))
-            row("f3-recover", objs + addT + tsigns + [rmT, ("enrol", "x1", FOREVER, "okphone")], local, 5, q,
+            row("removed-passkey-recover", objs + addT + tsigns + [rmT, ("enrol", "x1", FOREVER, "okphone")], local, 5, q,
                 expect=(True, "GRANT"))
         row("keydecl-self-declared", objs + [add, own, ez], local, 5, q, expect=(True, "GRANT"))
         row("keydecl-self-disagrees", objs + [add, own, ("cred_add", "okZ", 1, "pop", "okZ"), ez], local, 5, q)
