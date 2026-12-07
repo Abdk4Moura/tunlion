@@ -338,7 +338,7 @@ mod tests {
     fn entry(id: u64, wants: Option<filament_peerloop::consent::Ask>) -> RequestEntry {
         RequestEntry {
             id,
-            peer: "macs-macbook-pro".into(),
+            peer: "work-macbook-pro".into(),
             capability: "shell".into(),
             ago: "12m ago".into(),
             via: None,

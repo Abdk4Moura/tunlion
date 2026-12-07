@@ -88,7 +88,7 @@ link cleanly closed).
 
 ## 3. Theorems (what the checker proves, exhaustively)
 
-**Tier 0 — GoodNet** (perfect DO-vm ↔ DO-vm link: reliable delivery, *no
+**Tier 0 — GoodNet** (perfect dvps ↔ dvps link: reliable delivery, *no
 spontaneous transport death* — the only deaths are the ones the code inflicts on
 itself). Over **all 2³ fix combinations**:
 

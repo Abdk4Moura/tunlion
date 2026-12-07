@@ -63,7 +63,7 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 #[test]
 fn beacons_carry_nothing_identifying_across_epochs() {
     let pk = [0x5au8; 32];
-    let name = b"abdulkabirs-laptop";
+    let name = b"alicerobins-laptop";
     let mut e = Engine::new(pk, wire::DEFAULT_LISTEN_PORT);
     let mut rng = Rng(7);
     let ifs = vec![ethernet("eth0", [192, 168, 1, 20], 24)];

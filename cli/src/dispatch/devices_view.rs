@@ -409,10 +409,10 @@ mod split_by_ping_tests {
     #[test]
     fn answered_and_command_process_links_are_kept() {
         let v = split_by_ping(
-            warm(&["pop-os", "mac"]),
-            &[("pop-os".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
+            warm(&["studio", "mac"]),
+            &[("studio".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
         );
-        assert_eq!(kept(&v), vec!["mac".to_string(), "pop-os".to_string()]);
+        assert_eq!(kept(&v), vec!["mac".to_string(), "studio".to_string()]);
         assert!(silent_names(Some(&v)).is_empty());
     }
 

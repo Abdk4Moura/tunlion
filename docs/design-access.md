@@ -33,7 +33,7 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
   - A **mesh** is a group whose members the owner certified. Its ID is the
     owner key's fingerprint; its name is your petname for it.
   - A **service** is a named port on a device, published deliberately.
-  - Internally everything is a service (`pop-os/shell`, `pop-os/files`,
+  - Internally everything is a service (`studio/shell`, `studio/files`,
     `home-nas/jellyfin`) with one verb, "use". The UI shows devices and
     services with familiar verbs. Groups are typed (devices or services); a
     mismatched rule is refused when it is made, with a plain sentence.
@@ -69,7 +69,7 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
 ```
 from  laptops        may  open a shell  on  servers   until  revoked
 from  Parents (mesh) may  connect       on  jellyfin  until  31 Dec 23:59
-from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
+from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
 ```
 
 ## 3. Rules
@@ -157,7 +157,7 @@ Any one of these is enough for routine work, and the phrase for the rest:
 4. **Recovery phrase**, on paper, made at setup and kept forever. It is only
    for recovery, for handing the owner role to a new primary device, and for
    owner actions from a device that is not the primary. A routine phrase
-   prompt is a bug. Never typed on a server such as dovm. If it is stolen, the
+   prompt is a bug. Never typed on a server such as dvps. If it is stolen, the
    clean exit is a new identity.
 
 **Ranks.** A credential's rank is its kind's, never what an object states and
@@ -273,7 +273,7 @@ Owner keys
 ```
 Pending changes (3)
   • Freeze old-laptop                          from mac
-  • pop-os: allow shell from laptops           from pop-os
+  • studio: allow shell from laptops           from studio
   • Share jellyfin with Parents until 31 Dec   from mac
         [ Review ]  [ Confirm on phone ]
 ```
@@ -309,7 +309,7 @@ where owner proof is available, is rate-limited, and changes nothing by itself.
 - **The freeze screen says so:**
 
 ```
-Freeze macs-macbook-pro?
+Freeze work-macbook-pro?
   Its sessions close everywhere now, and everything it added stops counting
   until you decide (keep or remove each one when you remove it).
   Only your recovery phrase can lift this; to use this Mac again otherwise,
@@ -323,7 +323,7 @@ Freeze macs-macbook-pro?
   (re-signed with one confirmation) or **remove**:
 
 ```
-Remove macs-macbook-pro
+Remove work-macbook-pro
   It added:  x1 (2 Dec 10:06)        ○ keep  ● remove
              ci-runner-3 (1 Dec)     ● keep  ○ remove
              rule: laptops → shell   ● keep  ○ remove
@@ -331,15 +331,15 @@ Remove macs-macbook-pro
 ```
 
 - Removal is permanent, by key, never forgotten. A recovered stolen device
-  comes back only through "this is still macs-macbook-pro, replace it" (a new
+  comes back only through "this is still work-macbook-pro, replace it" (a new
   key); unfreeze is not the way back.
 - **Device-view toggles.**
   - ⏻ on a verb or service line, on that device, switches its never on or off
     for that service.
   - ⏻ on a line for one grantee signs a Revoke of those grants.
-  - `tl block pop-os shell` on pop-os sets its own never; anywhere else it
+  - `tl block studio shell` on studio sets its own never; anywhere else it
     queues a remote never (owner proof).
-  - `tl unblock pop-os shell` works only on pop-os, or with owner proof for a
+  - `tl unblock studio shell` works only on studio, or with owner proof for a
     remote never.
   - `tl revoke <grant>` signs a Revoke.
 
@@ -352,7 +352,7 @@ Remove macs-macbook-pro
 - **Tamper evidence.** Each device's history is a hash chain; its head (length
   and hash) is gossiped with every exchange. A peer whose stored head is no
   longer a prefix of the device's chain has caught a rewrite or truncation.
-  Every device that can confirm owner actions then shows "pop-os's history was
+  Every device that can confirm owner actions then shows "studio's history was
   changed after 14:02", and the device view flags it. Nothing is frozen
   automatically; the owner decides.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
@@ -387,27 +387,27 @@ Who can do what
   [ Add a rule ]
 ```
 ```
-tl tag pop-os servers
+tl tag studio servers
 tl allow laptops shell servers
-tl block pop-os shell      ·   tl unblock pop-os shell
+tl block studio shell      ·   tl unblock studio shell
 ```
 
 Device view, app:
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│ pop-os                                   ● online   ⋯  │
+│ studio                                   ● online   ⋯  │
 │ Linux · groups: servers, home                          │
 ├────────────────────────────────────────────────────────┤
 │ ON THIS DEVICE, OTHERS CAN                              │
 │ Send files      everyone                               │
-│ Open folders    macs-macbook-pro                [ ⏻ ]  │
+│ Open folders    work-macbook-pro                [ ⏻ ]  │
 │ Open a shell    laptops                         [ ⏻ ]  │
 │ jellyfin        Parents (mesh) · until revoked  [ ⏻ ]  │
 ├────────────────────────────────────────────────────────┤
 │ RECENT                                                 │
-│ 03:12  macs-macbook-pro opened a shell                 │
-│ 02:58  dovm sent report.pdf               See all  →   │
+│ 03:12  work-macbook-pro opened a shell                 │
+│ 02:58  dvps sent report.pdf               See all  →   │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -417,15 +417,15 @@ Freeze, Rename, Change groups and Remove, destructive actions last.
 Device view, CLI:
 
 ```
-$ tl devices pop-os
-pop-os  ● online  · groups: servers, home
+$ tl devices studio
+studio  ● online  · groups: servers, home
 On this device, others can
   Send files     everyone
-  Open folders   macs-macbook-pro
+  Open folders   work-macbook-pro
   Open a shell   laptops
 Recent
-  03:12  macs-macbook-pro opened a shell
-Change: tl block pop-os shell · tl unblock pop-os shell · tl freeze pop-os
+  03:12  work-macbook-pro opened a shell
+Change: tl block studio shell · tl unblock studio shell · tl freeze studio
 ```
 
 An owner device's lines:
@@ -459,9 +459,9 @@ Connect with Ana's laptop
   share" but never shares on its own. Clashes become `jellyfin.home-nas`;
   grants follow renames.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
-  port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
-  - **Device names.** A device answers to its bare name (`ssh dovm`) and to
-    the local name `<device>.<mesh label>` (`ssh dovm.aerukz4jvp`). The mesh
+  port implied. Outsiders see their own petname for you: `jellyfin.alice`.
+  - **Device names.** A device answers to its bare name (`ssh dvps`) and to
+    the local name `<device>.<mesh label>` (`ssh dvps.aerukz4jvp`). The mesh
     label is the first 50 bits of the mesh root (the genesis credential's
     fingerprint) in base32, derived as section 20 derives its label. It is
     for local resolution only: it is not the public tunlion.net name, which
@@ -473,8 +473,8 @@ Connect with Ana's laptop
     tunlion's own commands, and `status` and `doctor` say that device names
     start after `tunlion setup`. The owner may add a local mesh name (`tunlion
     set mesh-name lion`, an owner-signed `MeshName`, section 14, gossiped in
-    the mesh and never published): `dovm.lion` then resolves alongside
-    `dovm.aerukz4jvp`, never instead of it. It is not the public friendly
+    the mesh and never published): `dvps.lion` then resolves alongside
+    `dvps.aerukz4jvp`, never instead of it. It is not the public friendly
     alias of section 20, which is a separate claim at the service. The
     daemon answers these names from a DNS stub. The OS sends it only the
     label and local-name domains (split DNS, routing only) and searches
@@ -632,9 +632,9 @@ Answering it creates the grant.
 - **The asker** is offered it at the point of refusal, and Enter is safe:
 
 ```
-$ tl shell pop-os
-pop-os doesn't allow you a shell.
-Ask Abdul for 1 hour? [Y/n]
+$ tl shell studio
+studio doesn't allow you a shell.
+Ask Alice for 1 hour? [Y/n]
 ```
 
 - **Same-mesh override, an allowance:** a device's own never (or an owner
@@ -648,10 +648,10 @@ Ask Abdul for 1 hour? [Y/n]
   the switch itself is unchanged.
 
 ```
-$ tl shell pop-os
-pop-os has shell switched off for itself.
+$ tl shell studio
+studio has shell switched off for itself.
 Allow it anyway for 1 hour with Touch ID? [Y/n]
-✓ Shell open · pop-os allows this for 1 hour (made with your Mac's key)
+✓ Shell open · studio allows this for 1 hour (made with your Mac's key)
 ```
 
 - **Shell into an owner device** is off by default and stays discouraged, not
@@ -660,8 +660,8 @@ Allow it anyway for 1 hour with Touch ID? [Y/n]
   (`status` and the window) until it is revoked or ends:
 
 ```
-Let dovm open a shell on this Mac?
-  dovm could then act as you here, including approving devices.
+Let dvps open a shell on this Mac?
+  dvps could then act as you here, including approving devices.
   Until: [ revoked ▾ ]                    [ Cancel ]  [ Allow with Touch ID ]
 ```
 
@@ -696,7 +696,7 @@ Scan the code with your phone…  ✓ passkey "iPhone" added
 What should your devices be able to do with each other?
  ● Send files (recommended)
 On the other device run:  tl join 4-river-coat
-Confirm on your phone…  ✓ pop-os joined (send files)
+Confirm on your phone…  ✓ studio joined (send files)
 ```
 
 **Every interactive flow has a non-interactive one-liner** with the same
@@ -707,7 +707,7 @@ tl join 4-river-coat
 tunlion up --auth-key "$TLK"
 tl pair --long-code --for 1d               # a code to send a guest later
 tl allow laptops shell servers --until "2026-12-21 08:27"
-tl ask jellyfin.abdul --for 2h --note "movie night"
+tl ask jellyfin.alice --for 2h --note "movie night"
 tl requests approve <id> --for 1h
 tl freeze x1 --yes
 tl share 8096 --name jellyfin --to Parents --until revoked
@@ -754,13 +754,13 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 
 The setup after migration: the Mac is the primary device and holds the
 primary-device key (Touch ID or the login password); the iPhone holds a
-passkey; the phrase is on paper; pop-os and dovm are servers; laptops may
+passkey; the phrase is on paper; studio and dvps are servers; laptops may
 shell into servers.
 
 ```
 10:00  Mac stolen, unlocked.
-10:02  Thief: `tl shell pop-os` → works (device layer: laptops may shell servers).
-       pop-os records it in its hash-chained history and gossips the head.
+10:02  Thief: `tl shell studio` → works (device layer: laptops may shell servers).
+       studio records it in its hash-chained history and gossips the head.
 10:04  `tl shell iphone` / `ssh` to the iPhone over the mesh → refused (an owner
        device: closed to shell, and explicit-only, so nothing unshared is
        reachable).
@@ -773,20 +773,20 @@ shell into servers.
        of its own and freeze your other devices (the honest risk of the
        password fallback), but it can never remove the phrase or your iPhone's
        passkey.
-10:20  Your phone: Face ID → Freeze macs-macbook-pro, with "revoke the auth keys
+10:20  Your phone: Face ID → Freeze work-macbook-pro, with "revoke the auth keys
        created on it" ticked → its sessions close everywhere; anything it added,
        and any key the thief added through its key, stops counting for routine
        work. A spite freeze the thief signed with the Mac's key still holds,
        because two rank-2 keys freezing each other both hold.
-10:25  The phrase settles it: Freeze macs-macbook-pro with the phrase → every
+10:25  The phrase settles it: Freeze work-macbook-pro with the phrase → every
        freeze, removal and key the thief signed with the Mac's key lapses, for
        good.
 Later  Remove permanently, choosing keep or remove for each thing it added;
        revoke the copied auth key if it was made elsewhere, and remove the runner
-       it joined. Hand the owner role to the new Mac with the phrase. pop-os's
-       history shows 10:02-10:25, so you check pop-os for anything planted
+       it joined. Hand the owner role to the new Mac with the phrase. studio's
+       history shows 10:02-10:25, so you check studio for anything planted
        inside the shell (tunlion can't undo what happens inside a shell). If the
-       thief edited pop-os's history, the chain check says so.
+       thief edited studio's history, the chain check says so.
 ```
 
 ## 14. Objects
@@ -869,12 +869,12 @@ engine:
 
 On the Mac: `tl setup` (app: "Set up your fleet").
 
-1. It creates a **new identity** on the Mac (dovm has held the old key on a
+1. It creates a **new identity** on the Mac (dvps has held the old key on a
    cloud disk). You add a passkey (phone recommended); a phrase is required
    until one exists.
 2. It shows a code for each of your other devices (about five). On each one,
    `tl join <code>` (or the app's "Join your new fleet") re-anchors it to the
-   new identity. Then dovm's old `identity.ed25519` is deleted. There is no
+   new identity. Then dvps's old `identity.ed25519` is deleted. There is no
    rotation object: nothing signed by the old key counts afterwards.
 3. The new identity signs, in one confirmation:
    - an `Enrol` for every device re-anchored;
@@ -886,7 +886,7 @@ On the Mac: `tl setup` (app: "Set up your fleet").
    pairings become `Pair` objects that **end in 30 days**. Each device then
    asks once per pairing: "Keep your connection with ana-laptop? [Keep] [Let it
    end]".
-4. Done. dovm becomes an ordinary server. Nothing old is read afterwards.
+4. Done. dvps becomes an ordinary server. Nothing old is read afterwards.
 
 ## 17. Retired
 

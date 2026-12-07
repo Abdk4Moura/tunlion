@@ -282,7 +282,7 @@ pub fn add_addr(cidr: &str, dev: &str) -> Result<()> {
 /// runner with the released commands. So no address was ever set, Windows put
 /// an APIPA 169.254.x address on the adapter, native IPv4 failed, and the v4
 /// prefix route (installed only after this returned Ok) made it look
-/// configured (incident: dgmfa, 0.9.0 d7d62d3). IPv6 keeps its form, which
+/// configured (incident: a Windows device, 0.9.0 d7d62d3). IPv6 keeps its form, which
 /// works.
 ///
 /// Success is the address actually listed on the adapter, never netsh's exit

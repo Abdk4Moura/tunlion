@@ -3,7 +3,7 @@
 Worktree: `/root/opencode-work/access-shell-cli`, branch
 `integration/access-shell-cli`, base `2f18f09d`.
 
-All compilation/tests ran remotely on the existing `ci-worker-dovm` identity
+All compilation/tests ran remotely on the existing `ci-worker-dvps` identity
 through `/root/opencode-work/worker-job.sh` (shared `build.lock`, unique job
 names, job-local Python venv for the real transport cells, `CI=1`). Local work
 was reads/edits/git/source sync only: no local cargo/rustc/clippy/test/formatter
@@ -127,7 +127,7 @@ an open HANDLE, no-clobber publication against an existing name, binary/empty
 byte integrity, cancellation/drop cleanup, and an authenticated agreement
 folder read/End/abort fixture. The lease was stopped after the result.
 
-Host Linux checks ran on the reusable worker (`ci-worker-dovm`, shared
+Host Linux checks ran on the reusable worker (`ci-worker-dvps`, shared
 `build.lock`) in job `core-win-folder-linux-final-20261022e` against the same
 source: **15 access tests**, **36 mount_protocol tests** and **5 Linux
 owned-download tests** passed; reduced dispatch and default peerloop library
@@ -156,7 +156,7 @@ assertions; `07244821` reverts the attempted Windows two-process E2E (its tree
 is byte-identical to `39d86bcd` for the lane).
 
 Linux host checks on exact source head `39d86bcd` and again on final head
-`1b85f18c` (reusable worker `ci-worker-dovm`, shared `build.lock`, job-local
+`1b85f18c` (reusable worker `ci-worker-dvps`, shared `build.lock`, job-local
 Python venv, `CI=1`):
 
 | Job | Suites | Result |

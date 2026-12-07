@@ -6,8 +6,9 @@
 # auth key into the group `ci` under the name ci-worker-win-<run id>, and
 # serves: no sshd, no tunnel service, the Actions sandbox only. It then holds
 # for the lease, so the owner can reuse one warm box. The name is the box's own
-# choice, so address it by its device key: the run uploads the device ID `up`
-# printed (artifact lease-identity-win-<run id>), and the caller takes the one
+# choice, so address it by its device key: the run uploads the first 20 hex of
+# the device key `status --json` names (artifact lease-identity-win-<run id>,
+# never printed to the log), and the caller takes the one
 # device in `tunlion keys --json` redeemed into `ci` whose key starts with it:
 #
 #   tunlion exec <device key> -- powershell -NoProfile -Command '...'
@@ -156,13 +157,6 @@ jobs:
           if (-not $p.WaitForExit(180000)) { throw 'up --detach did not return within 180 s' }
           Get-Content $out, $err -ErrorAction SilentlyContinue
           if ($p.ExitCode -ne 0) { throw "up --detach exited $($p.ExitCode)" }
-          # Who this box is, for the caller: the device ID `up` printed when it
-          # redeemed the key (never the self-chosen name).
-          $m = Select-String -Path $out, $err -Pattern 'joining with auth key [0-9a-f]+ as ([0-9a-f]{16,64})' | Select-Object -First 1
-          if (-not $m) { throw 'up did not report the device it joined as' }
-          $idDir = Join-Path $env:RUNNER_TEMP 'lease-identity'
-          New-Item -ItemType Directory -Force -Path $idDir | Out-Null
-          Set-Content -NoNewline -Path (Join-Path $idDir 'device-id') -Value $m.Matches[0].Groups[1].Value
           $up = $false
           for ($i = 0; $i -lt 30; $i++) {
             $null = & tunlion.exe status --json 2>$null
@@ -170,6 +164,15 @@ jobs:
             Start-Sleep -Seconds 1
           }
           if (-not $up) { throw 'the daemon did not answer status --json within 30 s' }
+          # Who this box is, for the caller: the first 20 hex of this device's
+          # key (its key name, as `up` used to print it), read from `status
+          # --json` into the artifact and never printed to this log (never the
+          # self-chosen name).
+          $key = (& tunlion.exe status --json 2>$null | ConvertFrom-Json).device.key
+          if ($key -notmatch '^[0-9a-f]{64}$') { throw 'status --json did not name this device''s key' }
+          $idDir = Join-Path $env:RUNNER_TEMP 'lease-identity'
+          New-Item -ItemType Directory -Force -Path $idDir | Out-Null
+          Set-Content -NoNewline -Path (Join-Path $idDir 'device-id') -Value ($key.Substring(0, 20))
           # The daemon is the detached child of the `up` process above.
           Get-CimInstance Win32_Process -Filter "Name = 'tunlion.exe'" |
             Select-Object ProcessId, ParentProcessId | Format-Table | Out-String | Write-Host

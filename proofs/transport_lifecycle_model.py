@@ -40,7 +40,7 @@ The model encodes each fix as an independent boolean and checks ALL 2^3
 combinations (the "necessity matrix"), proving each fix is not just sufficient
 but NECESSARY: turning any one off re-introduces a reachable invalid/stuck state.
 
-  Tier 0  GoodNet   perfect link (DO-vm <-> DO-vm): reliable bounded delivery,
+  Tier 0  GoodNet   perfect link (dvps <-> dvps): reliable bounded delivery,
                     no SPONTANEOUS transport death. The ONLY connection deaths
                     are the ones the code inflicts on itself (BUG-ACKLOSS). With
                     all fixes on: no invalid state, no deadlock, and the clean

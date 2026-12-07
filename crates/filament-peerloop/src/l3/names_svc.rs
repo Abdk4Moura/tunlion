@@ -788,7 +788,7 @@ fn ask_upstream(name: &str, qtype: u16, servers: &[std::net::SocketAddr]) -> Opt
 }
 
 /// Point the OS at the responder for the mesh domain (routing only) and add
-/// `b.<mesh>` as a search domain (which is what resolves a bare `dovm`).
+/// `b.<mesh>` as a search domain (which is what resolves a bare `dvps`).
 /// `None` withdraws it.
 #[cfg(target_os = "linux")]
 fn register(dev: &str, domains: &[String]) -> Result<Applied, String> {
@@ -987,16 +987,16 @@ mod tests {
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o666)).unwrap();
         }
         let mut c = BTreeMap::new();
-        c.insert("dovm".to_string(), (Upstream::Absent, 1));
+        c.insert("dvps".to_string(), (Upstream::Absent, 1));
         save_checked(&path, &c);
         let mut k = BTreeMap::new();
-        k.insert([7u8; 32], entry("dovm", 7));
+        k.insert([7u8; 32], entry("dvps", 7));
         save_known(&known, &k);
         for p in [&path, &known] {
             let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{}", p.display());
         }
-        assert_eq!(load_checked(&path).get("dovm"), Some(&(Upstream::Absent, 1)));
+        assert_eq!(load_checked(&path).get("dvps"), Some(&(Upstream::Absent, 1)));
         assert_eq!(load_known(&known), k);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1011,28 +1011,28 @@ mod tests {
     #[test]
     fn remembered_members_resolve_offline() {
         let mut known = BTreeMap::new();
-        known.insert([1u8; 32], entry("dovm", 1));
+        known.insert([1u8; 32], entry("dvps", 1));
         known.insert([2u8; 32], entry("gone", 2));
         let members: BTreeSet<[u8; 32]> = [[1u8; 32]].into_iter().collect();
         // No live links at all (the server unreachable after a restart).
-        assert_eq!(merge_known(&[], &known, &members), vec![entry("dovm", 1)]);
+        assert_eq!(merge_known(&[], &known, &members), vec![entry("dvps", 1)]);
         // Control: not a member, not served.
         assert_eq!(merge_known(&[], &known, &BTreeSet::new()), vec![]);
         // A live link for the same device under a new name wins outright.
-        let live = vec![entry("dovm2", 1)];
+        let live = vec![entry("dvps2", 1)];
         assert_eq!(merge_known(&live, &known, &members), live);
         // A live link for another device keeps the remembered one.
         let other = vec![entry("mac", 3)];
-        assert_eq!(merge_known(&other, &known, &members), vec![entry("mac", 3), entry("dovm", 1)]);
+        assert_eq!(merge_known(&other, &known, &members), vec![entry("mac", 3), entry("dvps", 1)]);
         // A live device that took the remembered name (another key): the live
         // one keeps the name; the stale one never makes it ambiguous.
-        let took = vec![entry("dovm", 9)];
+        let took = vec![entry("dvps", 9)];
         assert_eq!(merge_known(&took, &known, &members), took);
         // A live device on the remembered device's v4 (the /15 collides).
         let mut v4 = entry("other", 8);
         v4.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
         let mut k4 = BTreeMap::new();
-        let mut kept = entry("dovm", 1);
+        let mut kept = entry("dvps", 1);
         kept.v4 = Some(std::net::Ipv4Addr::new(198, 18, 0, 1));
         k4.insert([1u8; 32], kept);
         assert_eq!(merge_known(&[v4.clone()], &k4, &members), vec![v4]);
@@ -1219,12 +1219,12 @@ mod tests {
         let worse = hex::encode([3u8; 32]);
         std::fs::write(
             &path,
-            format!(r#"{{"{good}":["dovm","fdf1:1af7:c30d:1::1",null],"{bad}":["x","2001:db8::1",null],"{worse}":["b","fdf1:1af7:c30d:1::3",null],"zz":["y","fdf1:1af7:c30d:1::4",null]}}"#),
+            format!(r#"{{"{good}":["dvps","fdf1:1af7:c30d:1::1",null],"{bad}":["x","2001:db8::1",null],"{worse}":["b","fdf1:1af7:c30d:1::3",null],"zz":["y","fdf1:1af7:c30d:1::4",null]}}"#),
         )
         .unwrap();
         let k = load_known(&path);
         assert_eq!(k.len(), 1, "{k:?}");
-        assert_eq!(k.get(&[1u8; 32]), Some(&entry("dovm", 1)));
+        assert_eq!(k.get(&[1u8; 32]), Some(&entry("dvps", 1)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

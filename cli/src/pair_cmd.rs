@@ -3017,7 +3017,7 @@ mod promise_tests {
 
 /// The rename hint printed after a pairing saved a device under a default
 /// name, with the name quoted so it pastes as ONE argument: a browser called
-/// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
+/// `Alice's iPad` used to print `tunlion devices rename Alice's iPad <name>`,
 /// which a shell reads as an unterminated quote. Pure.
 pub(crate) fn rename_hint(name: &str) -> String {
     format!("tunlion devices rename {} <new-name>", crate::refusal::word(name))
@@ -3085,14 +3085,14 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        for name in ["Abdul's iPad", "laptop", "Kabir Laptop", "it's \"x\"", "$HOME;rm"] {
+        for name in ["Alice's iPad", "laptop", "Robin Laptop", "it's \"x\"", "$HOME;rm"] {
             let hint = rename_hint(name);
             let argv = sh_argv(&hint);
             assert_eq!(argv, ["tunlion", "devices", "rename", name, "NewName"], "{hint}");
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {hint}");
         }
         assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <new-name>");
-        assert!(!rename_hint("Abdul's iPad").contains("Abduls"));
+        assert!(!rename_hint("Alice's iPad").contains("Alices"));
     }
 
     /// The quoting rule itself: a real `sh` reads every name back intact, as
@@ -3102,7 +3102,7 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        for name in ["Abdul's iPad", "it's", "two  spaces", "a\"b", "$HOME `x` \\ ;|&", "Zo\u{eb}'s", "''", "plain-name"] {
+        for name in ["Alice's iPad", "it's", "two  spaces", "a\"b", "$HOME `x` \\ ;|&", "Zo\u{eb}'s", "''", "plain-name"] {
             let argv = sh_argv(&format!("x {}", crate::refusal::word(name)));
             assert_eq!(argv, ["x", name], "{name}");
         }
@@ -3115,21 +3115,21 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        let n = "Abdul's iPad";
+        let n = "Alice's iPad";
         let w = crate::refusal::word(n);
         let lines = [
             crate::reset_hints::offline_hint(n, None),
-            crate::reset_hints::offline_hint(n, Some("Abdul's iPad 2")),
+            crate::reset_hints::offline_hint(n, Some("Alice's iPad 2")),
             crate::reset_hints::name_taken_note(n, None),
-            crate::enrollment::renamed_note("Abdul's Mac", "abdul-s-mac-2").unwrap_or_default(),
+            crate::enrollment::renamed_note("Alice's Mac", "alice-s-mac-2").unwrap_or_default(),
         ];
         for l in &lines {
-            assert!(!l.contains("forget Abdul's iPad -y"), "unquoted: {l}");
-            assert!(!l.contains("Abduls"), "apostrophe dropped: {l}");
+            assert!(!l.contains("forget Alice's iPad -y"), "unquoted: {l}");
+            assert!(!l.contains("Alices"), "apostrophe dropped: {l}");
         }
         assert!(lines[0].contains(&format!("tunlion devices forget {w} -y")), "{}", lines[0]);
         assert!(lines[0].contains(&format!("tunlion add {w}")), "{}", lines[0]);
-        assert!(lines[1].contains(&format!("tunlion devices rename {} {w}", crate::refusal::word("Abdul's iPad 2"))), "{}", lines[1]);
+        assert!(lines[1].contains(&format!("tunlion devices rename {} {w}", crate::refusal::word("Alice's iPad 2"))), "{}", lines[1]);
         assert!(lines[2].contains(&format!("tunlion devices forget {w} -y")), "{}", lines[2]);
         // Each backticked command reads back as the exact name.
         for l in &lines {
@@ -3137,7 +3137,7 @@ mod hint_quoting_tests {
                 if i % 2 == 1 && seg.starts_with("tunlion ") {
                     for cmd in seg.split(" && ") {
                         let argv = sh_argv(cmd);
-                        assert!(argv.iter().all(|a| !a.contains("Abduls")), "{cmd} -> {argv:?}");
+                        assert!(argv.iter().all(|a| !a.contains("Alices")), "{cmd} -> {argv:?}");
                     }
                 }
             }
@@ -3275,7 +3275,7 @@ mod enrol_flow_tests {
     const DEVICE_FP: &str = "BB:22";
 
     fn offer(k: &[u8], dev: &Dev, key: [u8; 32]) -> Value {
-        build_enrol_offer(k, DEVICE_FP, OWNER_FP, CAPS, 1, key, "pop-os", &|m| dev.sign(m)).unwrap()
+        build_enrol_offer(k, DEVICE_FP, OWNER_FP, CAPS, 1, key, "studio", &|m| dev.sign(m)).unwrap()
     }
 
     #[test]
@@ -3430,8 +3430,8 @@ mod enrol_flow_tests {
     #[test]
     fn the_code_screen_says_what_the_device_will_become() {
         let caps = default_device_ceiling();
-        let own = ui::strip_ansi(&code_screen_promise(Some("pop-os"), true, false, true, &caps));
-        assert!(own.contains("pop-os will be one of YOUR devices"), "{own}");
+        let own = ui::strip_ansi(&code_screen_promise(Some("studio"), true, false, true, &caps));
+        assert!(own.contains("studio will be one of YOUR devices"), "{own}");
         assert!(own.contains("send you files"), "{own}");
         assert!(!own.contains("shared folder"), "mount is not in the default: {own}");
         let person = code_screen_promise(None, false, true, true, &caps);
@@ -3447,8 +3447,8 @@ mod enrol_flow_tests {
 
     #[test]
     fn the_question_names_the_device_and_the_stakes() {
-        let (q, stakes, items) = own_device_question("pop-os");
-        assert_eq!(q, "Is pop-os one of your devices?");
+        let (q, stakes, items) = own_device_question("studio");
+        assert_eq!(q, "Is studio one of your devices?");
         assert!(stakes.contains("owner key"), "{stakes}");
         assert_eq!(items.len(), 2);
         assert!(items[0].starts_with("Yes"), "{items:?}");

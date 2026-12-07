@@ -256,7 +256,7 @@ original report. `experiments/startup-bench.sh` exists for exactly that.
 
 `experiments/wireguard-throughput.sh` pushes a TCP stream over the OVERLAY
 (not tunlion's file-transfer path, which has its own framing and would measure
-that instead) between do-vm and a KVM VPS, and reports MB/s.
+that instead) between dvps and a KVM VPS, and reports MB/s.
 
 | plane | runs | median | spread |
 |---|---|---|---|

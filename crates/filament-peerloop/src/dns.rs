@@ -1,5 +1,5 @@
 //! Device names for native tools: an authoritative-only DNS responder for a
-//! device's bare name (`dovm`) and `<device>.<mesh name>` (`dovm.lion`), where
+//! device's bare name (`dvps`) and `<device>.<mesh name>` (`dvps.lion`), where
 //! the mesh name is the owner's signed, local-only choice.
 //!
 //! WHERE IT LIVES. At a reserved overlay address, [`RESPONDER_V6`], inside the
@@ -8,7 +8,7 @@
 //! back into the TUN: no socket, no port-53 privilege, nothing listening on the
 //! host. The OS sends it only the mesh domain (split DNS, `<mesh>` as a
 //! routing-only domain) and searches `b.<mesh>` ([`BARE_LABEL`]), which is
-//! what makes a bare `ping dovm` work: it arrives as `dovm.b.<mesh>`.
+//! what makes a bare `ping dvps` work: it arrives as `dvps.b.<mesh>`.
 //!
 //! WHAT IT ANSWERS, and nothing else:
 //!   - A / AAAA for a device name, bare or under the mesh name;
@@ -307,7 +307,7 @@ impl Zone {
         }
     }
 
-    /// Resolve `name` as typed: `dovm`, `dovm.<mesh>`, `dovm.b.<mesh>`, any
+    /// Resolve `name` as typed: `dvps`, `dvps.<mesh>`, `dvps.b.<mesh>`, any
     /// case, trailing dot.
     pub fn lookup(&self, name: &str) -> Lookup<'_> {
         let q = canonical(name);
@@ -828,15 +828,15 @@ mod tests {
     /// Both the label and the local mesh name resolve; the local mesh name never replaces it.
     #[test]
     fn the_local_name_resolves_alongside_the_label() {
-        let z = zone(Some("aerukz4jvp"), &[("dovm", 1)], &[]).with_local_name(Some("lion"));
-        for q in ["dovm.aerukz4jvp", "dovm.lion", "dovm.b.aerukz4jvp", "dovm.b.lion", "dovm"] {
+        let z = zone(Some("aerukz4jvp"), &[("dvps", 1)], &[]).with_local_name(Some("lion"));
+        for q in ["dvps.aerukz4jvp", "dvps.lion", "dvps.b.aerukz4jvp", "dvps.b.lion", "dvps"] {
             assert_eq!(z.resolve(q).map(|e| e.v6), Some(v6(1)), "{q}");
         }
         assert_eq!(z.apexes(), vec!["aerukz4jvp", "lion"]);
         // Under either apex we are the authority; elsewhere we refuse.
         assert_eq!(ask(&z, "nope.lion", TYPE_AAAA).rcode, NXDOMAIN);
         assert_eq!(ask(&z, "nope.aerukz4jvp", TYPE_AAAA).rcode, NXDOMAIN);
-        assert_eq!(ask(&z, "dovm.other", TYPE_AAAA).rcode, REFUSED);
+        assert_eq!(ask(&z, "dvps.other", TYPE_AAAA).rcode, REFUSED);
         // An invalid local mesh name, or the label again, adds nothing.
         assert_eq!(zone(Some("aerukz4jvp"), &[], &[]).with_local_name(Some("local")).apexes(), vec!["aerukz4jvp"]);
         assert_eq!(zone(Some("aerukz4jvp"), &[], &[]).with_local_name(Some("aerukz4jvp")).apexes(), vec!["aerukz4jvp"]);
@@ -868,26 +868,26 @@ mod tests {
 
     #[test]
     fn bare_and_mesh_names_resolve_to_the_one_device() {
-        let z = zone(Some("homelab"), &[("dovm", 1), ("pop-os", 2)], &[]);
-        for q in ["dovm", "DOVM", "dovm.homelab", "dovm.homelab.", "Dovm.HomeLab"] {
+        let z = zone(Some("homelab"), &[("dvps", 1), ("studio", 2)], &[]);
+        for q in ["dvps", "DVPS", "dvps.homelab", "dvps.homelab.", "Dvps.HomeLab"] {
             assert_eq!(z.resolve(q).map(|e| e.v6), Some(v6(1)), "{q}");
         }
-        assert_eq!(ask(&z, "dovm.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
-        assert_eq!(ask(&z, "dovm", TYPE_A).answers, vec![Rdata::A(Ipv4Addr::new(198, 18, 0, 1))]);
-        assert_eq!(ask(&z, "pop-os.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
+        assert_eq!(ask(&z, "dvps.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(1))]);
+        assert_eq!(ask(&z, "dvps", TYPE_A).answers, vec![Rdata::A(Ipv4Addr::new(198, 18, 0, 1))]);
+        assert_eq!(ask(&z, "studio.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
     }
 
     /// A bare name the OS expanded with `b.<mesh>` is checked for shadowing;
     /// the full name never is, and no device can be named `b`.
     #[test]
     fn bare_names_arrive_under_the_bare_subzone() {
-        let z = zone(Some("homelab"), &[("printer", 1), ("dovm", 2), ("b", 3)], &["printer"]);
-        assert_eq!(z.resolve("dovm.b.homelab").map(|e| e.v6), Some(v6(2)));
+        let z = zone(Some("homelab"), &[("printer", 1), ("dvps", 2), ("b", 3)], &["printer"]);
+        assert_eq!(z.resolve("dvps.b.homelab").map(|e| e.v6), Some(v6(2)));
         assert_eq!(z.lookup("printer.b.homelab"), Lookup::Shadowed);
         assert_eq!(z.resolve("printer.homelab").map(|e| e.v6), Some(v6(1)));
         let r = ask(&z, "printer.b.homelab", TYPE_A);
         assert_eq!((r.rcode, r.answers.len()), (NXDOMAIN, 0), "the host's printer wins: we never answer it");
-        assert_eq!(ask(&z, "dovm.b.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
+        assert_eq!(ask(&z, "dvps.b.homelab", TYPE_AAAA).answers, vec![Rdata::Aaaa(v6(2))]);
         assert_eq!(ask(&z, "b.homelab", TYPE_A).rcode, NOERROR);
         assert_eq!(z.lookup("b.homelab"), Lookup::Unknown, "no device is named b");
         assert_eq!(z.lookup("x.b.other"), Lookup::NotOurs);
@@ -900,20 +900,20 @@ mod tests {
 
     #[test]
     fn other_suffixes_are_not_ours() {
-        let z = zone(Some("homelab"), &[("dovm", 1)], &[]);
-        assert_eq!(z.lookup("dovm.mesh"), Lookup::NotOurs);
-        assert_eq!(z.lookup("dovm.homelab.example"), Lookup::NotOurs);
-        assert_eq!(ask(&z, "dovm.mesh", TYPE_AAAA).rcode, REFUSED);
+        let z = zone(Some("homelab"), &[("dvps", 1)], &[]);
+        assert_eq!(z.lookup("dvps.mesh"), Lookup::NotOurs);
+        assert_eq!(z.lookup("dvps.homelab.example"), Lookup::NotOurs);
+        assert_eq!(ask(&z, "dvps.mesh", TYPE_AAAA).rcode, REFUSED);
         assert_eq!(ask(&z, "example.com", TYPE_A).rcode, REFUSED);
         // With no mesh name only bare names are ours.
-        let z = zone(None, &[("dovm", 1)], &[]);
-        assert_eq!(z.resolve("dovm").map(|e| e.v6), Some(v6(1)));
-        assert_eq!(z.lookup("dovm.homelab"), Lookup::NotOurs);
+        let z = zone(None, &[("dvps", 1)], &[]);
+        assert_eq!(z.resolve("dvps").map(|e| e.v6), Some(v6(1)));
+        assert_eq!(z.lookup("dvps.homelab"), Lookup::NotOurs);
     }
 
     #[test]
     fn a_shared_name_resolves_to_nothing() {
-        let z = zone(Some("homelab"), &[("laptop", 1), ("laptop", 2), ("dovm", 3)], &[]);
+        let z = zone(Some("homelab"), &[("laptop", 1), ("laptop", 2), ("dvps", 3)], &[]);
         assert_eq!(z.lookup("laptop"), Lookup::Ambiguous);
         assert_eq!(z.lookup("laptop.homelab"), Lookup::Ambiguous);
         let r = ask(&z, "laptop.homelab", TYPE_AAAA);
@@ -921,14 +921,14 @@ mod tests {
         // Bare: not ours to deny.
         assert_eq!(ask(&z, "laptop", TYPE_AAAA).rcode, REFUSED);
         // The same device under two links is one device.
-        let z = zone(Some("homelab"), &[("dovm", 1), ("dovm", 1)], &[]);
-        assert!(z.resolve("dovm").is_some());
+        let z = zone(Some("homelab"), &[("dvps", 1), ("dvps", 1)], &[]);
+        assert!(z.resolve("dvps").is_some());
         assert_eq!(zone(Some("homelab"), &[("laptop", 1), ("laptop", 2)], &[]).unserved(), vec![("laptop".to_string(), "more than one device has this name")]);
     }
 
     #[test]
     fn host_names_and_shadowed_names_are_never_served() {
-        let z = zone(Some("homelab"), &[("localhost", 1), ("printer", 2), ("dovm", 3), ("1234", 4)], &["printer"]);
+        let z = zone(Some("homelab"), &[("localhost", 1), ("printer", 2), ("dvps", 3), ("1234", 4)], &["printer"]);
         assert_eq!(z.lookup("localhost"), Lookup::Unknown);
         assert_eq!(z.lookup("localhost.homelab"), Lookup::Unknown);
         assert_eq!(z.lookup("printer"), Lookup::Shadowed);
@@ -939,26 +939,26 @@ mod tests {
         assert_eq!(ask(&z, "printer", TYPE_A).rcode, REFUSED);
         assert_eq!(ask(&z, "printer.homelab", TYPE_A).answers.len(), 1);
         assert_eq!(ask(&z, "localhost", TYPE_A).rcode, REFUSED);
-        assert!(z.resolve("dovm").is_some());
+        assert!(z.resolve("dvps").is_some());
     }
 
     #[test]
     fn mesh_name_rules() {
         assert_eq!(mesh_name_problem("home-lab"), None);
-        assert_eq!(mesh_name_problem("Abdul"), None);
+        assert_eq!(mesh_name_problem("Alice"), None);
         for bad in ["", "a.b", "local", "localhost", "arpa", "onion", "-x", "x-", "123", "a b", "home", "alt", "internal", "~.", "a\"b", "com.example"] {
             assert!(mesh_name_problem(bad).is_some(), "{bad}");
         }
         // An unusable mesh name serves bare names only.
-        let z = zone(Some("local"), &[("dovm", 1)], &[]);
+        let z = zone(Some("local"), &[("dvps", 1)], &[]);
         assert_eq!(z.mesh(), None);
-        assert!(z.resolve("dovm").is_some());
-        assert_eq!(z.lookup("dovm.local"), Lookup::NotOurs);
+        assert!(z.resolve("dvps").is_some());
+        assert_eq!(z.lookup("dvps.local"), Lookup::NotOurs);
     }
 
     #[test]
     fn apex_answers_soa_and_negatives_carry_it() {
-        let z = zone(Some("lab"), &[("dovm", 1)], &[]);
+        let z = zone(Some("lab"), &[("dvps", 1)], &[]);
         let r = ask(&z, "lab", TYPE_SOA);
         assert_eq!(r.answers, vec![Rdata::Soa("lab".into())]);
         let r = ask(&z, "nope.lab", TYPE_A);
@@ -971,8 +971,8 @@ mod tests {
 
     #[test]
     fn hostile_messages_never_panic_and_never_answer_a_response() {
-        let z = zone(Some("homelab"), &[("dovm", 1)], &[]);
-        let q = build_query(1, "dovm.homelab", TYPE_AAAA).unwrap();
+        let z = zone(Some("homelab"), &[("dvps", 1)], &[]);
+        let q = build_query(1, "dvps.homelab", TYPE_AAAA).unwrap();
         for cut in 0..q.len() {
             if let Some(r) = respond(&q[..cut], &z) {
                 assert_eq!(parse_response(&r).unwrap().answers.len(), 0, "truncation {cut} answered");
@@ -1002,8 +1002,8 @@ mod tests {
 
     #[test]
     fn udp_reply_swaps_addresses_and_checksums() {
-        let z = zone(Some("homelab"), &[("dovm", 1)], &[]);
-        let dns = build_query(9, "dovm.homelab", TYPE_AAAA).unwrap();
+        let z = zone(Some("homelab"), &[("dvps", 1)], &[]);
+        let dns = build_query(9, "dvps.homelab", TYPE_AAAA).unwrap();
         let client = v6(77);
         let mut udp = Vec::new();
         udp.extend_from_slice(&5353u16.to_be_bytes());
@@ -1038,7 +1038,7 @@ mod tests {
 
     #[test]
     fn hosts_file_names_cover_every_line() {
-        let text = "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n# BEGIN tunlion-mesh (managed by tunlion; edits here are overwritten)\nfdf1:1af7:c30d::1 dovm.mesh\n# END tunlion-mesh\n::1 ip6-localhost\n";
+        let text = "127.0.0.1 localhost\n10.0.0.5 printer printer.lan # office\n# BEGIN tunlion-mesh (managed by tunlion; edits here are overwritten)\nfdf1:1af7:c30d::1 dvps.mesh\n# END tunlion-mesh\n::1 ip6-localhost\n";
         let names = hosts_file_names(text);
         assert!(names.contains("printer") && names.contains("printer.lan") && names.contains("localhost"));
         assert!(!names.contains("office"));
@@ -1068,13 +1068,13 @@ mod tests {
     /// 512-byte UDP reply, so no truncation handling is needed.
     #[test]
     fn every_answer_fits_plain_udp() {
-        let z = zone(Some("lab"), &[("dovm", 1)], &[]);
+        let z = zone(Some("lab"), &[("dvps", 1)], &[]);
         let long = format!("{}.lab", vec!["a".repeat(61); 4].join("."));
         let q = build_query(1, &long, TYPE_AAAA).unwrap();
         let r = respond(&q, &z).unwrap();
         assert!(r.len() <= 512, "{}", r.len());
         // Labels we could never issue are not ours.
-        assert_eq!(ask(&z, "dovm_x.lab", TYPE_AAAA).rcode, REFUSED);
+        assert_eq!(ask(&z, "dvps_x.lab", TYPE_AAAA).rcode, REFUSED);
     }
 
     #[test]

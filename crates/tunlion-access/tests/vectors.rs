@@ -13,7 +13,7 @@ use tunlion_access::filter::{self, Conntrack, Own};
 use tunlion_access::packet::{self, build, Body, Flow, Packet};
 use tunlion_access::*;
 
-const DEVICES: [&str; 10] = ["mac", "pop", "dovm", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
+const DEVICES: [&str; 10] = ["mac", "pop", "dvps", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
 
 /// A plain literal path, so CI's impact analysis (scripts/ci_impact.py) sees
 /// the vectors file as an input of this crate.
@@ -55,13 +55,13 @@ fn world() -> World {
         },
     );
     interfaces.insert(
-        "dovm".into(),
+        "dvps".into(),
         Interfaces { addrs: ips(&["100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"]), subnets: vec![] },
     );
     World {
         own_mesh: "M".into(),
         device_groups: s(&["laptops", "servers", "ci"]),
-        listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
+        listening: [("pop", ports(&[8096, 22, 9000])), ("dvps", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
             .map(|(d, p)| (d.to_string(), p))
             .collect(),
@@ -76,7 +76,7 @@ fn service_port(d: &str, svc: &str) -> u16 {
     match (d, svc) {
         ("pop", "jellyfin") => 8096,
         ("pop", "ssh") => 22,
-        ("dovm", "web") => 8080,
+        ("dvps", "web") => 8080,
         ("mac", "dev") => 3000,
         _ => panic!("no service {svc} on {d}"),
     }

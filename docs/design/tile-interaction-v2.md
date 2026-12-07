@@ -114,15 +114,15 @@ deletes the too-small-target complaint at the root.
 │ tap a tile for actions         │   ← hint copy changes (was "to send a file")
 │ ┌────────────┐ ┌────────────┐  │
 │ │■ REM·SHELL ●│ │■        ●   │  │
-│ │      do-vm  │ │      mina   │  │   no ⋯ on the tile anymore
+│ │      dvps  │ │      mina   │  │   no ⋯ on the tile anymore
 │ │ready · LAN  │ │ready        │  │
 │ │tap → actions│ │tap → actions│  │
 │ └────────────┘ └────────────┘  │
 └───────────────────────────────┘
-        ▼ tap "do-vm"
+        ▼ tap "dvps"
 ┌───────────────────────────────┐
 │            ▂▂▂▂▂   (handle)    │
-│ ■ do-vm   REMEMBERED  SHELL  ● │
+│ ■ dvps   REMEMBERED  SHELL  ● │
 │ LAN · ready · seen just now    │
 │ ┌───────────────────────────┐  │
 │ │ ⇪  Send files             │  │ ← FIRST, largest, accent-primary, autofocus
@@ -217,10 +217,10 @@ muscle memory.
 ### Mock — desktop grid at rest vs hover
 
 ```
- RESTING                              HOVER on "do-vm"
+ RESTING                              HOVER on "dvps"
 ┌──────────┐ ┌──────────┐            ┌──────────┐
 │■ REM SH ●│ │■      ●   │            │■ REM SH ●│   ← tile lifts (translateY -2)
-│   do-vm  │ │   mina   │            │   do-vm  │
+│   dvps  │ │   mina   │            │   dvps  │
 │ready·LAN │ │ready     │            │ready·LAN │
 │          │ │          │            │┌────────┐│   ← action bar fades in on hover
 └──────────┘ └──────────┘            ││›_  ⋯   ││      ›_ = open terminal (peer.shell)
@@ -232,8 +232,8 @@ Right-click anywhere on the tile → the existing `DeviceSheet` popover, anchore
 the tile (the `onContextMenu` path already exists; we keep it):
 
 ```
- right-click "do-vm" →  ┌──────────────────────────┐
-                        │ ■ do-vm  REMEMBERED SHELL │
+ right-click "dvps" →  ┌──────────────────────────┐
+                        │ ■ dvps  REMEMBERED SHELL │
                         │ LAN · ready               │
                         │ ⇪ Send files              │  (Send-first OR terminal-first?
                         │ ›_ Open terminal          │   see §5 — desktop keeps terminal

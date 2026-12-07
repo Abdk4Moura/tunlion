@@ -3,7 +3,7 @@
 
 This REPLACES the interactive-PTY control plane (v1's `ctl` channel). The v1
 runner drove the box-side executor over a long-lived `tunlion pty` session; on
-the unstable Colab->do-vm WAN link that PTY dropped every few seconds and the
+the unstable Colab->dvps WAN link that PTY dropped every few seconds and the
 host hung forever in `open_session()` (see docs/runner/jobrunner-challenges.md).
 
 The watcher needs NO inbound stream and NO shell. It is a LOCAL poll loop on the

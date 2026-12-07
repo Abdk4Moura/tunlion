@@ -94,18 +94,18 @@ mod tests {
         write(
             &a,
             "peerconf",
-            "{\"dovm\":{\"interfaces\":\"{\\\"m\\\":\\\"only\\\",\\\"i\\\":\\\"192.168.1.0/24\\\"}\",\
+            "{\"dvps\":{\"interfaces\":\"{\\\"m\\\":\\\"only\\\",\\\"i\\\":\\\"192.168.1.0/24\\\"}\",\
              \"prefer\":\"{\\\"o\\\":\\\"192.168.1.0/24\\\",\\\"s\\\":\\\"soft\\\"}\"}}",
         );
         // Re-read from scratch so the peer fixture is not affected by the
         // adapter's existing closure state (callbacks are intentionally live).
         let ca = for_root(&a).unwrap();
         assert_eq!(
-            ca.membership(Some("dovm")),
+            ca.membership(Some("dvps")),
             "{\"m\":\"only\",\"i\":\"192.168.1.0/24\"}"
         );
         assert_eq!(
-            ca.setting("prefer", Some("dovm")).as_deref(),
+            ca.setting("prefer", Some("dvps")).as_deref(),
             Some("192.168.1.0/24")
         );
 

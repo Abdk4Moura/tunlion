@@ -384,7 +384,7 @@ the `away` handler in `register`), `backend/app.py`,
 
 ## 15. Direct QUIC that dies after setup was chosen again every time (#892)
 
-**Symptom.** The owner's Mac, on a mobile carrier, lost its link to dovm every
+**Symptom.** The owner's Mac, on a mobile carrier, lost its link to dvps every
 30 to 105 s. Direct QUIC to it came up, carried a few frames and died to the
 21 s idle timeout 22 to 33 s after `DIRECT-CONNECT ok` (37 of 51 links), while
 WebRTC to the same Mac held for 12+ minutes. Separately, warm-hold skipped the

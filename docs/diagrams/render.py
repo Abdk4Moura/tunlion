@@ -68,7 +68,7 @@ arrow(ax, cc, wrtc, "fallback: both\nbehind symmetric NAT", AMB_E, AMB_T, style=
 
 box(ax, 50, 13, 86, 12,
     "THE LIVE FAILURE (2026-06-08): two CLIs forced down the WebRTC branch; ICE cross-NAT never completed;\n"
-    "creator watchdog'd 3×15s and quit; claimer orphaned (caught now as divergence D3). do-vm had a PUBLIC IP\n"
+    "creator watchdog'd 3×15s and quit; claimer orphaned (caught now as divergence D3). dvps had a PUBLIC IP\n"
     "and no firewall — a direct TCP dial would have connected at once. WebRTC imposed browser-grade NAT\n"
     "traversal on a pair that did not need it.", "#161b22", RED_E, RED_T, 9.5)
 fig.savefig("/root/.claude/jobs/330c2366/tmp/diagram-transport-matrix.png", dpi=160, facecolor=BG, bbox_inches="tight")

@@ -514,7 +514,7 @@
       "reason": "malformed"
     }
   ],
-  "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, mac owner key 3, mac primary-device key 4, mac 10, pop 11, dovm 12, x1 13, ci1 14, ana 20, bob's owner 30",
+  "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, mac owner key 3, mac primary-device key 4, mac 10, pop 11, dvps 12, x1 13, ci1 14, ana 20, bob's owner 30",
   "set_fingerprint": "b8ac3b7fa0b159f998774726b9daf53c3ea19661f2f8a4271e043fba0fb7d126",
   "signature_backend": "ed25519",
   "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18"

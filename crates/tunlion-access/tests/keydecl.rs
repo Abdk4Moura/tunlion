@@ -40,7 +40,7 @@ fn base() -> Vec<Object> {
         add("pkT", 2, None, "pkT"),
         add("pkP", 1, Some("pop"), "pkT"),
     ];
-    for d in ["mac", "pop", "dovm"] {
+    for d in ["mac", "pop", "dvps"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
     objs.push(Object::Grant(Grant {
@@ -57,9 +57,9 @@ fn base() -> Vec<Object> {
 }
 
 fn decide(objs: &[Object]) -> (bool, Reason) {
-    let local: BTreeMap<String, Local> = ["dovm", "pop", "mac"].iter().map(|d| (d.to_string(), Local::default())).collect();
+    let local: BTreeMap<String, Local> = ["dvps", "pop", "mac"].iter().map(|d| (d.to_string(), Local::default())).collect();
     let w = world();
-    Engine::new(objs, &local, &w, 5).decide("dovm", "pop", &Ask::Use(Verb::Files))
+    Engine::new(objs, &local, &w, 5).decide("dvps", "pop", &Ask::Use(Verb::Files))
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn owner_device_mesh() -> Vec<Object> {
         add("okphone", 1, Some("phone"), "phrase"),
         Object::Mesh { until: FOREVER, signer: cred("phrase") },
     ];
-    for d in ["phone", "pop", "x1", "dovm"] {
+    for d in ["phone", "pop", "x1", "dvps"] {
         objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
     objs

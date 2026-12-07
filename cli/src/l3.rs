@@ -38,7 +38,7 @@ pub(crate) fn local_mesh_name() -> Option<String> {
     current_mesh_name(PersistentAccessStore::open(&dir).ok()?.store(), crate::identity::now_secs())
 }
 
-/// `host` without one of this mesh's suffixes (`dovm.lion` -> `dovm`). Pure.
+/// `host` without one of this mesh's suffixes (`dvps.lion` -> `dvps`). Pure.
 pub(crate) fn strip_mesh_suffix<'a>(host: &'a str, meshes: &[String]) -> &'a str {
     meshes
         .iter()

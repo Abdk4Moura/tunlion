@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn messages_name_the_request_and_the_command_that_answers_it() {
-        let q = queued_text("macs-macbook-pro", 3);
+        let q = queued_text("work-macbook-pro", 3);
         assert!(q.contains("tunlion requests approve 3") && q.contains("tunlion requests"), "{q}");
         assert!(!q.contains("tunlion grant"), "{q}");
         assert_eq!(waiting_line("mac", Ask::For(3600)), "Asked mac for shell (1h) \u{b7} waiting\u{2026} ctrl-c to stop");
