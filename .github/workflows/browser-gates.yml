@@ -99,10 +99,32 @@ jobs:
         working-directory: cli/tests
         run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
 
+      # Temporary access E1: a code entered before the page's signalling is
+      # ready is claimed once it is, and reaches the Accept review. The whole
+      # spec runs in capability-ci with a test-hooks build, but that workflow
+      # does not start for a frontend-only change, and a frontend change is
+      # what breaks this arm. It needs the same CLI, backend and app as above.
+      - name: Early or retried code reaches the review (temporary-access E1, E2)
+        env:
+          TUNLION_TEST_VENV: python3
+          TA_ONLY: E1,E2
+          TA_OUT: ${{ runner.temp }}/temporary-access-e1
+        run: node frontend/tests/temporary-access.spec.cjs
+
       - name: known-device (gate 16)
+        # Runs even when E1/E2 above failed: they gate the job, not gate 16.
+        if: ${{ !cancelled() }}
         env:
           TUNLION_TEST_VENV: python3
         run: bash cli/tests/known-device-gates.sh
+
+      - name: Temporary access E1 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: temporary-access-e1
+          path: ${{ runner.temp }}/temporary-access-e1
+          if-no-files-found: ignore
 
   gates:
     # Frontend unit tests: nothing to do for a CLI-only edge build.

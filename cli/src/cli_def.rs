@@ -50,7 +50,7 @@ COMMANDS
     grants                 list grants by the name revoke takes
     revoke <grant>         end a grant
     never <device> <verb>  a switch that wins over every grant
-    enrol <device-key>     enrol a device into your mesh (owner proof)
+    enrol <device>         enrol a device into your mesh (owner proof)
     freeze <device>        a lost device: its sessions close everywhere (owner proof)
     unfreeze <device>      undo a freeze you did not make
     remove <device>        remove it for good, keeping what you choose of what it added
@@ -953,10 +953,11 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Enrol a device into your mesh (owner proof), by its full key as
-    /// `tunlion join` prints it there.
+    /// Enrol a device into your mesh (owner proof): by a name you gave it,
+    /// or by its full key as `tunlion join` prints it there.
     Enrol {
-        /// The device's key (64 hex characters)
+        /// The device: a name you gave it, or its key (64 hex characters; a
+        /// unique prefix at a prompt)
         device: String,
         /// When the enrolment ends: never (default), a duration or a date
         #[arg(long, value_name = "WHEN")]
@@ -1450,8 +1451,10 @@ pub(crate) enum OwnerAction {
     },
     /// Remove an owner credential (requires another rank-2 owner key).
     Remove {
-        /// Credential public key hex (64 hex Ed25519 or 66 hex compressed P-256).
-        #[arg(value_name = "HEX")]
+        /// The credential: its label (`tunlion owner list`), a unique prefix
+        /// of its key, or its full key hex (64 hex Ed25519 or 66 hex
+        /// compressed P-256).
+        #[arg(value_name = "CREDENTIAL")]
         key: String,
         #[command(flatten)]
         auth: OwnerAuthArgs,

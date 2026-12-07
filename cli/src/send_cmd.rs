@@ -650,6 +650,9 @@ pub(crate) async fn send_cmd(
     // so its return is seen (send_redial.rs).
     let mut redial = crate::send_redial::Redial::new(lan_offline, Instant::now());
     let mut redial_task: Option<tokio::task::JoinHandle<Result<filament_signal::Client>>> = None;
+    // One live stream per transfer: a repeated accept replaces the running
+    // stream (see `StreamTasks`), and leaving the send stops what is left.
+    let mut stream_tasks = filament_peerloop::send::stream::StreamTasks::default();
     if lan_offline {
         if let Some((n, sec)) = lan_target.as_ref() {
             // Riding the daemon's warm link needs neither the server nor the
@@ -3254,7 +3257,9 @@ pub(crate) async fn send_cmd(
                     let source_failed = source_failed.clone();
                     let stream_log = send_log.clone();
                     let stream_present = send_present.clone();
-                    tokio::spawn(async move {
+                    let stream_id = id.clone();
+                    stream_tasks.start(stream_id, |stop| tokio::spawn(async move {
+                        let replaced = stop.clone();
                         match filament_peerloop::send::stream::stream_one(
                             out,
                             transports,
@@ -3265,9 +3270,12 @@ pub(crate) async fn send_cmd(
                             tx2.clone(),
                             stream_log,
                             stream_present,
+                            stop,
                         )
                         .await
                         {
+                            // Replaced by a later accept: the new stream reports.
+                            _ if replaced.load(std::sync::atomic::Ordering::SeqCst) => {}
                             Ok(()) => {
                                 let _ = tx2.send(Ev::TransferDone(id));
                             }
@@ -3286,7 +3294,7 @@ pub(crate) async fn send_cmd(
                                 });
                             }
                         }
-                    });
+                    }));
                 }
                 Some("file-decline") => {
                     let holds = !use_code || conn.holds_code_authority(&pid).await;

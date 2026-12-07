@@ -67,6 +67,41 @@ export function decideOnOffer({ resume, hasPartial }) {
 //        reset=true means the buffers are poisoned (full size, wrong hash) and
 //        must be cleared (restart from 0); reset=false is a truncated tail that
 //        resumes from the current offset.
+// ---- receiver: where an incoming chunk lands ----------------------------------
+// Every binary frame carries the byte offset it belongs at. The browser keeps
+// the file as an in-order list of chunks, so a chunk is placed by its offset
+// against what is already held (`received`, the contiguous prefix):
+//   offset == received          -> append it whole
+//   offset < received < end     -> overlap: append only the part past received
+//   end <= received             -> duplicate: drop it
+//   offset > received           -> gap: refuse it (bytes in between are missing)
+// Overlap and duplicates are normal after a resume on the same link: the old
+// stream's in-flight bytes and the new stream's first bytes cover the same
+// range. Appending them blindly corrupts the file.
+// Returns { action: 'append', skip } | { action: 'drop' } | { action: 'gap' }.
+export function placeChunk({ received, offset, length }) {
+  if (offset > received) return { action: 'gap' }
+  if (offset + length <= received) return { action: 'drop' }
+  return { action: 'append', skip: received - offset }
+}
+
+// ---- receiver: what an incoming file-end means ---------------------------------
+// The sender re-sends file-end when an ack is slow, and a stream that was
+// re-requested still has its old file-end in flight. So file-end is a verdict
+// only when the bytes say so:
+//   awaitingRestream  we re-requested and no byte of the new stream arrived yet:
+//                     this file-end belongs to the old stream -> ignore it
+//   received < size   short: ask for the rest from `received` without counting a
+//                     verify failure, unless it made no progress since the last
+//                     short file-end (then verify, which counts, so it ends)
+//   otherwise         verify the whole file
+// Returns { action: 'ignore' } | { action: 'rerequest', offset } | { action: 'verify' }.
+export function decideOnEnd({ received, size, awaitingRestream, lastShortEnd }) {
+  if (awaitingRestream) return { action: 'ignore' }
+  if (received < (size || 0) && received !== lastShortEnd) return { action: 'rerequest', offset: received }
+  return { action: 'verify' }
+}
+
 export function decideAfterVerify({ hashMatches, received, size, verifyFails, maxFails }) {
   if (hashMatches) return { action: 'finalize-ack' }
   if (verifyFails > maxFails) return { action: 'fail' }

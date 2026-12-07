@@ -143,7 +143,9 @@ import re,sys
 text=re.sub(r'\x1b\[[0-9;]*m','',open(sys.argv[1]).read())
 section=None; seen={}
 for line in text.splitlines():
-    m=re.match(r'\s+\S+\s+([A-Z][A-Z ]+?)\s+/',line)
+    # A heading sits at a 2-space indent; rows at 4, so an all-caps
+    # device name (NAS) is never read as a heading.
+    m=re.match(r'^  ([A-Z][A-Z -]*[A-Z])(\s{2}|$)',line)
     if m: section=m.group(1).strip(); continue
     if not line.strip(): section=None; continue
     # The DEVICE row: the first section that names it. INVITATIONS, further

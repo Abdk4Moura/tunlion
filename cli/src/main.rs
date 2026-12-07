@@ -998,7 +998,7 @@ fn enrollment_refusal(prior: &Value) -> Option<String> {
     let revoked = prior["certRevoked"].as_bool() == Some(true)
         || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
     if revoked {
-        Some("this device was revoked; the owner must forget it ('tunlion devices forget <name>') before it can join again".to_string())
+        Some("this device was revoked; the owner must forget it there first (`tunlion devices` there lists it) before it can join again".to_string())
     } else {
         None
     }

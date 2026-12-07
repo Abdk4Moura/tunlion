@@ -1358,12 +1358,23 @@ device's local settings or switches.
   added only by a signer of at least its rank. Only rank 3 removes a rank-2
   key; rank 2 or 3 removes a rank-1 key; nothing removes itself. Ranks are
   evaluated rank 3, then 2, then 1. A key is cut when its device, or every key
-  that added it, is cut, back to the genesis. Removing a key retires that key
-  alone: the keys it added keep counting (as do their devices' owner-device
-  standing), and only a freeze of a device cuts what its keys did; `owner
-  remove` says so in one line when the removed key had added keys. The phrase's freezes and removals
+  that added it, is cut, back to the genesis. A removal names the keys,
+  among those the removed key added, that keep counting (keep); nothing else
+  the removed key declared counts, whenever it was signed, and so the keys
+  that count only through those stop counting too, with what they did:
+  freezes, device removals, enrolments and grants. A declaration by a removed
+  key counts only when every removal of that key by a signer that may remove
+  it keeps the declared key, so a second removal cannot add to what the first
+  kept. A kept key's own declaration still needs its removed adder's
+  agreeing one, and a freeze still cuts it. A removal goes by key: adding the
+  same key again does not bring it back; the remedy is a new key. `owner
+  remove` lists the keys the removed key added that this device knows,
+  keeps them unless the person drops one, and lists the freezes and device
+  removals that lift with the keys it does not keep, all before signing
+  (model: REMOVE, REMOVED). The phrase's freezes and removals
   never lapse; a rank-2 key's lapse when a rank-3 cut removes it (its removal,
-  or a freeze or removal of the device holding it or of its adder), and a
+  or a freeze or removal of the device holding it or of its adder; model:
+  RECOVER), and a
   rank-1 key's when it is cut or removed, unless re-signed at a higher rank.
   A key's rank and holder come from its live declarations by tier (the
   phrase's, the key's own, others'); differing declarations in the deciding

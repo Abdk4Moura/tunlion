@@ -55,6 +55,36 @@ fn verb_text(v: &GrantVerb) -> String {
     }
 }
 
+/// The refusal for switching another device's never off: only that device
+/// can, named there by its key name (a known gap: its own name there is not
+/// known here). Pure.
+pub(crate) fn never_off_elsewhere(label: &str, dev: &DeviceKey, verb: &str) -> String {
+    format!(
+        "only {label} itself switches its never off: run `tunlion never {} {verb} --off` there",
+        filament_peerloop::petname::key_name(dev)
+    )
+}
+
+/// How a refusal names the `enrol` for a device: by the name this device
+/// gave it, which `enrol` resolves as typed; with no name, in words, pointing
+/// at the full key the refusal shows first (a key fragment would not resolve
+/// without a person at the prompt). Pure.
+pub(crate) fn enrol_hint(name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("`tunlion enrol {}`", crate::refusal::word(n)),
+        None => "`tunlion enrol` with the full key above".to_string(),
+    }
+}
+
+/// A grant's verb as `grant` takes it on the command line. Pure.
+fn grant_verb_word(v: &GrantVerb) -> String {
+    match v {
+        GrantVerb::Use(v) => verb_name(*v).to_string(),
+        GrantVerb::Connect => "connect".into(),
+        GrantVerb::Route(p) => format!("route:{}/{}", p.addr(), p.len()),
+    }
+}
+
 fn grantee_text(g: &Grantee) -> String {
     match g {
         Grantee::Device(d) => label(d),
@@ -192,13 +222,17 @@ pub(crate) fn attach_intro(
         return Ok(());
     }
     let who = format!("{} ({})", label(&subject), device_id(&subject));
+    let enrol = enrol_hint(crate::access_target::petname_of(&subject).as_deref());
     if !device_layer {
+        // Named by its key name there: the name this device gave it means
+        // nothing on the device that paired it, and its store knows the key.
+        // `enrol` here takes the name this device gave it.
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} <verb>` on that device, or enrol it first (`tunlion enrol {}`)",
-                device_id(&subject),
-                device_id(&subject)
+                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first ({enrol})",
+                filament_peerloop::petname::key_name(&subject),
+                grant_verb_word(&grant.verb),
             ),
         ));
     }
@@ -206,8 +240,7 @@ pub(crate) fn attach_intro(
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it (`tunlion enrol {}`)",
-                device_id(&subject)
+                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it ({enrol})"
             ),
         ));
     };
@@ -284,7 +317,7 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     for r in &rows {
         ui::say(&format!("{}  {:<10} {}", owner_sign::short(&r.name), row_state(r), grant_text(&r.grant)));
     }
-    ui::say("  Revoke one with `tunlion revoke <name>` (the first characters are enough).");
+    ui::say("  Revoke one with `tunlion revoke` and its name from the first column (the first characters are enough).");
     Ok(())
 }
 
@@ -383,7 +416,7 @@ pub(crate) async fn never_cmd(
     if off {
         return Err(err(
             ExitKind::Denied,
-            format!("only {} itself switches its never off: run `tunlion never <this device> {name} --off` there", label(&dev)),
+            never_off_elsewhere(&label(&dev), &dev, name),
         ));
     }
     let object = Object::Never { device: dev, verb: v };
@@ -509,6 +542,122 @@ mod tests {
         let mut g = Grant { from: Grantee::Device(paired), target: Target::Device(member), ..g };
         assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).is_err());
         assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[paired], now).is_ok());
+
+        // A runner that joined with an auth key in group `ci`, through the
+        // real redemption. The hint names it by the group the key-member
+        // lookup reports; the command, parsed by the real CLI, grants shell
+        // on EVERY device in that group, so a second runner on the same key
+        // gets it too (the breadth the hint states), and a device outside
+        // `ci` does not.
+        use filament_peerloop::authkey_access::{
+            AdmitterState, AuthKeyToken, check_challenge, device_proof_bytes, key_members, make_hello_msg, make_proof_msg,
+        };
+        let root = tunlion_objects::owner_fingerprint(&ppk);
+        let tok = AuthKeyToken::generate(&root).unwrap();
+        ps.insert_signed(&by_phrase(Object::AuthKey {
+            key_id: tok.key_id,
+            public: tok.public_key().unwrap(),
+            groups: vec!["ci".into()],
+            uses: None,
+            expires: now + 86_400,
+            ephemeral: true,
+        }))
+        .unwrap();
+        let mut admitter = AdmitterState::default();
+        let mut join = |ps: &mut PersistentAccessStore, seed: u8, pid: &str| {
+            let (kp, dev) = key(seed);
+            let ch = admitter.handle_hello(ps, &me, pid, &make_hello_msg(&tok, &dev).unwrap(), now);
+            let (r, nonce, at) = check_challenge(&tok, &ch).expect("a challenge");
+            let proof = tok.sign_redemption(&dev, nonce, at).unwrap();
+            let dsig = kp.sign(&device_proof_bytes(&r, &tok.key_id, &dev, nonce, at));
+            let ack = admitter.handle_proof(
+                ps,
+                &me,
+                pid,
+                &make_proof_msg(&tok.key_id, nonce, at, &proof, dsig.as_ref()),
+                |m| me_kp.sign(m).as_ref().to_vec(),
+                now,
+            );
+            assert_eq!(ack["type"], filament_peerloop::authkey_access::AUTHKEY_ACK_TYPE, "{ack}");
+            dev
+        };
+        let runner = join(&mut ps, 5, "p5");
+        let runner2 = join(&mut ps, 6, "p6");
+        let m = key_members(ps.store(), Some(&me), ps.local_state(), now)
+            .into_iter()
+            .find(|m| m.device == runner)
+            .expect("the runner is a key member");
+        let runner_name = filament_peerloop::petname::key_name(&runner);
+        let facts = crate::refusal::PeerFacts { in_mesh: true, key_groups: Some(m.groups.clone()) };
+        let text = crate::refusal::owner_grant_shell_text(&runner_name, &facts);
+        let printed = &text[text.find("tunlion grant ").expect("a grant command")..];
+        let printed = printed.split("  (").next().unwrap();
+        // The printed subject is this device's own name. Resolved as printed,
+        // it is THIS process's device key; the store above was built for the
+        // test's `me`, so the engine half of the check stands `me` in for it.
+        let mut argv: Vec<String> = printed.split_whitespace().map(str::to_string).collect();
+        if let Ok(mine) = crate::overlay::overlay_pubkey_bytes() {
+            assert_eq!(
+                parse_grantee(&argv[2], ps.store()).expect("the printed subject resolves"),
+                Grantee::Device(mine),
+                "the printed subject names this device"
+            );
+        }
+        argv[2] = device_id(&me);
+        let Some(crate::Cmd::Grant { from, verb, on, until, .. }) =
+            <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the group remedy parses").cmd
+        else {
+            panic!("not a grant: {printed}")
+        };
+        let mut g = Grant {
+            intro: None,
+            from: parse_grantee(&from, ps.store()).unwrap(),
+            verb: parse_grant_verb(&verb).unwrap(),
+            target: parse_target(on.as_deref(), me, ps.store()).expect("the printed target names something here"),
+            until: grant_until(until.as_deref(), now).unwrap(),
+        };
+        assert!(!is_device_layer(&g.target, &me), "a group grant needs owner proof");
+        attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap();
+        let shell_on = |ps: &PersistentAccessStore, t: &DeviceKey| decide(ps.store(), t, ps.local_state(), &me, &shell, now).0;
+        assert!(!shell_on(&ps, &runner) && !shell_on(&ps, &runner2), "refused before the remedy");
+        let target = g.target.clone();
+        ps.insert_signed(&by_phrase(Object::Grant(g))).unwrap();
+        assert!(shell_on(&ps, &runner), "the group remedy, run as printed, allows the shell on the runner");
+        assert!(shell_on(&ps, &runner2), "and on every runner of that key, as the hint says");
+        assert!(!shell_on(&ps, &member), "and on no device outside the group");
+        // The words, after the engine has had its say.
+        assert_eq!(target, Target::Group("ci".into()));
+        // The enrol a refusal prints for a device outside the mesh. Named:
+        // the command parses and resolves as typed, with no prompt. Unnamed
+        // (this test's store has no record for it): words that point at the
+        // full key the refusal shows first, which resolves as printed.
+        let mut g = Grant {
+            intro: None,
+            from: Grantee::Device(paired),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(member),
+            until: None,
+        };
+        let e = attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap_err().to_string();
+        assert!(e.contains("`tunlion enrol` with the full key above"), "{e}");
+        let shown = &e[e.find('(').unwrap() + 1..e.find(')').unwrap()];
+        assert_eq!(crate::access_target::resolve_device_as(shown, ps.store(), false).unwrap(), paired, "{e}");
+        let named = enrol_hint(Some("old-laptop"));
+        assert_eq!(named, "`tunlion enrol old-laptop`");
+        let argv: Vec<&str> = named.trim_matches('`').split_whitespace().collect();
+        let Some(crate::Cmd::Enrol { device, .. }) =
+            <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the enrol parses").cmd
+        else {
+            panic!("not an enrol: {named}")
+        };
+        let pet = |n: &str| (n == "old-laptop").then_some(paired);
+        let known = crate::access_target::store_devices(ps.store());
+        assert_eq!(
+            crate::access_target::resolve_device_in(&device, &known, pet, crate::access_target::label, false).unwrap(),
+            paired,
+            "a name resolves as typed, with no prompt"
+        );
+        assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
