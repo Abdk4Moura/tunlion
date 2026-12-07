@@ -103,7 +103,16 @@ fn the_popover_draws_the_mockups_states() {
 
     // An answered ask keeps its height: the asks below do not move under
     // the pointer (the shell warning and the note stay).
-    let ui = state("B/notif", false);
+    // popover_bench's three asks: jane's shell (with its warning) first.
+    let ui = pop::Popover::new().unwrap();
+    let rep: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(r#"{"api_version":1,"asks":[
+        {"ago":"1m ago","capability":"shell","id":3,"peer":"jane"},
+        {"ago":"4m ago","capability":"transfer","id":4,"peer":"phone","wants":"3d"},
+        {"ago":"9m ago","capability":"mount","id":5,"peer":"web","wants":"never"}],
+        "devices":{"online":2,"total":4},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
+    pop::fixture_state("bench", rep, Some(3), None, None, &ui);
+    ui.window().set_size(slint::LogicalSize::new(340.0, 1600.0));
+    ui.show().unwrap();
     let below: Vec<(String, f32)> = ElementQuery::from_root(&ui)
         .match_accessible_role(AccessibleRole::Button)
         .find_all()
