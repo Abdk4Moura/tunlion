@@ -622,6 +622,70 @@ pub(crate) fn check_cred_removal_allowed(
     Ok(())
 }
 
+/// The one line `owner remove` adds when the removed owner-device key had
+/// added other keys: a removed owner-device key adds nothing that counts, so
+/// they stop counting too (unless a key that stays also added them). Pure.
+pub(crate) fn removed_key_hint(store: &Store, target: &PublicKey) -> Option<&'static str> {
+    let device_key = store.iter().any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } | Object::CredAdd { cred }
+            if cred.key == *target && cred.kind == CredKind::Device)
+    });
+    let added = store
+        .iter()
+        .any(|(_, s)| s.signer == *target && matches!(&s.object, Object::CredAdd { cred } if cred.key != *target));
+    (device_key && added)
+        .then_some("keys it added stop counting too, and so do the keys they added, unless a key that still counts added them")
+}
+
+/// The devices whose freezes and device removals lapse when owner-device key
+/// `target` is removed: those signed by it, or by a key that counts only
+/// through it (added by it, or by such a key, and by no other key). At
+/// least these: a key that a second adder also added is left out, though it
+/// lapses too when that adder does not count either. What those keys
+/// enrolled and granted stops counting too. Empty for a passkey: rank-2
+/// freezes and removals never lapse. Pure.
+pub(crate) fn cuts_lapsing_with(store: &Store, target: &PublicKey) -> Vec<DeviceKey> {
+    let is_device_key = store.iter().any(|(_, s)| {
+        matches!(&s.object, Object::Genesis { cred } | Object::CredAdd { cred }
+            if cred.key == *target && cred.kind == CredKind::Device)
+    });
+    if !is_device_key {
+        return Vec::new();
+    }
+    let mut through: BTreeSet<PublicKey> = BTreeSet::from([target.clone()]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        let candidates: Vec<PublicKey> = store
+            .iter()
+            .filter_map(|(_, s)| match &s.object {
+                Object::CredAdd { cred } if through.contains(&s.signer) && !through.contains(&cred.key) => Some(cred.key.clone()),
+                _ => None,
+            })
+            .collect();
+        for k in candidates {
+            let other_adder = store.iter().any(|(_, s)| {
+                matches!(&s.object, Object::CredAdd { cred } if cred.key == k)
+                    && s.signer != k
+                    && !through.contains(&s.signer)
+            }) || store.iter().any(|(_, s)| matches!(&s.object, Object::Genesis { cred } if cred.key == k));
+            if !other_adder && through.insert(k) {
+                grew = true;
+            }
+        }
+    }
+    let mut out: Vec<DeviceKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Freeze { device } | Object::Remove { device } if through.contains(&s.signer) => Some(*device),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     let s = s.trim();
     match s.to_ascii_lowercase().as_str() {
@@ -2784,6 +2848,14 @@ pub(crate) async fn owner_cmd(
                 return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
             }
 
+            let lapsing = cuts_lapsing_with(ps.store(), &target_pk);
+            if !lapsing.is_empty() && !json_output {
+                let names: Vec<String> = lapsing.iter().map(crate::access_target::label).collect();
+                ui::say(&format!(
+                    "  Removing it also lifts the freezes and device removals that it, or keys that count only through it, made on: {}",
+                    names.join(", ")
+                ));
+            }
             if !yes {
                 if !interactive_allowed() {
                     bail_usage!("removing an owner credential in non-interactive mode requires --yes");
@@ -2814,6 +2886,8 @@ pub(crate) async fn owner_cmd(
                     "action": "remove",
                     "object_hash": hash_id(&signed.hash()),
                     "removed_key": cred_id(&target_pk),
+                    "hint": removed_key_hint(ps.store(), &target_pk),
+                    "cuts_lifted": lapsing.iter().map(device_id).collect::<Vec<_>>(),
                 }));
             } else {
                 ui::say(&format!(
@@ -2821,6 +2895,9 @@ pub(crate) async fn owner_cmd(
                     ui::paint(ui::Tone::Ok, "ok"),
                     cred_id(&target_pk)
                 ));
+                if let Some(hint) = removed_key_hint(ps.store(), &target_pk) {
+                    ui::say(&format!("  {hint}"));
+                }
             }
             Ok(())
         }
@@ -5126,6 +5203,61 @@ mod tests {
             add_local_owner_device_key(&dir.0, ps, "laptop", dev, |_ps, obj| Ok((sign_phrase(phrase, obj), None))).unwrap();
         added.key_file.unwrap();
         added.public
+    }
+
+    /// `owner remove` of a key that added others says once that they stop
+    /// counting too; nothing for a key that added none.
+    #[test]
+    fn removing_a_key_that_added_others_says_they_stop_counting() {
+        let dir = TempDir::new("remove-hint");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, _) = read_owner_device_key(&dir.0).expect("key file");
+        assert_eq!(removed_key_hint(ps.store(), &PublicKey::ed25519(first)), None);
+        let (_z_kp, z_pub) = gen_ed();
+        let (_d2, dev2) = gen_ed();
+        let z = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(z, PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        assert!(removed_key_hint(ps.store(), &PublicKey::ed25519(first)).is_some_and(|h| h.contains("stop counting")));
+        // freezes by the key, or by a key that counts only through it, lift with it
+        assert!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)).is_empty());
+        let (_d3, frozen_dev) = gen_ed();
+        let z_kp = _z_kp;
+        ps.insert_signed(&Signed::sign(Object::Freeze { device: frozen_dev }, PublicKey::ed25519(z_pub), |m| {
+            z_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)), vec![frozen_dev]);
+        // a grandchild's device removal lapses too
+        let (y_kp, y_pub) = gen_ed();
+        let (_d4, removed_dev) = gen_ed();
+        let y = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(y_pub), label: "y".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(y, PublicKey::ed25519(z_pub), |m| z_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Remove { device: removed_dev }, PublicKey::ed25519(y_pub), |m| {
+            y_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        let mut want = vec![frozen_dev, removed_dev];
+        want.sort();
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)), want);
+        // a key that a second adder (the phrase) also added counts through it,
+        // so its freeze is not listed
+        let (w_kp, w_pub) = gen_ed();
+        let (_d5, w_frozen) = gen_ed();
+        let w = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(w_pub), label: "w".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(w.clone(), PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, w)).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Freeze { device: w_frozen }, PublicKey::ed25519(w_pub), |m| {
+            w_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        assert!(!cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first)).contains(&w_frozen));
     }
 
     fn file_key(dir: &TempDir) -> [u8; 32] {

@@ -100,6 +100,8 @@ Invariants:
               foreign signers is not live, so enrolment self-declares.
   OWNERDEV    no declaration by a dead key, and no foreign re-declaration,
               makes a device an owner device
+  REMOVED     a removed owner-device key adds nothing that counts: a key it
+              added counts only through another key that is not removed
   ENDED       ended_at names a time exactly when decide refuses for want of a
               grant and an unrevoked grant matching the ask reached its own end
               at or before now; the time is the latest such end (a refusal says
@@ -298,6 +300,18 @@ class Engine:
         self.phrases = {c for c in r2 if any(k == "phrase" and (sg == "OWNER" or (sg in r2 and sg != c))
                                              for k, _, sg, _ in self.decl.get(c, ()))}
         gone = removed | poisoned
+        if MUTANT == "removal-cuts-passkey-chain":
+            # what the Rust caught in the first hotfix: a removal also cuts
+            # every rank-2 key reached only through the removed key
+            reach = {o[1] for o in self.of("genesis") if RANK[o[2]] == 2}
+            grew = True
+            while grew:
+                grew = False
+                for o in self.of("cred_add"):
+                    if RANK[o[2]] == 2 and o[1] in r2 and o[1] not in reach and o[-1] in reach and o[-1] not in gone:
+                        reach.add(o[1])
+                        grew = True
+            gone |= r2 - reach
         passkeys_left = {c for c in r2 - gone if c not in self.phrases}
         if not passkeys_left:
             gone -= self.phrases               # the phrase stays until a passkey exists
@@ -320,6 +334,12 @@ class Engine:
                     self.adder.setdefault(o[1], o[-1])
                     grew = True
         self.r1_all = r1
+        # REMOVED at rank 1: a removed owner-device key admits nothing
+        # A removal stands once a rank-2 key made it: it does not lapse when
+        # that key is itself removed later (rank-2 removals never lapse).
+        remover2 = self.r2 if MUTANT == "removal-lapses-with-remover" else self.r2_ever
+        self.removed1 = set() if MUTANT == "removed-key-adds" else {
+            o[1] for o in self.of("cred_rm") if o[1] in r1 and o[-1] != o[1] and o[-1] in remover2}
         self._live_memo = {}
 
     def decided(self, c):
@@ -374,7 +394,7 @@ class Engine:
         grew = True
         while grew:
             grew = False
-            for c in self.r1_all - live:
+            for c in self.r1_all - live - self.removed1:
                 kh = self.decided(c)
                 if kh is None or kh[0] != "device" or kh[1] is None:
                     continue
@@ -420,8 +440,11 @@ class Engine:
         cut2 = f2 | rem2
         s1a = {c for c in self.r1_all if self.r1_live(c, cut2)}
         # only rank 2 removes credentials
+        # A removal by a rank-2 key already keeps the key out of live1
+        # (removed1), so this only bites under the rank1-removes mutant.
+        remover2 = self.r2 if MUTANT == "removal-lapses-with-remover" else self.r2_ever
         gone1 = {o[1] for o in self.of("cred_rm") if o[1] in s1a and o[-1] != o[1]
-                 and (o[-1] in self.r2 or (MUTANT == "rank1-removes" and o[-1] in s1a))}
+                 and (o[-1] in remover2 or (MUTANT == "rank1-removes" and o[-1] in s1a))}
         s1 = s1a - gone1
         self.s1 = s1
 
@@ -1483,13 +1506,15 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
             # key is held where a declaration by another key that counts names
             # it, and every owner device is named so. What counts is A2's rule,
             # computed here on its own: rank 2, or a key some counting key
-            # declared on a device not cut (removal cuts nothing it added)
+            # declared on a device not cut; a removed owner-device key's
+            # declarations count for nothing (REMOVED)
             decls = [o for o in e.objs if o[0] in ("genesis", "cred_add") and o[2] == "device" and o[-1] != o[1]]
+            rm_now = {o[1] for o in e.objs if o[0] == "cred_rm" and o[1] in e.r1_all and o[-1] in e.r2 and o[-1] != o[1]}
             counting, grew = set(e.r2) | {"OWNER"}, True
             while grew:
                 grew = False
                 for o in decls:
-                    if o[1] not in counting and o[-1] in counting and o[3] not in e.cut:
+                    if o[1] not in counting and o[-1] in counting and o[-1] not in rm_now and o[3] not in e.cut:
                         counting.add(o[1])
                         grew = True
             named = {}
@@ -1682,10 +1707,10 @@ def keydecl_check():
             ("two-adders-cut", [add, own, ("cred_add", "okZ", "device", "x1", "okmac"), ("freeze", "mac", g),
                                 ("freeze", "phone", g)], False, False),
             ("adder-cut", [add, own, ("freeze", "phone", g)], False, False),
-            # as on main, removing the key that added it does not cut it (its
-            # device being cut does); full-sample scenario 238 at 6132c1dc3
-            ("adder-removed", [("cred_rm", "okphone", g), add, own], True, True),
-            ("adder-removed-cut", [("cred_rm", "okphone", g), add, own, ("freeze", "x1", g)], False, True),
+            # REMOVED-STOPS: removing the key that added it cuts it, and x1
+            # is no owner device (a removed key adds nothing that counts)
+            ("adder-removed", [("cred_rm", "okphone", g), add, own], False, False),
+            ("adder-removed-cut", [("cred_rm", "okphone", g), add, own, ("freeze", "x1", g)], False, False),
         ]
         for name, extra, counts, owner in cases:
             n += 1
@@ -1758,6 +1783,51 @@ def keydecl_check():
         e = Engine(objs + [("cred_add", "okmac", "passkey", None, g)], local, 10)
         if "okmac" in e.r2 or e.cred_ok("okmac") or "mac" in e.owner_devices:
             return n, "KEYDECL violated: a re-kind by the highest authority left the key counting"
+    # REMOVAL-RETIRES: a passkey's removal retires it whenever it is not the
+    # last rank-2 credential, so the last-credential fallback can never mask
+    # a removal that voided itself
+    n += 1
+    objs, local = genesis(True)
+    for d in local:
+        local[d]["last_heard"] = 10
+    for target, by in (("pk1", "pk2"), ("pk2", "pk1"), ("pk1", "phrase")):
+        e = Engine(objs + [("cred_rm", target, by), ("enrol", "x1", FOREVER, target)], local, 10)
+        if e.cred_ok(target) or e.member_until("x1") > 10:
+            return n, f"REMOVED violated: {by}'s removal of {target} did not retire it"
+        if not e.cred_ok(by):
+            return n, f"REMOVED violated: {by}'s removal of {target} retired {by} too"
+        # ... and so does a retirement by a conflicting re-declaration
+        if by != "phrase":
+            e = Engine(objs + [("cred_add", target, "device", "mac", by), ("enrol", "x1", FOREVER, target)], local, 10)
+            if e.cred_ok(target) or e.member_until("x1") > 10:
+                return n, f"REMOVED violated: {by}'s re-declaration of {target} did not retire it"
+            if not e.cred_ok(by):
+                return n, f"REMOVED violated: {by}'s re-declaration of {target} retired {by} too"
+    # A removal stands once a rank-2 key made it: pk2 removes okphone, then
+    # pk1 removes pk2; okphone stays removed and what it added stays out
+    o = objs + [("cred_add", "okZ", "device", "x1", "okphone"), ("cred_add", "okZ", "device", "x1", "okZ"),
+                ("cred_rm", "okphone", "pk2"), ("cred_rm", "pk2", "pk1")]
+    e = Engine(o, local, 10)
+    if e.cred_ok("okphone") or e.cred_ok("okZ") or "x1" in e.owner_devices:
+        return n, "REMOVED violated: a removal lapsed when the key that made it was removed"
+    # ... also when the phrase removes the remover (on this mesh the phrase is
+    # rank 2 and rank-2 removals never lapse). A removal goes by key: adding
+    # the same key again does not bring it back; the remedy is a new key.
+    e = Engine(objs + [("cred_rm", "okphone", "pk2"), ("cred_rm", "pk2", "phrase")], local, 10)
+    if e.cred_ok("okphone"):
+        return n, "REMOVED violated: a removal lapsed when the phrase removed the key that made it"
+    # REMOVED: a removed owner-device key adds nothing that counts
+    n += 1
+    for passkeys in (True, False):
+        objs, local = genesis(passkeys)
+        for d in local:
+            local[d]["last_heard"] = 10
+        g = "pk1" if passkeys else "phrase"
+        later = [("cred_add", "okZ", "device", "x1", "okphone"), ("cred_add", "okZ", "device", "x1", "okZ"),
+                 ("enrol", "x1", FOREVER, "okZ")]
+        e = Engine(objs + [("cred_rm", "okphone", g)] + later, local, 10)
+        if e.cred_ok("okZ") or e.member_until("x1") > 10 or "x1" in e.owner_devices:
+            return n, "REMOVED violated: a key added by a removed owner-device key counts"
     return n, None
 
 
@@ -2414,6 +2484,9 @@ KEYDECL_MUTANTS = [
     ("foreign-only-live", "KEYDECL", "a key only foreign signers declared counts"),
     ("self-decl-overrides-admitter", "KEYDECL", "a key's own declaration decides its holder whatever its adder named"),
     ("rank2-self-retire", "KEYDECL", "a rank-2 key's own conflicting declaration retires it (it could not remove itself)"),
+    ("removed-key-adds", "KEYDECL|REMOVED", "a removed owner-device key still adds keys that count"),
+    ("removal-cuts-passkey-chain", "KEYDECL|REMOVED", "a passkey removal cuts every passkey it added, voiding itself"),
+    ("removal-lapses-with-remover", "KEYDECL|REMOVED", "a removal lapses when the key that made it is removed"),
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
@@ -2520,6 +2593,9 @@ def fixture_rows():
         own = ("cred_add", "okZ", "device", "x1", "okZ")
         ez = ("enrol", "x1", FOREVER, "okZ")
         row("keydecl-foreign-only", objs + [add, ez], local, 5, q, expect=(False, "NOCHAIN"))
+        # REMOVED: what a removed owner-device key adds does not count
+        row("keydecl-removed-adder", objs + [("cred_rm", "okphone", g), add, own, ez], local, 5, q,
+            expect=(False, "NOCHAIN"))
         row("keydecl-self-declared", objs + [add, own, ez], local, 5, q, expect=(True, "GRANT"))
         row("keydecl-self-disagrees", objs + [add, own, ("cred_add", "okZ", "device", "pop", "okZ"), ez], local, 5, q,
             expect=(False, "NOCHAIN"))
@@ -2532,6 +2608,11 @@ def fixture_rows():
             row("keydecl-rank2-redeclare", objs + [("cred_add", "pk1", "device", "mac", "pk2"), e1], local, 5, q,
                 expect=(False, "NOCHAIN"))
             row("keydecl-rank2-remove", objs + [("cred_rm", "pk1", "pk2"), e1], local, 5, q, expect=(False, "NOCHAIN"))
+            # a removal stands once made: removing the remover later does not
+            # bring the removed key back
+            row("keydecl-removal-outlives-remover", objs + [("cred_rm", "okphone", "pk2"), ("cred_rm", "pk2", "pk1"),
+                                                             ("enrol", "x1", FOREVER, "okphone")], local, 5, q,
+                expect=(False, "NOCHAIN"))
             row("keydecl-rank2-self-redeclare", objs + [("cred_add", "pk1", "device", "mac", "pk1"), e1], local, 5, q,
                 expect=(True, "GRANT"))
         row("keydecl-rekind-foreign", objs + [("cred_add", g, "device", "mac", "okmac"), ("enrol", "x1", FOREVER, g)],

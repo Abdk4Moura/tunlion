@@ -229,3 +229,52 @@ fn a_second_genesis_of_the_root_retires_nothing() {
         assert!(live(e, "pk1"));
     });
 }
+
+/// REMOVED: a removed owner-device key adds nothing that counts.
+#[test]
+fn a_removed_key_adds_nothing_that_counts() {
+    check(
+        vec![
+            Object::CredRm { cred: "okphone".into(), signer: cred("pk1") },
+            device("okZ", "x1", "okphone"),
+            device("okZ", "x1", "okZ"),
+            Object::Enrol { device: "x1".into(), until: FOREVER, signer: cred("okZ") },
+        ],
+        |e| {
+            assert!(!live(e, "okphone"));
+            assert!(!live(e, "okZ"), "a key added by a removed owner-device key counts");
+            assert!(e.member_until("x1") <= 5);
+            assert!(!e.owner_devices().contains("x1"));
+        },
+    );
+    // a key added before by a key that stays counts, as before
+    check(vec![device("okZ", "x1", "okphone"), device("okZ", "x1", "okZ")], |e| assert!(live(e, "okZ")));
+}
+
+/// A removal stands once a rank-2 key made it: pk2 removes okphone, then pk1
+/// removes pk2; okphone stays removed and what it added stays out.
+#[test]
+fn a_removal_outlives_the_key_that_made_it() {
+    check(
+        vec![
+            device("okZ", "x1", "okphone"),
+            device("okZ", "x1", "okZ"),
+            Object::CredRm { cred: "okphone".into(), signer: cred("pk2") },
+            Object::CredRm { cred: "pk2".into(), signer: cred("pk1") },
+        ],
+        |e| {
+            assert!(!live(e, "pk2"));
+            assert!(!live(e, "okphone"), "the removal lapsed with its remover");
+            assert!(!live(e, "okZ"));
+            assert!(!e.owner_devices().contains("x1"));
+        },
+    );
+}
+
+/// A removal goes by key: adding the same key again does not bring it back.
+#[test]
+fn re_adding_a_removed_key_does_not_bring_it_back() {
+    check(vec![Object::CredRm { cred: "okphone".into(), signer: cred("pk1") }, device("okphone", "phone", "pk1")], |e| {
+        assert!(!live(e, "okphone"), "a re-add brought a removed key back")
+    });
+}
