@@ -111,12 +111,15 @@ fn the_popover_draws_the_mockups_states() {
         .filter_map(|e| Some((e.accessible_label()?.to_string(), e.absolute_position().y)))
         .collect();
     let asks = ui.get_asks();
-    let mut first = asks.row_data(0).unwrap();
+    // An ask with a warning or a note, and an ask below it.
+    let i = (0..asks.row_count()).find(|&i| asks.row_data(i).is_some_and(|a| a.warn != "" || a.note != "")).expect("an ask with a warning or a note");
+    assert!(i + 1 < asks.row_count(), "an ask below it");
+    let mut first = asks.row_data(i).unwrap();
     let peer = first.peer.to_string();
-    assert!(first.warn != "" || first.note != "", "the first ask has a warning or a note to keep");
+    let its_y = below.iter().filter(|(l, _)| l.contains(peer.as_str())).map(|(_, y)| *y).fold(f32::MIN, f32::max);
     first.done = "Accepted for 1 hour".into();
-    asks.set_row_data(0, first);
-    let others: Vec<_> = below.iter().filter(|(l, _)| !l.contains(peer.as_str())).collect();
+    asks.set_row_data(i, first);
+    let others: Vec<_> = below.iter().filter(|(l, y)| !l.contains(peer.as_str()) && *y > its_y).collect();
     assert!(others.iter().any(|(l, _)| l.starts_with("Accept ")), "an ask below to watch: {others:?}");
     for (label, y) in others {
         let now = by(&ui, label, AccessibleRole::Button).map(|e| e.absolute_position().y);
