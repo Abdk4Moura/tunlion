@@ -130,10 +130,9 @@ pub(crate) fn grant_text(g: &Grant) -> String {
 pub(crate) fn owner_shell_warning(
     g: &Grant,
     me: &DeviceKey,
-    owner_device: impl Fn(&DeviceKey) -> bool,
+    covers_owner: impl Fn(&Target) -> bool,
 ) -> Option<String> {
-    let (GrantVerb::Use(Verb::Shell), Target::Device(t)) = (&g.verb, &g.target) else { return None };
-    if !owner_device(t) {
+    if !matches!(&g.verb, GrantVerb::Use(Verb::Shell)) || !covers_owner(&g.target) {
         return None;
     }
     let named = |d: &DeviceKey, none: &str| crate::access_target::petname_of(d).unwrap_or_else(|| none.to_string());
@@ -143,16 +142,28 @@ pub(crate) fn owner_shell_warning(
         Grantee::All => "every device".into(),
         Grantee::Mesh(_) => "every device in that mesh".into(),
     };
-    let on = if t == me { "this device".to_string() } else { named(t, "that owner device") };
-    Some(crate::access_target::shown(&format!("{who} can now open a shell on {on} as you.")))
+    let (on, account) = match &g.target {
+        Target::Device(t) if t == me => ("this device".to_string(), "you"),
+        Target::Device(t) => (named(t, "that owner device"), "its user"),
+        Target::All => ("owner devices".to_string(), "their users"),
+        Target::Group(n) => (format!("owner devices in group {n}"), "their users"),
+        _ => return None,
+    };
+    Some(crate::access_target::shown(&format!("{who} may now have shell access to {on} as {account}, subject to other restrictions.")))
 }
 
-/// Whether `dev` is an owner device, as the engine sees it now.
-fn is_owner_device(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> bool {
+/// Whether the grant target covers an owner device, as the engine sees it now.
+fn covers_owner_device(ps: &PersistentAccessStore, me: &DeviceKey, target: &Target) -> bool {
+    let target = match target {
+        Target::Device(d) => tunlion_access::Target::Device(device_id(d)),
+        Target::All => tunlion_access::Target::All,
+        Target::Group(g) => tunlion_access::Target::Group(g.clone()),
+        _ => return false,
+    };
     let now = now_utc_secs();
     let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let e = tunlion_access::Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    e.is_owner_device(&device_id(dev))
+    e.target_has_owner_device(&target)
 }
 
 fn say_warning(warning: Option<String>, json_out: bool) {
@@ -197,7 +208,7 @@ pub(crate) async fn grant_cmd(
     let queued_enrols = queued_enrolments(&config_dir)?;
     attach_intro(&mut grant, ps.store(), ps.local_state(), me, device_layer, &queued_enrols, now)?;
     let text = grant_text(&grant);
-    let warning = owner_shell_warning(&grant, &me, |t| is_owner_device(&ps, &me, t));
+    let warning = owner_shell_warning(&grant, &me, |t| covers_owner_device(&ps, &me, t));
     let object = Object::Grant(grant.clone());
     if device_layer {
         let signed = owner_sign::sign_as_device(&mut ps, object).await?;
@@ -715,18 +726,26 @@ mod tests {
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("that device can now open a shell on this device as you.")
+            Some("that device may now have shell access to this device as you, subject to other restrictions.")
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("every device in group ci can now open a shell on this device as you.")
+            Some("every device in group ci may now have shell access to this device as you, subject to other restrictions.")
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| false), None);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), GrantVerb::Use(Verb::Files), Target::Device(me)), &me, |_| true),
             None
         );
-        assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| true), None);
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::All), &me, |_| true).as_deref(),
+            Some("that device may now have shell access to owner devices as their users, subject to other restrictions.")
+        );
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Group("ci".into())), &me, |_| true).as_deref(),
+            Some("that device may now have shell access to owner devices in group ci as their users, subject to other restrictions.")
+        );
+        assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| false), None);
     }
 
     #[test]

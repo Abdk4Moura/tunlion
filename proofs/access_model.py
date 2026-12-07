@@ -2933,6 +2933,22 @@ BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "access_vectors.json")
 
 
+def owner_shell_grant_check():
+    """Direct shell decisions, separate from loopback and other vector rows."""
+    objs, local = genesis("passkeys")
+    for d in local:
+        local[d]["last_heard"] = 5
+    grant = ("grant", ("dev", "pop"), "shell", ("dev", "mac"), FOREVER, "mac")
+    for label, objects, expected in (
+        ("without grant", objs, (False, "OWNERSHELL")),
+        ("with grant", objs + [grant], (True, "GRANT")),
+    ):
+        got = Engine(objects, local, 5).decide("mac", "pop", "shell", None)
+        if got != expected:
+            return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
+    return 2, None
+
+
 def fixture_rows():
     """Hand-made decision cases so every reason, and the rank rules, appear in
     the vectors whatever the sampling."""
@@ -3322,7 +3338,7 @@ def main(argv):
         assert not fast, "--vectors needs the full sample"
         sys.stdout.write(vectors())
         return 0
-    checks = [("adversary", adversarial_check), ("allowance", allowance_check),
+    checks = [("owner shell", owner_shell_grant_check), ("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
@@ -3369,6 +3385,9 @@ def main(argv):
                 return fn()
             finally:
                 MUTANT = None
+        for m in ("owner-shell-open", "owner-shell-closed"):
+            _, err = with_mutant(m, owner_shell_grant_check)
+            ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
         nightly = {m.rstrip("*") for m in NIGHTLY_ONLY}
         for m, expect, what in ENGINE_MUTANTS:
             if fast:

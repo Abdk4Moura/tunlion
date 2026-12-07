@@ -727,7 +727,6 @@ fn json_to_local_state(root: Hash, v: &Json) -> LocalState {
     ls.set_root_hash(root);
     ls.last_heard = obj.get("last_heard").and_then(Json::as_u64).unwrap_or(0);
     ls.explicit_only = obj.get("explicit_only").and_then(Json::as_bool);
-    ls.admin_shell_open = obj.get("admin_shell_open").and_then(Json::as_bool).unwrap_or(false);
     ls.local_only = obj.get("local_only").and_then(Json::as_bool).unwrap_or(false);
     ls.departed_at = obj.get("left").and_then(Json::as_u64);
     if let Some(arr) = obj.get("never").and_then(Json::as_array) {
@@ -806,7 +805,6 @@ fn access_vectors_replay_through_bridge_store() {
                     last_heard: ls.last_heard as i64,
                     never: ls.never_verbs(),
                     explicit_only: ls.explicit_only,
-                    admin_shell_open: ls.admin_shell_open,
                     local_only: ls.local_only,
                     left: ls.departed_at.map(|t| t as i64),
                 }

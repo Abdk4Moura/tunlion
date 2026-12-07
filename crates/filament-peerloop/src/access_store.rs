@@ -142,8 +142,6 @@ pub struct LocalState {
     pub last_heard: u64,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
-    /// Unused: an owner device opens a shell by grant.
-    pub admin_shell_open: bool,
     /// "Only accept decisions made on this device".
     pub local_only: bool,
     /// Verbs switched off locally (`"files"`, `"folders"`, `"shell"`).
@@ -334,7 +332,6 @@ pub fn bridge_store(
                 last_heard: local_state.last_heard.min(i64::MAX as u64) as i64,
                 never: local_state.never_verbs(),
                 explicit_only: local_state.explicit_only,
-                admin_shell_open: local_state.admin_shell_open,
                 local_only: local_state.local_only,
                 left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
             },
@@ -3275,10 +3272,6 @@ fn salvage_local_state_from_raw(raw: &[u8]) -> Result<(LocalState, Vec<String>)>
         Some(ts) => st.last_heard = ts,
         None => lost.push("last_heard".to_string()),
     }
-    match obj.get("admin_shell_open").and_then(|x| x.as_bool()) {
-        Some(b) => st.admin_shell_open = b,
-        None => lost.push("admin_shell_open".to_string()),
-    }
     match obj
         .get("held_heads")
         .and_then(|x| serde_json::from_value::<BTreeMap<String, StoredHead>>(x.clone()).ok())
@@ -3979,6 +3972,14 @@ mod tests {
         .unwrap();
         assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is an owner device");
         assert_eq!(shell(&ps), (true, Reason::Grant), "an owner device takes a shell grant like any device");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: "owners".into() })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: "others".into() })).unwrap();
+        let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, 2500);
+        assert!(engine.target_has_owner_device(&tunlion_access::Target::All));
+        assert!(engine.target_has_owner_device(&tunlion_access::Target::Group("owners".into())));
+        assert!(!engine.target_has_owner_device(&tunlion_access::Target::Group("others".into())));
+        assert!(!engine.target_has_owner_device(&tunlion_access::Target::Device(device_id(&mac))));
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None },

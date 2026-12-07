@@ -126,7 +126,7 @@ pub struct Engine<'a> {
 }
 
 static NO_LOCAL: Local =
-    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, admin_shell_open: false, local_only: false, left: None };
+    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, local_only: false, left: None };
 
 /// What decides a key (KEYDECL): its rank and holder, and the keys whose
 /// agreeing declarations anchor it (`None`: the genesis or the phrase).
@@ -397,6 +397,11 @@ impl<'a> Engine<'a> {
     /// with no grant is refused as `OwnerShell`).
     pub fn is_owner_device(&self, d: &str) -> bool {
         self.owner_devs.contains(d)
+    }
+
+    /// Whether a target covers an owner device under the grant matching rules.
+    pub fn target_has_owner_device(&self, target: &Target) -> bool {
+        self.owner_devs.iter().any(|d| self.to_matches(target, d, None))
     }
 
     /// The device `c`'s deciding declaration holds it on, if any.

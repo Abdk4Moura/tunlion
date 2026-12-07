@@ -285,7 +285,6 @@ fn locals(v: &Value) -> BTreeMap<Id, Local> {
                 last_heard: l.get("last_heard").map(time).unwrap_or(0),
                 never: l.get("never").map(|n| n.as_array().unwrap().iter().map(|x| verb(x.as_str().unwrap())).collect()).unwrap_or_default(),
                 explicit_only: b("explicit_only"),
-                admin_shell_open: b("admin_shell_open").unwrap_or(false),
                 local_only: b("local_only").unwrap_or(false),
                 left: l.get("left").map(time),
             };
