@@ -78,11 +78,12 @@ fn cancel_send(app: AppHandle) {
     send::cancel(&app.state::<St>().send);
 }
 
-/// Replace the Send window that is open with a new one on `file`.
+/// Replace the Send window that is open with a new one on `file` (a second
+/// launch hands its file over here).
 fn show(app: &AppHandle, file: Option<String>) {
     let st = app.state::<St>();
     *st.switching.lock().unwrap() = true;
-    if let Some(w) = app.get_webview_window("send") {
+    for (_, w) in app.webview_windows() {
         let _ = w.destroy();
     }
     common::log_to("ui.log", "show: building Send");
@@ -117,7 +118,11 @@ fn build(app: &AppHandle, file: Option<&str>) -> Result<(), String> {
         Some(f) => format!("send.html#file={}", pct(f)),
         None => "send.html".into(),
     };
-    WebviewWindowBuilder::new(app, "send", WebviewUrl::App(page.into()))
+    // A new label each time: the window being replaced may not be gone
+    // yet, and a label in use cannot be built again.
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let label = format!("send-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    WebviewWindowBuilder::new(app, &label, WebviewUrl::App(page.into()))
         .title("Send a file")
         .inner_size(420.0, 520.0)
         .resizable(false)

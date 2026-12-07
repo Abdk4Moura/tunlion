@@ -3,7 +3,7 @@
   "identifier": "local-windows",
   "description": "The app's own page: Send.",
   "local": true,
-  "windows": ["send"],
+  "windows": ["send-*"],
   "permissions": [
     "allow-devices",
     "allow-pick-file",
