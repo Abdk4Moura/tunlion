@@ -55,7 +55,7 @@ pub struct L3Status {
     pub reason: Option<String>,
     /// A kernel endpoint can be live (IPv6 + routes) while its native IPv4
     /// address failed to install, and then IPv4 overlay traffic cannot use the
-    /// adapter even though a derived v4 address still prints (incident: dgmfa).
+    /// adapter even though a derived v4 address still prints (incident: a Windows device).
     /// The cause, when that happened; absent when v4 is fine or not applicable.
     #[serde(default, rename = "v4Problem", skip_serializing_if = "Option::is_none")]
     pub v4_problem: Option<String>,

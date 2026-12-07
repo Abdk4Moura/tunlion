@@ -1662,7 +1662,7 @@ fn down_cmd() -> Result<()> {
                 }
                 // Windows: no `kill` program and no SIGTERM (spawning `kill`
                 // failed with "program not found" and the daemon kept running,
-                // incident: dgmfa). The daemon's stop event was set instead.
+                // incident: a Windows device). The daemon's stop event was set instead.
                 Ok(platform::StopAsk::Sent) => {}
                 Ok(platform::StopAsk::Denied) => bail!(
                     "could not stop the daemon (pid {pid}): it runs elevated (as Administrator) and this \

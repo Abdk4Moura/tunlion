@@ -4475,7 +4475,7 @@ fn the_default_device_name_is_the_short_hostname() {
     use crate::short_host_label as l;
     assert_eq!(l("laptop"), "laptop");
     assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
-    assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
+    assert_eq!(l("box123.example.net"), "box123");
     assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
     // Characters a DNS label cannot carry become single dashes, never
     // leading or trailing ones.

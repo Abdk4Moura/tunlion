@@ -257,7 +257,7 @@ mod tests {
         let devices = vec![
             json!({"name": "dvps", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
             json!({"name": "studio", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
-            json!({"name": "dgmfa", "tier": "MESH", "state": "active", "online": null, "caps": []}),
+            json!({"name": "laptop", "tier": "MESH", "state": "active", "online": null, "caps": []}),
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);
