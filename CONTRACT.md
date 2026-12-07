@@ -1421,11 +1421,12 @@ device's local settings or switches.
 - A7 **Never switch.** A device's never (or a remote never set with owner
   proof, which only narrows) wins over every rule. A shell into a device that
   holds an owner key is an ordinary grant, like any other verb: closed by
-  default, opened by a live grant from that device (or by an allowance), and
-  the grant says once in prose that a shell there acts as its owner. An allowance (an `Exception`, made with
-  owner proof of rank 2 or more) lets one named subject, an owner-enrolled
-  member of the same mesh, through for one verb on one device; its end is
-  optional (none: it stands until revoked). It ends when revoked, when its
+  default, opened by a live grant the target signed (or one made with owner
+  proof, per A4), and the grant says once in prose that a shell there acts as
+  its owner. An allowance (an `Exception`, made with owner proof of rank 2 or
+  more) lets one named subject, an owner-enrolled member of the same mesh,
+  through for one verb on one device; its end is optional (none: it stands
+  until revoked). It ends when revoked, when its
   subject is frozen, or when a rank-3 cut ends the key that signed it, and it
   never changes the switch (model: ALLOWANCE).
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,

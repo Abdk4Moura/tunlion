@@ -150,8 +150,9 @@ pub(crate) fn owner_shell_warning(
         _ => return None,
     };
     // "may" carries the conditionality: another rule (a freeze, a never switch,
-    // an ended grant) can still refuse. Kept short enough that the 120-character
-    // display bound never cuts the qualifier off.
+    // an ended grant) can still refuse. Short for the common shapes; a long
+    // group name plus a long petname can still reach the 120-character display
+    // bound, which cuts the tail.
     Some(crate::access_target::shown(&format!("{who} may open a shell on {on} as {account}.")))
 }
 

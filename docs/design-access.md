@@ -653,9 +653,9 @@ Allow it anyway for 1 hour with Touch ID? [Y/n]
 ```
 
 - **Shell into an owner device** is off by default and stays discouraged, not
-  impossible: one explicit allowance on the owner device lets one named device
-  in, with a single plain warning, and the owner device shows that it is open
-  (`status` and the window) until it is revoked or ends:
+  impossible: an ordinary shell grant from the owner device (or an allowance)
+  lets a named device in, with a single plain warning, and the owner device
+  shows that it is open (`status` and the window) until it is revoked or ends:
 
 ```
 Let dvps open a shell on this Mac?
