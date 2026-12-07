@@ -5,7 +5,8 @@
 # it is answered, as the daemon does.
 # - Accept runs `requests approve <id> --allow <cap> --for <length>` after a
 #   fresh `requests --json`; Decline runs `requests deny <id>`; a length
-#   picked from the keyboard is the one granted.
+#   picked from the keyboard (the chevron, then the list's arrows and
+#   Return) or with the mouse is the one granted.
 # - Rows A, B, C: Decline A, then a click on B while A's answer is out and
 #   the list refreshes, then B again: B is granted, never C.
 # - An ask gone at the press is not acted on (the stale-ask check).
@@ -96,25 +97,49 @@ EOF
 : > "$calls"
 never '^requests approve' "a request that did not come from the tray's own popover is ignored"
 
-# Where the controls are, in logical px from the window's corner (the
-# headless render at scale 2, halved). Row 1 is the clicked ask (marked,
-# 8 px inset), rows 2 and 3 follow, 90 px apart. Answered rows keep their
-# place and height.
+# Where the controls are, in logical px from the window's corner: the
+# centres the real Popover reports for the fake CLI's three asks at 340 px
+# (a probe through Slint's testing backend). Row 1 is the clicked ask
+# (marked, 8 px inset), rows 2 and 3 follow, 90 px apart. Answered rows
+# keep their place and height. Row 3's lengths open below it, 28 px apart.
+ROW1_ACCEPT="181 184"; ROW1_DECLINE="61 184"
+ROW2_ACCEPT="166 274"; ROW2_DECLINE="53 274"; ROW2_DETAILS="303 228"
+ROW3_ACCEPT="166 364"; ROW3_LENGTHS="248 364"; ROW3_SEVEN_DAYS="170 462"
 start stays
 echo "popover window: $(xdotool getwindowgeometry "$win" | sed -n 's/.*Geometry: //p')"
-click 242 145   # row 1 (jane, shell, asked nothing): Accept
+click $ROW1_ACCEPT   # row 1 (jane, shell, asked nothing): Accept
 want '^requests approve 3 --allow shell --for 1h$' "Accept grants the default, 1 hour"
 grep -B1 '^requests approve 3' "$calls" | head -1 | grep -q '^requests --json$' && echo "ok: a fresh read before the command" || { echo "FAIL: no fresh read before approve"; fails=$((fails + 1)); }
 settle
-click 152 235   # row 2 (phone, files, asked 3 days): Decline
+click $ROW2_DECLINE   # row 2 (phone, files, asked 3 days): Decline
 want '^requests deny 4$' "Decline runs requests deny"
 never '^requests approve 4' "Decline grants nothing"
 settle
-click 62 325    # row 3 (web, folders, asked no end): the length field
-keys Down Down Escape
+# Row 3 (web, folders, asked no end), from the keyboard: the chevron opens
+# the lengths; Escape closes them and leaves the keyboard on the chevron;
+# Return opens them again, on the current length; Down, Down, Return picks
+# 7 days.
+click $ROW3_LENGTHS
 sleep 0.3
-click 234 325   # row 3: Accept
+keys Escape
+sleep 0.3
+keys Return
+sleep 0.3
+keys Down Down Return
+sleep 0.3
+click $ROW3_ACCEPT   # row 3: Accept
 want '^requests approve 5 --allow mount --for 7d$' "the length picked from the keyboard (7 days) is granted"
+stop
+
+# The same pick with the mouse: the chevron, then 7 days in the list.
+fixture
+start stays
+click $ROW3_LENGTHS
+sleep 0.3
+click $ROW3_SEVEN_DAYS
+sleep 0.3
+click $ROW3_ACCEPT
+want '^requests approve 5 --allow mount --for 7d$' "the length picked with the mouse (7 days) is granted"
 stop
 
 # Rows A, B, C. Decline A; while its answer is out (slowed to 2 s) and the
@@ -123,15 +148,15 @@ stop
 fixture
 echo 2 > "$work/cli/slow"
 start stays
-click 152 145   # row 1 (A, jane): Decline
+click $ROW1_DECLINE   # row 1 (A, jane): Decline
 sleep 0.4
-click 234 235   # row 2 (B, phone): Accept, while A is out
+click $ROW2_ACCEPT   # row 2 (B, phone): Accept, while A is out
 sleep 0.2
-click 234 235
+click $ROW2_ACCEPT
 want '^requests deny 3$' "A is declined"
 settle
 sleep 0.6
-click 234 235   # row 2 (B): Accept, after the refresh
+click $ROW2_ACCEPT   # row 2 (B): Accept, after the refresh
 want '^requests approve 4 --allow transfer --for 3d$' "B is granted after the refresh"
 never '^requests approve 5' "C is never granted by a click meant for B"
 [ "$(grep -c '^requests approve 4' "$calls")" = 1 ] && echo "ok: B is granted once" || { echo "FAIL: B granted $(grep -c '^requests approve 4' "$calls") times"; fails=$((fails + 1)); }
@@ -144,7 +169,7 @@ python3 - "$work/cli/requests.json" <<'EOF'
 import json, sys
 p = sys.argv[1]; r = json.load(open(p)); r["asks"] = [a for a in r["asks"] if a["id"] != 3]; json.dump(r, open(p, "w"))
 EOF
-click 242 145
+click $ROW1_ACCEPT
 never '^requests approve 3' "an ask gone at the press is not acted on"
 stop
 
@@ -152,7 +177,7 @@ stop
 fixture
 echo 2 > "$work/cli/slow"
 start stays
-click 242 145   # row 1: Accept
+click $ROW1_ACCEPT   # row 1: Accept
 sleep 0.3
 keys Escape
 gone "Escape closes the popover mid-answer"
@@ -165,7 +190,7 @@ start
 rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
 kill -STOP "$tray_pid"  # so the request file stays to be read here
 sleep 0.2
-click 303 189   # row 2: Details
+click $ROW2_DETAILS   # row 2: Details
 gone "Details closes the popover"
 if [ "$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)" = "window asks" ]; then echo "ok: Details asks the tray for the asks screen"; else echo "FAIL: open-view.request is '$(cat "$TUNLION_DESKTOP_STATE/open-view.request" 2>/dev/null)'"; fails=$((fails + 1)); fi
 rm -f "$TUNLION_DESKTOP_STATE/open-view.request"
