@@ -99,6 +99,8 @@ pub struct Engine<'a> {
     decl: BTreeMap<Id, Vec<Decl>>,
     /// Rank-2 keys retired because their declarations disagree.
     retired2: BTreeSet<Id>,
+    /// Owner-device keys a rank-2 key removed: they admit nothing.
+    removed1: BTreeSet<Id>,
     /// The live rank-1 keys against `cut`.
     live: BTreeSet<Id>,
     owner_devices: BTreeSet<Id>,
@@ -158,6 +160,7 @@ impl<'a> Engine<'a> {
             r2_ever: BTreeSet::new(),
             decl: BTreeMap::new(),
             retired2: BTreeSet::new(),
+            removed1: BTreeSet::new(),
             live: BTreeSet::new(),
             owner_devices: BTreeSet::new(),
             r1_all: BTreeSet::new(),
@@ -313,6 +316,20 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // A removed owner-device key admits nothing (rank 2 removes rank 1).
+        self.removed1 = self
+            .objs
+            .iter()
+            .filter_map(|o| match o {
+                Object::CredRm { cred: c, signer } => {
+                    let s = cred(signer);
+                    // stands once a rank-2 key made it, even if that key is
+                    // removed later (rank-2 removals never lapse)
+                    (r1.contains(c) && s != Some(c) && s.is_some_and(|s| self.r2_ever.contains(s))).then(|| c.clone())
+                }
+                _ => None,
+            })
+            .collect();
         self.r1_all = r1;
     }
 
@@ -357,7 +374,7 @@ impl<'a> Engine<'a> {
         while grew {
             grew = false;
             for c in &self.r1_all {
-                if live.contains(c) {
+                if live.contains(c) || self.removed1.contains(c) {
                     continue;
                 }
                 let Some(kh) = self.decided(c) else { continue };
@@ -476,14 +493,16 @@ impl<'a> Engine<'a> {
         }
         let cut2: BTreeSet<Id> = f2.union(&rem2).cloned().collect();
         let s1a: BTreeSet<Id> = self.live_set(&cut2);
-        // only rank 2 removes credentials
+        // Only rank 2 removes credentials. A rank-2 removal already keeps the
+        // key out of the live set (`removed1`), so for a real removal this is
+        // empty; it stays as the rule's statement.
         let gone1: BTreeSet<Id> = self
             .objs
             .iter()
             .filter_map(|o| match o {
                 Object::CredRm { cred: c, signer } => {
                     let s = cred(signer);
-                    (s1a.contains(c) && s != Some(c) && s.is_some_and(|s| self.r2.contains(s))).then(|| c.clone())
+                    (s1a.contains(c) && s != Some(c) && s.is_some_and(|s| self.r2_ever.contains(s))).then(|| c.clone())
                 }
                 _ => None,
             })
