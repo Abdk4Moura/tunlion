@@ -2,18 +2,18 @@
 //!
 //! The hostname default already goes through `short_host_label` (lowercase,
 //! `[a-z0-9-]`, everything else to `-`, dashes collapsed and trimmed), so it
-//! works as a DNS label (`<name>.<mesh name>`). A name the person TYPES (`add "pop os"`,
+//! works as a DNS label (`<name>.<mesh name>`). A name the person TYPES (`add "home box"`,
 //! `--name`, `devices rename`) used to keep its spaces, which made a name that
 //! could never be a mesh label and could only be typed back with quotes. Every
 //! user-supplied name now takes the same rule, and the person is told the final
 //! name when it changed.
 //!
 //! Lookups are forgiving the other way round: an exact match first, else a
-//! match after normalizing and ignoring dashes and case (`popos`, `PopOS` and
-//! `"pop os"` all find `pop-os`), but only when exactly ONE device matches. Two
+//! match after normalizing and ignoring dashes and case (`homebox`, `HomeBox` and
+//! `"home box"` all find `home-box`), but only when exactly ONE device matches. Two
 //! candidates is a question for the person, never a guess, so it is refused
 //! with the list and the unknown-device exit code. Stored names are never
-//! renamed: a record saved as `pop os` before this rule still resolves, both
+//! renamed: a record saved as `home box` before this rule still resolves, both
 //! exactly and by the forgiving match.
 
 use crate::cli_def::{Cmd, DevicesAction};
@@ -22,7 +22,7 @@ use anyhow::Result;
 
 /// The label rule for a name a person typed. Same character rule as the
 /// hostname default (`short_host_label`), applied to the whole input: a typed
-/// name is not a hostname, so `pop.os` means `pop-os`, not the first DNS label
+/// name is not a hostname, so `home.box` means `home-box`, not the first DNS label
 /// `pop`. None when nothing usable is left (`"!!!"`), which the caller refuses
 /// rather than silently storing `device`. Pure.
 pub(crate) fn user_label(input: &str) -> Option<String> {
@@ -41,7 +41,7 @@ pub(crate) fn user_label(input: &str) -> Option<String> {
 }
 
 /// The comparison key for the forgiving lookup: the label with its dashes
-/// dropped, so `pop-os`, `popos`, `PopOS` and `pop os` share one key. Pure.
+/// dropped, so `home-box`, `homebox`, `HomeBox` and `home box` share one key. Pure.
 pub(crate) fn match_key(name: &str) -> String {
     user_label(name).unwrap_or_default().replace('-', "")
 }
@@ -254,12 +254,12 @@ pub(crate) fn normalize_new_name(input: &str) -> Result<String> {
     }
     let Some(label) = user_label(input) else {
         crate::bail_usage!(
-            "'{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. pop-os"
+            "'{input}' has no letters or digits to name a device with; use letters, digits and dashes, e.g. home-box"
         );
     };
     if filament_peerloop::petname::is_key_name(&label) {
         crate::bail_usage!(
-            "'{label}' is shaped like a device key name (20 to 64 hex characters), which always means the device holding that key; give it a name with other letters, e.g. pop-os"
+            "'{label}' is shaped like a device key name (20 to 64 hex characters), which always means the device holding that key; give it a name with other letters, e.g. home-box"
         );
     }
     if label != input {
@@ -399,8 +399,8 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
         }
         Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby } => {
             // `add <who>` names a device of yours, or is a kind word. A name is
-            // normalized, then matched to an existing device so `add popos`
-            // re-adds the `pop-os` you already have instead of a second row.
+            // normalized, then matched to an existing device so `add homebox`
+            // re-adds the `home-box` you already have instead of a second row.
             let norm_select = |v: String, known: &[Known]| -> Result<String> {
                 if is_add_kind(&v) {
                     return Ok(v);
@@ -445,16 +445,16 @@ mod tests {
 
     #[test]
     fn a_typed_name_takes_the_hostname_rule() {
-        assert_eq!(user_label("pop os").as_deref(), Some("pop-os"));
-        assert_eq!(user_label("Pop OS").as_deref(), Some("pop-os"));
-        assert_eq!(user_label("  Kabir's  MacBook!! ").as_deref(), Some("kabir-s-macbook"));
-        assert_eq!(user_label("pop.os").as_deref(), Some("pop-os"));
+        assert_eq!(user_label("home box").as_deref(), Some("home-box"));
+        assert_eq!(user_label("Home Box").as_deref(), Some("home-box"));
+        assert_eq!(user_label("  Robin's  MacBook!! ").as_deref(), Some("robin-s-macbook"));
+        assert_eq!(user_label("home.box").as_deref(), Some("home-box"));
         assert_eq!(user_label("--a__b--").as_deref(), Some("a-b"));
-        assert_eq!(user_label("pop-os").as_deref(), Some("pop-os"));
+        assert_eq!(user_label("home-box").as_deref(), Some("home-box"));
         assert_eq!(user_label("!!!"), None);
         assert_eq!(user_label(""), None);
         // Same characters as the hostname default for a single label.
-        for h in ["pop-os", "Kabir-MacBook", "desk_1", "Ünïcode box"] {
+        for h in ["home-box", "Robin-MacBook", "desk_1", "Ünïcode box"] {
             assert_eq!(user_label(h).unwrap(), crate::short_host_label(h), "{h}");
         }
         // A mesh label is at most 63 characters.
@@ -463,16 +463,16 @@ mod tests {
 
     #[test]
     fn exact_match_wins_even_when_a_fuzzy_one_exists() {
-        let known = names(&["pop-os", "popos"]);
-        assert_eq!(resolve("popos", &known), Resolution::Exact("popos".into()));
-        assert_eq!(resolve("pop-os", &known), Resolution::Exact("pop-os".into()));
+        let known = names(&["home-box", "homebox"]);
+        assert_eq!(resolve("homebox", &known), Resolution::Exact("homebox".into()));
+        assert_eq!(resolve("home-box", &known), Resolution::Exact("home-box".into()));
     }
 
     #[test]
     fn forgiving_lookup_finds_the_one_device() {
-        let known = names(&["pop-os", "desk", "pixel-7"]);
-        for typed in ["popos", "PopOS", "pop os", "POP-OS", "pop_os"] {
-            assert_eq!(resolve(typed, &known), Resolution::Unique("pop-os".into()), "{typed}");
+        let known = names(&["home-box", "desk", "pixel-7"]);
+        for typed in ["homebox", "HomeBox", "home box", "HOME-BOX", "home_box"] {
+            assert_eq!(resolve(typed, &known), Resolution::Unique("home-box".into()), "{typed}");
         }
         assert_eq!(resolve("Pixel 7", &known), Resolution::Unique("pixel-7".into()));
         assert_eq!(resolve("laptop", &known), Resolution::NoMatch);
@@ -481,36 +481,36 @@ mod tests {
 
     #[test]
     fn two_candidates_are_never_guessed() {
-        let known = names(&["pop-os", "popos-2", "pop-o-s"]);
-        match resolve("PopOS", &known) {
+        let known = names(&["home-box", "homebox-2", "home-b-ox"]);
+        match resolve("HomeBox", &known) {
             Resolution::Ambiguous(hits) => {
-                assert_eq!(hits, names(&["pop-os", "pop-o-s"]));
-                let msg = ambiguous_msg("PopOS", &hits);
-                assert!(msg.contains("pop-os") && msg.contains("pop-o-s"), "{msg}");
+                assert_eq!(hits, names(&["home-box", "home-b-ox"]));
+                let msg = ambiguous_msg("HomeBox", &hits);
+                assert!(msg.contains("home-box") && msg.contains("home-b-ox"), "{msg}");
                 // Classified as an unknown device (exit 3) by its text too.
                 assert!(msg.starts_with("no device named"), "{msg}");
             }
             other => panic!("expected ambiguous, got {other:?}"),
         }
         let known: Vec<Known> = known.iter().map(|n| Known::named(n)).collect();
-        let err = resolve_arg_in("PopOS", &known).unwrap_err();
+        let err = resolve_arg_in("HomeBox", &known).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::UnknownDevice);
     }
 
     #[test]
     fn a_legacy_name_with_a_space_still_resolves() {
         // Saved before the rule; never renamed behind the person's back.
-        let known = names(&["pop os", "desk"]);
-        assert_eq!(resolve("pop os", &known), Resolution::Exact("pop os".into()));
-        assert_eq!(resolve("pop-os", &known), Resolution::Unique("pop os".into()));
-        assert_eq!(resolve("popos", &known), Resolution::Unique("pop os".into()));
+        let known = names(&["home box", "desk"]);
+        assert_eq!(resolve("home box", &known), Resolution::Exact("home box".into()));
+        assert_eq!(resolve("home-box", &known), Resolution::Unique("home box".into()));
+        assert_eq!(resolve("homebox", &known), Resolution::Unique("home box".into()));
     }
 
     #[test]
     fn device_prefixed_targets_keep_their_tail() {
-        let known = vec![Known::named("pop-os")];
-        assert_eq!(resolve_prefixed("PopOS:5432", &known, true).unwrap(), "pop-os:5432");
-        assert_eq!(resolve_prefixed("popos:dir/a:b", &known, false).unwrap(), "pop-os:dir/a:b");
+        let known = vec![Known::named("home-box")];
+        assert_eq!(resolve_prefixed("HomeBox:5432", &known, true).unwrap(), "home-box:5432");
+        assert_eq!(resolve_prefixed("homebox:dir/a:b", &known, false).unwrap(), "home-box:dir/a:b");
         assert_eq!(resolve_prefixed("nobody:22", &known, true).unwrap(), "nobody:22");
         assert_eq!(resolve_prefixed("5432", &known, true).unwrap(), "5432");
     }
@@ -524,9 +524,9 @@ mod tests {
     #[test]
     fn a_key_member_is_known_by_its_petname_else_its_key_name() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let known = known_from(&[rec("runner-1", b)], &names(&["pop-os"]), &names(&["mac"]), &[a, b]);
+        let known = known_from(&[rec("runner-1", b)], &names(&["home-box"]), &names(&["mac"]), &[a, b]);
         let names_of: Vec<&str> = known.iter().map(|k| k.name.as_str()).collect();
-        assert_eq!(names_of, vec!["runner-1", "pop-os", "mac", "a1a1a1a1a1a1a1a1a1a1"]);
+        assert_eq!(names_of, vec!["runner-1", "home-box", "mac", "a1a1a1a1a1a1a1a1a1a1"]);
         assert_eq!(known[3].key, Some(a));
         assert_eq!(known.iter().filter(|k| k.key == Some(b)).count(), 1);
     }
@@ -534,7 +534,7 @@ mod tests {
     #[test]
     fn a_key_name_or_unique_key_prefix_resolves_to_the_device() {
         let (a, b) = ([0xa1; 32], [0xb2; 32]);
-        let known = known_from(&[rec("runner-1", b)], &names(&["pop-os"]), &[], &[a, b]);
+        let known = known_from(&[rec("runner-1", b)], &names(&["home-box"]), &[], &[a, b]);
         let full_a = hex::encode(a);
         for typed in ["a1a1a1a1a1a1a1a1a1a1"] {
             assert_eq!(resolve_known(typed, &known), Resolution::Exact("a1a1a1a1a1a1a1a1a1a1".into()));
@@ -585,7 +585,7 @@ mod tests {
     fn a_name_with_nothing_usable_is_refused() {
         let err = normalize_new_name("!!!").unwrap_err();
         assert_eq!(crate::exit_codes::classify(&err), crate::exit_codes::ExitKind::Usage);
-        assert_eq!(normalize_new_name("Pop OS").unwrap(), "pop-os");
+        assert_eq!(normalize_new_name("Home Box").unwrap(), "home-box");
         // A key-name-shaped name is refused: it would shadow `exec <key name>`.
         assert!(normalize_new_name("04531072c5bb18c0a89e").is_err());
         assert!(normalize_new_name(&"ab".repeat(32)).is_err());
@@ -597,6 +597,6 @@ mod tests {
         for k in ["device", "person", "runner", "", "Device"] {
             assert!(is_add_kind(k), "{k}");
         }
-        assert!(!is_add_kind("pop-os"));
+        assert!(!is_add_kind("home-box"));
     }
 }

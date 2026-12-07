@@ -132,8 +132,8 @@ async function pairError(page) {
 
 async function oneRun(browser, engine, mode, i) {
   const slow = mode === 'fragment-slow';
-  const A = await device(browser, "Abdul's iPad", slow);
-  const B = await device(browser, 'Kabir Laptop', slow);
+  const A = await device(browser, "Alice's iPad", slow);
+  const B = await device(browser, 'Robin Laptop', slow);
   const tag = `[${engine} ${mode} #${i}]`;
   try {
     await A.page.goto(`${BASE}/`, { waitUntil: 'domcontentloaded' });

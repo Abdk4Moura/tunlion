@@ -809,13 +809,13 @@ pub(crate) fn display_name() -> String {
 }
 
 /// The computed display name when nothing is configured: the short hostname
-/// (`laptop`, not `kabir@laptop.home.lan`). Kept separate so the settings
+/// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
 /// readout can show the true default.
 pub(crate) fn default_display_name() -> String {
     short_host_label(&crate::platform::os_hostname().unwrap_or_default())
 }
 
-/// `Kabir-MacBook.local` -> `kabir-macbook`. The first DNS label, lowercased,
+/// `Robin-MacBook.local` -> `robin-macbook`. The first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
 /// DNS label (`<name>.<mesh name>`) and reads the same on every peer. Falls back to
 /// "device" when nothing usable is left.

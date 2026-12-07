@@ -97,7 +97,7 @@ On the joining device, replacing today's `EXTERNAL / other people,
 time-boxed, deny-by-default`, which is wrong for your own laptop:
 
 ```
-  ● MESH  /  abdul's devices
+  ● MESH  /  alice's devices
      ● phone        online
      ● desktop      idle
 

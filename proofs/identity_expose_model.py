@@ -118,14 +118,14 @@ BAD = {
         "unsigned": _MESH + (("enrol", JOINER, F_, "okT"),),
         "cut-signer": _MESH + (("cred_add", "okmac", "device", "mac", ROOT), ("freeze", "mac", ROOT),
                                ("enrol", JOINER, F_, "okmac")),
-        "other-subject": _MESH + (("enrol", "dovm", F_, ROOT),),
+        "other-subject": _MESH + (("enrol", "dvps", F_, ROOT),),
         "other-mesh": (("genesis", "pk2", "passkey", None, "OWNER"), ("mesh", F_, "pk2"), ("enrol", JOINER, F_, "pk2")),
         "expired-enrol": _MESH + (("enrol", JOINER, 0, ROOT),),
         "ended-mesh": (("genesis", ROOT, "passkey", None, "OWNER"), ("mesh", 0, ROOT), ("enrol", JOINER, F_, ROOT)),
         # a key join is membership, not an enrolment with owner proof
-        "key-joined": _MESH + (("enrol", "dovm", F_, ROOT),
+        "key-joined": _MESH + (("enrol", "dvps", F_, ROOT),
                                ("authkey", "kid1", ("ci",), None, F_, False, "pubk", ROOT),
-                               ("redeem", "kid1", JOINER, "n1", 0, "sig:pubk", "dovm")),
+                               ("redeem", "kid1", JOINER, "n1", 0, "sig:pubk", "dvps")),
     },
     "pair": {
         "unsigned": (("pair", PEER, ME, F_, None, "eve"),),

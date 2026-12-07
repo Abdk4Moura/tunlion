@@ -2,7 +2,7 @@
 // real Flask relay and a real `tunlion` binary (TUNLION_BIN), driven in a pty.
 //
 //   CLI  : `tunlion add` (interactive, "Another device I own"), then `tunlion up`
-//   tab  : "Abdul's iPad" enters the code with Remember a device, chooses Remember
+//   tab  : "Alice's iPad" enters the code with Remember a device, chooses Remember
 //
 // Then it watches the tab's Devices row for the CLI device and the CLI's
 // `devices` view, and reports every offline sample after first online.
@@ -93,7 +93,7 @@ async function rows(page) {
   const browser = await chromium.launch({ headless: true });
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 900 } });
   await ctx.addInitScript(() => {
-    try { if (!localStorage.getItem('tunlion.deviceName')) localStorage.setItem('tunlion.deviceName', "Abdul's iPad") } catch {}
+    try { if (!localStorage.getItem('tunlion.deviceName')) localStorage.setItem('tunlion.deviceName', "Alice's iPad") } catch {}
     try { localStorage.setItem('tunlionLog', 'debug') } catch {}
   });
   const page = await ctx.newPage();
@@ -152,22 +152,22 @@ async function rows(page) {
   await watch('after-devices-json', 30000);
   fs.writeFileSync(path.join(W, 'before.txt'), 'before');
   note('relay mark before-send ' + backendLog.split('\n').length);
-  note("CLI send --to Abdul's iPad (before rename):\n" + cli(['send', path.join(W, 'before.txt'), '--to', "Abdul's iPad", '--server', BASE, '--timeout', '15']).split('\n').slice(-8).join('\n'));
+  note("CLI send --to Alice's iPad (before rename):\n" + cli(['send', path.join(W, 'before.txt'), '--to', "Alice's iPad", '--server', BASE, '--timeout', '15']).split('\n').slice(-8).join('\n'));
   await watch('after-send-before', 10000);
   const NO_RENAME = process.env.BCP_NO_RENAME === '1';
   // The rename hint `add` printed must paste into a shell as the exact stored
-  // name: it used to print `tunlion devices rename Abdul's iPad <name>`, an
+  // name: it used to print `tunlion devices rename Alice's iPad <name>`, an
   // unterminated quote. When it was printed, the rename below IS that line,
   // pasted into sh (only `<name>` filled in, and the binary path).
   const addLog = readOr(path.join(W, 'add.log')).replace(/\r/g, '');
   const hint = (/rename any time: (tunlion devices rename .*<name>)/.exec(addLog) || [])[1] || null;
   if (hint) {
     note('add printed rename hint: ' + hint);
-    if (/Abduls/.test(hint)) fail('the rename hint dropped the apostrophe: ' + hint);
+    if (/Alices/.test(hint)) fail('the rename hint dropped the apostrophe: ' + hint);
     const argv = spawnSync('sh', ['-c', `set -- ${hint.replace('<name>', 'iPad')}; for a; do printf '%s\\0' "$a"; done`], { encoding: 'utf8' });
     const got = (argv.stdout || '').split('\0').filter(Boolean);
-    if (JSON.stringify(got) !== JSON.stringify(['tunlion', 'devices', 'rename', "Abdul's iPad", 'iPad'])) fail('the rename hint does not paste as one exact name: ' + JSON.stringify(got) + ' ' + (argv.stderr || ''));
-    note('OK: the rename hint pastes as ["tunlion","devices","rename","Abdul\'s iPad","iPad"]');
+    if (JSON.stringify(got) !== JSON.stringify(['tunlion', 'devices', 'rename', "Alice's iPad", 'iPad'])) fail('the rename hint does not paste as one exact name: ' + JSON.stringify(got) + ' ' + (argv.stderr || ''));
+    note('OK: the rename hint pastes as ["tunlion","devices","rename","Alice\'s iPad","iPad"]');
   } else {
     note('add printed no rename hint (named explicitly)');
   }
@@ -176,11 +176,11 @@ async function rows(page) {
     const r = spawnSync('sh', ['-c', pasted], { env: { ...CLI_ENV, TUNLION_BIN_PATH: BIN }, encoding: 'utf8', timeout: 25000 });
     note('CLI rename (the pasted hint, exit ' + r.status + '):\n' + (r.stdout || '') + (r.stderr || ''));
     if (r.status !== 0) fail('the pasted rename hint failed');
-  } else if (!NO_RENAME) note('CLI rename:\n' + cli(['devices', 'rename', "Abdul's iPad", 'iPad']));
+  } else if (!NO_RENAME) note('CLI rename:\n' + cli(['devices', 'rename', "Alice's iPad", 'iPad']));
   note('CLI devices after rename:\n' + cli(['devices']));
   await watch('after-cli-rename', 45000);
   fs.writeFileSync(path.join(W, 'hello.txt'), 'hello');
-  const afterSend = cli(['send', path.join(W, 'hello.txt'), '--to', NO_RENAME ? "Abdul's iPad" : 'iPad', '--server', BASE, '--timeout', '15'], { TUNLION_LOG: 'debug' });
+  const afterSend = cli(['send', path.join(W, 'hello.txt'), '--to', NO_RENAME ? "Alice's iPad" : 'iPad', '--server', BASE, '--timeout', '15'], { TUNLION_LOG: 'debug' });
   fs.writeFileSync(path.join(W, 'send-after.log'), afterSend);
   note('CLI send --to iPad (debug log at ' + path.join(W, 'send-after.log') + '):\n' + afterSend.split('\n').slice(-8).join('\n'));
   note('tab console during send:\n' + logs.slice(-40).join('\n'));

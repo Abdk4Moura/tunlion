@@ -412,7 +412,7 @@ PK1, PK1_PUB = key(2)          # stands in for a passkey; real passkeys are P-25
 OKMAC, OKMAC_PUB = key(3)
 MAC, MAC_PUB = key(10)
 POP, POP_PUB = key(11)
-DOVM, DOVM_PUB = key(12)
+DVPS, DVPS_PUB = key(12)
 X1, X1_PUB = key(13)
 CI1, CI1_PUB = key(14)
 ANA, ANA_PUB = key(20)
@@ -454,7 +454,7 @@ def samples():
     add("tag", "tag", {"device": POP_PUB, "group": "servers"}, P)
     add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": "media"}, P)
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
-    pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
+    pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DVPS_PUB},
         (POP, POP_PUB))
     add("publish", "publish", {"service": "jellyfin", "port": 8096}, (POP, POP_PUB))
     add("grant-under-pair", "grant", {"from": ["device", ANA_PUB], "verb": ["files"], "target": ["device", POP_PUB],
@@ -462,7 +462,7 @@ def samples():
     g = add("grant-route-v4", "grant", {"from": ["device", MAC_PUB], "verb": ["route", bytes([192, 168, 1, 0]), 24],
                                         "target": ["device", POP_PUB]}, (POP, POP_PUB))
     add("grant-exit-v6", "grant", {"from": ["group", "laptops"], "verb": ["route", bytes(16), 0],
-                                   "target": ["device", DOVM_PUB], "until": NOW + DAY}, P)
+                                   "target": ["device", DVPS_PUB], "until": NOW + DAY}, P)
     add("grant-shell-group", "grant", {"from": ["group", "laptops"], "verb": ["shell"],
                                        "target": ["group", "servers"]}, P)
     add("grant-mesh-service", "grant", {"from": ["mesh", owner_fp(ed(BOB_OWNER_PUB))], "verb": ["connect"],
@@ -476,9 +476,9 @@ def samples():
                                "expires": NOW + 30 * DAY, "ephemeral": True}, P)
     proof = AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))
     add("redeem", "redeem", {"key_id": KEY_ID, "device": CI1_PUB, "nonce": 77, "at": NOW, "proof": proof},
-        (DOVM, DOVM_PUB))
+        (DVPS, DVPS_PUB))
     add("keyrevoke", "keyrevoke", {"key_id": KEY_ID, "at": NOW + DAY}, P)
-    add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DOVM, DOVM_PUB))
+    add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DVPS, DVPS_PUB))
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
                                      ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
                                                          "target": ["device", POP_PUB]}]]}, P)
@@ -551,12 +551,12 @@ def refusals():
     wrong = Ed25519PrivateKey.from_private_bytes(authkey_seed(KEY_ID, bytes(16)))
     bad("redeem-wrong-secret", make("redeem", {"key_id": KEY_ID, "device": X1_PUB, "nonce": 1, "at": NOW,
                                                "proof": wrong.sign(redeem_bytes(KEY_ID, X1_PUB, 1, NOW))},
-                                    DOVM, DOVM_PUB), "redeem-proof")
+                                    DVPS, DVPS_PUB), "redeem-proof")
     bad("redeem-other-device", make("redeem", {"key_id": KEY_ID, "device": X1_PUB, "nonce": 77, "at": NOW,
                                                "proof": AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))},
-                                    DOVM, DOVM_PUB), "redeem-proof")
+                                    DVPS, DVPS_PUB), "redeem-proof")
     bad("redeem-unknown-key", make("redeem", {"key_id": bytes(8), "device": X1_PUB, "nonce": 1, "at": NOW,
-                                              "proof": bytes(64)}, DOVM, DOVM_PUB), "unknown-authkey")
+                                              "proof": bytes(64)}, DVPS, DVPS_PUB), "unknown-authkey")
     bad("batch-carries-credential", make("batch", {"items": [["cred_add", MAC_PUB, {"cred": {
         "kind": "passkey", "key": ed(ANA_PUB), "label": "x"}}]]}, *P), "batch-credential")
     bad("batch-item-without-queuer", make("batch", {"items": [["freeze", {"device": X1_PUB}]]}, *P), "malformed")
@@ -607,7 +607,7 @@ def build():
         "signature_backend": "ed25519",
         "now": NOW,
         "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, "
-                 "mac owner key 3, mac 10, pop 11, dovm 12, x1 13, ci1 14, ana 20, bob's owner 30",
+                 "mac owner key 3, mac 10, pop 11, dvps 12, x1 13, ci1 14, ana 20, bob's owner 30",
         "owner_fp": root.hex(),
         "authkey": {"key_id": KEY_ID.hex(), "secret": KEY_SECRET.hex(), "public": AK_PUB.hex()},
         "objects": objs,

@@ -123,7 +123,7 @@ tunlion grant laptop shell                      # on this device: it signs, no o
 tunlion grant group:laptops shell --on group:servers --json   # owner proof: queued
 tunlion grants --json                           # names for revoke
 tunlion revoke <name> --json
-tunlion never pop-os shell                      # this device: local switch; another: owner proof, on only
+tunlion never studio shell                      # this device: local switch; another: owner proof, on only
 tunlion freeze <device> --json                  # queued; a person confirms
 tunlion remove <device> --json                  # lists what it added, with keep defaults
 tunlion history <device> --json                 # verified against its hash chain
@@ -268,7 +268,7 @@ their key's group; never by a typed key. The refusal that sent you here prints
 the exact command, with the names filled in.
 
 ```bash
-tunlion grant laptop shell --on pop-os --json     # owner proof: queued
+tunlion grant laptop shell --on studio --json     # owner proof: queued
 tunlion grant laptop shell --on group:ci --json   # every device in group ci, now and later
 tunlion pending confirm   # a person confirms; never sign for them
 ```

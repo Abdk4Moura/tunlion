@@ -30,7 +30,7 @@ thing that must scale — and it's the thing that's centralized.
 ## The shape
 
 ```
-  peer (Lagos)                 nearest CF edge PoP                  peer (dovm)
+  peer (Lagos)                 nearest CF edge PoP                  peer (dvps)
      │   WS upgrade  ───────────────►  Worker  ◄─────────────── WS  │
      │                                  │ route by channel/room id  │
      │                                  ▼                           │

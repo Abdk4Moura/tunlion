@@ -70,7 +70,7 @@ remaining extraction:
 
 ### `ShellHost` has two modes, and they are not the same operation
 
-pty into pop-os opens fish, because the login shell is respected via `$SHELL`.
+pty into studio opens fish, because the login shell is respected via `$SHELL`.
 That is correct and stays. But running a *command* in a shell is not uniform, so
 `ShellHost` is two operations:
 

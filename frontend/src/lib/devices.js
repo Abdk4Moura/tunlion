@@ -137,7 +137,7 @@ export function devicesLoad() {
 /// passes only when the new pairing is PROVABLY the same peer (it proved it
 /// holds that record's secret on the very link the new pairing ran on, or the
 /// record carries the same peer uid). Nothing else is ever dropped: a name
-/// already used by a different device makes the new one unique ("Kabir
+/// already used by a different device makes the new one unique ("Robin
 /// Laptop 2"). `opts.peerUid` is kept on the record as the peer's identity.
 function storeRecord(rec, opts = {}) {
   const replaces = new Set(opts.replaces || [])

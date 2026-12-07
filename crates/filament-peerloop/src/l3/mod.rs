@@ -750,7 +750,7 @@ impl L3 {
         self.routes.lock().await.contains_host(&addr)
     }
 
-    /// Resolve a device name (`dovm` or `dovm.<mesh>`) to its overlay address,
+    /// Resolve a device name (`dvps` or `dvps.<mesh>`) to its overlay address,
     /// so a `dial` targets an address DERIVED from a paired identity, never one
     /// the client asserts. The zone's rules, read from the table now: a name two
     /// devices share resolves to nothing. Shadowing is not applied: a name typed
@@ -1981,7 +1981,7 @@ mod tests {
     fn hostname_is_the_short_os_label() {
         use super::short_host_label as l;
         assert_eq!(l("laptop"), "laptop");
-        assert_eq!(l("Kabir-MacBook-Pro.local"), "kabir-macbook-pro");
+        assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
         assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
         assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
         assert_eq!(l("my_box  two"), "my-box-two");
@@ -1990,7 +1990,7 @@ mod tests {
         assert_eq!(l("...."), "device");
         assert_eq!(l(&"a".repeat(80)).len(), 63);
         // The host supplies the name; the pure rule only shortens it.
-        assert_eq!(super::hostname_from(Some("Kabir-MacBook-Pro.local")), "kabir-macbook-pro");
+        assert_eq!(super::hostname_from(Some("Robin-MacBook-Pro.local")), "robin-macbook-pro");
         assert_eq!(super::hostname_from(None), "device");
     }
 

@@ -181,7 +181,7 @@ pub fn sanitize_host(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// `Kabir-MacBook.local` -> `kabir-macbook`: the first DNS label, lowercased,
+/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
 /// DNS label. Falls back to "device" when nothing usable is left.
 pub fn short_host_label(host: &str) -> String {

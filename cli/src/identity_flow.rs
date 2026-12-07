@@ -1241,9 +1241,9 @@ mod first_run_tests {
     fn the_no_identity_answer_names_two_commands_that_parse() {
         assert!(NO_IDENTITY_MSG.starts_with("no identity yet"));
         // The paired-only hint never sends a paired device to `init`.
-        let hint = paired_only_hint("pop-os");
+        let hint = paired_only_hint("studio");
         assert!(!hint.contains("init"), "{hint}");
-        assert!(hint.contains("tunlion add pop-os") && hint.contains("tunlion join <code>"), "{hint}");
+        assert!(hint.contains("tunlion add studio") && hint.contains("tunlion join <code>"), "{hint}");
         assert_eq!(assert_commands_parse(NO_IDENTITY_MSG), 2);
     }
 

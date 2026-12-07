@@ -242,7 +242,7 @@ async fn bootstrap_key(
 
 /// The login account for the ssh destination: TUNLION_SSH_USER wins, else the
 /// account the ACCEPTOR serves as (from the bootstrap-ack, or the cache), else local $USER, else root. The acceptor's report is authoritative
-/// over a local $USER guess, which is usually wrong cross-machine (agboola@laptop
+/// over a local $USER guess, which is usually wrong cross-machine (someone@laptop
 /// vs root@server, the "Permission denied (publickey)" mismatch).
 fn resolve_login(remote_user: Option<String>) -> String {
     std::env::var("TUNLION_SSH_USER")

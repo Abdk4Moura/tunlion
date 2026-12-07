@@ -126,7 +126,7 @@ takes one `git grep` per entry.
 - ADR: `docs/adr-0001-wireguard-as-l3-data-plane.md`
 - Branch `feat/wireguard-l3`: adr `6639d6d`, wg module `691a4be`, wiring `08f72a4`.
 - Numbers: loopback 0.48 -> 1.37 Gbps (0 retransmits vs 382); cross-machine
-  do-vm<->other-do (~2 Gbps UDP policer) 396 -> 1256 Mbps (~99% of the UDP ceiling,
+  dvps<->other-do (~2 Gbps UDP policer) 396 -> 1256 Mbps (~99% of the UDP ceiling,
   near-clean). WG is env-bound here (shared CPU / policer), not its own ceiling.
 - `serve-tun --wireguard`: filament brokers WG keys over its authed conn; kernel WG
   moves bytes. `cli/src/wg.rs` + `main.rs` wiring.
@@ -1831,7 +1831,7 @@ amendment section in `docs/design-mesh-network.md`. Proof:
 
 ## 2026-09-01: subnet routes proven between two real machines
 
-`experiments/subnet-route-e2e.sh` runs the feature between do-vm and a KVM VPS
+`experiments/subnet-route-e2e.sh` runs the feature between dvps and a KVM VPS
 (interserver-0x0) over the real internet, and it now passes end to end.
 
 **Result.** Two phases, identical in every respect except the owner-signed
@@ -1884,7 +1884,7 @@ silently fell off the mesh when their certificate lapsed, and a removed device
 kept full fleet trust until a 90-day certificate ran out.
 
 `cli/src/fleet_renewal.rs` is the decision core (pure, 13 unit tests) and
-`experiments/cert-renewal-e2e.sh` proves it between do-vm and the KVM VPS:
+`experiments/cert-renewal-e2e.sh` proves it between dvps and the KVM VPS:
 
     good standing:  1788350731 -> 1788350950   renewed on a LIVE link
     revoked:        unchanged                  refused, left to expire

@@ -221,8 +221,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     argv.insert(2, dev_port);
                 }
                 BareTarget::Shell => {
-                    // Bare device name = shell in. `tunlion dovm` opens an interactive
-                    // PTY. `tunlion dovm <cmd...>` runs a one-shot command over PTY
+                    // Bare device name = shell in. `tunlion dvps` opens an interactive
+                    // PTY. `tunlion dvps <cmd...>` runs a one-shot command over PTY
                     // (no sshd needed; the PTY protocol handles it).
                     argv.insert(1, "shell".into());
                 }

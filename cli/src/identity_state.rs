@@ -501,7 +501,7 @@ mod tests {
         // Lone control chars dropped; surrounding whitespace trimmed.
         assert_eq!(sanitize_device_name("  lap\u{7}top \n"), "laptop");
         // A clean name is unchanged.
-        assert_eq!(sanitize_device_name("agboola@pop-os"), "agboola@pop-os");
+        assert_eq!(sanitize_device_name("someone@studio"), "someone@studio");
     }
 
     #[test]
