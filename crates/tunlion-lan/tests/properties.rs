@@ -295,11 +295,11 @@ fn the_last_working_path_is_remembered_and_dialed() {
         &Hello { presence_key: [5; 32], port: 47821, addrs: vec![HelloAddr { ip: "10.1.0.21".parse().unwrap(), class: Class::Shared }] },
         1000,
     );
-    let public: IpAddr = "20.57.126.193".parse().unwrap();
+    let public: IpAddr = "198.51.100.193".parse().unwrap();
     assert!(r.learn_path(public, 1000), "a new path is saved");
     assert!(!r.learn_path(public, 1000 + record::PATH_REFRESH_SECS - 1), "the same path within the hour is not rewritten");
     assert!(r.learn_path(public, 1000 + record::PATH_REFRESH_SECS), "the same path an hour later refreshes its seen time");
-    let at_port: SocketAddr = "20.57.126.193:47821".parse().unwrap();
+    let at_port: SocketAddr = "198.51.100.193:47821".parse().unwrap();
     assert!(r.dial_order().contains(&at_port), "the path is dialed at the listener port: {:?}", r.dial_order());
     let back = Record::from_json(&r.to_json()).unwrap();
     assert_eq!(back, r, "the path survives lan-peers.json");
@@ -313,7 +313,7 @@ fn the_last_working_path_is_remembered_and_dialed() {
     assert_eq!(order[0], "10.1.0.21:47821".parse::<SocketAddr>().unwrap());
     assert_eq!(order[1], at_port, "{order:?}");
     // A v4-mapped address is the same path; loopback is never one.
-    assert!(!r.learn_path("::ffff:20.57.126.193".parse().unwrap(), 6000 + 1));
+    assert!(!r.learn_path("::ffff:198.51.100.193".parse().unwrap(), 6000 + 1));
     assert!(!r.learn_path("127.0.0.1".parse().unwrap(), 6000));
     // Forgotten after 30 days unseen.
     let seen = r.path.unwrap().1;

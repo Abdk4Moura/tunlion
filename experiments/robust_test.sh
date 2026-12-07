@@ -36,15 +36,17 @@ start_up() {  # $1 = log file
   echo "!! up failed to start: $(grep -ivE '█|▀|▄' "$1" | tail -1)"; return 1
 }
 
-SELF_IP=165.22.207.231  # do-vm's own external IP: a tunnel whose remote is
-                        # SELF is the #9 self-connect trap, not a success.
+# This host's own external IP: a tunnel whose remote is SELF is the #9
+# self-connect trap, not a success.
+SELF_IP=$(curl -s --max-time 10 https://api.ipify.org)
+[ -n "$SELF_IP" ] || { echo "!! could not read this host's external IP"; exit 1; }
 
 tunnel_ok() {  # $1 = log file
   grep -q "tunnel up\|SSH-2" "$1" && ! grep -q "remote=$SELF_IP\|remote=127\." "$1"
 }
 
 netcat_once() {  # returns 0 on connect
-  echo | timeout 16 "$BIN" netcat pop2 22 >/tmp/rt-nc.log 2>&1
+  echo | timeout 16 "$BIN" netcat studio2 22 >/tmp/rt-nc.log 2>&1
   tunnel_ok /tmp/rt-nc.log
 }
 
@@ -63,16 +65,16 @@ scenario_repeat() {  # $1 = count — flakiness check
   [ "$ok" -eq "$1" ]
 }
 
-POP="tailscale ssh agboola@pop-os"
+STUDIO="tailscale ssh someone@studio"
 
 # -x: match the process NAME only. A -f pattern would match the tailscale ssh
 # wrapper's own embedded command line and kill the session mid-flight (255).
-pop_up_restart() {
-  $POP "bash -c 'pkill -9 -x tunlion; sleep 1; rm -f /tmp/fil-up.log \$HOME/.config/tunlion/*.lock; setsid nohup env TUNLION_L2=1 \$HOME/.local/bin/tunlion up >/tmp/fil-up.log 2>&1 </dev/null & sleep 5; pgrep -x tunlion | wc -l'" 2>/dev/null | tail -1
+studio_up_restart() {
+  $STUDIO "bash -c 'pkill -9 -x tunlion; sleep 1; rm -f /tmp/fil-up.log \$HOME/.config/tunlion/*.lock; setsid nohup env TUNLION_L2=1 \$HOME/.local/bin/tunlion up >/tmp/fil-up.log 2>&1 </dev/null & sleep 5; pgrep -x tunlion | wc -l'" 2>/dev/null | tail -1
 }
 
-pop_up_kill() {
-  $POP "bash -c 'pkill -9 -x tunlion; sleep 1'" >/dev/null 2>&1
+studio_up_kill() {
+  $STUDIO "bash -c 'pkill -9 -x tunlion; sleep 1'" >/dev/null 2>&1
 }
 
 scenario_ghost() {  # connect with a freshly killed netcat's sid still on the channel
@@ -81,7 +83,7 @@ scenario_ghost() {  # connect with a freshly killed netcat's sid still on the ch
   sleep 3
   local ok=0
   for n in 1 2 3; do
-    timeout -s KILL 3 "$BIN" netcat pop2 22 >/dev/null 2>&1  # dies mid-handshake -> ghost sid
+    timeout -s KILL 3 "$BIN" netcat studio2 22 >/dev/null 2>&1  # dies mid-handshake -> ghost sid
     if netcat_once; then ok=$((ok+1)); printf "."; else printf "x"; fi
   done
   echo ""
@@ -94,9 +96,9 @@ scenario_multi() {  # two initiators at once; both must tunnel
   echo "== scenario: multi-client (2 simultaneous netcats) =="
   start_up /tmp/rt-up.log || return 1
   sleep 3
-  ( echo | timeout 25 "$BIN" netcat pop2 22 >/tmp/rt-nc1.log 2>&1 ) &
+  ( echo | timeout 25 "$BIN" netcat studio2 22 >/tmp/rt-nc1.log 2>&1 ) &
   local p1=$!
-  ( echo | timeout 25 "$BIN" netcat pop2 22 >/tmp/rt-nc2.log 2>&1 ) &
+  ( echo | timeout 25 "$BIN" netcat studio2 22 >/tmp/rt-nc2.log 2>&1 ) &
   local p2=$!
   wait $p1 $p2
   local ok=0
@@ -108,13 +110,13 @@ scenario_multi() {  # two initiators at once; both must tunnel
 }
 
 scenario_latejoin() {  # initiator first, acceptor comes up late
-  echo "== scenario: late-join (netcat waits, pop-os up starts 6s later) =="
+  echo "== scenario: late-join (netcat waits, studio up starts 6s later) =="
   start_up /tmp/rt-up.log || return 1
-  pop_up_kill
-  ( echo | timeout 40 "$BIN" netcat pop2 22 >/tmp/rt-nc.log 2>&1 ) &
+  studio_up_kill
+  ( echo | timeout 40 "$BIN" netcat studio2 22 >/tmp/rt-nc.log 2>&1 ) &
   local ncpid=$!
   sleep 6
-  pop_up_restart >/dev/null
+  studio_up_restart >/dev/null
   wait $ncpid
   if tunnel_ok /tmp/rt-nc.log; then
     echo "  RESULT late-join: PASS"; kill_tunlion; return 0

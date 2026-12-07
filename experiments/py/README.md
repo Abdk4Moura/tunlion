@@ -97,7 +97,7 @@ On the shared channel:
 ```
 [0.018s] KNOWN-PEER  id=Tzd… name=rust-up uid=cli-r-… chan=d6b6e37400ac   # we see Rust
 [0.019s] OFFER-OUT   to=Tzd… addrs=['127.0.0.1:59999']                    # our offer
-[0.061s] OFFER-IN    from=Tzd… v=1 addrs=['165.22.207.231:40186',         # Rust's real
+[0.061s] OFFER-IN    from=Tzd… v=1 addrs=['203.0.113.10:40186',         # Rust's real
                      '[2a03:b0c0:2:f0:0:1:a283:b001]:40186','127.0.0.1:40186']  candidates
 ```
 

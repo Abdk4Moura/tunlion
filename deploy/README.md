@@ -111,7 +111,11 @@ the Redis groundwork here makes the api ready for it.
    a `relay` candidate.
 
 ## 7. Monitors (one-time, on the droplet)
+The monitors take their alert recipient from `/etc/filament-monitor.env`
+(the units' `EnvironmentFile`); it has no default in code, and the installer
+refuses to run without it:
 ```bash
+echo 'MONITOR_ALERT_TO=<alert recipient>' | sudo tee /etc/filament-monitor.env
 sudo deploy/monitor/install-timers.sh          # install + enable + verify
 deploy/monitor/install-timers.sh verify        # check only, any time
 ```

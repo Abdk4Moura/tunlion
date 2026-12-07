@@ -1,7 +1,7 @@
 {
   "version": 1,
   "seed": 1,
-  "origin": "send heard but carrying nothing (left open by #822): alpha's 4 MiB warm send to bravo under 50% loss on bravo. A packet capture on main e769bc081 (send-warm-link-lost-during-outage, job chaos-34f2901e1525-replay-1795920816-1623622, r16) showed alpha's QUIC link in probe-timeout backoff (one probe each time, the gap doubling to 13 s, each lost) while bravo's packets kept reaching alpha, so the receiver read heard while nothing the send wrote reached it; no outage episode opened until the link died, and its 45 s window ran the send past 90 s (O2 hang). Main e769bc081: 2/24 O2 on ci-worker-dovm-8 (job chaos-ff330d4824c0-replay-1795923152-1638075)",
+  "origin": "send heard but carrying nothing (left open by #822): alpha's 4 MiB warm send to bravo under 50% loss on bravo. A packet capture on main e769bc081 (send-warm-link-lost-during-outage, job chaos-34f2901e1525-replay-1795920816-1623622, r16) showed alpha's QUIC link in probe-timeout backoff (one probe each time, the gap doubling to 13 s, each lost) while bravo's packets kept reaching alpha, so the receiver read heard while nothing the send wrote reached it; no outage episode opened until the link died, and its 45 s window ran the send past 90 s (O2 hang). Main e769bc081: 2/24 O2 on ci-worker-dvps-8 (job chaos-ff330d4824c0-replay-1795923152-1638075)",
   "hooks": {
     "bravo": {
       "TUNLION_TEST_CORRUPT_ONCE": "1"

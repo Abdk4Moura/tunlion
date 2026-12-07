@@ -4,6 +4,9 @@ Description=Report sustained host memory pressure before OOM
 [Service]
 Type=oneshot
 User=root
+# MONITOR_ALERT_TO (the alert recipient) is required and has no default in
+# code; install-timers.sh refuses to install without it in this file.
+EnvironmentFile=/etc/filament-monitor.env
 # ExecStart is rewritten by install-timers.sh at install time to point at
 # /usr/local/lib/filament-monitor, so production never runs from a git checkout.
 ExecStart=/usr/bin/python3 /root/stunning-tribble/deploy/monitor/memory-pressure-monitor.py

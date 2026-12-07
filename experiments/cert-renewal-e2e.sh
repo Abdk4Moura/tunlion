@@ -17,7 +17,7 @@
 # Running only the positive arm would pass with an unconditional "yes". The two
 # arms differ in nothing but the owner's decision.
 #
-#   do-vm [ns srr] OWNER (holds the signing key)  ==internet==  [ns srp] JOINED
+#   dvps [ns srr] OWNER (holds the signing key)  ==internet==  [ns srp] JOINED
 #
 # Short certs by design: the invitation sets a 300s lifetime, so the device is
 # due for renewal (last third of life) about 200s in and the daemon's 30s
@@ -34,7 +34,7 @@
 # lifetime must not quietly expire while online.
 set -uo pipefail
 BIN=${TUNLION_BIN:-/tmp/sr-bin/tunlion}
-PEER=${PEER:-interserver-0x0}
+PEER=${PEER:?set PEER to the remote device name}
 LOCAL_BIN=${LOCAL_BIN:-$HOME/.local/bin/tunlion}
 W=/tmp/cr-e2e; RDIR=/tmp/cr-peer; RBIN=/tmp/sr-peer-bin/tunlion
 TTL=300; MYNAME=cr-owner
@@ -155,7 +155,10 @@ run_arm() {
   [ "${J:-0}" != "0" ] || { bad "device never joined in '$label'"; return 1; }
 
   local before; before=$(peer_expiry)
-  local dev; dev=$(own devices 2>&1 | grep -oE '[A-Za-z0-9][A-Za-z0-9._-]*\.trouble-free\.net' | head -1)
+  # The joined device is the one the owner sees online that is not itself.
+  local dev; dev=$(own devices --json 2>/dev/null | python3 -c 'import json, sys
+devs = json.load(sys.stdin).get("data", {}).get("devices", [])
+print(next((d["name"] for d in devs if d.get("online") and d.get("name") != sys.argv[1]), ""))' "$MYNAME")
   echo "  joined as ${dev:-<none>}, certificate expires at $before"
 
   if [ "$revoke" = "yes" ]; then

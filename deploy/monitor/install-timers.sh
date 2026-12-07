@@ -50,6 +50,20 @@ UNITS=(filament-monitor.service filament-monitor.timer
 SERVICES=(filament-monitor.service filament-oom-shield.service filament-memory-pressure.service)
 TIMERS=(filament-monitor.timer filament-oom-shield.timer filament-memory-pressure.timer)
 DEST=/etc/systemd/system
+# The monitors' deployment environment. MONITOR_ALERT_TO (the alert recipient)
+# is required and has no default in code, so it lives here, on the host only.
+ENV_FILE=/etc/filament-monitor.env
+
+# 0 when ENV_FILE sets a non-empty MONITOR_ALERT_TO.
+check_env_file() {
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "install-timers: MISSING: $ENV_FILE (it must set MONITOR_ALERT_TO=<alert recipient>)"; return 1
+  fi
+  if ! grep -E '^[[:space:]]*MONITOR_ALERT_TO=[^[:space:]]' "$ENV_FILE" >/dev/null; then
+    echo "install-timers: $ENV_FILE does not set MONITOR_ALERT_TO=<alert recipient>"; return 1
+  fi
+  echo "install-timers: OK: $ENV_FILE sets MONITOR_ALERT_TO"
+}
 
 # Stable home for the deployed monitors, OUTSIDE any git worktree. Production
 # must never run from a checkout, because a branch switch silently changes what
@@ -115,6 +129,7 @@ verify() {
     echo "install-timers: OK: $u runs deployed copy $target"
   done
   show_version || bad=1
+  check_env_file || bad=1
   for t in "${TIMERS[@]}"; do
     if ! systemctl is-enabled --quiet "$t" 2>/dev/null; then
       echo "install-timers: NOT ENABLED: $t"; bad=1; continue
@@ -177,6 +192,9 @@ for u in "${UNITS[@]}"; do
   [ -z "$want" ] && continue
   [ -f "$want" ] || { echo "install-timers: $u ExecStart points at a missing file: $want"; exit 1; }
 done
+
+# Without the recipient every run would exit with a config error; refuse now.
+check_env_file || exit 1
 
 # --- Deploy the monitors to a stable path outside any git worktree ---
 install -d -m 0755 "$INSTALL_DIR"

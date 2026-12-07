@@ -2,7 +2,7 @@
 """Warm CI pool manager: keep N leased runners warm and give every push a
 fast-lane verdict as the `fast-lane` commit status.
 
-Runs on the owner box (dovm), which only COORDINATES: it polls branch heads
+Runs on the owner box (WARM_POOL_HOST_NAME), which only COORDINATES: it polls branch heads
 with `git ls-remote`, dispatches lease workflows with `gh`, drives runners with
 `tunlion exec`, and posts commit statuses. It never runs cargo. All building
 and testing happens on the leases (scripts/warm-pool/runner.sh).
@@ -75,6 +75,14 @@ LIVE = ("requested", "booting", "warming", "ready", "busy", "retiring", "releasi
 SERVING = ("ready", "busy")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 LABEL_BASE = 90000
+
+
+def lease_label(host, n):
+    return f"ci-worker-{host}-{LABEL_BASE + n}"
+
+
+def is_lease_label(host, name):
+    return re.fullmatch(re.escape(f"ci-worker-{host}-") + r"\d+", name) is not None
 
 # Probed on a candidate device: is this the daemon started by OUR run?
 # (Same check as appropriator-guardrails/lease_worker.py.)
@@ -541,7 +549,7 @@ class Pool:
                 return
             self.s["day_cap_logged"] = False
             self.s["counter"] += 1
-            label = f"ci-worker-dovm-{LABEL_BASE + self.s['counter']}"
+            label = lease_label(self.a.host_name, self.s["counter"])
             minutes = self.stagger_minutes(now)
             self.s["leases"][label] = {"state": "requested", "label": label, "minutes": minutes,
                                        "requested": now, "expires": now + minutes * 60}
@@ -731,7 +739,7 @@ class Pool:
                     time.sleep(10)
                 note["run_completed"] = True
             name = l.get("worker")
-            if name and re.fullmatch(r"ci-worker-dovm-\d+", name):
+            if name and is_lease_label(self.a.host_name, name):
                 deadline = time.time() + 180
                 while time.time() < deadline:
                     rc, out, err = run(["tunlion", "devices", "--json"], timeout=30)
@@ -938,7 +946,8 @@ def main():
     ap.add_argument("--prewarm", type=int, choices=(0, 1), default=int(os.environ.get("WARM_POOL_PREWARM", "1")),
                     help="1: build main's new tip on idle runners when main moves")
     ap.add_argument("--lease-ref", default=os.environ.get("WARM_POOL_LEASE_REF", "ci/tunlion-worker-cache-20261020"))
-    ap.add_argument("--host-name", default="dovm")
+    ap.add_argument("--host-name", default=os.environ.get("WARM_POOL_HOST_NAME", ""),
+                    help="owner device the leases send back to; names the leases ci-worker-<host>-N (required for run)")
     ap.add_argument("--exclude", default=r"^(dependabot/|ci/devloop-results|gh-pages$)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
@@ -965,6 +974,8 @@ def main():
         write_mode(a, {"drain": "drain", "hold": "hold", "undrain": "normal", "down": "down"}[a.cmd])
         print("requested:", a.cmd, "(the service applies it within a second)")
         return 0
+    if not a.host_name:
+        ap.error("run needs the owner device name: set WARM_POOL_HOST_NAME (in pool.env) or pass --host-name")
     pool = Pool(a)
     signal.signal(signal.SIGTERM, lambda *_: pool.stop.set())
     signal.signal(signal.SIGINT, lambda *_: pool.stop.set())

@@ -1,5 +1,5 @@
 {"version": 1, "seed": 9,
- "origin": "production 2026-11-25: pop-os and dgmfa dropped off every network at once; do-vm kept a 'live' link to pop-os for 90 minutes ('missing from channel digest, link still live; deferring drop') and exec rode it into a 15 s timeout",
+ "origin": "production 2026-11-25: studio and laptop dropped off every network at once; dvps kept a 'live' link to studio for 90 minutes ('missing from channel digest, link still live; deferring drop') and exec rode it into a 15 s timeout",
  "hooks": {},
  "steps": [{"at": 1.0, "op": "exec", "src": "bravo", "dst": "alpha"},
            {"at": 5.0, "fault": "net.isolate", "target": "bravo", "dur": 120.0},

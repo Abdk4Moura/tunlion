@@ -174,7 +174,7 @@ python3 /root/warm-pool/app/scripts/warm-pool/pool.py undrain   # resume (also r
 systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT and re-adopted on start
 ```
 
-Tunables go in `/root/warm-pool/pool.env` (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
+`/root/warm-pool/pool.env` must set `WARM_POOL_HOST_NAME`, the owner device name the leases send back to (they join as `ci-worker-<host>-N`; `run` refuses to start without it). Tunables go there too (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
 
 `scripts/warm-pool/bench.py KIND RUNS` measures push-to-verdict from outside: it commits one line through the GitHub contents API on a throwaway `bench/` branch (`[skip ci]`, so no final-boss runs start), polls the commit's `fast-lane` status and deletes the branch.
 
