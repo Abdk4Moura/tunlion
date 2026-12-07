@@ -94,7 +94,7 @@ fn v6_addr(s: &str) -> Result<Ipv6Addr, String> {
 /// Every socket bound on this host, freshly read.
 #[cfg(target_os = "linux")]
 pub fn snapshot() -> Snapshot {
-    use crate::packet::{TCP, UDP};
+    use tunlion_access::packet::{TCP, UDP};
 
     let mut out = Vec::new();
     for (path, proto, v6, tcp) in [
@@ -135,7 +135,7 @@ pub fn available() -> Option<String> {
 mod tests {
     use super::*;
 
-    const TCP_PROTO: u8 = crate::packet::TCP;
+    const TCP_PROTO: u8 = tunlion_access::packet::TCP;
 
     const TCP_TABLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
    0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0000 100 0 0 10 0
@@ -173,9 +173,9 @@ mod tests {
     #[test]
     fn a_udp_endpoint_needs_no_listen_state_but_a_wildcard_or_a_client_does_not_publish() {
         let text = "  sl  local_address rem_address   st\n   0: 0100007F:0035 00000000:0000 07\n   1: 00000000:0035 00000000:0000 07\n   2: 0100007F:C350 08080808:01BB 01\n";
-        let rows = parse_table(text, crate::packet::UDP, false, false).expect("parse");
+        let rows = parse_table(text, tunlion_access::packet::UDP, false, false).expect("parse");
         assert_eq!(rows.len(), 1, "the bound service only: not the wildcard, not the client's connected socket");
-        assert_eq!(rows[0].proto, crate::packet::UDP);
+        assert_eq!(rows[0].proto, tunlion_access::packet::UDP);
         assert_eq!(rows[0].port, 53);
     }
 }
