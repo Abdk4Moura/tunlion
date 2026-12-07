@@ -117,7 +117,7 @@ jobs:
         env:
           TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           job="$RUNNER_TEMP/nonce-probe"; mkdir -p "$job/dir"; LOG="$job/join.log"
           mask() { sed -E 's/tlk_[A-Za-z0-9_-]+/tlk_<redacted>/g; s/[0-9a-f]{16,}/<hex>/g'; }
           echo "== provenance"
