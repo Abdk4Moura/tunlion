@@ -92,7 +92,7 @@ fn credential_changes_genesis_and_nesting_are_never_batched() {
     let cred = Credential { kind: CredKind::Passkey, key: pk.clone(), label: "phone".into(), held_on: None };
     for (o, want) in [
         (Object::CredAdd { cred: cred.clone() }, Error::BatchCredential),
-        (Object::CredRm { key: pk }, Error::BatchCredential),
+        (Object::CredRm { key: pk, keep: vec![] }, Error::BatchCredential),
         (Object::Genesis { cred }, Error::BatchCredential),
         (batch(&pending()).unwrap(), Error::Malformed("nested batch")),
     ] {
