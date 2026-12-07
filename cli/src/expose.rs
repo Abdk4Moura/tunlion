@@ -350,6 +350,15 @@ async fn print_list() -> Result<()> {
     let l3 = crate::l3_state::current().await;
     let l3_ready = crate::l3_state::is_ready(&l3);
     ui::say("  exposed on this device's overlay address:");
+    // Where a service bound to the overlay address cannot be seen, say so in
+    // prose: expose is the way in, without naming a command to copy.
+    #[cfg(l3)]
+    if let Some(reason) = filament_peerloop::l3::sockets::available() {
+        ui::say(&ui::paint(
+            ui::Tone::Dim,
+            &format!("  services bound to the tunlion address need expose on this system ({reason})"),
+        ));
+    }
     for b in cfg {
         // Distinguish REQUESTED from SERVED. Printing "exposed" for a port that
         // never bound is what let addr+expose look trustworthy with no endpoint.

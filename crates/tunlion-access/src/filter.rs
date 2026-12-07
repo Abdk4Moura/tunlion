@@ -145,7 +145,10 @@ impl Own {
 /// Decide one packet from `peer`, whose overlay addresses are `peer_addrs`.
 /// `port_ok` and `route_ok` are the engine's answers for this peer;
 /// `port_ok` also gets whether the port is on localhost ([`Own::localhost`]),
-/// a different question (rule 6 excludes localhost).
+/// a different question (rule 6 excludes localhost). `overlay_bound` is the
+/// FRESH lookup the caller made for this connection: a socket bound exactly to
+/// `dst`, with this protocol and port (CONTRACT A8). It is asked only for an
+/// exact overlay address, so a wildcard bind cannot be mistaken for one.
 #[allow(clippy::too_many_arguments)]
 pub fn check<P: Eq + Hash + Clone>(
     peer: &P,
@@ -155,6 +158,7 @@ pub fn check<P: Eq + Hash + Clone>(
     own: &Own,
     now: u64,
     port_ok: impl FnOnce(u16, bool) -> bool,
+    overlay_bound: impl FnOnce(IpAddr, u8, u16) -> bool,
     route_ok: impl FnOnce(IpAddr) -> bool,
 ) -> Result<(), Drop> {
     let from_peer = peer_addrs.contains(&pkt.src);
@@ -177,7 +181,15 @@ pub fn check<P: Eq + Hash + Clone>(
         return Err(Drop::Source);
     }
     if own.addrs.contains(&pkt.dst) {
+        let exact_overlay = own.overlays.iter().any(|p| p.contains(pkt.dst));
         return match pkt.body {
+            // A service bound specifically to this overlay address publishes
+            // itself to the mesh; a relayed port is the expose audience instead.
+            Body::Ports { proto, dport, .. }
+                if exact_overlay && !own.relayed.contains(&dport) && overlay_bound(pkt.dst, proto, dport) =>
+            {
+                Ok(())
+            }
             Body::Ports { dport, .. } if port_ok(dport, own.localhost(pkt.dst, dport)) => Ok(()),
             // A ping tells a peer no more than its live link already does.
             Body::Echo { request: true, .. } => Ok(()),
@@ -214,6 +226,37 @@ mod tests {
     }
 
     #[test]
+    fn a_socket_bound_to_the_overlay_address_publishes_but_a_wildcard_or_relayed_port_does_not() {
+        let peer = "pop";
+        let addrs = [a("198.18.0.7")];
+        let deny = |_, _| false;
+        // A service bound exactly to our overlay address: the fresh lookup
+        // answers yes, and that is the whole decision (no grant needed).
+        let exact = parse(&build::tcp(a("198.18.0.7"), 40000, a("198.18.0.2"), 8443)).unwrap();
+        let bound = |dst: IpAddr, proto: u8, port: u16| dst == a("198.18.0.2") && proto == crate::packet::TCP && port == 8443;
+        assert_eq!(check(&peer, &addrs, &exact, &Conntrack::default(), &own(), 1, deny, bound, |_| false), Ok(()));
+        // A port the overlay relays to localhost asks expose's audience, so the
+        // bind is never consulted for it.
+        let relayed = parse(&build::tcp(a("198.18.0.7"), 40000, a("198.18.0.2"), 8080)).unwrap();
+        let consulted = std::cell::Cell::new(false);
+        let bound = |_, _, _| {
+            consulted.set(true);
+            true
+        };
+        assert_eq!(check(&peer, &addrs, &relayed, &Conntrack::default(), &own(), 1, deny, bound, |_| false), Err(Drop::Port));
+        assert!(!consulted.get(), "a relayed port is expose's question, not a bind's");
+        // A non-overlay address of ours (a LAN address) is not an overlay bind.
+        let lan = parse(&build::tcp(a("198.18.0.7"), 40000, a("192.168.1.9"), 8443)).unwrap();
+        let consulted = std::cell::Cell::new(false);
+        let bound = |_, _, _| {
+            consulted.set(true);
+            true
+        };
+        assert_eq!(check(&peer, &addrs, &lan, &Conntrack::default(), &own(), 1, deny, bound, |_| false), Err(Drop::Port));
+        assert!(!consulted.get(), "only an exact overlay address is a bind question");
+    }
+
+    #[test]
     fn a_port_the_overlay_relays_to_localhost_is_a_localhost_port() {
         let own = own();
         let ask = |dst: &str, port| {
@@ -222,7 +265,7 @@ mod tests {
             let _ = check(&"pop", &[a("198.18.0.7")], &p, &Conntrack::default(), &own, 1, |_, l| {
                 seen = Some(l);
                 true
-            }, |_| false);
+            }, |_, _, _| false, |_| false);
             seen
         };
         assert_eq!(ask("198.18.0.2", 8080), Some(true), "the overlay address relays 8080");
@@ -239,12 +282,12 @@ mod tests {
         ct.outbound(&peer, &out, 10);
         let reply = parse(&build::tcp(a("198.18.0.7"), 22, a("198.18.0.2"), 51000)).unwrap();
         let deny = |_, _| false;
-        assert_eq!(check(&peer, &[a("198.18.0.7")], &reply, &ct, &own(), 11, deny, |_| false), Ok(()));
+        assert_eq!(check(&peer, &[a("198.18.0.7")], &reply, &ct, &own(), 11, deny, |_, _, _| false, |_| false), Ok(()));
         // a new connection from the peer to the same port is still judged
         let fresh = parse(&build::tcp(a("198.18.0.7"), 22, a("198.18.0.2"), 51001)).unwrap();
-        assert_eq!(check(&peer, &[a("198.18.0.7")], &fresh, &ct, &own(), 11, deny, |_| false), Err(Drop::Port));
+        assert_eq!(check(&peer, &[a("198.18.0.7")], &fresh, &ct, &own(), 11, deny, |_, _, _| false, |_| false), Err(Drop::Port));
         // tracked flows expire
-        assert_eq!(check(&peer, &[a("198.18.0.7")], &reply, &ct, &own(), 11 + TCP_IDLE + 1, deny, |_| false), Err(Drop::Port));
+        assert_eq!(check(&peer, &[a("198.18.0.7")], &reply, &ct, &own(), 11 + TCP_IDLE + 1, deny, |_, _, _| false, |_| false), Err(Drop::Port));
     }
 
     #[test]
@@ -253,8 +296,8 @@ mod tests {
         let out = parse(&build::udp(a("198.18.0.2"), 5000, a("8.8.8.8"), 53, b"q")).unwrap();
         ct.outbound(&"exit", &out, 0);
         let back = parse(&build::udp(a("8.8.8.8"), 53, a("198.18.0.2"), 5000, b"r")).unwrap();
-        assert_eq!(check(&"exit", &[a("198.18.0.9")], &back, &ct, &own(), 1, |_, _| true, |_| true), Ok(()));
-        assert_eq!(check(&"other", &[a("198.18.0.8")], &back, &ct, &own(), 1, |_, _| true, |_| true), Err(Drop::Source));
+        assert_eq!(check(&"exit", &[a("198.18.0.9")], &back, &ct, &own(), 1, |_, _| true, |_, _, _| false, |_| true), Ok(()));
+        assert_eq!(check(&"other", &[a("198.18.0.8")], &back, &ct, &own(), 1, |_, _| true, |_, _, _| false, |_| true), Err(Drop::Source));
     }
 
     #[test]

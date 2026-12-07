@@ -381,11 +381,22 @@ fn every_route_prefix_row_matches_the_model() {
     println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
 }
 
+/// The model's fresh overlay-bind observation, restated here (the filter does
+/// not depend on the host's socket scanner).
+#[derive(Clone, Copy)]
+struct BoundSocket {
+    addr: IpAddr,
+    proto: u8,
+    port: u16,
+}
+
 struct FilterRig {
     states: BTreeMap<String, (Vec<Object>, BTreeMap<Id, Local>, Time)>,
     world: World,
     me: String,
     own: Own,
+    /// The fresh overlay-bind lookup the model made per connection.
+    overlay_sockets: Vec<BoundSocket>,
 }
 
 fn rig(v: &Value) -> FilterRig {
@@ -394,6 +405,21 @@ fn rig(v: &Value) -> FilterRig {
     let me = st(&setup["me"]);
     let relayed = setup["relayed"].as_array().unwrap().iter().map(|p| p.as_u64().unwrap() as u16).collect();
     let own = Own { addrs: world.interfaces[&me].addrs.clone(), overlays: world.overlays.clone(), relayed };
+    let overlay_sockets = setup["overlay_sockets"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|b| BoundSocket {
+                    addr: st(&b[0]).parse().unwrap(),
+                    proto: match st(&b[1]).as_str() {
+                        "udp" => packet::UDP,
+                        _ => packet::TCP,
+                    },
+                    port: b[2].as_u64().unwrap() as u16,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let states = setup["states"]
         .as_object()
         .unwrap()
@@ -465,6 +491,10 @@ fn every_filter_packet_case_matches_the_model() {
                 &rig.own,
                 1,
                 |port, localhost| e.port_allowed_on(&rig.me, &peer, port, localhost).0,
+                |dst, proto, port| {
+                    e.may_reach_published(&rig.me, &peer)
+                        && rig.overlay_sockets.iter().any(|b| b.addr == dst && b.proto == proto && b.port == port)
+                },
                 |a| e.decide(&rig.me, &peer, &Ask::Route(a)).0,
             )
             .is_ok()

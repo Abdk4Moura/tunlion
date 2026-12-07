@@ -777,6 +777,15 @@ impl<'a> Engine<'a> {
         self.owner_enrolled(d)
     }
 
+    /// May `s` reach a port `t` publishes to the mesh itself, without a grant
+    /// naming it? That is the audience of a default share: an owner-enrolled
+    /// member of the same mesh, which is exactly what binding a socket to the
+    /// overlay address publishes to (CONTRACT A8). Not an engine decision and
+    /// not a reason: the inbound filter asks this for a fresh overlay bind.
+    pub fn may_reach_published(&self, t: &str, s: &str) -> bool {
+        self.device_ok(t) && self.device_ok(s) && self.shares_mesh(t, s) == Some(Inside::Own) && self.everyone(s)
+    }
+
     pub fn groups(&self, d: &str) -> BTreeSet<Id> {
         let mut g: BTreeSet<Id> = self
             .objs

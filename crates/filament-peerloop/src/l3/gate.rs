@@ -19,8 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tunlion_access::filter::{self, Conntrack, Drop, Own};
+use tunlion_access::packet::Body;
 use tunlion_access::{packet, Ask, Engine, Interfaces, Local, Object, Ports, Prefix, World};
 
+use super::sockets;
 use crate::access_store::{self, LocalState};
 
 /// The host facts the gate reads, refreshed every few seconds.
@@ -81,6 +83,14 @@ struct State {
 pub struct Gate {
     epoch: Instant,
     state: Mutex<State>,
+    /// The fresh lookup of bound sockets (CONTRACT A8). Injectable so a test
+    /// can state exactly what is bound, and `Err` fails closed.
+    scan: Arc<dyn Fn() -> sockets::Snapshot + Send + Sync>,
+    /// Connections already admitted by an exact overlay bind, with when. The
+    /// key is the connection (peer, local address, protocol, port, source
+    /// port), so a NEW connection always makes a fresh lookup and only the
+    /// rest of one connection rides the cache.
+    overlay_flows: std::sync::Mutex<HashMap<(String, IpAddr, u8, u16, u16), u64>>,
 }
 
 impl View {
@@ -156,6 +166,20 @@ impl View {
             Key::Route(a) => e.decide(&self.self_id, &subject, &Ask::Route(a)).0,
         }
     }
+
+    /// The audience of a port published by binding it to our overlay address:
+    /// an owner-enrolled member of the same mesh (CONTRACT A8).
+    fn may_reach_published(&self, peer_key: Option<[u8; 32]>) -> bool {
+        let Some(dk) = peer_key else {
+            return false;
+        };
+        if self.self_id.is_empty() {
+            return false;
+        }
+        let subject = access_store::device_id(&dk);
+        Engine::new(&self.objects, &self.local, &self.world, self.now)
+            .may_reach_published(&self.self_id, &subject)
+    }
 }
 
 impl Gate {
@@ -179,7 +203,15 @@ impl Gate {
                 drops: HashMap::new(),
                 relayed_gen: None,
             }),
+            scan: Arc::new(sockets::snapshot),
+            overlay_flows: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Replace the bound-socket lookup (tests state what is bound). `Err`
+    /// fails closed, the same as a platform that cannot enumerate sockets.
+    pub fn set_scanner(&mut self, scan: Arc<dyn Fn() -> sockets::Snapshot + Send + Sync>) {
+        self.scan = scan;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -237,6 +269,49 @@ impl Gate {
         Self::invalidate(&mut st);
     }
 
+    /// A fresh answer for a new connection to one of our EXACT overlay
+    /// addresses: is a socket bound to that address, family, protocol and
+    /// port, and may this peer reach a port this device publishes? The flow is
+    /// remembered, so later packets of the same connection do not scan again
+    /// (the connection carries the decision). `Err` from the platform fails
+    /// closed: nothing is auto-published where the sockets cannot be read.
+    fn overlay_admits(&self, pid: &str, p: &packet::Packet, now: u64, peer_key: Option<[u8; 32]>) -> bool {
+        let Body::Ports { proto, sport, dport } = p.body else { return false };
+        {
+            let st = self.lock();
+            let exact = st.own.addrs.contains(&p.dst) && st.own.overlays.iter().any(|x| x.contains(p.dst));
+            if !exact || st.own.relayed.contains(&dport) {
+                return false;
+            }
+        }
+        let key = (pid.to_string(), p.dst, proto, dport, sport);
+        let idle = if proto == packet::TCP { filter::TCP_IDLE } else { filter::OTHER_IDLE };
+        {
+            let flows = self.overlay_flows.lock().unwrap_or_else(|e| e.into_inner());
+            if flows.get(&key).is_some_and(|t| now.saturating_sub(*t) <= idle) {
+                return true;
+            }
+        }
+        let audience = {
+            let mut st = self.lock();
+            let built = if st.view.is_none() { Some(View::build(&st)) } else { None };
+            if let Some(v) = built {
+                st.view = Some(v);
+            }
+            st.view.as_ref().expect("built above").may_reach_published(peer_key)
+        };
+        let bound = audience
+            && (self.scan)().is_ok_and(|l| l.iter().any(|b| b.addr == p.dst && b.proto == proto && b.port == dport));
+        if bound {
+            let mut flows = self.overlay_flows.lock().unwrap_or_else(|e| e.into_inner());
+            if flows.len() > 4096 {
+                flows.clear();
+            }
+            flows.insert(key, now);
+        }
+        bound
+    }
+
     /// Record a packet we are sending through `pid`.
     pub fn outbound(&self, pid: &str, pkt: &[u8]) {
         let Ok(p) = packet::parse(pkt) else { return };
@@ -247,6 +322,17 @@ impl Gate {
     /// May this packet from `pid` be written to the TUN?
     pub fn inbound(&self, pid: &str, pkt: &[u8]) -> bool {
         let now = self.secs();
+        // The fresh overlay-bind question is asked BEFORE the state lock (it
+        // reads the host's socket table) and only for a flow not yet admitted.
+        let parsed = packet::parse(pkt);
+        let peer_key = {
+            let st = self.lock();
+            st.peers.get(pid).and_then(|p| p.device_key)
+        };
+        let bound = match &parsed {
+            Ok(p) => self.overlay_admits(pid, p, now, peer_key),
+            Err(_) => false,
+        };
         let mut guard = self.lock();
         let st = &mut *guard;
         // The relayed ports change the question, never a cached answer: the
@@ -256,7 +342,7 @@ impl Gate {
             st.own.relayed = crate::access_gate::relayed_ports();
             st.relayed_gen = Some(gen);
         }
-        let verdict = match packet::parse(pkt) {
+        let verdict = match parsed {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
@@ -285,6 +371,7 @@ impl Gate {
                         &st.own,
                         now,
                         |port, localhost| ask(if localhost { Key::LoopbackPort(port) } else { Key::Port(port) }),
+                        |_, _, _| bound,
                         |a| ask(Key::Route(a)),
                     );
                     st.cache = cache.into_inner();
@@ -718,7 +805,7 @@ mod tests {
             )
             .unwrap();
 
-        let g = Gate::new(vec![a(ME4)]);
+        let mut g = Gate::new(vec![a(ME4)]);
         let local = LocalState { last_heard: 2000, ..Default::default() };
         let host = HostAccess {
             self_key: Some(me_dev),
@@ -741,6 +828,27 @@ mod tests {
         assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 22)));
         assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a("10.66.0.5"), 80)));
         assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a("192.168.1.255"), 80)));
+
+        // A service bound exactly to this device's overlay address publishes to
+        // the member with no grant at all (CONTRACT A8). The lookup is fresh per
+        // connection, and only an exact address counts.
+        let exact = Arc::new(|| Ok(vec![sockets::BoundSocket { addr: a(ME4), proto: packet::TCP, port: 8443 }]));
+        g.set_scanner(exact);
+        assert!(g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8443)), "an exact overlay bind publishes");
+        assert!(
+            !g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8446)),
+            "a key-joined peer is not the published audience"
+        );
+        assert!(
+            !g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8447)),
+            "an unbound port is still refused on an explicit-only device"
+        );
+        let wildcard = Arc::new(|| Ok(vec![sockets::BoundSocket { addr: a("0.0.0.0"), proto: packet::TCP, port: 8444 }]));
+        g.set_scanner(wildcard);
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8444)), "a wildcard bind publishes nothing");
+        let unavailable: Arc<dyn Fn() -> sockets::Snapshot + Send + Sync> = Arc::new(|| Err("no socket table".into()));
+        g.set_scanner(unavailable);
+        assert!(!g.inbound("mem", &build::tcp(a(PEER4), 40000, a(ME4), 8445)), "a platform that cannot say publishes nothing");
 
         // Key-joined peer reaches granted 8096, denied port 22 and routes.
         assert!(g.inbound("ci", &build::tcp(a("198.18.0.8"), 40000, a(ME4), 8096)));
