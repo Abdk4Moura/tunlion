@@ -58,6 +58,7 @@ pub(crate) fn resolve_device_in(
     input: &str,
     known: &BTreeSet<DeviceKey>,
     petname: impl Fn(&str) -> Option<DeviceKey>,
+    name_of: impl Fn(&DeviceKey) -> String,
     prefix_ok: bool,
 ) -> Result<DeviceKey> {
     let t = input.trim();
@@ -80,7 +81,11 @@ pub(crate) fn resolve_device_in(
         match hits.as_slice() {
             [one] => return Ok(**one),
             [] => {}
-            _ => bail_usage!("'{t}' matches {} device keys here; give more of the key", hits.len()),
+            many => bail_usage!(
+                "'{t}' matches {} devices here: {}; name one of them, or give more of its key",
+                many.len(),
+                many.iter().map(|k| format!("{} ({})", name_of(k), &device_id(k)[..16])).collect::<Vec<_>>().join(", ")
+            ),
         }
     }
     bail_usage!("no device '{t}' here: use a name you gave it, or its key (at least {MIN_PREFIX} hex characters)")
@@ -104,6 +109,7 @@ pub(crate) fn resolve_device_as(input: &str, store: &Store, at_prompt: bool) -> 
             }
             crate::owner_proof::resolve_expose_peer_device_key(n)
         },
+        label,
         at_prompt,
     )
 }
@@ -200,13 +206,14 @@ mod tests {
         let b = [0xac; 32];
         let known: BTreeSet<DeviceKey> = [a, b].into();
         let pet = |n: &str| (n == "laptop").then_some(b);
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, true).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet, true).unwrap(), b);
-        assert_eq!(resolve_device_in("abababab", &known, pet, true).unwrap(), a);
+        let nm = |k: &DeviceKey| if *k == b { "laptop".to_string() } else { device_id(k)[..12].to_string() };
+        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, nm, true).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, pet, nm, true).unwrap(), b);
+        assert_eq!(resolve_device_in("abababab", &known, pet, nm, true).unwrap(), a);
         // too short, unknown, or empty
-        assert!(resolve_device_in("abab", &known, pet, true).is_err());
-        assert!(resolve_device_in("ffffffff", &known, pet, true).is_err());
-        assert!(resolve_device_in("  ", &known, pet, true).is_err());
+        assert!(resolve_device_in("abab", &known, pet, nm, true).is_err());
+        assert!(resolve_device_in("ffffffff", &known, pet, nm, true).is_err());
+        assert!(resolve_device_in("  ", &known, pet, nm, true).is_err());
         // a prefix shared by two keys is refused, not guessed
         let c = {
             let mut c = a;
@@ -214,13 +221,15 @@ mod tests {
             c
         };
         let known2: BTreeSet<DeviceKey> = [a, c].into();
-        assert!(resolve_device_in("abababab", &known2, |_| None, true).is_err());
+        let e = resolve_device_in("abababab", &known2, |_| None, nm, true).unwrap_err().to_string();
+        // Refused, not guessed, and the candidates are listed by name.
+        assert!(e.contains("matches 2 devices") && e.contains(&device_id(&a)[..12]) && e.contains(&device_id(&c)[..12]), "{e}");
         // with nobody at the prompt a prefix is refused; the full key and a
         // local name still resolve
-        let e = resolve_device_in("abababab", &known, pet, false).unwrap_err().to_string();
+        let e = resolve_device_in("abababab", &known, pet, nm, false).unwrap_err().to_string();
         assert!(e.contains("full key"), "{e}");
-        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, false).unwrap(), a);
-        assert_eq!(resolve_device_in("laptop", &known, pet, false).unwrap(), b);
+        assert_eq!(resolve_device_in(&device_id(&a), &known, pet, nm, false).unwrap(), a);
+        assert_eq!(resolve_device_in("laptop", &known, pet, nm, false).unwrap(), b);
     }
 
     #[test]

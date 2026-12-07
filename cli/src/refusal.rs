@@ -129,9 +129,13 @@ pub(crate) fn owner_grant_shell_text(peer: &str, f: &PeerFacts) -> String {
     }
 }
 
-/// [`owner_grant_shell_text`] for `peer` as this device knows it.
-pub(crate) fn owner_grant_shell(peer: &str) -> String {
-    owner_grant_shell_text(peer, &peer_facts(peer))
+/// `text` with only its command coloured: from `tunlion ` to the two spaces
+/// that start an aside, or to the end. The rest of a sentence is not a
+/// command and is not painted as one.
+pub(crate) fn paint_command(text: &str) -> String {
+    let Some(a) = text.find("tunlion ") else { return text.to_string() };
+    let end = text[a..].find("  (").map_or(text.len(), |e| a + e);
+    format!("{}{}{}", &text[..a], crate::ui::paint(crate::ui::Tone::Brand, &text[a..end]), &text[end..])
 }
 
 /// The grant `peer`'s owner runs ON `peer` to let this device open a shell
@@ -273,7 +277,7 @@ pub(crate) fn remedy_for(
         // shell` there), or with owner proof for a member of the mesh.
         Code::ShellOff | Code::NotGranted if facts.in_mesh => (
             format!(
-                "this device holds no shell grant on '{peer}'. Its owner can grant one, {}",
+                "this device holds no shell grant on '{peer}'. Its owner can grant one: {}",
                 owner_grant_shell_text(peer, facts)
             ),
             None,
@@ -291,7 +295,7 @@ pub(crate) fn remedy_for(
         ),
         Code::TunnelOff if facts.in_mesh => (
             format!(
-                "this device holds no grant to open that port on '{peer}'. Its owner can grant it what '{peer}' publishes, {}",
+                "this device holds no grant to open that port on '{peer}'. Its owner can grant it what '{peer}' publishes: {}",
                 owner_grant_connect_on(peer)
             ),
             None,

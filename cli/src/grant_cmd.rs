@@ -214,14 +214,14 @@ pub(crate) fn attach_intro(
     if !device_layer {
         // Named by its key name there: the name this device gave it means
         // nothing on the device that paired it, and its store knows the key.
-        // `enrol` takes only a full key: it is named in words, never printed
-        // as a command with a key to copy.
+        // `enrol` here takes the name this device gave it.
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first (`tunlion enrol` takes its full key, shown above)",
+                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first (`tunlion enrol {}`)",
                 filament_peerloop::petname::key_name(&subject),
                 grant_verb_word(&grant.verb),
+                crate::refusal::word(&label(&subject)),
             ),
         ));
     }
@@ -229,7 +229,8 @@ pub(crate) fn attach_intro(
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it (`tunlion enrol` takes its full key, shown above)"
+                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it (`tunlion enrol {}`)",
+                crate::refusal::word(&label(&subject))
             ),
         ));
     };
@@ -581,9 +582,17 @@ mod tests {
         let text = crate::refusal::owner_grant_shell_text(&runner_name, &facts);
         let printed = &text[text.find("tunlion grant ").expect("a grant command")..];
         let printed = printed.split("  (").next().unwrap();
-        // The subject is this device's own name, which resolves to THIS
-        // process's key, not to the test's `me`: the test puts `me` there.
+        // The printed subject is this device's own name. Resolved as printed,
+        // it is THIS process's device key; the store above was built for the
+        // test's `me`, so the engine half of the check stands `me` in for it.
         let mut argv: Vec<String> = printed.split_whitespace().map(str::to_string).collect();
+        if let Ok(mine) = crate::overlay::overlay_pubkey_bytes() {
+            assert_eq!(
+                parse_grantee(&argv[2], ps.store()).expect("the printed subject resolves"),
+                Grantee::Device(mine),
+                "the printed subject names this device"
+            );
+        }
         argv[2] = device_id(&me);
         let Some(crate::Cmd::Grant { from, verb, on, until, .. }) =
             <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the group remedy parses").cmd
@@ -608,6 +617,26 @@ mod tests {
         assert!(!shell_on(&ps, &member), "and on no device outside the group");
         // The words, after the engine has had its say.
         assert_eq!(target, Target::Group("ci".into()));
+        // The enrol a refusal prints for a device outside the mesh names it
+        // the way `enrol` takes it here, and it resolves to that device.
+        let mut g = Grant {
+            intro: None,
+            from: Grantee::Device(paired),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(member),
+            until: None,
+        };
+        let e = attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap_err().to_string();
+        let enrol = &e[e.find("tunlion enrol ").expect("names the enrol")..];
+        let enrol = enrol.split('`').next().unwrap();
+        let argv: Vec<&str> = enrol.split_whitespace().collect();
+        let Some(crate::Cmd::Enrol { device, .. }) =
+            <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the enrol parses").cmd
+        else {
+            panic!("not an enrol: {enrol}")
+        };
+        assert!(device.len() < 64, "named, not a full key: {enrol}");
+        assert_eq!(crate::access_target::resolve_device_as(&device, ps.store(), true).unwrap(), paired, "{enrol}");
         assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
