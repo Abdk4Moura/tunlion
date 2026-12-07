@@ -225,10 +225,14 @@ print("yes" if any(d.get("name") == sys.argv[1] and d.get("caps") for d in devs)
       bad "lifetime became ${life}s; a short-lived guest just became a member"
     fi
   else
-    if [ "${after:-0}" -eq "${before:-0}" ] 2>/dev/null; then
-      ok "revoked device was refused; it will expire, which is how removal works"
-    else
+    if [ "${after:-0}" -ne "${before:-0}" ] 2>/dev/null; then
       bad "a REVOKED device renewed anyway; nothing can evict a device"
+    elif ! grep -q "cert renewal refused" "$W/o.log" 2>/dev/null; then
+      # The expiry alone is not evidence: a peer that died would also show an
+      # unchanged expiry. The owner's own refusal line is the proof.
+      bad "expiry did not move, but the owner never logged a refusal: the peer may be dead, not refused"
+    else
+      ok "revoked device was refused; it will expire, which is how removal works"
     fi
   fi
   echo "  owner-side decisions:"

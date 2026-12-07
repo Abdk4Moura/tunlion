@@ -182,7 +182,8 @@ systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT
 
 1. Read the live label prefix. `python3 /root/warm-pool/app/scripts/warm-pool/pool.py status` lists labels as `ci-worker-<host>-<n>`; `<host>` is the value to set. If the pool is empty, use the owner device name the leases join as.
 2. Put it in the environment file, appending only when absent:
-   `grep -q '^WARM_POOL_HOST_NAME=' /root/warm-pool/pool.env || echo 'WARM_POOL_HOST_NAME=<host>' >> /root/warm-pool/pool.env`
+   `grep -Eq '^WARM_POOL_HOST_NAME=.+' /root/warm-pool/pool.env || echo 'WARM_POOL_HOST_NAME=<host>' >> /root/warm-pool/pool.env`
+   (a bare or empty assignment does not count: `run` refuses an empty value, so test for a non-empty one)
 3. Install the new manager code: `scripts/warm-pool/install.sh`
 4. Restart the manager: `systemctl restart tunlion-warm-pool`
 5. Verify: `systemctl is-active tunlion-warm-pool` says `active`, and
