@@ -734,12 +734,22 @@ impl<'a> Engine<'a> {
             let mut until = rec_end;
             if *ephemeral {
                 // ends on `tunlion down`, or after 30 minutes unheard by any
-                // owner-enrolled member, which signs the departure
+                // owner-enrolled member, which signs the departure. A departure
+                // this device has contradicted by hearing the member afterwards
+                // does not count: a member that slept while others kept hearing
+                // the device must not end its membership.
                 if let Some(left) = self
                     .objs
                     .iter()
                     .filter_map(|x| match x {
-                        Object::Left { device, at, signer } if device == d && *at >= mine && self.owner_enrolled(signer) => Some(*at),
+                        Object::Left { device, at, signer }
+                            if device == d
+                                && *at >= mine
+                                && self.owner_enrolled(signer)
+                                && self.local(d).last_heard <= *at =>
+                        {
+                            Some(*at)
+                        }
                         _ => None,
                     })
                     .min()

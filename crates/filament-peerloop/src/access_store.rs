@@ -140,6 +140,12 @@ pub struct LocalState {
     pub root: Option<String>,
     /// Last UTC seconds this device heard from an owner-enrolled mesh member.
     pub last_heard: u64,
+    /// When this device last heard from each peer, by device ID. A departure
+    /// record only ends a member this device has not heard since (see
+    /// `Engine::key_join`); cross-member liveness needs a gossiped object and
+    /// is not represented here.
+    #[serde(default)]
+    pub seen: BTreeMap<String, u64>,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
     /// Admin rights opened this owner device to shell.
@@ -339,6 +345,13 @@ pub fn bridge_store(
                 left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
             },
         );
+    }
+    // What this device has heard from each peer: a departure record it has
+    // since contradicted must not end that peer's membership.
+    for (id, at) in &local_state.seen {
+        local
+            .entry(id.clone())
+            .or_insert_with(|| Local { last_heard: (*at).min(i64::MAX as u64) as i64, ..Local::default() });
     }
 
     let mut world = World {
@@ -3051,6 +3064,11 @@ impl PersistentAccessStore {
                 local_dirty = true;
             }
             if let Some(pk) = peer_key {
+                let id = device_id(pk);
+                if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
+                    self.local_state.seen.insert(id, now);
+                    local_dirty = true;
+                }
                 let (res, audit_dirty) =
                     self.audit_and_update_local_unlocked(pk, step.peer_reported_head, now);
                 audit = Some(res);
@@ -3106,6 +3124,11 @@ impl PersistentAccessStore {
             let mut local_dirty = false;
             if now > self.local_state.last_heard {
                 self.local_state.last_heard = now;
+                local_dirty = true;
+            }
+            let id = device_id(peer_key);
+            if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
+                self.local_state.seen.insert(id, now);
                 local_dirty = true;
             }
             let (res, audit_dirty) =
