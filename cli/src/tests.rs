@@ -2414,6 +2414,12 @@ pub(crate) fn hint_problems(text: &str) -> Vec<String> {
                 bad.push(format!("`tunlion {hint}` needs {} typed in", fill.join(", ")));
                 continue;
             }
+            // Pasted as printed, a period or comma glued to the last word
+            // becomes part of the argument (`--on laptop.`).
+            if hint.trim_end().ends_with(['.', ',', ';', ':']) {
+                bad.push(format!("`tunlion {hint}` ends in punctuation that would be pasted with it"));
+                continue;
+            }
             let argv: Vec<&str> = std::iter::once("tunlion").chain(hint.split_whitespace()).collect();
             if argv.len() > 2 {
                 if let Err(e) = Cli::try_parse_from(&argv) {
@@ -2543,7 +2549,7 @@ fn printed_hints_parse_as_typed() {
         PeerFacts { in_mesh: true, key_groups: Some(vec!["ci".into(), "lab".into()]) },
     ];
     let mut rendered = vec![
-        crate::refusal::owner_grant_shell("ci-runner"),
+        crate::refusal::shell_remedy_command("ci-runner"),
         crate::refusal::owner_grant_shell_here("laptop"),
         crate::grant_cmd::never_off_elsewhere("pop-os", &[0xab; 32], "shell"),
         crate::refusal::owner_grant_connect_on("ci-runner"),
