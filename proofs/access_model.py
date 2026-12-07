@@ -2428,6 +2428,299 @@ def req_violation(prev, label, rid, ans, st):
     return None
 
 
+# --- requests: routing and the request's life (REQ-*) -------------------------------------
+# Who owns each device, and each person's primary device. device_e is a
+# second person's server; guest holds temporary access to device_c (it ends
+# at TEMP_END) and owns no device here. An answer's signer is the target device itself (its local
+# person accepted on it) or a person's credential.
+REQ_PERSON = {"device_a": "person_a", "device_b": "person_a", "device_c": "person_a", "device_d": "person_a",
+              "device_e": "person_b", "device_f": "person_b", "device_g": "person_c", "guest": "guest"}
+REQ_PRIMARY = {"person_a": "device_a", "person_b": "device_e", "person_c": "device_g"}
+REQ_TARGETS = ("device_a", "device_b", "device_c", "device_d", "device_e", "device_f", "device_g")
+REQ_CREDS = (("person_a", "primary"), ("person_a", "passkey"), ("person_b", "primary"), ("person_b", "passkey"))
+TEMP_END = 2
+# The card's lengths (desktop/common/src/length.rs): the usual four, and the
+# asked length first when it is a plain length not among them; no end only
+# with the second press (desktop/common/src/answer.rs).
+REQ_USUAL = ("1h", "today", "7d", "30d")
+REQ_HOURS = {"1h": 1, "3d": 72, "7d": 168, "30d": 720}
+
+
+def req_lengths(wants):
+    return ((wants,) if wants in REQ_HOURS and wants not in REQ_USUAL else ()) + REQ_USUAL
+
+
+def req_until(length, now):
+    if length == "never":
+        return FOREVER
+    return (now // 24 + 1) * 24 if length == "today" else now + REQ_HOURS[length]
+
+
+def at_hand(cred, device):
+    """A credential that can sign now: a passkey, or a person's primary-device
+    key on that primary. The phrase is never at hand: it is typed only after
+    an explicit prompt."""
+    person, kind = cred
+    return kind == "passkey" or (kind == "primary" and REQ_PRIMARY.get(person) == device)
+
+
+def route(asker_creds_at_hand, asker_device, target, target_owner, target_headless, lockdown, verb, mutant=None):
+    """Where a refused ask goes: ("one_touch", asker_device), ("target_person",
+    target), ("primary", the target owner's primary) or ("refused", "lockdown").
+    Pure; it authorizes nothing. Lockdown is the target's, checked first: it
+    refuses everything but files, with no card. A target with no live
+    registered acceptance UI is headless, and unknown liveness (None) counts
+    as headless."""
+    if lockdown and verb != "files" and mutant != "lock-routes-card":
+        return ("refused", "lockdown")
+    if any(at_hand(c, asker_device) and (c[0] == target_owner or mutant == "one-touch-any-target")
+           for c in asker_creds_at_hand):
+        return ("one_touch", asker_device)
+    if target_headless is not False and not (mutant == "unknown-is-live" and target_headless is None):
+        return ("primary", REQ_PRIMARY.get(REQ_PERSON[asker_device] if mutant == "primary-of-asker" else target_owner))
+    return ("target_person", target)
+
+
+def sign_route(creds, asker_device, target, target_owner, headless, lockdown, verb, fails, mutant=None):
+    """The one touch: sign with the primary key, else a passkey. A credential
+    whose signing fails or is cancelled (in `fails`) is dropped and the ask is
+    routed again. ("granted", cred) or the route it ends on."""
+    creds = set(creds)
+    while True:
+        r = route(creds, asker_device, target, target_owner, headless, lockdown, verb, mutant)
+        if r[0] != "one_touch":
+            return r
+        c = min((c for c in creds if at_hand(c, asker_device)
+                 and (c[0] == target_owner or mutant == "one-touch-any-target")),
+                key=lambda c: (c[1] != "primary", c))
+        if c not in fails or mutant == "sign-fail-grants":
+            return ("granted", c)
+        creds.discard(c)
+
+
+def route_violation(creds, asker, target, headless, lock, verb, mutant):
+    owner = REQ_PERSON[target]
+    got = route(creds, asker, target, owner, headless, lock, verb, mutant)
+    if lock and verb != "files":
+        if got != ("refused", "lockdown"):
+            return f"REQ-LOCK violated: {verb} on locked-down {target} routed to {got}"
+        return None
+    if got[0] == "refused":
+        return f"REQ-LOCK violated: {verb} on {target} refused ({'files under lockdown' if lock else 'no lockdown'})"
+    can = [c for c in creds if c[0] == owner and at_hand(c, asker)]
+    if got[0] == "one_touch":
+        if not can:
+            return f"REQ-OWNER violated: one touch from {asker} on {target}, {owner}'s, with {sorted(creds)} at hand"
+        for k in range(len(can) + 1):
+            for fails in itertools.combinations(can, k):
+                out = sign_route(creds, asker, target, owner, headless, lock, verb, set(fails), mutant)
+                if k == len(can):
+                    rest = route(set(creds) - set(can), asker, target, owner, headless, lock, verb)
+                    if out != rest:
+                        return f"REQ-ROUTE violated: every signing failed or was cancelled, and {out} instead of {rest}"
+                elif out[0] != "granted" or out[1] in fails:
+                    return f"REQ-ROUTE violated: {out} though {sorted(set(can) - set(fails))} signs"
+        return None
+    if can:
+        return f"REQ-ROUTE violated: {asker} holds {can} for {target}, yet {got}"
+    want = ("target_person", target) if headless is False else ("primary", REQ_PRIMARY[owner])
+    if got != want:
+        if headless is not False and got[0] == "primary":
+            return f"REQ-TARGET-OWNER violated: {target} belongs to {owner}, but its request goes to {got} not {want}"
+        return f"REQ-ROUTE violated: from {asker}, {target} ({owner}'s, headless {headless}) goes to {got}, not {want}"
+    return None
+
+
+# The life of one asker's requests to one target: asks (each supersedes the
+# one before), the asker's withdraw (Esc), the target's own lockdown switch
+# (local only), and every answer the target, its owner or another person
+# could send to any request, at any time. The card shows the request's
+# verbs and a length from req_lengths(wants). For a temporary guest the card
+# also shows the effective end, capped by its access end. An answer is the
+# card as signed: (rid, signer, verbs or None for decline, length, second press).
+# State: (now, requests as (verbs, wants), lockdown, grants as (rid, verbs,
+# until), withdrawn, answered); ends past the clock are kept as LIFE_CLOCK + 1.
+REQ_SETUPS = (("device_e", "device_c", False), ("device_e", "device_d", True),
+              ("device_b", "device_f", None), ("guest", "device_c", False))
+REQ_ASKS = ((frozenset({"shell"}), "1h"), (frozenset({"files", "shell"}), "3d"))
+REQ_ANSWER_VERBS = (None, frozenset({"files"}), frozenset({"shell"}), frozenset({"files", "shell"}),
+                    frozenset({"files", "folders", "shell"}))
+REQ_ANSWER_LENGTHS = (("1h", False), ("today", False), ("3d", False), ("7d", False), ("30d", False),
+                      ("never", False), ("never", True))
+LIFE_CLOCK = 3
+
+
+def req_answer(setup, st, ans, mutant=None):
+    """The answer rule: the state after `ans` arrives."""
+    asker, target, _ = setup
+    now, reqs, lock, grants, withdrawn, answered = st
+    rid, signer, verbs, length, second = ans
+    asked, wants = reqs[rid - 1]
+    if rid in withdrawn and mutant != "withdraw-ignored":
+        return st
+    if rid != len(reqs) and mutant != "answer-superseded":
+        return st
+    if rid in answered and mutant != "answer-replay":
+        return st
+    if signer not in (target, REQ_PERSON[target]) and mutant != "owner-any-device":
+        return st
+    if asker == "guest" and now >= TEMP_END and mutant != "temp-after-end":
+        return st
+    if verbs is None:
+        return (now, reqs, lock, grants, withdrawn, answered | {rid})
+    if not verbs <= asked and mutant != "card-widen":
+        return st
+    if length not in req_lengths(wants) and not (length == "never" and (second or mutant == "no-end-one-press")):
+        return st
+    until = req_until(wants if mutant == "sign-wants-not-pick" else length, now)
+    if asker == "guest" and mutant != "temp-outlives":
+        until = min(until, TEMP_END)
+    return (now, reqs, lock, grants | {(rid, verbs, until)}, withdrawn, answered | {rid})
+
+
+def req_allows(st, verb, mutant=None):
+    now, _, lock, grants, _, _ = st
+    if lock and verb != "files" and mutant != "lock-answer-overrides":
+        return False
+    return any(verb in v and u > now for _, v, u in grants)
+
+
+def life_violation(setup, prev, ev, st, mutant):
+    asker, target, _ = setup
+    now, reqs, lock, grants, withdrawn, answered = st
+    for verb in VERBS:
+        if lock and verb != "files" and req_allows(st, verb, mutant):
+            return f"REQ-LOCK violated: locked-down {target} lets {asker} {verb} on an answer"
+    if lock and req_allows(st, "files", mutant) != any("files" in v and u > now for _, v, u in grants):
+        return "REQ-LOCK violated: lockdown changed files"
+    if ev[0] == "ask":
+        new = reqs[len(prev[1]):]
+        if prev[2] and any(v != "files" for r in new for v in r[0]):
+            return f"REQ-LOCK violated: a card for {sorted(new[0][0])} on locked-down {target}"
+        if prev[2] and "files" in ev[1] and not new:
+            return f"REQ-LOCK violated: a files ask on locked-down {target} made no card"
+        return None
+    if ev[0] != "answer":
+        return None
+    rid, signer, verbs, length, second = ev[1]
+    p_now, p_reqs, _, p_grants, p_withdrawn, p_answered = prev
+    asked, wants = p_reqs[rid - 1]
+    new = grants - p_grants
+    counted = bool(new) or answered != p_answered
+    who = signer in (target, REQ_PERSON[target])
+    temp_live = asker != "guest" or p_now < TEMP_END
+    shown = verbs is None or (verbs <= asked and (length in req_lengths(wants) or (length == "never" and second)))
+    if counted:
+        if rid in p_withdrawn:
+            return f"REQ-WITHDRAW violated: an answer counted for withdrawn request {rid}"
+        if rid != len(p_reqs):
+            return f"REQ-STALE violated: an answer counted for request {rid}, superseded by {len(p_reqs)}"
+        if rid in p_answered:
+            return f"REQ-ONCE violated: request {rid} counted a second answer"
+        if not who:
+            return f"REQ-OWNER violated: {signer}'s answer counted on {target}, which is {REQ_PERSON[target]}'s"
+        if not temp_live:
+            return "REQ-TEMP violated: an answer counted after the temporary access ended"
+        for (_, v, u) in new:
+            if asker == "guest" and u > TEMP_END:
+                return f"REQ-TEMP violated: a grant to the temporary guest ends at {u}, after its access ({TEMP_END})"
+            end = req_until(length, p_now)
+            if not shown or (v, u) != (verbs, min(end, TEMP_END) if asker == "guest" else end):
+                return (f"REQ-CARD violated: the card showed {sorted(asked)} for {wants}; "
+                        f"{sorted(verbs)} for {length} was signed; {sorted(v)} until {u} counted")
+        if len(new) > 1 or (verbs is None) != (not new):
+            return "REQ-CARD violated: an answer counted other than as signed"
+    elif rid not in p_withdrawn and rid == len(p_reqs) and rid not in p_answered and who and temp_live and shown:
+        if signer == REQ_PERSON[target] != REQ_PERSON[asker]:
+            return f"REQ-OWNER violated: {signer}'s answer for its own {target} did not count"
+        return f"REQ-CARD violated: {signer}'s answer equal to the card did not count"
+    return None
+
+
+def life_check(setup, mutant=None):
+    asker, target, headless = setup
+    other = "person_b" if REQ_PERSON[target] == "person_a" else "person_a"
+    start = (0, (), False, frozenset(), frozenset(), frozenset())
+    seen, stack = {start}, [start]
+    while stack:
+        st = stack.pop()
+        now, reqs, lock, grants, withdrawn, answered = st
+        succ = [(("lock",), (now, reqs, not lock, grants, withdrawn, answered))]
+        if now < LIFE_CLOCK:
+            succ.append((("tick",), (now + 1, reqs, lock, grants, withdrawn, answered)))
+        if len(reqs) < len(REQ_ASKS):
+            for verbs, wants in REQ_ASKS:
+                kept = frozenset(v for v in verbs if route((), asker, target, REQ_PERSON[target], headless, lock, v,
+                                                           mutant)[0] != "refused")
+                new = reqs + ((kept, wants),) if kept else reqs
+                succ.append((("ask", verbs), (now, new, lock, grants, withdrawn, answered)))
+        for rid in range(1, len(reqs) + 1):
+            succ.append((("withdraw", rid), (now, reqs, lock, grants, withdrawn | {rid}, answered)))
+            for signer in (target, REQ_PERSON[target], other):
+                for verbs in REQ_ANSWER_VERBS:
+                    for length, second in (REQ_ANSWER_LENGTHS if verbs else (("-", False),)):
+                        ans = (rid, signer, verbs, length, second)
+                        succ.append((("answer", ans), req_answer(setup, st, ans, mutant)))
+        for ev, n in succ:
+            err = life_violation(setup, st, ev, n, mutant)
+            if err:
+                return len(seen), err
+            n = n[:3] + (frozenset((r, v, min(u, LIFE_CLOCK + 1)) for r, v, u in n[3]),) + n[4:]
+            if n not in seen:
+                seen.add(n)
+                stack.append(n)
+    return len(seen), None
+
+
+def route_cases():
+    for k in range(len(REQ_CREDS) + 1):
+        for creds in itertools.combinations(REQ_CREDS, k):
+            for asker in REQ_PERSON:
+                for target in REQ_TARGETS:
+                    if target == asker:
+                        continue
+                    for headless in (False, True, None):
+                        for lock in (False, True):
+                            for verb in VERBS:
+                                yield frozenset(creds), asker, target, headless, lock, verb
+
+
+def request_route_check(mutant=None):
+    """REQ-*: routing over every input, then each setup's request life,
+    exhaustively."""
+    n = 0
+    if mutant is None or mutant in REQ_ROUTING_MUTANTS:
+        for case in route_cases():
+            n += 1
+            err = route_violation(*case, mutant)
+            if err:
+                return n, err
+    if mutant is None or mutant not in REQ_ROUTING_MUTANTS:
+        for setup in REQ_SETUPS:
+            k, err = life_check(setup, mutant)
+            n += k
+            if err:
+                return n, err
+    return n, None
+
+
+REQ_ROUTE_CREDS = (frozenset(), frozenset({("person_a", "passkey")}), frozenset({("person_a", "primary")}),
+                   frozenset({("person_b", "passkey")}), frozenset({("person_b", "primary")}))
+
+
+def request_route_text():
+    """A standalone routing table for the future Rust implementation's replay."""
+    rows = []
+    for creds, asker, target, headless, lock, verb in route_cases():
+        if creds not in REQ_ROUTE_CREDS:
+            continue
+        got = route(creds, asker, target, REQ_PERSON[target], headless, lock, verb)
+        rows.append({"at_hand": sorted(list(c) for c in creds), "asker": asker, "target": target,
+                     "target_owner": REQ_PERSON[target], "headless": headless, "lockdown": lock, "verb": verb,
+                     "route": list(got)})
+    return json.dumps(rows, indent=2, sort_keys=True) + "\n"
+
+
 # --- history: a per-device hash chain -------------------------------------------------
 # Device T appends entries; peers hold the latest head (length, hash) they saw.
 # A thief with shell on T rewrites or truncates T's history. Any peer whose
@@ -2913,6 +3206,27 @@ REQUEST_MUTANTS = [
     ("stranger-asks", "an un-introduced party can ask"),
     ("ask-already-allowed", "a request for something already allowed"),
 ]
+REQ_ROUTING_MUTANTS = {
+    "lock-routes-card", "one-touch-any-target", "primary-of-asker",
+    "unknown-is-live", "sign-fail-grants",
+}
+REQ_LIFE_MUTANTS = [
+    ("lock-routes-card", "REQ-LOCK", "lockdown routes a forbidden request to a card"),
+    ("lock-answer-overrides", "REQ-LOCK", "an answer overrides lockdown"),
+    ("one-touch-any-target", "REQ-OWNER", "a credential approves another owner's device"),
+    ("owner-any-device", "REQ-OWNER", "another person's answer is accepted"),
+    ("primary-of-asker", "REQ-TARGET-OWNER", "a headless request goes to the asker's primary"),
+    ("unknown-is-live", "REQ-ROUTE", "unknown liveness is treated as a live acceptance UI"),
+    ("sign-fail-grants", "REQ-ROUTE", "a failed signature grants access"),
+    ("withdraw-ignored", "REQ-WITHDRAW", "a withdrawn request can be answered"),
+    ("answer-replay", "REQ-ONCE", "an answer can be counted twice"),
+    ("answer-superseded", "REQ-STALE", "a superseded request can be answered"),
+    ("card-widen", "REQ-CARD", "an answer widens the shown verbs"),
+    ("sign-wants-not-pick", "REQ-CARD", "the signed length differs from the selection"),
+    ("no-end-one-press", "REQ-CARD", "no end is accepted without confirmation"),
+    ("temp-after-end", "REQ-TEMP", "an expired temporary guest can be answered"),
+    ("temp-outlives", "REQ-TEMP", "a temporary guest's grant outlives its access"),
+]
 FILTER_MUTANTS = [
     ("filter-icmp-any", "any ICMP error passes, not only those embedding our flows"),
     ("filter-no-src", "the inner source is not checked"),
@@ -2925,6 +3239,7 @@ BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "access_vectors.json")
+REQUEST_ROUTE_VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "request_route_vectors.json")
 
 
 def fixture_rows():
@@ -3304,6 +3619,9 @@ def main(argv):
         assert e is None, e
         sys.stdout.write(history_vectors_text())
         return 0
+    if "--request-route-vectors" in argv:
+        sys.stdout.write(request_route_text())
+        return 0
     print(f"Access model (reference engine; invariants; adversarial and exhaustive checks; {tier})", file=out)
     err = run_scenarios(n=n)
     if err:
@@ -3317,7 +3635,7 @@ def main(argv):
     checks = [("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
-              ("requests", request_check), ("history", lambda: (0, history_check())),
+              ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check)]
     for name, fn in checks:
         n_cases, e = fn()
@@ -3345,6 +3663,11 @@ def main(argv):
         print("  vectors: proofs/history_vectors.json is stale; regenerate with --history-vectors")
         return 1
     print("  vectors: proofs/history_vectors.json matches the model")
+    rtext = open(REQUEST_ROUTE_VECTORS, encoding="utf-8").read() if os.path.exists(REQUEST_ROUTE_VECTORS) else ""
+    if rtext != request_route_text():
+        print("  vectors: proofs/request_route_vectors.json is stale or missing; regenerate with --request-route-vectors")
+        return 1
+    print("  vectors: proofs/request_route_vectors.json matches the model")
     ok = True
     if "--self-test" in argv:
         print("Mutation controls: each mutant MUST fail.")
@@ -3383,6 +3706,8 @@ def main(argv):
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))
         for m, what in REQUEST_MUTANTS:
             ok &= report(m, "REQUEST", what, request_check(m)[1])
+        for m, expect, what in REQ_LIFE_MUTANTS:
+            ok &= report(m, expect, what, request_route_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
         for m, what in ITEMNAME_MUTANTS:
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])
