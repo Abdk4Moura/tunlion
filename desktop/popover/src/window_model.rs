@@ -1242,7 +1242,7 @@ mod tests {
         for os in ["windows", "linux", "macos"] {
             assert!(terminal_commands(os, r"C:\tl\tunlion.exe", "--request", None, None).is_empty(), "{os}: a leading - reaches tl as an option");
         }
-        assert_eq!(terminal_commands("windows", "tl", "dvps", Some("wt"), None)[0].0, "wt", "a plain name may use Windows Terminal");
+        assert_eq!(terminal_commands("windows", r"C:\tl\tunlion.exe", "dvps", Some("wt"), None)[0].0, "wt", "a plain name may use Windows Terminal");
         assert!(shell_name_ok("dvps.lion") && shell_name_ok("media-pc") && shell_name_ok("old_laptop"));
         let lin = terminal_commands("linux", "/usr/bin/tunlion", "dvps.lion", None, Some("kitty"));
         assert_eq!(lin[0], ("kitty".to_string(), ["-e", "sh", "-c", "/usr/bin/tunlion shell dvps.lion"].map(String::from).to_vec()));
