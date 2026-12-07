@@ -132,7 +132,9 @@ pub enum Object {
     /// A declaration of a credential (KEYDECL): by the phrase, by the key
     /// itself, or by another key; see the engine for which decides.
     CredAdd { cred: Id, rank: u8, held_on: Option<Id>, signer: Signer },
-    CredRm { cred: Id, signer: Signer },
+    /// Removes `cred`. `keep`: keys `cred` added that keep counting; nothing
+    /// else `cred` declared counts (see the engine for which removals count).
+    CredRm { cred: Id, keep: BTreeSet<Id>, signer: Signer },
     Mesh { until: Time, signer: Signer },
     Enrol { device: Id, until: Time, signer: Signer },
     Remove { device: Id, signer: Signer },

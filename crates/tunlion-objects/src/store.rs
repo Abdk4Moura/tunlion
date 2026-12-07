@@ -242,7 +242,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
     };
     match o {
         Object::Genesis { cred } | Object::CredAdd { cred } => vec![Ref::Credential(cred.key.clone())],
-        Object::CredRm { key } => vec![Ref::Credential(key.clone())],
+        Object::CredRm { key, keep } => std::iter::once(key).chain(keep).map(|k| Ref::Credential(k.clone())).collect(),
         Object::Enrol { device, .. }
         | Object::Remove { device }
         | Object::Freeze { device }

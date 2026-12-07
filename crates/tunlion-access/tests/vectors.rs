@@ -208,7 +208,12 @@ fn object(v: &Value) -> Option<Object> {
             held_on: if a.len() == 5 { a[3].as_str().map(String::from) } else { cast_holder(&a[1]) },
             signer: signer(last),
         },
-        "cred_rm" => Object::CredRm { cred: st(&a[1]), signer: signer(last) },
+        // ("cred_rm", c, keep, s) names the keys the removal keeps
+        "cred_rm" => Object::CredRm {
+            cred: st(&a[1]),
+            keep: if a.len() == 4 { a[2].as_array().unwrap().iter().map(st).collect() } else { BTreeSet::new() },
+            signer: signer(last),
+        },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "remove" => Object::Remove { device: st(&a[1]), signer: signer(last) },
@@ -343,7 +348,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 534, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 566, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");

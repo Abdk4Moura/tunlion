@@ -99,6 +99,8 @@ pub struct Engine<'a> {
     r1_all: BTreeSet<Id>,
     /// Every admitted declaration of a credential (KEYDECL).
     decls: Vec<Decl>,
+    /// REMOVED: for each removed key, the keep sets of its valid removals.
+    removals: BTreeMap<Id, Vec<BTreeSet<Id>>>,
     /// Devices holding an owner key, by live deciding declarations.
     owner_devs: BTreeSet<Id>,
     /// The live keys with nothing cut (holders, as declared), and against
@@ -106,7 +108,7 @@ pub struct Engine<'a> {
     live_empty: BTreeSet<Id>,
     live_full: BTreeSet<Id>,
     /// The keys whose declarations stand: the live ones and the removed ones
-    /// that would be live (a removal retires the removed key alone).
+    /// that would be live (they anchor only what their removals keep).
     anchor_full: BTreeSet<Id>,
     /// Rank-2 and rank-1 credentials live against the cuts of higher ranks.
     s2: BTreeSet<Id>,
@@ -175,6 +177,7 @@ impl<'a> Engine<'a> {
             r2_all: BTreeSet::new(),
             r1_all: BTreeSet::new(),
             decls: Vec::new(),
+            removals: BTreeMap::new(),
             owner_devs: BTreeSet::new(),
             live_empty: BTreeSet::new(),
             live_full: BTreeSet::new(),
@@ -276,6 +279,41 @@ impl<'a> Engine<'a> {
             };
         }
         self.decls = admitted;
+        // Until the live rank-2 keys are known, only the phrase's removals
+        // (of any key) and a rank-2 key's removals of keys that never ranked
+        // 2 restrict what removed keys declared; a key of rank 1 only
+        // declares nothing that decides a rank-2 key.
+        self.removals = self.valid_removals(&self.r2_all);
+    }
+
+    /// REMOVED: for each removed key, the keep sets of its valid removals. A
+    /// removal is valid when its signer may remove that key: the phrase any
+    /// key; a live rank-2 key (in `s2`) a rank-1 key outside `s2`; never the
+    /// key itself. A removal by a passkey the phrase cut is not valid
+    /// (RECOVER).
+    fn valid_removals(&self, s2: &BTreeSet<Id>) -> BTreeMap<Id, Vec<BTreeSet<Id>>> {
+        let mut out: BTreeMap<Id, Vec<BTreeSet<Id>>> = BTreeMap::new();
+        for o in &self.objs {
+            let Object::CredRm { cred: c, keep, signer } = o else { continue };
+            let Some(sg) = cred(signer) else { continue };
+            let valid = sg != c
+                && (self.r3.contains(sg) || (self.r1_all.contains(c) && !s2.contains(c) && s2.contains(sg)));
+            if valid {
+                out.entry(c.clone()).or_default().push(keep.clone());
+            }
+        }
+        out
+    }
+
+    /// REMOVED: declaration `d` counts unless its signer was removed; then
+    /// only when every valid removal of the signer keeps the declared key, so
+    /// a second removal cannot add to what the first kept.
+    fn removal_keeps(&self, d: &Decl) -> bool {
+        let Some(sg) = &d.signer else { return true };
+        if *sg == d.key {
+            return true;
+        }
+        self.removals.get(sg).is_none_or(|keeps| keeps.iter().all(|k| k.contains(&d.key)))
     }
 
     /// KEYDECL: what decides key `c`, given the set `live` of live keys. The
@@ -292,7 +330,8 @@ impl<'a> Engine<'a> {
             None => true,
             Some(s) => self.r3.contains(s) || s == c || live.contains(s),
         };
-        let ds: Vec<&Decl> = self.decls.iter().filter(|d| d.key == *c && signer_live(d)).collect();
+        let ds: Vec<&Decl> =
+            self.decls.iter().filter(|d| d.key == *c && signer_live(d) && self.removal_keeps(d)).collect();
         let by_phrase = |d: &Decl| d.signer.as_ref().is_none_or(|s| self.r3.contains(s));
         let phrase: Vec<&Decl> = ds.iter().copied().filter(|d| by_phrase(*d)).collect();
         let agree = |set: &[&Decl]| set.iter().all(|d| (d.rank, d.holder.as_ref()) == (set[0].rank, set[0].holder.as_ref()));
@@ -315,9 +354,9 @@ impl<'a> Engine<'a> {
     /// The keys whose declarations stand against the devices in `cut`: the
     /// least fixpoint. A key stands when its deciding declarations are
     /// anchored on the genesis or the phrase, or on an admitter that stands,
-    /// and the device they hold it on is not cut. Removals play no part: a
-    /// removal retires the removed key alone, and what it declared keeps
-    /// counting until a freeze cuts it (owner decision, removal option (a)).
+    /// and the device they hold it on is not cut. A removed key stands as the
+    /// anchor of what its removals keep, and of nothing else (REMOVED, in
+    /// [`Engine::deciding`]).
     /// Linear in keys times declarations per round, whatever the shape of who
     /// declared whom.
     fn anchor_set(&self, cut: &BTreeSet<Id>) -> BTreeSet<Id> {
@@ -366,7 +405,7 @@ impl<'a> Engine<'a> {
     /// admitted by a live key but not yet declared by itself.
     pub fn declaration_state(&self, c: &Id) -> DeclState {
         let live = &self.anchor_full;
-        let ds: Vec<&Decl> = self.decls.iter().filter(|d| d.key == *c).collect();
+        let ds: Vec<&Decl> = self.decls.iter().filter(|d| d.key == *c && self.removal_keeps(d)).collect();
         let by_phrase: Vec<&Decl> =
             ds.iter().copied().filter(|d| d.signer.as_ref().is_none_or(|s| self.r3.contains(s))).collect();
         if let Some(first) = by_phrase.first() {
@@ -436,7 +475,7 @@ impl<'a> Engine<'a> {
         self.objs
             .iter()
             .filter_map(|o| match o {
-                Object::CredRm { cred: c, signer } => {
+                Object::CredRm { cred: c, signer, .. } => {
                     (among.contains(c) && cred(signer) != Some(c) && Self::signed_in(signer, by)).then(|| c.clone())
                 }
                 _ => None,
@@ -460,6 +499,10 @@ impl<'a> Engine<'a> {
             .filter(|c| live3.contains(*c) && self.deciding(c, &anchors3).is_some_and(|d| d.rank >= 2))
             .cloned()
             .collect();
+        // REMOVED: now the live rank-2 keys are known, a live passkey's
+        // removal of an owner-device key restricts what that key declared.
+        self.removals = self.valid_removals(&s2);
+        self.live_empty = self.anchor_set(&BTreeSet::new());
         let (f2, rem2) = self.cuts_by(&s2);
         // only rank 3 lifts a rank-2 freeze
         let f2: BTreeSet<Id> = f2

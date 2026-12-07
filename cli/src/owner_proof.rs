@@ -476,6 +476,10 @@ pub(crate) fn verify_and_encode_assertion(
 /// [`CredentialSummary::state`] of a key only other keys declared.
 pub(crate) const STATE_NEEDS_OWN: &str = "waiting for its own declaration";
 
+/// [`CredentialSummary::state`] of a key whose every adder was removed by a
+/// removal that did not keep it.
+pub(crate) const STATE_REMOVED_WITH_ADDER: &str = "removed with the key that added it";
+
 pub(crate) fn collect_credentials(
     store: &Store,
     self_key: Option<&DeviceKey>,
@@ -495,11 +499,27 @@ pub(crate) fn collect_credentials(
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
 
     let mut explicitly_removed: BTreeSet<PublicKey> = BTreeSet::new();
+    // The keys each removed key's removals keep, by removed key.
+    let mut keeps: BTreeMap<PublicKey, Vec<&Vec<PublicKey>>> = BTreeMap::new();
     for (_, s) in store.of_kind(Kind::CredRm) {
-        if let Object::CredRm { key, .. } = &s.object {
+        if let Object::CredRm { key, keep } = &s.object {
             explicitly_removed.insert(key.clone());
+            keeps.entry(key.clone()).or_default().push(keep);
         }
     }
+    // Dropped with its adder: every key that added it was removed, and some
+    // removal of each did not keep it.
+    let dropped_with_adder = |key: &PublicKey| {
+        let adders: Vec<&PublicKey> = store
+            .iter()
+            .filter_map(|(_, s)| match &s.object {
+                Object::CredAdd { cred } if cred.key == *key && s.signer != *key => Some(&s.signer),
+                _ => None,
+            })
+            .collect();
+        !adders.is_empty()
+            && adders.iter().all(|a| keeps.get(*a).is_some_and(|ks| ks.iter().any(|k| !k.contains(key))))
+    };
 
     // A key may be declared more than once: show a declaration that decides
     // its kind and holder (the first by label, so no store order shows
@@ -544,6 +564,8 @@ pub(crate) fn collect_credentials(
             "live"
         } else if removed {
             "removed"
+        } else if dropped_with_adder(&cred.key) {
+            STATE_REMOVED_WITH_ADDER
         } else {
             match engine.declaration_state(&cid) {
                 DeclState::NeedsOwn => STATE_NEEDS_OWN,
@@ -5413,6 +5435,13 @@ mod tests {
         let mut want: Vec<PublicKey> = vec![PublicKey::ed25519(z_pub), PublicKey::ed25519(w_pub)];
         want.sort();
         assert_eq!(offered, want);
+        // owner list: a key dropped with its removed adder says so
+        let rm = Object::CredRm { key: PublicKey::ed25519(first), keep: vec![PublicKey::ed25519(w_pub)] };
+        ps.insert_signed(&sign_phrase(&phrase, rm)).unwrap();
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        let state = |k: [u8; 32]| creds.iter().find(|c| c.key == PublicKey::ed25519(k)).map(|c| c.state);
+        assert_eq!(state(z_pub), Some(STATE_REMOVED_WITH_ADDER));
+        assert_eq!(state(first), Some("removed"));
     }
 
     fn file_key(dir: &TempDir) -> [u8; 32] {
@@ -5612,7 +5641,7 @@ mod tests {
         let dir = TempDir::new("adddev-removed");
         let (mut ps, phrase, dev) = phrase_store(&dir);
         let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
-        ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: PublicKey::ed25519(first) })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: PublicKey::ed25519(first), keep: vec![] })).unwrap();
         assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none(), "a removed key was offered");
         let second = add_with_phrase(&dir, &mut ps, &phrase, dev);
         assert_eq!(file_key(&dir), second);

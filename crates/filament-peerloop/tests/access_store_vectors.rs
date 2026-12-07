@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 40);
+    assert_eq!(objs.len(), 41);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -365,7 +365,7 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
         let kp = model_keypair("cred", name);
         let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         (PublicKey::ed25519(pk), kp)
-    } else if matches!(name, "okmac" | "okphone" | "okT" | "okZ") {
+    } else if matches!(name, "okmac" | "okphone" | "okT" | "okZ" | "okY") {
         let kp = model_keypair("cred", name);
         let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         (PublicKey::ed25519(pk), kp)
@@ -549,7 +549,13 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
         }
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
-            Object::CredRm { key: target_pk }
+            // ("cred_rm", c, keep, s) names the keys the removal keeps
+            let keep = if a.len() == 4 {
+                a[2].as_array().unwrap().iter().map(|k| model_signer(k.as_str().unwrap()).0).collect()
+            } else {
+                Vec::new()
+            };
+            Object::CredRm { key: target_pk, keep }
         }
         "mesh" => Object::Mesh { window: 24, until: Some(a[1].as_u64().unwrap()) },
         "enrol" => Object::Enrol {
@@ -852,7 +858,7 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 534, "expected all 534 vector rows replayed, got {replayed}");
+    assert_eq!(replayed, 566, "expected all 566 vector rows replayed, got {replayed}");
     assert_eq!(linked_mesh_checked, 39, "expected 39 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.

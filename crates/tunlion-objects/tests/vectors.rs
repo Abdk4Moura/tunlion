@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 40);
+    assert_eq!(objs.len(), 41);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -181,6 +181,13 @@ fn objects_built_here_match_the_reference_bytes() {
         prev: chain::ZERO,
     };
     assert_eq!(sign(h0, 11).encode(), by_name("history-0"));
+
+    // A removal keeping nothing encodes as before keep existed; one that
+    // keeps keys sends them in canonical order, whatever order it was given.
+    let okmac = PublicKey::ed25519(key(3).1);
+    assert_eq!(sign(Object::CredRm { key: okmac.clone(), keep: vec![] }, 1).encode(), by_name("cred-rm"));
+    let keep = vec![PublicKey::ed25519(x1), PublicKey::ed25519(ana), PublicKey::ed25519(x1)];
+    assert_eq!(sign(Object::CredRm { key: okmac, keep }, 1).encode(), by_name("cred-rm-keep"));
 }
 
 #[test]
@@ -190,7 +197,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 40);
+    assert_eq!(st.len(), 41);
     assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -218,7 +225,7 @@ fn every_refusal_gives_its_reason() {
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 40);
+    assert_eq!(st.len(), 41);
 }
 
 #[test]

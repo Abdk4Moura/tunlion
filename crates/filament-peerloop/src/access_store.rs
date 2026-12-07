@@ -524,7 +524,9 @@ fn convert_object(
             held_on: cred.held_on.as_ref().map(device_id),
             signer,
         }),
-        Object::CredRm { key } => Some(AccessObject::CredRm { cred: cred_id(key), signer }),
+        Object::CredRm { key, keep } => {
+            Some(AccessObject::CredRm { cred: cred_id(key), keep: keep.iter().map(cred_id).collect(), signer })
+        }
         Object::Enrol { device, until } => {
             Some(AccessObject::Enrol { device: device_id(device), until: to_time(*until), signer })
         }
@@ -5374,7 +5376,7 @@ mod tests {
         .unwrap();
 
         // Rank-1 CredRm is refused by Store.
-        let r1_rm = sign_ed(&mac_owner_kp, Object::CredRm { key: PublicKey::ed25519(phone_owner_pub) });
+        let r1_rm = sign_ed(&mac_owner_kp, Object::CredRm { key: PublicKey::ed25519(phone_owner_pub), keep: vec![] });
         assert!(ps.insert_signed(&r1_rm).is_err());
 
         // Rank-1 freeze cannot be unfrozen by a credential held on the frozen device itself.

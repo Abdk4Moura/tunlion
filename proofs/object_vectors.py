@@ -190,7 +190,8 @@ def make(kind, body, sk, pub):
 # --- body schemas ---------------------------------------------------------------
 # Each field: (name, type, required). Types: dev (bytes 32), hash (bytes 32),
 # uint, text, bool, verb, grantee, target, gverb, cred, pk, keyid (bytes 8),
-# sig64, groups (sorted unique text array), items, grantbody.
+# sig64, groups (sorted unique text array), keep (a non-empty sorted unique pk
+# array of at most 256), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
 OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
@@ -206,7 +207,8 @@ SCHEMA = {
     "mesh": [("window", "uint", 1), ("until", "uint", 0)],
     "meshname": [("name", "text", 1), ("at", "uint", 1)],
     "cred_add": [("cred", "cred", 1)],
-    "cred_rm": [("key", "pk", 1)],
+    # keep: the keys the removed key added that keep counting; absent when none
+    "cred_rm": [("key", "pk", 1), ("keep", "keep", 0)],
     "enrol": [("device", "dev", 1), ("until", "uint", 0)],
     "remove": [("device", "dev", 1)],
     "freeze": [("device", "dev", 1)],
@@ -288,6 +290,13 @@ def check_type(v, ty):
             raise Refused("malformed")
         if [enc(g) for g in v] != sorted({enc(g) for g in v}):
             raise Refused("noncanonical")
+    elif ty == "keep":
+        if not isinstance(v, list) or len(v) > 256:
+            raise Refused("malformed")
+        if not v or [enc(k) for k in v] != sorted({enc(k) for k in v}):
+            raise Refused("noncanonical")
+        for k in v:
+            check_type(k, "pk")
     elif ty == "grantee":
         ok = isinstance(v, list) and (v[:1] == ["all"] and len(v) == 1 or len(v) == 2 and (
             v[0] in ("device", "mesh") and is_bytes(v[1], 32) or v[0] == "group" and isinstance(v[1], str)))
@@ -355,6 +364,8 @@ class Store:
             raise Refused("malformed")
         check_type(signer, "pk")
         check_fields(body, SCHEMA[kind])
+        if kind == "cred_rm" and body["key"] in body.get("keep", []):
+            raise Refused("malformed")
         h = obj_hash(kind, body, signer)
         if h in self.objs:
             return "dup", h
@@ -523,6 +534,8 @@ def samples():
         prev = add(f"history-{i}", "history", {"seq": i, "at": NOW + 60 * i, "subject": subj, "verb": verb,
                                                "outcome": outcome, "prev": prev}, (POP, POP_PUB))
     add("cred-rm", "cred_rm", {"key": ed(OKMAC_PUB)}, P)
+    keep = sorted([ed(ANA_PUB), ed(X1_PUB)], key=enc)
+    add("cred-rm-keep", "cred_rm", {"key": ed(OKMAC_PUB), "keep": keep}, P)
     return out
 
 
@@ -561,6 +574,13 @@ def refusals():
                                                               "label": "x"}}, OKMAC, OKMAC_PUB),
         "signer-not-allowed")
     bad("device-key-removes", make("cred_rm", {"key": ed(PK1_PUB)}, OKMAC, OKMAC_PUB), "signer-not-allowed")
+    # a removal's keep: absent when empty, sorted, distinct, never the removed key
+    keep = sorted([ed(ANA_PUB), ed(X1_PUB)], key=enc)
+    bad("keep-empty", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": []}, *P), "noncanonical")
+    bad("keep-unsorted", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": keep[::-1]}, *P), "noncanonical")
+    bad("keep-duplicate", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": [keep[0], keep[0]]}, *P), "noncanonical")
+    bad("keep-removed-key", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": sorted([ed(OKMAC_PUB), ed(ANA_PUB)], key=enc)},
+                                 *P), "malformed")
     bad("genesis-other-root", make("genesis", {"cred": {"kind": "passkey", "key": ed(ANA_PUB), "label": "x"}},
                                    ANA, ANA_PUB), "signer-not-allowed")
     # the genesis is always the phrase, even with the root's own key

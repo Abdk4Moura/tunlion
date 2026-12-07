@@ -206,6 +206,14 @@ owner-device keys rank 1.
   **Only the phrase removes a rank-2 key** (a lost phone's passkey, or the
   primary key of a stolen Mac: that is recovery); rank 2 or 3 removes a rank-1
   key; a rank-1 key may add rank-1 keys but never remove one.
+- **What a removal keeps.** A removal names the keys, among those the removed
+  key added, that keep counting. `tunlion owner remove` lists the keys it added
+  that this device knows, keeps each unless you drop it, and shows what lifts
+  with the others, before you sign. Nothing else the removed key declared
+  counts, whenever it was signed: a key it adds later never counts. When a key
+  is removed more than once, a key counts only if every removal keeps it. A
+  passkey's removal of an owner-device key stands until the phrase removes
+  that passkey.
 - **Evaluation.** Ranks are evaluated one at a time (rank 3, then 2, then 1),
   so nothing is circular.
 - **Liveness follows cuts.** A key is cut when its device is cut, or when every

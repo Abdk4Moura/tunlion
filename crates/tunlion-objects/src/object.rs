@@ -169,7 +169,12 @@ pub enum Object {
     /// published, never authority. The newest `at` holds.
     MeshName { name: String, at: Time },
     CredAdd { cred: Credential },
-    CredRm { key: PublicKey },
+    /// Removes credential `key`. `keep` names keys `key` added that keep
+    /// counting; nothing else `key` declared counts. On the wire `keep` is
+    /// absent when empty (so a removal keeping nothing encodes as before),
+    /// else distinct keys in canonical order, never `key`, at most
+    /// [`MAX_KEEP`].
+    CredRm { key: PublicKey, keep: Vec<PublicKey> },
     Enrol { device: DeviceKey, until: Option<Time> },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },
@@ -318,7 +323,7 @@ impl Object {
             Object::Genesis { cred } | Object::CredAdd { cred } => m.put("cred", cred_value(cred)),
             Object::Mesh { window, until } => m.put("window", uint(*window)).opt("until", until.map(uint)),
             Object::MeshName { name, at } => m.put("name", text(name)).put("at", uint(*at)),
-            Object::CredRm { key } => m.put("key", key.value()),
+            Object::CredRm { key, keep } => m.put("key", key.value()).opt("keep", keep_value(keep)),
             Object::Enrol { device, until } => m.put("device", bytes(device)).opt("until", until.map(uint)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
             Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
@@ -395,7 +400,14 @@ impl Object {
             Kind::CredAdd => Object::CredAdd { cred: credential(f.req("cred")?)? },
             Kind::Mesh => Object::Mesh { window: get_uint(f.req("window")?)?, until: f.opt("until", get_uint)? },
             Kind::MeshName => Object::MeshName { name: get_text(f.req("name")?)?, at: get_uint(f.req("at")?)? },
-            Kind::CredRm => Object::CredRm { key: PublicKey::from_value(f.req("key")?)? },
+            Kind::CredRm => {
+                let key = PublicKey::from_value(f.req("key")?)?;
+                let keep = f.opt("keep", keep_list)?.unwrap_or_default();
+                if keep.contains(&key) {
+                    return Err(Refusal::Malformed);
+                }
+                Object::CredRm { key, keep }
+            }
             Kind::Enrol => Object::Enrol { device: arr(f.req("device")?)?, until: f.opt("until", get_uint)? },
             Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },
             Kind::Freeze => Object::Freeze { device: arr(f.req("device")?)? },
@@ -638,6 +650,35 @@ fn credential(v: &Value) -> Result<Credential, Refusal> {
 }
 
 /// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
+/// The most keys one removal keeps.
+pub const MAX_KEEP: usize = 256;
+
+/// A removal's `keep`, canonical: absent when empty, else sorted by encoding
+/// with duplicates dropped.
+fn keep_value(keep: &[PublicKey]) -> Option<Value> {
+    let mut vs: Vec<(Vec<u8>, Value)> = keep.iter().map(|k| (crate::cbor::encode(&k.value()), k.value())).collect();
+    vs.sort_by(|a, b| a.0.cmp(&b.0));
+    vs.dedup_by(|a, b| a.0 == b.0);
+    (!vs.is_empty()).then(|| Value::Array(vs.into_iter().map(|(_, v)| v).collect()))
+}
+
+/// A removal's `keep` as sent: non-empty, at most [`MAX_KEEP`], distinct
+/// keys in canonical order.
+fn keep_list(v: &Value) -> Result<Vec<PublicKey>, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    if xs.len() > MAX_KEEP {
+        return Err(Refusal::Malformed);
+    }
+    if xs.is_empty() {
+        return Err(Refusal::NonCanonical);
+    }
+    let enc: Vec<Vec<u8>> = xs.iter().map(crate::cbor::encode).collect();
+    if enc.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    xs.iter().map(PublicKey::from_value).collect()
+}
+
 fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
     let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
     let gs = xs.iter().map(get_text).collect::<Result<Vec<_>, _>>()?;
