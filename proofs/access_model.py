@@ -1854,10 +1854,7 @@ def adversarial_check():
     """Every subset of what the thief signs, against the owner's rank-3 freeze
     of the Mac (everything it signed lapses), and before the owner acts (it
     never touches the phrase or the owner's other rank-2 keys)."""
-    n = 1
-    err = removal_check()
-    if err:
-        return n, err
+    n = 0
     thief_creds = ("okT", "okmac", "pkmac", "pkT", "okZ")
     for variant in VARIANTS:
         objs, local = genesis(variant)
@@ -2021,7 +2018,9 @@ def adversarial_check():
     e = Engine(objs + [("cred_rm", "okphone", "okmac"), ("freeze", "mac", "okphone")], local, 10)
     if not e.cred_ok("okphone") or "mac" not in e.frozen:
         return n, "ESCALATE violated: the thief's owner key removed okphone before it could freeze the Mac"
-    return n, None
+    n += 1
+    err = removal_check()
+    return (n, err) if err else (n, None)
 
 
 # --- ALLOWANCE: a standing owner-shell allowance, exactly as scoped ------------------
