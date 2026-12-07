@@ -65,6 +65,17 @@ pub(crate) fn never_off_elsewhere(label: &str, dev: &DeviceKey, verb: &str) -> S
     )
 }
 
+/// How a refusal names the `enrol` for a device: by the name this device
+/// gave it, which `enrol` resolves as typed; with no name, in words, pointing
+/// at the full key the refusal shows first (a key fragment would not resolve
+/// without a person at the prompt). Pure.
+pub(crate) fn enrol_hint(name: Option<&str>) -> String {
+    match name {
+        Some(n) => format!("`tunlion enrol {}`", crate::refusal::word(n)),
+        None => "`tunlion enrol` with the full key above".to_string(),
+    }
+}
+
 /// A grant's verb as `grant` takes it on the command line. Pure.
 fn grant_verb_word(v: &GrantVerb) -> String {
     match v {
@@ -211,6 +222,7 @@ pub(crate) fn attach_intro(
         return Ok(());
     }
     let who = format!("{} ({})", label(&subject), device_id(&subject));
+    let enrol = enrol_hint(crate::access_target::petname_of(&subject).as_deref());
     if !device_layer {
         // Named by its key name there: the name this device gave it means
         // nothing on the device that paired it, and its store knows the key.
@@ -218,10 +230,9 @@ pub(crate) fn attach_intro(
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first (`tunlion enrol {}`)",
+                "{who} is not a member of your mesh, so a grant to it rests on a pairing, and only the device it pairs with holds that: run `tunlion grant {} {}` on that device, or enrol it first ({enrol})",
                 filament_peerloop::petname::key_name(&subject),
                 grant_verb_word(&grant.verb),
-                crate::refusal::word(&label(&subject)),
             ),
         ));
     }
@@ -229,8 +240,7 @@ pub(crate) fn attach_intro(
         return Err(err(
             ExitKind::Denied,
             format!(
-                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it (`tunlion enrol {}`)",
-                crate::refusal::word(&label(&subject))
+                "{who} is neither a member of your mesh nor paired with this device, so a grant to it would allow nothing: pair it first (`tunlion add`), or enrol it ({enrol})"
             ),
         ));
     };
@@ -617,8 +627,10 @@ mod tests {
         assert!(!shell_on(&ps, &member), "and on no device outside the group");
         // The words, after the engine has had its say.
         assert_eq!(target, Target::Group("ci".into()));
-        // The enrol a refusal prints for a device outside the mesh names it
-        // the way `enrol` takes it here, and it resolves to that device.
+        // The enrol a refusal prints for a device outside the mesh. Named:
+        // the command parses and resolves as typed, with no prompt. Unnamed
+        // (this test's store has no record for it): words that point at the
+        // full key the refusal shows first, which resolves as printed.
         let mut g = Grant {
             intro: None,
             from: Grantee::Device(paired),
@@ -627,16 +639,24 @@ mod tests {
             until: None,
         };
         let e = attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).unwrap_err().to_string();
-        let enrol = &e[e.find("tunlion enrol ").expect("names the enrol")..];
-        let enrol = enrol.split('`').next().unwrap();
-        let argv: Vec<&str> = enrol.split_whitespace().collect();
+        assert!(e.contains("`tunlion enrol` with the full key above"), "{e}");
+        let shown = &e[e.find('(').unwrap() + 1..e.find(')').unwrap()];
+        assert_eq!(crate::access_target::resolve_device_as(shown, ps.store(), false).unwrap(), paired, "{e}");
+        let named = enrol_hint(Some("old-laptop"));
+        assert_eq!(named, "`tunlion enrol old-laptop`");
+        let argv: Vec<&str> = named.trim_matches('`').split_whitespace().collect();
         let Some(crate::Cmd::Enrol { device, .. }) =
             <crate::Cli as clap::Parser>::try_parse_from(&argv).expect("the enrol parses").cmd
         else {
-            panic!("not an enrol: {enrol}")
+            panic!("not an enrol: {named}")
         };
-        assert!(device.len() < 64, "named, not a full key: {enrol}");
-        assert_eq!(crate::access_target::resolve_device_as(&device, ps.store(), true).unwrap(), paired, "{enrol}");
+        let pet = |n: &str| (n == "old-laptop").then_some(paired);
+        let known = crate::access_target::store_devices(ps.store());
+        assert_eq!(
+            crate::access_target::resolve_device_in(&device, &known, pet, crate::access_target::label, false).unwrap(),
+            paired,
+            "a name resolves as typed, with no prompt"
+        );
         assert!(text.contains("run here (it asks for owner proof)") && text.contains("every device in group ci"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }

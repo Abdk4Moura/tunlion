@@ -177,45 +177,56 @@ pub(crate) fn decode_p256_compressed_hex(s: &str, label: &str) -> Result<[u8; 33
 }
 
 /// The owner credential `input` names among `creds`: its full key hex, its
-/// label, or a unique prefix (at least 8 hex characters) of its key. A label
-/// or prefix that matches more than one credential is refused, and the
-/// candidates are listed by label. Pure.
-pub(crate) fn resolve_cred(input: &str, creds: &[CredentialSummary]) -> Result<PublicKey> {
+/// label, or (only when `prefix_ok`: a person is at the prompt, as for
+/// `enrol`) a unique prefix of its key, at least 8 hex characters. A removed
+/// credential's label does not count. A label or prefix that matches more
+/// than one credential is refused, and so is a hex-looking label that is also
+/// another credential's prefix: the candidates are listed by label. Pure.
+pub(crate) fn resolve_cred(input: &str, creds: &[CredentialSummary], prefix_ok: bool) -> Result<PublicKey> {
     let t = input.trim();
     if t.len() == 64 || t.len() == 66 {
         if let Ok(pk) = decode_cred_public_key_hex(t) {
             return Ok(pk);
         }
     }
-    let by_label: Vec<&CredentialSummary> = creds.iter().filter(|c| c.label == t).collect();
+    let by_label: Vec<&CredentialSummary> = creds.iter().filter(|c| !c.removed && c.label == t).collect();
     let lower = t.to_ascii_lowercase();
-    let by_prefix: Vec<&CredentialSummary> = if lower.len() >= 8 && lower.chars().all(|c| c.is_ascii_hexdigit()) {
-        creds.iter().filter(|c| c.key_hex.starts_with(&lower)).collect()
-    } else {
-        Vec::new()
-    };
-    let hits = if by_label.is_empty() { by_prefix } else { by_label };
+    let hexish = lower.len() >= 8 && lower.chars().all(|c| c.is_ascii_hexdigit());
+    let by_prefix: Vec<&CredentialSummary> =
+        if hexish { creds.iter().filter(|c| c.key_hex.starts_with(&lower)).collect() } else { Vec::new() };
+    if !prefix_ok && by_label.is_empty() && !by_prefix.is_empty() {
+        bail_usage!("'{t}' is part of a key: without a person at the prompt, give the credential's label or its full key");
+    }
+    let mut hits = by_label;
+    if prefix_ok || hits.is_empty() {
+        for c in by_prefix {
+            if !hits.iter().any(|h| h.key == c.key) {
+                hits.push(c);
+            }
+        }
+    }
     match hits.as_slice() {
         [one] => Ok(one.key.clone()),
         [] => bail_usage!(
-            "no owner credential '{t}' here: give its label, at least 8 hex characters of its key, or the full key (`tunlion owner list` shows them)"
+            "no owner credential '{t}' here: give its label, its full key, or at a prompt at least 8 hex characters of it (`tunlion owner list` shows them)"
         ),
         many => bail_usage!(
-            "'{t}' matches {} owner credentials: {}; give more of the key",
+            "'{t}' matches {} owner credentials: {}; name one of them",
             many.len(),
-            many.iter().map(|c| format!("{} ({})", c.label, &c.key_hex[..16])).collect::<Vec<_>>().join(", ")
+            crate::access_target::name_candidates(&many.iter().map(|c| (c.label.clone(), c.key_hex.clone())).collect::<Vec<_>>())
         ),
     }
 }
 
-/// How a hint names an owner credential so `owner remove` takes it as
-/// typed: its label when exactly one credential has it, else the first 16 hex
-/// characters of its key (unique among them). Pure.
+/// How a hint names the owner credential with key `key_hex` and label
+/// `label` so `owner remove` takes it as typed: its label when no other live
+/// credential has that label, else its full key (a prefix needs a person at
+/// the prompt). `creds` may or may not include the credential itself. Pure.
 pub(crate) fn cred_word(creds: &[CredentialSummary], key_hex: &str, label: &str) -> String {
-    if creds.iter().filter(|c| c.label == label).count() == 1 {
-        crate::refusal::word(label)
+    if creds.iter().any(|c| !c.removed && c.label == label && c.key_hex != key_hex) {
+        key_hex.to_string()
     } else {
-        key_hex[..16].to_string()
+        crate::refusal::word(label)
     }
 }
 
@@ -846,7 +857,7 @@ fn add_local_owner_device_key(
         format!(
             "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
             &hex::encode(pub_bytes)[..16],
-            &hex::encode(pub_bytes)[..16]
+            cred_word(&creds, &hex::encode(pub_bytes), label)
         )
     });
     Ok(LocalKeyAdd { signed, public: pub_bytes, key_file })
@@ -2765,7 +2776,9 @@ pub(crate) async fn owner_cmd(
                 ps.local_state(),
                 now_utc_secs(),
             );
-            let target_pk = resolve_cred(&key, &creds)?;
+            // A key prefix only with a person at the prompt (as `enrol`).
+            let target_pk = resolve_cred(&key, &creds, !yes && interactive_allowed())?;
+            let target_label = creds.iter().find(|c| c.key == target_pk).map(|c| c.label.clone());
             let obj = Object::CredRm { key: target_pk.clone() };
             if auth.challenge {
                 return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
@@ -2775,7 +2788,8 @@ pub(crate) async fn owner_cmd(
                 if !interactive_allowed() {
                     bail_usage!("removing an owner credential in non-interactive mode requires --yes");
                 }
-                if !confirm_yes_no(&format!("  Remove owner credential {}? [y/N]: ", cred_id(&target_pk)), false)? {
+                let named = target_label.as_deref().map(|l| format!("'{l}' ")).unwrap_or_default();
+                if !confirm_yes_no(&format!("  Remove owner credential {named}({})? [y/N]: ", cred_id(&target_pk)), false)? {
                     bail!("cancelled");
                 }
             }
@@ -4062,18 +4076,43 @@ mod tests {
         c2.key_hex = hex::encode(&c2.key.key);
         c2.label = "spare".into();
         let creds = vec![cred("laptop", 0xab), cred("phone", 0xcd), c2.clone(), cred("twin", 0x11), cred("twin", 0x22)];
-        assert_eq!(resolve_cred("phone", &creds).unwrap(), PublicKey::ed25519([0xcd; 32]));
-        assert_eq!(resolve_cred("cdcdcdcd", &creds).unwrap(), PublicKey::ed25519([0xcd; 32]));
-        assert_eq!(resolve_cred(&hex::encode([0xcd; 32]), &creds).unwrap(), PublicKey::ed25519([0xcd; 32]));
-        let e = resolve_cred("twin", &creds).unwrap_err().to_string();
-        assert!(e.contains("matches 2") && e.contains("twin (1111") && e.contains("twin (2222"), "{e}");
-        let e = resolve_cred("abababab", &creds).unwrap_err().to_string();
-        assert!(e.contains("laptop") && e.contains("spare"), "an ambiguous prefix lists the labels: {e}");
-        assert!(resolve_cred("nobody", &creds).is_err());
-        // The hint names it by its label when that is unique, else by a prefix.
+        let at_prompt = true;
+        assert_eq!(resolve_cred("phone", &creds, at_prompt).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        assert_eq!(resolve_cred("cdcdcdcd", &creds, at_prompt).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        assert_eq!(resolve_cred(&hex::encode([0xcd; 32]), &creds, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // Without a person at the prompt (`--yes`, a script) a bare prefix
+        // is refused, as for `enrol`; a label and the full key still work.
+        let e = resolve_cred("cdcdcdcd", &creds, false).unwrap_err().to_string();
+        assert!(e.contains("part of a key"), "{e}");
+        assert_eq!(resolve_cred("phone", &creds, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // Ambiguous: listed by label; two that share a label are told apart
+        // by the shortest key prefix that does it, and the line says why.
+        let e = resolve_cred("twin", &creds, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("matches 2") && e.contains("twin (key 11111111)") && e.contains("twin (key 22222222)"), "{e}");
+        assert!(e.contains("two share a name"), "{e}");
+        let e = resolve_cred("abababab", &creds, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("laptop, spare;") && !e.contains("abababababab"), "distinct labels, no key fragments: {e}");
+        assert!(resolve_cred("nobody", &creds, at_prompt).is_err());
+        // A removed credential's label does not count.
+        let mut gone = cred("phone", 0x33);
+        gone.removed = true;
+        gone.live = false;
+        let with_gone = [creds.clone(), vec![gone]].concat();
+        assert_eq!(resolve_cred("phone", &with_gone, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // A hex-looking label that is also another credential's key prefix
+        // is refused as ambiguous, not taken silently.
+        let hexy = [creds.clone(), vec![cred("cdcdcdcd", 0x44)]].concat();
+        let e = resolve_cred("cdcdcdcd", &hexy, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("matches 2"), "{e}");
+        // The hint names it by its label when no other credential has it,
+        // else by its full key, and either resolves as printed.
         assert_eq!(cred_word(&creds, &creds[1].key_hex, "phone"), "phone");
-        assert_eq!(cred_word(&creds, &creds[3].key_hex, "twin"), "1111111111111111");
-        assert_eq!(resolve_cred(&cred_word(&creds, &creds[3].key_hex, "twin"), &creds).unwrap(), PublicKey::ed25519([0x11; 32]));
+        assert_eq!(cred_word(&creds, &creds[3].key_hex, "twin"), "1".repeat(64));
+        assert_eq!(cred_word(&creds, &hex::encode([0x55; 32]), "fresh"), "fresh", "a new key's unique label");
+        for (k, l) in [(&creds[1].key_hex, "phone"), (&creds[3].key_hex, "twin")] {
+            let printed = cred_word(&creds, k, l);
+            assert_eq!(hex::encode(&resolve_cred(&printed, &creds, false).unwrap().key), *k, "{printed}");
+        }
     }
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
     use sha2::{Digest, Sha256};
