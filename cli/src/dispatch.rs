@@ -1045,6 +1045,14 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "this device holds a joined certificate that could not be read; `tunlion join` again from a clean device."
                                     ));
                                 }
+                            } else if let Some(view) = crate::status_cmd::id_key_member_view(
+                                crate::auth_keys::self_membership().as_ref(),
+                                &crate::display_name(),
+                                ui_caps.json,
+                            ) {
+                                // Joined with an auth key: a mesh member with no
+                                // owner key and no certificate. Say what it is.
+                                crate::outln!("{view}");
                             } else {
                                 return Err(crate::identity_flow::no_identity(ui_caps.json));
                             }
