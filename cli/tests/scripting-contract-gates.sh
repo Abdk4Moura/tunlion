@@ -43,7 +43,7 @@
 #   K6b  the same with `--for device` on an owner: `"outcome":"member"`.
 #   K7   its stdin is a pipe that closes (the program showing the code went
 #        away): add ends within seconds with one failure object.
-#   K8   `add --allow ... --expires ... --json` with no terminal is still
+#   K8   `add --allow shell --expires 10m --json` with no terminal is still
 #        refused (exit 2): only `--for` codes are for a program.
 #
 # J5 mounts a small tmpfs, so it needs passwordless sudo (GitHub's ubuntu
@@ -545,13 +545,16 @@ else
 fi
 
 say "K8: temporary access under --json with no terminal is still refused (exit 2): only --for codes are for a program"
-env TUNLION_CONFIG_DIR="$DA" timeout 30 "$BIN" --server "$SERVER" add --allow files --expires 1h --json </dev/null >"$WORK/k8.json" 2>"$WORK/k8.err"
+# The documented temporary-access line (README), with --json and no terminal.
+env TUNLION_CONFIG_DIR="$DA" timeout 30 "$BIN" --server "$SERVER" add --allow shell --expires 10m --json </dev/null >"$WORK/k8.json" 2>"$WORK/k8.err"
 rc=$?
-echo "## rc=$rc"; cat "$WORK/k8.json"
-if [ "$rc" = 2 ] && ! grep -q '"event":"code"' "$WORK/k8.json"; then
-  ok "K8: add --allow files --expires 1h --json without a terminal: exit 2, no code"
+echo "## rc=$rc"; cat "$WORK/k8.json"; tail -3 "$WORK/k8.err"
+# Refused for want of a person, not for its arguments: no code, and not a
+# usage complaint about the values.
+if [ "$rc" = 2 ] && ! grep -q '"event":"code"' "$WORK/k8.json" && ! grep -q "unknown --allow" "$WORK/k8.json" "$WORK/k8.err"; then
+  ok "K8: add --allow shell --expires 10m --json without a terminal: exit 2, no code"
 else
-  bad "K8: temporary access minted under --json with no terminal (rc=$rc)"
+  bad "K8: temporary access under --json with no terminal (rc=$rc)"
   tail -5 "$WORK/k8.err"
 fi
 
