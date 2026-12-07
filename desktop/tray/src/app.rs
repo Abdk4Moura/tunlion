@@ -918,13 +918,18 @@ impl Core {
                         use std::io::BufRead;
                         for line in std::io::BufReader::new(out).lines() {
                             let Ok(line) = line else { break };
-                            match serde_json::from_str::<common::answer::AnswerRequest>(&line) {
-                                Ok(req) => {
-                                    if tx.send(crate::Ev::Cmd(Cmd::PopoverAnswer { launch, req })).is_err() {
-                                        break;
+                            let cmd = match serde_json::from_str::<common::answer::AnswerRequest>(&line) {
+                                Ok(req) => Cmd::PopoverAnswer { launch, req },
+                                Err(e) => match serde_json::from_str::<common::answer::ExtendRequest>(&line) {
+                                    Ok(req) => Cmd::PopoverExtend { launch, req },
+                                    Err(_) => {
+                                        log(&format!("popover {launch}: unreadable line ({e})"));
+                                        continue;
                                     }
-                                }
-                                Err(e) => log(&format!("popover {launch}: unreadable line ({e})")),
+                                },
+                            };
+                            if tx.send(crate::Ev::Cmd(cmd)).is_err() {
+                                break;
                             }
                         }
                     });
@@ -1083,6 +1088,30 @@ impl Core {
             Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
             Cmd::PopoverAnswer { launch, req } => self.answer_for_popover(launch, req),
             Cmd::PopoverDone { launch, result } => self.popover_done(launch, result),
+            // Extend from the popover's Ending soon: only an end that a fresh
+            // read still shows coming, moved an hour, through the Extend above.
+            Cmd::PopoverExtend { launch, req } => {
+                if !from_our_popover(launch, self.popover_gen) {
+                    log(&format!("popover extend {}: not from a popover this tray started; ignored", req.extend));
+                    return true;
+                }
+                let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
+                    common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+                match common::answer::extend_window(&req, fresh.as_ref(), common::now_secs()) {
+                    Some(window) => return self.run(Cmd::Extend { device: req.extend, capability: req.capability, window }),
+                    None => {
+                        log(&format!("popover extend {}: nothing of it ends soon now", req.extend));
+                        let n = crate::notice::extend_result(&req.extend, &req.capability, &common::grants::Outcome::Refused("nothing of it ends soon any more".into()));
+                        if self.notifier.is_none() {
+                            self.notifier = self.events.clone().and_then(crate::notifier::backend);
+                        }
+                        match self.notifier.is_some() {
+                            true => self.confirm(&n),
+                            false => crate::platform::notify(&n.title, &n.body),
+                        }
+                    }
+                }
+            }
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;

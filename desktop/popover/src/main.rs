@@ -128,7 +128,7 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
             _ => None,
         };
         let focus = args.get("--focus").and_then(|s| s.parse().ok()).or(Some(3));
-        pop::fixture_state(&args.get("--me").unwrap_or_else(|| "dvps".into()), rep, focus, status, &ui);
+        pop::fixture_state(&args.get("--me").unwrap_or_else(|| "dvps".into()), rep, focus, status, None, &ui);
     }
     let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
     use slint::ComponentHandle;

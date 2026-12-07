@@ -47,6 +47,9 @@ pub enum Cmd {
     /// That answer was run on a worker: report it to the popover that
     /// asked, or as a notification when it is gone.
     PopoverDone { launch: u64, result: tunlion_desktop_common::answer::AnswerResult },
+    /// The popover started as `launch` asked, on its stdout, to extend an
+    /// end under its Ending soon by an hour.
+    PopoverExtend { launch: u64, req: tunlion_desktop_common::answer::ExtendRequest },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

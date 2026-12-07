@@ -3,8 +3,9 @@
 //! - Accept grants the length picked. The pick starts at the shared rule's
 //!   length (`length::accept_window`, the same function the menu and the
 //!   notifications call): what the device asked for when that is a plain
-//!   length of at most 30 days, else 1 hour. "No end" is never granted
-//!   here: Details confirms it in the dashboard.
+//!   length of at most 30 days, else 1 hour. "No end" is offered last
+//!   and is two steps in place: only the second press ("Yes, no end")
+//!   grants it (common::answer::plan).
 //! - When the rule has no one-click length (an ask past 30 days), the pick
 //!   starts at 1 hour and the asked length is offered as its own choice,
 //!   marked "(asked)", as the dashboard does.

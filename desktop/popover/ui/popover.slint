@@ -9,10 +9,21 @@ import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, Motio
 // this file.
 export { Theme, Choice, AskRow, Motion, Words }
 
+// One end under Ending soon: "sam can use this Mac for: files", "until
+// 15:30 · ending soon", and once answered what became of it.
+export struct EndRow {
+    key: int,
+    title: string,
+    sub: string,
+    done: string,
+}
+
 export component Popover inherits Window {
     in property <string> me: "this device";
     in property <string> online: "";
     in property <[AskRow]> asks;
+    // What ends soon here (`requests --json`'s ending_soon).
+    in property <[EndRow]> ending;
     // How many of them still wait (answered rows stay in place).
     in property <int> waiting;
     // "loading" or "ok": what the body shows.
@@ -46,7 +57,12 @@ export component Popover inherits Window {
     // By ask id, never by row index.
     callback pick(int, int);
     callback accept-ask(int);
+    // "Yes, no end": the second, explicit press of Accept with no end.
+    callback accept-no-end(int);
     callback decline-ask(int);
+    // Ending soon, by its key: no more reminders; an hour more, through the tray.
+    callback let-end(int);
+    callback extend-ending(int);
     // `window ROUTE`, `send` or `code`: the tray opens it.
     callback open-view(string);
     callback receive-now();
@@ -87,23 +103,22 @@ export component Popover inherits Window {
                         Mark {
                             y: (parent.height - 20px) / 2;
                         }
+                        // Two lines, as the mockup: the name never truncates
+                        // behind "tunlion".
                         VerticalLayout {
                             spacing: 1px;
-                            HorizontalLayout {
-                                spacing: Space.s4;
-                                Text {
-                                    text: "tunlion";
-                                    font-size: TypeSize.heading;
-                                    font-weight: 700;
-                                    color: Theme.ink;
-                                }
-                                Text {
-                                    text: "on " + root.me;
-                                    font-size: TypeSize.heading;
-                                    color: Theme.sub;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "tunlion";
+                                font-size: TypeSize.heading;
+                                font-weight: 700;
+                                color: Theme.ink;
+                            }
+                            Text {
+                                text: "on " + root.me;
+                                font-size: TypeSize.heading;
+                                color: Theme.sub;
+                                wrap: word-wrap;
                             }
                         }
                         Text {
@@ -175,7 +190,7 @@ export component Popover inherits Window {
                         color: Theme.sub;
                         wrap: word-wrap;
                     }
-                    if root.phase == "ok" && !root.first && root.asks.length == 0 && root.note == "": VerticalLayout {
+                    if root.phase == "ok" && !root.first && root.asks.length == 0 && root.ending.length == 0 && root.note == "": VerticalLayout {
                         padding-top: Space.s16;
                         padding-bottom: Space.s4;
                         spacing: Space.s4;
@@ -206,6 +221,9 @@ export component Popover inherits Window {
                                 accept-ask => {
                                     root.accept-ask(a.id);
                                 }
+                                accept-no-end => {
+                                    root.accept-no-end(a.id);
+                                }
                                 decline-ask => {
                                     root.decline-ask(a.id);
                                 }
@@ -214,15 +232,69 @@ export component Popover inherits Window {
                                 }
                             }
                         }
-                        Rectangle {
-                            height: Space.s8;
-                            accessible-role: none;
+                    }
+                    // Ending soon: Let it end, or an hour more.
+                    if root.ending.length > 0: VerticalLayout {
+                        padding-top: root.asks.length > 0 ? Space.s16 : 0px;
+                        SectionLabel {
+                            text: "ENDING SOON";
+                            spoken: "Ending soon";
                         }
-                        Text {
-                            text: "Accept gives the length you pick. No end is set in the window.";
-                            font-size: TypeSize.small;
-                            color: Theme.sub;
-                            wrap: word-wrap;
+                        for e in root.ending: VerticalLayout {
+                            padding-top: Space.s8;
+                            padding-bottom: 10px;
+                            spacing: Space.s8;
+                            accessible-role: list-item;
+                            accessible-label: e.title + ", " + e.sub;
+                            VerticalLayout {
+                                spacing: Space.s2;
+                                Text {
+                                    text: e.title;
+                                    font-weight: 600;
+                                    color: Theme.ink;
+                                    wrap: word-wrap;
+                                    accessible-role: none;
+                                }
+                                Text {
+                                    text: e.sub;
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                    accessible-role: none;
+                                }
+                            }
+                            if e.done == "": HorizontalLayout {
+                                spacing: Space.s8;
+                                Button {
+                                    text: "Let it end";
+                                    spoken: "Let it end: no more reminders for " + e.title;
+                                    clicked => {
+                                        root.let-end(e.key);
+                                    }
+                                }
+                                Button {
+                                    text: "Extend 1 hour";
+                                    spoken: "Extend 1 hour: " + e.title;
+                                    clicked => {
+                                        root.extend-ending(e.key);
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    accessible-role: none;
+                                }
+                            }
+                            if e.done != "": Text {
+                                text: e.done;
+                                font-size: TypeSize.small;
+                                font-weight: 600;
+                                color: Theme.sub;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.rule;
+                                accessible-role: none;
+                            }
                         }
                     }
                     // The confirmation line.

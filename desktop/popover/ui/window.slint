@@ -123,7 +123,7 @@ component Cmd inherits Rectangle {
     accessible-label: text;
     t := Text {
         text: root.text;
-        font-family: "Menlo";
+        font-family: Words.mono;
         font-size: TypeSize.small;
         color: Theme.ink;
         horizontal-alignment: center;
@@ -365,7 +365,7 @@ component FactLine inherits HorizontalLayout {
     Text {
         text: root.fact.value;
         font-size: TypeSize.body;
-        font-family: root.mono ? "Menlo" : "";
+        font-family: root.mono ? Words.mono : "";
         color: Theme.ink;
         horizontal-stretch: 1;
         wrap: word-wrap;
@@ -481,7 +481,7 @@ component SettingItem inherits Rectangle {
                     horizontal-stretch: 1;
                     Text {
                         text: root.setting.key;
-                        font-family: "Menlo";
+                        font-family: Words.mono;
                         font-size: TypeSize.body;
                         font-weight: 600;
                         color: Theme.ink;
@@ -770,7 +770,7 @@ component SettingItem inherits Rectangle {
                 }
                 Text {
                     text: "tl set " + root.setting.key + " " + root.setting.raw;
-                    font-family: "Menlo";
+                    font-family: Words.mono;
                     font-size: TypeSize.small;
                     color: Theme.sub;
                     vertical-alignment: center;
@@ -932,6 +932,8 @@ export component AppWindow inherits Window {
     callback filter-edited(string);
     callback pick(int, int);
     callback accept-ask(int);
+    // "Yes, no end", the second step of Accept with no end.
+    callback accept-no-end(int);
     callback decline-ask(int);
     callback ask-details(int);
     callback always-accept(string);
@@ -1283,6 +1285,9 @@ export component AppWindow inherits Window {
                                         accept-ask => {
                                             root.accept-ask(a.id);
                                         }
+                                        accept-no-end => {
+                                            root.accept-no-end(a.id);
+                                        }
                                         decline-ask => {
                                             root.decline-ask(a.id);
                                         }
@@ -1558,6 +1563,9 @@ export component AppWindow inherits Window {
                                         }
                                         accept-ask => {
                                             root.accept-ask(root.pinned-ask.id);
+                                        }
+                                        accept-no-end => {
+                                            root.accept-no-end(root.pinned-ask.id);
                                         }
                                         decline-ask => {
                                             root.decline-ask(root.pinned-ask.id);
@@ -2070,7 +2078,7 @@ export component AppWindow inherits Window {
                                         }
                                         Text {
                                             text: root.set-drop;
-                                            font-family: "Menlo";
+                                            font-family: Words.mono;
                                             font-size: TypeSize.small;
                                             color: Theme.sub;
                                             vertical-alignment: center;
@@ -2466,7 +2474,7 @@ export component AppWindow inherits Window {
                             }
                             Text {
                                 text: c;
-                                font-family: "Menlo";
+                                font-family: Words.mono;
                                 font-size: TypeSize.small;
                                 color: Theme.sub;
                                 vertical-alignment: center;
@@ -2866,7 +2874,7 @@ export component AppWindow inherits Window {
                     }
                     if root.sheet == "code": Text {
                         text: root.sheet-code;
-                        font-family: "Menlo";
+                        font-family: Words.mono;
                         font-size: TypeSize.code;
                         font-weight: 600;
                         color: Theme.ink;
@@ -2875,38 +2883,65 @@ export component AppWindow inherits Window {
                     }
                     if root.sheet == "long": Text {
                         text: root.sheet-code;
-                        font-family: "Menlo";
+                        font-family: Words.mono;
                         font-size: TypeSize.title;
                         font-weight: 600;
                         color: Theme.ink;
                         wrap: word-wrap;
                     }
-                    if root.sheet == "code": HorizontalLayout {
+                    // Two lines, as the mockup: on one line the `tl join`
+                    // chip ran past the sheet's right edge.
+                    if root.sheet == "code": VerticalLayout {
                         spacing: Space.s4;
-                        Text {
-                            text: "On their side: open tunlion.autumated.com and type";
-                            color: Theme.ink;
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Cmd {
-                                text: root.sheet-code;
+                        HorizontalLayout {
+                            spacing: Space.s4;
+                            Text {
+                                text: "On their side: open";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "tunlion.autumated.com";
+                                font-weight: 600;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "and type";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Cmd {
+                                    text: root.sheet-code;
+                                }
+                            }
+                            Text {
+                                text: ",";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
                             }
                         }
-                        Text {
-                            text: ", or run";
-                            color: Theme.ink;
-                            vertical-alignment: center;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Cmd {
-                                text: "tl join " + root.sheet-code;
+                        HorizontalLayout {
+                            spacing: Space.s4;
+                            Text {
+                                text: "or run";
+                                color: Theme.ink;
+                                vertical-alignment: center;
                             }
-                        }
-                        Rectangle {
-                            horizontal-stretch: 1;
+                            VerticalLayout {
+                                alignment: center;
+                                Cmd {
+                                    text: "tl join " + root.sheet-code;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
                     if root.sheet == "long": Text {

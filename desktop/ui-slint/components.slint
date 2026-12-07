@@ -135,6 +135,10 @@ export global Icons {
 // on a Mac; elsewhere the owner's passkey).
 export global Words {
     in property <string> proof: "Touch ID";
+    // The monospace family for commands and codes (`tl shell studio`): a
+    // family name this OS ships (window_model::mono_family). Slint takes a
+    // name, not the generic "monospace".
+    in property <string> mono: "Menlo";
 }
 
 // Motion: the one animation (the waiting pulse) stops while the window is

@@ -146,6 +146,9 @@ export component AskCard inherits Rectangle {
     in property <bool> wide: false;
     callback pick(int);
     callback accept-ask();
+    // "Yes, no end": the second, explicit press of Accept with no end. The
+    // only way a card grants no end (common::answer::plan).
+    callback accept-no-end();
     callback decline-ask();
     callback details();
     // "Always accept from X…": Settings, with the choice open.
@@ -276,7 +279,7 @@ export component AskCard inherits Rectangle {
                     kind: ButtonKind.primary;
                     enabled: !root.ask.locked;
                     clicked => {
-                        root.accept-ask();
+                        root.accept-no-end();
                     }
                 }
                 Rectangle {
@@ -327,10 +330,11 @@ export component AskCard inherits Rectangle {
             }
             if root.ask.kind == 2: SplitAccept {
                 text: "Confirm with " + Words.proof;
-                icon: Icons.touch;
                 spoken: root.ask.owner-ready ? "Confirm with " + Words.proof + ": " + root.ask.peer + " gets " + root.ask.what + " for " + root.length-label : "Confirm with " + Words.proof + ", not available yet: " + root.ask.owner-why;
                 primary: root.ask.focused;
                 enabled: !root.ask.locked && root.ask.owner-ready;
+                // One length offered: nothing to choose, no chevron.
+                has-lengths: root.ask.lengths.length > 1;
                 length-spoken: "Change how long " + root.ask.peer + " gets " + root.ask.what + ", now " + root.length-label;
                 choosing <=> root.choosing;
                 clicked => {

@@ -43,6 +43,8 @@ pub struct Device {
     /// Its name inside the owner's mesh (`dvps.lion`).
     pub mesh: String,
     pub ephemeral: bool,
+    /// The groups it joined into with a join key (`membership.groups`).
+    pub groups: Vec<String>,
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -69,6 +71,7 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 address: d["address"].as_str().unwrap_or_default().to_string(),
                 mesh: d["mesh"].as_str().unwrap_or_default().to_string(),
                 ephemeral: d["ephemeral"].as_bool().unwrap_or(false),
+                groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)).collect(),
             })
         })
         .collect();
@@ -529,11 +532,22 @@ pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
 pub struct Fleet {
     pub here: bool,
     pub lines: Vec<(String, String, String, String)>,
+    /// The groups each device joined into, from the join keys it used
+    /// (`keys --json`: a key's groups and the devices that used it).
+    pub members: Vec<(String, Vec<String>)>,
+}
+
+impl Fleet {
+    /// The groups `device` is in, as the join keys it used say.
+    pub fn groups_of(&self, device: &str) -> Vec<String> {
+        self.members.iter().find(|(d, _)| d == device).map(|(_, g)| g.clone()).unwrap_or_default()
+    }
 }
 
 /// From `owner list --json`, `pending list --json` and `keys --json`.
-/// Groups and rules arrive with #964 (`groups`, `rules` there); until then
-/// those lines are left out.
+/// Groups are the join keys' groups (a key names the groups its devices
+/// join); the rules ("Who can do what") arrive with #964, and until then
+/// that line is left out.
 pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value>, here: &str) -> Fleet {
     let creds = owner.and_then(|o| o["credentials"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let live = |c: &&Value| c["live"].as_bool() == Some(true);
@@ -580,7 +594,32 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
         if key_words.is_empty() { "None yet".into() } else { key_words.join(" · ") },
         "Manage".into(),
     ));
-    Fleet { here: true, lines }
+    let str_list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<String>>();
+    let mut groups: Vec<String> = vec![];
+    let mut members: Vec<(String, Vec<String>)> = vec![];
+    for k in ks {
+        let kg = str_list(&k["groups"]);
+        for g in &kg {
+            if !groups.contains(g) {
+                groups.push(g.clone());
+            }
+        }
+        for d in str_list(&k["devices"]) {
+            let i = members.iter().position(|(n, _)| *n == d).unwrap_or_else(|| {
+                members.push((d.clone(), vec![]));
+                members.len() - 1
+            });
+            for g in &kg {
+                if !members[i].1.contains(g) {
+                    members[i].1.push(g.clone());
+                }
+            }
+        }
+    }
+    if !groups.is_empty() {
+        lines.push(("Groups".into(), groups.len().to_string(), groups.join(", "), "Manage".into()));
+    }
+    Fleet { here: true, lines, members }
 }
 
 /// One setting from `set --json`.
@@ -779,6 +818,19 @@ pub fn this_word() -> &'static str {
 /// passkey.
 pub fn proof_word() -> &'static str {
     if cfg!(target_os = "macos") { "Touch ID" } else { "your passkey" }
+}
+
+/// The monospace family this OS ships, for commands and codes: Slint
+/// matches a family by name, so the generic "monospace" would fall back to
+/// the proportional face.
+pub fn mono_family() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(windows) {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
 }
 
 /// Quote one argument for a POSIX shell.
@@ -1066,6 +1118,16 @@ mod tests {
         assert_eq!(f.lines[0].2, "This Mac (device key) · iPhone · YubiKey", "a removed key is not listed; no Touch ID is claimed");
         assert_eq!((f.lines[1].1.as_str(), f.lines[1].2.as_str()), ("1", "Freeze old-laptop · from studio"));
         assert_eq!(f.lines[2].2, "home-servers (reusable, 3 used) · 3f9c (0/1 used)");
+        assert_eq!(f.lines.len(), 3, "no Groups line when no key names a group; no rules line before #964");
+        let keys = json!({"keys": [
+            {"name": "home-servers", "used": 3, "groups": ["home", "servers"], "devices": ["nas", "dvps"]},
+            {"name": "gpu-box", "uses": 1, "used": 1, "groups": ["servers"], "devices": ["gpu"]}
+        ]});
+        let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
+        assert_eq!(f.lines[3], ("Groups".to_string(), "2".to_string(), "home, servers".to_string(), "Manage".to_string()));
+        assert_eq!(f.groups_of("nas"), ["home", "servers"]);
+        assert_eq!(f.groups_of("gpu"), ["servers"]);
+        assert!(f.groups_of("studio").is_empty(), "joined without a key: no group is claimed");
         let elsewhere = json!({"credentials": [{"kind": "device", "here": false, "live": true}]});
         assert_eq!(fleet(Some(&elsewhere), None, None, "x"), Fleet::default(), "the owner key is on another device");
         let cut = json!({"credentials": [{"kind": "device", "here": true, "live": false}]});

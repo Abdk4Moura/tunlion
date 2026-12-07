@@ -8,7 +8,7 @@
 //! NAME` (#964), `requests`, `status`, `set`, `owner list`, `pending list`,
 //! `keys` and `reach`. Every action is one CLI verb: `requests
 //! approve|deny` after a fresh read finds the same ask still waiting
-//! (`common::answer::plan_window`), `set`, `grant`/`revoke` for Extend and
+//! (`common::answer::plan`), `set`, `grant`/`revoke` for Extend and
 //! End now, `mount`, `shell --request`. Open a shell starts the system
 //! terminal running `tl shell NAME` (Q4). No daemon API, no second reader of
 //! tunlion's files, no second signer.
@@ -94,6 +94,9 @@ pub struct State {
     read_failed: Option<String>,
     read_at: u64,
     undo: Option<Undo>,
+    /// When End now ended a device's access here, by device: its line says
+    /// "nothing · ended 14:35" until it holds something here again.
+    ended: HashMap<String, u64>,
     /// `grants --json` (#1002): None where the CLI has no such command,
     /// and End now, Extend and Undo are then not available.
     grants: Option<Vec<common::grants::Grant>>,
@@ -139,6 +142,7 @@ impl State {
             read_failed: None,
             read_at: now,
             undo: None,
+            ended: HashMap::new(),
             grants: None,
             grant_busy: false,
             preview: None,
@@ -288,7 +292,7 @@ fn os_key() -> &'static str {
 /// The ask cards, numeric asks first, then signed requests, then (preview)
 /// a file offer.
 fn card_rows(s: &State) -> Vec<AskRow> {
-    let at = crate::AskPlace { here: &s.here, person: None, no_end: true };
+    let at = crate::AskPlace { here: &s.here, person: None };
     let mut out: Vec<AskRow> = s
         .rows
         .iter()
@@ -318,7 +322,7 @@ fn card_rows(s: &State) -> Vec<AskRow> {
 /// one needs `--widen`, the owner's explicit choice in a terminal), and No
 /// end only when it asked for no end.
 fn signed_lengths(r: &wm::Signed, now: u64) -> Vec<(String, String)> {
-    let all = crate::ask_lengths(None, true);
+    let all = crate::ask_lengths(None);
     let left = r.until.map(|u| u.saturating_sub(now));
     let today = common::length::today_minutes(now) * 60;
     let mut l: Vec<(String, String)> = all
@@ -352,7 +356,7 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
         Some(t) => format!("asks {}", wm::until_word(t, s.now)),
         None => "asks for no end".into(),
     });
-    let mut note = if q.here { String::new() } else { format!("{} can answer this itself, or you confirm from your primary device.", q.target) };
+    let mut note = if q.here { String::new() } else { format!("{} can answer this itself, or you confirm as the owner.", q.target) };
     if !q.note.is_empty() {
         note = [note, format!("\"{}\"", q.note)].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
     }
@@ -370,10 +374,12 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
         },
         note: note.into(),
         kind: if q.here { 0 } else { 2 },
-        // Owner proof from the window (Touch ID, design Q5) is not built:
-        // the button says so, and the terminal line is the way today.
-        owner_ready: false,
-        owner_why: format!("{} from this window is not available yet.", wm::proof_word()).into(),
+        // Owner proof from the window (Touch ID, design Q5) needs #964, so
+        // only a --preview render draws this card (card_rows): there it is
+        // the mockup's, its proof button ready. A live window never shows
+        // it, so no live button waits on what has not landed.
+        owner_ready: s.show_preview,
+        owner_why: SharedString::default(),
         step: if s.preview_str("/ask_step/key").is_some_and(|k| k == r.key.to_string()) { s.preview_str("/ask_step/step").unwrap_or_default().into() } else { SharedString::default() },
         focused: s.focus == Some(r.key),
         lengths: list(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()),
@@ -535,7 +541,12 @@ fn render_device(ui: &AppWindow, s: &State) {
     let off = d.online != Some(true);
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
-    let groups = view.map(wm::view_groups).unwrap_or_default();
+    // Its groups: its own view (#964) where there is one, else what the join
+    // key it used says (`devices --json` membership, `keys --json`).
+    let groups = view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| {
+        let g = if d.groups.is_empty() { s.fleet.groups_of(&d.name) } else { d.groups.clone() };
+        g.join(", ")
+    });
     ui.set_device(device_item(&d, s.now));
     ui.set_device_status(wm::status_line(&d, s.now).into());
     let their_device = s.preview_str(&format!("/people/{}", d.name));
@@ -591,6 +602,12 @@ fn render_device(ui: &AppWindow, s: &State) {
             grant_line = 0;
         }
         lines.extend(p.iter().map(plain_row));
+        if d.caps.is_empty()
+            && let Some(t) = s.ended.get(&d.name)
+            && let Some(l) = lines.first_mut()
+        {
+            l.extra = format!("ended {}", wm::local(*t, "%H:%M")).into();
+        }
         if person
             && let Some(dev) = their_device
             && lines.len() == 1
@@ -1025,7 +1042,7 @@ fn open_in_browser(route: &str) {
 }
 
 /// What Accept or Decline on a card runs: a consent-store ask goes
-/// through `common::answer::plan_window` after a fresh read; a signed
+/// through `common::answer::plan` after a fresh read; a signed
 /// request this device answers itself is one argv.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Planned {
@@ -1037,17 +1054,22 @@ impl State {
     /// The answer to the card `key`, with the length picked on it: who
     /// asked, the length's label, and what runs. None: no such card
     /// waiting, or one this window does not answer (another device's).
-    pub fn plan_answer(&self, key: i32, accept: bool, now: u64) -> Option<(Planned, String, String)> {
+    /// `no_end`: the press is "Yes, no end", the second step; a single
+    /// press never grants no end.
+    pub fn plan_answer(&self, key: i32, accept: bool, no_end: bool, now: u64) -> Option<(Planned, String, String)> {
         if let Some(r) = self.signed.iter().find(|r| r.key == key && r.done.is_none()) {
             let lens = signed_lengths(&r.req, now);
             let p = self.picked.get(&key).copied().unwrap_or(0).min(lens.len() - 1);
+            if accept && lens[p].0 == "never" && !no_end {
+                return None;
+            }
             let pick = if lens[p].0 == "today" { format!("{}m", common::length::today_minutes(now)) } else { lens[p].0.clone() };
             let argv = wm::signed_answer_args(&r.req, accept, &pick)?;
             return Some((Planned::Signed(argv), r.req.asker.clone(), lens[p].1.clone()));
         }
         let r = self.rows.iter().find(|r| r.ask.id as i32 == key && r.done.is_none())?;
         let a = &r.ask;
-        let lens = crate::ask_lengths(a.wants.as_deref(), true);
+        let lens = crate::ask_lengths(a.wants.as_deref());
         let p = self.picked.get(&key).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len() - 1);
         let req = common::answer::AnswerRequest {
             nonce: format!("window-{key}-{now}"),
@@ -1059,6 +1081,7 @@ impl State {
             accept,
             pick: lens[p].0.clone(),
             me: self.me.clone(),
+            no_end_confirmed: no_end,
         };
         Some((Planned::Ask(req), a.peer.clone(), lens[p].1.clone()))
     }
@@ -1066,20 +1089,20 @@ impl State {
     /// The argv Accept or Decline on card `key` would run now, against the
     /// asks as last read. For tests and the hands-on run; a press reads the
     /// asks again first.
-    pub fn answer_argv(&self, key: i32, accept: bool) -> Option<Vec<String>> {
-        match self.plan_answer(key, accept, self.now)?.0 {
+    pub fn answer_argv(&self, key: i32, accept: bool, no_end: bool) -> Option<Vec<String>> {
+        match self.plan_answer(key, accept, no_end, self.now)?.0 {
             Planned::Signed(a) => Some(a),
-            Planned::Ask(req) => common::answer::plan_window(&req, self.report.as_ref(), self.now, common::length::today_minutes(self.now)).ok(),
+            Planned::Ask(req) => common::answer::plan(&req, self.report.as_ref(), self.now, common::length::today_minutes(self.now)).ok(),
         }
     }
 }
 
 /// Accept or Decline the card with this key (see `State::plan_answer`).
-fn answer(c: &Ctx, key: i32, accept: bool) {
+fn answer(c: &Ctx, key: i32, accept: bool, no_end: bool) {
     if c.st.borrow().in_flight.is_some() {
         return;
     }
-    let Some((planned, peer, label)) = c.st.borrow().plan_answer(key, accept, common::now_secs()) else { return };
+    let Some((planned, peer, label)) = c.st.borrow().plan_answer(key, accept, no_end, common::now_secs()) else { return };
     let (argv, req) = match planned {
         Planned::Signed(a) => (a, None),
         Planned::Ask(r) => (vec![], Some(r)),
@@ -1093,11 +1116,11 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
     let c2 = c.clone();
     crate::off_thread(
         move || {
-            use common::answer::{Outcome, outcome, plan_window};
+            use common::answer::{Outcome, outcome, plan};
             let (ok, text) = match &req {
                 Some(req) => {
                     let today = common::length::today_minutes(req.at);
-                    let r = match plan_window(req, crate::read_requests().as_ref(), common::now_secs(), today) {
+                    let r = match plan(req, crate::read_requests().as_ref(), common::now_secs(), today) {
                         Ok(args) => {
                             let a: Vec<&str> = args.iter().map(String::as_str).collect();
                             outcome(req, common::run_cli_said(&a, Duration::from_secs(20)))
@@ -1189,11 +1212,15 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_accept_ask(move |key| answer(&c, key, true));
+        ui.on_accept_ask(move |key| answer(&c, key, true, false));
     }
     {
         let c = c.clone();
-        ui.on_decline_ask(move |key| answer(&c, key, false));
+        ui.on_accept_no_end(move |key| answer(&c, key, true, true));
+    }
+    {
+        let c = c.clone();
+        ui.on_decline_ask(move |key| answer(&c, key, false, false));
     }
     {
         let c = c.clone();
@@ -1385,6 +1412,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 common::grants::Outcome::Signed => {
                     let now = common::now_secs();
                     c.st.borrow_mut().undo = Some(Undo { device: name.clone(), caps: caps.clone(), until: now + UNDO_SECS });
+                    c.st.borrow_mut().ended.insert(name.clone(), now);
                     c.toast(format!("Ended {name}'s access to {}.", crate::lower_first(&c.st.borrow().here)), "Undo", false);
                     tick_undo(c);
                 }
@@ -1551,6 +1579,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                         .collect();
                     drop(s);
                     if missing.is_empty() {
+                        c.st.borrow_mut().ended.remove(&u.device);
                         c.say(1, format!("Undone. {}'s access is back as it was.", u.device));
                     } else {
                         c.say(2, format!("Undo didn't bring back {}'s {}: tunlion lists no grant that counts. Grant it again with `tunlion grant`.", u.device, missing.join(", ")));
@@ -1780,6 +1809,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     }
     ui.window().set_size(slint::LogicalSize::new(WIDTH, HEIGHT));
     ui.global::<crate::Words>().set_proof(wm::proof_word().into());
+    ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
     // Polling: every 5 s while focused, every 30 s when not, none while
@@ -1939,6 +1969,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     let c = wire(ui, &st);
     ui.global::<crate::Motion>().set_still(true);
     ui.global::<crate::Words>().set_proof("Touch ID".into());
+    ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let mut requests = v["requests"].clone();
     let mut status = v["status"].clone();
     let mut devices = v["devices"].clone();
@@ -1950,7 +1981,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         if let Some(o) = pv.as_object_mut() {
             o.remove("people");
             o.remove("grants_elsewhere");
-            o.remove("grants");
         }
     }
     match key {
@@ -1965,9 +1995,19 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         "stopped" => status["running"] = Value::Bool(false),
         "files" => pv["offer_live"] = pv["offer"].clone(),
-        "joined" | "ended" => {
+        "joined" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
                 d.push(pv["kim"].clone());
+            }
+        }
+        // After End now on kim: the read that follows shows kim with
+        // nothing here, on the page and in the sidebar alike.
+        "ended" => {
+            if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
+                let mut kim = pv["kim"].clone();
+                kim["caps"] = Value::Array(vec![]);
+                kim["capEnds"] = serde_json::json!({});
+                d.push(kim);
             }
         }
         // After End now: the read that follows shows sam with nothing here.
@@ -1982,7 +2022,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         _ => {}
     }
-    let grants = pv.get("grants").cloned().filter(|_| preview);
+    // `grants --json` (#1002, on main): live and preview renders alike.
+    let grants = pv.get("grants").cloned();
     let generation = st.borrow_mut().begin();
     {
         let mut s = st.borrow_mut();
@@ -2001,7 +2042,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             owner: Some(Some(v["owner"].clone())),
             pending: Some(v["pending"].clone()),
             keys: Some(v["keys"].clone()),
-            // #1002's grants: only a preview render has them.
             grants: Some(grants),
             view: None,
         },
@@ -2009,6 +2049,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     {
         let mut s = st.borrow_mut();
         s.now = now;
+        if matches!(key, "samend" | "ended") {
+            s.ended.insert(if key == "ended" { "kim" } else { "sam" }.into(), now);
+        }
         if key == "readfail" {
             s.devices = wm::devices(&devices);
             s.read_at = now - 33 * 60;
@@ -2075,7 +2118,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     if key == "noend" {
         // "No end" picked, then Accept pressed: the second step, in place.
-        let n = crate::ask_lengths(Some("1h"), true).len() - 1;
+        let n = crate::ask_lengths(Some("1h")).len() - 1;
         c.st.borrow_mut().picked.insert(key_of(8), n);
     }
     if key == "answered"

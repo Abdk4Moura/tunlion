@@ -40,6 +40,10 @@ pub struct AnswerRequest {
     pub pick: String,
     /// This device's name, for the confirmation.
     pub me: String,
+    /// "Yes, no end" was pressed: the second, explicit press of the no-end
+    /// two-step. Only then is `pick` "never" granted.
+    #[serde(default)]
+    pub no_end_confirmed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,8 +76,8 @@ impl AnswerRequest {
     }
 }
 
-/// Is a pick one the popover offers for this ask (`length::lengths`): never
-/// more than it offers, never no end.
+/// Is a pick one the cards offer for this ask (`length::lengths`): never
+/// more than they offer. No end is not a pick: see [`plan`].
 pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
     crate::length::lengths(wants).iter().any(|(v, _)| v == pick)
 }
@@ -81,18 +85,10 @@ pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
 /// What to run for `req`, given a fresh read of the asks (None: the CLI did
 /// not answer) and, for `today`, the minutes until local midnight. Either
 /// the CLI's arguments or the result to report without running anything.
+/// The popover (through the tray) and the window both offer "No end" as two
+/// steps in place: `never` is granted only with `no_end_confirmed`, set by
+/// the second, explicit press ("Yes, no end"), never by a single press.
 pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
-    plan_with(req, fresh, now, today_minutes, false)
-}
-
-/// [`plan`] for the app window, which also offers "No end" (`--for never`),
-/// confirmed there in two steps. The popover's answers come through the
-/// tray's [`plan`], which never grants no end.
-pub fn plan_window(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
-    plan_with(req, fresh, now, today_minutes, true)
-}
-
-fn plan_with(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64, no_end: bool) -> Result<Vec<String>, AnswerResult> {
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
         return Err(req.result(Outcome::Gone, format!("That press on {}'s ask is too old to act on. Nothing changed.", req.peer)));
     }
@@ -107,11 +103,37 @@ fn plan_with(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, toda
     if !req.accept {
         return Ok(vec!["requests".into(), "deny".into(), id]);
     }
-    if !(pick_ok(req.wants.as_deref(), &req.pick) || (no_end && req.pick == "never")) {
+    if !(pick_ok(req.wants.as_deref(), &req.pick) || (req.no_end_confirmed && req.pick == "never")) {
         return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", req.peer)));
     }
     let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
     Ok(vec!["requests".into(), "approve".into(), id, "--allow".into(), req.capability.clone(), "--for".into(), dur])
+}
+
+/// "Extend 1 hour" under the popover's Ending soon, handed to the tray on
+/// the same pipe as an answer. It names only what to extend: the tray reads
+/// the asks again and moves that end an hour past where it is now, through
+/// its own Extend (`grant`, then `revoke` of the old grant by name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtendRequest {
+    /// When it was pressed, Unix seconds.
+    pub at: u64,
+    /// The device whose access here ends soon.
+    pub extend: String,
+    /// Its capability that ends, in the CLI's names (`transfer`).
+    pub capability: String,
+}
+
+/// The `--for` window that moves `req`'s end an hour past where it is,
+/// from a fresh read; None when the press is too old or nothing of that
+/// device and capability ends soon any more. Pure.
+pub fn extend_window(req: &ExtendRequest, fresh: Option<&RequestsReport>, now: u64) -> Option<String> {
+    if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
+        return None;
+    }
+    let e = fresh?.ending_soon.iter().find(|e| e.name == req.extend && (e.cap.as_deref() == Some(req.capability.as_str()) || (e.cap.is_none() && e.caps.contains(&req.capability))))?;
+    let mins = e.ends.checked_sub(now)?.div_ceil(60);
+    Some(format!("{}m", mins + 60))
 }
 
 /// What the CLI's reply means. `cli` is its exit code and what it printed
@@ -198,10 +220,11 @@ pub fn gone_line(peer: &str) -> String {
 mod tests {
     use super::*;
 
-    /// No end: only the window's plan grants it; the popover's (the tray's
-    /// `plan`) refuses it whatever arrives on its pipe.
+    /// No end is two steps on every surface: a single press (a pick of
+    /// "never" without the second, explicit "Yes, no end") never grants it,
+    /// whatever arrives on the tray's pipe; the confirmed second press does.
     #[test]
-    fn no_end_is_the_windows_alone() {
+    fn no_end_is_granted_only_by_the_second_press() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
             "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "ending_soon": [],
             "asks": [{"ago": "1m ago", "capability": "transfer", "id": 7, "peer": "phone", "wants": "3d"}]
@@ -210,10 +233,39 @@ mod tests {
         let r = req(true, "never");
         let mut r = AnswerRequest { id: 7, at: 1000, ..r };
         r.wants = Some("3d".into());
-        assert!(plan(&r, Some(&fresh), 1000, 60).is_err(), "the tray never grants no end");
-        assert_eq!(plan_window(&r, Some(&fresh), 1000, 60).unwrap(), ["requests", "approve", "7", "--allow", "transfer", "--for", "never"]);
+        let e = plan(&r, Some(&fresh), 1000, 60).unwrap_err();
+        assert!(e.text.contains("can't be granted"), "a single press granted no end: {}", e.text);
+        // An old popover's line, without the field: a single press.
+        let line = serde_json::to_string(&r).unwrap().replace(",\"no_end_confirmed\":false", "");
+        assert!(!line.contains("no_end_confirmed"));
+        assert!(plan(&serde_json::from_str(&line).unwrap(), Some(&fresh), 1000, 60).is_err());
+        r.no_end_confirmed = true;
+        assert_eq!(plan(&r, Some(&fresh), 1000, 60).unwrap(), ["requests", "approve", "7", "--allow", "transfer", "--for", "never"]);
+        // The flag widens nothing else: a length past the offer stays refused.
+        r.pick = "45d".into();
+        assert!(plan(&r, Some(&fresh), 1000, 60).is_err());
         r.pick = "3d".into();
-        assert_eq!(plan(&r, Some(&fresh), 1000, 60).unwrap(), plan_window(&r, Some(&fresh), 1000, 60).unwrap(), "otherwise the same plan");
+        r.no_end_confirmed = false;
+        assert_eq!(plan(&r, Some(&fresh), 1000, 60).unwrap()[6], "3d");
+    }
+
+    #[test]
+    fn extend_moves_only_an_end_still_coming_by_an_hour() {
+        let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
+            "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "asks": [],
+            "ending_soon": [{"name": "sam", "cap": "transfer", "caps": ["transfer"], "ends": 1000 + 25 * 60}]
+        }))
+        .unwrap();
+        let r = ExtendRequest { at: 1000, extend: "sam".into(), capability: "transfer".into() };
+        assert_eq!(extend_window(&r, Some(&fresh), 1000).as_deref(), Some("85m"));
+        // An answer line is not an extend line, and the other way round.
+        assert!(serde_json::from_str::<ExtendRequest>(&serde_json::to_string(&req(true, "1h")).unwrap()).is_err());
+        assert!(serde_json::from_str::<AnswerRequest>(&serde_json::to_string(&r).unwrap()).is_err());
+        assert_eq!(extend_window(&ExtendRequest { capability: "shell".into(), ..r.clone() }, Some(&fresh), 1000), None, "not what ends");
+        assert_eq!(extend_window(&ExtendRequest { extend: "jane".into(), ..r.clone() }, Some(&fresh), 1000), None);
+        assert_eq!(extend_window(&r, Some(&fresh), 1000 + MAX_AGE_SECS + 1), None, "a stale press");
+        assert_eq!(extend_window(&r, None, 1000), None, "no read, nothing run");
+        assert_eq!(extend_window(&ExtendRequest { at: 3000, ..r }, Some(&fresh), 3000), None, "already ended");
     }
 
     fn req(accept: bool, pick: &str) -> AnswerRequest {
@@ -227,6 +279,7 @@ mod tests {
             accept,
             pick: pick.into(),
             me: "dvps".into(),
+            no_end_confirmed: false,
         }
     }
 
