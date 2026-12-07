@@ -429,7 +429,7 @@ fn rig(v: &Value) -> FilterRig {
             (k.clone(), (objs, locals(&s["local"]), time(&s["now"])))
         })
         .collect();
-    FilterRig { states, world, me, own }
+    FilterRig { states, world, me, own, overlay_sockets }
 }
 
 /// The model's single tracked flow, recorded the way the daemon records it:
