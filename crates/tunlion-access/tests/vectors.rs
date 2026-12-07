@@ -37,7 +37,7 @@ fn ips(v: &[&str]) -> Vec<IpAddr> {
     v.iter().map(|s| s.parse().unwrap()).collect()
 }
 
-/// The model's constants: GROUP_KIND, LISTENING,
+/// The model's constants: OWNER_DEVICES, HELD_ON, GROUP_KIND, LISTENING,
 /// IFACE_ADDRS (falling back to a device's v4 overlay address), LAN_NETS,
 /// OVERLAYS and WINDOW.
 fn world() -> World {
@@ -169,13 +169,25 @@ fn digest_ok(items: &Value, digest: &Value) -> bool {
     h[..16] == *digest.as_str().unwrap()
 }
 
-/// A declared kind: (rank, phrase).
-fn kind(v: &Value) -> (u8, bool) {
-    match v.as_str().unwrap() {
-        "passkey" => (2, false),
-        "phrase" => (2, true),
-        "device" => (1, false),
-        k => panic!("unknown credential kind {k}"),
+/// The model's HELD_ON: the device the cast's declaration of a key names.
+fn cast_holder(name: &Value) -> Option<String> {
+    let holder = match name.as_str().unwrap() {
+        "pkmac" | "okmac" => "mac",
+        "pkphone" | "okphone" => "phone",
+        "okT" => "eve",
+        _ => return None,
+    };
+    Some(holder.to_string())
+}
+
+/// An allowance; a `null` end stands until revoked.
+fn allowance(a: &[Value]) -> Allowance {
+    Allowance {
+        device: st(&a[1]),
+        subject: st(&a[2]),
+        verb: verb(a[3].as_str().unwrap()),
+        until: if a[4].is_null() { FOREVER } else { time(&a[4]) },
+        signer: signer(a.last().unwrap()),
     }
 }
 
@@ -187,21 +199,21 @@ fn object(v: &Value) -> Option<Object> {
     let k = a[0].as_str().unwrap();
     let last = a.last().unwrap();
     Some(match k {
-        "genesis" => {
-            let (rank, phrase) = kind(&a[2]);
-            Object::Genesis { cred: st(&a[1]), rank, phrase, held_on: a[3].as_str().map(str::to_string) }
-        }
-        "cred_add" => {
-            let (rank, phrase) = kind(&a[2]);
-            Object::CredAdd {
-                cred: st(&a[1]),
-                rank,
-                phrase,
-                held_on: a[3].as_str().map(str::to_string),
-                signer: signer(last),
-            }
-        }
-        "cred_rm" => Object::CredRm { cred: st(&a[1]), signer: signer(last) },
+        // A declaration: the rank of its declared kind, and the device it says
+        // holds the key (a 5-tuple names it; a 4-tuple takes the cast's).
+        "genesis" => Object::Genesis { cred: st(&a[1]), rank: a[2].as_u64().unwrap() as u8, held_on: cast_holder(&a[1]) },
+        "cred_add" => Object::CredAdd {
+            cred: st(&a[1]),
+            rank: a[2].as_u64().unwrap() as u8,
+            held_on: if a.len() == 5 { a[3].as_str().map(String::from) } else { cast_holder(&a[1]) },
+            signer: signer(last),
+        },
+        // ("cred_rm", c, keep, s) names the keys the removal keeps
+        "cred_rm" => Object::CredRm {
+            cred: st(&a[1]),
+            keep: if a.len() == 4 { a[2].as_array().unwrap().iter().map(st).collect() } else { BTreeSet::new() },
+            signer: signer(last),
+        },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "remove" => Object::Remove { device: st(&a[1]), signer: signer(last) },
@@ -222,15 +234,16 @@ fn object(v: &Value) -> Option<Object> {
             Object::Publish { device: d, service: svc, port, signer: signer(last) }
         }
         "grant" => Object::Grant(grant(a)),
-        "revoke" => Object::Revoke { grant: grant(a[1].as_array().unwrap()), signer: signer(last) },
+        "revoke" => {
+            let named = a[1].as_array().unwrap();
+            let of = match named[0].as_str().unwrap() {
+                "exception" => Revoked::Allowance(allowance(named)),
+                _ => Revoked::Grant(grant(named)),
+            };
+            Object::Revoke { of, signer: signer(last) }
+        }
         "never" => Object::Never { device: st(&a[1]), verb: verb(a[2].as_str().unwrap()), signer: signer(last) },
-        "exception" => Object::Exception {
-            device: st(&a[1]),
-            subject: st(&a[2]),
-            verb: verb(a[3].as_str().unwrap()),
-            until: time(&a[4]),
-            signer: signer(last),
-        },
+        "exception" => Object::Exception(allowance(a)),
         "authkey" => Object::AuthKey {
             key_id: st(&a[1]),
             groups: a[2].as_array().unwrap().iter().map(st).collect(),
@@ -335,7 +348,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 354, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 568, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");
