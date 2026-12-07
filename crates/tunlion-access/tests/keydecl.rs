@@ -146,6 +146,8 @@ fn enrol(d: &str, by: &str) -> Object {
     Object::Enrol { device: d.into(), until: FOREVER, signer: cred(by) }
 }
 
+// Enrolments these tests check are of x2, which nothing else enrols.
+
 /// [`owner_device_mesh`] with passkeys: pk1 and pk2, and the Mac's pkmac.
 fn passkey_mesh() -> Vec<Object> {
     let mut objs = owner_device_mesh();
@@ -183,12 +185,12 @@ fn ok_y() -> Vec<Object> {
 /// holds with a removed admitter.
 #[test]
 fn a_removal_keeps_what_it_names_and_nothing_else() {
-    let base = || [owner_device_mesh(), ok_z(), vec![enrol("x1", "okZ")]].concat();
+    let base = || [owner_device_mesh(), ok_z(), vec![enrol("x2", "okZ")]].concat();
     let none = [base(), vec![rm("okphone", &[], "phrase")]].concat();
     assert!(!live(&none, "okphone"), "the removed key still signs");
-    assert!(!live(&none, "okZ") && !member(&none, "x1") && !owner_device(&none, "x1"), "a key the removal did not keep counts");
+    assert!(!live(&none, "okZ") && !member(&none, "x2") && !owner_device(&none, "x1"), "a key the removal did not keep counts");
     let kept = [base(), vec![rm("okphone", &["okZ"], "phrase")]].concat();
-    assert!(live(&kept, "okZ") && member(&kept, "x1") && owner_device(&kept, "x1"), "a key the removal kept stopped counting");
+    assert!(live(&kept, "okZ") && member(&kept, "x2") && owner_device(&kept, "x1"), "a key the removal kept stopped counting");
     let later = [kept.clone(), ok_y()].concat();
     assert!(!live(&later, "okY") && !member(&later, "ci1"), "a key the removed key added and the removal did not keep counts");
     let frozen = [kept.clone(), vec![Object::Freeze(Freeze { device: "x1".into(), signer: cred("phrase") })]].concat();
@@ -247,20 +249,20 @@ fn re_adding_a_removed_key_does_not_bring_it_back() {
     let objs = [
         owner_device_mesh(),
         ok_z(),
-        vec![rm("okphone", &[], "phrase"), add("okphone", 1, Some("phone"), "phrase"), enrol("x1", "okphone")],
+        vec![rm("okphone", &[], "phrase"), add("okphone", 1, Some("phone"), "phrase"), enrol("x2", "okphone")],
     ]
     .concat();
-    assert!(!live(&objs, "okphone") && !live(&objs, "okZ") && !member(&objs, "x1"), "a re-add brought a removed key back");
+    assert!(!live(&objs, "okphone") && !live(&objs, "okZ") && !member(&objs, "x2"), "a re-add brought a removed key back");
 }
 
 /// Rank 2: the phrase's removal of pk1 keeps only the passkeys it names.
 #[test]
 fn the_phrases_removal_of_a_passkey_keeps_only_what_it_names() {
-    let pk3 = vec![add("pk3", 2, None, "pk1"), add("pk3", 2, None, "pk3"), enrol("x1", "pk3")];
+    let pk3 = vec![add("pk3", 2, None, "pk1"), add("pk3", 2, None, "pk3"), enrol("x2", "pk3")];
     let none = [passkey_mesh(), pk3.clone(), vec![rm("pk1", &[], "phrase")]].concat();
-    assert!(!live(&none, "pk1") && !live(&none, "pk3") && !member(&none, "x1"));
+    assert!(!live(&none, "pk1") && !live(&none, "pk3") && !member(&none, "x2"));
     let kept = [passkey_mesh(), pk3, vec![rm("pk1", &["pk3"], "phrase")]].concat();
-    assert!(live(&kept, "pk3") && member(&kept, "x1"), "a passkey the removal kept stopped counting");
+    assert!(live(&kept, "pk3") && member(&kept, "x2"), "a passkey the removal kept stopped counting");
 }
 
 /// Once the phrase removes a passkey pkT, nothing pkT signs counts: not its
@@ -278,7 +280,7 @@ fn the_phrases_removal_of_a_passkey_stands_against_what_that_passkey_signs() {
         rm("pkmac", &[], "pkT"),
         rm("phrase", &[], "pkT"),
         rm("okphone", &[], "pkT"),
-        enrol("x1", "pkT"),
+        enrol("x2", "pkT"),
         add("pk4", 2, None, "pkT"),
         add("pk4", 2, None, "pk4"),
         enrol("ci1", "pk4"),
@@ -290,7 +292,7 @@ fn the_phrases_removal_of_a_passkey_stands_against_what_that_passkey_signs() {
     let after = [before.clone(), vec![rm("pkT", &[], "phrase")]].concat();
     let later = [after.clone(), vec![add("pk3", 2, None, "phrase"), rm("pk3", &[], "pkT"), rm("pk3", &[], "pk4")]].concat();
     for objs in [&after, &later] {
-        assert!(!live(objs, "pkT") && !member(objs, "x1"), "pkT counts after the phrase removed it");
+        assert!(!live(objs, "pkT") && !member(objs, "x2"), "pkT counts after the phrase removed it");
         assert!(!live(objs, "pk4") && !member(objs, "ci1"), "a passkey pkT added counts after its removal kept nothing");
         for c in ["phrase", "pk1", "pk2", "pkmac", "okphone"] {
             assert!(live(objs, c), "{c} lost to pkT's removal");
