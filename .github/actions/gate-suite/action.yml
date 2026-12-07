@@ -126,11 +126,12 @@ runs:
           [cli/tests/signaling-freeze-gates.sh]=5
           [cli/tests/config-scope-gates.sh]=4
           [cli/tests/identity-relink-gates.sh]=3
-          # 16: J6 (send --json progress events before the result line) joined;
+          # 17: J6 (send --json progress events before the result line) joined;
           # K6 (add --via code --json prints the code event first), K6b (a
-          # device code certifies), K7 (a closed stdin pipe withdraws the
-          # code), K8 (temporary access under --json is still refused).
-          [cli/tests/scripting-contract-gates.sh]=16
+          # device code certifies), K6c (another owner's device is never
+          # member), K7 (a closed stdin pipe ends the code), K8 (temporary
+          # access under --json is still refused).
+          [cli/tests/scripting-contract-gates.sh]=17
           [cli/tests/net-blockers-gates.sh]=19
           [cli/tests/daemon-path-gates.sh]=8
           # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from

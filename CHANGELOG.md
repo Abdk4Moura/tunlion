@@ -19,9 +19,10 @@ release build failed and nothing was published under it.
   `tunlion add --for device|person --via code --json` runs with no
   terminal (a program shows the code): it prints the code as one event
   line, `{"event":"code","code":"..."}`, then a result line whose
-  `outcome` says what the pairing became (`member`, `paired`, `browser`,
-  `unconfirmed`). When its stdin is a pipe and the pipe closes, the code is
-  withdrawn. Temporary access (`add --allow`) keeps its terminal.
+  `outcome` says what the pairing became (`member`, `external`, `paired`,
+  `browser`, `unconfirmed`). When its stdin is a pipe and the pipe closes,
+  the command ends and the code is dead; the server frees its nameplate at
+  the timeout. Temporary access (`add --allow`) keeps its terminal.
 
 - tunlion no longer touches the system ssh setup on any device. It never
   writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`

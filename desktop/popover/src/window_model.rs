@@ -1041,7 +1041,7 @@ pub fn failure(said: &str) -> String {
 
 /// How Make a code ended, as (tone, line): 1 done, 2 not done, 3
 /// cancelled. `shown`: the code was on screen. The result line's `outcome`
-/// (`member`, `paired`, `browser`, `unconfirmed`) says what the pairing
+/// (`member`, `external`, `paired`, `browser`, `unconfirmed`) says what the pairing
 /// became; nothing is claimed that it does not say. Pure.
 pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, shown: bool, name: &str) -> (i32, String) {
     if cancelled {
@@ -1053,6 +1053,7 @@ pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, show
             Some("member") => (1, format!("They used the code. {name} is one of your devices now.")),
             Some("paired") => (1, format!("They used the code. {name} is paired with this device.")),
             Some("browser") => (1, format!("A browser used the code. {name} is paired with this device, but a browser can't be one of your devices.")),
+            Some("external") => (2, format!("{name} is paired with this device, but it belongs to another owner, so it is not one of your devices.")),
             Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If tunlion devices on {name} doesn't list your devices, make a code again.")),
             _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
         };
@@ -1423,6 +1424,9 @@ mod tests {
         let browser = code_end(Some(0), Some(&out("browser")), false, true, "phone").1;
         assert!(browser.contains("can't be one of your devices"), "a browser claim is never membership: {browser}");
         assert_eq!(code_end(Some(0), Some(&out("unconfirmed")), false, true, "phone").0, 2, "an unconfirmed certificate is not done");
+        let external = code_end(Some(0), Some(&out("external")), false, true, "phone");
+        assert_eq!(external.0, 2);
+        assert!(external.1.contains("not one of your devices"), "{}", external.1);
         let silent = code_end(Some(0), None, false, true, "phone").1;
         assert!(!silent.contains("one of your devices"), "exit 0 alone claims nothing: {silent}");
         let err = json!({"ok": false, "error": {"message": "the code expired"}});

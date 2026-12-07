@@ -135,6 +135,10 @@ fn codes_join_and_rename_say_only_what_the_cli_said() {
     assert!(ui.get_make_line().contains("can't be one of your devices"), "{}", ui.get_make_line());
     assert!(!ui.get_make_line().contains("is one of your devices now"));
 
+    let ui = made(&fake, "external", 0);
+    assert!(ui.get_make_line().contains("not one of your devices"), "{}", ui.get_make_line());
+    assert_eq!(ui.get_make_tone(), 2, "a device of another owner is not what was asked");
+
     let ui = made(&fake, "unconfirmed", 0);
     assert_eq!(ui.get_make_tone(), 2, "an unconfirmed certificate is not done");
 

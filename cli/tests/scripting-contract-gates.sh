@@ -41,6 +41,8 @@
 #        the first stdout line, joining with it pairs, and the result line
 #        says `"outcome":"paired"`. It refused for want of a terminal.
 #   K6b  the same with `--for device` on an owner: `"outcome":"member"`.
+#   K6c  the same joined by a device with its own identity: never
+#        `member` (`external`): nothing was certified.
 #   K7   its stdin is a pipe that closes (the program showing the code went
 #        away): add ends within seconds with one failure object.
 #   K8   `add --allow shell --expires 10m --json` with no terminal is still
@@ -523,6 +525,29 @@ then
 else
   bad "K6b: add --for device --via code --json (rc=$rc join=$jrc code='$KCODE')"
   tail -5 "$WORK/k6b.json.err"; tail -5 "$WORK/k6b-join.log"
+fi
+
+say "K6c: add --for device --via code --json joined by a device with its own identity: external, never member"
+DK6C="$WORK/cfg-K6c"; mkdir -p "$DK6C"
+env TUNLION_CONFIG_DIR="$DK6C" "$BIN" init --name boxc --recovery-file "$DK6C/rec.txt" --yes >/dev/null 2>&1
+k_add laptop6c device "$WORK/k6c.json"
+[ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6C" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6c-join.log" 2>&1
+jrc=$?
+wait "$KPID"; rc=$?
+echo "## add rc=$rc join rc=$jrc"; cat "$WORK/k6c.json"
+if [ -n "$KCODE" ] && "$PYV" - "$WORK/k6c.json" <<'PY'
+import json, sys
+docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert docs[0].get("event") == "code", docs
+last = docs[-1]
+assert last.get("outcome") != "member", docs
+assert last.get("outcome") == "external" or last.get("ok") is False, docs
+PY
+then
+  ok "K6c: a joiner of another owner is never reported as member"
+else
+  bad "K6c: add --for device reported a joiner of another owner as member (rc=$rc join=$jrc)"
+  tail -5 "$WORK/k6c.json.err"; tail -5 "$WORK/k6c-join.log"
 fi
 
 say "K7: add --via code --json whose stdin pipe closes withdraws the code (the program showing it went away)"

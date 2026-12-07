@@ -190,12 +190,12 @@ desktop-window-design.md with the owner's settled answers.
   code --json`. The CLI mints the words; its first line,
   `{"event":"code","code":"..."}`, is drawn large, with Copy code and Copy
   link, while the window waits for the result line, whose `outcome`
-  (member, paired, browser, unconfirmed) is all the window says about
+  (member, external, paired, browser, unconfirmed) is all the window says about
   what the pairing became. Cancel code, Escape or closing the window ends
   the command (SIGTERM on Unix, the kill on Windows) and says "Code
   cancelled". However the window ends, even killed, the code goes with
-  it: the window holds the command's stdin as a pipe, and the CLI
-  withdraws the code when that pipe closes. Let someone in's Show code
+  it: the window holds the command's stdin as a pipe, and the CLI ends
+  when that pipe closes (the server frees the nameplate at its timeout). Let someone in's Show code
   opens it for a person only, and says that the access and length picked
   are not applied (temporary-access codes are not made from the window).
 - **I have a code** runs `tunlion join -y --json -- CODE`, for a pairing
@@ -478,9 +478,9 @@ signing.
   menu as an interim gap, and are a **launch item**: they come back at
   launch as one-touch actions on the device's card, once Touch ID (#1037)
   and the requests work land. Until then, run them in a terminal.
-- **Make a code, cancelled:** ending `tunlion add` with SIGTERM does not
-  release the code's nameplate on the server, which holds it until its
-  timeout.
+- **Make a code, cancelled or its window gone:** the command ends and the
+  code is dead, but the server holds its nameplate until its timeout
+  (SIGTERM and a closed pipe alike release nothing server-side).
 - **Change groups and Fleet's Manage and Review** are not in the window
   (no CLI verb changes a device's groups); the CLI does the rest.
 

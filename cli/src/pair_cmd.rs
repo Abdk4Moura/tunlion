@@ -89,13 +89,15 @@ static STDIN_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 static STDIN_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The `--json` result word for how a code pairing ended, for the program
-/// that showed the code: `member` (one of this owner's devices), `paired`,
-/// `browser` (a browser claimed it: paired, never a member) or `unconfirmed`
-/// (certified, but the device did not confirm it). None for an outcome that
-/// is an error. Pure.
-pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_here: bool) -> Option<&'static str> {
+/// that showed the code: `member` (certified here, or already this owner's),
+/// `external` (one of my devices was asked, but it holds another identity:
+/// paired, not one of yours), `paired`, `browser` (a browser claimed it:
+/// paired, never a member) or `unconfirmed` (certified, but the device did
+/// not confirm it). None for an outcome that is an error. Pure.
+pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_here: bool, already_same_owner: bool) -> Option<&'static str> {
     match o {
-        EnrolOutcome::Fine if owner_asked_own || certified_here => Some("member"),
+        EnrolOutcome::Fine if certified_here || already_same_owner => Some("member"),
+        EnrolOutcome::Fine if owner_asked_own => Some("external"),
         EnrolOutcome::Fine | EnrolOutcome::DeviceNoAnswer => Some("paired"),
         EnrolOutcome::OwnerBrowserNotFleet => Some("browser"),
         EnrolOutcome::OwnerUnconfirmed => Some("unconfirmed"),
@@ -1990,7 +1992,7 @@ async fn pair_with_purpose(
                         // pairing became, in the result line.
                         if for_program && failed.is_none() {
                             let owner_asked_own = internal && load_owner_key().is_some();
-                            if let Some(w) = outcome_word(&outcome, owner_asked_own, issued_cert.is_some()) {
+                            if let Some(w) = outcome_word(&outcome, owner_asked_own, issued_cert.is_some(), same_person || same_identity_member) {
                                 ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
                             }
                         }
@@ -2140,7 +2142,7 @@ async fn pair_with_purpose(
         let ev = tokio::time::timeout(poll_interval, rx.recv()).await;
         if STDIN_CLOSED.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = sio.disconnect().await;
-            bail!("the program showing the code went away (its pipe closed), so the code was withdrawn");
+            bail!("the program showing the code went away (its pipe closed), so the code ended; the server frees it at its timeout");
         }
         let ev = match ev {
             Ok(Some(ev)) => ev,
@@ -3490,11 +3492,13 @@ mod enrol_flow_tests {
     #[test]
     fn the_json_result_names_what_a_code_pairing_became() {
         use super::{EnrolOutcome as O, outcome_word as w};
-        assert_eq!(w(&O::Fine, true, true), Some("member"));
-        assert_eq!(w(&O::Fine, false, false), Some("paired"), "a person, or a device here with no owner key");
-        assert_eq!(w(&O::OwnerBrowserNotFleet, true, false), Some("browser"), "a browser claim is never a member");
-        assert_eq!(w(&O::OwnerUnconfirmed, true, true), Some("unconfirmed"));
-        assert_eq!(w(&O::OwnerNotEnrolled { offer_seen: false, failed_proof: false }, true, false), None, "an error, not a result");
+        assert_eq!(w(&O::Fine, true, true, false), Some("member"));
+        assert_eq!(w(&O::Fine, true, false, true), Some("member"), "already this owner's");
+        assert_eq!(w(&O::Fine, true, false, false), Some("external"), "asked for mine, but it holds another identity: never member");
+        assert_eq!(w(&O::Fine, false, false, false), Some("paired"), "a person, or a device here with no owner key");
+        assert_eq!(w(&O::OwnerBrowserNotFleet, true, false, false), Some("browser"), "a browser claim is never a member");
+        assert_eq!(w(&O::OwnerUnconfirmed, true, true, false), Some("unconfirmed"));
+        assert_eq!(w(&O::OwnerNotEnrolled { offer_seen: false, failed_proof: false }, true, false, false), None, "an error, not a result");
     }
 
     #[test]
