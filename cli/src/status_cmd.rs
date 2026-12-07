@@ -278,6 +278,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                     "target": b.target,
                     "peers": b.peers.clone().unwrap_or_default(),
                     "bound": expose::bound_now(&bound, b, l3_ready),
+                    "families": if expose::bound_now(&bound, b, l3_ready) { bound.families.get(&b.port) } else { None },
                 })
             })
             .collect();
@@ -479,7 +480,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 _ => "any".into(),
             };
             let state = if expose::bound_now(&bound, &b, l3_ready) {
-                String::new()
+                format!("  {}", expose::family_text(bound.families.get(&b.port)))
             } else if !l3_ready {
                 ui::paint(ui::Tone::Warn, "  NOT bound (no live L3 endpoint)")
             } else {

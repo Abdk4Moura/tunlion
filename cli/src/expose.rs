@@ -64,6 +64,30 @@ pub struct BoundState {
     /// old record for :8080 must never satisfy the new request.
     pub bindings: std::collections::HashMap<u16, Binding>,
     pub errors: std::collections::HashMap<u16, String>,
+    pub families: std::collections::HashMap<u16, Families>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Families {
+    pub ipv4: bool,
+    pub ipv6: bool,
+    pub errors: Vec<String>,
+}
+
+pub fn family_text(f: Option<&Families>) -> String {
+    match f {
+        Some(f) => {
+            let names = match (f.ipv4, f.ipv6) {
+                (true, true) => "IPv4 and IPv6",
+                (true, false) => "IPv4 only",
+                (false, true) => "IPv6 only",
+                (false, false) => "no address family",
+            };
+            if f.errors.is_empty() { format!("bound on {names}") }
+            else { format!("bound on {names}: {}", f.errors.join("; ")) }
+        }
+        None => "bound; address families unknown".into(),
+    }
 }
 
 pub fn bound_state(daemon: Option<u32>) -> BoundState {
@@ -101,7 +125,10 @@ pub fn bound_state(daemon: Option<u32>) -> BoundState {
                 .collect()
         })
         .unwrap_or_default();
-    BoundState { ports, bindings, errors }
+    let families = v["families"].as_object().map(|m| m.iter().filter_map(|(k, value)| {
+        Some((k.parse::<u16>().ok()?, serde_json::from_value(value.clone()).ok()?))
+    }).collect()).unwrap_or_default();
+    BoundState { ports, bindings, errors, families }
 }
 
 /// The ports the daemon has recorded as bound.
@@ -209,7 +236,7 @@ pub async fn expose_cmd(
                 ui::glyph_arrow(),
                 target,
                 scope_str(&peers),
-                ui::paint(ui::Tone::Dim, &format!("[bound on the overlay, daemon pid {daemon}]")),
+                ui::paint(ui::Tone::Dim, &format!("[{}, daemon pid {daemon}]", family_text(bound_state(Some(daemon)).families.get(&port)))),
             ));
             // Without a TUN, peers reach this port as <this-device> through
             // their SOCKS proxy, and this side reaches theirs the same way; say how.
@@ -327,7 +354,7 @@ async fn print_list() -> Result<()> {
         // Distinguish REQUESTED from SERVED. Printing "exposed" for a port that
         // never bound is what let addr+expose look trustworthy with no endpoint.
         let mark = if crate::expose::bound_now(&state, &b, l3_ready) {
-            ui::paint(ui::Tone::Ok, "[bound]").to_string()
+            ui::paint(ui::Tone::Ok, &format!("[{}]", family_text(state.families.get(&b.port)))).to_string()
         } else if let Some(why) = state.errors.get(&b.port) {
             ui::paint(ui::Tone::Err, &format!("[NOT bound: {why}]")).to_string()
         } else if daemon.is_none() {
@@ -385,7 +412,7 @@ pub use imp::Exposer;
 
 #[cfg(l3)]
 mod imp {
-    use super::{load, Binding};
+    use super::{load, Binding, Families};
     use anyhow::Result;
     use filament_peerloop::mesh::MeshTunnel;
     use std::collections::HashMap;
@@ -399,7 +426,7 @@ mod imp {
     /// `expose` command reads it to fail loudly instead of claiming success.
     /// This is the record's text, with the maps in port order so the same state
     /// always reads the same (`record_bound` compares it). Pure.
-    fn bound_record(ports: &[u16], bindings: &HashMap<u16, Binding>, errors: &HashMap<u16, String>) -> String {
+    fn bound_record(ports: &[u16], bindings: &HashMap<u16, Binding>, errors: &HashMap<u16, String>, families: &HashMap<u16, Families>) -> String {
         let bindings: std::collections::BTreeMap<_, _> = bindings.iter().collect();
         let errors: std::collections::BTreeMap<_, _> = errors.iter().collect();
         serde_json::json!({
@@ -407,6 +434,7 @@ mod imp {
             "ports": ports,
             "bindings": bindings,
             "errors": errors,
+            "families": families.iter().collect::<std::collections::BTreeMap<_, _>>(),
         })
         .to_string()
     }
@@ -431,7 +459,7 @@ mod imp {
     /// that spawned the listener (to detect changes) with its task handle.
     pub struct Exposer {
         l3: Arc<dyn MeshTunnel>,
-        active: Mutex<HashMap<u16, (Binding, JoinHandle<()>)>>,
+        active: Mutex<HashMap<u16, (Binding, JoinHandle<()>, Families)>>,
         /// The bound record this process last wrote (see `record_bound`).
         recorded: std::sync::Mutex<Option<String>>,
     }
@@ -453,7 +481,7 @@ mod imp {
             // gate asks it as a localhost port (a share or shell), never by the
             // LAN rule. Record a port before its listener binds; clear it only
             // after its listener is gone.
-            let relayed = |active: &HashMap<u16, (Binding, JoinHandle<()>)>| {
+            let relayed = |active: &HashMap<u16, (Binding, JoinHandle<()>, Families)>| {
                 want.keys().chain(active.keys()).copied().collect::<Vec<u16>>()
             };
             filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
@@ -463,11 +491,11 @@ mod imp {
             // immediate rebind would race and fail with "address in use").
             let stale: Vec<u16> = active
                 .iter()
-                .filter(|(p, (b, _))| want.get(p) != Some(b))
+                .filter(|(p, (b, _, _))| want.get(p) != Some(b))
                 .map(|(p, _)| *p)
                 .collect();
             for p in stale {
-                if let Some((_, jh)) = active.remove(&p) {
+                if let Some((_, jh, _)) = active.remove(&p) {
                     jh.abort();
                     let _ = jh.await;
                 }
@@ -480,8 +508,8 @@ mod imp {
                     continue;
                 }
                 match self.clone().spawn(b.clone()).await {
-                    Ok(jh) => {
-                        active.insert(port, (b, jh));
+                    Ok((jh, families)) => {
+                        active.insert(port, (b, jh, families));
                     }
                     Err(e) => {
                         let why = e.to_string();
@@ -497,13 +525,14 @@ mod imp {
             let mut ports: Vec<u16> = active.keys().copied().collect();
             ports.sort_unstable();
             let bindings: HashMap<u16, Binding> =
-                active.iter().map(|(p, (b, _))| (*p, b.clone())).collect();
-            let text = bound_record(&ports, &bindings, &errors);
+                active.iter().map(|(p, (b, _, _))| (*p, b.clone())).collect();
+            let families = active.iter().map(|(p, (_, _, f))| (*p, f.clone())).collect();
+            let text = bound_record(&ports, &bindings, &errors, &families);
             record_bound(&mut self.recorded.lock().unwrap_or_else(|p| p.into_inner()), text);
             active.len()
         }
 
-        async fn spawn(self: Arc<Self>, b: Binding) -> Result<JoinHandle<()>> {
+        async fn spawn(self: Arc<Self>, b: Binding) -> Result<(JoinHandle<()>, Families)> {
             // Mode-agnostic listen on the overlay: a kernel TcpListener bound on the
             // overlay IP, or the userspace smoltcp listener (TUN-free). The accept +
             // splice below is identical either way.
@@ -512,6 +541,8 @@ mod imp {
                 .bind(b.port)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
+            let (ipv4, ipv6, errors) = listener.families();
+            let families = Families { ipv4, ipv6, errors };
             let jh = tokio::spawn(async move {
                 loop {
                     // Who may connect was decided at the packet layer.
@@ -532,7 +563,7 @@ mod imp {
                     });
                 }
             });
-            Ok(jh)
+            Ok((jh, families))
         }
     }
 
@@ -550,10 +581,10 @@ mod imp {
             let rev: HashMap<u16, Binding> = ports.iter().rev().map(|p| (*p, b(*p))).collect();
             let errs: HashMap<u16, String> = HashMap::from([(9001, "in use".into()), (9002, "denied".into())]);
             let errs2: HashMap<u16, String> = HashMap::from([(9002, "denied".into()), (9001, "in use".into())]);
-            assert_eq!(bound_record(&ports, &fwd, &errs), bound_record(&ports, &rev, &errs2));
+            assert_eq!(bound_record(&ports, &fwd, &errs, &HashMap::new()), bound_record(&ports, &rev, &errs2, &HashMap::new()));
             let mut changed = rev.clone();
             changed.insert(8000, Binding { port: 8000, target: "127.0.0.1:1".into(), peers: None });
-            assert_ne!(bound_record(&ports, &fwd, &errs), bound_record(&ports, &changed, &errs));
+            assert_ne!(bound_record(&ports, &fwd, &errs, &HashMap::new()), bound_record(&ports, &changed, &errs, &HashMap::new()));
         }
     }
 }
@@ -591,6 +622,7 @@ mod tests {
             ports: vec![9110],
             bindings: [(9110, want.clone())].into_iter().collect(),
             errors: Default::default(),
+            families: Default::default(),
         };
         assert_eq!(classify_bind(&bound, &want, true), BindOutcome::Bound);
         // A bound RECORD is not enough when the endpoint is gone: this is the
@@ -609,6 +641,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            families: Default::default(),
         };
         assert_eq!(
             classify_bind(&refused, &want, true),
@@ -706,6 +739,7 @@ mod tests {
             ports: vec![8080],
             bindings: [(8080, b.clone())].into_iter().collect(),
             errors: Default::default(),
+            families: Default::default(),
         };
         assert!(bound_now(&state, &b, true));
         assert!(!bound_now(&state, &b, false), "L3 down means NOT bound");

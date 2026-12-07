@@ -200,22 +200,70 @@ impl tokio::io::AsyncWrite for OverlayStream {
 /// A mode-agnostic overlay listener. `accept` yields the next connection and the
 /// peer's overlay SOURCE address (the expose allowlist matches on it).
 pub enum OverlayListener {
-    Kernel(tokio::net::TcpListener),
-    Netstack(NetstackListener),
+    Kernel { v4: Option<tokio::net::TcpListener>, v6: Option<tokio::net::TcpListener>, errors: Vec<String> },
+    Netstack(NetstackListener, bool),
 }
 
 impl OverlayListener {
     pub async fn accept(&self) -> Result<(OverlayStream, IpAddr)> {
         match self {
-            OverlayListener::Kernel(l) => {
-                let (s, src) = l.accept().await?;
+            OverlayListener::Kernel { v4, v6, .. } => {
+                let (s, src) = match (v4, v6) {
+                    (Some(a), Some(b)) => tokio::select! { result = a.accept() => result?, result = b.accept() => result? },
+                    (Some(a), None) | (None, Some(a)) => a.accept().await?,
+                    (None, None) => return Err(anyhow!("no overlay listener")),
+                };
                 Ok((OverlayStream::Kernel(s), src.ip()))
             }
-            OverlayListener::Netstack(nl) => {
+            OverlayListener::Netstack(nl, _) => {
                 let (s, src) = nl.accept().await?;
                 Ok((OverlayStream::Netstack(s), src.as_ipv6().into()))
             }
         }
+    }
+}
+
+async fn bind_kernel(v4_addr: Option<Ipv4Addr>, v6_addr: Option<Ipv6Addr>, port: u16) -> Result<OverlayListener> {
+    let mut errors = Vec::new();
+    let v6 = match v6_addr {
+        Some(addr) => match tokio::net::TcpListener::bind(std::net::SocketAddr::new(IpAddr::V6(addr), port)).await {
+            Ok(l) => Some(l), Err(e) => { errors.push(format!("IPv6: {e}")); None }
+        },
+        None => { errors.push("IPv6: overlay address not set".into()); None }
+    };
+    let v4 = match v4_addr {
+        Some(addr) => match tokio::net::TcpListener::bind(std::net::SocketAddr::new(IpAddr::V4(addr), port)).await {
+            Ok(l) => Some(l), Err(e) => { errors.push(format!("IPv4: {e}")); None }
+        },
+        None => { errors.push("IPv4: overlay address not set".into()); None }
+    };
+    if v4.is_none() && v6.is_none() { return Err(anyhow!(errors.join("; "))); }
+    Ok(OverlayListener::Kernel { v4, v6, errors })
+}
+
+#[cfg(test)]
+mod expose_listener_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn kernel_listener_accepts_both_families_and_reports_partial_failure() {
+        let probe = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let listener = bind_kernel(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST), port).await.unwrap();
+        assert_eq!(MeshListener::families(&listener), (true, true, vec![]));
+        for addr in [std::net::SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), std::net::SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port)] {
+            let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let (_, source) = listener.accept().await.unwrap();
+            assert_eq!(source.is_ipv4(), addr.is_ipv4());
+            drop(client);
+        }
+        drop(listener);
+        let occupied = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+        let partial = bind_kernel(Some(Ipv4Addr::LOCALHOST), Some(Ipv6Addr::LOCALHOST), port).await.unwrap();
+        let (v4, v6, errors) = MeshListener::families(&partial);
+        assert!(!v4 && v6 && errors.iter().any(|e| e.starts_with("IPv4:")));
+        drop(occupied);
     }
 }
 
@@ -736,11 +784,9 @@ impl L3 {
     /// userspace smoltcp listener. `expose` rides this so it is TUN-free.
     pub async fn bind(&self, port: u16) -> Result<OverlayListener> {
         match &self.netstack {
-            Some(ns) => Ok(OverlayListener::Netstack(ns.listen(port).await?)),
+            Some(ns) => Ok(OverlayListener::Netstack(ns.listen(port).await?, self.my_addr_v4().is_some())),
             None => {
-                let addr = self.my_addr().ok_or_else(|| anyhow!("L3 overlay address not set"))?;
-                let l = tokio::net::TcpListener::bind(std::net::SocketAddr::new(IpAddr::V6(addr), port)).await?;
-                Ok(OverlayListener::Kernel(l))
+                bind_kernel(self.my_addr_v4(), self.my_addr(), port).await
             }
         }
     }
@@ -1343,6 +1389,12 @@ impl MeshListener for OverlayListener {
             .await
             .map_err(|e| e.to_string())?;
         Ok((Box::new(stream), src))
+    }
+    fn families(&self) -> (bool, bool, Vec<String>) {
+        match self {
+            OverlayListener::Kernel { v4, v6, errors } => (v4.is_some(), v6.is_some(), errors.clone()),
+            OverlayListener::Netstack(_, v4) => (*v4, true, if *v4 { vec![] } else { vec!["IPv4: overlay address not set".into()] }),
+        }
     }
 }
 

@@ -257,6 +257,8 @@ impl<T> MeshStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite +
 pub trait MeshListener: Send + Sync {
     /// The next connection and its overlay source address.
     async fn accept(&self) -> Result<(Box<dyn MeshStream>, IpAddr), String>;
+    /// Address families actually served and any bind failures.
+    fn families(&self) -> (bool, bool, Vec<String>);
 }
 
 /// The mesh packet endpoint the receive loop drives.
