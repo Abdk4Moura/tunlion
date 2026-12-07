@@ -333,10 +333,11 @@ export component Popover inherits Window {
                                     root.open-view("send");
                                 }
                             }
-                            Button {
+                            // Hidden until Receive now (expect mode) lands: no
+                            // control that cannot act.
+                            if root.receive != 0: Button {
                                 text: root.receive == 2 ? "Receiving" : "Receive now";
-                                spoken: root.receive == 0 ? "Receive now, not available yet" : root.receive == 2 ? "Receiving, until " + root.receive-until : "Receive now: for 10 minutes your devices' files land without asking";
-                                enabled: root.receive != 0;
+                                spoken: root.receive == 2 ? "Receiving, until " + root.receive-until : "Receive now: for 10 minutes your devices' files land without asking";
                                 horizontal-stretch: 1;
                                 clicked => {
                                     root.receive-now();

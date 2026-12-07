@@ -842,6 +842,13 @@ fn sh_quote(s: &str) -> String {
     }
 }
 
+/// A device name plain enough to put on a terminal's command line: letters,
+/// digits, `.`, `-` and `_`, not starting with `-` or `.`, at most 253
+/// characters. Pure.
+pub fn shell_name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 253 && !n.starts_with(['-', '.']) && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
 /// The toast action that opens Settings when no terminal started.
 pub const PICK_TERMINAL: &str = "Open Settings";
 
@@ -904,6 +911,12 @@ fn terminal_command(os: &str, term: &str, line: &str, tl: &str, device: &str) ->
 /// (program, args) to try in order: the one picked in Settings (`chosen`),
 /// then the OS's usual ones. `tl` is the CLI the tray chose. Pure.
 pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+    // A device name can come from a peer. Windows' `cmd /K` parses its
+    // arguments again (`&`, `|`, `^`, quotes), so only a plain name ever
+    // reaches a terminal's command line, on every OS.
+    if !shell_name_ok(device) {
+        return vec![];
+    }
     let line = format!("{} shell {}", sh_quote(tl), sh_quote(device));
     let mut out = vec![];
     if let Some(t) = chosen.filter(|t| !t.is_empty()) {
@@ -1191,9 +1204,14 @@ mod tests {
         let mac = terminal_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", "dvps", None, None);
         assert_eq!(mac[0].0, "osascript");
         assert_eq!(mac[0].1[1], "tell application \"Terminal\" to do script \"/Applications/tunlion.app/Contents/MacOS/tunlion shell dvps\"");
-        // A name that is not plain is quoted for the shell, then for AppleScript.
-        let odd = terminal_commands("macos", "tl", "a b\"c", None, None);
-        assert_eq!(odd[0].1[1], "tell application \"Terminal\" to do script \"tl shell 'a b\\\"c'\"");
+        // A name that is not plain never reaches a terminal's command line,
+        // on any OS (Windows' cmd /K parses &, |, ^ and quotes).
+        for hostile in ["a&calc", "a|b", "a^b", "a\"b", "a'b", "a b", "a;b", "$(x)", "a`b`", "-e", ".x", "a%PATH%", "a\nb", ""] {
+            for os in ["windows", "macos", "linux"] {
+                assert!(terminal_commands(os, "tl", hostile, Some("wt"), Some("kitty")).is_empty(), "{os}: {hostile:?} reached a terminal");
+            }
+        }
+        assert!(shell_name_ok("dvps.lion") && shell_name_ok("media-pc") && shell_name_ok("old_laptop"));
         let lin = terminal_commands("linux", "/usr/bin/tunlion", "dvps.lion", None, Some("kitty"));
         assert_eq!(lin[0], ("kitty".to_string(), ["-e", "sh", "-c", "/usr/bin/tunlion shell dvps.lion"].map(String::from).to_vec()));
         assert_eq!(lin.len(), 5, "$TERMINAL, then the usual terminals in order");

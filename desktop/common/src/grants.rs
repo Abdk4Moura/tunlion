@@ -23,6 +23,9 @@ pub struct Grant {
     /// counts, revoked, ended, signer cut.
     pub state: String,
     pub counts: bool,
+    /// Its own end: Some(Some(t)) ends at t, Some(None) has no end (until
+    /// revoked), None when the CLI did not say.
+    pub until: Option<Option<u64>>,
 }
 
 /// `grants --json`. None when the CLI has no such command (main before
@@ -41,6 +44,11 @@ pub fn parse(v: &Value) -> Option<Vec<Grant>> {
                     summary: g["summary"].as_str().unwrap_or_default().to_string(),
                     state: g["state"].as_str().unwrap_or_default().to_string(),
                     counts: g["counts"].as_bool().unwrap_or(false),
+                    until: match g.get("until") {
+                        Some(Value::Null) => Some(None),
+                        Some(t) => t.as_u64().map(Some),
+                        None => None,
+                    },
                 })
             })
             .collect(),
@@ -170,6 +178,19 @@ mod tests {
         assert_eq!(for_cap(&r, "sam", "macbook", "shell"), None);
         assert_eq!(cap_of(&r[0]), Some("files"));
         assert_eq!(parse(&json!({"ok": false})), None, "no grants command: not available");
+    }
+
+    /// A grant's own end, for Undo: a time, no end (null), or not said
+    /// (absent), which is never read as no end.
+    #[test]
+    fn a_grants_end_is_read_and_absent_is_not_no_end() {
+        let g = parse(&json!({"ok": true, "grants": [
+            {"name": "aa", "summary": "s", "counts": true, "until": 1800000000},
+            {"name": "bb", "summary": "s", "counts": true, "until": null},
+            {"name": "cc", "summary": "s", "counts": true}
+        ]}))
+        .unwrap();
+        assert_eq!(g.iter().map(|x| x.until).collect::<Vec<_>>(), [Some(Some(1800000000)), Some(None), None]);
     }
 
     /// No window or tray command writes the capability store: grants and

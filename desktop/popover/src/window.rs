@@ -367,7 +367,7 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
         what: q.verb.replace("open a ", "").replace("open ", "").replace("send ", "").into(),
         title: format!("{} asks to {}", q.asker, q.verb).into(),
         sub: sub.join(" · ").into(),
-        warn: if shellish && q.here && s.person(&q.asker) == Some(true) {
+        warn: if shellish && q.here && s.person(&q.asker) != Some(false) {
             format!("A shell lets {} do anything you can on {}.", q.asker, crate::lower_first(&s.here)).into()
         } else {
             SharedString::default()
@@ -801,6 +801,10 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     match r.devices {
         Some(v) => {
             s.devices = wm::devices(&v);
+            // "ended HH:MM" lasts while the device holds nothing here: once
+            // it holds something again, a later end is not that one.
+            let holding: Vec<String> = s.devices.iter().filter(|d| !d.caps.is_empty()).map(|d| d.name.clone()).collect();
+            s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
         }
@@ -1244,6 +1248,10 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         let c = c.clone();
         ui.on_open_shell(move || {
             let name = c.st.borrow().sel.clone();
+            if !wm::shell_name_ok(&name) {
+                c.say(2, format!("{name}'s name has characters a terminal's command line could misread, so the window does not start one. Run tl shell in a terminal."));
+                return;
+            }
             let tl = common::which_cli::command_exe().display().to_string();
             let chosen = common::prefs().terminal;
             let cmds = wm::terminal_commands(os_key(), &tl, &name, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
@@ -1389,18 +1397,11 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 let Some(d) = s.device(&s.sel) else { return };
                 let Some(all) = s.grants.as_ref() else { return };
                 let mine = common::grants::of_device(all, &d.name, &s.me);
-                let caps: Vec<(String, Option<u64>)> = mine
-                    .iter()
-                    .filter_map(|g| common::grants::cap_of(g))
-                    .map(|v| {
-                        let cap = match v {
-                            "files" => "transfer",
-                            "folders" => "mount",
-                            o => o,
-                        };
-                        (v.to_string(), wm::cap_end(d, cap))
-                    })
-                    .collect();
+                // Undo re-grants each with its own end, as `grants --json`
+                // says it. An end the CLI did not say is never read as no
+                // end: then there is no Undo at all.
+                let caps: Option<Vec<(String, Option<u64>)>> =
+                    mine.iter().filter_map(|g| common::grants::cap_of(g).map(|v| (v, g.until))).map(|(v, until)| until.map(|u| (v.to_string(), u))).collect();
                 (d.name.clone(), mine.iter().map(|g| common::grants::revoke_args(&g.name)).collect::<Vec<_>>(), caps)
             };
             let (name, steps, caps) = plan;
@@ -1411,10 +1412,16 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             c.grant_steps(steps, move |c, r| match r {
                 common::grants::Outcome::Signed => {
                     let now = common::now_secs();
-                    c.st.borrow_mut().undo = Some(Undo { device: name.clone(), caps: caps.clone(), until: now + UNDO_SECS });
                     c.st.borrow_mut().ended.insert(name.clone(), now);
-                    c.toast(format!("Ended {name}'s access to {}.", crate::lower_first(&c.st.borrow().here)), "Undo", false);
-                    tick_undo(c);
+                    let here = crate::lower_first(&c.st.borrow().here);
+                    match &caps {
+                        Some(caps) => {
+                            c.st.borrow_mut().undo = Some(Undo { device: name.clone(), caps: caps.clone(), until: now + UNDO_SECS });
+                            c.toast(format!("Ended {name}'s access to {here}."), "Undo", false);
+                            tick_undo(c);
+                        }
+                        None => c.toast(format!("Ended {name}'s access to {here}. No Undo: tunlion did not say when it was to end."), "", false),
+                    }
                 }
                 common::grants::Outcome::Queued => c.say(3, common::grants::QUEUED_LINE),
                 common::grants::Outcome::Refused(why) => c.say(2, format!("Couldn't end {name}'s access: {why}")),
@@ -2246,6 +2253,22 @@ mod tests {
         assert!(two_hours.iter().any(|(v, _)| v == "1h"));
         let open = signed_lengths(&req("x", None), 10_000);
         assert_eq!(open.last().unwrap().0, "never", "it asked for no end: No end is offered (two steps)");
+    }
+
+    /// A signed request this device answers, asking for no end: a single
+    /// press never grants it; only the second, explicit press does.
+    #[test]
+    fn a_signed_request_grants_no_end_only_on_the_second_press() {
+        let mut s = State::new("me".into(), 10_000);
+        let req = wm::Signed { id: "aa".into(), asker: "jane".into(), verb: "open a shell".into(), target: "me".into(), until: None, note: String::new(), here: true };
+        let mut k = SIGNED_KEYS;
+        merge_signed(&mut s.signed, &[req], &mut k, 0);
+        let never = signed_lengths(&s.signed[0].req, 10_000).len() - 1;
+        s.picked.insert(SIGNED_KEYS, never);
+        assert!(s.plan_answer(SIGNED_KEYS, true, false, 10_000).is_none(), "a single press granted no end");
+        let Some((Planned::Signed(a), _, _)) = s.plan_answer(SIGNED_KEYS, true, true, 10_000) else { panic!("the second press") };
+        assert_eq!(a, ["requests", "approve", "aa", "--for", "never", "-y"]);
+        assert!(s.plan_answer(SIGNED_KEYS, false, false, 10_000).is_some(), "Decline needs no second step");
     }
 
     #[test]

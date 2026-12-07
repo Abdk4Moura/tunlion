@@ -3,7 +3,9 @@
 //! never runs `requests approve` or `requests deny` itself. It writes an
 //! [`AnswerRequest`] as one JSON line on its stdout, a pipe only the tray
 //! that started it holds, so nothing else (a file dropped in the state dir,
-//! another program) can ask the tray to grant. The tray, which outlives the
+//! another program) can ask the tray to grant. (Files the tray does act on,
+//! START_REQUEST and TRAY_SET_REQUEST, start the daemon or flip login and
+//! browser mode; none grants anything.) The tray, which outlives the
 //! popover, reads the asks again, runs the CLI, and writes the
 //! [`AnswerResult`] back as one JSON line on the popover's stdin; when that
 //! popover is gone, it shows the outcome as a notification instead. The

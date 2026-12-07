@@ -38,8 +38,12 @@ fn state(s: &str, preview: bool) -> pop::Popover {
 fn the_popover_draws_the_mockups_states() {
     i_slint_backend_testing::init_no_event_loop();
 
-    // jane asks for a shell: No end, then Accept, then Yes.
+    // jane asks for a shell: the warning, though the popover does not know
+    // who jane is (it fails safe); studio's folders ask has none.
     let ui = state("B/person", false);
+    assert!(by(&ui, "A shell lets jane do anything you can on this Mac.", AccessibleRole::Text).is_some() || by(&ui, "A shell lets jane do anything you can on this computer.", AccessibleRole::Text).is_some(), "the shell warning in the popover");
+    assert_eq!(ui.get_asks().row_data(0).unwrap().warn.as_str(), "", "no warning on a folders ask");
+    // No end, then Accept, then Yes.
     let (accept, no_end): (Rc<RefCell<Vec<i32>>>, Rc<RefCell<Vec<i32>>>) = Default::default();
     let a = accept.clone();
     ui.on_accept_ask(move |k| a.borrow_mut().push(k));
@@ -72,6 +76,9 @@ fn the_popover_draws_the_mockups_states() {
     // The noend render: the second step, in place.
     let ui = state("B/noend", false);
     assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");
+
+    // Receive now has not landed: no button for it in a live popover.
+    assert!(!ElementHandle::find_by_accessible_label(&ui, "Receive now").any(|_| true) && !ElementHandle::find_by_accessible_label(&ui, "Receive now, not available yet").any(|_| true), "a Receive now that cannot act");
 
     // Ending soon: Let it end, Extend 1 hour.
     let ui = state("B/ending", false);

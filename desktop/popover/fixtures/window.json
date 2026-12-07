@@ -978,6 +978,7 @@
     {
      "name": "5a1c000000000000000000000000000000000000000000000000000000000000",
      "summary": "from sam may send files on work-macbook-pro until 4 Dec 15:30",
+     "until": 1796398200,
      "state": "counts",
      "counts": true,
      "signed_by_this_device": true,
@@ -986,6 +987,7 @@
     {
      "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
      "summary": "from your devices may send files on work-macbook-pro until revoked",
+     "until": null,
      "state": "counts",
      "counts": true,
      "signed_by_this_device": false,

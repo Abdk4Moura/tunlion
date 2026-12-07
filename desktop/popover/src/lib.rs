@@ -240,7 +240,10 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
         peer: a.peer.clone().into(),
         title: format!("{} asks to {}", a.peer, window_model::ask_verb(&a.capability)).into(),
         sub: sub.join(" · ").into(),
-        warn: if a.capability == "shell" && at.person == Some(true) {
+        // A shell ask warns unless the asker is known to be one of your own
+        // devices: not knowing (the popover, a failed read, a person not yet
+        // listed) fails safe, with the warning.
+        warn: if a.capability == "shell" && at.person != Some(false) {
             format!("A shell lets {} do anything you can on {}.", a.peer, lower_first(at.here)).into()
         } else {
             SharedString::default()
@@ -318,13 +321,18 @@ pub fn ending_row(i: usize, e: &tunlion_desktop_common::api_types::EndingSoon, d
 /// notification.
 fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
     let Some(e) = st.borrow().report.as_ref().and_then(|r| r.ending_soon.get(k)).cloned() else { return };
-    let cap = e.cap.clone().or_else(|| e.caps.first().cloned()).unwrap_or_default();
-    let req = common::answer::ExtendRequest { at: common::now_secs(), extend: e.name.clone(), capability: cap };
+    // One capability's end, or (all its access ends together) every one,
+    // as the window's Extend does.
+    let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
+    let at = common::now_secs();
     let sent = {
         use std::io::Write;
-        let line = serde_json::to_string(&req).unwrap_or_default();
         let mut out = std::io::stdout().lock();
-        writeln!(out, "{line}").and_then(|_| out.flush())
+        caps.iter().try_for_each(|cap| {
+            let req = common::answer::ExtendRequest { at, extend: e.name.clone(), capability: cap.clone() };
+            writeln!(out, "{}", serde_json::to_string(&req).unwrap_or_default())
+        })
+        .and_then(|_| out.flush())
     };
     match sent {
         Ok(()) => {
@@ -486,33 +494,40 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
 /// change between a press and its handling). The tray runs it
 /// (common::answer), so closing the popover never loses the answer and its
 /// outcome is always shown, here or as a notification.
+/// The answer a press on ask `id` hands the tray, or None when there is
+/// nothing to hand: no such ask waiting, or a single press on "No end"
+/// (only the second press, "Yes, no end", grants it). Pure.
+fn answer_request(s: &State, id: u64, accept: bool, no_end: bool) -> Option<common::answer::AnswerRequest> {
+    let r = s.rows.iter().find(|r| r.ask.id == id && r.done.is_none())?;
+    let a = &r.ask;
+    let lens = ask_lengths(a.wants.as_deref());
+    let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
+    let pick = lens[p.min(lens.len() - 1)].0.clone();
+    if accept && pick == "never" && !no_end {
+        return None;
+    }
+    Some(common::answer::AnswerRequest {
+        nonce: format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
+        at: common::now_secs(),
+        id: a.id,
+        peer: a.peer.clone(),
+        capability: a.capability.clone(),
+        wants: a.wants.clone(),
+        accept,
+        pick,
+        me: s.me.clone(),
+        no_end_confirmed: no_end,
+    })
+}
+
 fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool, no_end: bool) {
     let req = {
         let s = st.borrow();
         if s.in_flight.is_some() || Instant::now() < s.guard_until {
             return;
         }
-        let Some(r) = s.rows.iter().find(|r| r.ask.id == id && r.done.is_none()) else { return };
-        let a = &r.ask;
-        let lens = ask_lengths(a.wants.as_deref());
-        let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-        let pick = lens[p.min(lens.len() - 1)].0.clone();
-        // A single press never grants no end: only "Yes, no end" does.
-        if accept && pick == "never" && !no_end {
-            return;
-        }
-        common::answer::AnswerRequest {
-            nonce: format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
-            at: common::now_secs(),
-            id: a.id,
-            peer: a.peer.clone(),
-            capability: a.capability.clone(),
-            wants: a.wants.clone(),
-            accept,
-            pick,
-            me: s.me.clone(),
-            no_end_confirmed: no_end,
-        }
+        let Some(req) = answer_request(&s, id, accept, no_end) else { return };
+        req
     };
     // One JSON line on stdout: a pipe only the tray that started this
     // popover holds.
@@ -1120,6 +1135,33 @@ mod tests {
         })
         .join();
         assert_eq!(outcome(&rx), Some(None), "died");
+    }
+
+    #[test]
+    fn a_shell_ask_warns_unless_the_asker_is_one_of_yours() {
+        let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None }, done: None };
+        let warn = |person| ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person }).warn.to_string();
+        assert_eq!(warn(Some(true)), "A shell lets jane do anything you can on this Mac.");
+        assert_eq!(warn(None), warn(Some(true)), "unknown asker (the popover, a failed read): the warning shows");
+        assert_eq!(warn(Some(false)), "", "one of your own devices");
+        let files = model::RowState { ask: tunlion_desktop_common::api_types::Ask { capability: "transfer".into(), ..r.ask.clone() }, done: None };
+        assert_eq!(ask_row(&files, None, None, false, &AskPlace { here: "This Mac", person: None }).warn.as_str(), "");
+    }
+
+    /// The popover hands the tray no end only for the second press; a
+    /// single press on "No end" hands it nothing at all.
+    #[test]
+    fn the_popover_hands_no_end_only_for_the_second_press() {
+        let mut s = State::new(Some("mac".into()), None);
+        let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None };
+        model::merge(&mut s.rows, &[ask]);
+        s.picked.insert(8, ask_lengths(None).len() - 1);
+        assert!(answer_request(&s, 8, true, false).is_none(), "a single press handed no end to the tray");
+        let r = answer_request(&s, 8, true, true).expect("the second press");
+        assert!(r.no_end_confirmed && r.pick == "never");
+        assert!(answer_request(&s, 8, false, false).is_some(), "Decline needs no second step");
+        s.picked.insert(8, 0);
+        assert!(!answer_request(&s, 8, true, false).unwrap().no_end_confirmed);
     }
 
     #[test]

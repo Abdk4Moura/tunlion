@@ -154,6 +154,30 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     ui.invoke_toast_press();
     until("Undo's answer", || ui.get_status_text().starts_with("Undo didn't bring back"));
 
+    // A grant whose end the CLI does not say (no `until` in `grants
+    // --json`): End now still ends it, but no Undo is offered, so nothing
+    // can come back with no end. A refused Extend first brings that read in.
+    fake.arm("denied", true);
+    let mut g: serde_json::Value = serde_json::from_str(&fake.grants).unwrap();
+    for x in g["grants"].as_array_mut().unwrap() {
+        x.as_object_mut().unwrap().remove("until");
+    }
+    std::fs::write(fake.dir.join("grants.json"), g.to_string()).unwrap();
+    let ui = sam_page();
+    btn(&ui, "Extend 1 hour").invoke_accessible_default_action();
+    until("the read after the refusal", || ui.get_status().eq(&2));
+    std::fs::write(fake.dir.join("mode"), "signed").unwrap();
+    let _ = std::fs::remove_file(fake.dir.join("argv.log"));
+    btn(&ui, "End sam's access now").invoke_accessible_default_action();
+    until("the toast", || ui.get_toast().starts_with("Ended sam's access"));
+    assert_eq!(ui.get_toast_action().as_str(), "", "Undo offered for an end tunlion did not say");
+    ui.invoke_toast_press();
+    for _ in 0..50 {
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(argv(&fake.dir), [format!("revoke {sam_grant} --json")], "nothing re-granted");
+
     // Queued: owner approval is needed; nothing happened, no Undo.
     fake.arm("queued", true);
     let ui = sam_page();
