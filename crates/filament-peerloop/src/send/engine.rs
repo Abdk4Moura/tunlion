@@ -290,6 +290,15 @@ enum Partner {
     NotOurs,
 }
 
+/// May a link carry the transfer yet? A code ceremony, a direct link (born
+/// verified by the pair-secret key) and a LAN link (authenticated device
+/// reservation) may; anything that only matched a roster channel hash must
+/// first PROVE the pairing secret over this link's fingerprints. This is the
+/// whole gate: a channel is a dial hint, never identity.
+fn may_carry(use_code: bool, direct: bool, lan: bool, proven: bool) -> bool {
+    use_code || direct || lan || proven
+}
+
 async fn offer_unfinished(
     outgoing: &Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
     t: &Arc<dyn Transport>,
@@ -534,6 +543,11 @@ async fn drive_over(
         .unwrap_or_else(|| Instant::now() + CLAIM_WINDOW);
     let mut last_activity = Instant::now();
     let mut established = false;
+    // Links that have PROVED the target's pairing secret back to us. A roster
+    // channel match only says which link MIGHT be the device: until the peer
+    // proves over this link's fingerprints, the link is neither active nor
+    // offered a single byte (the channel is a dial hint, not identity).
+    let mut peer_proven: HashSet<String> = HashSet::new();
     let mut sent_all_at: Option<Instant> = None;
     let mut ack_reprobed = false;
     let mut stored: HashMap<String, String> = HashMap::new();
@@ -1002,7 +1016,14 @@ async fn drive_over(
                     let proves = known_target
                         .as_ref()
                         .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec));
-                    if proves {
+                    // A direct link is born verified by the pair-secret key, and
+                    // a LAN link by its authenticated device reservation. Any
+                    // other link only matched a channel hash, so it must prove
+                    // before it can carry the transfer.
+                    let link = conn.link(&pid);
+                    let direct = link.is_some_and(|l| l.direct);
+                    let lan = link.is_some_and(|l| l.lan_binding.is_some());
+                    if proves && may_carry(use_code, direct, lan, peer_proven.contains(&pid)) {
                         conn.active = Some(pid.clone());
                     }
                 }
@@ -1182,6 +1203,34 @@ async fn drive_over(
                     }
                     if let Some(name) = v["stored"].as_str() {
                         stored.insert(id.to_string(), name.to_string());
+                    }
+                }
+                // The peer proves the pairing secret over THIS link's
+                // fingerprints. Only a passing proof makes a channel-bound link
+                // the target; anything else stays a dial hint.
+                Some("pair-proof") => {
+                    let Some((target_name, secret)) = known_target.clone() else { continue };
+                    if !conn.link_matches_device(&pid, &target_name, &secret) {
+                        continue;
+                    }
+                    let Some(l) = conn.link(&pid) else { continue };
+                    if l.direct || l.lan_binding.is_some() {
+                        continue;
+                    }
+                    let peer_uid = l.uid.clone().unwrap_or_default();
+                    let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await else { continue };
+                    let want = proof_for(&secret, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp);
+                    if v["mac"].as_str() != Some(want.as_str()) {
+                        continue;
+                    }
+                    peer_proven.insert(pid.clone());
+                    if !conn.is_active(&pid) {
+                        conn.active = Some(pid.clone());
+                    }
+                    if let Some(t) = conn.transport_of(&pid) {
+                        established = true;
+                        last_activity = Instant::now();
+                        offer_unfinished(&outgoing, &t).await?;
                     }
                 }
                 Some("pair-proof-ack") => {
@@ -1492,5 +1541,25 @@ mod key_gate_tests {
         let (_, _, mut host) = vector();
         host.proves_key = false;
         assert!(KeyGate::for_record(&host, "browser").is_none());
+    }
+}
+
+#[cfg(test)]
+mod carrier_gate_tests {
+    use super::may_carry;
+
+    /// The field defect this gate closes: a roster entry carrying a device's
+    /// channel hash made the sending side treat that link as the device and
+    /// offer the file before the peer proved anything. Only the proven case
+    /// (or a transport that authenticates by itself) may carry.
+    #[test]
+    fn a_channel_bound_link_carries_nothing_until_the_peer_proves() {
+        // Revert arm: delete the gate and let the ChannelReady arm set active on
+        // `proves` alone; this assertion then fails.
+        assert!(!may_carry(false, false, false, false), "a channel match alone must carry nothing");
+        assert!(may_carry(false, false, false, true), "a passed proof may carry");
+        assert!(may_carry(false, true, false, false), "a direct link is born verified");
+        assert!(may_carry(false, false, true, false), "a LAN link is authenticated by its reservation");
+        assert!(may_carry(true, false, false, false), "a code ceremony authenticates the session");
     }
 }
