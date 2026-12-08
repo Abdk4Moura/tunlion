@@ -151,12 +151,12 @@ fn the_popover_draws_the_specs_states() {
     assert_eq!(proof.accessible_enabled(), Some(true));
     assert!(by(&ui, "Nobody answers on old-laptop, so it came to you.", AccessibleRole::Text).is_some(), "the context line");
     let ui = state("B/touch", true);
-    assert!(by(&ui, "Cancel", AccessibleRole::Button).is_some(), "the proof waits with Cancel");
+    assert!(by(&ui, "Cancel Touch ID, nothing is signed", AccessibleRole::Button).is_some(), "the proof waits with Cancel");
     assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
     let ui = state("B/cancelled", true);
     assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
     let ui = state("B/unavailable", true);
-    let disabled = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available now"))));
+    let disabled = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available now")));
     let disabled = disabled.expect("the unavailable proof's button");
     assert_eq!(disabled.accessible_enabled(), Some(false));
 
