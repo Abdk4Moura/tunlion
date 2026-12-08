@@ -15,6 +15,7 @@ name: desktop-weight
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "desktop/**"
       - "cli/src/api_types.rs"
@@ -39,6 +40,7 @@ concurrency:
 
 jobs:
   boundary:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -104,6 +106,7 @@ jobs:
             window-renders/*.png
 
   weight:
+    if: ${{ !github.event.pull_request.draft }}
     needs: boundary
     strategy:
       fail-fast: false
@@ -389,6 +392,7 @@ jobs:
   # stepped aside, so no app file was running when NSIS replaced the files,
   # and the app came back.
   update-windows:
+    if: ${{ !github.event.pull_request.draft }}
     needs: boundary
     runs-on: windows-latest
     steps:

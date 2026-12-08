@@ -34,11 +34,16 @@ on:
       - ".github/workflows/browser-gates.yml"
       - "cli/tests/known-device*"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "frontend/**"
       - "backend/**"
       - ".github/workflows/browser-gates.yml"
       - "cli/tests/known-device*"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   # Gate 16 of cli/tests/gates.sh: a real Chromium tab consents to remember a
@@ -49,7 +54,7 @@ jobs:
   # workflow does not start for CLI-only changes (scripts/check_ci_paths.py),
   # and a frontend change is what can break the browser half.
   known-device:
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -124,7 +129,7 @@ jobs:
 
   gates:
     # Frontend unit tests: nothing to do for a CLI-only edge build.
-    if: ${{ github.event_name != 'workflow_run' }}
+    if: ${{ !github.event.pull_request.draft && (github.event_name != 'workflow_run') }}
     runs-on: ubuntu-latest
     # 40: the same-room pairing gate runs 40 real pairings.
     timeout-minutes: 40

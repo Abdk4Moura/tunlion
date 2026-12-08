@@ -137,6 +137,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'cli/src/**'
       # The gates exercise the transport and the crates behind it, so a change there has to
@@ -197,6 +198,7 @@ env:
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   # BUILD ONCE. Every shard used to run its own `cargo build --profile ci-test`
@@ -206,7 +208,7 @@ jobs:
   # runs whenever ANY shard would (core-web's condition is the wider one).
   build:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false') }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     name: gate suite (build)
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -287,7 +289,7 @@ jobs:
 
   gate-suite:
     needs: [changes, build]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: gate suite (ubuntu, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     # The suite now includes the Windows-follow-up gates plus slower cold fixtures;
@@ -306,7 +308,7 @@ jobs:
 
   gate-suite-core-web:
     needs: [changes, build]
-    if: ${{ !cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false') }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     name: gate suite (ubuntu, core-web)
     runs-on: ubuntu-latest
     timeout-minutes: 35

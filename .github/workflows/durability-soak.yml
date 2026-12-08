@@ -35,6 +35,7 @@ on:
         default: 150
         type: number
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     # Deliberately narrow: only a change to the harness itself re-runs the soak.
     # Normal PRs still carry the ordinary test/gates workflows.
     paths:
@@ -47,7 +48,7 @@ permissions:
 
 concurrency:
   group: durability-soak-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   RUSTC_WRAPPER: sccache
@@ -56,6 +57,7 @@ env:
 
 jobs:
   soak:
+    if: ${{ !github.event.pull_request.draft }}
     name: shell/link soak (linux, loopback)
     runs-on: ubuntu-latest
     timeout-minutes: 30

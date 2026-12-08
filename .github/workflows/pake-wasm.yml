@@ -19,6 +19,7 @@ on:
       - "frontend/src/pake/**"
       - ".github/workflows/pake-wasm.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/filament-pair/**"
       - "pake/**"
@@ -26,8 +27,13 @@ on:
       - ".github/workflows/pake-wasm.yml"
   workflow_dispatch: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   wasm:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:

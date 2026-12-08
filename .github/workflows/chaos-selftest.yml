@@ -6,14 +6,20 @@ name: Chaos fuzzer selftest
 # so a change to the fuzzer cannot silently break its rules.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: ["fuzz/**", ".github/workflows/chaos-selftest.yml"]
   push:
     branches: [main]
     paths: ["fuzz/**", ".github/workflows/chaos-selftest.yml"]
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   selftest:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

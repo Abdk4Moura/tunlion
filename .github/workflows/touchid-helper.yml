@@ -12,6 +12,7 @@ name: Touch ID helper
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "cli/macos/touchid/**"
       - "cli/src/touchid.rs"
@@ -39,6 +40,7 @@ concurrency:
 
 jobs:
   helper:
+    if: ${{ !github.event.pull_request.draft }}
     name: Touch ID helper (macOS)
     runs-on: macos-latest
     timeout-minutes: 45

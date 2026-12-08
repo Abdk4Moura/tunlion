@@ -20,6 +20,7 @@ on:
   # run to notice. Those paths are watched now, and a weekly run catches drift
   # that no PR touches (a new toolchain, a yanked dependency, runner images).
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'cli/src/mount_*.rs'
       - 'cli/src/mount_proto.rs'
@@ -38,11 +39,12 @@ concurrency:
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   mount-windows:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: mount (windows, WinFsp)
     runs-on: windows-latest
     timeout-minutes: 20
@@ -72,7 +74,7 @@ jobs:
   # cannot load, so the adapter is checked, not mounted.
   mount-macos:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: mount (macos, check)
     runs-on: macos-latest
     timeout-minutes: 30
