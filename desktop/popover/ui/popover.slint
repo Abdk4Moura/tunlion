@@ -192,6 +192,8 @@ export component Popover inherits Window {
                             color: Theme.sub;
                             wrap: word-wrap;
                             horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: root.note;
                         }
                         Button {
                             text: "Try again";
@@ -208,11 +210,15 @@ export component Popover inherits Window {
                             text: "Nothing is waiting on you.";
                             font-size: TypeSize.body;
                             color: Theme.ink;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Nothing is waiting on you.";
                         }
                         Text {
                             text: "New requests show here and as a notification.";
                             font-size: TypeSize.small;
                             color: Theme.sub;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "New requests show here and as a notification.";
                         }
                     }
                     if root.asks.length > 0: VerticalLayout {

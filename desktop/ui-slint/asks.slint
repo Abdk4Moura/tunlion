@@ -248,6 +248,8 @@ export component AskCard inherits Rectangle {
             font-size: TypeSize.small;
             color: Theme.sub;
             wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.asker-note;
         }
         if root.ask.asker-note != "" && root.ask.done != "": Text {
             text: root.ask.asker-note;
@@ -262,6 +264,8 @@ export component AskCard inherits Rectangle {
             font-size: TypeSize.small;
             color: Theme.sub;
             wrap: word-wrap;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.note;
         }
         if root.ask.note != "" && root.ask.done != "": Text {
             text: root.ask.note;

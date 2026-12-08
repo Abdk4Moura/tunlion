@@ -171,6 +171,8 @@ component Why inherits HorizontalLayout {
         color: Theme.sub;
         vertical-alignment: center;
         wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.text;
     }
     if root.cmd != "": VerticalLayout {
         alignment: center;
@@ -1428,6 +1430,8 @@ export component AppWindow inherits Window {
                                         text: "The background service didn't answer, so nothing was shown. Try again.";
                                         color: Theme.ink;
                                         wrap: word-wrap;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "The background service didn't answer, so nothing was shown. Try again.";
                                     }
                                     HorizontalLayout {
                                         Button {
@@ -1447,11 +1451,15 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: "Nothing is waiting on you.";
                                         color: Theme.ink;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "Nothing is waiting on you.";
                                     }
                                     Text {
                                         text: "New requests show here and as a notification.";
                                         font-size: TypeSize.small;
                                         color: Theme.sub;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "New requests show here and as a notification.";
                                     }
                                 }
                             }
