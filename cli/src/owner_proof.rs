@@ -1074,7 +1074,12 @@ pub(crate) fn touchid_key_offerable(
 /// may count again after an unfreeze.
 fn touchid_key_kept<'c>(creds: &'c [CredentialSummary], public: &[u8; 33]) -> Option<&'c CredentialSummary> {
     let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
-    creds.iter().find(|c| c.key == key && (c.live || !c.removed))
+    // Live, or cut but able to count again (a frozen holder). A credential
+    // dropped with the key that added it is gone for good and must not block
+    // creating a new key: its sealed file is free to be replaced.
+    creds.iter().find(|c| {
+        c.key == key && (c.live || (!c.removed && c.state != STATE_REMOVED_WITH_ADDER))
+    })
 }
 
 /// The Touch ID key the interactive prompt may offer: only when the helper is
@@ -1376,20 +1381,63 @@ pub(crate) fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> 
     Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
 }
 
+/// The Touch ID arm of the interactive prompt: offer it only when the caller
+/// allowed it for this object and a live key is held here, ask once, and sign.
+/// A cancel, a missing helper or a signature that does not verify signs
+/// nothing and says why, so the next credential is offered. Split out so the
+/// arm is tested with a software signer, without a terminal or an enclave.
+fn prompt_touchid(
+    config_dir: &Path,
+    object: &Object,
+    verifier: &OwnerVerifier,
+    offered: bool,
+    confirm: impl FnOnce() -> Result<bool>,
+    sign: impl FnOnce(&Path, Object, &OwnerVerifier) -> Result<Signed>,
+) -> Result<Option<Signed>> {
+    if !offered {
+        return Ok(None);
+    }
+    if !confirm()? {
+        return Ok(None);
+    }
+    match sign(config_dir, object.clone(), verifier) {
+        Ok(signed) => Ok(Some(signed)),
+        Err(e) => {
+            ui::say(&format!(
+                "  Touch ID did not sign: {e:#}. Use another owner credential."
+            ));
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn sign_with_owner_auth(
     config_dir: &Path,
     ps: &PersistentAccessStore,
     object: Object,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
+    allow_touchid: bool,
     verifier: &OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-    sign_with_owner_auth_for(config_dir, ps, self_dev.as_ref(), object, auth, allow_rank1, verifier)
+    sign_with_owner_auth_for(
+        config_dir,
+        ps,
+        self_dev.as_ref(),
+        object,
+        auth,
+        allow_rank1,
+        allow_touchid,
+        verifier,
+    )
 }
 
 /// [`sign_with_owner_auth`] for a given device identity (`None`: this
-/// device's identity could not be read).
+/// device's identity could not be read). The two scopes are separate because
+/// they answer different questions: may a rank-1 key sign at all, and may the
+/// Touch ID key be offered for this object (a phrase-only removal says no).
+#[allow(clippy::too_many_arguments)]
 fn sign_with_owner_auth_for(
     config_dir: &Path,
     ps: &PersistentAccessStore,
@@ -1397,6 +1445,7 @@ fn sign_with_owner_auth_for(
     object: Object,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
+    allow_touchid: bool,
     verifier: &OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     if let Some(ref assertion_path) = auth.assertion_file {
@@ -1453,25 +1502,27 @@ fn sign_with_owner_auth_for(
     }
 
     if interactive_allowed() {
-        let touchid = offered_touchid_key(config_dir, ps, self_dev, verifier);
+        // A phrase-only operation must not offer Touch ID: accepting the
+        // prompt would sign an object its rank cannot authorize, and the run
+        // would fail after the touch. The caller states what the object needs.
+        let touchid = if allow_touchid {
+            offered_touchid_key(config_dir, ps, self_dev, verifier)
+        } else {
+            None
+        };
         let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
         for offered in prompted_signers(touchid.is_some(), owner_device.is_some()) {
             match offered {
                 PromptedSigner::TouchId => {
-                    if touchid.is_none() {
-                        continue;
-                    }
-                    if !confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true)? {
-                        continue;
-                    }
-                    match crate::touchid::sign_object(config_dir, object.clone(), verifier) {
-                        Ok(signed) => return Ok((signed, None)),
-                        Err(e) => {
-                            // A cancel, a missing helper or a key that does not
-                            // verify signs nothing; the prompts below are next.
-                            ui::say(&format!("  Touch ID did not sign: {e:#}. Use another owner credential."));
-                            continue;
-                        }
+                    if let Some(signed) = prompt_touchid(
+                        config_dir,
+                        &object,
+                        verifier,
+                        touchid.is_some(),
+                        || confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true),
+                        crate::touchid::sign_object,
+                    )? {
+                        return Ok((signed, None));
                     }
                 }
                 PromptedSigner::OwnerDevice => {
@@ -2119,6 +2170,27 @@ fn validate_accept_join_policy(
 fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
     let objects: Vec<Object> = items.iter().map(|i| i.object.clone()).collect();
     interactive && !yes && !resigns_cut_narrowing(&objects)
+}
+
+/// Pure: may `pending confirm` offer Touch ID for this batch? A removal of a
+/// passkey or primary-device key (rank 2) needs the recovery phrase, so a
+/// batch holding one does not offer Touch ID; without a person at the prompt
+/// (or with `--yes`) nothing is offered either.
+fn pending_confirm_allows_touchid(
+    items: &[BatchItem],
+    creds: &[CredentialSummary],
+    interactive: bool,
+    yes: bool,
+) -> bool {
+    interactive && !yes && batch_allows_touchid(items, creds)
+}
+
+/// Pure: does this batch hold a removal that only the phrase may sign?
+fn batch_allows_touchid(items: &[BatchItem], creds: &[CredentialSummary]) -> bool {
+    !items.iter().any(|it| match &it.object {
+        Object::CredRm { key, .. } => creds.iter().any(|c| &c.key == key && c.rank >= 2),
+        _ => false,
+    })
 }
 
 /// A removal that re-signs kept freezes or removals (the removal screen's
@@ -2910,6 +2982,20 @@ async fn add_touchid_key_cmd(
     json_output: bool,
 ) -> Result<()> {
     local_add_needs_phrase(auth)?;
+    // A run that cannot finish must not create a sealed key. The key is bound
+    // to the hosted relying party, and the add is approved by the phrase:
+    // refuse before the key exists, not after the person has touched the
+    // sensor and the run fails.
+    if auth.rp_id.is_some() || auth.origin.is_some() {
+        bail_usage!(
+            "a Touch ID key is bound to the hosted tunlion relying party; it cannot be created with --rp-id or --origin"
+        );
+    }
+    if auth.phrase_file.is_none() && !interactive_allowed() {
+        bail_usage!(
+            "adding a Touch ID key needs the recovery phrase: run it at a terminal, or pipe the phrase with --phrase-file -"
+        );
+    }
     if !crate::touchid::available() {
         bail_usage!(
             "cannot create a Touch ID key on this device: pass the passkey public key as <HEX> (33-byte SEC1 compressed P-256, 66 hex chars)"
@@ -2957,7 +3043,7 @@ async fn add_touchid_key_cmd(
     // touch, made before the phrase is asked for so a refused prompt records
     // nothing. Its adder names this device and the same rank, so it counts.
     let declaration = crate::touchid::sign_object(config_dir, obj.clone(), verifier)?;
-    let (signed, counter_upd) = sign_with_owner_auth(config_dir, ps, obj, auth, false, verifier)?;
+    let (signed, counter_upd) = sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)?;
     require_phrase_signed(ps.store(), &signed)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     ps.insert_signed(&declaration).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -3210,7 +3296,7 @@ pub(crate) async fn owner_cmd(
                 },
             };
             foreign_add_needs_phrase(&auth, &key_hex)?;
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
             require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
@@ -3253,7 +3339,7 @@ pub(crate) async fn owner_cmd(
                 Some(ref pk_hex) => {
                     let (signed, pub_bytes) =
                         add_remote_owner_device_key(&mut ps, &label, target_dev, pk_hex, &auth, |ps, obj| {
-                            sign_with_owner_auth(&config_dir, ps, obj, &auth, false, &verifier)
+                            sign_with_owner_auth(&config_dir, ps, obj, &auth, false, false, &verifier)
                         })?;
                     (signed, pub_bytes, Ok(()))
                 }
@@ -3262,7 +3348,7 @@ pub(crate) async fn owner_cmd(
                         bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
                     }
                     let added = add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
-                        sign_with_owner_auth(&config_dir, ps, obj, &auth, true, &verifier)
+                        sign_with_owner_auth(&config_dir, ps, obj, &auth, true, true, &verifier)
                     })?;
                     (added.signed, added.public, added.key_file)
                 }
@@ -3371,7 +3457,7 @@ pub(crate) async fn owner_cmd(
                 }
             }
 
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, &verifier)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             check_cred_removal_allowed(
@@ -3893,6 +3979,7 @@ pub(crate) async fn owner_cmd(
                     &ps,
                     sign_obj,
                     &auth,
+                    true,
                     true,
                     &verifier,
                 ) {
@@ -4570,15 +4657,17 @@ pub(crate) async fn pending_cmd(
                 }
             }
 
-            let (signed, counter_upd) =
-                sign_with_owner_auth(
-                    &config_dir,
-                    &ps,
-                    plan.batch_object.clone(),
-                    &auth,
-                    pending_confirm_allows_rank1(&plan.items, interactive, yes),
-                    &verifier,
-                )?;
+            let creds_now =
+                collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+            let (signed, counter_upd) = sign_with_owner_auth(
+                &config_dir,
+                &ps,
+                plan.batch_object.clone(),
+                &auth,
+                pending_confirm_allows_rank1(&plan.items, interactive, yes),
+                pending_confirm_allows_touchid(&plan.items, &creds_now, interactive, yes),
+                &verifier,
+            )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             save_pending_entries(&config_dir, &[])?;
@@ -5907,7 +5996,7 @@ mod tests {
             let mut signed_anything = false;
             let e = add_remote_owner_device_key(&mut ps, "desk", dev2, &pk_hex, &auth, |ps, obj| {
                 signed_anything = true;
-                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, &verifier)
+                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, false, &verifier)
             })
             .unwrap_err();
             assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
@@ -6220,7 +6309,7 @@ mod tests {
         let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
         let obj = || Object::Enrol { device: [9; 32], until: None };
         let sign = |ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>| {
-            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, &OwnerVerifier::tunlion())
+            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion())
         };
         // An unrecorded key file is not used.
         let (pkcs8, _) = new_owner_device_key().unwrap();
@@ -6296,6 +6385,23 @@ mod tests {
         assert!(format!("{e:#}").contains("cancelled"), "{e}");
     }
 
+    /// Sets the process-global non-interactive flag for one test and restores
+    /// the previous value when it drops, so one test cannot leak the mode into
+    /// another that runs after it.
+    struct NoInteractiveGuard(bool);
+
+    impl NoInteractiveGuard {
+        fn on() -> Self {
+            Self(crate::NO_INTERACTIVE.swap(true, std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for NoInteractiveGuard {
+        fn drop(&mut self) {
+            crate::NO_INTERACTIVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The prompt asks for Touch ID first, then an owner-device key, then the
     /// phrase; a non-interactive run is unchanged (no prompt, the same error).
     #[test]
@@ -6312,13 +6418,14 @@ mod tests {
         ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&public, "Touch ID", dev))).unwrap();
         std::fs::write(crate::touchid::paths(&dir.0).public, hex::encode(public)).unwrap();
         let before = ps.store().len();
-        crate::NO_INTERACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _no_interactive = NoInteractiveGuard::on();
         let e = sign_with_owner_auth_for(
             &dir.0,
             &ps,
             Some(&dev),
             Object::Enrol { device: [8u8; 32], until: None },
             &OwnerAuthArgs::default(),
+            true,
             true,
             &OwnerVerifier::tunlion(),
         )
@@ -6330,6 +6437,198 @@ mod tests {
         // by itself, as before.
         let auth = OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() };
         assert!(local_add_needs_phrase(&auth).is_ok());
+    }
+
+    fn cred_summary(
+        key: PublicKey,
+        rank: u8,
+        live: bool,
+        removed: bool,
+        state: &'static str,
+    ) -> CredentialSummary {
+        CredentialSummary {
+            kind: if rank >= 2 { CredKind::Passkey } else { CredKind::Device },
+            rank,
+            label: format!("k{rank}"),
+            key_hex: hex::encode(&key.key),
+            alg: match key.alg {
+                Alg::P256 => "p256",
+                Alg::Ed25519 => "ed25519",
+            },
+            held_on: None,
+            live,
+            removed,
+            state,
+            key,
+        }
+    }
+
+    /// The Touch ID arm of the prompt: it signs with the held key when the
+    /// person confirms, asks nothing and signs nothing when the operation is
+    /// phrase-only, and a signer that fails closed signs nothing and lets the
+    /// next credential be offered. The software signer stands in for the
+    /// helper, so this runs without a terminal, an enclave or hardware.
+    #[test]
+    fn the_touchid_prompt_arm_signs_only_when_offered_and_confirmed() {
+        let dir = TempDir::new("touchid-arm");
+        let (kp, public) = gen_p256();
+        let verifier = OwnerVerifier::tunlion();
+        let obj = Object::Enrol { device: [9u8; 32], until: None };
+
+        let mut asked = false;
+        let mut sign = touchid_signer(&kp);
+        let signed = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            true,
+            || {
+                asked = true;
+                Ok(true)
+            },
+            |_, o, v| crate::touchid::signed_object_with(&public, o, v, &mut sign),
+        )
+        .unwrap()
+        .expect("a confirmed Touch ID prompt signs");
+        assert!(asked, "the prompt was not asked");
+        assert_eq!(signed.signer, PublicKey { alg: Alg::P256, key: public.to_vec() });
+        assert!(verifier.verify(&signed.signer, &signed.signing_bytes(), &signed.sig));
+
+        // The person declines: nothing is signed.
+        let mut called = false;
+        let declined = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            true,
+            || Ok(false),
+            |_, _, _| {
+                called = true;
+                panic!("a declined prompt signed")
+            },
+        )
+        .unwrap();
+        assert!(declined.is_none() && !called);
+
+        // Phrase-only: not offered, so not even asked.
+        let mut prompted = false;
+        let phrase_only = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            false,
+            || {
+                prompted = true;
+                Ok(true)
+            },
+            |_, _, _| panic!("a phrase-only operation signed with Touch ID"),
+        )
+        .unwrap();
+        assert!(phrase_only.is_none() && !prompted);
+
+        // The signer fails closed (here a cancel): nothing is signed and the
+        // caller falls through to the phrase.
+        let failed = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            true,
+            || Ok(true),
+            |_, _, _| Err(anyhow::anyhow!("cancelled, nothing signed")),
+        )
+        .unwrap();
+        assert!(failed.is_none());
+    }
+
+    /// A pending batch that holds a removal of a passkey or primary-device key
+    /// does not offer Touch ID: only the phrase may sign it. A batch that
+    /// removes an owner-device key (rank 1) still may.
+    #[test]
+    fn a_phrase_only_batch_does_not_offer_touchid() {
+        let p256 = PublicKey { alg: Alg::P256, key: vec![2u8; 33] };
+        let ed = PublicKey::ed25519([3u8; 32]);
+        let creds = vec![
+            cred_summary(p256.clone(), 2, true, false, "live"),
+            cred_summary(ed.clone(), 1, true, false, "live"),
+        ];
+        let queued_by = [7u8; 32];
+        let remove_passkey =
+            BatchItem { queued_by, object: Object::CredRm { key: p256, keep: vec![] } };
+        let remove_device =
+            BatchItem { queued_by, object: Object::CredRm { key: ed, keep: vec![] } };
+        assert!(
+            !batch_allows_touchid(&[remove_passkey.clone()], &creds),
+            "a rank-2 removal offered Touch ID"
+        );
+        assert!(
+            !pending_confirm_allows_touchid(&[remove_passkey], &creds, true, false),
+            "the pending gate offered Touch ID for a rank-2 removal"
+        );
+        assert!(batch_allows_touchid(&[remove_device.clone()], &creds));
+        assert!(pending_confirm_allows_touchid(&[remove_device], &creds, true, false));
+        // No person at the prompt, or --yes: nothing is offered either.
+        let other = BatchItem { queued_by, object: Object::Enrol { device: [8u8; 32], until: None } };
+        assert!(!pending_confirm_allows_touchid(&[other.clone()], &creds, false, false));
+        assert!(!pending_confirm_allows_touchid(&[other], &creds, true, true));
+    }
+
+    /// A Touch ID credential dropped with the key that added it is gone for
+    /// good: it must not block creating a new key, unlike a cut holder, which
+    /// counts again when the cut is lifted.
+    #[test]
+    fn a_touchid_key_dropped_with_its_adder_does_not_block_a_new_one() {
+        let public = [5u8; 33];
+        let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+        let mk = |live: bool, removed: bool, state: &'static str| {
+            cred_summary(key.clone(), 2, live, removed, state)
+        };
+        assert!(touchid_key_kept(&[mk(true, false, "live")], &public).is_some());
+        assert!(
+            touchid_key_kept(&[mk(false, false, "cut")], &public).is_some(),
+            "a cut holder counts again when the cut is lifted"
+        );
+        assert!(touchid_key_kept(&[mk(false, true, "removed")], &public).is_none());
+        assert!(
+            touchid_key_kept(&[mk(false, false, STATE_REMOVED_WITH_ADDER)], &public).is_none(),
+            "a key dropped with its adder blocked a new key"
+        );
+    }
+
+    /// A run that cannot finish must not create a sealed key: the relying
+    /// party is fixed at creation and the add needs the phrase.
+    #[tokio::test]
+    async fn a_touchid_key_refuses_a_custom_relying_party_before_creating_one() {
+        let dir = TempDir::new("touchid-rp");
+        let (mut ps, _phrase, _dev) = phrase_store(&dir);
+        let verifier = OwnerVerifier::tunlion();
+        let auth =
+            OwnerAuthArgs { rp_id: Some("example.internal".into()), ..OwnerAuthArgs::default() };
+        let e = add_touchid_key_cmd(&dir.0, &mut ps, "Touch ID", &auth, &verifier, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("--rp-id"), "{e}");
+        assert!(
+            !crate::touchid::paths(&dir.0).sealed.exists(),
+            "a refused run created a sealed key"
+        );
+    }
+
+    /// Without a terminal and without a piped phrase, the add cannot finish,
+    /// so it refuses before the key exists.
+    #[tokio::test]
+    async fn a_touchid_key_needs_a_way_to_supply_the_phrase_before_creating_one() {
+        let dir = TempDir::new("touchid-phrase");
+        let (mut ps, _phrase, _dev) = phrase_store(&dir);
+        let verifier = OwnerVerifier::tunlion();
+        let auth = OwnerAuthArgs::default();
+        let e = add_touchid_key_cmd(&dir.0, &mut ps, "Touch ID", &auth, &verifier, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("recovery phrase"), "{e}");
+        assert!(
+            !crate::touchid::paths(&dir.0).sealed.exists(),
+            "a run that could not finish created a sealed key"
+        );
     }
 
     /// A stored Touch ID key is offered only while it is a live passkey
