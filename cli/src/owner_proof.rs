@@ -3057,7 +3057,9 @@ pub(crate) fn add_passkey_rows(chip: bool, security_key: bool) -> Vec<(AddChoice
         rows.push((AddChoice::Chip, "This Mac's security chip (Touch ID)"));
     }
     if security_key {
-        rows.push((AddChoice::SecurityKey, "A security key (USB)"));
+        // Windows's own dialog offers a key (USB or NFC) and a phone alike.
+        let label = if cfg!(windows) { "A security key or phone" } else { "A security key (USB)" };
+        rows.push((AddChoice::SecurityKey, label));
     }
     rows
 }
@@ -6554,8 +6556,9 @@ mod tests {
     #[test]
     fn the_add_picker_offers_only_what_this_device_can_add() {
         let names = |c, k| add_passkey_rows(c, k).into_iter().map(|(_, l)| l).collect::<Vec<_>>();
-        assert_eq!(names(true, true), ["This Mac's security chip (Touch ID)", "A security key (USB)"]);
-        assert_eq!(names(false, true), ["A security key (USB)"]);
+        let key = if cfg!(windows) { "A security key or phone" } else { "A security key (USB)" };
+        assert_eq!(names(true, true), ["This Mac's security chip (Touch ID)", key]);
+        assert_eq!(names(false, true), [key]);
         assert!(names(false, false).is_empty());
         assert_eq!(add_passkey_choice(false, true, true).unwrap(), AddChoice::SecurityKey);
         assert_eq!(add_passkey_choice(true, false, true).unwrap(), AddChoice::Chip);

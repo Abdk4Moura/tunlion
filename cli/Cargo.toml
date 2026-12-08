@@ -216,6 +216,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    # Roaming owner keys (security keys, phones) and Windows Hello: the
+    # system WebAuthn API, webauthn.dll.
+    "Win32_Networking_WindowsWebServices",
 ] }
 
 # The PTY crate pulls in `serial`/`termios`, which do not build for Android. A
