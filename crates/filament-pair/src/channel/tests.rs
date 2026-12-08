@@ -174,3 +174,27 @@ fn the_shared_vectors_match() {
         serde_json::from_str(include_str!("../../vectors/channel_v1.json")).expect("vectors json");
     assert_eq!(have, vector_json(), "the channel vectors changed: the wire format is frozen");
 }
+
+/// A recording of the whole exchange (both messages and both fingerprints,
+/// which a recording attacker gets once DTLS is broken) does not open the
+/// link: the keys need the ML-KEM shared secret, and every value it could try
+/// for that secret is a guess at 256 bits. The check that fails when the KEM
+/// secret is left out of the key schedule.
+#[test]
+fn a_recording_of_the_exchange_does_not_open_the_link() {
+    let (o, offer) = Offerer::start();
+    let (ans, a) = answer(&offer, FP_O, FP_A).expect("an honest offer");
+    let o = o.finish(&ans, FP_O, FP_A).expect("an honest answer");
+    let (mut o_seal, _) = o.split();
+    let (_, mut a_open) = a.split();
+    let body = br#"{"type":"offer","name":"report.pdf"}"#;
+    let sealed = o_seal.seal(Kind::Control, body);
+    assert_eq!(a_open.open(&sealed).unwrap().1, body.to_vec(), "the honest end opens it");
+
+    let ek = parse(&offer, OFFER, KEM_KEY_LEN).unwrap();
+    let ct = parse(&ans, ANSWER, KEM_CIPHERTEXT_LEN).unwrap();
+    for ss in [&[][..], &[0u8; 32][..], &[0xffu8; 32][..]] {
+        let (_, mut opener) = derive(ss, ek, ct, FP_O, FP_A, false).split();
+        assert!(opener.open(&sealed).is_err(), "a recording opened the link with a guessed secret of {} bytes", ss.len());
+    }
+}
