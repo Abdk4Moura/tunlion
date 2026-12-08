@@ -21,7 +21,7 @@ compile_error!("the popover tests drive the mockup fixtures: run them with --fea
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tunlion_popover as pop;
