@@ -565,7 +565,7 @@ async fn drive_over(
     // link MIGHT be the device: until the peer proves over this link's
     // fingerprints, the link is neither active nor offered a single byte, and a
     // rebuilt link has a new generation that must prove again.
-    let mut peer_proven: std::collections::HashMap<String, (u32, usize)> =
+    let mut peer_proven: std::collections::HashMap<String, (u32, u64)> =
         std::collections::HashMap::new();
     let mut sent_all_at: Option<Instant> = None;
     let mut ack_reprobed = false;

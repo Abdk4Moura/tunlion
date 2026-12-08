@@ -1088,6 +1088,7 @@ mod tests {
             peer_daemon: false,
             identity_device_pub: Some(if verified_name == "phone-b" { DEVICE_B } else { DEVICE }),
             announced_device_pub: None,
+            transport_id: crate::conn::next_transport_id(),
             pair_proof_answered_epoch: None,
             identity_user_pub: Some([3; 32]),
             identity_binding: BindingStrength::Proven,

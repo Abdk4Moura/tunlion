@@ -840,7 +840,7 @@ pub(crate) async fn send_cmd(
     let mut fleet_sess = fleet_session::FleetSession::new(own_device);
     // The transport epoch each fleet sibling proved on: a hello is bound to one
     // link, so a rebuilt transport must prove again. Synced each iteration.
-    let mut fleet_epoch: HashMap<String, (u32, usize)> = HashMap::new();
+    let mut fleet_epoch: HashMap<String, (u32, u64)> = HashMap::new();
     let fleet_proof_budget = Duration::from_secs(
         std::env::var("TUNLION_FLEET_PROOF_SECS")
             .ok()
@@ -1012,7 +1012,7 @@ pub(crate) async fn send_cmd(
     // epoch they proved on (a passing pair-proof or a key-possession answer).
     // A roster channel match only says which link MIGHT be the device, and a
     // rebuilt or replaced transport has a new epoch, so it must prove again.
-    let mut proven_send: HashMap<String, (u32, usize)> = HashMap::new();
+    let mut proven_send: HashMap<String, (u32, u64)> = HashMap::new();
     let mut code_used = !use_code && known_target.is_none();
     // L1-a ephemeral PAKE on the transfer path. When `--code` is used, run the
     // SAME SPAKE2 ceremony `pair` runs, then DISCARD the secret (auth only). The
@@ -4284,9 +4284,9 @@ pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool) -> bool {
 pub(crate) fn fleet_proven_now(
     fleet_target: bool,
     sess: &fleet_session::FleetSession,
-    proved_epoch: &HashMap<String, (u32, usize)>,
+    proved_epoch: &HashMap<String, (u32, u64)>,
     pid: &str,
-    current: Option<(u32, usize)>,
+    current: Option<(u32, u64)>,
 ) -> bool {
     fleet_target && sess.proved(pid) && current.is_some() && proved_epoch.get(pid).copied() == current
 }
@@ -4294,9 +4294,9 @@ pub(crate) fn fleet_proven_now(
 /// Did THIS link generation prove? A replacement link under the same pid has a
 /// new generation, so it inherits nothing.
 pub(crate) fn proven_on(
-    proven: &HashMap<String, (u32, usize)>,
+    proven: &HashMap<String, (u32, u64)>,
     pid: &str,
-    epoch: Option<(u32, usize)>,
+    epoch: Option<(u32, u64)>,
 ) -> bool {
     epoch.is_some() && proven.get(pid).copied() == epoch
 }

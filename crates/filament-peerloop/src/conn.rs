@@ -446,6 +446,14 @@ pub fn exporter_fps(binding: &[u8]) -> String {
     format!("EXPORTER {}", hex::encode_upper(h.finalize()))
 }
 
+static NEXT_TRANSPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A process-unique transport id for a new or replaced transport. Monotonic and
+/// never reused, unlike an allocator address.
+pub fn next_transport_id() -> u64 {
+    NEXT_TRANSPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Link {
     /// WebRTC peer connection. `None` for a rung-1 direct link (no ICE/DTLS
     /// negotiation, it rides authenticated QUIC), so every WebRTC-only call
@@ -515,11 +523,15 @@ pub struct Link {
     /// (`l3_verified`), so a link on an access channel that never paired
     /// still has a key the access engine can decide on. Never a name.
     pub announced_device_pub: Option<[u8; 32]>,
+    /// A monotonic identity for this link's transport, assigned when the link
+    /// is created and again whenever a DIFFERENT transport is attached. Never
+    /// reused, so a proof can never carry over to a later transport.
+    pub transport_id: u64,
     /// On which transport epoch this link already answered a verified prover
     /// with our own proof. One answer per EPOCH: a rebuilt transport is asked
     /// again, and a second answer on the same one would start a proof exchange
     /// between two honest peers.
-    pub pair_proof_answered_epoch: Option<(u32, usize)>,
+    pub pair_proof_answered_epoch: Option<(u32, u64)>,
     /// Identity cert user_pub (set when identity-expose is verified).
     pub identity_user_pub: Option<[u8; 32]>,
     /// Binding strength of the identity fields (set alongside them).
@@ -1163,15 +1175,9 @@ impl Conn {
     /// An identity for the exact transport a proof was verified on. A rebuilt,
     /// replaced or re-adopted transport has a different epoch, so a proof can
     /// never carry over to it. `(generation, transport pointer)`.
-    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, usize)> {
+    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, u64)> {
         let l = self.links.get(pid)?;
-        Some((
-            l.generation,
-            l.transport
-                .as_ref()
-                .map(|t| std::sync::Arc::as_ptr(t) as *const () as usize)
-                .unwrap_or(0),
-        ))
+        Some((l.generation, l.transport_id))
     }
 
     pub fn link_may_carry(
@@ -1667,6 +1673,10 @@ impl Conn {
         claim_active: bool,
     ) -> bool {
         if let Some(l) = self.link_mut(pid) {
+            let same = l.transport.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t));
+            if !same {
+                l.transport_id = next_transport_id();
+            }
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
         }
