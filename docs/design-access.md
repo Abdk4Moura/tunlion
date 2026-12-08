@@ -359,8 +359,12 @@ Remove work-macbook-pro
   is still caught. Every device that can confirm owner actions then shows
   "studio's history was changed after 14:02", and the device view flags it.
   Alerts are evidence and display-only: nothing is frozen automatically, and
-  an alert is withdrawn when a later exchange verifies the chain over its
-  entry. The owner decides.
+  an alert is withdrawn when the alerted sequence later verifies contiguously
+  under a held head. Two limits are accepted: a gap that never fills stays
+  silent (the held head never advances past it, so withheld entries are never
+  credited), and a rewrite that is reverted before the next exchange, or a
+  fork branch deleted after the fact, cannot be told apart from a transient
+  gap and leaves no alert. The owner decides.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
@@ -857,8 +861,9 @@ engine:
   - requests (3,656 states);
   - history chains, and the local history view (what of a device's history
     counts here: a chain walked by `prev` with the held head on it; a gap above
-    the held head is incomplete and not judged, while on a fork, a break at or
-    below the held head or a lost head nothing counts), replayed from
+    the held head is incomplete, so the verified prefix counts and nothing
+    above it is judged, while on a fork, a break at or below the held head or a
+    lost head nothing counts), replayed from
     `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface

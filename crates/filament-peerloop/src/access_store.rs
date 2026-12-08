@@ -1028,6 +1028,9 @@ pub fn build_history_entry(
 }
 
 /// Current head of `device`'s history chain (handles compacted prefixes cleanly).
+/// This is the last stored entry: for this device's own chain it has no gaps. A
+/// peer view must use the contiguous prefix instead ([`chain::prefix_head`], as
+/// the audit does).
 pub fn history_head(store: &Store, device: &DeviceKey) -> Option<Head> {
     let links = store.history(device);
     links.last().map(|l| Head { len: l.seq + 1, hash: l.hash })
@@ -1055,7 +1058,8 @@ pub fn latest_history_time(store: &Store, device: &DeviceKey) -> Option<u64> {
 pub struct HistoryView {
     /// Indices into the links, in chain order, of the entries that count.
     pub counted: Vec<usize>,
-    /// `("rewritten" | "truncated", seq)`.
+    /// `("rewritten" | "truncated", seq)`. A fork reports the sequence number
+    /// two entries share, the same number `chain::check` reports.
     pub alert: Option<(&'static str, u64)>,
 }
 
@@ -1153,6 +1157,8 @@ pub fn audit_peer_history(
 
 /// Check `peer`'s stored history chain and optional gossiped `reported` head
 /// against our previously `held` head at `now` with `retention_secs`.
+/// `Incomplete` (a gap above the held head) is `Unchanged`: no alert and no
+/// held-head advance.
 /// Accepts a missing prefix below `held` only when THIS device locally recorded
 /// that held head at least `retention_secs` ago (`held_recorded_at + retention_secs <= now`).
 pub fn audit_peer_history_at(
@@ -1165,6 +1171,12 @@ pub fn audit_peer_history_at(
     retention_secs: u64,
 ) -> HistoryAudit {
     let links = store.history(peer);
+    // A duplicate sequence number is a fork: positive evidence wherever it
+    // sits, including behind a gap above the held head. `history_view` reports
+    // the same sequence number.
+    if let Some(seq) = chain::fork(&links) {
+        return HistoryAudit::Tampered { seq, kind: "rewritten" };
+    }
     // The contiguous prefix is all this device can judge. A restart re-gossips
     // a history, so entries above a gap may be honest but early: they are not
     // evidence of a rewrite.
@@ -1210,11 +1222,10 @@ pub fn audit_peer_history_at(
         let tip = prefix.expect("links is not empty");
         for i in 1..links.len() {
             if links[i].seq != links[i - 1].seq + 1 || links[i].prev != links[i - 1].hash {
-                // A repeated sequence number is a fork: always an alert. A
-                // forward gap is only one at or below the held head.
-                let fork = links[i].seq <= links[i - 1].seq;
+                // A forward gap is an alert only at or below the held head;
+                // above it the entry may simply have arrived early.
                 let above_held = held.is_none_or(|h| h.len == 0 || h.len - 1 <= links[i - 1].seq);
-                if fork || !above_held {
+                if !above_held {
                     return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
                 }
                 incomplete = true;
@@ -1250,12 +1261,6 @@ pub fn audit_peer_history_at(
         }
     }
 
-    // A gap above the held head: no alert and no held-head advance; the next
-    // complete exchange decides.
-    if incomplete {
-        return HistoryAudit::Unchanged;
-    }
-
     let find_by_seq = |seq_idx: u64| -> Option<&chain::Link> {
         let first_seq = links.first()?.seq;
         let tip = prefix?;
@@ -1267,6 +1272,10 @@ pub fn audit_peer_history_at(
         links.get((seq_idx - first_seq) as usize)
     };
 
+    // The reported head is judged before an incomplete view returns: it does
+    // not depend on the stored chain, and a peer reporting a shorter or
+    // different head must still alert when our chain has a gap above the held
+    // head.
     if let (Some(h), Some(r)) = (held, reported) {
         if r.len < h.len {
             return HistoryAudit::Tampered { seq: r.len, kind: "truncated" };
@@ -1284,6 +1293,12 @@ pub fn audit_peer_history_at(
                 }
             }
         }
+    }
+
+    // A gap above the held head: no alert and no held-head advance; the next
+    // complete exchange decides.
+    if incomplete {
+        return HistoryAudit::Unchanged;
     }
 
     // The new head is the contiguous prefix's tip, never an entry beyond a gap.
@@ -4858,7 +4873,292 @@ mod tests {
         );
         ps.insert_signed(&forked).unwrap();
         let got = audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS);
-        assert!(matches!(got, HistoryAudit::Tampered { kind: "rewritten", .. }), "got {got:?}");
+        assert_eq!(
+            got,
+            HistoryAudit::Tampered { seq: 2, kind: "rewritten" },
+            "a fork alerts at the sequence number two entries share"
+        );
+    }
+
+    #[test]
+    fn a_fork_behind_a_gap_still_alerts() {
+        let dir = TempDir::new("hist-fork-gap");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.append_history(&dev, 100, other, "shell", "allowed", |m| kp.sign(m).as_ref().to_vec())
+            .unwrap();
+        let base = ps.store().history(&dev);
+        let held = Head { len: 1, hash: base[0].hash };
+        // Two entries at seq 2 with seq 1 withheld: a fork behind a gap, with
+        // the held head below it.
+        for at in [200u64, 201] {
+            ps.insert_signed(&sign_ed(
+                &kp,
+                Object::History {
+                    seq: 2,
+                    at,
+                    subject: other,
+                    verb: "files".into(),
+                    outcome: "denied".into(),
+                    prev: base[0].hash,
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 2, kind: "rewritten" },
+            "a duplicate sequence number alerts wherever it sits"
+        );
+    }
+
+    #[test]
+    fn a_fork_above_a_gap_alerts_with_the_held_head_below_it() {
+        let dir = TempDir::new("hist-fork-gap-high");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..2 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let base = ps.store().history(&dev);
+        let held = Head { len: 2, hash: base[1].hash };
+        // seq 2 is missing; two entries at seq 3 sit above the gap.
+        for at in [300u64, 301] {
+            ps.insert_signed(&sign_ed(
+                &kp,
+                Object::History {
+                    seq: 3,
+                    at,
+                    subject: other,
+                    verb: "files".into(),
+                    outcome: "denied".into(),
+                    prev: base[1].hash,
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 3, kind: "rewritten" },
+            "a fork above a gap alerts at its sequence number"
+        );
+    }
+
+    #[test]
+    fn a_gap_above_the_held_head_still_checks_the_reported_head() {
+        let dir = TempDir::new("hist-gap-reported");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..4 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = ps.store().history(&dev);
+        // 0, 1 and 3 arrive: a gap above the held head at seq 1.
+        let mut subset = Store::new([0u8; 32]);
+        for i in [0usize, 1, 3] {
+            subset
+                .insert(&ps.store().get(&all[i].hash).unwrap().encode(), &OwnerVerifier::tunlion())
+                .unwrap();
+        }
+        let held = Head { len: 2, hash: all[1].hash };
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 1, hash: all[0].hash }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 1, kind: "truncated" },
+            "a reported shorter head alerts even with a gap above the held head"
+        );
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 2, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 1, kind: "rewritten" },
+            "a reported head at the same length with another hash alerts"
+        );
+        // The same gap with nothing reported is only incomplete.
+        assert_eq!(
+            audit_peer_history_at(&subset, &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Unchanged
+        );
+        // With no held head, a reported head inside the contiguous prefix is
+        // still checked against the stored entry.
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                None,
+                None,
+                Some(Head { len: 1, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 0, kind: "rewritten" }
+        );
+    }
+
+    #[test]
+    fn a_compacted_gap_above_the_held_head_is_incomplete() {
+        let dir = TempDir::new("hist-compacted-gap");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..6u64 {
+            ps.append_history(&dev, 1_700_000_000 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = ps.store().history(&dev);
+        assert_eq!(all.len(), 6);
+
+        // The oldest entries are gone and seq 4 has not arrived: 2, 3, 5.
+        let mut above = Store::new([0u8; 32]);
+        for i in [2usize, 3, 5] {
+            above.insert(&ps.store().get(&all[i].hash).unwrap().encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let held = Head { len: 4, hash: all[3].hash };
+        assert_eq!(
+            audit_peer_history_at(&above, &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Unchanged,
+            "a gap above the held head in a compacted prefix is incomplete"
+        );
+
+        // A gap below the held head is a rewrite: 2, 4, 5 against a head at 4.
+        let mut below = Store::new([0u8; 32]);
+        for i in [2usize, 4, 5] {
+            below.insert(&ps.store().get(&all[i].hash).unwrap().encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let held_below = Head { len: 5, hash: all[4].hash };
+        assert_eq!(
+            audit_peer_history_at(&below, &dev, Some(held_below), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 4, kind: "rewritten" },
+            "a gap at or below the held head in a compacted prefix is a rewrite"
+        );
+    }
+
+    #[test]
+    fn a_partly_filled_gap_stays_incomplete_and_advances_nothing() {
+        let dir_a = TempDir::new("hist-partial-a");
+        let dir_b = TempDir::new("hist-partial-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..6 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = a.store().history(&a_dev);
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for i in [0usize, 1] {
+            b.insert_signed(a.store().get(&all[i].hash).unwrap()).unwrap();
+        }
+        let head2 = Head { len: 2, hash: all[1].hash };
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head2), 200).unwrap(),
+            HistoryAudit::Advanced(head2)
+        );
+
+        // 4 and 5 arrive with 2 and 3 missing: a gap above the held head.
+        for i in [4usize, 5] {
+            b.insert_signed(a.store().get(&all[i].hash).unwrap()).unwrap();
+        }
+        let head6 = Head { len: 6, hash: all[5].hash };
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head6), 210).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert_eq!(b.local_state().held_heads[&device_id(&a_dev)].len, 2);
+
+        // seq 2 arrives: the gap is partly filled, 3 still missing.
+        b.insert_signed(a.store().get(&all[2].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head6), 220).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert_eq!(
+            b.local_state().held_heads[&device_id(&a_dev)].len,
+            2,
+            "a partly filled gap advances nothing"
+        );
+
+        // seq 3 arrives: the chain is contiguous from 0 and the head advances.
+        b.insert_signed(a.store().get(&all[3].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head6), 230).unwrap(),
+            HistoryAudit::Advanced(head6)
+        );
+    }
+
+    #[test]
+    fn a_real_rewrite_keeps_its_alert() {
+        let dir_a = TempDir::new("hist-keep-a");
+        let dir_b = TempDir::new("hist-keep-b");
+        let dir_c = TempDir::new("hist-keep-c");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let honest = a.store().history(&a_dev);
+        let held = Head { len: 2, hash: honest[1].hash };
+
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        b.update_local_settings(|l| {
+            l.held_heads.insert(device_id(&a_dev), StoredHead::from_head(held, 150));
+            l.tamper_alerts.insert(
+                device_id(&a_dev),
+                TamperAlert { seq: 1, kind: "rewritten".into(), detected_at: 160, after_time: Some(90) },
+            );
+        })
+        .unwrap();
+
+        // The device's chain was re-signed from genesis: contiguous, but it no
+        // longer holds the head this device recorded.
+        let mut c = PersistentAccessStore::open(&dir_c.0).unwrap();
+        for i in 0..4 {
+            c.append_history(&a_dev, 100 + i, b_dev, "files", "denied", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        for (_, s) in c.store().iter() {
+            b.insert_signed(s).unwrap();
+        }
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, None, 300).unwrap(),
+            HistoryAudit::Tampered { seq: 1, kind: "rewritten" }
+        );
+        let alert = &b.local_state().tamper_alerts[&device_id(&a_dev)];
+        assert_eq!(alert.seq, 1);
+        assert_eq!(alert.kind, "rewritten");
     }
 
     #[test]

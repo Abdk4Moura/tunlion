@@ -2620,16 +2620,19 @@ def history_view(entries, held, mutant=None):
 
 
 def history_audit(entries, held, earlier=None, mutant=None):
-    """(alert, head) after this view. The head is the verified prefix's tip, never an
-    entry past a gap; an `earlier` alert is withdrawn when the chain now verifies over
-    its entry under a held head (a transient gap), and kept otherwise."""
+    """(alert, head) after this view. A gap above the held head is Incomplete:
+    Unchanged, with no held-head advance, matching the Rust audit's Incomplete
+    rule. A view that covers every stored entry advances to its tip. An
+    `earlier` alert is withdrawn when the chain now verifies over its entry
+    under a held head (a transient gap), and kept otherwise."""
     counted, alert = history_view(entries, held, mutant)
     if alert:
         return alert, held
-    tip = counted[-1] if counted else None
     head = held
-    if tip and (not held or tip[0] + 1 > held[0]):
-        head = (tip[0] + 1, tip[2])
+    if len(counted) == len(entries) or mutant == "gap-advance":
+        tip = counted[-1] if counted else None
+        if tip and (not held or tip[0] + 1 > held[0]):
+            head = (tip[0] + 1, tip[2])
     if earlier and head and earlier[1] < head[0] and any(e[0] == earlier[1] for e in counted):
         earlier = None
     return earlier, head
@@ -2698,8 +2701,9 @@ def history_view_check(mutant=None, collect=None):
 
 
 def history_audit_check(mutant=None):
-    """The head after a view is the verified prefix's tip (never past a gap), and an
-    earlier alert is withdrawn exactly when the chain now verifies over its entry."""
+    """Incomplete is Unchanged: a gap above the held head raises no alert and does not
+    move the held head. A view that covers every stored entry advances to its tip, and
+    an earlier alert is withdrawn exactly when the chain now verifies over its entry."""
     n = 0
     for _, entries, held in history_cases():
         n += 1
@@ -2711,6 +2715,9 @@ def history_audit_check(mutant=None):
             if head != held:
                 return n, "HISTAUDIT violated: an alert moved the held head"
             continue
+        incomplete = len(counted) != len(entries)
+        if incomplete and head != held:
+            return n, "HISTAUDIT violated: an incomplete view advanced the held head"
         if head != held:
             if not counted:
                 return n, "HISTAUDIT violated: an empty verified prefix advanced the head"
@@ -2725,6 +2732,11 @@ def history_audit_check(mutant=None):
             if not verified and kept is None:
                 return n, "HISTAUDIT violated: an alert was withdrawn without a held head verifying it"
     return n, None
+
+
+HISTAUDIT_MUTANTS = [
+    ("gap-advance", "an incomplete view advances the held head to the prefix tip"),
+]
 
 
 HISTVIEW_MUTANTS = [
@@ -3459,6 +3471,8 @@ def main(argv):
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])
         for m, what in HISTVIEW_MUTANTS:
             ok &= report(m, "HISTVIEW", what, history_view_check(m)[1])
+        for m, what in HISTAUDIT_MUTANTS:
+            ok &= report(m, "HISTAUDIT", what, history_audit_check(m)[1])
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")

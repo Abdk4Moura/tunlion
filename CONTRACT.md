@@ -1463,9 +1463,14 @@ device's local settings or switches.
   a held head is reported to every device that can confirm owner actions. Only
   the contiguous prefix is judged: a gap above the held head (entries still
   arriving after a restart) is incomplete, not a rewrite, while a gap at or
-  below it, a fork, or a mismatch at the held head is still reported. Alerts
-  are evidence, display-only: they withdraw when a later exchange verifies the
-  chain over their entry. Detection is made by receivers.
+  below it, a fork, or a mismatch at the held head is still reported. A
+  duplicate sequence number is a fork wherever it sits. Alerts are evidence,
+  display-only: they withdraw when the alerted sequence later verifies
+  contiguously under a held head. Two limits are accepted: a gap that never
+  fills stays silent (the held head does not advance past it, so withheld
+  entries are never credited), and a rewrite that is reverted before the next
+  exchange, or a fork branch deleted after the fact, cannot be told apart from
+  a transient gap and leaves no alert. Detection is made by receivers.
 - A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
   blocks on a prompt and fails with the flag to pass; `--json` output and exit
   codes are stable. Agents queue owner actions; only a human confirms them.
