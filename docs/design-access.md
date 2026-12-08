@@ -612,10 +612,38 @@ Answering it creates the grant.
 - **Who can ask:** only introduced parties, and not for what is already
   allowed. Outsiders may ask for more time, for a target they can see, or for
   "access to…" with a note (you pick the target).
-- **Who answers:** the target device, or anyone with the passkey on its behalf.
-- **Routing:** to where you are active (each device knows its own idle time;
-  coarse "active now" is shared within your mesh only), otherwise to every
-  device that can answer. Answered anywhere, it clears everywhere.
+- **Who answers:** the target device's person, or its owner's person from
+  anywhere. The asker, the asker's own device and any other person count for
+  nothing, and a decline closes that request.
+- **Routing picks the shortest path to yes;** tunlion chooses, never the asker:
+  (a) if the asker can authorize right there (the target owner's primary key on
+  that primary, or a passkey at hand on any device), the card appears at once
+  and one touch signs it, and the action continues, with no "do it yourself?"
+  question; (b) otherwise the target device's person gets the card (window,
+  tray, notification, `tunlion requests`); (c) a headless target (no
+  registered acceptance UI; unknown liveness counts as headless) sends the
+  card to its owner's primary, and an owner with no primary leaves it with the
+  target's person.
+- **The one touch is the card.** The signed answer is what the card shows: who,
+  what (shell, files, folders), which device, and until. The card offers 1
+  hour, today, 3 days and 7 days; no end takes a second press. The signed
+  object equals the card, and a test holds the two together.
+- **Waiting and withdrawing.** The asker sees one waiting line naming who has
+  the request ("Waiting for <device> to accept. Esc to withdraw."). Esc closes
+  it, and nothing accepts it later. The action resumes automatically on accept.
+- **Owner override.** The owner approves from anywhere for the owner's own
+  devices, overriding the local person; other people's devices decide for
+  themselves.
+- **Lockdown** is the target's own state and is checked before any route. It
+  refuses shell, exec, folders and forwarding with no card, allows files, cuts
+  open sessions, and pauses no passkey approval: an answer made meanwhile is
+  recorded and usable when lockdown ends. No incoming answer and no remote
+  approval switches it off.
+- **Expiry and re-asking.** A request lives 24 h, 1 h for a shell ask, counted
+  from when that request was made; a re-ask supersedes the old one and restarts
+  the clock; an answer after its TTL counts for nothing.
+- **The temporary guest's card** shows the end its temporary access allows; its
+  request ends with that access and its grant never outlives it.
 
 ```
 ┌────────────────────────────────────────┐
@@ -666,10 +694,10 @@ Let dvps open a shell on this Mac?
 ```
 
 - A request grants nothing until answered; the signed answer is re-checked
-  against the current request. Unanswered requests expire after 24 h (1 h for
-  shell). One open request per thing: a re-ask replaces it. Rate limit 5 an
-  hour per asker (configurable). Notes are one short line, shown quoted as the
-  asker's words.
+  against the current request. Unanswered requests expire 24 h after they were
+  made (1 h for a shell ask). One open request per thing: a re-ask replaces it.
+  Rate limit 5 an hour per asker (configurable). Notes are one short line,
+  shown quoted as the asker's words.
 
 ## 11. First run and agents
 

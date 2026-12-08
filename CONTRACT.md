@@ -1457,7 +1457,10 @@ device's local settings or switches.
 - A12 **Requests** grant nothing until answered; the signed answer is
   re-checked, grants exactly what it shows (narrower, or wider only when shown),
   and clears everywhere. Only introduced parties ask, and not for what is
-  already allowed. Expiry 24 h (1 h for shell); a re-ask replaces; rate-limited.
+  already allowed. Expiry 24 h (1 h for shell) from when that request was
+  made; a re-ask replaces it and restarts the clock; rate-limited. Routing,
+  the one-touch card, the owner override, lockdown, withdraw and the temporary
+  guest's end are in "Requests: one model" below.
 - A13 **Gossip and history.** Every device passes on every object it accepts.
   Each device's history is a hash chain whose head is gossiped; a rewrite below
   a held head is reported to every device that can confirm owner actions.
@@ -1474,6 +1477,48 @@ device's local settings or switches.
   its own engine enrols. Key-joined devices are not auto-meshed. Model:
   `proofs/fleet_automesh_model.py` (mutants `one-sided`, `sweep-named-only`,
   `self-lapsed-refuses`).
+
+## Requests: one model, routing and the request's life
+
+One request model serves the CLI, the window, the popover, the browser and the
+phone; a client differs only in how it waits, and a refusal creates the same
+signed request everywhere: who asks, for what (shell, files, folders), which
+device, how long, and a note.
+
+- **Routing picks the shortest path to yes; tunlion chooses, never the asker.**
+  (a) When the asker can authorize right there, the target owner's primary key
+  on that primary or a passkey at hand on any device, the card is shown at once
+  and the one touch signs it; the action continues, with no "do it yourself?"
+  question. (b) Otherwise the target device's person gets the card (window,
+  tray, notification, `tunlion requests`). (c) A headless target has no
+  registered acceptance UI, and unknown liveness counts as headless, so the
+  target owner's primary gets the card; an owner with no primary leaves it
+  with the target's person. The asker sees one waiting line naming who has the
+  request; Esc withdraws it, and the action resumes on accept.
+- **The one touch is the card.** The signed answer equals what the card showed:
+  its verbs within the ask, a length the card offers, and the end it signs is
+  the end it shows. The card offers 1 hour, today, 3 days and 7 days; no end
+  takes the second press. The signer is the target device (its local person
+  accepted on it) or the target owner's person; the asker, the asker's own
+  device and any other person count for nothing.
+- **Owner override.** The owner approves from anywhere for the owner's own
+  devices and so overrides the local person; other people's devices decide for
+  themselves. A local decline closes that request, and a re-ask is a new card.
+- **Lockdown** is the target's own state and is checked before any route.
+  While it is on the device refuses shell, exec, folders and forwarding with no
+  card, allows files, cuts open sessions, and pauses no passkey approval: an
+  answer made meanwhile is recorded and usable when lockdown ends. No incoming
+  answer and no remote approval switches it off.
+- **Withdraw** (Esc, or the asker's own decline) closes the request: nothing
+  accepts it later, and an answer to it counts for nothing.
+- **Expiry.** A request lives 24 h, 1 h for a shell ask, counted from when that
+  request was made; a re-ask supersedes the old one and restarts the clock, and
+  an answer after its TTL counts for nothing.
+- **The temporary guest's card** shows the end its temporary access allows; its
+  request ends with that access and its grant never outlives it.
+- One open request per thing, notes one short line. Model:
+  `proofs/access_model.py` (the REQ-* invariants and a mutant for each), whose
+  `--request-route-vectors` table the engine replays.
 
 ## Settle-then-evaluate for shell-class opens
 
