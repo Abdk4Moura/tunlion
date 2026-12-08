@@ -233,6 +233,100 @@ impl RecvLoop<'_> {
         );
     }
 
+    /// Joiner side: this store is rootless; ask `pid` for the mesh, off the
+    /// loop. Sent only on a gossip message from `pid`, so it is rate-limited
+    /// with gossip.
+    fn ask_own_bundle(&self, pid: String) {
+        let config_dir = self.host.config_dir();
+        let cache = self.reads.access_cache.clone();
+        self.reads.store_lane.write(move || {
+            let rootless = cache
+                .with_store(&config_dir, |ps| Ok(crate::own_enrol::is_rootless(ps)))
+                .unwrap_or(false);
+            let messages = if rootless { vec![(pid, crate::own_enrol::ask())] } else { Vec::new() };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
+    /// Owner side: answer a rootless device's ask with the mesh's core
+    /// objects, only when that device is owner-enrolled here.
+    pub(in crate::recv::dispatch) fn on_own_ask(&mut self, pid: String) {
+        let Some(peer_key) = self.gossip_peer_key(&pid) else {
+            return;
+        };
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
+            return;
+        }
+        let config_dir = self.host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let self_key = self.host.device_pubkey_bytes();
+        let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
+        self.reads.store_lane.write(move || {
+            let reply = cache
+                .with_store(&config_dir, |ps| {
+                    let now = crate::access_store::now_utc_secs();
+                    Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, now))
+                })
+                .ok()
+                .flatten();
+            let messages = match reply {
+                Some(b) => vec![(pid, b)],
+                None => {
+                    log.debug(&format!("own-device bundle: nothing for {pid}"));
+                    Vec::new()
+                }
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
+    /// Joiner side: adopt the mesh `pid` sent, under the checks in
+    /// [`crate::own_enrol::adopt`], then start ordinary gossip with it.
+    pub(in crate::recv::dispatch) fn on_own_bundle(&mut self, pid: String, v: Value) {
+        let Some(sender) = self.gossip_peer_key(&pid) else {
+            return;
+        };
+        let config_dir = self.host.config_dir();
+        let Some(self_key) = self.host.device_pubkey_bytes() else {
+            return;
+        };
+        if config_dir.as_os_str().is_empty()
+            || crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
+        self.reads.store_lane.write(move || {
+            let res = cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                crate::own_enrol::adopt(ps, &self_key, &sender, &v, now)?;
+                Ok(crate::access_store::build_gossip_fingerprints(
+                    ps,
+                    Some(self_key),
+                    &[(pid.clone(), sender)],
+                    now,
+                ))
+            });
+            let messages = match res {
+                Ok(m) => {
+                    log.say("  this device now holds its mesh's access objects");
+                    m
+                }
+                Err(e) => {
+                    log.debug(&format!("own-device bundle from {pid} refused: {e}"));
+                    Vec::new()
+                }
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
         let Some(peer_key) = self.gossip_peer_key(&pid) else {
@@ -263,9 +357,15 @@ impl RecvLoop<'_> {
             rate_exempt_candidate = Some(candidate);
         }
         let config_dir = self.host.config_dir();
-        if config_dir.as_os_str().is_empty()
-            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
-        {
+        if config_dir.as_os_str().is_empty() {
+            return;
+        }
+        if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
+            // A store an invitation join left rootless cannot read a mesh's
+            // gossip: ask the sender for the mesh (crate::own_enrol).
+            if crate::access_store::PersistentAccessStore::has_files(&config_dir) {
+                self.ask_own_bundle(pid);
+            }
             return;
         }
         let self_key = self.host.device_pubkey_bytes();
