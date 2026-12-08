@@ -197,7 +197,7 @@ pub fn latest_ask(requests: &[PendingRequest], peer: &str, cap: &str) -> Option<
 }
 
 /// Status of a request settled by access that arrived another way (a
-/// `grant`, a dashboard extend, fleet policy): not waiting, and an approval of
+/// `grant`, an Extend, fleet policy): not waiting, and an approval of
 /// it still applies (it can only widen).
 pub const REQUEST_GRANTED: &str = "granted";
 

@@ -1,5 +1,5 @@
 //! What a known device may do here, as the access engine answers it now: the
-//! views `devices`, `devices --json` and the dashboard render. Read-only; the
+//! views `devices`, `devices --json` and `requests --json` render. Read-only; the
 //! engine (`filament_peerloop::access_gate`) is the only place it is decided.
 use serde_json::{Value, json};
 
@@ -51,8 +51,8 @@ pub(crate) fn device_access_json(record: &Value, now: u64) -> Value {
     })
 }
 
-/// One row per known device with what the engine allows it here now, for the
-/// dashboard and `requests --json`:
+/// One row per known device with what the engine allows it here now, for
+/// `requests --json`:
 /// `{name, caps: [{action, source, effective, resource, valid_until}]}`, where
 /// `valid_until` is when the access ends (absent when it does not).
 ///

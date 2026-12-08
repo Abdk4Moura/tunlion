@@ -241,11 +241,25 @@ fn a_fork_in_the_store_is_a_rewrite() {
     for s in &signed_chain(&pop, &["a", "x", "y"])[1..] {
         st.insert(&s.encode(), &Ed25519).unwrap();
     }
-    assert_eq!(chain::check(&held, &st.history(&pop.public)), ChainCheck::Rewritten { seq: 2 });
+    // two entries at seq 1: the fork reports the sequence number they share,
+    // not the position where the walk stopped
+    assert_eq!(chain::check(&held, &st.history(&pop.public)), ChainCheck::Rewritten { seq: 1 });
     // a broken link (an entry naming the wrong prev) is caught as well
     let mut broken = links(&honest);
     broken[1].prev = [1; 32];
     assert_eq!(chain::check(&held, &broken), ChainCheck::Rewritten { seq: 1 });
+}
+
+#[test]
+fn a_fork_behind_a_gap_is_still_a_rewrite() {
+    // Two entries at seq 2 with seq 1 withheld: the prefix walk stops at the
+    // gap before it compares them, so the duplicate scan must run first.
+    let pop = Key::new(11);
+    let honest = links(&signed_chain(&pop, &["a", "b", "c"]));
+    let forged = links(&signed_chain(&pop, &["a", "x", "y"]));
+    let held = Head { len: 1, hash: honest[0].hash };
+    let store = vec![honest[0], honest[2], forged[2]]; // seq 0, 2, 2
+    assert_eq!(chain::check(&held, &store), ChainCheck::Rewritten { seq: 2 });
 }
 
 #[test]

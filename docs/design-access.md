@@ -375,9 +375,19 @@ Remove work-macbook-pro
 - **Tamper evidence.** Each device's history is a hash chain; its head (length
   and hash) is gossiped with every exchange. A peer whose stored head is no
   longer a prefix of the device's chain has caught a rewrite or truncation.
-  Every device that can confirm owner actions then shows "studio's history was
-  changed after 14:02", and the device view flags it. Nothing is frozen
-  automatically; the owner decides.
+  Only the contiguous prefix is judged: a restart re-gossips a history, and a
+  newer entry can arrive before its predecessor, so a gap above the held head
+  is an incomplete view, not a rewrite. A gap at or below the held head, a
+  fork (two entries at one sequence number) or a hash mismatch at the held head
+  is still caught. Every device that can confirm owner actions then shows
+  "studio's history was changed after 14:02", and the device view flags it.
+  Alerts are evidence and display-only: nothing is frozen automatically, and
+  an alert is withdrawn when the alerted sequence later verifies contiguously
+  under a held head. Two limits are accepted: a gap that never fills stays
+  silent (the held head never advances, so withheld entries are never
+  credited), and a rewrite that is reverted before the next exchange, or a
+  fork branch deleted after the fact, cannot be told apart from a transient
+  gap and leaves no alert. The owner decides.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
@@ -804,7 +814,7 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
 - **Self-hosting:** passkeys on the self-hoster's own domain.
-- The dashboard's "Exposure" page becomes "what's open to outsiders".
+- The window's "Exposure" page becomes "what's open to outsiders".
 
 ## 13. Stolen-laptop walkthrough
 
@@ -906,8 +916,10 @@ engine:
   - batches;
   - requests (3,656 states);
   - history chains, and the local history view (what of a device's history
-    counts here: a chain walked by `prev` with the held head on it; on a fork,
-    a break or a lost head, nothing counts), replayed from
+    counts here: a chain walked by `prev` with the held head on it; a gap above
+    the held head is incomplete, so the verified prefix counts and nothing
+    above it is judged, while on a fork, a break at or below the held head or a
+    lost head nothing counts), replayed from
     `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
@@ -990,7 +1002,7 @@ never authority; nothing received changes a local setting.
 - **One pure access engine**, a crate with no I/O (`tunlion-access`). It takes
   the held signed objects, local settings, the request and the time, and returns
   a decision with its reason. It is the only place rules live; the CLI, the
-  daemon, the inbound filter, the dashboard and the desktop app call it. Its
+  daemon, the inbound filter and the desktop app call it. Its
   tests replay `proofs/access_vectors.json`.
 - **Functional core, imperative shell.** Signing, verification, the store and
   gossip are thin adapters around the engine.

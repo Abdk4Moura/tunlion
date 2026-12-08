@@ -79,6 +79,14 @@ component SplitAccept inherits HorizontalLayout {
         }
     }
     if root.has-lengths: Rectangle {
+        // When the lengths close (a choice, Escape), the keyboard comes
+        // back to the chevron, not nowhere.
+        property <bool> open: root.choosing;
+        changed open => {
+            if (!self.open) {
+                cfs.focus();
+            }
+        }
         width: 28px;
         height: Control.height;
         border-radius: Radius.control;
@@ -207,13 +215,24 @@ export component AskCard inherits Rectangle {
                 }
             }
         }
-        if root.ask.done == "" && root.ask.note != "": Text {
+        // The note and the warning stay once the ask is answered, so the
+        // row keeps its height and nothing below moves under the pointer;
+        // answered, they are muted and silent, not read again beside the
+        // outcome.
+        if root.ask.note != "" && root.ask.done == "": Text {
             text: root.ask.note;
             font-size: TypeSize.small;
             color: Theme.sub;
             wrap: word-wrap;
         }
-        if root.ask.done == "" && root.ask.warn != "" && !root.no-end-step: HorizontalLayout {
+        if root.ask.note != "" && root.ask.done != "": Text {
+            text: root.ask.note;
+            accessible-role: none;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+        }
+        if root.ask.warn != "" && !root.no-end-step && root.ask.done == "": HorizontalLayout {
             spacing: Space.s4 + 2px;
             accessible-role: AccessibleRole.text;
             accessible-label: root.ask.warn;
@@ -229,6 +248,26 @@ export component AskCard inherits Rectangle {
                 text: root.ask.warn;
                 font-size: TypeSize.small;
                 color: Theme.warn;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+        if root.ask.warn != "" && !root.no-end-step && root.ask.done != "": HorizontalLayout {
+            spacing: Space.s4 + 2px;
+            accessible-role: none;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: 13px;
+                    commands: Icons.warn;
+                    tone: Theme.sub;
+                }
+            }
+            Text {
+                text: root.ask.warn;
+                font-size: TypeSize.small;
+                color: Theme.sub;
                 horizontal-stretch: 1;
                 wrap: word-wrap;
                 accessible-role: none;
@@ -385,9 +424,13 @@ export component AskCard inherits Rectangle {
             }
         }
         if root.choosing && root.live: SelectList {
+            take-focus: true;
             choices: root.ask.lengths;
             picked: root.ask.picked;
             spoken: "Lengths";
+            dismissed => {
+                root.choosing = false;
+            }
             chosen(i) => {
                 root.pick(i);
                 root.choosing = false;

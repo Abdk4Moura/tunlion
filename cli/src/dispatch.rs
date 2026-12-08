@@ -991,7 +991,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                                     "ok": true,
                                                     "verb": "id",
                                                     // This device's own name, as `tunlion devices` on another
-                                                    // device and the dashboard call it.
+                                                    // device and the window call it.
                                                     "name": crate::display_name(),
                                                     "configured": true,
                                                     "identity": fingerprint,
@@ -1036,7 +1036,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                             "ok": true,
                                             "verb": "id",
                                             // This device's own name, as `tunlion devices` on another
-                                            // device and the dashboard call it.
+                                            // device and the window call it.
                                             "name": crate::display_name(),
                                             "configured": false,
                                             "identity": Value::Null,
@@ -1080,7 +1080,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "ok": true,
                                         "verb": "id",
                                         // This device's own name, as `tunlion devices` on another
-                                        // device and the dashboard call it.
+                                        // device and the window call it.
                                         "name": crate::display_name(),
                                         "configured": true,
                                         "identity": uk.fingerprint(),
@@ -1499,7 +1499,13 @@ pub(crate) async fn async_main() -> Result<()> {
                 // before the ceremony so a bad value fails before a code shows.
                 let enrol_ttl = crate::pair_cmd::code_pair_ttl(expires.as_deref())?;
                 let quick = ui_caps.interactive && who_given && via_defaulted;
-                if code.is_none() && word.is_none() && !crate::interactive_allowed() {
+                // Under --json the code is one event line for a program to
+                // show (the desktop app's Make a code), so no terminal is
+                // needed. Only this `--for` pairing: temporary access and a
+                // plain pair keep their refusal.
+                let for_program = crate::exit_codes::json_mode();
+                crate::pair_cmd::FOR_PROGRAM.store(for_program, std::sync::atomic::Ordering::Relaxed);
+                if code.is_none() && word.is_none() && !crate::interactive_allowed() && !for_program {
                     return Err(add_code_needs_people(named.as_deref()));
                 }
                 pair_cmd(
@@ -2240,7 +2246,6 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
         Cmd::Requests { action } => requests_cmd(action).await,
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
-        Cmd::Dashboard { no_open, port } => crate::dashboard::dashboard_cmd(no_open, port, &server, ui_caps.json || cli.json).await,
         Cmd::Demo { auto, step, speed, reduced_motion } => {
             crate::demo::demo_cmd(crate::demo::Opts { auto, step, speed, reduced_motion }).await
         }

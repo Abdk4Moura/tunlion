@@ -81,12 +81,6 @@
 #                              declined --remember says one outcome, a code
 #                              receive names only its sender, and the default
 #                              server is api.tunlion.autumated.com
-#   dashboard-gates.sh         `tunlion dashboard` refuses another Host or
-#                              Origin, its link works once for an HttpOnly
-#                              SameSite cookie, actions take only stored
-#                              devices, an invitation comes back once, grant
-#                              and revoke change the gate, a code it shows
-#                              pairs, and it closes when the daemon stops
 #   concurrent-code-gates.sh   two concurrent `send --code` from one device
 #                              each pair only with their own code's receiver
 #                              (and an unclaimed third keeps waiting, then
@@ -180,7 +174,6 @@ on:
       - 'cli/tests/core-receive-relay-nat-gates.sh'
       - 'cli/tests/core-send-e2e-gates.sh'
       - 'cli/tests/core-invitation-join-gates.sh'
-      - 'cli/tests/dashboard-gates.sh'
       - 'cli/tests/demo-gates.sh'
       - 'cli/tests/pair-bystander-gates.sh'
       - 'cli/tests/promote-mbb-gates.sh'

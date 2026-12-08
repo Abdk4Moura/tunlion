@@ -54,7 +54,6 @@ export struct FleetRow {
     label: string,
     count: string,
     sub: string,
-    action: string,
 }
 
 export struct EndingRow {
@@ -599,6 +598,9 @@ component SettingItem inherits Rectangle {
                 choices: root.setting.choices;
                 picked: root.enum-pick;
                 spoken: root.setting.key;
+                dismissed => {
+                    root.choosing = false;
+                }
                 chosen(i) => {
                     root.choosing = false;
                     root.stepped = -1;
@@ -642,6 +644,9 @@ component SettingItem inherits Rectangle {
                     width: 100px;
                     choices: [{ value: "soft", label: "Soft" }, { value: "hard", label: "Hard" }];
                     picked: root.strength-pick;
+                    dismissed => {
+                        root.choosing-strength = false;
+                    }
                     chosen(i) => {
                         root.strength-pick = i;
                         root.choosing-strength = false;
@@ -743,6 +748,9 @@ component SettingItem inherits Rectangle {
                     choices: root.devices;
                     picked: root.add-device;
                     spoken: "Devices";
+                    dismissed => {
+                        root.choosing-device = false;
+                    }
                     chosen(i) => {
                         root.add-device = i;
                         root.choosing-device = false;
@@ -752,6 +760,9 @@ component SettingItem inherits Rectangle {
                     width: 120px;
                     choices: root.add-choices;
                     picked: root.add-pick;
+                    dismissed => {
+                        root.choosing-add = false;
+                    }
                     chosen(i) => {
                         root.add-pick = i;
                         root.choosing-add = false;
@@ -890,7 +901,6 @@ export component AppWindow inherits Window {
     // The tray's settings: shown only when the tray answers.
     in property <bool> tray-here;
     in property <bool> set-login;
-    in property <bool> set-open-window;
     in property <string> version;
     in property <[SettingRow]> advanced;
     in property <[Choice]> device-choices;
@@ -915,6 +925,20 @@ export component AppWindow inherits Window {
     in property <string> sheet-made-by;
     // Codes are made here (the CLI prints them for the window).
     in property <bool> sheet-live;
+    // Make a code (`tunlion add --via code --json`), I have a code (`tunlion
+    // join`) and Rename (`tunlion devices rename`) are sheets too: "make",
+    // "making", "mcode", "mdone", "join", "joining", "rename".
+    // Make a code's who: 0 a device of mine, 1 a person.
+    in-out property <int> make-kind;
+    in-out property <string> make-name;
+    // A line above the form, and the form locked to a person (Show code
+    // from Let someone in); "" for the plain Make a code.
+    in property <string> make-note;
+    // How the code ended: its line, and 1 done, 2 not done, 3 cancelled.
+    in property <string> make-line;
+    in property <int> make-tone;
+    // The sheet's one field: the code to join, or the new name.
+    in-out property <string> entry;
 
     // The toast at the bottom of the panel: its text, an action, and a
     // countdown ("10 s").
@@ -957,12 +981,14 @@ export component AppWindow inherits Window {
     callback have-code();
     callback start-tunlion();
     callback retry();
-    callback fleet-action(string);
     callback toast-press();
     callback toast-close();
     callback show-code();
     callback long-code();
     callback cancel-code();
+    callback make-code(int, string);
+    callback join-code(string);
+    callback rename-device(string);
     // key, value, device ("" every device), strength ("" unless prefer).
     callback set-value(string, string, string, string);
     // key, device.
@@ -1016,6 +1042,15 @@ export component AppWindow inherits Window {
                 return accept;
             }
             if (e.text == Key.Escape) {
+                // A code being made or shown ends with its sheet; a join
+                // under way finishes first.
+                if (root.sheet == "making" || root.sheet == "mcode") {
+                    root.cancel-code();
+                    return accept;
+                }
+                if (root.sheet == "joining") {
+                    return accept;
+                }
                 if (root.sheet != "") {
                     root.sheet = "";
                     return accept;
@@ -2026,16 +2061,6 @@ export component AppWindow inherits Window {
                                                 overflow: elide;
                                                 accessible-role: none;
                                             }
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Button {
-                                                    text: r.action;
-                                                    spoken: r.action + " " + r.label.to-lowercase() + ", in the browser";
-                                                    clicked => {
-                                                        root.fleet-action(r.label);
-                                                    }
-                                                }
-                                            }
                                         }
                                         Rectangle {
                                             y: parent.height - 1px;
@@ -2131,6 +2156,9 @@ export component AppWindow inherits Window {
                                             choices: root.auto-accept-choices;
                                             picked: root.auto-accept;
                                             spoken: "Accept files without asking";
+                                            dismissed => {
+                                                root.choosing-auto = false;
+                                            }
                                             chosen(i) => {
                                                 root.choosing-auto = false;
                                                 root.set-value("auto-accept", root.auto-accept-choices[i].value, "", "");
@@ -2170,55 +2198,6 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    SetRow {
-                                        label: "Open tunlion in";
-                                        sub: root.tray-here ? "" : "Set in the menu bar's tunlion menu.";
-                                        HorizontalLayout {
-                                            padding-top: 9px;
-                                            padding-bottom: 9px;
-                                            Rectangle {
-                                                width: seg.preferred-width;
-                                                border-width: 1px;
-                                                border-color: Theme.rule;
-                                                border-radius: Radius.control;
-                                                accessible-role: none;
-                                                opacity: root.tray-here ? 1 : 0.5;
-                                                seg := HorizontalLayout {
-                                                    padding: 2px;
-                                                    spacing: 2px;
-                                                    for o[i] in ["Browser", "This window"]: Rectangle {
-                                                        height: 26px;
-                                                        width: st.preferred-width + 20px;
-                                                        border-radius: Radius.small;
-                                                        background: (i == 1) == root.set-open-window ? Theme.soft : transparent;
-                                                        accessible-role: radio-button;
-                                                        accessible-label: "Open tunlion in: " + o;
-                                                        accessible-checked: (i == 1) == root.set-open-window;
-                                                        accessible-enabled: root.tray-here;
-                                                        accessible-action-default => {
-                                                            if (root.tray-here) {
-                                                                root.set-tray("window", i == 1);
-                                                            }
-                                                        }
-                                                        st := Text {
-                                                            text: o;
-                                                            font-weight: (i == 1) == root.set-open-window ? 600 : 500;
-                                                            color: (i == 1) == root.set-open-window ? Theme.ink : Theme.sub;
-                                                            horizontal-alignment: center;
-                                                            vertical-alignment: center;
-                                                            accessible-role: none;
-                                                        }
-                                                        TouchArea {
-                                                            enabled: root.tray-here;
-                                                            clicked => {
-                                                                root.set-tray("window", i == 1);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
                                     // TODO(W6): Lockdown ("Locked down: no remote access to this
                                     // device") and shell into the primary device belong here,
                                     // on the primary only, once W6 lands its `tunlion set` key.
@@ -2254,6 +2233,9 @@ export component AppWindow inherits Window {
                                             choices: root.relay-choices;
                                             picked: root.set-relay;
                                             spoken: "Connection";
+                                            dismissed => {
+                                                root.choosing-relay = false;
+                                            }
                                             chosen(i) => {
                                                 root.choosing-relay = false;
                                                 root.set-value("relay", root.relay-choices[i].value, "", "");
@@ -2284,6 +2266,9 @@ export component AppWindow inherits Window {
                                             choices: root.terminal-choices;
                                             picked: root.term-picked;
                                             spoken: "Open a shell in";
+                                            dismissed => {
+                                                root.choosing-terminal = false;
+                                            }
                                             chosen(i) => {
                                                 root.choosing-terminal = false;
                                                 root.set-terminal(root.terminal-choices[i].value);
@@ -2492,7 +2477,7 @@ export component AppWindow inherits Window {
                                 y: 4px;
                             }
                         }
-                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Change groups…", "Copy details"]): Row {
+                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details"]): Row {
                             min-height: Control.item-height;
                             spoken: m;
                             clicked => {
@@ -2505,38 +2490,12 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                             }
                         }
-                        if !root.device.person: Rectangle {
-                            height: 9px;
-                            Rule {
-                                y: 4px;
-                            }
-                        }
-                        if !root.device.person: Row {
-                            min-height: Control.item-height;
-                            spoken: "Lost or stolen…";
-                            clicked => {
-                                root.menu-open = false;
-                                root.menu-item("Lost or stolen…");
-                            }
-                            Text {
-                                text: "Lost or stolen…";
-                                color: Theme.ink;
-                                vertical-alignment: center;
-                            }
-                        }
-                        if !root.device.person: Row {
-                            min-height: Control.item-height;
-                            spoken: "Remove…";
-                            clicked => {
-                                root.menu-open = false;
-                                root.menu-item("Remove…");
-                            }
-                            Text {
-                                text: "Remove…";
-                                color: Theme.bad;
-                                vertical-alignment: center;
-                            }
-                        }
+                        // TODO(requests/#1037): "Lost or stolen…" (`tunlion freeze`)
+                        // and "Remove…" (`tunlion remove`) need owner proof, which
+                        // this window cannot give yet. They come back as one-touch
+                        // actions on the device's card once Touch ID (#1037) and the
+                        // requests lane land; until then they are hidden, and
+                        // menu-item has no case for them.
                     }
                 }
                 // A toast: Undo after a narrowing, the first-close note, a
@@ -2615,7 +2574,7 @@ export component AppWindow inherits Window {
                 border-color: Theme.rule;
                 border-radius: Radius.panel;
                 accessible-role: AccessibleRole.groupbox;
-                accessible-label: "Let someone in";
+                accessible-label: body.title;
                 body := VerticalLayout {
                     padding-left: Space.s24;
                     padding-right: Space.s24;
@@ -2626,6 +2585,193 @@ export component AppWindow inherits Window {
                     property <string> on-name: root.sheet-dev > 0 && root.sheet-dev < root.sheet-devs.length ? root.sheet-devs[root.sheet-dev].value : root.this-lower;
                     property <string> until: root.sheet-len < root.sheet-untils.length ? root.sheet-untils[root.sheet-len] : "";
                     property <string> what: root.what-words[root.sheet-what];
+                    property <bool> made: root.sheet == "make" || root.sheet == "making" || root.sheet == "mdone";
+                    property <string> title: body.made ? "Make a code"
+                        : root.sheet == "mcode" ? "Give them this code"
+                        : root.sheet == "join" || root.sheet == "joining" ? "I have a code"
+                        : root.sheet == "rename" ? "Rename " + root.device.name
+                        : "Let someone in";
+                    if body.made || root.sheet == "mcode" || root.sheet == "join" || root.sheet == "joining" || root.sheet == "rename": Text {
+                        text: body.title;
+                        font-size: TypeSize.title;
+                        font-weight: 650;
+                        color: Theme.ink;
+                    }
+                    if root.sheet == "make" && root.make-note != "": Text {
+                        text: root.make-note;
+                        font-size: TypeSize.small;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "make" && root.make-note == "": VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "WHO IS IT FOR";
+                            font-size: TypeSize.label;
+                            font-weight: 600;
+                            color: Theme.sub;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: kseg.preferred-width;
+                                border-width: 1px;
+                                border-color: Theme.rule;
+                                border-radius: Radius.control;
+                                kseg := HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    for k[i] in ["A device of mine", "A person"]: Rectangle {
+                                        height: 26px;
+                                        width: kt.preferred-width + 20px;
+                                        border-radius: Radius.small;
+                                        background: i == root.make-kind ? Theme.soft : transparent;
+                                        accessible-role: radio-button;
+                                        accessible-label: k;
+                                        accessible-checked: i == root.make-kind;
+                                        accessible-action-default => {
+                                            root.make-kind = i;
+                                        }
+                                        kt := Text {
+                                            text: k;
+                                            font-weight: i == root.make-kind ? 600 : 500;
+                                            color: i == root.make-kind ? Theme.ink : Theme.sub;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                        TouchArea {
+                                            clicked => {
+                                                root.make-kind = i;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.sheet == "make": VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.make-kind == 0 ? "WHAT IS THE DEVICE CALLED" : "WHAT IS THEIR NAME";
+                            font-size: TypeSize.label;
+                            font-weight: 600;
+                            color: Theme.sub;
+                        }
+                        HorizontalLayout {
+                            TextField {
+                                width: 250px;
+                                horizontal-stretch: 0;
+                                text <=> root.make-name;
+                                placeholder: root.make-kind == 0 ? "phone" : "dana";
+                                spoken: root.make-kind == 0 ? "What the device is called" : "Their name";
+                                accepted => {
+                                    if (root.make-name != "") {
+                                        root.make-code(root.make-kind, root.make-name);
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    if root.sheet == "make": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: ml.preferred-height + 2 * Space.s12;
+                        ml := Text {
+                            x: Space.s12;
+                            y: Space.s12;
+                            width: parent.width - 2 * Space.s12;
+                            height: self.preferred-height;
+                            property <string> who: root.make-name != "" ? root.make-name : "the name above";
+                            // Only a device that holds a live owner key here
+                            // (Fleet shows) can make another one of yours.
+                            text: (root.make-kind == 0 && root.fleet-here
+                                ? "Whoever uses this code joins your devices as " + self.who + "."
+                                : "Whoever uses this code is paired with " + root.this-lower + " as " + self.who + (root.make-kind == 0 ? ". Only a device that holds your owner key can make it one of your devices." : "."))
+                                + " The code works once, and only proves someone typed it, not whose device it is.";
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.sheet == "making" || root.sheet == "joining": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: mk.preferred-height;
+                        mk := HorizontalLayout {
+                            padding: Space.s12;
+                            spacing: Space.s8;
+                            Mark {
+                                size: 18px;
+                                pulse: true;
+                            }
+                            Text {
+                                text: root.sheet == "making" ? "Making the code for " + root.make-name + "…" : "Joining with " + root.entry + "…";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    if root.sheet == "mdone": HorizontalLayout {
+                        spacing: Space.s8;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: root.make-tone == 1 ? Theme.ok : root.make-tone == 2 ? Theme.bad : Theme.sub;
+                            }
+                        }
+                        Text {
+                            text: root.make-line;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.text;
+                        }
+                    }
+                    if root.sheet == "join": Text {
+                        text: "Type the code the other device shows. tl join runs it here.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "join" || root.sheet == "rename": HorizontalLayout {
+                        TextField {
+                            width: 300px;
+                            horizontal-stretch: 0;
+                            text <=> root.entry;
+                            placeholder: root.sheet == "join" ? "the code" : root.device.name;
+                            spoken: root.sheet == "join" ? "The code" : "The new name";
+                            accepted => {
+                                if (root.entry != "") {
+                                    if (root.sheet == "join") {
+                                        root.join-code(root.entry);
+                                    } else {
+                                        root.rename-device(root.entry);
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.sheet == "rename": Text {
+                        text: "The name is yours: " + root.device.name + " keeps its own name for itself.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
                     if root.sheet == "sheet" || root.sheet == "rwait": Text {
                         text: "Let someone in";
                         font-size: TypeSize.title;
@@ -2724,6 +2870,9 @@ export component AppWindow inherits Window {
                                 width: 250px;
                                 choices: root.sheet-devs;
                                 picked: root.sheet-dev;
+                                dismissed => {
+                                    root.choosing-dev = false;
+                                }
                                 chosen(i) => {
                                     root.sheet-dev = i;
                                     root.choosing-dev = false;
@@ -2760,6 +2909,9 @@ export component AppWindow inherits Window {
                                 width: 110px;
                                 choices: root.sheet-lens;
                                 picked: root.sheet-len;
+                                dismissed => {
+                                    root.choosing-len = false;
+                                }
                                 chosen(i) => {
                                     root.sheet-len = i;
                                     root.choosing-len = false;
@@ -2818,7 +2970,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     if root.sheet == "sheet" && !root.sheet-live && !body.remote: Text {
-                        text: "Codes from this window are not available yet: Show code opens the code page instead.";
+                        text: "These codes are not made from this window yet: Show code pairs them with " + root.this-lower + " as a person, without this access and length.";
                         font-size: TypeSize.small;
                         color: Theme.sub;
                         wrap: word-wrap;
@@ -2877,7 +3029,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                         }
                     }
-                    if root.sheet == "code": Text {
+                    if root.sheet == "code" || root.sheet == "mcode": Text {
                         text: root.sheet-code;
                         font-family: Words.mono;
                         font-size: TypeSize.code;
@@ -2896,7 +3048,7 @@ export component AppWindow inherits Window {
                     }
                     // Two lines, as the mockup: on one line the `tl join`
                     // chip ran past the sheet's right edge.
-                    if root.sheet == "code": VerticalLayout {
+                    if root.sheet == "code" || root.sheet == "mcode": VerticalLayout {
                         spacing: Space.s4;
                         HorizontalLayout {
                             spacing: Space.s4;
@@ -2954,7 +3106,7 @@ export component AppWindow inherits Window {
                         color: Theme.ink;
                         wrap: word-wrap;
                     }
-                    if root.sheet == "code" || root.sheet == "long": HorizontalLayout {
+                    if root.sheet == "code" || root.sheet == "long" || root.sheet == "mcode": HorizontalLayout {
                         spacing: Space.s8;
                         Button {
                             text: "Copy link";
@@ -3003,6 +3155,42 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    if root.sheet == "mcode": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: mw.preferred-height;
+                        mw := VerticalLayout {
+                            padding: Space.s12;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: Space.s8;
+                                Mark {
+                                    size: 18px;
+                                    pulse: true;
+                                }
+                                Text {
+                                    text: "Waiting for them to join";
+                                    color: Theme.ink;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Keep this window open: closing it, or Cancel code, ends the code.";
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.sheet == "mcode": Text {
+                        text: root.make-kind == 0 && root.fleet-here ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                    }
                     if root.sheet == "code": Text {
                         text: "They get: " + body.what + " on " + body.on-name + ", until " + body.until + ".";
                         font-size: TypeSize.small;
@@ -3017,10 +3205,16 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         padding-top: Space.s4;
                         spacing: Space.s8;
-                        if root.sheet == "sheet": Button {
+                        if root.sheet == "sheet" || root.sheet == "make" || root.sheet == "join" || root.sheet == "rename": Button {
                             text: "Cancel";
                             clicked => {
                                 root.sheet = "";
+                            }
+                        }
+                        if root.sheet == "making" || root.sheet == "mcode": Button {
+                            text: "Cancel code";
+                            clicked => {
+                                root.cancel-code();
                             }
                         }
                         if root.sheet == "rwait": Button {
@@ -3069,11 +3263,36 @@ export component AppWindow inherits Window {
                                 root.sheet = "";
                             }
                         }
-                        if root.sheet == "code" || root.sheet == "long": Button {
+                        if root.sheet == "code" || root.sheet == "long" || root.sheet == "mdone": Button {
                             text: "Done";
                             is-default: true;
                             clicked => {
                                 root.sheet = "";
+                            }
+                        }
+                        if root.sheet == "make": Button {
+                            text: "Show code";
+                            icon: Icons.code;
+                            kind: ButtonKind.primary;
+                            enabled: root.make-name != "";
+                            clicked => {
+                                root.make-code(root.make-kind, root.make-name);
+                            }
+                        }
+                        if root.sheet == "join": Button {
+                            text: "Join";
+                            kind: ButtonKind.primary;
+                            enabled: root.entry != "";
+                            clicked => {
+                                root.join-code(root.entry);
+                            }
+                        }
+                        if root.sheet == "rename": Button {
+                            text: "Rename";
+                            kind: ButtonKind.primary;
+                            enabled: root.entry != "" && root.entry != root.device.name;
+                            clicked => {
+                                root.rename-device(root.entry);
                             }
                         }
                     }

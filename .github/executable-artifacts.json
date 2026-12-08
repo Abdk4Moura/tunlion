@@ -45,17 +45,6 @@
       ]
     },
     {
-      "path": "cli/tests/dashboard-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/dashboard-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
       "path": "cli/tests/known-device-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/known-device-gates.sh",

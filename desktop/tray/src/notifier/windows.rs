@@ -3,11 +3,11 @@
 //! shortcut (tauri's bundle identifier), which is what lets an unpackaged
 //! app show a toast at all.
 //!
-//! Clicking the toast opens the dashboard on the asks. It has no Accept or
+//! Clicking the toast opens the popover on the asks. It has no Accept or
 //! Decline buttons yet: a button that works after the toast moves to the
 //! Action Center needs a registered COM activator, and keeping a toast's
 //! buttons off the lock screen is not verified yet. Until both are done, the
-//! answer is given in the dashboard or the tray menu.
+//! answer is given in the popover, the window or the tray menu.
 
 use super::{Backend, press};
 use crate::Ev;

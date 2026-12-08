@@ -91,7 +91,7 @@ pub struct Shown {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Update {
     pub show: Option<Notice>,
-    /// Keys whose asks were all answered elsewhere (menu, dashboard, CLI).
+    /// Keys whose asks were all answered elsewhere (menu, window, CLI).
     pub withdraw: Vec<String>,
 }
 
@@ -199,7 +199,7 @@ fn and_list(xs: &[&str]) -> String {
 pub enum Resolution {
     /// Run this menu command (Accept or Decline) for this ask.
     Answer(Cmd, Pending),
-    /// Open the dashboard on the asks.
+    /// Open the asks.
     Open,
     /// Do nothing, and show this instead.
     Refuse(Notice),
@@ -440,7 +440,7 @@ mod tests {
             }
         }
         let mut lines = Vec::new();
-        walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, browser: true, updates: true, notifications_off: false }), &mut lines);
+        walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false }), &mut lines);
         for x in a.iter().map(Pending::from).map(|p| one(&p)) {
             lines.extend([x.title, x.body, x.accept.unwrap_or_default()]);
         }
