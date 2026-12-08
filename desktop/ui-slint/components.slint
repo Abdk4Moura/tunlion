@@ -404,53 +404,96 @@ export component SelectList inherits Rectangle {
     in property <int> picked;
     in property <string> spoken: "Choices";
     callback chosen(int);
+    // Escape: close the list without choosing (its owner hides it).
+    callback dismissed();
+    in property <bool> take-focus: false;
+    // The row the keyboard is on: the current choice when the list opens,
+    // then Up and Down move it, Return or Space choose it.
+    property <int> current: max(0, root.picked);
+    property <bool> any: root.choices.length > 0;
     border-radius: Radius.control;
     border-width: 1px;
     border-color: Theme.rule;
     background: Theme.surf;
-    accessible-role: list;
-    accessible-label: spoken;
-    VerticalLayout {
-        padding: Space.s4;
-        for c[i] in root.choices: Rectangle {
-            height: Control.item-height;
-            border-radius: Radius.small;
-            background: cta.has-hover ? Theme.soft : transparent;
-            accessible-role: list-item;
-            accessible-label: c.label;
-            accessible-item-selected: i == root.picked;
-            accessible-action-default => {
-                root.chosen(i);
+    accessible-role: none;
+    // The focused element is the list itself: a screen reader hears its
+    // name and, as its value, the row the keyboard is on; that row is the
+    // selected item while the list has the keyboard.
+    keys := FocusScope {
+        accessible-role: list;
+        accessible-label: root.spoken;
+        accessible-value: root.any && self.has-focus ? root.choices[min(root.current, root.choices.length - 1)].label : "";
+        key-pressed(e) => {
+            if (e.text == Key.DownArrow) {
+                root.current = max(0, min(root.choices.length - 1, root.current + 1));
+                return accept;
             }
-            HorizontalLayout {
-                padding-left: Space.s8;
-                spacing: Space.s8;
-                Rectangle {
-                    width: 6px;
-                    accessible-role: none;
-                    Rectangle {
-                        y: parent.height / 2 - 3px;
-                        width: 6px;
-                        height: 6px;
-                        border-radius: Radius.badge;
-                        background: i == root.picked ? Theme.acc : transparent;
-                    }
-                }
-                Text {
-                    text: c.label;
-                    font-size: TypeSize.body;
-                    font-weight: i == root.picked ? 600 : 400;
-                    color: Theme.ink;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
+            if (e.text == Key.UpArrow) {
+                root.current = max(0, root.current - 1);
+                return accept;
             }
-            cta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => {
+            if (e.text == Key.Return || e.text == " ") {
+                if (root.any && root.current < root.choices.length) {
+                    root.chosen(root.current);
+                }
+                return accept;
+            }
+            if (e.text == Key.Escape) {
+                root.dismissed();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            padding: Space.s4;
+            for c[i] in root.choices: Rectangle {
+                height: Control.item-height;
+                border-radius: Radius.small;
+                background: cta.has-hover || (keys.has-focus && i == root.current) ? Theme.soft : transparent;
+                accessible-role: list-item;
+                accessible-label: c.label;
+                accessible-item-selected: keys.has-focus ? i == root.current : i == root.picked;
+                accessible-action-default => {
                     root.chosen(i);
                 }
+                HorizontalLayout {
+                    padding-left: Space.s8;
+                    spacing: Space.s8;
+                    Rectangle {
+                        width: 6px;
+                        accessible-role: none;
+                        Rectangle {
+                            y: parent.height / 2 - 3px;
+                            width: 6px;
+                            height: 6px;
+                            border-radius: Radius.badge;
+                            background: i == root.picked ? Theme.acc : transparent;
+                        }
+                    }
+                    Text {
+                        text: c.label;
+                        font-size: TypeSize.body;
+                        font-weight: i == root.picked ? 600 : 400;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+                cta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.chosen(i);
+                    }
+                }
             }
+        }
+    }
+    // A list opened by a button (the ask card's length chevron) takes the
+    // keyboard, at the current choice. A list under a SelectField leaves
+    // it on the field, which steps the pick itself.
+    init => {
+        if (root.take-focus) {
+            keys.focus();
         }
     }
 }

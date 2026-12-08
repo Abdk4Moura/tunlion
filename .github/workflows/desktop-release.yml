@@ -119,10 +119,6 @@ jobs:
       - name: Build the bundled tunlion (same commit, release profile)
         shell: bash
         run: cargo build --release --locked -p tunlion --target ${{ matrix.triple }}
-      - name: Build the tray body
-        shell: bash
-        working-directory: frontend
-        run: npm ci --no-audit --no-fund && npx vite build -c vite.tray.config.js
       - name: Stage pages and sidecars
         shell: bash
         run: |

@@ -684,7 +684,6 @@ mod exit_codes;
 pub(crate) use cli_def::{Cli, Cmd, DevicesAction, IdAction};
 mod demo;
 mod skill;
-mod dashboard;
 mod api_types;
 #[cfg(test)]
 mod api_types_tests;
@@ -1281,8 +1280,8 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
             r.status = "expired".to_string();
             changed = true;
         } else if request_covered(r, now) {
-            // The access arrived by another route (`grant`, a dashboard
-            // extend, fleet policy): the ask is settled ("granted directly"),
+            // The access arrived by another route (`grant`, an Extend,
+            // fleet policy): the ask is settled ("granted directly"),
             // not waiting. Approving it still works and only widens.
             r.status = filament_peerloop::consent::REQUEST_GRANTED.to_string();
             r.granted_at = Some(now);

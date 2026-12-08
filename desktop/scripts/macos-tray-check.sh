@@ -154,7 +154,7 @@ rm -f "$new_agent" "$agents/tunlion.plist"
 isolated() {
   local s=$1; shift
   env TUNLION_DESKTOP_STATE="$s" TUNLION_CONFIG_DIR="$s/config" TUNLION_DESKTOP_NO_AUTOSTART=1 \
-    TUNLION_DESKTOP_NO_UPDATE_CHECK=1 TUNLION_DESKTOP_NO_OPEN=1 "$@" >/dev/null 2>&1
+    TUNLION_DESKTOP_NO_UPDATE_CHECK=1 "$@" >/dev/null 2>&1
 }
 
 # B. As the LaunchAgent starts it.

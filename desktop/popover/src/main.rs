@@ -16,8 +16,8 @@
 //! states whose commands have not landed.
 //!
 //! It exits when the popover closes (Escape, focus loss, or after asking the
-//! tray to open a window), with a non-zero status when it could not be shown,
-//! so the tray opens the webview popover instead. TUNLION_POPOVER_T0_NS
+//! tray to open a window), with a non-zero status when it could not be shown.
+//! TUNLION_POPOVER_T0_NS
 //! (Unix ns, set by the tray) is when the click happened, for the
 //! click-to-first-frame figure written to TUNLION_POPOVER_TIMING by
 //! benchmarks.

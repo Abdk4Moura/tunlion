@@ -5,17 +5,19 @@
         [--installed-dir DIR] [--electron] [--budget desktop/weight-budget.json]
         [--out weight.json]
 
-DIR holds the three binaries side by side, as installed: tunlion-desktop,
-tunlion-tray and tunlion.
+DIR holds the binaries side by side, as installed: tunlion-desktop,
+tunlion-tray, tunlion-popover and tunlion (on macOS the tray and the popover
+are in the tray's helper app).
 
 What it measures, with psutil, for each process tree (children included):
 - the installer files' sizes;
 - the installed size (the bundled tunlion counts);
 - idle: the tray alone, with no webview. The daemon it started is reported
   separately;
-- open: the tray plus the window process, its webview processes and the
-  dashboard child, for the popover (tray view) and the dashboard window;
-- closed again: the webview must be gone;
+- open: the tray plus what a click opens: the popover (`open_tray`) and the
+  app window (`open_window`), both native (tunlion-popover, Slint), and the
+  Send window (`open_send`, the one webview, reported);
+- closed again: the windows must be gone;
 - optionally, an Electron hello-world on the same machine, for comparison.
 
 RSS is the main number. Linux also gets PSS, which splits shared pages
@@ -165,19 +167,6 @@ def find_uis():
 WEBVIEW_NAMES = ("WebKitWebProcess", "msedgewebview2", "com.apple.WebKit")
 
 
-def count_dashboards(cli):
-    """`tunlion dashboard` processes started from this app's tunlion."""
-    n = 0
-    for p in psutil.process_iter(["exe", "cmdline"]):
-        try:
-            cmd = p.info.get("cmdline") or []
-            if p.info.get("exe") and os.path.samefile(p.info["exe"], cli) and "dashboard" in cmd and p.status() != psutil.STATUS_ZOMBIE:
-                n += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
-            pass
-    return n
-
-
 def ui_log_lines(state):
     lp = os.path.join(state, "ui.log")
     try:
@@ -186,17 +175,17 @@ def ui_log_lines(state):
         return []
 
 
-def close_probe(bins, env, extra_env):
-    """Open the popover, hand the window to it through a second launch
-    (the single-instance path), then send the tray's close request. Returns
-    how long the window process took to exit, whether it needed the 5 s
+def close_probe(bins, env):
+    """Open Send, hand it a second Send through a second launch (the
+    single-instance path), then send the tray's close request. Returns how
+    long the window process took to exit, whether it needed the 5 s
     fallback, and the ui.log lines it wrote (#866)."""
     state = env["TUNLION_DESKTOP_STATE"]
-    e = dict(env, **extra_env)
+    e = dict(env)
     before = len(ui_log_lines(state))
-    subprocess.Popen([bins["tunlion-desktop"], "--view", "tray"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen([bins["tunlion-desktop"], "--view", "send"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(8)
-    subprocess.Popen([bins["tunlion-desktop"], "--view", "window"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen([bins["tunlion-desktop"], "--view", "send"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(8)
     opened = bool(find_uis())
     t0 = time.time()
@@ -228,7 +217,7 @@ def settle(seconds):
 
 def electron_app(work):
     """Install Electron once and write a tiny app that loads the URL in
-    $ELECTRON_URL (a data: hello-world, or the real dashboard page)."""
+    $ELECTRON_URL (a data: hello-world)."""
     d = os.path.join(work, "electron-app")
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "package.json"), "w") as f:
@@ -251,9 +240,8 @@ def electron_app(work):
 
 
 def electron_measure(d, exe, url, extra=()):
-    """Weigh Electron showing `url`. `extra` processes (the dashboard child
-    serving the page) are counted with it, as the app's own row counts its
-    dashboard child. The URL goes in the environment, not argv."""
+    """Weigh Electron showing `url`. The URL goes in the environment, not
+    argv."""
     args = [exe, "."] + (["--no-sandbox"] if SYS == "linux" else [])
     env = dict(os.environ, ELECTRON_URL=url)
     p = subprocess.Popen(args, cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -272,17 +260,19 @@ def electron_measure(d, exe, url, extra=()):
     return w
 
 
-def electron_on_dashboard(d, exe, cli, env):
-    """Electron showing the SAME dashboard page the app's window shows:
-    a fresh `tunlion dashboard --json`, its one-time link read from stdout."""
-    child = subprocess.Popen([cli, "dashboard", "--json"], env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    try:
-        line = json.loads(child.stdout.readline())
-        return electron_measure(d, exe, line["url"], extra=[psutil.Process(child.pid)])
-    finally:
-        child.kill()
-        child.wait()
+def natives(window):
+    """Live tunlion-popover processes: the app window (`--window`) or the
+    popover."""
+    out = []
+    for p in psutil.process_iter(["exe", "cmdline"]):
+        try:
+            if os.path.basename(p.info.get("exe") or "") != "tunlion-popover" + EXE or p.status() == psutil.STATUS_ZOMBIE:
+                continue
+            if ("--window" in (p.info.get("cmdline") or [])) == window:
+                out.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return out
 
 
 def main():
@@ -321,14 +311,12 @@ def main():
         "TUNLION_DESKTOP_STATE": os.path.join(work, "state"),
         "TUNLION_DESKTOP_NO_AUTOSTART": "1",
         "TUNLION_NONINTERACTIVE": "1",
-        # Browser mode must not launch a real browser on a runner.
-        "TUNLION_DESKTOP_NO_OPEN": "1",
         # A CI desktop gives a new window no focus, so the popover would
         # close itself on blur before it could be measured.
         "TUNLION_DESKTOP_POPOVER_STAYS": "1",
         "TUNLION_DESKTOP_NO_UPDATE_CHECK": "1",
     })
-    # An identity, so the daemon and the dashboard child can start.
+    # An identity, so the daemon can start.
     init = subprocess.run([bins["tunlion"], "init", "--json", "--yes", "--name", "weight-" + SYS,
                            "--recovery-file", os.path.join(work, "recovery.txt")],
                           env=env, capture_output=True, text=True, timeout=120)
@@ -336,15 +324,13 @@ def main():
     if init.returncode != 0:
         print("weight: tunlion init failed:", init.stdout[-400:], init.stderr[-400:], file=sys.stderr)
 
-    # Measure the webview path first, whatever this platform's default for
-    # "Open the dashboard in my browser" is.
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
     # The first run (reported, not gated): the owner's Q6 opens the popover
     # once after install, and on a display where nothing takes focus it
     # stays open. Its cost is the popover's, gated by open_popover
     # (popover_bench.py); it is shown here so it stays visible.
     with open(os.path.join(env["TUNLION_DESKTOP_STATE"], "prefs.json"), "w") as f:
-        json.dump({"open_in_browser": False}, f)
+        json.dump({}, f)
     first = subprocess.Popen([bins["tunlion-tray"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(a.settle)
     fapp, fdaemon = split_daemon(psutil.Process(first.pid))
@@ -360,10 +346,10 @@ def main():
         except psutil.Error:
             pass
 
-    # Then the steady state: idle, closed and browser are gated on it, so the
+    # Then the steady state: idle and closed are gated on it, so the
     # first-run popover is marked seen.
     with open(os.path.join(env["TUNLION_DESKTOP_STATE"], "prefs.json"), "w") as f:
-        json.dump({"open_in_browser": False, "first_run_seen": True}, f)
+        json.dump({"first_run_seen": True}, f)
     tray = subprocess.Popen([bins["tunlion-tray"]], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     settle(a.settle)
     tp = psutil.Process(tray.pid)
@@ -371,52 +357,53 @@ def main():
     res["idle"] = weigh(app)
     res["daemon"] = weigh(daemon)
 
-    for view, args in (("open_tray", ["--view", "tray"]), ("open_window", ["--view", "window"])):
-        subprocess.Popen([bins["tunlion-desktop"], *args], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        settle(a.settle)
-        ui = find_ui()
-        app, _ = split_daemon(tp)
-        res[view] = weigh(app + (tree(ui) if ui else []) + webkit_xpc())
-        res[view]["ui_running"] = ui is not None
-        # The window really ran: a web content process exists in the tree.
-        res[view]["webview_seen"] = any(n.split(":")[0].startswith(WEBVIEW_NAMES) for n in res[view]["procs"])
+    # The popover, as a click opens it (the tray starts the same binary with
+    # the same environment), beside the idle tray.
+    pop_proc = subprocess.Popen([pop], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) if os.path.isfile(pop) else None
+    settle(a.settle)
+    app, _ = split_daemon(tp)
+    pp = [psutil.Process(pop_proc.pid)] if pop_proc and pop_proc.poll() is None else []
+    res["open_tray"] = weigh(app + pp)
+    res["open_tray"]["ui_running"] = bool(pp)
+    if pop_proc:
+        pop_proc.kill()
+        pop_proc.wait()
+    # The app window, as Open tunlion asks the tray for it.
+    open(os.path.join(env["TUNLION_DESKTOP_STATE"], "open-view.request"), "w").write("window")
+    settle(a.settle)
+    app, _ = split_daemon(tp)
+    res["open_window"] = weigh(app)
+    res["open_window"]["ui_running"] = bool(natives(True))
+    # Send, the one webview left (reported, not gated).
+    subprocess.Popen([bins["tunlion-desktop"], "--view", "send"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    settle(a.settle)
+    ui = find_ui()
+    app, _ = split_daemon(tp)
+    res["open_send"] = weigh(app + (tree(ui) if ui else []) + webkit_xpc())
+    res["open_send"]["ui_running"] = ui is not None
+    res["open_send"]["webview_seen"] = any(n.split(":")[0].startswith(WEBVIEW_NAMES) for n in res["open_send"]["procs"])
 
-    res["ui_processes_while_open"] = len(find_uis())
-    # The APP closes itself: the tray's polite close request, the same path
-    # Quit uses. The harness kills nothing.
+    res["ui_processes_while_open"] = len(find_uis()) + len(natives(True))
+    # The APP closes Send itself: the tray's polite close request, the same
+    # path Quit uses. The app window is closed as a person closes it.
     open(os.path.join(env["TUNLION_DESKTOP_STATE"], "ui-close.request"), "w").close()
+    for w in natives(True):
+        try:
+            w.terminate()
+        except psutil.Error:
+            pass
     deadline = time.time() + 10
-    while time.time() < deadline and find_uis():
+    while time.time() < deadline and (find_uis() or natives(True)):
         time.sleep(0.25)
     settle(3)
-    res["dashboards_left_after_close"] = count_dashboards(bins["tunlion"])
     app, _ = split_daemon(tp)
     res["closed"] = weigh(app)
-    res["closed"]["ui_running"] = find_ui() is not None
+    res["closed"]["ui_running"] = find_ui() is not None or bool(natives(True))
     res["closed_fallback"] = any("leaving directly" in l for l in ui_log_lines(env["TUNLION_DESKTOP_STATE"]))
 
-    # #866: how the window process leaves on a close request, the default
-    # way and the old inline single-instance way, side by side.
-    res["close_probe"] = close_probe(bins, env, {})
-    res["close_probe_inline"] = close_probe(bins, env, {"TUNLION_DESKTOP_SI_INLINE": "1"})
-    for k in ("close_probe", "close_probe_inline"):
-        print(f"weight: {k}: exit in {res[k]['seconds_to_exit']} s, fallback {res[k]['fallback']}, log {res[k]['log']}")
-
-    # Browser mode: the tray starts a dashboard child and hands its link to
-    # the OS opener (skipped here). No webview, no window process. What the
-    # app adds is the tray plus that child; the browser tab is the browser's.
-    open(os.path.join(env["TUNLION_DESKTOP_STATE"], "open-browser.request"), "w").close()
-    settle(6)
-    app, _ = split_daemon(tp)
-    res["open_browser"] = weigh(app)
-    res["open_browser"]["ui_running"] = find_ui() is not None
-
-    if a.electron:
-        try:
-            ed, eexe = electron_app(work)
-            res["electron_dashboard"] = electron_on_dashboard(ed, eexe, bins["tunlion"], env)
-        except Exception as e:
-            res["electron_dashboard"] = {"error": str(e)}
+    # #866: how the window process leaves on a close request.
+    res["close_probe"] = close_probe(bins, env)
+    print(f"weight: close_probe: exit in {res['close_probe']['seconds_to_exit']} s, fallback {res['close_probe']['fallback']}, log {res['close_probe']['log']}")
 
     # Quit: the tray stops the daemon it started.
     os.makedirs(env["TUNLION_DESKTOP_STATE"], exist_ok=True)
@@ -437,11 +424,6 @@ def main():
         except Exception as e:
             res["electron"] = {"error": str(e)}
 
-    # The window against Electron showing the same page, in the private metric.
-    pk = "pss_mb" if SYS == "linux" else "uss_mb"
-    if pk in res.get("electron_dashboard", {}):
-        res["window_vs_electron_same_page"] = {"app": res["open_window"][pk], "electron": res["electron_dashboard"][pk], "metric": pk}
-
     # The app's own logs (never a link or a secret), for when a gate fails.
     res["logs"] = {}
     for name in ("tray.log", "ui.log", "updater.log"):
@@ -461,20 +443,16 @@ def main():
             if got is not None and limit is not None and got > limit:
                 fails.append(f"{name}: {got} > {limit}")
         key = "pss_mb" if SYS == "linux" else "uss_mb"
-        # (1) HARD gate on the default states: idle, closed, browser mode.
-        for state in ("idle", "closed", "open_browser"):
+        # (1) HARD gate on the default states: idle and closed.
+        for state in ("idle", "closed"):
             over(f"{state} private MB ({key}, default-state gate)", res[state][key], b.get("default_private_mb"))
         over(f"closed private MB ({key}) vs idle + 2", res["closed"][key], round(res["idle"][key] + 2, 1))
-        # (2) Ratchet on the opt-in webview states: no regression beyond the
-        # tolerance from the recorded value.
+        # (2) Ratchet on the open states: no regression beyond the tolerance
+        # from the recorded value. open_tray and open_window are the native
+        # popover and window now (the webview ones are gone).
         tol = budget.get("ratchet_tolerance", 0.10)
         for state, base in b.get("ratchet_private_mb", {}).items():
             over(f"{state} private MB ({key}, ratchet {base} +{int(tol * 100)}%)", res[state][key], round(base * (1 + tol), 1))
-        # The window against Electron showing the same page (reported, not gated).
-        ed = res.get("electron_dashboard", {})
-        if key in ed:
-            res["window_vs_electron_same_page"] = {"app": res["open_window"][key], "electron": ed[key], "metric": key}
-            print(f"weight: window open {res['open_window'][key]} MB vs Electron on the same page {ed[key]} MB ({key})")
         over("installed MB", res.get("installed_mb"), b.get("installed_mb"))
         for n, mb in res["installers"].items():
             for pat, limit in b.get("installer_mb", {}).items():
@@ -482,15 +460,13 @@ def main():
                     over(f"installer {n} MB", mb, limit)
         # Close releases everything: after the window closes, the tree is
         # back to the idle number.
-        if res["open_browser"]["ui_running"]:
-            fails.append("browser mode started a window process")
         if not res.get("init_ok"):
             fails.append("tunlion init failed, so nothing below measured a real app")
-        for v in ("open_tray", "open_window"):
-            if not res[v]["ui_running"] or not res[v]["webview_seen"]:
-                fails.append(f"{v}: the window did not run (ui_running={res[v]['ui_running']}, webview={res[v]['webview_seen']})")
-        if res["dashboards_left_after_close"]:
-            fails.append(f"{res['dashboards_left_after_close']} dashboard child(ren) outlived the window")
+        for v in ("open_tray", "open_window", "open_send"):
+            if not res[v]["ui_running"]:
+                fails.append(f"{v}: the window did not run")
+        if not res["open_send"]["webview_seen"]:
+            fails.append("open_send: no web content process: Send did not render")
         # The close request must work by itself; the 5 s fallback is a
         # safety net only (#866).
         if res["closed_fallback"] or res["close_probe"]["fallback"]:

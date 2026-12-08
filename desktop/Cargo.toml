@@ -1,9 +1,8 @@
 # tunlion-desktop is its own Cargo workspace with its own lock. The repo root
 # workspace excludes it. Nothing here links the CLI, peerloop or filament
-# crates. The app talks to `tunlion` in only two ways:
-# - by running it: `status --json`, `requests --json`, `dashboard --json`,
-#   `up` and `down`;
-# - over the dashboard HTTP API on 127.0.0.1.
+# crates. The app talks to `tunlion` in one way:
+# by running it, and reading its `--json` (`status`, `requests`, `devices`,
+# ...), and `up` and `down`.
 # The one shared source file is cli/src/api_types.rs, included with #[path].
 # scripts/check-deps.py enforces all of this in CI.
 [workspace]

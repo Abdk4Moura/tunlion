@@ -2,8 +2,8 @@
 //! notifications, the popover and the window share. Pure, but for
 //! `today_minutes`, which reads the local clock's time zone.
 //!
-//! The rule itself is the CLI's, `api_types::accept_window` (#887), which
-//! the dashboard uses too; this module is the desktop app's one door to it.
+//! The rule itself is the CLI's, `api_types::accept_window` (#887); this
+//! module is the desktop app's one door to it.
 
 /// The longest one click grants (menu, notification, the popover's
 /// preselected length): 30 days.
@@ -24,7 +24,7 @@ pub fn window_secs(w: &str) -> Option<u64> {
     })
 }
 
-/// The dashboard's check for a `--for` value (`api_types::valid_duration`).
+/// The CLI's check for a `--for` value (`api_types::valid_duration`).
 pub fn valid_duration(w: &str) -> bool {
     crate::api_types::valid_duration(w)
 }
@@ -55,7 +55,7 @@ pub fn window_words(w: &str) -> String {
 }
 
 /// The longest asked length the select offers as "(asked)": a year, the
-/// dashboard's own limit.
+/// CLI's own limit for an ask.
 const MAX_ASKED_SECS: u64 = 365 * 86400;
 
 /// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.

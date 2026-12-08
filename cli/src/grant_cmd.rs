@@ -361,8 +361,31 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     })
 }
 
-/// `tunlion grants`: every grant held, by the name `revoke` takes, with
-/// whether it counts now.
+/// The one line under the grants list. Prose: it names no command to copy, so
+/// a person reading it knows what the first column is for without typing
+/// anything from this screen. A regression test rejects a command here.
+pub(crate) const GRANTS_FOOTER: &str =
+    "  To revoke one, name it from the first column (at least 6 characters) when you run the revoke command.";
+
+/// The one line that says rows are hidden. It names no flag: the verbose view
+/// is a place to look, not a command to type. None when nothing is hidden.
+pub(crate) fn hidden_grants_line(hidden: usize) -> Option<String> {
+    match hidden {
+        0 => None,
+        1 => Some("  1 grant does not count now and is hidden; the verbose view shows it.".into()),
+        n => Some(format!("  {n} grants do not count now and are hidden; the verbose view shows them.")),
+    }
+}
+
+/// The rows the default view shows: the ones that count now. Ended, revoked
+/// and cut rows are behind the existing verbose path, and JSON always has
+/// every row. Pure.
+pub(crate) fn visible_grants(rows: &[GrantRow], show_all: bool) -> Vec<&GrantRow> {
+    rows.iter().filter(|r| show_all || r.counts()).collect()
+}
+
+/// `tunlion grants`: the grants that count now, by the name the revoke
+/// command takes; `-v` shows every row. The JSON output always has every row.
 pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
@@ -372,14 +395,23 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
         ui::json_out(&json!({ "ok": true, "grants": rows.iter().map(|r| row_json(r, &me)).collect::<Vec<_>>() }));
         return Ok(());
     }
-    if rows.is_empty() {
-        ui::say("No grants.");
+    let show_all = ui::enabled(ui::Level::Debug);
+    let shown = visible_grants(&rows, show_all);
+    if shown.is_empty() {
+        ui::say(if rows.is_empty() { "No grants." } else { "No grants that count." });
+        if !show_all && !rows.is_empty() {
+            ui::say("  Ended, revoked and cut grants are hidden; -v shows them.");
+        }
         return Ok(());
     }
-    for r in &rows {
+    let hidden = rows.len() - shown.len();
+    for r in shown {
         ui::say(&format!("{}  {:<10} {}", owner_sign::short(&r.name), row_state(r), grant_text(&r.grant)));
     }
-    ui::say("  Revoke one with `tunlion revoke` and its name from the first column (the first characters are enough).");
+    if let Some(line) = hidden_grants_line(hidden) {
+        ui::say(&line);
+    }
+    ui::say(GRANTS_FOOTER);
     Ok(())
 }
 
@@ -397,6 +429,18 @@ pub(crate) fn find_grant<'a>(rows: &'a [GrantRow], input: &str) -> Result<&'a Gr
     }
 }
 
+/// Why this revoke must not be signed, in prose. A grant that a counting
+/// revoke already names is done: a second revoke would change nothing and
+/// leave a redundant record. Pure.
+pub(crate) fn revoke_refusal(r: &GrantRow) -> Option<String> {
+    r.revoked.then(|| {
+        format!(
+            "grant {} is already revoked; nothing was signed",
+            owner_sign::short(&r.name)
+        )
+    })
+}
+
 /// Whether this device may sign the revoke itself: the grant is on this
 /// device (or one of its services), or this device signed it. Pure.
 pub(crate) fn revoke_is_device_layer(r: &GrantRow, me: &DeviceKey) -> bool {
@@ -410,6 +454,9 @@ pub(crate) async fn revoke_cmd(grant: String, auth: OwnerAuthArgs, json_out: boo
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     let rows = grant_rows(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
     let row = find_grant(&rows, &grant)?.clone();
+    if let Some(msg) = revoke_refusal(&row) {
+        return Err(err(ExitKind::Denied, msg));
+    }
     let text = grant_text(&row.grant);
     let object = Object::Revoke { grant: row.name };
     if revoke_is_device_layer(&row, &me) {
@@ -515,6 +562,59 @@ mod tests {
         let v = row_json(&r, &me);
         assert_eq!(v["until"], 1_796_398_200u64);
         assert_eq!(v["signed_by_this_device"], true);
+    }
+
+    /// The observed bug: revoking an already revoked grant was accepted and
+    /// signed a second, redundant revoke. It must refuse in prose, before any
+    /// signing, and name the grant without naming a key.
+    #[test]
+    fn a_second_revoke_is_refused_in_prose() {
+        let me = [1u8; 32];
+        let mut r = row(Target::Device(me), PublicKey::ed25519(me));
+        assert_eq!(revoke_refusal(&r), None, "a grant that counts may be revoked");
+        r.revoked = true;
+        let msg = revoke_refusal(&r).expect("an already revoked grant is refused");
+        assert!(msg.contains("already revoked"), "{msg}");
+        assert!(msg.contains(&owner_sign::short(&r.name)), "names the grant, not a key: {msg}");
+        assert!(!msg.contains('`') && !msg.contains("tunlion "), "prose only: {msg}");
+    }
+
+    /// The grants footer is read, not typed: no command and no backticks.
+    #[test]
+    fn the_grants_footer_is_prose() {
+        assert!(!GRANTS_FOOTER.contains('`'), "{}", GRANTS_FOOTER);
+        assert!(!GRANTS_FOOTER.contains("tunlion "), "{}", GRANTS_FOOTER);
+        assert!(crate::tests::hint_problems(GRANTS_FOOTER).is_empty(), "{}", GRANTS_FOOTER);
+    }
+
+    #[test]
+    fn the_hidden_rows_line_names_no_flag() {
+        assert!(hidden_grants_line(0).is_none());
+        let one = hidden_grants_line(1).expect("one hidden row is named");
+        assert!(one.contains("1 grant") && one.contains("verbose view"), "{one}");
+        assert!(!one.contains("-v") && !one.contains('`'), "names no flag: {one}");
+        let many = hidden_grants_line(3).expect("several hidden rows are named");
+        assert!(many.contains("3 grants") && many.contains("verbose view"), "{many}");
+        assert!(!many.contains("-v") && !many.contains('`'), "names no flag: {many}");
+    }
+
+    /// The doctor style: the default view is the rows that count now; ended,
+    /// revoked and cut rows are behind the verbose view (JSON keeps all).
+    #[test]
+    fn the_default_grants_view_shows_only_rows_that_count() {
+        let me = [1u8; 32];
+        let counts = row(Target::Device(me), PublicKey::ed25519(me));
+        let mut ended = row(Target::Device(me), PublicKey::ed25519(me));
+        ended.ended = true;
+        let mut revoked = row(Target::Device(me), PublicKey::ed25519(me));
+        revoked.revoked = true;
+        let mut cut = row(Target::Device(me), PublicKey::ed25519(me));
+        cut.subject_cut = true;
+        let rows = vec![counts, ended, revoked, cut];
+        let shown = visible_grants(&rows, false);
+        assert_eq!(shown.len(), 1, "one row counts");
+        assert!(shown[0].counts());
+        assert_eq!(visible_grants(&rows, true).len(), 4, "-v shows every row");
     }
 
     fn row(target: Target, signer: PublicKey) -> GrantRow {
