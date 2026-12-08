@@ -4300,7 +4300,7 @@ ADVERSARIAL_MUTANTS = [
     ("foreign-only-live", "KEYDECL", "a key only other keys declared counts, though it never declared itself"),
     ("self-decl-overrides-admitter", "KEYDECL|HELD", "a key's own declaration decides its holder though no live admitter agrees"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
-    ("unheld-passkey-bound-to-signer", "ROAM", "a passkey held on no device ends when the device it was used from is cut"),
+    ("unheld-passkey-bound-to-signer", "ROAM|ESCALATE", "a passkey held on no device ends when the device it was used from is cut"),
 ]
 ALLOWANCE_MUTANTS = [
     ("allowance-by-rank1", "a rank-1 owner-device key opens an allowance"),
