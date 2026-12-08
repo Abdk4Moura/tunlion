@@ -21,6 +21,7 @@ pub mod filter;
 pub mod net;
 pub mod objects;
 pub mod packet;
+pub mod requests;
 
 pub use engine::{Ask, DeclState, Engine, Reason, Service};
 pub use net::Prefix;

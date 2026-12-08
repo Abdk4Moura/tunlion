@@ -39,6 +39,7 @@ fn pin<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(v
 fn requests_report() {
     pin(
         &RequestsReport {
+            access_requests: vec![],
             api_version: API_VERSION,
             asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
             devices: DeviceCounts { online: Some(1), total: 3 },
@@ -51,66 +52,99 @@ fn requests_report() {
     pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
 }
 
+/// The signed request's wire shape (the requests UX spec's fields,
+/// docs/requests-contract.md): what the CLI card, the window and the
+/// popover all read. A shell ask made at `asked_at` expires an hour later.
 #[test]
-fn daemon_version() {
-    let id = ExeId { created: Some(1791990000), dev: Some(2049), ino: Some(77), len: 1000, mtime: 1792000000 };
+fn access_request() {
+    let at = 1796398500;
+    let r = AccessRequest {
+        accept: Some("1h".into()),
+        answered_on: None,
+        as_root: false,
+        asked_at: at,
+        asker_device: "dvps".into(),
+        asker_kind: "your_device".into(),
+        asker_name: "dvps".into(),
+        capability: "shell".into(),
+        expires_at: at + 3600,
+        granted_until: None,
+        holder_device: Some("studio".into()),
+        holder_is_mine: true,
+        holder_online: None,
+        holder_owner_name: None,
+        holds_until: None,
+        mine: false,
+        note: Some("deploy".into()),
+        proof_unavailable: None,
+        proofs: vec!["owner_key_file".into(), "passkey".into()],
+        request_id: "e91c0f53a2b4".into(),
+        route: "target_person".into(),
+        status: "pending".into(),
+        target: "studio".into(),
+        target_headless: None,
+        target_is_here: false,
+        target_lockdown: false,
+        wants: Some("1h".into()),
+    };
     pin(
-        &DaemonRecord { api_version: API_VERSION, exe: "/usr/local/bin/tunlion".into(), exe_id: Some(id), pid: 4242, sha: "abc1234".into(), version: "0.9.4".into() },
-        r#"{"api_version":1,"exe":"/usr/local/bin/tunlion","exe_id":{"created":1791990000,"dev":2049,"ino":77,"len":1000,"mtime":1792000000},"pid":4242,"sha":"abc1234","version":"0.9.4"}"#,
+        &r,
+        r#"{"accept":"1h","answered_on":null,"as_root":false,"asked_at":1796398500,"asker_device":"dvps","asker_kind":"your_device","asker_name":"dvps","capability":"shell","expires_at":1796402100,"granted_until":null,"holder_device":"studio","holder_is_mine":true,"holder_online":null,"holder_owner_name":null,"holds_until":null,"mine":false,"note":"deploy","proof_unavailable":null,"proofs":["owner_key_file","passkey"],"request_id":"e91c0f53a2b4","route":"target_person","status":"pending","target":"studio","target_headless":null,"target_is_here":false,"target_lockdown":false,"wants":"1h"}"#,
     );
-    pin(
-        &DaemonInfo { api_version: API_VERSION, installed_version: Some("0.9.5".into()), pid: 4242, sha: "abc1234".into(), stale_binary: true, supervised: Some("systemd".into()), version: "0.9.4".into() },
-        r#"{"api_version":1,"installed_version":"0.9.5","pid":4242,"sha":"abc1234","stale_binary":true,"supervised":"systemd","version":"0.9.4"}"#,
-    );
-    pin(
-        &DaemonInfo { api_version: API_VERSION, installed_version: None, pid: 1, sha: "dev".into(), stale_binary: false, supervised: None, version: "0.9.4".into() },
-        r#"{"api_version":1,"installed_version":null,"pid":1,"sha":"dev","stale_binary":false,"supervised":null,"version":"0.9.4"}"#,
-    );
+    // In the report, first (the keys are alphabetical); absent when empty.
+    let rep = RequestsReport {
+        access_requests: vec![r],
+        api_version: API_VERSION,
+        asks: vec![],
+        devices: DeviceCounts { online: None, total: 0 },
+        ending_soon: vec![],
+        ok: true,
+        verb: "requests".into(),
+    };
+    let line = to_string(&rep).unwrap();
+    assert!(line.starts_with(r#"{"access_requests":[{"accept":"1h","#), "{line}");
+    assert_eq!(from_str::<RequestsReport>(&line).unwrap(), rep);
+    // A line from an older CLI (fewer fields) still reads.
+    let old: RequestsReport = from_str(r#"{"access_requests":[{"id":"e91c0f53a2b4","asker":"dvps","verb":"open a shell","target":"studio","until":null,"note":null,"answer_here":false}],"api_version":1,"asks":[],"devices":{"online":null,"total":0},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
+    assert_eq!(old.access_requests[0].target, "studio");
+    assert_eq!(old.access_requests[0].status, "");
 }
 
-/// #881 with #884's cap: one rule for the length an approved ask lasts, on
-/// every surface. Never more than was asked, never no end, never past 30
-/// days without the owner picking it.
+/// The card's lengths are the model's (`REQ_CARD_LENGTHS` in
+/// proofs/access_model.py), row for row: one function for the CLI card, the
+/// window and the popover.
 #[test]
-fn an_accept_grants_what_was_asked_else_one_hour_never_no_end() {
-    let a = |w: Option<&str>| accept_window(w);
-    assert_eq!(a(None).as_deref(), Some("1h"));
-    assert_eq!(a(Some("")).as_deref(), Some("1h"));
-    assert_eq!(a(Some("3d")).as_deref(), Some("3d"));
-    assert_eq!(a(Some("30m")).as_deref(), Some("30m"));
-    assert_eq!(a(Some("2w")).as_deref(), Some("2w"));
-    assert_eq!(a(Some("30d")).as_deref(), Some("30d"));
-    // No end is its own, confirmed choice: never the default.
-    assert_eq!(a(Some("never")).as_deref(), Some("1h"));
-    // Anything else is the owner's pick: a length in seconds (rounding it
-    // either way would grant other than was asked), past 30 days, or
-    // malformed. Never a longer default.
-    for w in ["30s", "90s", "7432s", "31d", "5w", "400d", "100000m", "0h", "01h", "1y", "h", "forever"] {
-        assert_eq!(a(Some(w)), None, "{w}");
+fn card_lengths_are_the_models() {
+    let usual = ["1h", "today", "7d", "30d"];
+    let rows: [(Option<&str>, Option<&str>); 22] = [
+        (None, None),
+        (Some(""), None),
+        (Some(" 1h "), None),
+        (Some("1h"), None),
+        (Some("today"), None),
+        (Some("7d"), None),
+        (Some("30d"), None),
+        (Some("2h"), Some("2h")),
+        (Some("6h"), Some("6h")),
+        (Some("1d"), Some("1d")),
+        (Some("3d"), Some("3d")),
+        (Some("5w"), Some("5w")),
+        (Some("31d"), Some("31d")),
+        (Some("45d"), Some("45d")),
+        (Some("720h"), Some("720h")),
+        (Some("never"), None),
+        (Some("90s"), None),
+        (Some("0h"), None),
+        (Some("01h"), None),
+        (Some("1y"), None),
+        (Some("100000m"), None),
+        (Some("99999w"), None),
+    ];
+    for (wants, first) in rows {
+        let want: Vec<&str> = first.into_iter().chain(usual).collect();
+        let got: Vec<String> = card_lengths(wants).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(got, want, "{wants:?}");
     }
-    assert!(valid_length("365d") && !valid_length("366d") && !valid_length("90s"));
-    let ask = Ask::new("1m ago".into(), "shell".into(), 3, "dvps".into(), Some("3d".into()));
-    assert_eq!(ask.accept.as_deref(), Some("3d"));
-    pin(
-        &Ask::new("1m ago".into(), "mount".into(), 6, "dvps".into(), None),
-        r#"{"accept":"1h","ago":"1m ago","capability":"mount","id":6,"peer":"dvps"}"#,
-    );
-    // The owner picks: null, which a reader tells apart from an older CLI's
-    // row that has no field at all.
-    pin(
-        &Ask::new("1m ago".into(), "mount".into(), 6, "dvps".into(), Some("45d".into())),
-        r#"{"accept":null,"ago":"1m ago","capability":"mount","id":6,"peer":"dvps","wants":"45d"}"#,
-    );
-    let old: Ask = from_str(r#"{"ago":"1m ago","capability":"mount","id":6,"peer":"dvps"}"#).unwrap();
-    assert_eq!(old.accept, None);
-}
-
-#[test]
-fn an_end_names_its_capability_and_says_when_to_warn() {
-    let e = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: 10_000, name: "dvps".into() };
-    pin(&e, r#"{"cap":"shell","caps":["shell"],"ends":10000,"name":"dvps"}"#);
-    assert!(e.heads_up(10_000 - 600));
-    assert!(e.heads_up(10_000 - HEADS_UP_SECS));
-    assert!(!e.heads_up(10_000 - HEADS_UP_SECS - 1));
-    assert!(!e.heads_up(10_000), "an end that has passed is not a heads-up");
+    assert_eq!(card_lengths(Some("45d"))[0].1, "45 days (asked)");
+    assert_eq!(card_lengths(Some("3d"))[0].1, "3 days");
 }

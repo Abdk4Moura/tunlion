@@ -351,6 +351,7 @@ mod tests {
                 api_version: tunlion_desktop_common::API_VERSION, installed_version: None, pid: 7, sha: "s".into(),
                 stale_binary: false, supervised: None, version: "0.9.5".into() }), ..up() }),
             requests: Some(RequestsReport {
+                access_requests: vec![],
                 api_version: 1,
                 asks: vec![
                     Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None },
@@ -466,6 +467,7 @@ mod tests {
         let snap = Snapshot {
             status: Some(up()),
             requests: Some(RequestsReport {
+                access_requests: vec![],
                 api_version: 1,
                 asks: vec![],
                 devices: DeviceCounts { online: Some(1), total: 2 },
@@ -521,6 +523,7 @@ mod tests {
         let snap = Snapshot {
             status: Some(up()),
             requests: Some(RequestsReport {
+                access_requests: vec![],
                 api_version: 1,
                 asks: vec![Ask { accept: None, ago: "now".into(), capability: "shell".into(), id: 5, peer: "jane".into(), wants: Some("31535999s".into()) }],
                 devices: DeviceCounts { online: Some(1), total: 1 },
