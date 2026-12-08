@@ -1726,7 +1726,9 @@ mod tests {
         pa.insert_signed(&sign_ed(&a_kp, Object::Left { device: j1, at: 1200 })).unwrap();
         assert!(!should_record_departure(pa.store(), &a, pa.local_state(), &j1, 1201));
         let lapsed = lapsed_key_joined_devices(pa.store(), Some(&a), pa.local_state(), &[j1], 1201);
-        assert_eq!(lapsed, vec![(j1, "this device's membership through its auth key ended")]);
+        // The record names a departure, so the device is told it left rather
+        // than the generic membership line (fix 3).
+        assert_eq!(lapsed, vec![(j1, KEY_LEFT)]);
     }
 
     #[test]
