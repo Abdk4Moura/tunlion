@@ -1026,7 +1026,17 @@ impl RecvLoop<'_> {
                                 send_authkey_reply(t, &pid, reply, log.as_ref()).await;
                             });
                         }
-                        AuthKeyReplyRoute::ByPid => spawn_send_controls(conn, vec![(pid, reply)]),
+                        AuthKeyReplyRoute::ByPid => {
+                            // No captured transport (an older event shape):
+                            // use the current link, and still chunk, so the
+                            // fallback cannot send an oversized control.
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let log = log.clone();
+                                tokio::spawn(async move {
+                                    send_authkey_reply(t, &pid, reply, log.as_ref()).await;
+                                });
+                            }
+                        }
                     }
                     if let Some(ak) = new_ak {
                         let mesh_copy = mesh_root_channel.clone();
@@ -1173,28 +1183,49 @@ fn authkey_reply_route(
 
 /// Deliver an auth-key reply on the transport the request came in on. The
 /// link list is deliberately not consulted again: a reconnect between the
-/// request and the store job must not lose an admission. A failure is logged,
-/// never dropped in silence.
+/// request and the store job must not lose an admission. A reply larger than
+/// one control message (the whole visible store travels in it) is split into
+/// parts that each fit the transport, because an SCTP data channel caps a
+/// message at 64 KiB. A failure is logged with the part and its size, never
+/// dropped in silence.
 async fn send_authkey_reply(
     t: Arc<dyn filament_transport::net::Transport>,
     pid: &str,
     reply: Value,
     log: &dyn crate::host::LogSink,
 ) -> bool {
-    match tokio::time::timeout(Duration::from_secs(5), t.send_control(&reply)).await {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => {
-            // A lost admission is visible at the default verbosity: it is the
-            // difference between a joiner being admitted and being told that
-            // nobody answered.
-            log.say(&format!("auth-key reply to {pid} failed: {e}"));
-            false
-        }
-        Err(_) => {
-            log.say(&format!("auth-key reply to {pid} timed out"));
-            false
+    // The transport's own budget, capped by the direct transport's control
+    // limit: a 1 MiB QUIC payload is still capped at 256 KiB before parsing,
+    // so a part sized by max_payload alone would be rejected there.
+    let max = t
+        .max_payload()
+        .min(filament_transport::control_limits::MAX_CONTROL_BYTES);
+    let parts = crate::authkey_access::split_redeem_ack(&reply, max);
+    let total = parts.len();
+    for (i, part) in parts.iter().enumerate() {
+        let len = part.to_string().len();
+        match tokio::time::timeout(Duration::from_secs(5), t.send_control(part)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // A lost admission is visible at the default verbosity: it is
+                // the difference between a joiner being admitted and being told
+                // that nobody answered.
+                log.say(&format!(
+                    "auth-key reply to {pid} failed (part {}/{total}, {len} bytes): {e}",
+                    i + 1
+                ));
+                return false;
+            }
+            Err(_) => {
+                log.say(&format!(
+                    "auth-key reply to {pid} timed out (part {}/{total}, {len} bytes)",
+                    i + 1
+                ));
+                return false;
+            }
         }
     }
+    true
 }
 
 fn spawn_send_controls(conn: &Conn, messages: Vec<(String, Value)>) {
@@ -1471,13 +1502,29 @@ mod authkey_reply_tests {
     use super::*;
     use std::sync::Mutex;
 
-    #[derive(Default)]
-    struct Rec(Mutex<Vec<String>>);
+    struct Rec {
+        max: usize,
+        types: Mutex<Vec<String>>,
+        sizes: Mutex<Vec<usize>>,
+    }
+
+    impl Default for Rec {
+        fn default() -> Self {
+            Self { max: 60 * 1024, types: Mutex::new(Vec::new()), sizes: Mutex::new(Vec::new()) }
+        }
+    }
+
+    impl Rec {
+        fn with_max(max: usize) -> Self {
+            Self { max, ..Self::default() }
+        }
+    }
 
     #[async_trait::async_trait]
     impl filament_transport::net::Transport for Rec {
         async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
-            self.0.lock().unwrap().push(msg["type"].as_str().unwrap_or("?").to_string());
+            self.types.lock().unwrap().push(msg["type"].as_str().unwrap_or("?").to_string());
+            self.sizes.lock().unwrap().push(msg.to_string().len());
             Ok(())
         }
         async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> {
@@ -1487,7 +1534,7 @@ mod authkey_reply_tests {
             Ok(())
         }
         fn max_payload(&self) -> usize {
-            64 * 1024
+            self.max
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
@@ -1524,6 +1571,60 @@ mod authkey_reply_tests {
         )
         .await;
         assert!(sent);
-        assert_eq!(rec.0.lock().unwrap().as_slice(), ["authkey-redeem-ack"]);
+        assert_eq!(rec.types.lock().unwrap().as_slice(), ["authkey-redeem-ack"]);
+    }
+
+    /// A store snapshot larger than one data-channel message used to fail with
+    /// "outbound packet larger than maximum message size" and no admission.
+    /// The reply is now split into parts that each fit the transport.
+    #[tokio::test]
+    async fn a_reply_larger_than_one_message_is_sent_in_parts_that_fit() {
+        let rec = Arc::new(Rec::default());
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        let objects: Vec<String> = (0..2000).map(|i| format!("{i:0>200}")).collect();
+        let ack = serde_json::json!({
+            "type": "authkey-redeem-ack",
+            "root": "00",
+            "groups": [],
+            "ephemeral": false,
+            "objects": objects,
+        });
+        assert!(serde_json::to_vec(&ack).unwrap().len() > 60 * 1024);
+        assert!(send_authkey_reply(t, "pid", ack, &crate::host::NoLog).await);
+        let types = rec.types.lock().unwrap().clone();
+        let sizes = rec.sizes.lock().unwrap().clone();
+        assert!(types.len() > 1, "the large ack was not split");
+        assert!(types.iter().all(|t| t == crate::authkey_access::AUTHKEY_PART_TYPE));
+        assert!(
+            sizes.iter().all(|n| *n <= 60 * 1024),
+            "a part exceeded the channel: {sizes:?}"
+        );
+    }
+
+    /// A direct QUIC transport reports a 1 MiB payload, but its control reader
+    /// rejects a message above 256 KiB before parsing. The sender must size
+    /// parts by the smaller of the two, or a large ack is rejected on the path
+    /// the join prefers.
+    #[tokio::test]
+    async fn a_direct_transport_is_capped_at_the_control_limit() {
+        let rec = Arc::new(Rec::with_max(1024 * 1024));
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        // Over the 256 KiB direct control limit, under the 512 KiB join cap.
+        let objects: Vec<String> = (0..1500).map(|i| format!("{i:0>200}")).collect();
+        let ack = serde_json::json!({
+            "type": "authkey-redeem-ack",
+            "root": "00",
+            "groups": [],
+            "ephemeral": false,
+            "objects": objects,
+        });
+        assert!(serde_json::to_vec(&ack).unwrap().len() > 256 * 1024);
+        assert!(send_authkey_reply(t, "pid", ack, &crate::host::NoLog).await);
+        let sizes = rec.sizes.lock().unwrap().clone();
+        assert!(sizes.len() > 1, "a 256 KiB-plus ack was not split");
+        assert!(
+            sizes.iter().all(|n| *n <= 256 * 1024),
+            "a part exceeded the direct control limit: {sizes:?}"
+        );
     }
 }
