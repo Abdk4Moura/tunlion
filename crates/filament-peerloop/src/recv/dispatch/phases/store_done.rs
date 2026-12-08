@@ -1011,11 +1011,23 @@ impl RecvLoop<'_> {
                 StoreDone::AuthKeyHandled {
                     pid,
                     reply,
+                    transport,
                     gossip_messages,
                     newly_cut_devices,
                     authkey_channels: new_ak,
                 } => {
-                    spawn_send_controls(conn, vec![(pid, reply)]);
+                    // Reply on the transport the request arrived on. A
+                    // reconnect or adoption between the request and this job
+                    // must not lose an admission, and a failed send is said.
+                    match transport {
+                        Some(t) => {
+                            let log = log.clone();
+                            tokio::spawn(async move {
+                                send_authkey_reply(t, &pid, reply, log.as_ref()).await;
+                            });
+                        }
+                        None => spawn_send_controls(conn, vec![(pid, reply)]),
+                    }
                     if let Some(ak) = new_ak {
                         let mesh_copy = mesh_root_channel.clone();
                         sync_access_channels(
@@ -1139,6 +1151,29 @@ impl RecvLoop<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Deliver an auth-key reply on the transport the request came in on. The
+/// link list is deliberately not consulted again: a reconnect between the
+/// request and the store job must not lose an admission. A failure is logged,
+/// never dropped in silence.
+async fn send_authkey_reply(
+    t: Arc<dyn filament_transport::net::Transport>,
+    pid: &str,
+    reply: Value,
+    log: &dyn crate::host::LogSink,
+) -> bool {
+    match tokio::time::timeout(Duration::from_secs(5), t.send_control(&reply)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            log.debug(&format!("auth-key reply to {pid} failed: {e}"));
+            false
+        }
+        Err(_) => {
+            log.debug(&format!("auth-key reply to {pid} timed out"));
+            false
+        }
     }
 }
 
@@ -1409,4 +1444,51 @@ async fn evict_lapsed_devices(
         l3,
     )
     .await
+}
+
+#[cfg(test)]
+mod authkey_reply_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl filament_transport::net::Transport for Rec {
+        async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            self.0.lock().unwrap().push(msg["type"].as_str().unwrap_or("?").to_string());
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            64 * 1024
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The field defect: the reply was resolved by pid when the store job
+    /// finished, so a reconnect or adoption in between silently dropped an
+    /// admission. The reply now rides the transport the request arrived on.
+    #[tokio::test]
+    async fn the_reply_rides_the_transport_the_request_came_on() {
+        let rec = Arc::new(Rec::default());
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        let sent = send_authkey_reply(
+            t,
+            "pid-gone",
+            serde_json::json!({"type": "authkey-redeem-ack"}),
+            &crate::host::NoLog,
+        )
+        .await;
+        assert!(sent);
+        assert_eq!(rec.0.lock().unwrap().as_slice(), ["authkey-redeem-ack"]);
+    }
 }
