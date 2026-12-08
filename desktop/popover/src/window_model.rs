@@ -19,6 +19,7 @@
 
 use serde_json::Value;
 use tunlion_desktop_common::answer::cap_word;
+use tunlion_desktop_common::request_ux as ux;
 
 /// One device from `devices --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -463,49 +464,110 @@ pub fn ask_verb(cap: &str) -> String {
     }
 }
 
-/// One signed request (#964, `requests --json`'s `access_requests`).
+/// One signed request (the one request model, `requests --json`'s
+/// `access_requests`): every field a card or the asker's waiting line shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signed {
-    /// The request's hex id: `requests approve <id>`.
+    /// The request's hex id: `requests approve|deny <id>`.
     pub id: String,
     pub asker: String,
-    /// "open a shell", "send files".
-    pub verb: String,
+    /// What, in the card's words (`open a shell`, `send files`).
+    pub verb: ux::Verb,
     /// The device it asks about.
     pub target: String,
-    /// When the asked access ends (Unix seconds), None for no end.
+    /// The end it asked for (Unix seconds), None for an ask with no end.
     pub until: Option<u64>,
+    /// The asked length as a `--for` word (`3d`, `never`).
+    pub wants: Option<String>,
+    /// The asker's note, verbatim.
     pub note: String,
-    /// This device answers it itself; else it is the owner's (a fleet
-    /// answer, with owner proof).
-    pub here: bool,
+    /// When it was made, Unix seconds.
+    pub made: u64,
+    /// When it stops being answerable, Unix seconds.
+    pub expires: u64,
+    /// This device is the target: it answers with its own device key.
+    pub answer_here: bool,
+    /// A live owner key of the target's owner is held here.
+    pub owner_here: bool,
+    /// This device asked it: the asker's waiting line.
+    pub mine: bool,
+    /// Where the request went (`requests::route`).
+    pub route: ux::Route,
+    /// The device that has the card (`route.device`), when known.
+    pub route_device: Option<String>,
+    /// `open`, `accepted`, `declined`, `withdrawn`, `expired`, `stale`.
+    pub state: String,
+    /// The length one click grants, when the asker named a plain one.
+    pub accept: Option<String>,
 }
 
+impl Signed {
+    pub fn of(r: &tunlion_desktop_common::api_types::AccessRequest) -> Signed {
+        Signed {
+            id: r.id.clone(),
+            asker: r.asker.clone(),
+            verb: ux::Verb::of(&r.verb).unwrap_or(ux::Verb::Shell { as_root: false }),
+            target: r.target.clone(),
+            until: r.until,
+            wants: r.wants.clone(),
+            note: r.note.clone().unwrap_or_default(),
+            made: r.made,
+            expires: r.expires,
+            answer_here: r.answer_here,
+            owner_here: r.owner_here,
+            mine: r.mine,
+            route: route_of(&r.route.to),
+            route_device: r.route.device.clone(),
+            state: r.state.clone(),
+            accept: r.accept.clone(),
+        }
+    }
+
+    /// Is this request still open?
+    pub fn open(&self) -> bool {
+        self.state == "open"
+    }
+
+    /// The card this request puts on this device (kind 2 for the owner's
+    /// card, kind 0 when this device is the target), if any. The asker's
+    /// own requests show the waiting line, not a card.
+    pub fn card_here(&self) -> bool {
+        self.open() && (self.answer_here || self.owner_here) && !self.mine
+    }
+}
+
+/// The wire word for a route, as the card's route.
+pub fn route_of(to: &str) -> ux::Route {
+    match to {
+        "one_touch" => ux::Route::OneTouch,
+        "primary" => ux::Route::Primary,
+        "refused" => ux::Route::Refused,
+        _ => ux::Route::TargetPerson,
+    }
+}
+
+/// The signed requests in one `requests --json` document.
 pub fn signed_requests(report: &Value) -> Vec<Signed> {
-    report["access_requests"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| {
-            Some(Signed {
-                id: r["id"].as_str()?.to_string(),
-                asker: r["asker"].as_str().unwrap_or("?").to_string(),
-                verb: r["verb"].as_str().unwrap_or_default().to_string(),
-                target: r["target"].as_str().unwrap_or_default().to_string(),
-                until: r["until"].as_u64(),
-                note: r["note"].as_str().unwrap_or_default().to_string(),
-                here: r["answer_here"].as_bool() == Some(true),
-            })
-        })
-        .collect()
+    report["access_requests"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).map(|r: tunlion_desktop_common::api_types::AccessRequest| Signed::of(&r)).collect()
 }
 
-/// The argv that answers a signed request on this device: `requests
-/// approve <hex> --for <len> -y` (the window's press is the confirmation),
-/// or `requests deny <hex> -y`. A request for another device is the
-/// owner's, with owner proof: this window does not sign it (None).
+/// The signed requests in a parsed report.
+pub fn signed_requests_report(report: &tunlion_desktop_common::api_types::RequestsReport) -> Vec<Signed> {
+    report.access_requests.iter().map(Signed::of).collect()
+}
+
+/// The argv that answers a signed request: `requests approve <hex> --for
+/// <len> -y`, `requests deny <hex> -y` (on the asker's own request, deny is
+/// the withdraw). The CLI runs the owner proof; the window only names the
+/// answer. None for a request this device may not answer.
 pub fn signed_answer_args(r: &Signed, accept: bool, pick: &str) -> Option<Vec<String>> {
-    if !r.here {
+    if !r.open() {
+        return None;
+    }
+    if r.mine {
+        return (!accept).then(|| vec!["requests".into(), "deny".into(), r.id.clone(), "-y".into()]);
+    }
+    if !(r.answer_here || r.owner_here) {
         return None;
     }
     let mut a = vec!["requests".to_string(), if accept { "approve" } else { "deny" }.to_string(), r.id.clone()];
@@ -516,8 +578,53 @@ pub fn signed_answer_args(r: &Signed, accept: bool, pick: &str) -> Option<Vec<St
     Some(a)
 }
 
-/// What ends in an ending-soon line: `cap`, the one capability that ends
-/// then, or every capability held (`caps`) when all access ends then.
+/// The asker's line on a device page, and what the page offers next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskerLine {
+    pub line: String,
+    /// The request still waits: the pulse, and Withdraw.
+    pub waiting: bool,
+    /// Offer "Ask again" (declined or expired).
+    pub ask_again: bool,
+}
+
+/// What the asker sees for their own request (spec 2.5), from the request's
+/// state and the holder's name. `until` is the end it asked for; the
+/// contract does not carry the granted end, so an accepted request with an
+/// end shows that one.
+pub fn asker_line(q: &Signed, holder: &str, now: u64) -> AskerLine {
+    let line = |s: String, waiting: bool, ask_again: bool| AskerLine { line: s, waiting, ask_again };
+    match q.state.as_str() {
+        "accepted" => match q.until {
+            Some(t) => line(ux::accepted_asker(holder, q.verb, &q.target, &ux::end_word(t, now)), false, false),
+            None => line(ux::Done::Accepted { len: asked_words(q) }.line(), false, false),
+        },
+        "declined" => line(ux::declined_asker(holder), false, true),
+        "withdrawn" => line(ux::WITHDRAWN_RESULT.into(), false, false),
+        "expired" => line(ux::expired_asker(holder, q.verb.ttl()), false, true),
+        "stale" => line(ux::SUPERSEDED_RESULT.into(), false, false),
+        _ => line(ux::waiting_line(holder), true, false),
+    }
+}
+
+/// The asked length in words (`3 days`), for a done line; `1 hour` when it
+/// named none or no end (the rule's first choice).
+fn asked_words(q: &Signed) -> String {
+    let lens = tunlion_desktop_common::length::lengths(q.wants.as_deref());
+    let pick = tunlion_desktop_common::length::default_pick(q.wants.as_deref());
+    ux::len_word(&lens[pick.min(lens.len().saturating_sub(1))].1)
+}
+
+/// The holder's name from spec 2.5's table. `target_is_mine` and
+/// `primary_is_mine` say whether the holder belongs to this device's owner.
+pub fn holder_word(q: &Signed, primary: &str, target_is_mine: bool, primary_is_mine: bool, owner_name: Option<&str>) -> String {
+    let holder_is_mine = match q.route {
+        ux::Route::Primary => primary_is_mine,
+        _ => target_is_mine,
+    };
+    ux::holder(q.route, &q.target, primary, holder_is_mine, owner_name)
+}
+
 pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
     match cap {
         Some(c) => cap_word(c),
@@ -1215,17 +1322,67 @@ mod tests {
     #[test]
     fn a_signed_request_is_answered_here_or_left_to_the_owner() {
         let rep = json!({"asks": [], "access_requests": [
-            {"id": "b20d64a7c1", "asker": "jane", "verb": "open a shell", "target": "macbook", "until": 5000, "note": null, "answer_here": true},
-            {"id": "e91c0f5300", "asker": "dvps", "verb": "open a shell", "target": "studio", "until": null, "note": "deploy", "answer_here": false},
+            {"id": "b20d64a7c1", "asker": "jane", "verb": "shell", "target": "macbook", "until": 5000, "note": null, "answer_here": true, "owner_here": false, "state": "open", "wants": "1h", "made": 1000, "expires": 6000, "route": {"to": "target_person", "device": "macbook"}},
+            {"id": "e91c0f5300", "asker": "dvps", "verb": "shell", "target": "studio", "until": null, "note": "deploy", "answer_here": false, "owner_here": true, "state": "open", "made": 900, "expires": 9000, "route": {"to": "primary", "device": "macbook"}},
+            {"id": "a1100b7c9e", "asker": "macbook", "verb": "folders", "target": "studio", "mine": true, "state": "open", "route": {"to": "target_person", "device": "studio"}},
             {"asker": "no id"}
         ]});
         let s = signed_requests(&rep);
-        assert_eq!(s.len(), 2, "a request without an id is skipped");
+        assert_eq!(s.len(), 3, "a request without an id is skipped");
+        assert_eq!(s[0].verb, ux::Verb::Shell { as_root: false }, "the wire word, through the card's words");
+        assert_eq!(s[0].verb.words(), "open a shell");
+        assert!(s[0].card_here() && s[1].card_here() && !s[2].card_here(), "the asker's own request is a waiting line, not a card");
         assert_eq!(signed_answer_args(&s[0], true, "1h").unwrap(), ["requests", "approve", "b20d64a7c1", "--for", "1h", "-y"]);
         assert_eq!(signed_answer_args(&s[0], false, "1h").unwrap(), ["requests", "deny", "b20d64a7c1", "-y"]);
-        assert_eq!(signed_answer_args(&s[1], true, "1h"), None, "another device's request: owner proof, not this window");
+        assert_eq!(signed_answer_args(&s[1], true, "1h").unwrap(), ["requests", "approve", "e91c0f5300", "--for", "1h", "-y"], "the owner answers as the owner");
+        assert_eq!(signed_answer_args(&s[2], true, "1h"), None, "the asker does not accept their own request");
+        assert_eq!(signed_answer_args(&s[2], false, "1h").unwrap(), ["requests", "deny", "a1100b7c9e", "-y"], "deny is the withdraw");
         assert_eq!(s[1].note, "deploy");
-        assert!(signed_requests(&json!({"asks": []})).is_empty(), "main's shape: no signed requests");
+        assert_eq!(route_of("refused"), ux::Route::Refused);
+        assert!(signed_requests(&json!({"asks": []})).is_empty(), "no signed requests");
+    }
+
+    /// The asker's line (spec 2.5) names who has it, and what became of it.
+    #[test]
+    fn the_askers_line_names_the_holder_and_the_outcome() {
+        let base = Signed {
+            id: "a1".into(),
+            asker: "me".into(),
+            verb: ux::Verb::Shell { as_root: false },
+            target: "studio".into(),
+            until: None,
+            wants: Some("1h".into()),
+            note: String::new(),
+            made: 1000,
+            expires: 9000,
+            answer_here: false,
+            owner_here: false,
+            mine: true,
+            route: ux::Route::TargetPerson,
+            route_device: Some("studio".into()),
+            state: "open".into(),
+            accept: Some("1h".into()),
+        };
+        assert_eq!(holder_word(&base, "dvps", true, true, None), "studio");
+        assert_eq!(holder_word(&base, "dvps", false, true, None), "studio", "someone else's target: their name, not the owner's");
+        let primary = Signed { route: ux::Route::Primary, ..base.clone() };
+        assert_eq!(holder_word(&primary, "dvps", true, true, None), "dvps (your primary device)");
+        assert_eq!(holder_word(&primary, "dvps", false, false, Some("jane")), "jane's primary device");
+        assert_eq!(holder_word(&primary, "dvps", false, false, None), "the owner of studio");
+        assert_eq!(asker_line(&base, "studio", 1000).line, "Waiting for studio to accept.");
+        assert!(asker_line(&base, "studio", 1000).waiting);
+        let accepted = Signed { state: "accepted".into(), until: Some(4600), ..base.clone() };
+        let l = asker_line(&accepted, "studio", 1000);
+        assert!(!l.waiting && !l.ask_again);
+        assert!(l.line.starts_with("studio accepted. You can open a shell on studio until "), "{}", l.line);
+        let declined = Signed { state: "declined".into(), ..base.clone() };
+        assert_eq!(asker_line(&declined, "studio", 1000).line, "studio declined. Nothing was granted.");
+        assert!(asker_line(&declined, "studio", 1000).ask_again);
+        let expired = Signed { state: "expired".into(), ..base.clone() };
+        assert_eq!(asker_line(&expired, "studio", 1000).line, "studio didn't answer within 1 hour. Nothing was granted.");
+        assert!(asker_line(&expired, "studio", 1000).ask_again);
+        assert_eq!(asker_line(&Signed { state: "withdrawn".into(), ..base.clone() }, "studio", 1000).line, "Withdrawn. Nothing was granted.");
+        assert_eq!(asker_line(&Signed { state: "stale".into(), ..base.clone() }, "studio", 1000).line, "A newer request for this replaced it.");
     }
 
     #[test]

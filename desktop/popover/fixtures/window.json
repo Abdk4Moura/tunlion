@@ -159,31 +159,147 @@
   "api_version": 1,
   "ok": true,
   "verb": "requests",
-  "asks": [
-   {
-    "ago": "2m ago",
-    "capability": "mount",
-    "id": 7,
-    "peer": "studio",
-    "accept": "1h"
-   },
-   {
-    "ago": "5m ago",
-    "capability": "shell",
-    "id": 8,
-    "peer": "jane",
-    "accept": "1h"
-   }
-  ],
+  "asks": [],
   "access_requests": [
    {
-    "id": "e91c0f53a2b4",
+    "accept": null,
+    "answer_here": true,
+    "asker": "studio",
+    "expires": 1796481300,
+    "id": "7f3a9c1e04ab",
+    "made": 1796394840,
+    "mine": false,
+    "note": null,
+    "owner_here": false,
+    "route": {
+     "device": "work-macbook-pro",
+     "to": "target_person"
+    },
+    "state": "open",
+    "target": "work-macbook-pro",
+    "until": null,
+    "verb": "folders",
+    "wants": "1h"
+   },
+   {
+    "accept": null,
+    "answer_here": true,
+    "asker": "jane",
+    "expires": 1796481300,
+    "id": "b20d64a7c19e",
+    "made": 1796394780,
+    "mine": false,
+    "note": "Need to check the deploy logs.",
+    "owner_here": false,
+    "route": {
+     "device": "work-macbook-pro",
+     "to": "target_person"
+    },
+    "state": "open",
+    "target": "work-macbook-pro",
+    "until": null,
+    "verb": "shell",
+    "wants": "3d"
+   },
+   {
+    "accept": null,
+    "answer_here": false,
     "asker": "dvps",
-    "verb": "open a shell",
+    "expires": 1796481300,
+    "id": "e91c0f53a2b4",
+    "made": 1796394360,
+    "mine": false,
+    "note": null,
+    "owner_here": true,
+    "route": {
+     "device": "studio",
+     "to": "target_person"
+    },
+    "state": "open",
     "target": "studio",
     "until": null,
+    "verb": "shell",
+    "wants": null
+   },
+   {
+    "accept": null,
+    "answer_here": false,
+    "asker": "studio",
+    "expires": 1796481300,
+    "id": "4c8d2e10f7a2",
+    "made": 1796394810,
+    "mine": false,
     "note": null,
-    "answer_here": false
+    "owner_here": true,
+    "route": {
+     "device": "work-macbook-pro",
+     "to": "primary"
+    },
+    "state": "open",
+    "target": "old-laptop",
+    "until": null,
+    "verb": "folders",
+    "wants": "1h"
+   },
+   {
+    "accept": null,
+    "answer_here": false,
+    "asker": "work-macbook-pro",
+    "expires": 1796481300,
+    "id": "a1100b7c9e01",
+    "made": 1796394870,
+    "mine": true,
+    "note": null,
+    "owner_here": false,
+    "route": {
+     "device": "media-pc",
+     "to": "target_person"
+    },
+    "state": "open",
+    "target": "media-pc",
+    "until": null,
+    "verb": "shell",
+    "wants": "1h"
+   },
+   {
+    "accept": null,
+    "answer_here": false,
+    "asker": "work-macbook-pro",
+    "expires": 1796481300,
+    "id": "a1100b7c9e02",
+    "made": 1796394300,
+    "mine": true,
+    "note": null,
+    "owner_here": false,
+    "route": {
+     "device": "nas",
+     "to": "target_person"
+    },
+    "state": "accepted",
+    "target": "nas",
+    "until": 1796398500,
+    "verb": "shell",
+    "wants": "1h"
+   },
+   {
+    "accept": null,
+    "answer_here": false,
+    "asker": "work-macbook-pro",
+    "expires": 1796481300,
+    "id": "a1100b7c9e03",
+    "made": 1796394000,
+    "mine": true,
+    "note": null,
+    "owner_here": false,
+    "route": {
+     "device": "jane",
+     "to": "target_person"
+    },
+    "state": "declined",
+    "target": "jane",
+    "until": null,
+    "verb": "shell",
+    "wants": "1h"
    }
   ],
   "devices": {
@@ -994,6 +1110,20 @@
      "signer": "owner"
     }
    ]
+  },
+  "ask_step": {
+   "_comment": "a proof under way, for the render",
+   "key": "",
+   "step": ""
+  },
+  "proof_line": {
+   "_comment": "a small line above the controls (a cancelled or failed proof)",
+   "key": "",
+   "line": ""
+  },
+  "proof_unavailable": {
+   "_comment": "the proof exists but cannot run now",
+   "key": ""
   }
  }
 }

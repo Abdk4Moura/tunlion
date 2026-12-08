@@ -3,9 +3,8 @@
 //! - Accept grants the length picked. The pick starts at the shared rule's
 //!   length (`length::accept_window`, the same function the menu and the
 //!   notifications call): what the device asked for when that is a plain
-//!   length of at most 30 days, else 1 hour. "No end" is offered last
-//!   and is two steps in place: only the second press ("Yes, no end")
-//!   grants it (common::answer::plan).
+//!   length of at most 30 days, else 1 hour. The lengths are exactly
+//!   length.rs's: no end is never offered (R5).
 //! - When the rule has no one-click length (an ask past 30 days), the pick
 //!   starts at 1 hour and the asked length is offered as its own choice,
 //!   marked "(asked)".
@@ -19,6 +18,7 @@
 //!   when the list refreshes.
 
 use tunlion_desktop_common::api_types::{Ask, RequestsReport};
+use tunlion_desktop_common::request_ux as ux;
 // The lengths the select offers live in common::length, so the tray, which
 // runs the answer, refuses any length the popover would not offer.
 pub use tunlion_desktop_common::length::{default_pick, dur_words, lengths};
@@ -34,7 +34,46 @@ pub struct RowState {
     pub done: Option<String>,
 }
 
+/// One signed request as a row (the one request model): its key on the
+/// card (negative, so it never meets a consent-store id), and what became
+/// of it while the surface was open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRow {
+    pub req: crate::window_model::Signed,
+    pub key: i32,
+    pub done: Option<String>,
+    pub done_at: Option<u64>,
+}
+
 pub const DONE_ELSEWHERE: &str = "No longer waiting";
+
+/// Fold a fresh read of the signed requests into the rows, keeping each in
+/// its place: an answered one is marked, not removed; a new one joins at
+/// the end. True when a row a press could land on changed. Pure.
+pub fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[crate::window_model::Signed], next_key: &mut i32, now: u64) -> bool {
+    let mut changed = false;
+    for r in rows.iter_mut().filter(|r| r.done.is_none()) {
+        match fresh.iter().find(|f| f.id == r.req.id) {
+            Some(f) => {
+                changed |= (&f.asker, &f.verb, &f.wants, f.state.as_str()) != (&r.req.asker, &r.req.verb, &r.req.wants, r.req.state.as_str());
+                r.req = f.clone();
+            }
+            None => {
+                r.done = Some(DONE_ELSEWHERE.into());
+                r.done_at = Some(now);
+                changed = true;
+            }
+        }
+    }
+    for f in fresh {
+        if !rows.iter().any(|r| r.req.id == f.id) {
+            *next_key -= 1;
+            rows.push(SignedRow { req: f.clone(), key: *next_key, done: None, done_at: None });
+            changed = true;
+        }
+    }
+    changed
+}
 
 /// Fold a fresh read into the rows, keeping every row in its place:
 /// - an ask still waiting keeps its row (its details updated if they
@@ -83,14 +122,25 @@ pub fn expired(rows: &[RowState], since: &mut std::collections::HashMap<u64, u64
     out
 }
 
-/// What a row says once its answer came back.
-pub fn done_label(outcome: tunlion_desktop_common::answer::Outcome) -> Option<&'static str> {
+/// What a row says once its answer came back: the spec's `done` line
+/// (2.4), or None while the card stays live.
+pub fn done_line(outcome: tunlion_desktop_common::answer::Outcome, pick: &str) -> Option<String> {
     use tunlion_desktop_common::answer::Outcome::*;
     match outcome {
-        Applied => Some("Accepted"),
-        Declined => Some("Declined"),
-        Gone => Some(DONE_ELSEWHERE),
+        Applied => Some(ux::Done::Accepted { len: ux::len_word(pick) }.line()),
+        Declined => Some(ux::Done::Declined.line()),
+        Gone => Some(ux::Done::Gone.line()),
         NoAnswer | Unconfirmed => None,
+    }
+}
+
+/// What a row says once its answer came back (a plain label).
+pub fn done_label(outcome: tunlion_desktop_common::answer::Outcome) -> Option<&'static str> {
+    match outcome {
+        tunlion_desktop_common::answer::Outcome::Applied => Some("Accepted"),
+        tunlion_desktop_common::answer::Outcome::Declined => Some("Declined"),
+        tunlion_desktop_common::answer::Outcome::Gone => Some(DONE_ELSEWHERE),
+        _ => None,
     }
 }
 

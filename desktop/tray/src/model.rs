@@ -196,8 +196,9 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     }
     m.push(Item::Sep);
     if let Some(r) = &c.snap.requests {
-        if !r.asks.is_empty() {
-            m.push(Item::Label(format!("Waiting on you ({})", r.asks.len())));
+        let cards = r.access_requests.iter().filter(|q| q.state == "open" && (q.answer_here || q.owner_here) && !q.mine).count();
+        if !r.asks.is_empty() || cards > 0 {
+            m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards)));
             for a in &r.asks {
                 // One-click Accept only for a window that passes the
                 // CLI's own check and is at most 30 days; otherwise
@@ -207,7 +208,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
                     None => Item::Action { label: "Choose how long…".into(), cmd: Cmd::Open(View::Ask { id: a.id, at: None }) },
                 };
                 m.push(Item::Sub {
-                    label: ask_label(&a.peer, &a.capability, a.wants.as_deref()),
+                    label: ask_label(&a.peer, &a.capability),
                     items: vec![
                         accept,
                         Item::Action { label: "Decline".into(), cmd: Cmd::Decline(a.id) },
@@ -286,13 +287,10 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     m
 }
 
-/// A request row: who asks for what, and for how long when it said.
-pub fn ask_label(peer: &str, capability: &str, wants: Option<&str>) -> String {
-    match wants {
-        Some("never") => format!("{peer} asks for {capability} with no end"),
-        Some(w) => format!("{peer} asks for {capability} for {}", window_words(w)),
-        None => format!("{peer} asks for {capability}"),
-    }
+/// A request row: the card's title ("jane asks to open a shell").
+pub fn ask_label(peer: &str, capability: &str) -> String {
+    let verb = tunlion_desktop_common::request_ux::Verb::of(capability).unwrap_or(tunlion_desktop_common::request_ux::Verb::Shell { as_root: false });
+    tunlion_desktop_common::request_ux::title(peer, verb)
 }
 
 // The length rule (accept_window, window_secs and the 30-day cap) is
@@ -371,8 +369,8 @@ mod tests {
         let l = labels(&m);
         assert_eq!(l[0], "tunlion on laptop · 1 of 2 online");
         assert!(l.contains(&"Waiting on you (2)".to_string()));
-        assert!(l.contains(&"jane asks for shell".to_string()));
-        assert!(l.contains(&"web asks for mount with no end".to_string()), "{l:?}");
+        assert!(l.contains(&"jane asks to open a shell".to_string()));
+        assert!(l.contains(&"web asks to open folders".to_string()), "{l:?}");
         assert!(l.contains(&"Ending soon".to_string()));
         assert!(l.contains(&"Send a file…".to_string()));
         assert_eq!(l.last().unwrap(), "Quit tunlion");
@@ -454,7 +452,7 @@ mod tests {
         assert_eq!(window_words("1h"), "1 hour");
         assert_eq!(window_words("3d"), "3 days");
         assert_eq!(window_words("2w"), "2 weeks");
-        assert_eq!(ask_label("jane", "shell", Some("3d")), "jane asks for shell for 3 days");
+        assert_eq!(ask_label("jane", "shell"), "jane asks to open a shell");
     }
 
     /// #881: an end within 15 minutes gets its own line with Extend, which
@@ -518,7 +516,7 @@ mod tests {
         assert_eq!(window_words("90s"), "about 2 minutes");
         assert_eq!(window_words("5400s"), "90 minutes");
         assert_eq!(window_words("junk"), "a length it named");
-        assert_eq!(ask_label("jane", "shell", Some("31535999s")), "jane asks for shell for about 365 days");
+        assert_eq!(ask_label("jane", "mount"), "jane asks to open folders");
         // The menu then offers the popover instead of an Accept.
         let snap = Snapshot {
             status: Some(up()),

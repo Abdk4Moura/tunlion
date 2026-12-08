@@ -56,8 +56,6 @@ export component Popover inherits Window {
     // By ask id, never by row index.
     callback pick(int, int);
     callback accept-ask(int);
-    // "Yes, no end": the second, explicit press of Accept with no end.
-    callback accept-no-end(int);
     callback decline-ask(int);
     // Ending soon, by its key: no more reminders; an hour more, through the tray.
     callback let-end(int);
@@ -65,6 +63,8 @@ export component Popover inherits Window {
     // `window ROUTE`, `send` or `code`: the tray opens it.
     callback open-view(string);
     callback receive-now();
+    // The last read failed: read again, in place.
+    callback try-again();
     callback dismiss();
 
     title: "tunlion";
@@ -183,30 +183,40 @@ export component Popover inherits Window {
                         height: 36px;
                         vertical-alignment: center;
                     }
-                    if root.note != "": Text {
-                        text: root.note;
-                        font-size: TypeSize.small;
-                        color: Theme.sub;
-                        wrap: word-wrap;
+                    if root.note != "": HorizontalLayout {
+                        spacing: Space.s8;
+                        Text {
+                            text: root.note;
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Try again";
+                            clicked => {
+                                root.try-again();
+                            }
+                        }
                     }
                     if root.phase == "ok" && !root.first && root.asks.length == 0 && root.ending.length == 0 && root.note == "": VerticalLayout {
                         padding-top: Space.s16;
                         padding-bottom: Space.s4;
                         spacing: Space.s4;
                         Text {
-                            text: "Nothing is waiting on you";
+                            text: "Nothing is waiting on you.";
                             font-size: TypeSize.body;
                             color: Theme.ink;
                         }
                         Text {
-                            text: "New asks show here and as a notification";
+                            text: "New requests show here and as a notification.";
                             font-size: TypeSize.small;
                             color: Theme.sub;
                         }
                     }
                     if root.asks.length > 0: VerticalLayout {
                         SectionLabel {
-                            text: "WAITING ON YOU · " + root.waiting;
+                            text: "Waiting on you · " + root.waiting;
                             spoken: "Waiting on you, " + root.waiting;
                         }
                         VerticalLayout {
@@ -219,9 +229,6 @@ export component Popover inherits Window {
                                 }
                                 accept-ask => {
                                     root.accept-ask(a.id);
-                                }
-                                accept-no-end => {
-                                    root.accept-no-end(a.id);
                                 }
                                 decline-ask => {
                                     root.decline-ask(a.id);
@@ -236,7 +243,7 @@ export component Popover inherits Window {
                     if root.ending.length > 0: VerticalLayout {
                         padding-top: root.asks.length > 0 ? Space.s16 : 0px;
                         SectionLabel {
-                            text: "ENDING SOON";
+                            text: "Ending soon";
                             spoken: "Ending soon";
                         }
                         for e in root.ending: VerticalLayout {

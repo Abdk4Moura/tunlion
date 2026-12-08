@@ -29,6 +29,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tunlion_desktop_common as common;
 use tunlion_desktop_common::api_types::RequestsReport;
+use tunlion_desktop_common::request_ux as ux;
 
 /// The popover's width, logical px. Its height follows its content, from
 /// MIN_H to MAX_H.
@@ -154,14 +155,24 @@ struct State {
     focus: Option<u64>,
     /// Every ask shown since the popover opened, in place (model::merge).
     rows: Vec<model::RowState>,
+    /// The signed requests this device can answer (the one request model).
+    signed: Vec<model::SignedRow>,
+    next_key: i32,
+    /// Is the asker one of your devices? From `devices --json`, by name.
+    peers: HashMap<String, bool>,
     picked: HashMap<u64, usize>,
     /// The answer handed to the tray and not yet reported: its nonce and
     /// ask id. Every row is locked meanwhile.
     in_flight: Option<(String, u64)>,
+    /// The key of the row being answered (a signed request's key is not an
+    /// ask id).
+    in_flight_key: Option<i32>,
     /// Presses are ignored until then: just after a row changed under the
     /// pointer, a click meant for what was there must not act on what is.
     guard_until: Instant,
     report: Option<RequestsReport>,
+    /// The last `requests --json` did not answer: the page says so.
+    read_failed: bool,
     status_gen: u64,
     /// Ending soon rows answered here, by "name/cap": what became of them.
     ending_done: HashMap<String, String>,
@@ -183,10 +194,15 @@ impl State {
             me: me.unwrap_or_else(|| "this device".into()),
             focus,
             rows: vec![],
+            signed: vec![],
+            next_key: 0,
+            peers: HashMap::new(),
             picked: HashMap::new(),
             in_flight: None,
+            in_flight_key: None,
             guard_until: Instant::now(),
             report: None,
+            read_failed: false,
             status_gen: 0,
             ending_done: HashMap::new(),
             now: None,
@@ -196,7 +212,13 @@ impl State {
 
     fn row(&self, r: &model::RowState) -> AskRow {
         let at = AskPlace { here: window_model::this_word(), person: None };
-        ask_row(r, self.picked.get(&r.ask.id).copied(), self.in_flight.as_ref().map(|(_, id)| *id), self.focus == Some(r.ask.id), &at)
+        ask_row(r, self.picked.get(&r.ask.id).copied(), self.in_flight.as_ref().map(|(_, id)| *id), self.focus == Some(r.ask.id), &at, self.now.unwrap_or_else(common::now_secs))
+    }
+
+    fn signed_row(&self, r: &model::SignedRow) -> AskRow {
+        let at = AskPlace { here: window_model::this_word(), person: None };
+        let person = self.peers.get(&r.req.asker).copied();
+        signed_ask_row(r, self.picked.get(&(r.key as u64)).copied(), self.in_flight_key, self.focus == Some(r.key as u64), &self.me, person, &at, self.now.unwrap_or_else(common::now_secs))
     }
 }
 
@@ -210,58 +232,157 @@ pub struct AskPlace<'a> {
     pub person: Option<bool>,
 }
 
-/// The lengths an ask offers, in the window and the popover alike: the
-/// shared rule's, then "No end" last (granted only by its second step).
+/// The lengths a request offers, in the window and the popover alike: the
+/// shared rule's exactly (length.rs). No end is never offered (R5).
 pub fn ask_lengths(wants: Option<&str>) -> Vec<(String, String)> {
-    let mut l = model::lengths(wants);
-    l.push(("never".into(), "No end".into()));
-    l
+    model::lengths(wants)
 }
 
 /// An ask as the card shows it (the popover and the window): `picked`, the
 /// length chosen so far; `in_flight`, the ask whose answer is under way
-/// (every row waits meanwhile).
-pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Option<u64>, focused: bool, at: &AskPlace) -> AskRow {
+/// (every row waits meanwhile); `now`, the clock the until line uses.
+pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Option<u64>, focused: bool, at: &AskPlace, now: u64) -> AskRow {
     let a = &r.ask;
+    let verb = ux::Verb::of(&a.capability).unwrap_or(ux::Verb::Shell { as_root: false });
     let lens = ask_lengths(a.wants.as_deref());
-    let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len() - 1);
-    let mut sub = vec![format!("on {}", lower_first(at.here))];
+    let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len().saturating_sub(1));
+    let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
+    let kind = match at.person {
+        Some(false) => ux::Kind::YourDevice,
+        Some(true) => ux::Kind::Person,
+        // The popover does not know who the asker is: the warning fails
+        // safe, and the kind word is left out rather than guessed.
+        None => ux::Kind::Person,
+    };
+    let on = ux::on(at.here, true, at.here);
+    let end = ux::pick_end(&pick, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
+    let lens_choice: Vec<Choice> = lens.iter().map(|(v, l)| Choice { value: v.clone().into(), label: l.clone().into() }).collect();
+    let mut sub = Vec::new();
     match at.person {
-        Some(true) => sub.push("person".into()),
-        Some(false) => sub.push("your device".into()),
-        None => {}
+        Some(p) => sub.push(ux::sub(&on, if p { ux::Kind::Person } else { ux::Kind::YourDevice }, &a.ago, a.wants.as_deref())),
+        None => {
+            // No kind word when this surface cannot name the asker: the
+            // lines that do not apply are omitted, never guessed.
+            let mut s = format!("on {} · asked {}", on, a.ago);
+            let w = ux::wants_phrase(a.wants.as_deref());
+            if !w.is_empty() {
+                s.push_str(" · ");
+                s.push_str(&w);
+            }
+            sub.push(s);
+        }
     }
-    let when = model::sub_line(a);
-    if !when.is_empty() {
-        sub.push(when);
-    }
-    let what = model::cap_word(&a.capability);
     AskRow {
         id: a.id as i32,
         peer: a.peer.clone().into(),
-        title: format!("{} asks to {}", a.peer, window_model::ask_verb(&a.capability)).into(),
-        sub: sub.join(" · ").into(),
-        // A shell ask warns unless the asker is known to be one of your own
-        // devices: not knowing (the popover, a failed read, a person not yet
-        // listed) fails safe, with the warning.
-        warn: if a.capability == "shell" && at.person != Some(false) {
-            format!("A shell lets {} do anything you can on {}.", a.peer, lower_first(at.here)).into()
-        } else {
-            SharedString::default()
-        },
+        what: verb.what().into(),
+        title: ux::title(&a.peer, verb).into(),
+        sub: sub.join("").into(),
+        until: ux::until_line(&label, &end).into(),
+        asker_note: SharedString::default(),
+        warn: ux::warn(verb, &a.peer, &on, kind).into(),
         note: SharedString::default(),
+        lockdown: SharedString::default(),
+        accept_label: ux::accept_label(0, false, &label, window_model::proof_word()).into(),
+        accept_spoken: ux::accept_spoken(0, window_model::proof_word(), &a.peer, verb, &on, &label, &end).into(),
+        decline_label: ux::decline_label(ux::Route::TargetPerson).into(),
+        decline_spoken: ux::decline_spoken(&a.peer, verb).into(),
+        change_spoken: ux::change_spoken(&a.peer, verb, &label).into(),
         kind: 0,
         owner_ready: false,
         owner_why: SharedString::default(),
         step: SharedString::default(),
-        what: what.into(),
         focused,
-        lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
+        lengths: ModelRc::new(VecModel::from(lens_choice)),
         picked: picked as i32,
         busy: in_flight == Some(a.id),
         locked: in_flight.is_some(),
         done: r.done.clone().unwrap_or_default().into(),
-        spoken: model::spoken(a, at.here, focused).into(),
+        done_dot: false,
+        spoken: ux::card_spoken(&a.peer, verb, &on, kind, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
+    }
+}
+
+/// A signed request as the card shows it (kind 2 for the owner's card,
+/// kind 0 when this device is the target). All words come from
+/// common::request_ux, so the window and the popover say the same.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn signed_ask_row(
+    r: &model::SignedRow,
+    picked: Option<usize>,
+    in_flight: Option<i32>,
+    focused: bool,
+    me: &str,
+    person: Option<bool>,
+    at: &AskPlace,
+    now: u64,
+) -> AskRow {
+    let q = &r.req;
+    let kind = if q.answer_here { 0 } else { 2 };
+    let here = at.here;
+    let on = ux::on(&q.target, q.answer_here, here);
+    let kind_word = match person {
+        Some(false) => ux::Kind::YourDevice,
+        Some(true) | None => ux::Kind::Person,
+    };
+    let ago = ux::ago(now.saturating_sub(q.made));
+    let lens = model::lengths(q.wants.as_deref());
+    let picked = picked.unwrap_or_else(|| model::default_pick(q.wants.as_deref())).min(lens.len().saturating_sub(1));
+    let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
+    let end = ux::pick_end(&pick, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
+    let proof = window_model::proof_word();
+    let owner_ready = kind != 2 || q.owner_here;
+    let route = q.route;
+    let context = if kind == 2 { ux::context_line(route, &q.target, route == ux::Route::Primary) } else { String::new() };
+    let note = ux::note_line(&q.note);
+    let sub = match person {
+        Some(_) => ux::sub(&on, kind_word, &ago, q.wants.as_deref()),
+        None => {
+            let mut s = format!("on {on} · asked {ago}");
+            let w = ux::wants_phrase(q.wants.as_deref());
+            if !w.is_empty() {
+                s.push_str(" · ");
+                s.push_str(&w);
+            }
+            s
+        }
+    };
+    let done = r.done.clone().unwrap_or_else(|| if q.state == "open" { String::new() } else { ux::Done::Expired.line() });
+    let done_dot = r.done.as_deref().is_some_and(|d| d.starts_with("Accepted"));
+    let decline_label = ux::decline_label(route);
+    AskRow {
+        id: r.key,
+        peer: q.asker.clone().into(),
+        what: q.verb.what().into(),
+        title: ux::title(&q.asker, q.verb).into(),
+        sub: sub.into(),
+        until: ux::until_line(&label, &end).into(),
+        asker_note: if q.note.is_empty() { SharedString::default() } else { note.into() },
+        warn: ux::warn(q.verb, &q.asker, &on, kind_word).into(),
+        note: context.into(),
+        lockdown: SharedString::default(),
+        accept_label: ux::accept_label(kind, false, &label, proof).into(),
+        accept_spoken: if owner_ready {
+            ux::accept_spoken(kind, proof, &q.asker, q.verb, &on, &label, &end)
+        } else {
+            ux::accept_unavailable_spoken(proof, ux::proof_unavailable(proof))
+        }
+        .into(),
+        decline_label: decline_label.into(),
+        decline_spoken: ux::decline_spoken(&q.asker, q.verb).into(),
+        change_spoken: ux::change_spoken(&q.asker, q.verb, &label).into(),
+        kind,
+        owner_ready,
+        owner_why: if owner_ready { SharedString::default() } else { ux::proof_unavailable(proof).into() },
+        step: SharedString::default(),
+        focused,
+        lengths: ModelRc::new(VecModel::from(lens.iter().map(|(v, l)| Choice { value: v.clone().into(), label: l.clone().into() }).collect::<Vec<_>>())),
+        picked: picked as i32,
+        busy: in_flight == Some(r.key),
+        locked: in_flight.is_some(),
+        done: done.into(),
+        done_dot,
+        spoken: ux::card_spoken(&q.asker, q.verb, &on, kind_word, &ago, q.wants.as_deref(), &label, &end, focused).into(),
     }
 }
 
@@ -284,20 +405,24 @@ fn render(ui: &Popover, s: &State) {
     if let Some(r) = &s.report {
         ui.set_online(model::online_line(r).into());
     }
-    ui.set_waiting(s.rows.iter().filter(|r| r.done.is_none()).count() as i32);
+    ui.set_note(if s.read_failed { ux::SERVICE_READ_RESULT.into() } else { "".into() });
+    ui.set_waiting((s.rows.iter().filter(|r| r.done.is_none()).count() + s.signed.iter().filter(|r| r.done.is_none()).count()) as i32);
     let ending: Vec<EndRow> = s.report.as_ref().map(|r| r.ending_soon.as_slice()).unwrap_or_default().iter().enumerate().map(|(i, e)| ending_row(i, e, &s.ending_done, s.now.unwrap_or_else(common::now_secs))).collect();
     if ui.get_ending().iter().collect::<Vec<_>>() != ending {
         ui.set_ending(ModelRc::new(VecModel::from(ending)));
     }
-    for (i, r) in s.rows.iter().enumerate() {
-        let row = s.row(r);
+    let rows: Vec<AskRow> = s.rows.iter().map(|r| s.row(r)).chain(s.signed.iter().map(|r| s.signed_row(r))).collect();
+    for (i, row) in rows.iter().enumerate() {
         if i < s.model.row_count() {
-            if s.model.row_data(i).as_ref() != Some(&row) {
-                s.model.set_row_data(i, row);
+            if s.model.row_data(i).as_ref() != Some(row) {
+                s.model.set_row_data(i, row.clone());
             }
         } else {
-            s.model.push(row);
+            s.model.push(row.clone());
         }
+    }
+    while s.model.row_count() > rows.len() {
+        s.model.remove(s.model.row_count() - 1);
     }
 }
 
@@ -354,17 +479,33 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
     let first = s.report.is_none();
     match rep {
         Some(r) => {
-            if model::merge(&mut s.rows, &r.asks) && !first {
+            let now = s.now.unwrap_or_else(common::now_secs);
+            let mut changed = model::merge(&mut s.rows, &r.asks);
+            let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&r)
+                .into_iter()
+                .filter(|q| q.state == "open" && (q.answer_here || q.owner_here))
+                .collect();
+            let State { signed, next_key, .. } = &mut *s;
+            changed |= model::merge_signed(signed, &fresh, next_key, now);
+            if changed && !first {
                 s.guard_until = Instant::now() + GUARD;
             }
             s.report = Some(r);
-            ui.set_note("".into());
+            s.read_failed = false;
         }
-        None => ui.set_note("The background service is not answering, so asks can't be shown.".into()),
+        None => {
+            s.read_failed = true;
+            ui.set_note(ux::SERVICE_READ_RESULT.into());
+        }
     }
     ui.set_phase("ok".into());
     if first {
-        let idx = s.rows.iter().position(|r| Some(r.ask.id) == s.focus).unwrap_or(0);
+        let idx = s
+            .rows
+            .iter()
+            .position(|r| Some(r.ask.id) == s.focus)
+            .or_else(|| s.signed.iter().position(|r| Some(r.key as u64) == s.focus))
+            .unwrap_or(0);
         ui.set_focus_y(focus_scroll(idx));
     }
     render(ui, &s);
@@ -396,6 +537,14 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
 
 pub(crate) fn read_requests() -> Option<RequestsReport> {
     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// Who the askers are here: each device's name, and whether it is one of
+/// yours (the card's kind word). A failed read leaves the kind word out.
+fn read_peers() -> HashMap<String, bool> {
+    common::run_json(&["devices", "--json"], Duration::from_secs(8))
+        .map(|v| window_model::devices(&v).into_iter().map(|d| (d.name, window_model::is_mine(&d))).collect())
+        .unwrap_or_default()
 }
 
 pub(crate) fn read_me() -> Option<String> {
@@ -470,18 +619,23 @@ fn outcome<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<Option<T>> {
     }
 }
 
-/// Load the asks off the UI thread; the window shows "Loading" meanwhile.
+/// Load the requests off the UI thread; the window shows "Loading" meanwhile.
 fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<Timing>>) {
     let w = ui.as_weak();
     let st = st.clone();
+    let need_peers = st.borrow().peers.is_empty();
     off_thread(
         move || {
             let me = if need_me { read_me() } else { None };
-            (read_requests(), me)
+            let peers = if need_peers { Some(read_peers()) } else { None };
+            (read_requests(), me, peers)
         },
         move |r| {
-            let (rep, me) = r.unwrap_or_default();
+            let (rep, me, peers) = r.unwrap_or_default();
             if let Some(ui) = w.upgrade() {
+                if let Some(p) = peers {
+                    st.borrow_mut().peers = p;
+                }
                 apply(&ui, &st, rep, me);
                 if let Some(t) = &timing {
                     t.data();
@@ -495,20 +649,36 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
 /// change between a press and its handling). The tray runs it
 /// (common::answer), so closing the popover never loses the answer and its
 /// outcome is always shown, here or as a notification.
-/// The answer a press on ask `id` hands the tray, or None when there is
-/// nothing to hand: no such ask waiting, or a single press on "No end"
-/// (only the second press, "Yes, no end", grants it). Pure.
-fn answer_request(s: &State, id: u64, accept: bool, no_end: bool) -> Option<common::answer::AnswerRequest> {
-    let r = s.rows.iter().find(|r| r.ask.id == id && r.done.is_none())?;
+/// The answer a press on card `key` hands the tray, or None when there is
+/// nothing to hand: no such request waiting. Pure.
+fn answer_request(s: &State, key: i32, accept: bool) -> Option<common::answer::AnswerRequest> {
+    let nonce = format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    if key < 0 {
+        let r = s.signed.iter().find(|r| r.key == key && r.done.is_none())?;
+        let q = &r.req;
+        let lens = model::lengths(q.wants.as_deref());
+        let p = s.picked.get(&(key as u64)).copied().unwrap_or_else(|| model::default_pick(q.wants.as_deref())).min(lens.len().saturating_sub(1));
+        let pick = lens[p].0.clone();
+        return Some(common::answer::AnswerRequest {
+            nonce,
+            at: common::now_secs(),
+            id: 0,
+            peer: q.asker.clone(),
+            capability: q.verb.capability().into(),
+            wants: q.wants.clone(),
+            accept,
+            pick,
+            me: s.me.clone(),
+            request: Some(q.id.clone()),
+        });
+    }
+    let r = s.rows.iter().find(|r| r.ask.id as i32 == key && r.done.is_none())?;
     let a = &r.ask;
     let lens = ask_lengths(a.wants.as_deref());
-    let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-    let pick = lens[p.min(lens.len() - 1)].0.clone();
-    if accept && pick == "never" && !no_end {
-        return None;
-    }
+    let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len().saturating_sub(1));
+    let pick = lens[p].0.clone();
     Some(common::answer::AnswerRequest {
-        nonce: format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
+        nonce,
         at: common::now_secs(),
         id: a.id,
         peer: a.peer.clone(),
@@ -517,17 +687,17 @@ fn answer_request(s: &State, id: u64, accept: bool, no_end: bool) -> Option<comm
         accept,
         pick,
         me: s.me.clone(),
-        no_end_confirmed: no_end,
+        request: None,
     })
 }
 
-fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool, no_end: bool) {
+fn answer(ui: &Popover, st: &Rc<RefCell<State>>, key: i32, accept: bool) {
     let req = {
         let s = st.borrow();
         if s.in_flight.is_some() || Instant::now() < s.guard_until {
             return;
         }
-        let Some(req) = answer_request(&s, id, accept, no_end) else { return };
+        let Some(req) = answer_request(&s, key, accept) else { return };
         req
     };
     // One JSON line on stdout: a pipe only the tray that started this
@@ -539,33 +709,38 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool, no_end: 
         writeln!(out, "{line}").and_then(|_| out.flush())
     };
     if let Err(e) = sent {
-        say(ui, st, 2, format!("Couldn't hand the answer to tunlion ({e}). Nothing changed."), false);
+        say(ui, st, 2, format!("Couldn't hand the answer to tunlion ({e}). Nothing was done."), false);
         return;
     }
-    note(&format!("answer {} {}", req.id, if accept { "accept" } else { "decline" }));
-    st.borrow_mut().in_flight = Some((req.nonce.clone(), req.id));
+    note(&format!("answer {key} {}", if accept { "accept" } else { "decline" }));
+    {
+        let mut s = st.borrow_mut();
+        s.in_flight = Some((req.nonce.clone(), req.id));
+        s.in_flight_key = Some(key);
+    }
     render(ui, &st.borrow());
     say(ui, st, 3, if accept { format!("Accepting {}…", req.peer) } else { format!("Declining {}…", req.peer) }, true);
     // Wait for the tray's report of this press.
     let started = Instant::now();
     let w = ui.as_weak();
     let st = st.clone();
+    let req2 = req.clone();
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let got = RESULTS.with(|rx| {
             let rx = rx.borrow();
             let rx = rx.as_ref()?;
-            std::iter::from_fn(|| rx.try_recv().ok()).find(|r| r.nonce == req.nonce)
+            std::iter::from_fn(|| rx.try_recv().ok()).find(|r| r.nonce == req2.nonce)
         });
         let result = match got {
             Some(r) => r,
             None if started.elapsed() < ANSWER_WAIT => return,
             None => common::answer::AnswerResult {
-                nonce: req.nonce.clone(),
-                id: req.id,
+                nonce: req2.nonce.clone(),
+                id: req2.id,
                 outcome: common::answer::Outcome::Unconfirmed,
-                text: format!("Couldn't confirm that {}'s ask was {}; check tunlion.", req.peer, if req.accept { "accepted" } else { "declined" }),
+                text: ux::unconfirmed_result(&req2.peer, req2.accept),
             },
         };
         k.stop();
@@ -574,10 +749,15 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool, no_end: 
         {
             let mut s = st.borrow_mut();
             s.in_flight = None;
-            if let Some(label) = model::done_label(result.outcome)
-                && let Some(r) = s.rows.iter_mut().find(|r| r.ask.id == result.id)
+            s.in_flight_key = None;
+            if let Some(done) = model::done_line(result.outcome, &req2.pick)
+                && let Some(r) = s.rows.iter_mut().find(|r| r.ask.id as i32 == key)
             {
-                r.done = Some(label.into());
+                r.done = Some(done);
+            } else if let Some(done) = model::done_line(result.outcome, &req2.pick)
+                && let Some(r) = s.signed.iter_mut().find(|r| r.key == key)
+            {
+                r.done = Some(done);
             }
         }
         render(&ui, &st.borrow());
@@ -771,19 +951,29 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
             }
         });
     }
-    for (accept, no_end) in [(true, false), (true, true), (false, false)] {
+    for accept in [true, false] {
         let st2 = st.clone();
         let w = ui.as_weak();
         let f = move |id: i32| {
             if let Some(ui) = w.upgrade() {
-                answer(&ui, &st2, id as u64, accept, no_end);
+                answer(&ui, &st2, id, accept);
             }
         };
-        match (accept, no_end) {
-            (true, false) => ui.on_accept_ask(f),
-            (true, true) => ui.on_accept_no_end(f),
-            _ => ui.on_decline_ask(f),
+        if accept {
+            ui.on_accept_ask(f);
+        } else {
+            ui.on_decline_ask(f);
         }
+    }
+    {
+        let st2 = st.clone();
+        let w = ui.as_weak();
+        ui.on_try_again(move || {
+            if let Some(ui) = w.upgrade() {
+                ui.set_phase("loading".into());
+                load(&ui, &st2, false, None);
+            }
+        });
     }
     {
         let st2 = st.clone();
@@ -1020,6 +1210,18 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
     st.borrow_mut().now = now;
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
+    {
+        // The signed requests this device may answer, in the fixture's order
+        // (the one request model): the same cards a live popover shows.
+        let mut s = st.borrow_mut();
+        let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&rep)
+            .into_iter()
+            .filter(|q| q.state == "open" && (q.answer_here || q.owner_here))
+            .collect();
+        let mut next = s.next_key;
+        model::merge_signed(&mut s.signed, &fresh, &mut next, now.unwrap_or_else(common::now_secs));
+        s.next_key = next;
+    }
     apply(ui, &st, Some(rep), None);
     if let Some((k, t)) = status {
         ui.set_status(k);
@@ -1030,26 +1232,32 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
 #[cfg(feature = "renders")]
 /// The popover beside the window in one of the mockup's B states, from the
 /// window's fixture (fixtures/window.json). `preview` allows the states
-/// whose commands have not landed (a file offer, Receive now).
+/// whose data the CLI does not carry yet (a file offer, the proof's own
+/// states).
 pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), String> {
     let key = state.strip_prefix("B/").ok_or_else(|| format!("{state}: the popover shows only B states"))?;
-    if matches!(key, "files" | "expect" | "other" | "touch") && !preview {
+    if matches!(key, "files") && !preview {
         return Err(format!("{state} waits on a command that has not landed: render it with --preview"));
     }
     let v: serde_json::Value = serde_json::from_str(window::FIXTURE).map_err(|e| e.to_string())?;
     let mut req = v["requests"].clone();
-    if matches!(key, "first" | "expect" | "ending" | "empty") {
+    if matches!(key, "first" | "expect" | "ending" | "empty" | "error") {
         req["asks"] = serde_json::Value::Array(vec![]);
+        req["access_requests"] = serde_json::Value::Array(vec![]);
     }
     if matches!(key, "first" | "expect" | "empty") {
         req["ending_soon"] = serde_json::Value::Array(vec![]);
     }
     let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
+    // A signed request's key: the first is -1, in list order.
+    let key_of = |i: i32| (-(i + 1)) as u64;
     let focus = match key {
-        "person" | "noend" => Some(8),
-        "files" => Some(9),
-        "other" | "touch" => None,
-        _ => Some(7),
+        "notif" | "answered" => Some(key_of(0)),
+        "person" | "choosing" => Some(key_of(1)),
+        "override" => Some(key_of(2)),
+        "other" | "touch" | "cancelled" | "unavailable" => Some(key_of(3)),
+        "files" => None,
+        _ => Some(key_of(0)),
     };
     let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
     fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), ui);
@@ -1058,61 +1266,71 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         ui.set_receive(2);
         ui.set_receive_until("14:45".into());
     }
-    let asks = ui.get_asks();
-    if key == "answered"
-        && let Some(mut a) = asks.row_data(0)
-    {
-        a.done = "Accepted for 1 hour".into();
-        asks.set_row_data(0, a);
+    if key == "error" {
+        ui.set_phase("ok".into());
+        ui.set_note(tunlion_desktop_common::request_ux::SERVICE_READ_RESULT.into());
     }
-    if key == "noend"
-        && let Some(mut a) = asks.row_data(1)
-    {
-        // "No end" picked, then Accept pressed: the second step, in place.
-        a.picked = a.lengths.row_count() as i32 - 1;
-        a.step = "noend".into();
-        asks.set_row_data(1, a);
-    }
-    // A preview draws what has not landed: another device's request (#964,
-    // the owner answers with proof) and a file offer (send-as-request).
-    if preview
-        && matches!(key, "files" | "other" | "touch")
-        && let Some(m) = asks.as_any().downcast_ref::<VecModel<AskRow>>()
-    {
-        if let Some(r) = v.pointer("/requests/access_requests/0") {
-            let g = |k: &str| r[k].as_str().unwrap_or_default().to_string();
-            let what = g("verb").replace("open a ", "").replace("open ", "");
-            m.push(AskRow {
-                id: 1 << 24,
-                peer: g("asker").into(),
-                what: what.clone().into(),
-                title: format!("{} asks to {}", g("asker"), g("verb")).into(),
-                sub: format!("on {} · your device · asked 9m ago", g("target")).into(),
-                note: format!("{} can answer this itself, or you confirm as the owner.", g("target")).into(),
-                kind: 2,
-                owner_ready: true,
-                step: if key == "touch" { "touch".into() } else { SharedString::default() },
-                focused: matches!(key, "other" | "touch"),
-                lengths: ModelRc::new(VecModel::from(vec![Choice { value: "1h".into(), label: "1 hour".into() }])),
-                spoken: format!("{} asks to {} on {}", g("asker"), g("verb"), g("target")).into(),
-                ..Default::default()
-            });
+    fn set_row(asks: &ModelRc<AskRow>, i: i32, f: impl Fn(&mut AskRow)) {
+        if let Some(mut a) = asks.row_data(i as usize) {
+            f(&mut a);
+            asks.set_row_data(i as usize, a);
         }
-        let o = &v["preview"]["offer"];
-        let g = |k: &str| o[k].as_str().unwrap_or_default().to_string();
-        m.push(AskRow {
-            id: 9,
-            peer: g("peer").into(),
-            what: g("count").into(),
-            title: format!("{} wants to send you {}", g("peer"), g("count")).into(),
-            sub: format!("on this Mac · your device · asked {} ago", g("ago")).into(),
-            note: format!("{} · {} · saves to ~/Downloads", g("names"), g("size")).into(),
-            kind: 1,
-            focused: key == "files",
-            spoken: format!("{} wants to send you {}", g("peer"), g("count")).into(),
-            ..Default::default()
-        });
-        ui.set_waiting(ui.get_waiting() + 2);
+    }
+    let asks = ui.get_asks();
+    match key {
+        "answered" => set_row(&asks, 0, |a| a.done = "Accepted for 1 hour".into()),
+        "choosing" => set_row(&asks, 1, |a| {
+            a.picked = 2;
+            a.choosing_open = true;
+        }),
+        "touch" => set_row(&asks, 3, |a| a.step = "touch".into()),
+        "cancelled" => set_row(&asks, 3, |a| a.owner_why = "Touch ID was cancelled. Nothing was signed.".into()),
+        "unavailable" => set_row(&asks, 3, |a| {
+            a.owner_ready = false;
+            a.owner_why = "Touch ID isn't available right now.".into();
+            a.accept_spoken = "Confirm with Touch ID, not available now: Touch ID isn't available right now.".into();
+        }),
+        "files" => {
+            // A file offer (send-as-request, not built): drawn only in a
+            // preview render.
+            let current = ui.get_asks();
+            if let Some(m) = current.as_any().downcast_ref::<VecModel<AskRow>>() {
+                let o = &v["preview"]["offer"];
+                let g = |k: &str| o[k].as_str().unwrap_or_default().to_string();
+                m.push(AskRow {
+                    id: 9,
+                    peer: g("peer").into(),
+                    what: g("count").into(),
+                    title: format!("{} wants to send you {}", g("peer"), g("count")),
+                    sub: format!("on this Mac · your device · asked {} ago", g("ago")),
+                    asker_note: SharedString::default(),
+                    warn: SharedString::default(),
+                    note: format!("{} · {} · saves to ~/Downloads", g("names"), g("size")),
+                    lockdown: SharedString::default(),
+                    accept_label: "Accept".into(),
+                    accept_spoken: format!("Accept {} from {}", g("count"), g("peer")),
+                    decline_label: "Decline".into(),
+                    decline_spoken: format!("Decline {}'s request to send files", g("peer")),
+                    change_spoken: SharedString::default(),
+                    until: SharedString::default(),
+                    kind: 1,
+                    owner_ready: false,
+                    owner_why: SharedString::default(),
+                    step: SharedString::default(),
+                    focused: true,
+                    lengths: ModelRc::new(VecModel::from(Vec::<Choice>::new())),
+                    picked: 0,
+                    busy: false,
+                    locked: false,
+                    done: SharedString::default(),
+                    done_dot: false,
+                    choosing_open: false,
+                    spoken: format!("{} wants to send you {}", g("peer"), g("count")),
+                });
+            }
+            ui.set_waiting(ui.get_waiting() + 1);
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -1142,33 +1360,34 @@ mod tests {
     #[test]
     fn a_shell_ask_warns_unless_the_asker_is_one_of_yours() {
         let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None }, done: None };
-        let warn = |person| ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person }).warn.to_string();
+        let warn = |person| ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person }, 1_800_000_000).warn.to_string();
         assert_eq!(warn(Some(true)), "A shell lets jane do anything you can on this Mac.");
         assert_eq!(warn(None), warn(Some(true)), "unknown asker (the popover, a failed read): the warning shows");
         assert_eq!(warn(Some(false)), "", "one of your own devices");
         let files = model::RowState { ask: tunlion_desktop_common::api_types::Ask { capability: "transfer".into(), ..r.ask.clone() }, done: None };
-        assert_eq!(ask_row(&files, None, None, false, &AskPlace { here: "This Mac", person: None }).warn.as_str(), "");
+        assert_eq!(ask_row(&files, None, None, false, &AskPlace { here: "This Mac", person: None }, 1_800_000_000).warn.as_str(), "");
+        // The card's words are the spec's, not the row's old ones.
+        let now = 1_800_000_000u64;
+        let row = ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person: Some(true) }, now);
+        assert_eq!(row.title.as_str(), "jane asks to open a shell");
+        assert_eq!(row.until.as_str(), format!("For 1 hour, until {}", ux::end_word(now + 3600, now)));
+        assert_eq!(row.decline_label.as_str(), "Decline");
+        assert_eq!(row.accept_label.as_str(), "Accept for 1 hour");
     }
 
-    /// The popover hands the tray no end only for the second press; a
-    /// single press on "No end" hands it nothing at all.
+    /// The card offers no end nowhere: the lengths are exactly length.rs's,
+    /// and the answer hands the tray a length from the list only.
     #[test]
-    fn the_popover_hands_no_end_only_for_the_second_press() {
+    fn the_popover_offers_no_end_and_answers_with_a_length_from_the_list() {
         let mut s = State::new(Some("mac".into()), None);
         let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None };
         model::merge(&mut s.rows, &[ask]);
+        assert_eq!(ask_lengths(None), vec![("1h".to_string(), "1 hour".to_string()), ("today".into(), "Today".into()), ("7d".into(), "7 days".into()), ("30d".into(), "30 days".into())]);
         s.picked.insert(8, ask_lengths(None).len() - 1);
-        assert!(answer_request(&s, 8, true, false).is_none(), "a single press handed no end to the tray");
-        let r = answer_request(&s, 8, true, true).expect("the second press");
-        assert!(r.no_end_confirmed && r.pick == "never");
-        assert!(answer_request(&s, 8, false, false).is_some(), "Decline needs no second step");
-        s.picked.insert(8, 0);
-        assert!(!answer_request(&s, 8, true, false).unwrap().no_end_confirmed);
-    }
-
-    #[test]
-    fn both_surfaces_offer_no_end_last() {
-        assert_eq!(ask_lengths(Some("3d")).last().unwrap(), &("never".to_string(), "No end".to_string()));
+        let r = answer_request(&s, 8, true).expect("an answer");
+        assert_eq!(r.pick, "30d");
+        assert_eq!(r.request, None);
+        assert!(!ux::pick_ok("never"), "no end is never a length a card grants");
     }
 
     #[test]
@@ -1222,6 +1441,32 @@ mod tests {
         assert!(framed(None, false));
         assert!(framed(Some((1, 1)), true));
         assert!(!framed(Some((1, 1)), false));
+    }
+
+    /// The card's Slint strings pass the standard's scan (7.4): no em
+    /// dash, no decorative glyph, no capitals for emphasis, no jargon.
+    #[test]
+    fn the_card_slint_passes_the_hint_scan() {
+        let text = include_str!("../../ui-slint/asks.slint");
+        let body: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(!body.contains('\u{2014}') && !body.contains('\u{2013}'), "an em or en dash");
+        for g in ["●", "◐", "✓", "✔", "✗", "✘", "→", "⚠"] {
+            assert!(!body.contains(g), "the glyph {g}");
+        }
+        // Only the string literals the card can print.
+        const ACRONYMS: [&str; 7] = ["PC", "ID", "USB", "VPN", "SSH", "DNS", "IP"];
+        for line in body.lines().filter(|l| l.contains("text:") || l.contains("spoken:") || l.contains("accessible-label:")) {
+            let Some(q) = line.find('"') else { continue };
+            let lit = &line[q + 1..];
+            for word in lit.split(|c: char| !c.is_alphanumeric()) {
+                if word.chars().count() >= 3 && word.chars().all(|c| c.is_ascii_uppercase()) && !ACRONYMS.contains(&word) {
+                    panic!("capitals in {line:?}: {word}");
+                }
+            }
+            for w in ["capabilit", "principal", "ceiling", "TTL", "no end", "No end", "noend"] {
+                assert!(!lit.contains(w), "{w} in {line:?}");
+            }
+        }
     }
 
     #[test]

@@ -1,24 +1,27 @@
-//! The window's ask cards and pages, driven through the real `AppWindow`
+//! The window's request cards and pages, driven through the real `AppWindow`
 //! filled from the fixture (fixtures/window.json), with the testing
 //! backend's simulated input and accessibility actions:
+//! - the card shows who, what, which device and until; the lengths are the
+//!   card rule's exactly (requests-ux-spec.md 2.2), and there is no "no
+//!   end";
 //! - picking a length writes nothing; only Accept answers, and the answer
-//!   is the request's own (`requests approve ID --allow CAP --for LEN`, or
-//!   for a signed request `requests approve HEX --for LEN -y`);
+//!   is the request's own (`requests approve HEX --for LEN -y` for a signed
+//!   request, or the consent store's own argv);
 //! - Return never presses Accept; Space does;
-//! - "No end" is two steps in place;
-//! - an ask for another device never offers a plain Accept;
-//! - the curated Settings rows: "Accept files without asking" is absent until
-//!   auto-accept lands; a switch writes its key;
-//! - Fleet is absent without an owner key here, not disabled;
-//! - every button says what it does to a screen reader.
+//! - a kind 2 card names the owner proof, and is answered with its own id;
+//! - the asker's waiting line names who has the request, and Withdraw is
+//!   `requests deny HEX -y`;
+//! - the refused page offers "Ask for 1 hour";
+//! - the curated Settings rows, Fleet, and every button's screen-reader
+//!   name, as before.
 //!
 //! One test in its own process: the testing platform is installed once.
 #[cfg(not(feature = "renders"))]
 compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
-use slint::ComponentHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::ComponentHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 use tunlion_popover as pop;
@@ -31,6 +34,12 @@ fn button(ui: &pop::AppWindow, label: &str) -> ElementHandle {
     by(ui, label, AccessibleRole::Button).unwrap_or_else(|| panic!("no button {label:?}"))
 }
 
+fn button_prefix(ui: &pop::AppWindow, prefix: &str) -> ElementHandle {
+    ui_buttons(ui)
+        .find(|e| e.accessible_label().is_some_and(|l| l.starts_with(prefix)))
+        .unwrap_or_else(|| panic!("no button starting {prefix:?}"))
+}
+
 fn key(ui: &pop::AppWindow, k: impl Into<slint::SharedString> + Clone) {
     ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.clone().into() });
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
@@ -39,8 +48,10 @@ fn key(ui: &pop::AppWindow, k: impl Into<slint::SharedString> + Clone) {
 #[derive(Default)]
 struct Calls {
     accept: Vec<i32>,
-    no_end: Vec<i32>,
     decline: Vec<i32>,
+    withdraw: Vec<i32>,
+    ask_again: Vec<i32>,
+    ask_hour: i32,
     set: Vec<(String, String)>,
 }
 
@@ -49,9 +60,13 @@ fn spy(ui: &pop::AppWindow) -> Rc<RefCell<Calls>> {
     let c = calls.clone();
     ui.on_accept_ask(move |k| c.borrow_mut().accept.push(k));
     let c = calls.clone();
-    ui.on_accept_no_end(move |k| c.borrow_mut().no_end.push(k));
-    let c = calls.clone();
     ui.on_decline_ask(move |k| c.borrow_mut().decline.push(k));
+    let c = calls.clone();
+    ui.on_withdraw(move |k| c.borrow_mut().withdraw.push(k));
+    let c = calls.clone();
+    ui.on_ask_again(move |k| c.borrow_mut().ask_again.push(k));
+    let c = calls.clone();
+    ui.on_ask_for_hour(move || c.borrow_mut().ask_hour += 1);
     let c = calls.clone();
     ui.on_set_value(move |k, v, _, _| c.borrow_mut().set.push((k.into(), v.into())));
     calls
@@ -62,11 +77,14 @@ fn show(ui: &pop::AppWindow) {
     ui.show().unwrap();
 }
 
+/// The first signed request's key in the window's fixture.
+const FIRST: i32 = 1 << 24;
+
 #[test]
-fn asks_answer_only_on_accept_and_never_on_return() {
+fn requests_answer_only_on_accept_and_never_on_return() {
     i_slint_backend_testing::init_no_event_loop();
 
-    // Requests, from a notification for studio's ask (id 7, folders).
+    // Requests, from a notification for studio's folders request.
     let ui = pop::AppWindow::new().unwrap();
     let st = pop::window::fixture(&ui, "B/notif", false).unwrap();
     show(&ui);
@@ -77,77 +95,118 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     button(&ui, "Change how long studio gets folders, now 1 hour").invoke_accessible_default_action();
     let week = by(&ui, "7 days", AccessibleRole::ListItem).expect("the lengths, open");
     week.invoke_accessible_default_action();
+    assert!(by(&ui, "No end", AccessibleRole::ListItem).is_none(), "no end is not offered");
     assert!(calls.borrow().accept.is_empty() && calls.borrow().decline.is_empty(), "a pick answered");
-    let accept = button(&ui, "Accept studio for folders for 7 days");
+    let accept = button_prefix(&ui, "Accept: studio gets folders on this");
     assert_eq!(accept.accessible_enabled(), Some(true));
     // What Accept would run: the request's own answer, with the length picked.
     assert_eq!(
-        st.borrow().answer_argv(7, true, false).unwrap(),
-        ["requests", "approve", "7", "--allow", "mount", "--for", "7d"],
+        st.borrow().answer_argv(FIRST, true).unwrap(),
+        ["requests", "approve", "7f3a9c1e04ab", "--for", "7d", "-y"],
         "Accept writes the request answer"
     );
-    assert_eq!(st.borrow().answer_argv(7, false, false).unwrap(), ["requests", "deny", "7"]);
+    assert_eq!(st.borrow().answer_argv(FIRST, false).unwrap(), ["requests", "deny", "7f3a9c1e04ab", "-y"]);
 
     // Return on the focused Accept does nothing; Space presses it.
     accept.mock_single_click(PointerEventButton::Left);
-    assert_eq!(calls.borrow().accept, [7], "a click accepts");
+    assert_eq!(calls.borrow().accept, [FIRST], "a click accepts");
     calls.borrow_mut().accept.clear();
     key(&ui, Key::Return);
     assert!(calls.borrow().accept.is_empty(), "Return pressed Accept");
     key(&ui, " ");
-    assert_eq!(calls.borrow().accept, [7], "Space presses the focused button");
+    assert_eq!(calls.borrow().accept, [FIRST], "Space presses the focused button");
 
-    // jane (a person) asks for a shell: one inline warning, and No end is
-    // two steps in place.
+    // jane (a person) asks for a shell: one inline warning, her note, and
+    // the until line.
     let ui = pop::AppWindow::new().unwrap();
     let st = pop::window::fixture(&ui, "B/person", false).unwrap();
     show(&ui);
-    let calls = spy(&ui);
     assert!(by(&ui, "A shell lets jane do anything you can on this Mac.", AccessibleRole::Text).is_some(), "the inline warning");
-    button(&ui, "Change how long jane gets shell, now 1 hour").invoke_accessible_default_action();
-    by(&ui, "No end", AccessibleRole::ListItem).unwrap().invoke_accessible_default_action();
-    button(&ui, "Accept jane for shell with no end").invoke_accessible_default_action();
-    assert!(calls.borrow().accept.is_empty() && calls.borrow().no_end.is_empty(), "the first step answered");
-    // Return never presses "Yes, no end"; only the second, explicit press
-    // does, and only that press grants no end.
-    let yes = button(&ui, "Yes, jane keeps shell with no end");
-    yes.mock_single_click(PointerEventButton::Left);
-    assert_eq!(calls.borrow().no_end, [8], "a click on Yes");
-    calls.borrow_mut().no_end.clear();
-    key(&ui, Key::Return);
-    assert!(calls.borrow().no_end.is_empty() && calls.borrow().accept.is_empty(), "Return pressed Yes, no end");
-    yes.invoke_accessible_default_action();
-    assert_eq!(calls.borrow().no_end, [8]);
-    assert!(calls.borrow().accept.is_empty(), "Yes, no end is not a plain Accept");
-    assert_eq!(st.borrow().answer_argv(8, true, false), None, "a single press granted no end");
-    assert_eq!(st.borrow().answer_argv(8, true, true).unwrap(), ["requests", "approve", "8", "--allow", "shell", "--for", "never"]);
+    assert!(by(&ui, "\"Need to check the deploy logs.\"", AccessibleRole::Text).is_some(), "the asker's note");
+    let card = ui.get_asks().row_data(1).unwrap();
+    assert!(card.until.starts_with("For 3 days, until "), "{}", card.until);
+    assert_eq!(st.borrow().answer_argv(FIRST + 1, true).unwrap(), ["requests", "approve", "b20d64a7c19e", "--for", "3d", "-y"]);
 
-    // dvps asks for a shell on studio (a signed request, #964's shape): the
-    // owner answers it with proof, which this window cannot give yet, so a
-    // live window shows no card for it at all (no button that cannot act).
-    // Only a --preview render draws it, as the mockup does: the focused
-    // proof button primary and enabled. Pressed there, it answers nothing.
-    assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "B/other", false).is_err(), "B/other renders only as a preview");
+    // A kind 2 card: another device's request, answered as the owner with
+    // its own id; the card names the proof and says why it came here.
     let ui = pop::AppWindow::new().unwrap();
-    pop::window::fixture(&ui, "B/notif", false).unwrap();
+    let st = pop::window::fixture(&ui, "B/other", false).unwrap();
     show(&ui);
-    assert!(
-        !ui_buttons(&ui).any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID"))),
-        "a live window shows another device's request"
-    );
-    let ui = pop::AppWindow::new().unwrap();
-    let st = pop::window::fixture(&ui, "B/other", true).unwrap();
-    show(&ui);
+    assert!(by(&ui, "Nobody answers on old-laptop, so it came to you.", AccessibleRole::Text).is_some(), "the context line");
+    let proof = button_prefix(&ui, "Confirm with Touch ID: studio gets folders on old-laptop");
+    assert_eq!(proof.accessible_enabled(), Some(true));
+    assert_eq!(st.borrow().answer_argv(FIRST + 3, true).unwrap(), ["requests", "approve", "4c8d2e10f7a2", "--for", "1h", "-y"]);
     let calls = spy(&ui);
-    assert!(by(&ui, "Accept dvps for shell for 1 hour", AccessibleRole::Button).is_none());
-    let proof = ui_buttons(&ui)
-        .find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID: dvps gets shell")))
-        .expect("the owner-proof button, in the preview");
-    assert_eq!(proof.accessible_enabled(), Some(true), "the preview's proof button, as the mockup draws it");
-    assert!(by(&ui, "Touch ID from this window is not available yet.", AccessibleRole::Text).is_none());
-    let key_of_signed = 1 << 24;
-    assert_eq!(st.borrow().answer_argv(key_of_signed, true, false), None, "another device's request is not answered here");
-    assert!(calls.borrow().accept.is_empty());
+    proof.mock_single_click(PointerEventButton::Left);
+    assert_eq!(calls.borrow().accept, [FIRST + 3], "the owner's card answers its request");
+
+    // The owner override: the target can answer itself, or the owner does.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/override", false).unwrap();
+    show(&ui);
+    assert!(by(&ui, "studio can answer this itself, or you confirm as the owner.", AccessibleRole::Text).is_some());
+    assert!(button_prefix(&ui, "Confirm with Touch ID: dvps gets a shell on studio").accessible_enabled() == Some(true));
+
+    // The asker's own request, waiting: one line naming who has it, and
+    // Withdraw, which is the request's deny.
+    let ui = pop::AppWindow::new().unwrap();
+    let st = pop::window::fixture(&ui, "A/askwait", false).unwrap();
+    show(&ui);
+    assert!(by(&ui, "Waiting for media-pc to accept.", AccessibleRole::Text).is_some(), "the waiting line");
+    let calls = spy(&ui);
+    button(&ui, "Withdraw").mock_single_click(PointerEventButton::Left);
+    assert_eq!(calls.borrow().withdraw, [FIRST + 4]);
+    assert_eq!(st.borrow().answer_argv(FIRST + 4, false).unwrap(), ["requests", "deny", "a1100b7c9e01", "-y"]);
+
+    // The refused page offers Ask for 1 hour, which files the request.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "A/ask", false).unwrap();
+    show(&ui);
+    assert!(by(&ui, "You can't open a shell on media-pc yet.", AccessibleRole::Text).is_some());
+    let calls = spy(&ui);
+    button(&ui, "Ask for 1 hour").mock_single_click(PointerEventButton::Left);
+    assert_eq!(calls.borrow().ask_hour, 1);
+
+    // The asker's accepted and declined outcomes are sentences with the
+    // device that answered.
+    for (state, text) in [
+        ("A/askok", "nas accepted."),
+        ("A/askno", "jane declined. Nothing was granted."),
+    ] {
+        let ui = pop::AppWindow::new().unwrap();
+        pop::window::fixture(&ui, state, false).unwrap();
+        show(&ui);
+        assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Text).find_all().into_iter().any(|e| e.accessible_label().is_some_and(|l| l.starts_with(text))), "{state}: {text}");
+    }
+
+    // Empty and error: the spec's sentences, and Try again.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/empty", false).unwrap();
+    show(&ui);
+    assert!(by(&ui, "Nothing is waiting on you.", AccessibleRole::Text).is_some());
+    assert!(by(&ui, "New requests show here and as a notification.", AccessibleRole::Text).is_some());
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/error", false).unwrap();
+    show(&ui);
+    assert!(by(&ui, "The background service didn't answer, so nothing was shown. Try again.", AccessibleRole::Text).is_some());
+    assert!(by(&ui, "Try again", AccessibleRole::Button).is_some());
+
+    // The proof's own states (a preview: the CLI runs the proof): under way
+    // with Cancel, a cancelled line, the proof unavailable with its reason.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/touch", true).unwrap();
+    show(&ui);
+    assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
+    assert!(by(&ui, "Cancel Touch ID, nothing is signed", AccessibleRole::Button).is_some());
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/cancelled", true).unwrap();
+    show(&ui);
+    assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/unavailable", true).unwrap();
+    show(&ui);
+    let b = button_prefix(&ui, "Confirm with Touch ID, not available now");
+    assert_eq!(b.accessible_enabled(), Some(false));
 
     // Settings: the curated rows.
     let ui = pop::AppWindow::new().unwrap();
@@ -157,7 +216,6 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     assert!(by(&ui, "Accept files without asking", AccessibleRole::Combobox).is_none(), "auto-accept has not landed: no row that does nothing");
     by(&ui, "Unpack received archives", AccessibleRole::Switch).unwrap().invoke_accessible_default_action();
     assert_eq!(calls.borrow().set, [("auto-extract".to_string(), "off".to_string())]);
-    // Stepping the Connection select writes nothing; a choice does.
     calls.borrow_mut().set.clear();
     let conn = by(&ui, "Connection", AccessibleRole::Combobox).unwrap();
     conn.invoke_accessible_increment_action();
@@ -165,8 +223,6 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     conn.invoke_accessible_default_action();
     by(&ui, "Never use the relay", AccessibleRole::ListItem).unwrap().invoke_accessible_default_action();
     assert_eq!(calls.borrow().set, [("relay".to_string(), "never".to_string())]);
-    // Open a shell in (Q4): the system default first, a choice from the list
-    // is the window's own preference, not a CLI setting.
     let picked: Rc<RefCell<Vec<String>>> = Rc::default();
     let p = picked.clone();
     ui.on_set_terminal(move |v| p.borrow_mut().push(v.into()));
@@ -179,22 +235,16 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     by(&ui, "GNOME Terminal", AccessibleRole::ListItem).expect("a terminal found here").invoke_accessible_default_action();
     assert_eq!(*picked.borrow(), ["gnome-terminal"]);
     assert!(calls.borrow().set.is_empty(), "no `tunlion set` for a window preference");
-    // Fleet is in the sidebar: this Mac holds a live owner key.
     assert!(by(&ui, "Fleet", AccessibleRole::Tab).is_some());
 
-    // Let someone in, in a live build: a code for another device needs owner
-    // proof, which has not landed, so there is no device to pick and no
-    // proof button; and no copy row for a command that does not exist.
+    // Let someone in, in a live build: no device picker, no proof button.
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "C/sheet", false).unwrap();
     show(&ui);
     assert!(by(&ui, "On which device", AccessibleRole::Combobox).is_none(), "a picker with nothing else to pick");
-    assert!(!ui_buttons(&ui).any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID"))));
-    assert!(by(&ui, "tl pair --long-code --for 1h", AccessibleRole::Text).is_none(), "no copy row for a command that does not exist");
     assert!(pop::window::fixture(&pop::AppWindow::new().unwrap(), "C/remote", false).is_err(), "C/remote renders only as a preview");
 
-    // The code sheet: both chips sit inside the sheet, at both renders' code
-    // lengths (C/code; C/rcode is the same sheet for dvps).
+    // The code sheet: both chips sit inside the sheet.
     for state in ["C/code", "C/rcode"] {
         let ui = pop::AppWindow::new().unwrap();
         pop::window::fixture(&ui, state, true).unwrap();
@@ -209,22 +259,16 @@ fn asks_answer_only_on_accept_and_never_on_return() {
         }
     }
 
-    // C/ended: after End now the page and the sidebar say kim holds nothing,
-    // with when it ended, beside the toast.
+    // C/ended: after End now the page and the sidebar say kim holds nothing.
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "C/ended", true).unwrap();
     show(&ui);
     assert_eq!(ui.get_toast().as_str(), "Ended kim's access to this Mac.");
     let kim = slint::Model::iter(&ui.get_people()).find(|d| d.name == "kim").expect("kim in the sidebar");
     assert_eq!((kim.line.as_str(), kim.chip.as_str()), ("nothing here", ""));
-    let line = slint::Model::row_data(&ui.get_device_lines(), 0).unwrap();
-    assert_eq!((line.caps.as_str(), line.chip.as_str()), ("nothing", ""));
-    assert!(line.extra.starts_with("ended "), "{:?}", line.extra);
-    assert_eq!(ui.get_grant_line(), -1, "End now and Extend for an ended grant");
 
-    // Extend under Ending soon is ready wherever the grants are read, live
-    // or preview (B/ending, B/other), as the mockup draws it.
-    for (state, preview) in [("B/ending", false), ("B/notif", false), ("B/other", true), ("B/touch", true)] {
+    // Extend under Ending soon is ready wherever the grants are read.
+    for (state, preview) in [("B/ending", false), ("B/notif", false), ("B/other", false)] {
         let ui = pop::AppWindow::new().unwrap();
         pop::window::fixture(&ui, state, preview).unwrap();
         show(&ui);

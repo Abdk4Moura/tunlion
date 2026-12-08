@@ -12,7 +12,8 @@
 use crate::model::{Cmd, accept_window, window_words};
 pub use crate::model::window_secs;
 use std::collections::{BTreeMap, BTreeSet};
-use tunlion_desktop_common::api_types::{Ask, RequestsReport};
+use tunlion_desktop_common::api_types::{AccessRequest, Ask, RequestsReport};
+use tunlion_desktop_common::request_ux::{self as ux, CaseFirst};
 
 /// Where the asks are answered, in words.
 pub const HERE: &str = if cfg!(target_os = "macos") {
@@ -101,13 +102,17 @@ pub struct Tracker {
     /// to the asks still pending. An ask re-filed under the same id with
     /// another peer, capability or window is announced again.
     seen: BTreeMap<u64, Pending>,
+    /// The signed request cards already announced, by hex id.
+    seen_signed: BTreeSet<String>,
     shown: Vec<Shown>,
 }
 
 impl Tracker {
     /// Fold in one poll. `None` (the CLI did not answer) changes nothing: a
-    /// missing answer is not an empty list.
-    pub fn observe(&mut self, report: Option<&RequestsReport>) -> Update {
+    /// missing answer is not an empty list. The signed requests this device
+    /// can answer are announced too, one notification per card, and taken
+    /// down when they are no longer open.
+    pub fn observe(&mut self, report: Option<&RequestsReport>, now: u64) -> Update {
         let Some(r) = report else { return Update::default() };
         let mut up = Update::default();
         let ids: BTreeSet<u64> = r.asks.iter().map(|a| a.id).collect();
@@ -123,13 +128,34 @@ impl Tracker {
         });
         let n = match new.len() {
             0 => None,
-            1 => Some(one(&new[0])),
+            1 => Some(one(&new[0], now)),
             _ => Some(many(&new)),
         };
         if let Some(n) = n {
             self.shown.retain(|s| s.key != n.key);
             self.shown.push(Shown { key: n.key.clone(), asks: new });
             up.show = Some(n);
+        }
+        // The one request model: a request another device of the owner's (or
+        // this device, as its target) may answer, while it is open.
+        let cards: Vec<&AccessRequest> = r.access_requests.iter().filter(|q| q.state == "open" && (q.answer_here || q.owner_here) && !q.mine).collect();
+        let live: BTreeSet<String> = cards.iter().map(|q| q.id.clone()).collect();
+        self.seen_signed.retain(|id| live.contains(id));
+        self.shown.retain(|s| {
+            let is_card = s.key.starts_with("req-");
+            let live = !is_card || live.contains(&s.key["req-".len()..]);
+            if !live {
+                up.withdraw.push(s.key.clone());
+            }
+            live
+        });
+        for q in cards {
+            if self.seen_signed.insert(q.id.clone()) {
+                let n = signed_notice(q, now);
+                self.shown.retain(|s| s.key != n.key);
+                self.shown.push(Shown { key: n.key.clone(), asks: vec![] });
+                up.show = Some(n);
+            }
         }
         up
     }
@@ -151,19 +177,43 @@ impl Tracker {
     }
 }
 
-/// The notification for one ask: who, what, how long, Decline, and Accept
-/// when one click may grant what was asked.
-pub fn one(p: &Pending) -> Notice {
-    let window = accept_window(p.wants.as_deref());
-    let body = match p.wants.as_deref() {
-        Some("never") => format!("With no end on {HERE}"),
-        Some(w) if !w.is_empty() => format!("For {} on {HERE}", window_words(w)),
-        _ => format!("On {HERE}"),
-    };
-    // The button says how long whenever that is not what was asked: an ask
-    // for no end, or one that named no time, is granted 1 hour.
-    let accept = window.map(|w| if p.wants.as_deref() == Some(w.as_str()) { "Accept".to_string() } else { format!("Accept for {}", window_words(&w)) });
-    Notice { key: format!("ask-{}", p.id), title: format!("{} asks for {}", p.peer, p.capability), body, accept, decline: true }
+/// The notification for one ask: the card's title as the title, and its sub
+/// line without "asked {ago}", then the until line, as the body (spec 4.6).
+/// No actions: a click opens the popover with that card focused.
+pub fn one(p: &Pending, now: u64) -> Notice {
+    let verb = ux::Verb::of(&p.capability).unwrap_or(ux::Verb::Shell { as_root: false });
+    let here = HERE.to_lowercase_first();
+    let mut sub = format!("on {here}");
+    let w = ux::wants_phrase(p.wants.as_deref());
+    if !w.is_empty() {
+        sub.push_str(" · ");
+        sub.push_str(&w);
+    }
+    let (label, end) = card_end(p.wants.as_deref(), now);
+    Notice::info(&format!("ask-{}", p.id), ux::title(&p.peer, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
+}
+
+/// The notification for a signed request: the same card words.
+pub fn signed_notice(q: &AccessRequest, now: u64) -> Notice {
+    let verb = ux::Verb::of(&q.verb).unwrap_or(ux::Verb::Shell { as_root: false });
+    let on = if q.answer_here { HERE.to_lowercase_first() } else { q.target.clone() };
+    let mut sub = format!("on {on}");
+    let w = ux::wants_phrase(q.wants.as_deref());
+    if !w.is_empty() {
+        sub.push_str(" · ");
+        sub.push_str(&w);
+    }
+    let (label, end) = card_end(q.wants.as_deref(), now);
+    Notice::info(&format!("req-{}", q.id), ux::title(&q.asker, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
+}
+
+/// The card's first length and its end at `now`.
+fn card_end(wants: Option<&str>, now: u64) -> (String, String) {
+    let lens = tunlion_desktop_common::length::lengths(wants);
+    let pick = tunlion_desktop_common::length::default_pick(wants).min(lens.len().saturating_sub(1));
+    let label = lens.get(pick).map(|(_, l)| l.clone()).unwrap_or_else(|| "1 hour".into());
+    let end = tunlion_desktop_common::length::lengths(wants).get(pick).and_then(|(v, _)| ux::pick_end(v, now)).map(|t| ux::end_word(t, now)).unwrap_or_default();
+    (label, end)
 }
 
 /// One notification for a burst. No buttons: each ask is answered on its own.
@@ -277,23 +327,23 @@ mod tests {
     fn each_ask_is_announced_once() {
         let mut t = Tracker::default();
         let r = report(vec![ask(1, "studio", "shell", Some("1h"))]);
-        let u = t.observe(Some(&r));
+        let u = t.observe(Some(&r), 1000);
         assert_eq!(u.show.as_ref().unwrap().key, "ask-1");
-        assert_eq!(t.observe(Some(&r)), Update::default());
+        assert_eq!(t.observe(Some(&r), 1000), Update::default());
         // A poll the CLI did not answer is not "no asks": nothing is withdrawn
         // and nothing is announced again after it.
-        assert_eq!(t.observe(None), Update::default());
-        assert_eq!(t.observe(Some(&r)), Update::default());
+        assert_eq!(t.observe(None, 1000), Update::default());
+        assert_eq!(t.observe(Some(&r), 1000), Update::default());
         // A second ask later gets its own notification.
         let r2 = report(vec![ask(1, "studio", "shell", Some("1h")), ask(2, "jade", "mount", None)]);
-        assert_eq!(t.observe(Some(&r2)).show.unwrap().key, "ask-2");
+        assert_eq!(t.observe(Some(&r2), 1000).show.unwrap().key, "ask-2");
     }
 
     #[test]
     fn a_burst_is_one_notification_without_buttons() {
         let mut t = Tracker::default();
         let r = report(vec![ask(1, "studio", "shell", None), ask(2, "jade", "mount", None), ask(3, "web", "shell", Some("2h"))]);
-        let n = t.observe(Some(&r)).show.unwrap();
+        let n = t.observe(Some(&r), 1000).show.unwrap();
         assert_eq!(n.title, "3 devices ask for access");
         assert_eq!(n.body, "studio, jade and web");
         assert_eq!(n.accept, None);
@@ -308,26 +358,69 @@ mod tests {
     #[test]
     fn answered_elsewhere_withdraws_the_notification() {
         let mut t = Tracker::default();
-        t.observe(Some(&report(vec![ask(1, "studio", "shell", None)])));
-        let u = t.observe(Some(&report(vec![])));
+        t.observe(Some(&report(vec![ask(1, "studio", "shell", None)])), 1000);
+        let u = t.observe(Some(&report(vec![])), 1000);
         assert_eq!(u.withdraw, vec!["ask-1".to_string()]);
         assert!(t.keys().is_empty());
     }
 
+    /// The notification carries the card's title as its title, and its sub
+    /// line without "asked {ago}" then the until line, as its body; no
+    /// buttons, and no "no end" on offer (spec 4.6, R5).
     #[test]
-    fn the_labels_say_who_what_and_how_long() {
-        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("1h"))));
-        assert_eq!(n.title, "studio asks for shell");
-        assert_eq!(n.body, format!("For 1 hour on {HERE}"));
-        assert_eq!(n.accept.as_deref(), Some("Accept"));
-        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("never"))));
-        assert_eq!(n.body, format!("With no end on {HERE}"));
-        assert_eq!(n.accept.as_deref(), Some("Accept for 1 hour"));
-        let n = one(&Pending::from(&ask(1, "studio", "mount", None)));
-        assert_eq!(n.body, format!("On {HERE}"));
-        assert_eq!(n.accept.as_deref(), Some("Accept for 1 hour"));
-        let n = one(&Pending::from(&ask(1, "studio", "mount", Some("3d"))));
-        assert_eq!((n.body.as_str(), n.accept.as_deref()), (format!("For 3 days on {HERE}").as_str(), Some("Accept")));
+    fn the_labels_are_the_cards_words() {
+        let now = 1_800_000_000;
+        let here = HERE.to_lowercase_first();
+        let until = |w: &str| {
+            let lens = tunlion_desktop_common::length::lengths(Some(w));
+            let p = tunlion_desktop_common::length::default_pick(Some(w));
+            let end = ux::pick_end(&lens[p].0, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
+            ux::until_line(&lens[p].1, &end)
+        };
+        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("1h"))), now);
+        assert_eq!(n.title, "studio asks to open a shell");
+        assert_eq!(n.body, format!("on {here} · wants 1 hour\n{}", until("1h")));
+        assert_eq!(n.accept, None, "no actions on the notification");
+        assert!(!n.decline);
+        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("never"))), now);
+        assert_eq!(n.body, format!("on {here} · wants no end\n{}", until("never")));
+        let n = one(&Pending::from(&ask(1, "studio", "mount", None)), now);
+        assert_eq!(n.body, format!("on {here}\n{}", until("1h")));
+        let n = one(&Pending::from(&ask(1, "studio", "mount", Some("3d"))), now);
+        assert_eq!(n.body, format!("on {here} · wants 3 days\n{}", until("3d")));
+    }
+
+    /// A signed request this device may answer is announced once, with the
+    /// same card words, and taken down when it is answered or withdrawn.
+    #[test]
+    fn a_signed_card_is_announced_once_and_withdrawn_when_it_closes() {
+        let mut t = Tracker::default();
+        let card = |state: &str| AccessRequest {
+            accept: Some("1h".into()),
+            answer_here: false,
+            asker: "dvps".into(),
+            expires: 9000,
+            id: "e91c0f53a2b4".into(),
+            made: 900,
+            mine: false,
+            note: None,
+            owner_here: true,
+            route: tunlion_desktop_common::api_types::RouteTo { device: Some("me".into()), to: "primary".into() },
+            state: state.into(),
+            target: "pop-os".into(),
+            until: None,
+            verb: "folders".into(),
+            wants: Some("1h".into()),
+        };
+        let mut r = report(vec![]);
+        r.access_requests = vec![card("open")];
+        let n = t.observe(Some(&r), 1000).show.unwrap();
+        assert_eq!(n.key, "req-e91c0f53a2b4");
+        assert_eq!(n.title, "dvps asks to open folders");
+        assert!(n.body.starts_with("on pop-os · wants 1 hour\nFor 1 hour, until "));
+        assert!(t.observe(Some(&r), 1000).show.is_none(), "announced once");
+        r.access_requests = vec![card("accepted")];
+        assert_eq!(t.observe(Some(&r), 1000).withdraw, ["req-e91c0f53a2b4"]);
     }
 
     #[test]
@@ -374,12 +467,13 @@ mod tests {
     fn a_refiled_ask_is_announced_again_and_a_press_on_the_old_one_says_changed() {
         let mut t = Tracker::default();
         let first = ask(7, "studio", "shell", Some("1h"));
-        assert!(t.observe(Some(&report(vec![first]))).show.is_some());
+        assert!(t.observe(Some(&report(vec![first])), 1000).show.is_some());
         let shown = t.take("ask-7");
         // The same id, re-filed for no end.
         let again = ask(7, "studio", "shell", Some("never"));
-        let u = t.observe(Some(&report(vec![again.clone()])));
-        assert_eq!(u.show.as_ref().map(|n| n.body.clone()), Some(format!("With no end on {HERE}")));
+        let u = t.observe(Some(&report(vec![again.clone()])), 1000);
+        let body = u.show.as_ref().map(|n| n.body.clone()).unwrap_or_default();
+        assert!(body.starts_with(&format!("on {} · wants no end\nFor 1 hour, until ", HERE.to_lowercase_first())), "{body}");
         match resolve("ask-7", shown.as_ref(), Act::Accept, Some(&report(vec![again]))) {
             Resolution::Refuse(n) => assert_eq!(n.title, "studio's ask has changed"),
             other => panic!("{other:?}"),
@@ -387,18 +481,15 @@ mod tests {
     }
 
     #[test]
-    fn a_long_or_odd_window_has_decline_but_no_accept_button() {
+    fn a_long_or_odd_window_has_no_buttons_and_no_raw_length() {
         for w in ["31535999s", "31d", "1y"] {
             let a = ask(9, "studio", "shell", Some(w));
-            let n = one(&Pending::from(&a));
+            let n = one(&Pending::from(&a), 1000);
             assert_eq!(n.accept, None, "{w}");
-            assert!(n.decline);
+            assert!(!n.decline);
             assert!(!n.body.contains(w), "raw window in {:?}", n.body);
-            let s = Shown { key: "ask-9".into(), asks: vec![Pending::from(&a)] };
-            assert!(matches!(resolve("ask-9", Some(&s), Act::Accept, Some(&report(vec![a.clone()]))), Resolution::Refuse(_)));
-            assert!(matches!(resolve("ask-9", Some(&s), Act::Decline, Some(&report(vec![a]))), Resolution::Answer(Cmd::Decline(9), _)));
         }
-        assert_eq!(one(&Pending::from(&ask(9, "p", "shell", Some("31535999s")))).body, format!("For about 365 days on {HERE}"));
+        assert!(one(&Pending::from(&ask(9, "p", "shell", Some("31535999s"))), 1000).body.contains("For 1 hour, until "), "the card's first length");
     }
 
     #[test]
