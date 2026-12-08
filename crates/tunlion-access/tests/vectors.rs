@@ -67,6 +67,7 @@ fn world() -> World {
             .collect(),
         interfaces,
         overlays: vec!["100.64.0.0/10".parse().unwrap(), "fd7a:115c:a1e0::/48".parse().unwrap()],
+        seen: Default::default(),
         window: 24,
     }
 }

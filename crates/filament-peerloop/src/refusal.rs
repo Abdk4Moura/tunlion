@@ -538,6 +538,7 @@ pub fn code_from_reason(reason: &str) -> Option<Code> {
     if r.starts_with(MEMBERSHIP_ENDED_REASON)
         || r == crate::authkey_access::KEY_MEMBERSHIP_ENDED
         || r == crate::authkey_access::KEY_USED_UP
+        || r == crate::authkey_access::KEY_LEFT
     {
         return Some(Code::MembershipEnded);
     }
@@ -754,6 +755,8 @@ mod owner_grant_ended_tests {
         // up hears the same cause on every live stream.
         assert_eq!(code_from_reason(crate::authkey_access::KEY_MEMBERSHIP_ENDED), Some(Code::MembershipEnded));
         assert_eq!(code_from_reason(crate::authkey_access::KEY_USED_UP), Some(Code::MembershipEnded));
+        // A recorded departure is the same membership end, and says so.
+        assert_eq!(code_from_reason(crate::authkey_access::KEY_LEFT), Some(Code::MembershipEnded));
         // No authenticated key yet is a "not granted" a later proof can lift,
         // so the open may wait for that proof.
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);

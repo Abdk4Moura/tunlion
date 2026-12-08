@@ -1062,7 +1062,7 @@ pub fn due_ephemeral_departures(
                     .unwrap_or(0)
                     .max(watch_start)
                     .max(first.max(0) as u64);
-                if now.saturating_sub(heard) >= EPHEMERAL_UNHEARD_SECS {
+                if now.saturating_sub(heard) >= crate::test_hooks::ephemeral_unheard_secs() {
                     due.push(dk);
                 }
             }
@@ -1077,6 +1077,9 @@ pub const KEY_USED_UP: &str = "this key was used up";
 /// Why a key-joined device's membership ended: it left, its key expired or
 /// was revoked, or its admission lapsed.
 pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its auth key ended";
+/// Why a key-joined device's membership ended: a member recorded its departure
+/// (it left, or it went unheard long enough for a member to record the leave).
+pub const KEY_LEFT: &str = "this device left the mesh";
 
 /// A device that is a member of this mesh through an auth key right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1200,9 +1203,21 @@ pub fn lapsed_key_joined_devices(
                     .is_some_and(|r| r.iter().any(|(d, _, ok)| *d == did && !ok)),
                 _ => false,
             });
+            // Say WHY it ended: a departure record is a different event from a
+            // membership that lapsed for another reason, and the departing
+            // device is told which.
+            let departed = store.of_kind(Kind::Left).any(|(_, s)| {
+                matches!(&s.object, Object::Left { device, .. } if device == dk)
+            });
             out.push((
                 *dk,
-                if surplus { KEY_USED_UP } else { KEY_MEMBERSHIP_ENDED },
+                if surplus {
+                    KEY_USED_UP
+                } else if departed {
+                    KEY_LEFT
+                } else {
+                    KEY_MEMBERSHIP_ENDED
+                },
             ));
         }
         out
@@ -1711,7 +1726,9 @@ mod tests {
         pa.insert_signed(&sign_ed(&a_kp, Object::Left { device: j1, at: 1200 })).unwrap();
         assert!(!should_record_departure(pa.store(), &a, pa.local_state(), &j1, 1201));
         let lapsed = lapsed_key_joined_devices(pa.store(), Some(&a), pa.local_state(), &[j1], 1201);
-        assert_eq!(lapsed, vec![(j1, "this device's membership through its auth key ended")]);
+        // The record names a departure, so the device is told it left rather
+        // than the generic membership line (fix 3).
+        assert_eq!(lapsed, vec![(j1, KEY_LEFT)]);
     }
 
     #[test]
@@ -1722,6 +1739,69 @@ mod tests {
         assert!(verify_depart_msg(&forged).is_none());
         let good = build_depart_msg(&j, 1200, |m| j_kp.sign(m).as_ref().to_vec());
         assert_eq!(verify_depart_msg(&good), Some((j, 1200)));
+    }
+
+    /// A departure that arrives by gossip is judged against a live,
+    /// authenticated link this device holds now, not only against the last
+    /// periodic `seen` snapshot. The same record counts when that link is
+    /// gone: the control.
+    #[test]
+    fn a_gossiped_departure_is_judged_against_a_live_authenticated_link() {
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, adm) = gen_ed25519();
+        let (_, j) = gen_ed25519();
+        let mesh = Mesh::new(&[adm, rec]);
+        let (tok, key_rec) = mesh.key(Some(1), 10_000, true);
+        let join = |dir: &std::path::Path| {
+            let mut ps = mesh.store(dir);
+            ps.insert_signed(&key_rec).unwrap();
+            ps.insert_signed(&sign_ed(
+                &rec_kp,
+                Object::Redeem {
+                    key_id: tok.key_id,
+                    device: j,
+                    nonce: 1,
+                    at: 1000,
+                    proof: tok.sign_redemption(&j, 1, 1000).unwrap(),
+                },
+            ))
+            .unwrap();
+            ps
+        };
+        let member = |ps: &PersistentAccessStore| {
+            with_engine(ps.store(), Some(&adm), ps.local_state(), 1210, |e, _| {
+                e.key_join(&device_id(&j)).is_some_and(|(until, _)| until > 1210)
+            })
+        };
+        let departure = |ps: &PersistentAccessStore| crate::access_store::GossipMsg::Objects {
+            root: *ps.store().root(),
+            objects: vec![sign_ed(&rec_kp, Object::Left { device: j, at: 1200 }).encode()],
+        };
+
+        // The judge has a live link to the member and records it while the
+        // gossip is applied: the record is contradicted and does not count.
+        let live_dir = TempDir::new("left-live");
+        let mut live_ps = join(&live_dir.0);
+        let live: BTreeMap<[u8; 32], u64> = [(j, 1205u64)].into_iter().collect();
+        live_ps
+            .apply_gossip_with_live_seen(Some(&adm), &rec, departure(&live_ps), &live, 1210)
+            .unwrap();
+        assert!(member(&live_ps), "a live link after the record must keep the membership");
+
+        // A judge that has not heard the member since the record counts the
+        // same departure.
+        let dead_dir = TempDir::new("left-dead");
+        let mut dead_ps = join(&dead_dir.0);
+        dead_ps
+            .apply_gossip_with_live_seen(
+                Some(&adm),
+                &rec,
+                departure(&dead_ps),
+                &BTreeMap::new(),
+                1210,
+            )
+            .unwrap();
+        assert!(!member(&dead_ps), "a record after the last hearing must end the membership");
     }
 
     #[test]

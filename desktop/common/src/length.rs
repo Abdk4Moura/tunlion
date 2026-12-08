@@ -54,45 +54,10 @@ pub fn window_words(w: &str) -> String {
     format!("about {}", unit(((s + size / 2) / size).max(1), word))
 }
 
-/// The longest asked length the select offers as "(asked)": a year, the
-/// CLI's own limit for an ask.
-const MAX_ASKED_SECS: u64 = 365 * 86400;
-
-/// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.
-pub fn dur_words(w: &str) -> String {
-    if !valid_duration(w) {
-        return w.to_string();
-    }
-    let (n, unit) = w.split_at(w.len() - 1);
-    let word = match unit {
-        "m" => "minute",
-        "h" => "hour",
-        "d" => "day",
-        _ => "week",
-    };
-    format!("{n} {word}{}", if n == "1" { "" } else { "s" })
-}
-
-const USUAL: [(&str, &str); 4] = [("1h", "1 hour"), ("today", "Today"), ("7d", "7 days"), ("30d", "30 days")];
-
-/// (value, label) pairs for the length select.
-/// Every length the popover offers, and so the only lengths the tray grants
-/// for it: (value, label) pairs. Never "no end".
-pub fn lengths(wants: Option<&str>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = USUAL.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
-    let first = match accept_window(wants) {
-        Some(w) => Some((w.clone(), dur_words(&w))),
-        // No one-click length: offer what was asked, when it is a length
-        // the CLI takes (never seconds, never past a year).
-        None => wants
-            .filter(|w| valid_duration(w) && window_secs(w).is_some_and(|s| s <= MAX_ASKED_SECS))
-            .map(|w| (w.to_string(), format!("{} (asked)", dur_words(w)))),
-    };
-    if let Some(f) = first.filter(|(v, _)| !out.iter().any(|(u, _)| u == v)) {
-        out.insert(0, f);
-    }
-    out
-}
+/// The lengths a card offers, and their words: the CLI's
+/// `api_types::card_lengths` and `api_types::dur_words`, so the CLI card,
+/// the window and the popover offer the same lengths.
+pub use crate::api_types::{card_lengths as lengths, dur_words};
 
 /// The index of the default pick in `lengths(wants)`: the rule's length,
 /// else 1 hour.

@@ -288,7 +288,10 @@ impl RecvLoop<'_> {
                         return Ok(StoreDone::GossipOutbound { messages: Vec::new() });
                     }
                 }
-                let (step, audit, _) = ps.apply_gossip_verified(self_key.as_ref(), &peer_key, msg, now)?;
+                let live: std::collections::BTreeMap<[u8; 32], u64> =
+                    connected.iter().map(|(_, key)| (*key, now)).collect();
+                let (step, audit, _) =
+                    ps.apply_gossip_with_live_seen(self_key.as_ref(), &peer_key, msg, &live, now)?;
                 if ps.last_truncated_bytes() > 0 {
                     log.say(&format!(
                         "access store: trimmed {} trailing bytes in {}",

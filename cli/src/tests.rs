@@ -2477,6 +2477,11 @@ fn printed_hints_parse_as_typed() {
     // Usage screens, not hints: they show a command's shape before anything
     // is named, so a device placeholder there is the point. Each one listed.
     const USAGE_SCREENS: [(&str, &str); 2] = [("src/mount.rs", "<peer>"), ("src/mount.rs", "<name>")];
+    // A footer under a list cannot know the row's name. C4 allows exactly one
+    // placeholder there ("a footer under a list of many rows"); the command
+    // still parses below with the placeholder replaced by a sample value.
+    const FOOTER_PLACEHOLDERS: [(&str, &str); 1] =
+        [("src/grant_cmd.rs", "<name from the first column>")];
 
     let mut bad = Vec::new();
     let mut checked = 0usize;
@@ -2494,6 +2499,7 @@ fn printed_hints_parse_as_typed() {
                 let fill: Vec<String> = must_fill_in(hint)
                     .into_iter()
                     .filter(|p| !USAGE_SCREENS.contains(&(rel.as_str(), p.as_str())))
+                    .filter(|p| !FOOTER_PLACEHOLDERS.contains(&(rel.as_str(), p.as_str())))
                     .collect();
                 if !fill.is_empty() && !test_only {
                     bad.push(format!(

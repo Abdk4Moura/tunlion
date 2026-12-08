@@ -140,6 +140,12 @@ pub struct LocalState {
     pub root: Option<String>,
     /// Last UTC seconds this device heard from an owner-enrolled mesh member.
     pub last_heard: u64,
+    /// When this device last heard from each peer, by device ID. A departure
+    /// record only ends a member this device has not heard since (see
+    /// `Engine::key_join`); cross-member liveness needs a gossiped object and
+    /// is not represented here.
+    #[serde(default)]
+    pub seen: BTreeMap<String, u64>,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
     /// "Only accept decisions made on this device".
@@ -340,6 +346,11 @@ pub fn bridge_store(
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
+        seen: local_state
+            .seen
+            .iter()
+            .map(|(id, at)| (id.clone(), (*at).min(i64::MAX as u64) as i64))
+            .collect(),
         device_groups,
         listening,
         interfaces,
@@ -934,6 +945,65 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
         .collect()
 }
 
+/// One held signed request and its state, with every routing and card input
+/// the engine knows: the bridge half of the one request model
+/// (docs/requests-contract.md). The CLI only reads these and adds names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestRow {
+    /// The request's hash: its id everywhere.
+    pub hash: Hash,
+    pub asker: DeviceKey,
+    pub target: DeviceKey,
+    pub note: Option<String>,
+    /// The request as the engine reads it (signed values only).
+    pub held: tunlion_access::requests::HeldRequest,
+    /// `tunlion_access::requests::state` over every held request and answer.
+    pub state: tunlion_access::requests::RequestState,
+    /// `requests::expires_at` (the ask's shortest TTL from the signed `at`).
+    pub expires_at: u64,
+    /// The asker's relation to the target's owner.
+    pub asker_kind: tunlion_access::requests::AskerKind,
+    /// The target's owner's primary device ([`owner_primary`]) when the target
+    /// is one of this mesh's owner-enrolled devices; `None` otherwise.
+    pub owner_primary: Option<DeviceKey>,
+    /// `requests::route` with nothing at hand (the one touch, if any, already
+    /// happened on the asker's device), from `owner_primary`,
+    /// `requests::target_ui` and `requests::lockdown`.
+    pub route: tunlion_access::requests::Route,
+    /// The device that has the card (`route`'s device); `None` when refused.
+    pub holder: Option<DeviceKey>,
+    /// The holder belongs to the asker's own owner (the same mesh).
+    pub holder_is_mine: bool,
+    /// The target is this device: it answers with its device key.
+    pub target_is_here: bool,
+    /// A live owner-device key of the target's owner is held on this device.
+    pub owner_key_here: bool,
+    /// This device signed the request: the asker's side.
+    pub mine: bool,
+    /// The asker already holds this verb on the target until then
+    /// (`Engine::grant_until`), when it does.
+    pub holds_until: Option<u64>,
+    /// The device a counted answer came from (the target, or the device that
+    /// holds the owner key that signed it); `None` when unanswered, when it
+    /// was this device, or for a passkey.
+    pub answered_on: Option<DeviceKey>,
+}
+
+/// Every held `Request` with its state at `clock_now`, oldest first. M2 fills
+/// it in: an answer signer is resolved with `requests::answer_from`, and an
+/// `Answer` makes a grant only while its request's state is `Accepted` by
+/// that answer. No local arrival time is kept or read.
+pub fn request_rows(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Vec<RequestRow> {
+    todo!("M2: docs/requests-contract.md, the bridge")
+}
+
+/// This mesh's owner's primary device: the device that holds the live
+/// owner-device key (its declaration's `held_on`). `None` when there is
+/// none, or more than one.
+pub fn owner_primary(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Option<DeviceKey> {
+    todo!("M2: the primary-device lookup")
+}
+
 /// One thing a device added: an object signed by an owner credential held on
 /// it, or an item of a batch such a credential signed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1485,6 +1555,18 @@ impl GossipMsg {
             | GossipMsg::Want { root, .. }
             | GossipMsg::Objects { root, .. } => *root,
         }
+    }
+
+    /// Whether this message carries a departure record: the object a judge
+    /// must weigh against what it has heard, not against what it last
+    /// persisted.
+    pub fn carries_left(&self) -> bool {
+        let GossipMsg::Objects { objects, .. } = self else {
+            return false;
+        };
+        objects
+            .iter()
+            .any(|raw| Signed::decode(raw).is_ok_and(|s| matches!(s.object, Object::Left { .. })))
     }
 
     pub fn to_json(&self) -> Value {
@@ -2827,6 +2909,28 @@ impl PersistentAccessStore {
         write_local_state(&self.local_path, &self.local_state)
     }
 
+    /// Record what this device has heard from each peer. This is the evidence a
+    /// departure record is judged against (DEPARTURE): it comes from authenticated
+    /// traffic of any kind (a link from that device key, gossip or exec), never
+    /// from the peer's own claim, and only advances.
+    pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>) -> Result<()> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        let mut dirty = false;
+        for (dk, at) in seen {
+            let id = device_id(dk);
+            if self.local_state.seen.get(&id).is_none_or(|t| *at > *t) {
+                self.local_state.seen.insert(id, *at);
+                dirty = true;
+            }
+        }
+        if !dirty {
+            return Ok(());
+        }
+        self.revision = self.revision.saturating_add(1);
+        write_local_state(&self.local_path, &self.local_state)
+    }
+
     pub fn update_local_settings(&mut self, f: impl FnOnce(&mut LocalState)) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
@@ -3113,6 +3217,11 @@ impl PersistentAccessStore {
                 local_dirty = true;
             }
             if let Some(pk) = peer_key {
+                let id = device_id(pk);
+                if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
+                    self.local_state.seen.insert(id, now);
+                    local_dirty = true;
+                }
                 let (res, audit_dirty) =
                     self.audit_and_update_local_unlocked(pk, step.peer_reported_head, now);
                 audit = Some(res);
@@ -3139,6 +3248,25 @@ impl PersistentAccessStore {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
         self.apply_gossip_unlocked(self_key, peer_key, scope, msg, now)
+    }
+
+    /// Apply one gossip message with this device's live, authenticated links
+    /// recorded as heard now. A departure record carried in the message is
+    /// judged on that evidence; without this it can arrive faster than the
+    /// periodic `seen` snapshot and end a membership this device can still
+    /// reach.
+    pub fn apply_gossip_with_live_seen(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        peer_key: &DeviceKey,
+        msg: GossipMsg,
+        live: &BTreeMap<[u8; 32], u64>,
+        now: u64,
+    ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
+        if msg.carries_left() && msg.root() == *self.store().root() {
+            self.record_seen(live)?;
+        }
+        self.apply_gossip_verified(self_key, peer_key, msg, now)
     }
 
     /// Apply one incoming gossip message, automatically determining the peer's
@@ -3168,6 +3296,11 @@ impl PersistentAccessStore {
             let mut local_dirty = false;
             if now > self.local_state.last_heard {
                 self.local_state.last_heard = now;
+                local_dirty = true;
+            }
+            let id = device_id(peer_key);
+            if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
+                self.local_state.seen.insert(id, now);
                 local_dirty = true;
             }
             let (res, audit_dirty) =

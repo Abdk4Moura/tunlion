@@ -1,0 +1,233 @@
+//! The life of one signed request, engine side: the rows that define
+//! `requests::state` (REQ-WITHDRAW, REQ-ONCE, REQ-STALE, REQ-EXPIRY,
+//! REQ-CARD, REQ-OWNER). The state comes from the set of signed objects
+//! held, never from the order they arrived in, so every row gives the same
+//! answer whatever order its objects are listed in; docs/requests-contract.md
+//! section 2 has the rules.
+//!
+//! The rows marked ignored are M2's: it is done when they pass with the
+//! `#[ignore]` removed. The rest test what this contract already fills in.
+
+use tunlion_access::requests::*;
+use tunlion_access::Verb;
+
+const T: i64 = 1_800_000_000;
+const H: i64 = 3600;
+const D: i64 = 86400;
+
+fn req(id: &str, verb: Verb, at: i64) -> HeldRequest {
+    HeldRequest { id: id.into(), asker: "asker".into(), target: "target".into(), verb, at, until: Some(at + H) }
+}
+
+fn scope(verb: Verb, until: Option<i64>) -> Scope {
+    Scope { from: "asker".into(), target: "target".into(), verb, until }
+}
+
+fn accept(id: &str, request: &str, from: AnswerFrom, until: i64) -> HeldAnswer {
+    HeldAnswer { id: id.into(), request: request.into(), from, scope: Some(scope(Verb::Files, Some(until))) }
+}
+
+fn decline(id: &str, request: &str, from: AnswerFrom) -> HeldAnswer {
+    HeldAnswer { id: id.into(), request: request.into(), from, scope: None }
+}
+
+fn accepted(a: &str, until: i64) -> RequestState {
+    RequestState::Accepted { answer: a.into(), until }
+}
+
+/// `state` with the objects in the given order and reversed: the order of
+/// arrival never matters.
+fn both_orders(r: &HeldRequest, rs: &[HeldRequest], answers: &[HeldAnswer], now: i64) -> RequestState {
+    let a = state(r, rs, answers, now);
+    let mut rev = answers.to_vec();
+    rev.reverse();
+    let mut rrev = rs.to_vec();
+    rrev.reverse();
+    assert_eq!(state(r, &rrev, &rev, now), a, "the order of arrival changed the state");
+    a
+}
+
+// --- filled in by this contract ----------------------------------------------
+
+#[test]
+fn a_request_lives_24_hours_and_an_ask_with_a_shell_1_hour() {
+    assert_eq!(ttl(Verb::Files), 24 * H);
+    assert_eq!(ttl(Verb::Folders), 24 * H);
+    assert_eq!(ttl(Verb::Shell), H);
+    let f = req("f", Verb::Files, T);
+    assert_eq!(expires_at(&f, &[f.clone()]), T + 24 * H);
+    // One ask for files and a shell (two requests, one signed `at`) lives
+    // 1 hour, as the model's req_ttl says; another ask does not shorten it.
+    let s = req("s", Verb::Shell, T);
+    assert_eq!(expires_at(&f, &[f.clone(), s]), T + H);
+    let later = req("s2", Verb::Shell, T + 5);
+    assert_eq!(expires_at(&f, &[f.clone(), later]), T + 24 * H);
+    assert_eq!(f.asked(), Some(H));
+}
+
+#[test]
+fn the_card_bound_allows_the_longest_length_and_clock_skew() {
+    let f = req("f", Verb::Files, T);
+    assert_eq!(SKEW, 15 * 60);
+    assert_eq!(card_max_end(&f, &[f.clone()]), T + 24 * H + 30 * D + SKEW);
+    let mut long = req("l", Verb::Files, T);
+    long.until = Some(T + 45 * D);
+    assert_eq!(card_max_end(&long, &[long.clone()]), T + 24 * H + 45 * D + SKEW);
+    long.until = Some(T + 366 * D);
+    assert_eq!(card_max_end(&long, &[long.clone()]), T + 24 * H + 30 * D + SKEW);
+    let s = req("s", Verb::Shell, T);
+    assert_eq!(card_max_end(&s, &[s.clone()]), T + H + 30 * D + SKEW);
+}
+
+#[test]
+fn the_wire_words_are_the_ux_specs() {
+    assert_eq!(Route::OneTouch("a".into()).word(), "one_touch");
+    assert_eq!(Route::TargetPerson("a".into()).word(), "target_person");
+    assert_eq!(Route::Primary("a".into()).word(), "primary");
+    assert_eq!(Route::Primary("a".into()).device(), Some("a"));
+    assert_eq!(Route::Refused(Refusal::Lockdown).word(), "refused_lockdown");
+    assert_eq!(Route::Refused(Refusal::Lockdown).device(), None);
+    let words: Vec<&str> = [
+        RequestState::Pending,
+        accepted("a", T),
+        RequestState::Declined { answer: "a".into() },
+        RequestState::Withdrawn,
+        RequestState::Expired,
+        RequestState::Superseded { by: "b".into() },
+    ]
+    .iter()
+    .map(RequestState::word)
+    .collect();
+    assert_eq!(words, ["pending", "accepted", "declined", "withdrawn", "expired", "superseded"]);
+    let kinds: Vec<&str> = [AskerKind::YourDevice, AskerKind::Person, AskerKind::Guest].iter().map(|k| k.word()).collect();
+    assert_eq!(kinds, ["your_device", "person", "guest"]);
+}
+
+#[test]
+fn lockdown_is_off_and_liveness_unknown_until_their_sources_land() {
+    assert!(!lockdown(&tunlion_access::Local::default()));
+    assert_eq!(target_ui("any"), TargetUi::Unknown);
+}
+
+// --- M2 ------------------------------------------------------------------------
+
+#[test]
+#[ignore = "enabled by M2"]
+fn pending_until_answered_and_expired_after_its_ttl() {
+    let r = req("r1", Verb::Files, T);
+    let rs = [r.clone()];
+    assert_eq!(state(&r, &rs, &[], T + 10), RequestState::Pending);
+    assert_eq!(state(&r, &rs, &[], T + 24 * H - 1), RequestState::Pending);
+    assert_eq!(state(&r, &rs, &[], T + 24 * H), RequestState::Expired);
+}
+
+/// A store loaded long after the answers (a new device, a bulk sync, a
+/// restart) keeps every answered request accepted. Time only closes a
+/// request nobody answered.
+#[test]
+#[ignore = "enabled by M2"]
+fn an_old_store_keeps_every_grant() {
+    let now = T + 200 * D;
+    for (i, verb) in [Verb::Files, Verb::Folders, Verb::Shell].into_iter().enumerate() {
+        let at = T + i as i64 * 50 * D;
+        let mut r = req(&format!("r{i}"), verb, at);
+        r.until = Some(at + 30 * D);
+        let a = HeldAnswer {
+            id: format!("a{i}"),
+            request: r.id.clone(),
+            from: AnswerFrom::Target,
+            scope: Some(scope(verb, Some(at + 30 * D))),
+        };
+        assert_eq!(state(&r, &[r.clone()], &[a.clone()], now), accepted(&a.id, at + 30 * D), "{verb:?}");
+    }
+}
+
+#[test]
+#[ignore = "enabled by M2"]
+fn only_the_target_and_its_owner_answer() {
+    let r = req("r1", Verb::Files, T);
+    let rs = [r.clone()];
+    for (from, want) in [
+        (AnswerFrom::Target, accepted("a1", T + H)),
+        (AnswerFrom::TargetOwner, accepted("a1", T + H)),
+        (AnswerFrom::Asker, RequestState::Pending),
+        (AnswerFrom::Other, RequestState::Pending),
+    ] {
+        assert_eq!(state(&r, &rs, &[accept("a1", "r1", from, T + H)], T + 120), want, "{from:?}");
+    }
+    assert_eq!(state(&r, &rs, &[decline("d1", "r1", AnswerFrom::Other)], T + 120), RequestState::Pending);
+    assert_eq!(state(&r, &rs, &[accept("a1", "r9", AnswerFrom::Target, T + H)], T + 120), RequestState::Pending);
+}
+
+#[test]
+#[ignore = "enabled by M2"]
+fn a_withdraw_beats_every_answer_on_every_side() {
+    let r = req("r1", Verb::Files, T);
+    let rs = [r.clone()];
+    let withdraw = decline("w1", "r1", AnswerFrom::Asker);
+    let a = accept("a1", "r1", AnswerFrom::Target, T + H);
+    let d = decline("d1", "r1", AnswerFrom::TargetOwner);
+    assert_eq!(both_orders(&r, &rs, &[a.clone(), withdraw.clone()], T + 60), RequestState::Withdrawn);
+    assert_eq!(both_orders(&r, &rs, &[d, withdraw.clone()], T + 60), RequestState::Withdrawn);
+    // Long after: still withdrawn, never accepted.
+    assert_eq!(both_orders(&r, &rs, &[a, withdraw], T + 100 * D), RequestState::Withdrawn);
+}
+
+#[test]
+#[ignore = "enabled by M2"]
+fn a_decline_beats_an_accept_and_the_earliest_end_wins() {
+    let r = req("r1", Verb::Files, T);
+    let rs = [r.clone()];
+    let a1 = accept("a1", "r1", AnswerFrom::Target, T + 7 * D);
+    let a2 = accept("a2", "r1", AnswerFrom::TargetOwner, T + H);
+    let d1 = decline("d1", "r1", AnswerFrom::Target);
+    assert_eq!(both_orders(&r, &rs, &[a1.clone(), a2.clone()], T + 60), accepted("a2", T + H));
+    assert_eq!(both_orders(&r, &rs, &[a1, d1.clone(), a2], T + 60), RequestState::Declined { answer: "d1".into() });
+    let d0 = decline("d0", "r1", AnswerFrom::TargetOwner);
+    assert_eq!(both_orders(&r, &rs, &[d1, d0], T + 60), RequestState::Declined { answer: "d0".into() });
+}
+
+#[test]
+#[ignore = "enabled by M2"]
+fn a_newer_request_supersedes_only_an_unanswered_one() {
+    let r1 = req("r1", Verb::Files, T);
+    let r2 = req("r2", Verb::Files, T + 100);
+    let rs = [r1.clone(), r2.clone()];
+    assert_eq!(both_orders(&r1, &rs, &[], T + 300), RequestState::Superseded { by: "r2".into() });
+    assert_eq!(both_orders(&r2, &rs, &[], T + 300), RequestState::Pending);
+    // An answered request keeps its grant when the asker asks again.
+    let a = accept("a1", "r1", AnswerFrom::Target, T + H);
+    assert_eq!(both_orders(&r1, &rs, &[a], T + 300), accepted("a1", T + H));
+    // The same `at`: the greater id is the newer.
+    let r3 = req("r3", Verb::Files, T);
+    assert_eq!(both_orders(&r1, &[r1.clone(), r3], &[], T + 1), RequestState::Superseded { by: "r3".into() });
+    // Another verb is another thing.
+    let shell = req("r4", Verb::Shell, T + 100);
+    assert_eq!(both_orders(&r1, &[r1.clone(), shell], &[], T + 300), RequestState::Pending);
+}
+
+#[test]
+#[ignore = "enabled by M2"]
+fn an_accept_counts_only_as_the_card_with_skew() {
+    let mut r = req("r1", Verb::Files, T);
+    r.until = Some(T + 45 * D);
+    let rs = [r.clone()];
+    let max = T + 24 * H + 45 * D + SKEW;
+    let with = |s: Scope| HeldAnswer { id: "a1".into(), request: "r1".into(), from: AnswerFrom::Target, scope: Some(s) };
+    for good in [max, T - SKEW + 1, T + H] {
+        let s = scope(Verb::Files, Some(good));
+        assert!(scope_fits(&r, &rs, &s), "{s:?}");
+        assert_eq!(state(&r, &rs, &[with(s)], T + 60), accepted("a1", good));
+    }
+    for bad in [
+        scope(Verb::Files, None),
+        scope(Verb::Files, Some(max + 1)),
+        scope(Verb::Files, Some(T - SKEW)),
+        scope(Verb::Shell, Some(T + H)),
+        Scope { from: "someone".into(), ..scope(Verb::Files, Some(T + H)) },
+        Scope { target: "elsewhere".into(), ..scope(Verb::Files, Some(T + H)) },
+    ] {
+        assert!(!scope_fits(&r, &rs, &bad), "{bad:?}");
+        assert_eq!(state(&r, &rs, &[with(bad.clone())], T + 60), RequestState::Pending, "{bad:?}");
+    }
+}
