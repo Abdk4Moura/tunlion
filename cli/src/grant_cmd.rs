@@ -361,9 +361,9 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     })
 }
 
-/// The one line under the grants list. Prose: it names no command to copy, so
-/// a person reading it knows what the first column is for without typing
-/// anything from this screen. A regression test rejects a command here.
+/// The one line under the grants list, with the command that does it: C4's
+/// shape (offer the action, or print a command that works as printed). The
+/// placeholder is the one value a footer cannot know, the row's name.
 pub(crate) const GRANTS_FOOTER: &str =
     "  To revoke one:  tunlion revoke <name from the first column>";
 
@@ -400,7 +400,9 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     if shown.is_empty() {
         ui::say(if rows.is_empty() { "No grants." } else { "No grants that count." });
         if !show_all && !rows.is_empty() {
-            ui::say("  Ended, revoked and cut grants are hidden; -v shows them.");
+            if let Some(line) = hidden_grants_line(rows.len()) {
+                ui::say(&line);
+            }
         }
         return Ok(());
     }
