@@ -142,6 +142,19 @@ pub fn sub(on: &str, kind: Kind, ago: &str, wants: Option<&str>) -> String {
     s
 }
 
+/// The asker's own one-touch card: `on {target} · your device · just now`
+/// (no "asked": the refusal filed it a moment ago), plus wants when the ask
+/// named one.
+pub fn sub_one_touch(on: &str, wants: Option<&str>) -> String {
+    let mut s = format!("on {on} · your device · just now");
+    let w = wants_phrase(wants);
+    if !w.is_empty() {
+        s.push_str(" · ");
+        s.push_str(&w);
+    }
+    s
+}
+
 /// The target in a sentence: `this Mac` when the target is here, else its
 /// name.
 pub fn on(target: &str, target_is_here: bool, here: &str) -> String {
@@ -541,7 +554,8 @@ mod tests {
         assert_eq!(title("ana-laptop", shell), "ana-laptop asks to open a shell");
         assert_eq!(sub("build-server", Kind::YourDevice, "2m ago", None), "on build-server · your device · asked 2m ago");
         assert_eq!(sub("this computer", Kind::Person, "9m ago", Some("3d")), "on this computer · person · asked 9m ago · wants 3 days");
-        assert_eq!(sub("build-server", Kind::YourDevice, "just now", None), "on build-server · your device · just now", "the asker's one-touch card");
+        assert_eq!(sub_one_touch("build-server", None), "on build-server · your device · just now", "the asker's one-touch card");
+        assert_eq!(sub_one_touch("build-server", Some("1h")), "on build-server · your device · just now · wants 1 hour");
         assert_eq!(until_line("1 hour", "15:35"), "For 1 hour, until 15:35");
         assert_eq!(until_line("Today", "midnight"), "For today, until midnight");
         assert_eq!(until_line("3 days (asked)", "Fri 11 Dec 14:35"), "For 3 days, until Fri 11 Dec 14:35");
