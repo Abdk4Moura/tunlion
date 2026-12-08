@@ -375,7 +375,7 @@ pub(crate) fn remedy_for(
 pub(crate) fn lockdown_text(peer: &str) -> String {
     let w = word(peer);
     format!(
-        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\nSending files still works:  tunlion send <file> --to {w}"
+        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\n    Sending files still works:  tunlion send <file> --to {w}"
     )
 }
 
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(cmd, None);
         assert_eq!(
             text,
-            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\nSending files still works:  tunlion send <file> --to desk"
+            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\n    Sending files still works:  tunlion send <file> --to desk"
         );
         assert!(!text.contains("primary"), "{text}");
         assert!(crate::Cli::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
