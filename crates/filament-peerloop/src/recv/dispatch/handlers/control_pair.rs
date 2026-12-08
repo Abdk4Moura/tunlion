@@ -176,6 +176,11 @@ impl RecvLoop<'_> {
                     == mac
             })
         };
+        // Whether this link carried no stored binding before this proof. Such
+        // a link sent NO proactive proof at ChannelReady, so a sender waiting
+        // for our proof has only an answer to go on; `admit_pair_proof` below
+        // sets the binding, so this must be read first.
+        let was_unbound = conn.link(&pid).is_some_and(|l| l.expected_secret.is_none());
         let ok = if let Some((n, secret)) = hit {
             let view = conn.store_view();
             if let Some(l) = conn.link_mut(&pid) {
@@ -256,7 +261,7 @@ impl RecvLoop<'_> {
             // receiver that never bound this link at ChannelReady sent none.
             // Only in that case: two peers that both proved proactively must
             // not answer each other forever.
-            if conn.link(&pid).is_some_and(|l| l.expected_secret.is_none()) {
+            if was_unbound {
                 if let Some(t) = conn.transport_of(&pid) {
                     let mac = proof_for(
                         secret.as_str(),
