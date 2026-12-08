@@ -1,6 +1,6 @@
 //! `tunlion requests --json`: what waits on this device, in one line.
 //!
-//! The same data the daemon's `list-pending` answer gives the dashboard, plus
+//! The asks the daemon's `list-pending` answer gives, plus
 //! the device counts and whose access ends soon, read straight from this
 //! device's stores (requests.json, the device store, the capability store).
 //! No control socket, so it answers on Windows and with no daemon, and it

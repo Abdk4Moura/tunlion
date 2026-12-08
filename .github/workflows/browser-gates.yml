@@ -31,16 +31,12 @@ on:
     paths:
       - "frontend/**"
       - "backend/**"
-      - "cli/dashboard-dist/**"
-      - "cli/tests/fixtures/dashboard-redirect.html"
       - ".github/workflows/browser-gates.yml"
       - "cli/tests/known-device*"
   pull_request:
     paths:
       - "frontend/**"
       - "backend/**"
-      - "cli/dashboard-dist/**"
-      - "cli/tests/fixtures/dashboard-redirect.html"
       - ".github/workflows/browser-gates.yml"
       - "cli/tests/known-device*"
 
@@ -169,43 +165,11 @@ jobs:
             echo "== $f"; node "$f"
           done
 
-      # `tunlion dashboard` serves a bundle committed inside the cli crate
-      # (it ships to crates.io with the binary). Rebuild it from source and
-      # fail if the committed copy differs, so the page the CLI serves is
-      # always the page this source describes.
-      - name: Dashboard bundle matches its source
-        working-directory: frontend
-        run: |
-          set -e
-          node node_modules/.bin/vite build --config vite.dashboard.config.js
-          git diff --exit-code --stat -- ../cli/dashboard-dist || {
-            echo "::error::cli/dashboard-dist is stale: run 'npx vite build --config vite.dashboard.config.js' in frontend/ and commit it"; exit 1; }
-          test -z "$(git status --porcelain -- ../cli/dashboard-dist)"
-
       - name: Install Chromium and WebKit
         working-directory: frontend
         # WebKit is Safari's engine. It is not a physical iPad; the webshell
         # gate states that boundary and uses an iPad touch viewport/UA.
         run: npx playwright install --with-deps chromium webkit
-
-      # The dashboard's screens against a stand-in API (the real daemon is
-      # covered by cli/tests/dashboard-gates.sh and the lab run).
-      - name: dashboard-ui
-        run: node frontend/tests/dashboard-ui.spec.cjs
-
-      # macOS and Windows hand the dashboard link to the browser in an
-      # owner-only redirect page (api_types::redirect_page, pinned to this
-      # fixture): opened from file://, it must reach the link, fragment intact.
-      - name: dashboard-redirect
-        run: node frontend/tests/dashboard-redirect.spec.cjs
-
-      # The tray body a desktop shell shows from its icon. Built to its own
-      # directory (not into the CLI), then driven at popover size.
-      - name: tray-ui
-        run: |
-          set -e
-          (cd frontend && node node_modules/.bin/vite build --config vite.tray.config.js)
-          node frontend/tests/tray-ui.spec.cjs
 
       # pake-ux drives the real backend, so it needs the Python side present.
       # Versions match capability-ci.yml so the two jobs cannot drift apart.

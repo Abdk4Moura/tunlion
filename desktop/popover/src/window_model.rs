@@ -525,13 +525,12 @@ pub fn ending_what(cap: Option<&str>, caps: &[String]) -> String {
     }
 }
 
-/// The Fleet page, read-only: (label, count, summary, action). Absent on a
-/// device without a live owner key here (the dashboard brief's D8: absent,
-/// not disabled).
+/// The Fleet page, read-only: (label, count, summary). Absent on a device
+/// without a live owner key here (absent, not disabled).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Fleet {
     pub here: bool,
-    pub lines: Vec<(String, String, String, String)>,
+    pub lines: Vec<(String, String, String)>,
     /// The groups each device joined into, from the join keys it used
     /// (`keys --json`: a key's groups and the devices that used it).
     pub members: Vec<(String, Vec<String>)>,
@@ -565,7 +564,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
         })
         .collect::<Vec<_>>()
         .join(" · ");
-    let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line, "Manage".to_string())];
+    let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line)];
     let items = pending.and_then(|p| p["items"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let first = items.first().map(|i| {
         format!("{} · from {}", i["summary"].as_str().unwrap_or("a change"), i["queued_by_name"].as_str().unwrap_or("another device"))
@@ -574,7 +573,6 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
         "Waiting for your OK".into(),
         if items.is_empty() { String::new() } else { items.len().to_string() },
         first.unwrap_or_else(|| "Nothing waiting".into()),
-        "Review".into(),
     ));
     let ks = keys.and_then(|k| k["keys"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let key_words: Vec<String> = ks
@@ -592,7 +590,6 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
         "Join keys".into(),
         if ks.is_empty() { String::new() } else { ks.len().to_string() },
         if key_words.is_empty() { "None yet".into() } else { key_words.join(" · ") },
-        "Manage".into(),
     ));
     let str_list = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).collect::<Vec<String>>();
     let mut groups: Vec<String> = vec![];
@@ -617,7 +614,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
         }
     }
     if !groups.is_empty() {
-        lines.push(("Groups".into(), groups.len().to_string(), groups.join(", "), "Manage".into()));
+        lines.push(("Groups".into(), groups.len().to_string(), groups.join(", ")));
     }
     Fleet { here: true, lines, members }
 }
@@ -992,6 +989,109 @@ pub fn clipboard_commands(os: &str, wayland: bool) -> Vec<(String, Vec<String>)>
     }
 }
 
+/// A name the CLI takes as one plain argument: not empty, not read as a
+/// flag, one line, and short.
+fn plain_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 64 && !n.starts_with('-') && !n.chars().any(char::is_control)
+}
+
+/// Make a code: `tunlion add --for device|person --name NAME --via code
+/// --json`. `kind` 0 is a device of mine, 1 a person. The CLI mints the
+/// words and prints the code as one event line first (`{"event":"code"}`),
+/// then waits for the other side. None for a name that is not plain. Pure.
+pub fn code_args(kind: i32, name: &str) -> Option<Vec<String>> {
+    let name = name.trim();
+    if !plain_name(name) {
+        return None;
+    }
+    let who = if kind == 1 { "person" } else { "device" };
+    Some(["add", "--for", who, "--name", name, "--via", "code", "--json"].map(String::from).to_vec())
+}
+
+/// One stdout line of `add --json`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CodeLine {
+    /// The code to show.
+    Code(String),
+    /// A JSON line with no `event`: the result.
+    Result(Value),
+    Other,
+}
+
+/// Read one stdout line of `add --json`. Pure.
+pub fn code_line(line: &str) -> CodeLine {
+    match serde_json::from_str::<Value>(line.trim()) {
+        Ok(v) if v["event"] == "code" => match v["code"].as_str().filter(|c| !c.is_empty()) {
+            Some(c) => CodeLine::Code(c.to_string()),
+            None => CodeLine::Other,
+        },
+        Ok(v) if v.is_object() && v.get("event").is_none() => CodeLine::Result(v),
+        _ => CodeLine::Other,
+    }
+}
+
+/// What a failed command said: the `--json` envelope's message when there
+/// is one, else its last words. Pure.
+pub fn failure(said: &str) -> String {
+    said.lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<Value>(l.trim()).ok().and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string)))
+        .unwrap_or_else(|| said_line(said))
+}
+
+/// How Make a code ended, as (tone, line): 1 done, 2 not done, 3
+/// cancelled. `shown`: the code was on screen. The result line's `outcome`
+/// (`member`, `external`, `paired`, `browser`, `unconfirmed`) says what the pairing
+/// became; nothing is claimed that it does not say. Pure.
+pub fn code_end(exit: Option<i32>, result: Option<&Value>, cancelled: bool, shown: bool, name: &str) -> (i32, String) {
+    if cancelled {
+        return (3, "Code cancelled. Nobody can use it now.".into());
+    }
+    if exit == Some(0) {
+        let outcome = result.and_then(|r| r["outcome"].as_str());
+        return match outcome {
+            Some("member") => (1, format!("They used the code. {name} is one of your devices now.")),
+            Some("paired") => (1, format!("They used the code. {name} is paired with this device.")),
+            Some("browser") => (1, format!("A browser used the code. {name} is paired with this device, but a browser can't be one of your devices.")),
+            Some("external") => (2, format!("{name} is paired with this device, but it belongs to another owner, so it is not one of your devices.")),
+            Some("unconfirmed") => (2, format!("{name} was certified here but didn't confirm it. If tunlion devices on {name} doesn't list your devices, make a code again.")),
+            _ => (1, format!("They used the code. tunlion devices shows what {name} became.")),
+        };
+    }
+    let why = result.and_then(|r| r.pointer("/error/message")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| "tunlion stopped without saying why.".into());
+    (2, if shown { format!("The code ended: {why}") } else { format!("No code was made: {why}") })
+}
+
+/// Is `code` a spoken pairing code: words, dashes, then the trailing number
+/// group (the nameplate, as the CLI's split_code reads it)? Not a file path
+/// (an invitation, whose summary `--json` would skip) and not a `tljoin1-`
+/// mesh code. Pure.
+pub fn pairing_code_shape(code: &str) -> bool {
+    let parts: Vec<&str> = code.split('-').collect();
+    let Some((last, words)) = parts.split_last() else { return false };
+    code.len() <= 64
+        && !code.starts_with("tljoin")
+        && !words.is_empty()
+        && (1..=8).contains(&last.len())
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && words.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// I have a code: `tunlion join -y --json -- CODE`. None for anything that
+/// is not a pairing code. Pure.
+pub fn join_args(code: &str) -> Option<Vec<String>> {
+    let code = code.trim().to_ascii_lowercase();
+    pairing_code_shape(&code).then(|| ["join", "-y", "--json", "--", &code].map(String::from).to_vec())
+}
+
+/// Rename: `tunlion devices rename OLD NEW`, this device's own name for
+/// another. None when the new name is not plain or is the same. Pure.
+pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
+    let new = new.trim();
+    // `--`: a peer may have announced a name that looks like a flag.
+    (plain_name(new) && new != old && !old.is_empty()).then(|| ["devices", "rename", "--", old, new].map(String::from).to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1156,7 +1256,7 @@ mod tests {
             {"name": "gpu-box", "uses": 1, "used": 1, "groups": ["servers"], "devices": ["gpu"]}
         ]});
         let f = fleet(Some(&owner), Some(&pending), Some(&keys), "This Mac");
-        assert_eq!(f.lines[3], ("Groups".to_string(), "2".to_string(), "home, servers".to_string(), "Manage".to_string()));
+        assert_eq!(f.lines[3], ("Groups".to_string(), "2".to_string(), "home, servers".to_string()));
         assert_eq!(f.groups_of("nas"), ["home", "servers"]);
         assert_eq!(f.groups_of("gpu"), ["servers"]);
         assert!(f.groups_of("studio").is_empty(), "joined without a key: no group is claimed");
@@ -1293,5 +1393,58 @@ mod tests {
         assert_eq!(device_commands("jane-thinkpad", true), ["tl send <file> --to jane-thinkpad"]);
         assert_eq!(ask_verb("mount"), "open folders");
         assert_eq!(ask_verb("transfer"), "send files");
+    }
+
+    #[test]
+    fn make_a_code_is_one_add_verb_and_the_cli_mints_the_words() {
+        assert_eq!(code_args(0, " phone ").unwrap(), ["add", "--for", "device", "--name", "phone", "--via", "code", "--json"]);
+        assert_eq!(code_args(1, "dana").unwrap()[2], "person");
+        assert!(code_args(0, "phone").unwrap().iter().all(|a| a != "--word"), "no words minted here");
+        assert_eq!(code_args(0, ""), None);
+        assert_eq!(code_args(0, "--out=x"), None, "never read as a flag");
+        assert_eq!(code_args(1, "a\nb"), None);
+        assert_eq!(code_args(1, &"x".repeat(65)), None);
+    }
+
+    #[test]
+    fn the_code_line_comes_first_and_the_result_after() {
+        assert_eq!(code_line(r#"{"event":"code","code":"brave-otter-1234"}"#), CodeLine::Code("brave-otter-1234".into()));
+        assert_eq!(code_line(r#"{"event":"code","code":""}"#), CodeLine::Other);
+        assert_eq!(code_line(r#"{"event":"progress"}"#), CodeLine::Other);
+        assert_eq!(code_line("not json"), CodeLine::Other);
+        assert!(matches!(code_line(r#"{"ok":true}"#), CodeLine::Result(_)));
+    }
+
+    #[test]
+    fn a_code_ends_in_one_true_line() {
+        let out = |o: &str| json!({"ok": true, "verb": "add", "outcome": o});
+        assert_eq!(code_end(None, None, true, true, "phone").0, 3, "a cancel is said as a cancel, whatever the exit");
+        assert_eq!(code_end(Some(0), Some(&out("member")), false, true, "phone"), (1, "They used the code. phone is one of your devices now.".into()));
+        assert!(code_end(Some(0), Some(&out("paired")), false, true, "dana").1.contains("dana is paired with this device"));
+        let browser = code_end(Some(0), Some(&out("browser")), false, true, "phone").1;
+        assert!(browser.contains("can't be one of your devices"), "a browser claim is never membership: {browser}");
+        assert_eq!(code_end(Some(0), Some(&out("unconfirmed")), false, true, "phone").0, 2, "an unconfirmed certificate is not done");
+        let external = code_end(Some(0), Some(&out("external")), false, true, "phone");
+        assert_eq!(external.0, 2);
+        assert!(external.1.contains("not one of your devices"), "{}", external.1);
+        let silent = code_end(Some(0), None, false, true, "phone").1;
+        assert!(!silent.contains("one of your devices"), "exit 0 alone claims nothing: {silent}");
+        let err = json!({"ok": false, "error": {"message": "the code expired"}});
+        assert_eq!(code_end(Some(1), Some(&err), false, true, "p").1, "The code ended: the code expired");
+        assert!(code_end(Some(1), None, false, false, "p").1.starts_with("No code was made"));
+    }
+
+    #[test]
+    fn join_and_rename_are_one_verb_each() {
+        assert_eq!(join_args(" Brave-Otter-1234 ").unwrap(), ["join", "-y", "--json", "--", "brave-otter-1234"]);
+        for not_a_code in ["-x", "two words", "", "laptop.invite", "/tmp/a-1", "./x-1", "tljoin1-abc-123", "brave-otter", "1234", "brave--1"] {
+            assert_eq!(join_args(not_a_code), None, "{not_a_code:?}");
+        }
+        assert_eq!(rename_args("studio", "studio-2").unwrap(), ["devices", "rename", "--", "studio", "studio-2"]);
+        assert_eq!(rename_args("--help", "laptop").unwrap()[3], "--help", "a flag-like old name stays a name");
+        assert_eq!(rename_args("studio", "studio"), None);
+        assert_eq!(rename_args("studio", "--x"), None);
+        assert_eq!(failure("noise\n{\"ok\":false,\"error\":{\"message\":\"no such code\"}}"), "no such code");
+        assert_eq!(failure("error: nope"), "nope");
     }
 }

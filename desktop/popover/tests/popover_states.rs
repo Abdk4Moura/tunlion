@@ -75,6 +75,88 @@ fn the_popover_draws_the_mockups_states() {
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
     assert!(no_end.borrow().is_empty() && accept.borrow().is_empty(), "Return pressed Yes, no end");
 
+    // The keyboard picks a length too: the chevron takes Return, the list
+    // opens with the keyboard on the current length, Down steps, Return
+    // chooses, and Escape closes it without choosing.
+    let ui = state("B/person", false);
+    let picks: Rc<RefCell<Vec<(i32, i32)>>> = Rc::default();
+    let pk = picks.clone();
+    ui.on_pick(move |id, k| pk.borrow_mut().push((id, k)));
+    let key = |ui: &pop::Popover, k: Key| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
+    };
+    let chev = button(&ui, "Change how long jane gets shell, now 1 hour");
+    chev.mock_single_click(PointerEventButton::Left);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "a click opens the lengths");
+    key(&ui, Key::Escape);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "Escape closed the lengths");
+    assert!(picks.borrow().is_empty(), "Escape chose a length");
+    // The chevron keeps the keyboard: Return opens the list again.
+    key(&ui, Key::Return);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "Return on the chevron opens the lengths");
+    // A screen reader hears where the keyboard is: the list's value is
+    // the row it is on, and that row is the selected item.
+    let heard = |ui: &pop::Popover| by(ui, "Lengths", AccessibleRole::List).and_then(|l| l.accessible_value()).map(|v| v.to_string());
+    let selected = |ui: &pop::Popover| {
+        ElementQuery::from_root(ui)
+            .match_accessible_role(AccessibleRole::ListItem)
+            .find_all()
+            .into_iter()
+            .filter(|e| e.accessible_item_selected() == Some(true))
+            .filter_map(|e| e.accessible_label().map(|l| l.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let first = heard(&ui);
+    assert_eq!(first.as_deref(), Some("1 hour"), "the list opens on the current length, and says so");
+    key(&ui, Key::DownArrow);
+    let then = heard(&ui);
+    assert_ne!(then, first, "Down changes what the reader hears");
+    assert_eq!(then.as_deref(), Some("Today"), "Down moves to the next length");
+    assert_eq!(selected(&ui), vec!["Today".to_string()], "the keyboard's row is the selected item");
+    key(&ui, Key::DownArrow);
+    key(&ui, Key::Return);
+    assert_eq!(picks.borrow().last().map(|p| p.1), Some(2), "Down, Down, Return picks the third length: {:?}", picks.borrow());
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "choosing closed the lengths");
+
+    // An answered ask keeps its height: the asks below do not move under
+    // the pointer (the shell warning and the note stay).
+    // popover_bench's three asks: jane's shell (with its warning) first.
+    let ui = pop::Popover::new().unwrap();
+    let rep: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(r#"{"api_version":1,"asks":[
+        {"ago":"1m ago","capability":"shell","id":3,"peer":"jane"},
+        {"ago":"4m ago","capability":"transfer","id":4,"peer":"phone","wants":"3d"},
+        {"ago":"9m ago","capability":"mount","id":5,"peer":"web","wants":"never"}],
+        "devices":{"online":2,"total":4},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
+    pop::fixture_state("bench", rep, Some(3), None, None, &ui);
+    ui.window().set_size(slint::LogicalSize::new(340.0, 1600.0));
+    ui.show().unwrap();
+    let below: Vec<(String, f32)> = ElementQuery::from_root(&ui)
+        .match_accessible_role(AccessibleRole::Button)
+        .find_all()
+        .into_iter()
+        .filter_map(|e| Some((e.accessible_label()?.to_string(), e.absolute_position().y)))
+        .collect();
+    let asks = ui.get_asks();
+    // An ask with a warning or a note, and an ask below it.
+    let i = (0..asks.row_count()).find(|&i| asks.row_data(i).is_some_and(|a| a.warn != "" || a.note != "")).expect("an ask with a warning or a note");
+    assert!(i + 1 < asks.row_count(), "an ask below it");
+    let mut first = asks.row_data(i).unwrap();
+    let peer = first.peer.to_string();
+    let its_y = below.iter().filter(|(l, _)| l.contains(peer.as_str())).map(|(_, y)| *y).fold(f32::MIN, f32::max);
+    let warn = first.warn.to_string();
+    first.done = "Accepted for 1 hour".into();
+    asks.set_row_data(i, first);
+    if !warn.is_empty() {
+        assert!(by(&ui, &warn, AccessibleRole::Text).is_none(), "an answered ask's warning is not read again");
+    }
+    let others: Vec<_> = below.iter().filter(|(l, y)| !l.contains(peer.as_str()) && *y > its_y).collect();
+    assert!(others.iter().any(|(l, _)| l.starts_with("Accept ")), "an ask below to watch: {others:?}");
+    for (label, y) in others {
+        let now = by(&ui, label, AccessibleRole::Button).map(|e| e.absolute_position().y);
+        assert_eq!(now, Some(*y), "{label} moved when the first ask was answered");
+    }
+
     // The noend render: the second step, in place.
     let ui = state("B/noend", false);
     assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");

@@ -1,5 +1,5 @@
 //! The popover's rules as data, pure, so they are tested here. They are the
-//! webview popover's (frontend/src/tray/Tray.jsx) and the tray menu's:
+//! tray menu's too:
 //! - Accept grants the length picked. The pick starts at the shared rule's
 //!   length (`length::accept_window`, the same function the menu and the
 //!   notifications call): what the device asked for when that is a plain
@@ -8,7 +8,7 @@
 //!   grants it (common::answer::plan).
 //! - When the rule has no one-click length (an ask past 30 days), the pick
 //!   starts at 1 hour and the asked length is offered as its own choice,
-//!   marked "(asked)", as the dashboard does.
+//!   marked "(asked)".
 //! - The lengths: that default or asked length first when it is not one of
 //!   the usual four, then 1 hour, Today, 7 days, 30 days.
 //! - A press is handed to the tray (common::answer), which reads the asks

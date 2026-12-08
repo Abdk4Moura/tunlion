@@ -1,6 +1,6 @@
 //! The terminal palette and motion of the tunlion design, in one place.
 //!
-//! The browser app, the dashboard and the CLI share one look: ink on paper,
+//! The browser app, the desktop app and the CLI share one look: ink on paper,
 //! one warm accent (the cursor in the tunnel mark), green for done, red for
 //! failed. This module turns those design tokens into terminal escape codes
 //! and keeps the two motion motifs from the logo work:

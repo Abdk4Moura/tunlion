@@ -58,7 +58,6 @@ COMMANDS
     key create             an auth key; a device joins with `up --auth-key <token>`
     keys                   list auth keys, their uses and the devices they joined
     requests               approve or deny access others asked for
-    dashboard              devices, people, codes and asks in your browser
     add --for runner       a temporary key for a CI or borrowed box; it runs `tunlion join <file>` (--reuse N for several)
     status                 what the daemon is doing / recently received
   Mesh
@@ -194,7 +193,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, dashboard, requests, setup, owner, pending, key, keys, grant, grants, revoke,
+    /// devices, skill, requests, setup, owner, pending, key, keys, grant, grants, revoke,
     /// never, enrol, freeze, unfreeze, remove, history and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
@@ -1188,34 +1187,6 @@ pub(crate) enum Cmd {
     Skill {
         #[command(subcommand)]
         action: SkillAction,
-    },
-    /// Open the dashboard: this device's devices, people, codes and asks on
-    /// one screen in your browser.
-    ///
-    /// It is served by this device, on 127.0.0.1 only, through a link that
-    /// works once. Every change it makes is a local
-    /// write on this machine, the same as running the command here.
-    ///
-    /// On macOS and Windows the browser is given an owner-only page that
-    /// forwards to the link, deleted once it is used; on Linux the link is
-    /// opened directly. The link expires 30 seconds after it is opened for
-    /// you, or 10 minutes after it is printed for you to copy. Signing in
-    /// from another user's account on this machine is refused.
-    ///
-    /// With --json (for a program that starts it, such as a desktop app) it
-    /// opens no browser and prints one line on stdout once it listens,
-    /// {"api_version":N,"port":P,"url":"http://127.0.0.1:P/#k=<secret>"}, and
-    /// nothing else on stdout. The secret is only in that line's URL fragment
-    /// and works once. Then it serves until stopped, or, when its stdin is
-    /// not a terminal, until stdin closes (the program that started it
-    /// exited): then it cancels a waiting code and closes its port.
-    Dashboard {
-        /// Print the link instead of opening a browser.
-        #[arg(long)]
-        no_open: bool,
-        /// Listen on this port instead of a random one.
-        #[arg(long)]
-        port: Option<u16>,
     },
     // ── Learn ───────────────────────────────────────────────────────
     /// A guided tour you follow in this terminal: sample commands, played offline.
