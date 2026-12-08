@@ -43,7 +43,7 @@ cap() { pane > $out/cap-$1.txt; }
 run() { $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }
 
 stage setup
-$J/bin/tunlion setup --posture files --phrase-out $J/phrase.txt > $out/setup.log 2>&1 < /dev/null; echo "exit $?" >> $out/setup.log
+$J/bin/tunlion setup --yes --posture files --phrase-out $J/phrase.txt > $out/setup.log 2>&1 < /dev/null; echo "exit $?" >> $out/setup.log
 PHRASE=$(grep -oE '([a-z]+ ){11}[a-z]+' $J/phrase.txt | head -1)
 [ -n "$PHRASE" ] || { echo "no phrase" >> $out/stages.log; stage done; exit 0; }
 
@@ -53,7 +53,7 @@ start_key
 
 stage e1-no-pin
 run "tunlion owner add-passkey"
-waitfor "Touch your security key" 20 && { cap e1-touch; touch_key; }
+# A key without a PIN is refused before any touch (credProtect 3 needs one).
 waitfor "Nothing was added" 30; sleep 0.5; cap e1-result
 
 stage set-pin
