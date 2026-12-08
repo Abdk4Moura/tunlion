@@ -1,0 +1,3307 @@
+// The app window, drawn natively (desktop-window-design.md, the owner's
+// settled design; the mockup window-mock/index.html is the reference for
+// every screen and state). Device-first: one sidebar that is the device
+// list (Requests and Activity on top, This Mac pinned, your devices, people,
+// then Fleet and Settings), and the selected item in one raised panel.
+// Pages are under `if`: built when shown, dropped when left.
+// Everything it shows comes from the CLI's `--json`; every action is one
+// CLI command. Its tokens and components are desktop/ui-slint's.
+import { Theme, Space, Radius, TypeSize, Control, Button, ButtonKind, Choice, Icon, Icons, Motion, Words, Mark, Chip, Row, SelectField, SelectList, SectionLabel, StatusDot, Tag, Toggle, TextField, NavItem, AskRow, AskCard } from "@tunlion";
+
+export struct DeviceItem {
+    name: string,
+    // 1 online, 0 offline, -1 not known here.
+    online: int,
+    person: bool,
+    // What it can do here: "files, folders here", "nothing here".
+    line: string,
+    // The route or when it was seen: "direct", "via relay", "3d ago".
+    right: string,
+    // Its end, in the accent, when under 24 h: "15:30".
+    chip: string,
+    spoken: string,
+}
+
+export struct Fact {
+    label: string,
+    value: string,
+}
+
+// "studio can use this Mac for: files, folders · no end set".
+export struct PlainRow {
+    subj: string,
+    obj: string,
+    caps: string,
+    extra: string,
+    chip: string,
+}
+
+export struct WhoPart {
+    name: string,
+    chip: string,
+}
+
+// One line of "Who can do what here".
+export struct HereRow {
+    cap: string,
+    label: string,
+    who: [WhoPart],
+    nobody: string,
+    allowed: bool,
+}
+
+export struct FleetRow {
+    label: string,
+    count: string,
+    sub: string,
+}
+
+export struct EndingRow {
+    key: int,
+    title: string,
+    sub: string,
+    done: string,
+}
+
+export struct Override {
+    device: string,
+    value: string,
+}
+
+export struct SettingRow {
+    key: string,
+    // As shown: "(none)" when empty.
+    value: string,
+    // As stored, for the editor.
+    raw: string,
+    // Where the value comes from: "default", "config", "env:VAR".
+    origin: string,
+    // 0 default, 1 config, 2 env.
+    origin-kind: int,
+    default: string,
+    help: string,
+    // "bool", "enum", "path", "list", "text".
+    kind: string,
+    choices: [Choice],
+    picked: int,
+    per-device: bool,
+    overrides: [Override],
+    // `prefer` only: "soft" or "hard".
+    strength: string,
+}
+
+// A page's title, and a line under it.
+component PageHead inherits VerticalLayout {
+    in property <string> title;
+    in property <string> sub;
+    spacing: Space.s4;
+    Text {
+        text: root.title;
+        font-size: TypeSize.display;
+        font-weight: 650;
+        color: Theme.ink;
+        overflow: elide;
+        accessible-role: AccessibleRole.text;
+    }
+    if root.sub != "": Text {
+        text: root.sub;
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        wrap: word-wrap;
+    }
+}
+
+// A command, in mono on a soft fill: `tl shell studio`.
+component Cmd inherits Rectangle {
+    in property <string> text;
+    height: 18px;
+    width: t.preferred-width + 2 * Space.s4 + 4px;
+    border-radius: Radius.small;
+    background: Theme.soft;
+    accessible-role: AccessibleRole.text;
+    accessible-label: text;
+    t := Text {
+        text: root.text;
+        font-family: Words.mono;
+        font-size: TypeSize.small;
+        color: Theme.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// A rule across the page.
+component Rule inherits Rectangle {
+    height: 1px;
+    background: Theme.rule;
+    accessible-role: none;
+}
+
+// A quiet line under the verbs: why, or what a verb does.
+component Why inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> cmd;
+    in property <string> action;
+    callback act();
+    padding-top: Space.s8;
+    spacing: Space.s8;
+    Text {
+        text: root.text;
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.cmd != "": VerticalLayout {
+        alignment: center;
+        Cmd {
+            text: root.cmd;
+        }
+    }
+    if root.action != "": Button {
+        kind: ButtonKind.quiet;
+        height: 20px;
+        text: root.action;
+        clicked => {
+            root.act();
+        }
+    }
+    Rectangle {
+        horizontal-stretch: 1;
+    }
+}
+
+// "X can use Y for: caps", the names in bold, with its end chip and room
+// for actions on the right.
+component PlainLine inherits Rectangle {
+    in property <PlainRow> line;
+    min-height: 40px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: line.subj + " can use " + line.obj + " for: " + line.caps + (line.extra != "" ? ", " + line.extra : "") + (line.chip != "" ? ", " + line.chip : "");
+    HorizontalLayout {
+        padding-top: Space.s4;
+        padding-bottom: Space.s4;
+        spacing: 0px;
+        Text {
+            text: root.line.subj;
+            font-weight: 600;
+            color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            text: " can use ";
+            color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            text: root.line.obj;
+            font-weight: 600;
+            color: Theme.ink;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Text {
+            text: " for: " + root.line.caps;
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if root.line.extra != "": Text {
+            text: " · " + root.line.extra;
+            color: Theme.sub;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        if root.line.chip != "": HorizontalLayout {
+            padding-left: Space.s8;
+            VerticalLayout {
+                alignment: center;
+                Chip {
+                    text: root.line.chip;
+                }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+        @children
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+}
+
+// A device in the sidebar: dot (or the person mark), name, what it can do
+// here; on the right its route or last seen, and an end chip.
+component DeviceRow inherits Rectangle {
+    in property <DeviceItem> device;
+    in property <bool> selected;
+    callback clicked;
+    min-height: 36px;
+    border-radius: Radius.control;
+    background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
+    accessible-role: tab;
+    accessible-label: device.spoken;
+    accessible-item-selected: selected;
+    accessible-action-default => {
+        clicked();
+    }
+    HorizontalLayout {
+        padding-left: Space.s8;
+        padding-right: Space.s8;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        spacing: Space.s8;
+        if !root.device.person: VerticalLayout {
+            alignment: center;
+            StatusDot {
+                outline: root.device.online != 1;
+                tone: root.device.online == 1 ? Theme.ok : Theme.sub;
+            }
+        }
+        if root.device.person: Rectangle {
+            width: 14px;
+            Icon {
+                y: (parent.height - 14px) / 2;
+                commands: Icons.person;
+                tone: Theme.sub;
+            }
+            StatusDot {
+                x: 10px;
+                y: (parent.height - 14px) / 2 + 9px;
+                width: 6px;
+                height: 6px;
+                outline: root.device.online != 1;
+                tone: root.device.online == 1 ? Theme.ok : Theme.sub;
+            }
+        }
+        VerticalLayout {
+            spacing: 1px;
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.device.name;
+                font-size: TypeSize.body;
+                font-weight: 600;
+                color: Theme.ink;
+                overflow: elide;
+            }
+            Text {
+                text: root.device.line;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            alignment: center;
+            Text {
+                text: root.device.right;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                horizontal-alignment: right;
+            }
+            if root.device.chip != "": HorizontalLayout {
+                alignment: end;
+                Chip {
+                    text: root.device.chip;
+                }
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: Radius.control + 3px;
+        border-width: Control.ring;
+        border-color: Theme.ink;
+    }
+}
+
+// A label and its value, in two columns.
+component FactLine inherits HorizontalLayout {
+    in property <Fact> fact;
+    in property <length> label-width: 120px;
+    in property <bool> mono;
+    spacing: Space.s16;
+    padding-top: Space.s4;
+    padding-bottom: Space.s4;
+    accessible-role: AccessibleRole.text;
+    accessible-label: fact.label + ": " + fact.value;
+    Text {
+        text: root.fact.label;
+        width: root.label-width;
+        font-size: TypeSize.body;
+        color: Theme.sub;
+        accessible-role: none;
+    }
+    Text {
+        text: root.fact.value;
+        font-size: TypeSize.body;
+        font-family: root.mono ? Words.mono : "";
+        color: Theme.ink;
+        horizontal-stretch: 1;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+// One curated setting: its name and a line, its control, and its ⋯ (Copy
+// command).
+component SetRow inherits Rectangle {
+    in property <string> label;
+    in property <string> sub;
+    in property <string> command;
+    callback copy(string);
+    min-height: 48px;
+    accessible-role: none;
+    HorizontalLayout {
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: Space.s12;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.label;
+                color: Theme.ink;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.sub != "": Text {
+                text: root.sub;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                wrap: word-wrap;
+            }
+        }
+        @children
+        if root.command != "": VerticalLayout {
+            alignment: center;
+            Button {
+                kind: ButtonKind.quiet;
+                width: 32px;
+                icon: Icons.dots;
+                text: "";
+                spoken: "Copy command: " + root.command;
+                clicked => {
+                    root.copy(root.command);
+                }
+            }
+        }
+        if root.command == "": Rectangle {
+            width: 32px;
+        }
+    }
+    Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+    }
+}
+
+// One key of `tunlion set` under Advanced: its name, value and where the
+// value comes from; a press opens its editor in place. The editor is #919's,
+// unchanged.
+component SettingItem inherits Rectangle {
+    in property <SettingRow> setting;
+    in property <bool> open;
+    in property <bool> busy;
+    in property <[Choice]> devices;
+    callback toggle-open();
+    // value, device ("" for every device), strength ("" unless prefer).
+    callback set-value(string, string, string);
+    // device ("" for the value every device gets).
+    callback unset(string);
+    callback copy(string);
+    // What is typed, from the value when the editor opens.
+    property <string> draft: setting.raw;
+    property <bool> choosing;
+    // The enum editor's pick. Arrow keys and a screen reader's increment
+    // move only `stepped` (-1: not moved); the value is written by a choice
+    // from the list or by Save, never by stepping through the choices.
+    property <int> stepped: -1;
+    property <int> enum-pick: stepped >= 0 ? stepped : setting.picked;
+    property <int> strength-pick: setting.strength == "hard" ? 1 : 0;
+    property <bool> choosing-strength;
+    property <int> add-device;
+    property <bool> choosing-device;
+    property <string> add-draft;
+    property <int> add-pick;
+    property <bool> choosing-add;
+    property <[Choice]> on-off: [{ value: "on", label: "on" }, { value: "off", label: "off" }];
+    property <[Choice]> add-choices: setting.kind == "bool" ? on-off : setting.choices;
+    changed open => {
+        self.draft = self.setting.raw;
+        self.stepped = -1;
+        self.choosing = false;
+        self.add-draft = "";
+        self.add-pick = 0;
+    }
+    accessible-role: list-item;
+    accessible-label: setting.key + ", " + setting.value + ", from " + setting.origin;
+    VerticalLayout {
+        head := Rectangle {
+            min-height: 44px;
+            border-radius: Radius.control;
+            background: ta.has-hover && !root.open ? Theme.soft : transparent;
+            HorizontalLayout {
+                padding-top: Space.s8;
+                padding-bottom: Space.s8;
+                spacing: Space.s12;
+                VerticalLayout {
+                    spacing: Space.s2;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: root.setting.key;
+                        font-family: Words.mono;
+                        font-size: TypeSize.body;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        accessible-role: none;
+                    }
+                    // One line closed; all of it open.
+                    Text {
+                        text: root.setting.help;
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        overflow: elide;
+                        wrap: root.open ? TextWrap.word-wrap : TextWrap.no-wrap;
+                        accessible-role: none;
+                    }
+                }
+                Text {
+                    text: root.setting.value;
+                    max-width: 200px;
+                    font-size: TypeSize.body;
+                    color: root.setting.value == "(none)" ? Theme.sub : Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Tag {
+                        text: root.setting.origin + (root.setting.overrides.length > 0 ? " +" + root.setting.overrides.length : "");
+                    }
+                }
+            }
+            ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.toggle-open();
+                }
+            }
+        }
+        if root.open: VerticalLayout {
+            padding-bottom: Space.s16;
+            spacing: Space.s8;
+            if root.setting.origin-kind == 2: Text {
+                text: "Set by the environment (" + root.setting.origin + "). A saved value applies once that is unset.";
+                font-size: TypeSize.small;
+                color: Theme.warn;
+                wrap: word-wrap;
+            }
+            // The control follows the key's kind.
+            if root.setting.kind == "bool": HorizontalLayout {
+                spacing: Space.s8;
+                VerticalLayout {
+                    alignment: center;
+                    Toggle {
+                        checked: root.setting.raw == "on";
+                        enabled: !root.busy;
+                        spoken: root.setting.key;
+                        toggled(v) => {
+                            root.set-value(v ? "on" : "off", "", "");
+                        }
+                    }
+                }
+                Text {
+                    text: root.setting.raw == "on" ? "On" : "Off";
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                if root.setting.origin-kind == 1: Button {
+                    kind: ButtonKind.quiet;
+                    text: "Use the default (" + root.setting.default + ")";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.unset("");
+                    }
+                }
+            }
+            if root.setting.kind == "enum": HorizontalLayout {
+                spacing: Space.s8;
+                SelectField {
+                    width: 160px;
+                    choices: root.setting.choices;
+                    picked: root.enum-pick;
+                    raw-value: root.setting.raw;
+                    enabled: !root.busy;
+                    spoken: root.setting.key;
+                    open <=> root.choosing;
+                    pick(i) => {
+                        root.stepped = i;
+                    }
+                }
+                if root.stepped >= 0 && root.stepped != root.setting.picked: Button {
+                    text: "Save";
+                    enabled: !root.busy;
+                    spoken: "Save " + root.setting.key;
+                    clicked => {
+                        root.set-value(root.setting.choices[root.stepped].value, "", "");
+                        root.stepped = -1;
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                if root.setting.origin-kind == 1: Button {
+                    kind: ButtonKind.quiet;
+                    text: "Use the default (" + root.setting.default + ")";
+                    enabled: !root.busy;
+                    clicked => {
+                        root.unset("");
+                    }
+                }
+            }
+            if root.setting.kind == "enum" && root.choosing: SelectList {
+                width: 160px;
+                choices: root.setting.choices;
+                picked: root.enum-pick;
+                spoken: root.setting.key;
+                dismissed => {
+                    root.choosing = false;
+                }
+                chosen(i) => {
+                    root.choosing = false;
+                    root.stepped = -1;
+                    root.set-value(root.setting.choices[i].value, "", "");
+                }
+            }
+            if root.setting.kind != "bool" && root.setting.kind != "enum": VerticalLayout {
+                spacing: Space.s8;
+                HorizontalLayout {
+                    spacing: Space.s8;
+                    TextField {
+                        text <=> root.draft;
+                        enabled: !root.busy;
+                        placeholder: root.setting.kind == "list" ? "Comma-separated; empty clears it" : root.setting.default;
+                        spoken: root.setting.key;
+                        accepted => {
+                            root.set-value(root.draft, "", root.setting.key == "prefer" ? (root.strength-pick == 1 ? "hard" : "soft") : "");
+                        }
+                    }
+                    if root.setting.key == "prefer": SelectField {
+                        width: 100px;
+                        choices: [{ value: "soft", label: "Soft" }, { value: "hard", label: "Hard" }];
+                        picked: root.strength-pick;
+                        enabled: !root.busy;
+                        spoken: "How strictly prefer applies";
+                        open <=> root.choosing-strength;
+                        pick(i) => {
+                            root.strength-pick = i;
+                        }
+                    }
+                    Button {
+                        text: "Save";
+                        enabled: !root.busy && (root.draft != root.setting.raw || root.setting.key == "prefer");
+                        spoken: "Save " + root.setting.key;
+                        clicked => {
+                            root.set-value(root.draft, "", root.setting.key == "prefer" ? (root.strength-pick == 1 ? "hard" : "soft") : "");
+                        }
+                    }
+                }
+                if root.choosing-strength: SelectList {
+                    width: 100px;
+                    choices: [{ value: "soft", label: "Soft" }, { value: "hard", label: "Hard" }];
+                    picked: root.strength-pick;
+                    dismissed => {
+                        root.choosing-strength = false;
+                    }
+                    chosen(i) => {
+                        root.strength-pick = i;
+                        root.choosing-strength = false;
+                    }
+                }
+                if root.setting.origin-kind == 1: HorizontalLayout {
+                    Button {
+                        kind: ButtonKind.quiet;
+                        text: root.setting.default == "" ? "Clear it (no default)" : "Use the default (" + root.setting.default + ")";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.unset("");
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            // A value for one device, where the key allows it (`--peer`).
+            if root.setting.per-device: VerticalLayout {
+                spacing: Space.s4;
+                for o in root.setting.overrides: HorizontalLayout {
+                    spacing: Space.s12;
+                    accessible-role: list-item;
+                    accessible-label: o.device + ": " + o.value;
+                    Text {
+                        text: "Per device: " + o.device + " uses";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: o.value;
+                        font-size: TypeSize.small;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    Button {
+                        kind: ButtonKind.quiet;
+                        text: "Remove";
+                        spoken: "Remove " + o.device + "'s own " + root.setting.key;
+                        enabled: !root.busy;
+                        clicked => {
+                            root.unset(o.device);
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.devices.length > 0: HorizontalLayout {
+                    spacing: Space.s8;
+                    SelectField {
+                        width: 160px;
+                        choices: root.devices;
+                        picked: root.add-device;
+                        enabled: !root.busy;
+                        spoken: "Device";
+                        open <=> root.choosing-device;
+                        pick(i) => {
+                            root.add-device = i;
+                        }
+                    }
+                    if root.setting.kind == "bool" || root.setting.kind == "enum": SelectField {
+                        width: 120px;
+                        choices: root.add-choices;
+                        picked: root.add-pick;
+                        enabled: !root.busy;
+                        spoken: "Its value";
+                        open <=> root.choosing-add;
+                        pick(i) => {
+                            root.add-pick = i;
+                        }
+                    }
+                    if root.setting.kind != "bool" && root.setting.kind != "enum": TextField {
+                        text <=> root.add-draft;
+                        enabled: !root.busy;
+                        placeholder: "Its value";
+                        spoken: "Its value";
+                    }
+                    Button {
+                        text: "Set for " + root.devices[root.add-device].label;
+                        // An empty value would clear the list for that device.
+                        enabled: !root.busy && (root.setting.kind == "bool" || root.setting.kind == "enum" || root.add-draft != "");
+                        clicked => {
+                            root.set-value(root.setting.kind == "bool" || root.setting.kind == "enum" ? root.add-choices[root.add-pick].value : root.add-draft, root.devices[root.add-device].value, "");
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+                if root.choosing-device: SelectList {
+                    width: 160px;
+                    choices: root.devices;
+                    picked: root.add-device;
+                    spoken: "Devices";
+                    dismissed => {
+                        root.choosing-device = false;
+                    }
+                    chosen(i) => {
+                        root.add-device = i;
+                        root.choosing-device = false;
+                    }
+                }
+                if root.choosing-add: SelectList {
+                    width: 120px;
+                    choices: root.add-choices;
+                    picked: root.add-pick;
+                    dismissed => {
+                        root.choosing-add = false;
+                    }
+                    chosen(i) => {
+                        root.add-pick = i;
+                        root.choosing-add = false;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Space.s8;
+                Button {
+                    kind: ButtonKind.quiet;
+                    text: "Copy command";
+                    spoken: "Copy command: tl set " + root.setting.key + " " + root.setting.raw;
+                    clicked => {
+                        root.copy("tl set " + root.setting.key + " " + root.setting.raw);
+                    }
+                }
+                Text {
+                    text: "tl set " + root.setting.key + " " + root.setting.raw;
+                    font-family: Words.mono;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+        Rule { }
+    }
+}
+
+export component AppWindow inherits Window {
+    // This device's name, and the OS's word for it ("This Mac").
+    in property <string> me: "this device";
+    in property <string> this-word: "This Mac";
+    // The same in a sentence: "this Mac".
+    in property <string> this-lower: "this Mac";
+    // "tunlion 0.9.2 · running".
+    in property <string> me-line;
+    // "macOS · primary device · 6 devices, 5 online".
+    in property <string> me-sub;
+    // What is shown: requests, activity, this, fleet, settings, or a
+    // device's name (the device page).
+    in-out property <string> sel: "this";
+    in-out property <string> filter;
+    in property <[DeviceItem]> mine;
+    in property <[DeviceItem]> people;
+    in property <bool> loading: true;
+    // Over the content: 1 tunlion isn't running (Start), 2 a read failed
+    // (Retry). The last data stays, dimmed.
+    in property <int> banner: 0;
+    in property <string> banner-text;
+    in property <string> as-of;
+    // The Fleet item exists only on a device that holds an owner key here.
+    in property <bool> fleet-here;
+
+    // The device page.
+    in property <DeviceItem> device;
+    in property <string> device-sub;
+    in property <string> device-status;
+    // Its verbs: can they run now, and why not.
+    in property <bool> can-shell;
+    in property <bool> can-files;
+    in property <bool> can-folders;
+    // The line under the verbs: 0 none, 1 plain, 2 with "Ask for 1 hour",
+    // 3 "Open a shell starts Terminal with" and the command.
+    in property <int> why-kind;
+    in property <string> why;
+    in property <string> why-cmd;
+    in property <[PlainRow]> device-lines;
+    // A person's access, with End now and Extend (its index in
+    // device-lines, or -1).
+    in property <int> grant-line: -1;
+    // 0 End now / Extend 1 hour; 1 confirm first (another device holds it,
+    // a session is open); 2 confirm Extend with owner proof; 3 waiting for
+    // owner proof.
+    in property <int> grant-step;
+    in property <string> grant-confirm;
+    in property <string> grant-confirm-sub;
+    in property <string> grant-done;
+    // Another device holds the access: End now and Extend need owner proof.
+    in property <bool> grant-remote;
+    // The CLI has access grants (`grants --json`, #1002): End now, Extend
+    // and Undo run; without them they are not available yet.
+    in property <bool> grants-live;
+    // A grant change is under way: the buttons wait.
+    in property <bool> grant-busy;
+    in property <string> reach;
+    // 0 idle, 1 checking, 2 reached directly, 3 still via relay, 4 no answer.
+    in property <int> check;
+    in property <string> check-text;
+    in property <[Fact]> device-recent;
+    in property <[Fact]> device-facts;
+    in-out property <bool> details-open;
+    // An ask pinned on top of its asker's page (Details from an ask).
+    in property <bool> pinned;
+    in property <AskRow> pinned-ask;
+    in property <string> pinned-cmd;
+    // An outgoing send: 0 none, 1 waiting for them to accept, 2 accepted
+    // without asking (their choice), 3 accepted, sending, 4 declined.
+    in property <int> send;
+    in property <string> send-title;
+    in property <string> send-sub;
+    in property <string> send-to;
+    // The device menu: Copy command lines.
+    in property <[string]> menu-cmds;
+    in-out property <bool> menu-open;
+
+    // This Mac.
+    in property <[HereRow]> here-lines;
+    // The Allowed here switches change something (step 4, #964).
+    in property <bool> allowed-live;
+    in property <[Fact]> here-recent;
+
+    in property <[AskRow]> asks;
+    in property <int> waiting;
+    in property <[EndingRow]> ending;
+    in property <[Fact]> activity;
+    in property <[FleetRow]> fleet;
+
+    // Settings: the curated rows.
+    in property <string> set-name;
+    in property <string> set-drop;
+    in property <bool> set-unpack;
+    in property <int> set-relay;
+    in property <[Choice]> relay-choices;
+    // The terminal Open a shell starts (Q4): "System default" first, then
+    // the ones found here.
+    in property <int> term-picked;
+    in property <[Choice]> terminal-choices;
+    // `auto-accept` is in the CLI (send-as-request): 0 Nobody, 1 My devices,
+    // 2 Chosen devices.
+    in property <bool> auto-accept-live;
+    in property <int> auto-accept;
+    in property <[Choice]> auto-accept-choices;
+    // The tray's settings: shown only when the tray answers.
+    in property <bool> tray-here;
+    in property <bool> set-login;
+    in property <string> version;
+    in property <[SettingRow]> advanced;
+    in property <[Choice]> device-choices;
+    in-out property <string> open-key;
+    in-out property <bool> show-advanced;
+    // The page's scroll position (a render scrolled to Advanced).
+    in-out property <length> page-y;
+    // The key whose change is with the CLI.
+    in property <string> busy-key;
+
+    // Let someone in: "", "sheet", "code", "long", "rwait".
+    in-out property <string> sheet;
+    in-out property <int> sheet-what;
+    in-out property <int> sheet-dev;
+    in-out property <int> sheet-len;
+    in property <[Choice]> sheet-devs;
+    in property <[Choice]> sheet-lens;
+    in property <[string]> sheet-untils;
+    in property <string> sheet-code;
+    in property <string> sheet-code-until;
+    // The device that made the code, when it is not this one.
+    in property <string> sheet-made-by;
+    // Codes are made here (the CLI prints them for the window).
+    in property <bool> sheet-live;
+    // Make a code (`tunlion add --via code --json`), I have a code (`tunlion
+    // join`) and Rename (`tunlion devices rename`) are sheets too: "make",
+    // "making", "mcode", "mdone", "join", "joining", "rename".
+    // Make a code's who: 0 a device of mine, 1 a person.
+    in-out property <int> make-kind;
+    in-out property <string> make-name;
+    // A line above the form, and the form locked to a person (Show code
+    // from Let someone in); "" for the plain Make a code.
+    in property <string> make-note;
+    // How the code ended: its line, and 1 done, 2 not done, 3 cancelled.
+    in property <string> make-line;
+    in property <int> make-tone;
+    // The sheet's one field: the code to join, or the new name.
+    in-out property <string> entry;
+
+    // The toast at the bottom of the panel: its text, an action, and a
+    // countdown ("10 s").
+    in property <string> toast;
+    in property <string> toast-action;
+    in property <string> toast-count;
+    in property <bool> toast-ok;
+
+    // The result of the last action; 1 done, 2 not done, 3 plain.
+    in property <int> status: 0;
+    in property <string> status-text;
+
+    callback select(string);
+    callback nav-move(int);
+    callback filter-edited(string);
+    callback pick(int, int);
+    callback accept-ask(int);
+    // "Yes, no end", the second step of Accept with no end.
+    callback accept-no-end(int);
+    callback decline-ask(int);
+    callback ask-details(int);
+    callback always-accept(string);
+    callback open-shell();
+    callback send-files();
+    callback open-folders();
+    callback ask-for-hour();
+    callback check-now();
+    callback copy(string);
+    callback copy-details();
+    callback menu-item(string);
+    callback end-now();
+    callback end-confirmed();
+    callback extend();
+    callback grant-cancel();
+    callback send-cancel();
+    callback let-end(int);
+    callback extend-ending(int);
+    callback allow-here(string, bool);
+    callback connect-device();
+    callback have-code();
+    callback start-tunlion();
+    callback retry();
+    callback toast-press();
+    callback toast-close();
+    callback show-code();
+    callback long-code();
+    callback cancel-code();
+    callback make-code(int, string);
+    callback join-code(string);
+    callback rename-device(string);
+    // key, value, device ("" every device), strength ("" unless prefer).
+    callback set-value(string, string, string, string);
+    // key, device.
+    callback unset(string, string);
+    callback reset-all();
+    callback choose-drop();
+    callback set-tray(string, bool);
+    callback set-terminal(string);
+
+    title: "tunlion";
+    min-width: 720px;
+    min-height: 480px;
+    preferred-width: 920px;
+    preferred-height: 640px;
+    background: Theme.bg;
+    default-font-size: TypeSize.body;
+
+    property <bool> confirm-reset;
+    property <bool> choosing-relay;
+    property <bool> choosing-terminal;
+    property <bool> choosing-auto;
+    property <bool> choosing-dev;
+    property <bool> choosing-len;
+    property <string> name-draft: set-name;
+    property <bool> is-device: sel != "requests" && sel != "activity" && sel != "this" && sel != "fleet" && sel != "settings";
+    property <[string]> what-words: ["ask to send files", "open folders", "open a shell", "connect to a service"];
+    property <[string]> what-labels: ["Send files", "Folders", "Shell", "A service…"];
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.modifiers.control || e.modifiers.meta) {
+                if (e.text == ",") {
+                    root.select("settings");
+                    return accept;
+                }
+                if (e.text == "1") {
+                    root.select("requests");
+                    return accept;
+                }
+                if (e.text == "2") {
+                    root.select("activity");
+                    return accept;
+                }
+                if (e.text == "f" || e.text == "k") {
+                    find.focus();
+                    return accept;
+                }
+            }
+            if (e.text == "/") {
+                find.focus();
+                return accept;
+            }
+            if (e.text == Key.Escape) {
+                // A code being made or shown ends with its sheet; a join
+                // under way finishes first.
+                if (root.sheet == "making" || root.sheet == "mcode") {
+                    root.cancel-code();
+                    return accept;
+                }
+                if (root.sheet == "joining") {
+                    return accept;
+                }
+                if (root.sheet != "") {
+                    root.sheet = "";
+                    return accept;
+                }
+                if (root.menu-open) {
+                    root.menu-open = false;
+                    return accept;
+                }
+                if (root.filter != "") {
+                    root.filter = "";
+                    root.filter-edited("");
+                    return accept;
+                }
+            }
+            if (e.text == Key.DownArrow && root.sheet == "") {
+                root.nav-move(1);
+                return accept;
+            }
+            if (e.text == Key.UpArrow && root.sheet == "") {
+                root.nav-move(-1);
+                return accept;
+            }
+            reject
+        }
+
+        HorizontalLayout {
+            padding-top: Space.s8;
+            padding-right: Space.s8;
+            padding-bottom: Space.s8;
+            // The sidebar: the device list.
+            VerticalLayout {
+                width: 232px;
+                padding-left: Space.s12;
+                padding-right: Space.s12;
+                padding-top: Space.s4;
+                padding-bottom: Space.s4;
+                spacing: Space.s2;
+                // Find: filters the list now; the palette comes later.
+                Rectangle {
+                    height: 30px;
+                    border-radius: Radius.control;
+                    border-width: 1px;
+                    border-color: find.has-focus ? Theme.ink : Theme.rule;
+                    background: Theme.surf;
+                    accessible-role: none;
+                    HorizontalLayout {
+                        padding-left: Space.s8;
+                        padding-right: Space.s8;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                commands: Icons.search;
+                                tone: Theme.sub;
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            if root.filter == "" && !find.has-focus: Text {
+                                x: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text: "Find…";
+                                color: Theme.sub;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                            find := TextInput {
+                                width: parent.width;
+                                height: parent.height;
+                                text <=> root.filter;
+                                single-line: true;
+                                font-size: TypeSize.body;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                                accessible-role: text-input;
+                                accessible-label: "Filter devices";
+                                edited => {
+                                    root.filter-edited(self.text);
+                                }
+                            }
+                        }
+                        Text {
+                            text: "⌘K";
+                            font-size: TypeSize.label;
+                            color: Theme.sub;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+                Rectangle {
+                    height: Space.s8 - Space.s2;
+                }
+                NavItem {
+                    text: "Requests";
+                    count: root.waiting;
+                    selected: root.sel == "requests";
+                    clicked => {
+                        root.select("requests");
+                    }
+                }
+                NavItem {
+                    text: "Activity";
+                    selected: root.sel == "activity";
+                    clicked => {
+                        root.select("activity");
+                    }
+                }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: devlist.preferred-height;
+                    devlist := VerticalLayout {
+                        alignment: start;
+                        spacing: Space.s2;
+                        if root.filter == "" || root.me.to-lowercase() == root.filter.to-lowercase(): SectionLabel {
+                            padding-left: Space.s8;
+                            padding-top: Space.s12;
+                            text: root.this-word.to-uppercase();
+                            spoken: root.this-word;
+                        }
+                        if root.filter == "" || root.me.to-lowercase() == root.filter.to-lowercase(): DeviceRow {
+                            device: { name: root.me, online: root.banner == 1 ? 0 : 1, person: false, line: root.banner == 1 ? "tunlion not running" : root.me-line, right: "", chip: "", spoken: root.this-word + ", " + root.me + ", " + root.me-line };
+                            selected: root.sel == "this";
+                            clicked => {
+                                root.select("this");
+                            }
+                        }
+                        if root.mine.length > 0: SectionLabel {
+                            padding-left: Space.s8;
+                            padding-top: Space.s12;
+                            text: "YOUR DEVICES";
+                            spoken: "Your devices";
+                        }
+                        for d in root.mine: DeviceRow {
+                            device: d;
+                            selected: root.sel == d.name;
+                            clicked => {
+                                root.select(d.name);
+                            }
+                        }
+                        if root.people.length > 0: SectionLabel {
+                            padding-left: Space.s8;
+                            padding-top: Space.s12;
+                            text: "PEOPLE";
+                            spoken: "People";
+                        }
+                        for d in root.people: DeviceRow {
+                            device: d;
+                            selected: root.sel == d.name;
+                            clicked => {
+                                root.select(d.name);
+                            }
+                        }
+                        if root.filter != "" && root.mine.length == 0 && root.people.length == 0: Text {
+                            text: "No device matches \"" + root.filter + "\".";
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.as-of != "": Text {
+                    text: "Devices as of " + root.as-of;
+                    font-size: TypeSize.label;
+                    color: Theme.sub;
+                    accessible-role: AccessibleRole.text;
+                }
+                if root.fleet-here: NavItem {
+                    text: "Fleet";
+                    selected: root.sel == "fleet";
+                    clicked => {
+                        root.select("fleet");
+                    }
+                }
+                NavItem {
+                    text: "Settings";
+                    hint: "⌘,";
+                    selected: root.sel == "settings";
+                    clicked => {
+                        root.select("settings");
+                    }
+                }
+            }
+            // The raised panel.
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Theme.surf;
+                border-width: 1px;
+                border-color: Theme.rule;
+                border-radius: Radius.panel;
+                clip: true;
+                VerticalLayout {
+                    if root.banner != 0: Rectangle {
+                        background: Theme.soft;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: root.banner-text;
+                        HorizontalLayout {
+                            padding-top: Space.s8;
+                            padding-bottom: Space.s8;
+                            padding-left: Space.s16;
+                            padding-right: Space.s12;
+                            spacing: 10px;
+                            Text {
+                                text: root.banner-text;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                                accessible-role: none;
+                            }
+                            if root.banner == 2 && root.as-of != "": Text {
+                                text: "as of " + root.as-of;
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                vertical-alignment: center;
+                            }
+                            if root.banner == 1: Button {
+                                text: "Start tunlion";
+                                icon: Icons.play;
+                                kind: ButtonKind.primary;
+                                clicked => {
+                                    root.start-tunlion();
+                                }
+                            }
+                            if root.banner == 2: Button {
+                                text: "Retry";
+                                clicked => {
+                                    root.retry();
+                                }
+                            }
+                        }
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.rule;
+                        }
+                    }
+                    Flickable {
+                        vertical-stretch: 1;
+                        // tunlion stopped or a read failed: the data stays,
+                        // dimmed (design section 4), still readable: at 0.85
+                        // the secondary text keeps 4.5:1 on the panel (light
+                        // 4.74, dark 4.95); at 0.7 it fell to 3.4.
+                        opacity: root.banner != 0 ? 0.85 : 1;
+                        content-height: page.preferred-height;
+                        content-y <=> root.page-y;
+                        page := VerticalLayout {
+                            padding: Space.s24;
+                            spacing: 0px;
+                            alignment: start;
+            
+                            // Requests.
+                            if root.sel == "requests": VerticalLayout {
+                                PageHead {
+                                    title: "Requests";
+                                    sub: root.waiting > 0 ? root.waiting + " waiting on you" : "Nothing waiting";
+                                }
+                                if root.asks.length > 0: SectionLabel {
+                                    text: "WAITING ON YOU · " + root.waiting;
+                                    spoken: "Waiting on you, " + root.waiting;
+                                }
+                                VerticalLayout {
+                                    accessible-role: list;
+                                    accessible-label: "Waiting on you, " + root.waiting;
+                                    for a in root.asks: AskCard {
+                                        ask: a;
+                                        wide: true;
+                                        pick(k) => {
+                                            root.pick(a.id, k);
+                                        }
+                                        accept-ask => {
+                                            root.accept-ask(a.id);
+                                        }
+                                        accept-no-end => {
+                                            root.accept-no-end(a.id);
+                                        }
+                                        decline-ask => {
+                                            root.decline-ask(a.id);
+                                        }
+                                        details => {
+                                            root.ask-details(a.id);
+                                        }
+                                        always => {
+                                            root.always-accept(a.peer);
+                                        }
+                                    }
+                                }
+                                if root.asks.length > 0: Text {
+                                    text: "Accept gives the length you pick. A file send asks once, for that transfer. Return never accepts.";
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                    wrap: word-wrap;
+                                }
+                                if root.ending.length > 0: SectionLabel {
+                                    text: "ENDING SOON";
+                                    spoken: "Ending soon";
+                                }
+                                for e in root.ending: VerticalLayout {
+                                    padding-top: Space.s8;
+                                    padding-bottom: 10px;
+                                    spacing: Space.s8;
+                                    accessible-role: list-item;
+                                    accessible-label: e.title + ", " + e.sub;
+                                    VerticalLayout {
+                                        spacing: Space.s2;
+                                        Text {
+                                            text: e.title;
+                                            font-weight: 600;
+                                            color: Theme.ink;
+                                            accessible-role: none;
+                                        }
+                                        Text {
+                                            text: e.sub;
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            accessible-role: none;
+                                        }
+                                    }
+                                    if e.done == "": HorizontalLayout {
+                                        spacing: Space.s8;
+                                        Button {
+                                            text: "Let it end";
+                                            clicked => {
+                                                root.let-end(e.key);
+                                            }
+                                        }
+                                        Button {
+                                            text: "Extend 1 hour";
+                                            enabled: root.grants-live && !root.grant-busy;
+                                            spoken: root.grants-live ? "Extend 1 hour" : "Extend 1 hour, not available yet";
+                                            clicked => {
+                                                root.extend-ending(e.key);
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if e.done != "": Text {
+                                        height: 32px;
+                                        text: e.done;
+                                        font-weight: 600;
+                                        color: Theme.sub;
+                                        vertical-alignment: center;
+                                    }
+                                    Rule { }
+                                }
+                                if root.ending.length > 0 && !root.grants-live: Text {
+                                    text: "Extending access from the window arrives with access grants on this device.";
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                    wrap: word-wrap;
+                                }
+                                if root.asks.length == 0 && root.ending.length == 0 && !root.loading: VerticalLayout {
+                                    padding-top: Space.s24;
+                                    spacing: Space.s4;
+                                    Text {
+                                        text: "Nothing is waiting on you.";
+                                        color: Theme.ink;
+                                    }
+                                    Text {
+                                        text: "New asks show here and as a notification.";
+                                        font-size: TypeSize.small;
+                                        color: Theme.sub;
+                                    }
+                                }
+                            }
+
+                            // Activity.
+                            if root.sel == "activity": VerticalLayout {
+                                PageHead {
+                                    title: "Activity";
+                                    sub: "Lately, on " + root.this-lower;
+                                }
+                                Rectangle {
+                                    height: Space.s12;
+                                }
+                                for f in root.activity: FactLine {
+                                    fact: f;
+                                    label-width: 40px;
+                                }
+                                if root.activity.length == 0 && !root.loading: Text {
+                                    text: "Nothing yet. Files sent and received show here.";
+                                    color: Theme.sub;
+                                }
+                            }
+
+                            // This Mac.
+                            if root.sel == "this": VerticalLayout {
+                                HorizontalLayout {
+                                    spacing: Space.s8;
+                                    Text {
+                                        text: root.me;
+                                        font-size: TypeSize.display;
+                                        font-weight: 650;
+                                        color: Theme.ink;
+                                        overflow: elide;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        StatusDot {
+                                            outline: root.banner == 1;
+                                            tone: root.banner == 1 ? Theme.sub : Theme.ok;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.this-lower + (root.banner == 1 ? " · not running" : " · running");
+                                        color: Theme.sub;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                    Button {
+                                        text: "Let someone in…";
+                                        icon: Icons.add;
+                                        clicked => {
+                                            root.sheet = "sheet";
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.me-sub;
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                }
+                                SectionLabel {
+                                    text: "WHO CAN DO WHAT HERE";
+                                    spoken: "Who can do what here";
+                                }
+                                Rule { }
+                                for l in root.here-lines: Rectangle {
+                                    min-height: 40px;
+                                    accessible-role: none;
+                                    HorizontalLayout {
+                                        padding-top: Space.s4;
+                                        padding-bottom: Space.s4;
+                                        spacing: 10px;
+                                        Text {
+                                            text: l.label;
+                                            width: 150px;
+                                            font-weight: 500;
+                                            color: Theme.ink;
+                                            vertical-alignment: center;
+                                        }
+                                        if !l.allowed: Text {
+                                            text: "Off on " + root.this-lower + ": nobody, whatever the rules say.";
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                        if l.allowed && l.who.length == 0: Text {
+                                            text: l.nobody;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                        if l.allowed && l.who.length > 0: HorizontalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 0px;
+                                            for w[i] in l.who: HorizontalLayout {
+                                                spacing: Space.s4;
+                                                Text {
+                                                    text: (i > 0 ? ", " : "") + w.name;
+                                                    color: Theme.ink;
+                                                    vertical-alignment: center;
+                                                }
+                                                if w.chip != "": VerticalLayout {
+                                                    alignment: center;
+                                                    Chip {
+                                                        text: "until " + w.chip;
+                                                    }
+                                                }
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        // The switch is `tunlion never`; it shows only once a
+                                        // read says its state truthfully (no CLI read does yet).
+                                        if root.allowed-live: Text {
+                                            text: "Allowed here";
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.allowed-live: VerticalLayout {
+                                            alignment: center;
+                                            Toggle {
+                                                checked: l.allowed;
+                                                spoken: l.label + ": allowed here";
+                                                toggled(v) => {
+                                                    root.allow-here(l.cap, v);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    padding-top: Space.s16;
+                                    spacing: Space.s8;
+                                    Button {
+                                        text: "Connect another device…";
+                                        clicked => {
+                                            root.connect-device();
+                                        }
+                                    }
+                                    Button {
+                                        text: "I have a code…";
+                                        clicked => {
+                                            root.have-code();
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                if root.here-recent.length > 0: SectionLabel {
+                                    text: "RECENT HERE";
+                                    spoken: "Recent here";
+                                }
+                                for f in root.here-recent: FactLine {
+                                    fact: f;
+                                    label-width: 40px;
+                                }
+                            }
+
+                            // A device.
+                            if root.is-device: VerticalLayout {
+                                if root.pinned: VerticalLayout {
+                                    SectionLabel {
+                                        padding-top: 0px;
+                                        text: "ASKING NOW";
+                                        spoken: "Asking now";
+                                    }
+                                    AskCard {
+                                        ask: root.pinned-ask;
+                                        show-details: false;
+                                        wide: true;
+                                        pick(k) => {
+                                            root.pick(root.pinned-ask.id, k);
+                                        }
+                                        accept-ask => {
+                                            root.accept-ask(root.pinned-ask.id);
+                                        }
+                                        accept-no-end => {
+                                            root.accept-no-end(root.pinned-ask.id);
+                                        }
+                                        decline-ask => {
+                                            root.decline-ask(root.pinned-ask.id);
+                                        }
+                                    }
+                                    Why {
+                                        text: "In the terminal:";
+                                        cmd: root.pinned-cmd;
+                                        action: "Copy";
+                                        act => {
+                                            root.copy(root.pinned-cmd);
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: Space.s16;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: Space.s8;
+                                    Text {
+                                        text: root.device.name;
+                                        font-size: TypeSize.display;
+                                        font-weight: 650;
+                                        color: Theme.ink;
+                                        overflow: elide;
+                                    }
+                                    if root.device.person: VerticalLayout {
+                                        alignment: center;
+                                        Tag {
+                                            text: "person";
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: Space.s4;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            StatusDot {
+                                                outline: root.device.online != 1;
+                                                tone: root.device.online == 1 ? Theme.ok : Theme.sub;
+                                            }
+                                        }
+                                    }
+                                    // Status is words, never a button.
+                                    Text {
+                                        text: root.device-status;
+                                        color: Theme.sub;
+                                        vertical-alignment: center;
+                                        accessible-role: AccessibleRole.text;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                    Button {
+                                        width: Control.height;
+                                        icon: Icons.dots;
+                                        text: "";
+                                        spoken: "More for " + root.device.name;
+                                        clicked => {
+                                            root.menu-open = !root.menu-open;
+                                        }
+                                    }
+                                }
+                                Text {
+                                    text: root.device-sub;
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                }
+                                // The verbs first. None is primary: the one
+                                // primary per screen is Accept or Show code.
+                                HorizontalLayout {
+                                    padding-top: Space.s16;
+                                    spacing: Space.s8;
+                                    if !root.device.person: Button {
+                                        text: "Open a shell";
+                                        icon: Icons.shell;
+                                        enabled: root.can-shell;
+                                        spoken: root.can-shell ? "Open a shell on " + root.device.name + ", in the terminal" : "Open a shell, not available: " + root.why;
+                                        clicked => {
+                                            root.open-shell();
+                                        }
+                                    }
+                                    Button {
+                                        text: "Send files…";
+                                        icon: Icons.send;
+                                        enabled: root.can-files;
+                                        clicked => {
+                                            root.send-files();
+                                        }
+                                    }
+                                    if !root.device.person: Button {
+                                        text: "Open folders";
+                                        icon: Icons.folder;
+                                        enabled: root.can-folders;
+                                        clicked => {
+                                            root.open-folders();
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                if root.why-kind == 1: Why {
+                                    text: root.why;
+                                }
+                                if root.why-kind == 2: Why {
+                                    text: root.why;
+                                    action: "Ask for 1 hour";
+                                    act => {
+                                        root.ask-for-hour();
+                                    }
+                                }
+                                if root.why-kind == 3: Why {
+                                    text: root.why;
+                                    cmd: root.why-cmd;
+                                }
+                                // An outgoing send is an offer until they accept.
+                                if root.send != 0: Rectangle {
+                                    accessible-role: none;
+                                    VerticalLayout {
+                                        padding-top: Space.s12 + Space.s8;
+                                        padding-bottom: 10px;
+                                        spacing: Space.s8;
+                                        VerticalLayout {
+                                            spacing: Space.s2;
+                                            Text {
+                                                text: root.send-title;
+                                                font-weight: 600;
+                                                color: Theme.ink;
+                                            }
+                                            Text {
+                                                text: root.send-sub;
+                                                font-size: TypeSize.small;
+                                                color: Theme.sub;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.s8;
+                                            if root.send == 1: VerticalLayout {
+                                                alignment: center;
+                                                Mark {
+                                                    size: 16px;
+                                                    pulse: true;
+                                                }
+                                            }
+                                            if root.send == 3: VerticalLayout {
+                                                alignment: center;
+                                                StatusDot { }
+                                            }
+                                            Text {
+                                                text: root.send == 1 ? "Waiting for " + root.send-to + " to accept…" : root.send == 2 ? "Sending. " + root.send-to + " accepts files from " + root.this-lower + " without asking." : root.send == 3 ? root.send-to + " accepted. Sending…" : root.send-to + " declined. Nothing was sent.";
+                                                color: Theme.ink;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                wrap: word-wrap;
+                                            }
+                                            Button {
+                                                text: root.send == 4 ? "Close" : "Cancel";
+                                                clicked => {
+                                                    root.send-cancel();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
+                                }
+                                // The two plain lines.
+                                VerticalLayout {
+                                    padding-top: Space.s16 + Space.s4;
+                                    Rule { }
+                                    for l[i] in root.device-lines: PlainLine {
+                                        line: l;
+                                        if i == root.grant-line && root.grant-step == 0: HorizontalLayout {
+                                            spacing: Space.s8;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Button {
+                                                    text: root.grant-remote ? "End now…" : "End now";
+                                                    enabled: root.grant-remote || (root.grants-live && !root.grant-busy);
+                                                    spoken: "End " + root.device.name + "'s access now";
+                                                    clicked => {
+                                                        root.end-now();
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Button {
+                                                    text: root.grant-remote ? "Extend 1 hour…" : "Extend 1 hour";
+                                                    enabled: root.grant-remote || (root.grants-live && !root.grant-busy);
+                                                    clicked => {
+                                                        root.extend();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if i == root.grant-line && root.grant-step == 2: HorizontalLayout {
+                                            spacing: Space.s8;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Button {
+                                                    text: "Cancel";
+                                                    clicked => {
+                                                        root.grant-cancel();
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Button {
+                                                    text: "Confirm with " + Words.proof;
+                                                    icon: Icons.touch;
+                                                    kind: ButtonKind.primary;
+                                                    clicked => {
+                                                        root.end-confirmed();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if i == root.grant-line && root.grant-step == 3: HorizontalLayout {
+                                            spacing: Space.s8;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Mark {
+                                                    size: 16px;
+                                                    pulse: true;
+                                                }
+                                            }
+                                            Text {
+                                                text: Words.proof + "…";
+                                                color: Theme.ink;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.grant-line >= 0 && !root.grant-remote && !root.grants-live: Why {
+                                    text: "Ending and extending access from the window arrive with access grants on this device.";
+                                }
+                                if root.grant-step == 2: Why {
+                                    text: root.grant-confirm-sub;
+                                }
+                                if root.grant-step == 1: Rectangle {
+                                    border-width: 1px;
+                                    border-color: Theme.ink;
+                                    border-radius: Radius.card;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: root.grant-confirm;
+                                    VerticalLayout {
+                                        padding: Space.s12;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            spacing: Space.s4;
+                                            Text {
+                                                text: root.grant-confirm;
+                                                font-weight: 600;
+                                                color: Theme.ink;
+                                                wrap: word-wrap;
+                                            }
+                                            Text {
+                                                text: root.grant-confirm-sub;
+                                                font-size: TypeSize.small;
+                                                color: Theme.sub;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            spacing: Space.s8;
+                                            Button {
+                                                text: "Cancel";
+                                                clicked => {
+                                                    root.grant-cancel();
+                                                }
+                                            }
+                                            Button {
+                                                text: "End access";
+                                                spoken: root.grant-confirm;
+                                                clicked => {
+                                                    root.end-confirmed();
+                                                }
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.grant-done != "": HorizontalLayout {
+                                    padding-top: 10px;
+                                    spacing: Space.s8;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        StatusDot { }
+                                    }
+                                    Text {
+                                        text: root.grant-done;
+                                        font-size: TypeSize.small;
+                                        font-weight: 600;
+                                        color: Theme.ok;
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                // Reachability: one sentence, and Check now
+                                // apart from the status.
+                                HorizontalLayout {
+                                    padding-top: Space.s16 + Space.s4;
+                                    spacing: Space.s12;
+                                    Text {
+                                        text: root.reach;
+                                        color: Theme.ink;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        wrap: word-wrap;
+                                        accessible-role: AccessibleRole.text;
+                                    }
+                                    if root.device.online != 1: Button {
+                                        text: "Copy details";
+                                        icon: Icons.copy;
+                                        clicked => {
+                                            root.copy-details();
+                                        }
+                                    }
+                                    if root.device.online == 1: Button {
+                                        text: "Check now";
+                                        enabled: root.check != 1;
+                                        spoken: "Check now: can " + root.this-lower + " reach " + root.device.name;
+                                        clicked => {
+                                            root.check-now();
+                                        }
+                                    }
+                                }
+                                if root.check != 0: HorizontalLayout {
+                                    padding-top: 6px;
+                                    spacing: 6px;
+                                    accessible-role: AccessibleRole.text;
+                                    accessible-label: root.check-text;
+                                    if root.check == 1: VerticalLayout {
+                                        alignment: center;
+                                        Mark {
+                                            size: 14px;
+                                            pulse: true;
+                                        }
+                                    }
+                                    if root.check == 2 || root.check == 3: VerticalLayout {
+                                        alignment: center;
+                                        StatusDot {
+                                            tone: root.check == 2 ? Theme.ok : Theme.sub;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.check-text;
+                                        font-size: TypeSize.small;
+                                        font-weight: root.check == 2 ? 600 : 400;
+                                        color: root.check == 2 ? Theme.ok : Theme.ink;
+                                        vertical-alignment: center;
+                                        accessible-role: none;
+                                    }
+                                    if root.check == 3: Button {
+                                        kind: ButtonKind.quiet;
+                                        height: 20px;
+                                        text: "Copy details";
+                                        clicked => {
+                                            root.copy-details();
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                if root.device-recent.length > 0: SectionLabel {
+                                    text: "RECENT";
+                                    spoken: "Recent";
+                                }
+                                for f in root.device-recent: FactLine {
+                                    fact: f;
+                                    label-width: 40px;
+                                }
+                                // Details, folded away: no raw keys.
+                                VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    HorizontalLayout {
+                                        padding-top: Space.s8;
+                                        Button {
+                                            kind: ButtonKind.quiet;
+                                            icon: root.details-open ? Icons.chev-down : Icons.chev-right;
+                                            text: "Details (address, groups, joined how)";
+                                            clicked => {
+                                                root.details-open = !root.details-open;
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.details-open: VerticalLayout {
+                                        padding-top: Space.s8;
+                                        for f in root.device-facts: FactLine {
+                                            fact: f;
+                                            mono: f.label == "Address";
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Fleet, read-only.
+                            if root.sel == "fleet": VerticalLayout {
+                                PageHead {
+                                    title: "Fleet";
+                                    sub: "Changes to all your devices. " + root.this-word + " is your primary device, so this page is here.";
+                                }
+                                VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    for r in root.fleet: Rectangle {
+                                        min-height: 40px;
+                                        accessible-role: list-item;
+                                        accessible-label: r.label + (r.count != "" ? ", " + r.count : "") + ", " + r.sub;
+                                        HorizontalLayout {
+                                            padding-top: Space.s4;
+                                            padding-bottom: Space.s4;
+                                            spacing: 10px;
+                                            HorizontalLayout {
+                                                width: 170px;
+                                                spacing: Space.s4;
+                                                Text {
+                                                    text: r.label;
+                                                    font-weight: 500;
+                                                    color: Theme.ink;
+                                                    vertical-alignment: center;
+                                                    accessible-role: none;
+                                                }
+                                                Text {
+                                                    text: r.count;
+                                                    color: Theme.sub;
+                                                    vertical-alignment: center;
+                                                    accessible-role: none;
+                                                }
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                }
+                                            }
+                                            Text {
+                                                text: r.sub;
+                                                color: Theme.sub;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                accessible-role: none;
+                                            }
+                                        }
+                                        Rectangle {
+                                            y: parent.height - 1px;
+                                            height: 1px;
+                                            background: Theme.rule;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Settings: the curated rows, then Advanced.
+                            if root.sel == "settings": VerticalLayout {
+                                PageHead {
+                                    title: "Settings";
+                                    sub: "Changes apply at once.";
+                                }
+                                VerticalLayout {
+                                    padding-top: Space.s12;
+                                    Rule { }
+                                    SetRow {
+                                        label: "This device's name";
+                                        sub: "Saved on Enter";
+                                        command: "tl set name " + root.set-name;
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            TextField {
+                                                width: 200px;
+                                                text <=> root.name-draft;
+                                                enabled: root.busy-key == "";
+                                                spoken: "This device's name";
+                                                accepted => {
+                                                    root.set-value("name", root.name-draft, "", "");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "Received files go to";
+                                        command: "tl set drop-dir " + root.set-drop;
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        Text {
+                                            text: root.set-drop;
+                                            font-family: Words.mono;
+                                            font-size: TypeSize.small;
+                                            color: Theme.sub;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Button {
+                                                text: "Choose…";
+                                                enabled: root.busy-key == "";
+                                                spoken: "Choose where received files go";
+                                                clicked => {
+                                                    root.choose-drop();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Shown once `set --json` lists auto-accept (send-as-request).
+                                    if root.auto-accept-live: SetRow {
+                                        label: "Accept files without asking";
+                                        sub: root.auto-accept == 0 ? "Every send asks first, even from your devices" : root.auto-accept == 1 ? "Your devices send straight in. Others still ask." : "Only the devices you chose send straight in.";
+                                        command: "tl set auto-accept " + root.auto-accept-choices[root.auto-accept].value;
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SelectField {
+                                                width: 190px;
+                                                choices: root.auto-accept-choices;
+                                                picked: root.auto-accept;
+                                                enabled: root.busy-key == "";
+                                                spoken: "Accept files without asking";
+                                                open <=> root.choosing-auto;
+                                                pick(i) => {
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.choosing-auto && root.auto-accept-live: HorizontalLayout {
+                                        alignment: end;
+                                        padding-right: 40px;
+                                        SelectList {
+                                            width: 190px;
+                                            choices: root.auto-accept-choices;
+                                            picked: root.auto-accept;
+                                            spoken: "Accept files without asking";
+                                            dismissed => {
+                                                root.choosing-auto = false;
+                                            }
+                                            chosen(i) => {
+                                                root.choosing-auto = false;
+                                                root.set-value("auto-accept", root.auto-accept-choices[i].value, "", "");
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "Unpack received archives";
+                                        command: "tl set auto-extract " + (root.set-unpack ? "on" : "off");
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Toggle {
+                                                checked: root.set-unpack;
+                                                enabled: root.busy-key == "";
+                                                spoken: "Unpack received archives";
+                                                toggled(v) => {
+                                                    root.set-value("auto-extract", v ? "on" : "off", "", "");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "Start tunlion at login";
+                                        sub: root.tray-here ? "" : "Set in the menu bar's tunlion menu.";
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Toggle {
+                                                checked: root.set-login;
+                                                enabled: root.tray-here;
+                                                spoken: "Start tunlion at login";
+                                                toggled(v) => {
+                                                    root.set-tray("login", v);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // TODO(W6): Lockdown ("Locked down: no remote access to this
+                                    // device") and shell into the primary device belong here,
+                                    // on the primary only, once W6 lands its `tunlion set` key.
+                                    // No row until then: no switch that does nothing.
+                                    SetRow {
+                                        label: "Connection";
+                                        sub: root.set-relay == 0 ? "Direct when it can, the relay when it must" : "";
+                                        command: root.relay-choices.length > 0 ? "tl set relay " + root.relay-choices[root.set-relay].value : "";
+                                        copy(c) => {
+                                            root.copy(c);
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SelectField {
+                                                width: 190px;
+                                                choices: root.relay-choices;
+                                                picked: root.set-relay;
+                                                enabled: root.busy-key == "";
+                                                spoken: "Connection";
+                                                open <=> root.choosing-relay;
+                                                // Stepping writes nothing; a
+                                                // choice from the list does.
+                                                pick(i) => {
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.choosing-relay: HorizontalLayout {
+                                        alignment: end;
+                                        padding-right: 40px;
+                                        SelectList {
+                                            width: 190px;
+                                            choices: root.relay-choices;
+                                            picked: root.set-relay;
+                                            spoken: "Connection";
+                                            dismissed => {
+                                                root.choosing-relay = false;
+                                            }
+                                            chosen(i) => {
+                                                root.choosing-relay = false;
+                                                root.set-value("relay", root.relay-choices[i].value, "", "");
+                                            }
+                                        }
+                                    }
+                                    SetRow {
+                                        label: "Open a shell in";
+                                        sub: root.term-picked == 0 ? "The terminal this computer opens by default" : "";
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SelectField {
+                                                width: 190px;
+                                                choices: root.terminal-choices;
+                                                picked: root.term-picked;
+                                                spoken: "Open a shell in";
+                                                open <=> root.choosing-terminal;
+                                                pick(i) => {
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.choosing-terminal: HorizontalLayout {
+                                        alignment: end;
+                                        padding-right: 40px;
+                                        SelectList {
+                                            width: 190px;
+                                            choices: root.terminal-choices;
+                                            picked: root.term-picked;
+                                            spoken: "Open a shell in";
+                                            dismissed => {
+                                                root.choosing-terminal = false;
+                                            }
+                                            chosen(i) => {
+                                                root.choosing-terminal = false;
+                                                root.set-terminal(root.terminal-choices[i].value);
+                                            }
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    padding-top: Space.s16;
+                                    Rule { }
+                                    HorizontalLayout {
+                                        padding-top: Space.s8;
+                                        Button {
+                                            kind: ButtonKind.quiet;
+                                            icon: root.show-advanced ? Icons.chev-down : Icons.chev-right;
+                                            text: "Advanced settings…";
+                                            clicked => {
+                                                root.show-advanced = !root.show-advanced;
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                    if root.show-advanced: VerticalLayout {
+                                        padding-top: Space.s8;
+                                        HorizontalLayout {
+                                            padding-bottom: 6px;
+                                            spacing: Space.s4;
+                                            Text {
+                                                text: "Every key of";
+                                                font-size: TypeSize.small;
+                                                color: Theme.sub;
+                                                vertical-alignment: center;
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Cmd {
+                                                    text: "tl set";
+                                                }
+                                            }
+                                            Text {
+                                                text: "(the curated rows above are among them).";
+                                                font-size: TypeSize.small;
+                                                color: Theme.sub;
+                                                vertical-alignment: center;
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                        Rule { }
+                                        if root.loading: Text {
+                                            text: "Loading";
+                                            color: Theme.sub;
+                                        }
+                                        for s in root.advanced: SettingItem {
+                                            setting: s;
+                                            open: root.open-key == s.key;
+                                            busy: root.busy-key != "";
+                                            devices: root.device-choices;
+                                            toggle-open => {
+                                                root.open-key = root.open-key == s.key ? "" : s.key;
+                                            }
+                                            set-value(v, d, st) => {
+                                                root.set-value(s.key, v, d, st);
+                                            }
+                                            unset(d) => {
+                                                root.unset(s.key, d);
+                                            }
+                                            copy(c) => {
+                                                root.copy(c);
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            padding-top: Space.s12;
+                                            spacing: Space.s8;
+                                            if !root.confirm-reset: Button {
+                                                text: "Reset all…";
+                                                enabled: root.busy-key == "";
+                                                clicked => {
+                                                    root.confirm-reset = true;
+                                                }
+                                            }
+                                            if root.confirm-reset: Text {
+                                                text: "Reset every setting to its default?";
+                                                color: Theme.ink;
+                                                vertical-alignment: center;
+                                            }
+                                            if root.confirm-reset: Button {
+                                                text: "Cancel";
+                                                clicked => {
+                                                    root.confirm-reset = false;
+                                                }
+                                            }
+                                            if root.confirm-reset: Button {
+                                                text: "Reset all";
+                                                spoken: "Reset every setting and every device's own values";
+                                                clicked => {
+                                                    root.confirm-reset = false;
+                                                    root.reset-all();
+                                                }
+                                            }
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                SectionLabel {
+                                    text: "ABOUT";
+                                    spoken: "About";
+                                }
+                                Text {
+                                    text: "tunlion " + root.version + " · Made with Slint";
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                }
+                            }
+                        }
+                    }
+                    // The result of the last action.
+                    if root.status != 0 && root.toast == "": Rectangle {
+                        height: max(36px, st-text.preferred-height + 16px);
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: root.status-text;
+                        Rectangle {
+                            y: 0;
+                            height: 1px;
+                            background: Theme.rule;
+                        }
+                        HorizontalLayout {
+                            padding-left: Space.s24;
+                            padding-right: Space.s24;
+                            spacing: Space.s8;
+                            if root.status == 1: VerticalLayout {
+                                alignment: center;
+                                StatusDot {
+                                    tone: Theme.ok;
+                                }
+                            }
+                            // The CLI's whole answer: a warning is never cut off.
+                            st-text := Text {
+                                text: root.status-text;
+                                font-size: TypeSize.small;
+                                font-weight: root.status == 1 ? 600 : 400;
+                                color: root.status == 1 ? Theme.ok : root.status == 2 ? Theme.bad : Theme.sub;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                wrap: word-wrap;
+                                accessible-role: none;
+                            }
+                        }
+                    }
+                }
+                // The device menu: Copy command for each verb, then the rest,
+                // destructive last, each ending in "…".
+                if root.menu-open && root.is-device: Rectangle {
+                    x: parent.width - self.width - Space.s24;
+                    y: 58px;
+                    width: 250px;
+                    height: menu.preferred-height;
+                    background: Theme.surf;
+                    border-width: 1px;
+                    border-color: Theme.rule;
+                    border-radius: Radius.card;
+                    accessible-role: list;
+                    accessible-label: "More for " + root.device.name;
+                    menu := VerticalLayout {
+                        padding: Space.s4;
+                        Text {
+                            height: 20px;
+                            text: "  COPY COMMAND";
+                            font-size: TypeSize.label;
+                            font-weight: 600;
+                            color: Theme.sub;
+                            vertical-alignment: center;
+                        }
+                        for c in root.menu-cmds: Row {
+                            min-height: Control.item-height;
+                            spoken: "Copy command: " + c;
+                            clicked => {
+                                root.menu-open = false;
+                                root.copy(c);
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Icon {
+                                    size: 13px;
+                                    commands: Icons.copy;
+                                    tone: Theme.sub;
+                                }
+                            }
+                            Text {
+                                text: c;
+                                font-family: Words.mono;
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle {
+                            height: 9px;
+                            Rule {
+                                y: 4px;
+                            }
+                        }
+                        for m in (root.device.person ? ["Copy details"] : ["Rename…", "Copy details"]): Row {
+                            min-height: Control.item-height;
+                            spoken: m;
+                            clicked => {
+                                root.menu-open = false;
+                                root.menu-item(m);
+                            }
+                            Text {
+                                text: m;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                        }
+                        // TODO(requests/#1037): "Lost or stolen…" (`tunlion freeze`)
+                        // and "Remove…" (`tunlion remove`) need owner proof, which
+                        // this window cannot give yet. They come back as one-touch
+                        // actions on the device's card once Touch ID (#1037) and the
+                        // requests lane land; until then they are hidden, and
+                        // menu-item has no case for them.
+                    }
+                }
+                // A toast: Undo after a narrowing, the first-close note, a
+                // join, "Copied".
+                if root.toast != "": Rectangle {
+                    x: Space.s16;
+                    y: parent.height - self.height - Space.s16;
+                    width: parent.width - 2 * Space.s16;
+                    height: 44px;
+                    background: Theme.surf;
+                    border-width: 1px;
+                    border-color: Theme.ink;
+                    border-radius: Radius.card;
+                    accessible-role: AccessibleRole.text;
+                    accessible-label: root.toast;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: Space.s8;
+                        spacing: 10px;
+                        if root.toast-ok: VerticalLayout {
+                            alignment: center;
+                            StatusDot { }
+                        }
+                        Text {
+                            text: root.toast;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        if root.toast-action != "": VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: root.toast-action;
+                                enabled: !root.grant-busy;
+                                clicked => {
+                                    root.toast-press();
+                                }
+                            }
+                        }
+                        if root.toast-count != "": Text {
+                            text: root.toast-count;
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            vertical-alignment: center;
+                        }
+                        if root.toast-count == "": VerticalLayout {
+                            alignment: center;
+                            Button {
+                                kind: ButtonKind.quiet;
+                                height: 20px;
+                                text: root.toast-action == "" ? "Got it" : "Close";
+                                is-default: true;
+                                clicked => {
+                                    root.toast-close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Let someone in: one sheet over the window, under the title bar.
+        if root.sheet != "": Rectangle {
+            background: Theme.dark ? #00000073 : #1d1c1a47;
+            accessible-role: none;
+            TouchArea { }
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: 0px;
+                width: 520px;
+                height: body.preferred-height;
+                background: Theme.surf;
+                border-width: 1px;
+                border-color: Theme.rule;
+                border-radius: Radius.panel;
+                accessible-role: AccessibleRole.groupbox;
+                accessible-label: body.title;
+                body := VerticalLayout {
+                    padding-left: Space.s24;
+                    padding-right: Space.s24;
+                    padding-top: 20px;
+                    padding-bottom: 20px;
+                    spacing: Space.s12;
+                    property <bool> remote: root.sheet-dev > 0;
+                    property <string> on-name: root.sheet-dev > 0 && root.sheet-dev < root.sheet-devs.length ? root.sheet-devs[root.sheet-dev].value : root.this-lower;
+                    property <string> until: root.sheet-len < root.sheet-untils.length ? root.sheet-untils[root.sheet-len] : "";
+                    property <string> what: root.what-words[root.sheet-what];
+                    property <bool> made: root.sheet == "make" || root.sheet == "making" || root.sheet == "mdone";
+                    property <string> title: body.made ? "Make a code"
+                        : root.sheet == "mcode" ? "Give them this code"
+                        : root.sheet == "join" || root.sheet == "joining" ? "I have a code"
+                        : root.sheet == "rename" ? "Rename " + root.device.name
+                        : "Let someone in";
+                    if body.made || root.sheet == "mcode" || root.sheet == "join" || root.sheet == "joining" || root.sheet == "rename": Text {
+                        text: body.title;
+                        font-size: TypeSize.title;
+                        font-weight: 650;
+                        color: Theme.ink;
+                    }
+                    if root.sheet == "make" && root.make-note != "": Text {
+                        text: root.make-note;
+                        font-size: TypeSize.small;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "make" && root.make-note == "": VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "WHO IS IT FOR";
+                            font-size: TypeSize.label;
+                            font-weight: 600;
+                            color: Theme.sub;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: kseg.preferred-width;
+                                border-width: 1px;
+                                border-color: Theme.rule;
+                                border-radius: Radius.control;
+                                kseg := HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    for k[i] in ["A device of mine", "A person"]: Rectangle {
+                                        height: 26px;
+                                        width: kt.preferred-width + 20px;
+                                        border-radius: Radius.small;
+                                        background: i == root.make-kind ? Theme.soft : transparent;
+                                        accessible-role: radio-button;
+                                        accessible-label: k;
+                                        accessible-checked: i == root.make-kind;
+                                        accessible-action-default => {
+                                            root.make-kind = i;
+                                        }
+                                        kt := Text {
+                                            text: k;
+                                            font-weight: i == root.make-kind ? 600 : 500;
+                                            color: i == root.make-kind ? Theme.ink : Theme.sub;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                        TouchArea {
+                                            clicked => {
+                                                root.make-kind = i;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.sheet == "make": VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.make-kind == 0 ? "WHAT IS THE DEVICE CALLED" : "WHAT IS THEIR NAME";
+                            font-size: TypeSize.label;
+                            font-weight: 600;
+                            color: Theme.sub;
+                        }
+                        HorizontalLayout {
+                            TextField {
+                                width: 250px;
+                                horizontal-stretch: 0;
+                                text <=> root.make-name;
+                                placeholder: root.make-kind == 0 ? "phone" : "dana";
+                                spoken: root.make-kind == 0 ? "What the device is called" : "Their name";
+                                accepted => {
+                                    if (root.make-name != "") {
+                                        root.make-code(root.make-kind, root.make-name);
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    if root.sheet == "make": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: ml.preferred-height + 2 * Space.s12;
+                        ml := Text {
+                            x: Space.s12;
+                            y: Space.s12;
+                            width: parent.width - 2 * Space.s12;
+                            height: self.preferred-height;
+                            property <string> who: root.make-name != "" ? root.make-name : "the name above";
+                            // Only a device that holds a live owner key here
+                            // (Fleet shows) can make another one of yours.
+                            text: (root.make-kind == 0 && root.fleet-here
+                                ? "Whoever uses this code joins your devices as " + self.who + "."
+                                : "Whoever uses this code is paired with " + root.this-lower + " as " + self.who + (root.make-kind == 0 ? ". Only a device that holds your owner key can make it one of your devices." : "."))
+                                + " The code works once, and only proves someone typed it, not whose device it is.";
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.sheet == "making" || root.sheet == "joining": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: mk.preferred-height;
+                        mk := HorizontalLayout {
+                            padding: Space.s12;
+                            spacing: Space.s8;
+                            Mark {
+                                size: 18px;
+                                pulse: true;
+                            }
+                            Text {
+                                text: root.sheet == "making" ? "Making the code for " + root.make-name + "…" : "Joining with " + root.entry + "…";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    if root.sheet == "mdone": HorizontalLayout {
+                        spacing: Space.s8;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: root.make-tone == 1 ? Theme.ok : root.make-tone == 2 ? Theme.bad : Theme.sub;
+                            }
+                        }
+                        Text {
+                            text: root.make-line;
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.text;
+                        }
+                    }
+                    if root.sheet == "join": Text {
+                        text: "Type the code the other device shows. tl join runs it here.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "join" || root.sheet == "rename": HorizontalLayout {
+                        TextField {
+                            width: 300px;
+                            horizontal-stretch: 0;
+                            text <=> root.entry;
+                            placeholder: root.sheet == "join" ? "the code" : root.device.name;
+                            spoken: root.sheet == "join" ? "The code" : "The new name";
+                            accepted => {
+                                if (root.entry != "") {
+                                    if (root.sheet == "join") {
+                                        root.join-code(root.entry);
+                                    } else {
+                                        root.rename-device(root.entry);
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.sheet == "rename": Text {
+                        text: "The name is yours: " + root.device.name + " keeps its own name for itself.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "sheet" || root.sheet == "rwait": Text {
+                        text: "Let someone in";
+                        font-size: TypeSize.title;
+                        font-weight: 650;
+                        color: Theme.ink;
+                    }
+                    if root.sheet == "code": Text {
+                        text: "Give them this code";
+                        font-size: TypeSize.title;
+                        font-weight: 650;
+                        color: Theme.ink;
+                    }
+                    if root.sheet == "long": Text {
+                        text: "Long code to send later";
+                        font-size: TypeSize.title;
+                        font-weight: 650;
+                        color: Theme.ink;
+                    }
+                    if root.sheet == "sheet": Text {
+                        text: "They use tunlion.autumated.com or the tl command. They need no account.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "sheet": VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "WHAT CAN THEY DO";
+                            font-size: TypeSize.label;
+                            font-weight: 600;
+                            color: Theme.sub;
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                width: wseg.preferred-width;
+                                border-width: 1px;
+                                border-color: Theme.rule;
+                                border-radius: Radius.control;
+                                wseg := HorizontalLayout {
+                                    padding: 2px;
+                                    spacing: 2px;
+                                    for w[i] in root.what-labels: Rectangle {
+                                        height: 26px;
+                                        width: wt.preferred-width + 20px;
+                                        border-radius: Radius.small;
+                                        background: i == root.sheet-what ? Theme.soft : transparent;
+                                        accessible-role: radio-button;
+                                        accessible-label: w;
+                                        accessible-checked: i == root.sheet-what;
+                                        accessible-action-default => {
+                                            root.sheet-what = i;
+                                        }
+                                        wt := Text {
+                                            text: w;
+                                            font-weight: i == root.sheet-what ? 600 : 500;
+                                            color: i == root.sheet-what ? Theme.ink : Theme.sub;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            accessible-role: none;
+                                        }
+                                        TouchArea {
+                                            clicked => {
+                                                root.sheet-what = i;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if root.sheet == "sheet": HorizontalLayout {
+                        spacing: Space.s16;
+                        // Another device's code needs owner proof from this
+                        // window, which has not landed: with only this
+                        // device to pick, there is no picker.
+                        if root.sheet-devs.length > 1: VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "ON WHICH DEVICE";
+                                font-size: TypeSize.label;
+                                font-weight: 600;
+                                color: Theme.sub;
+                            }
+                            SelectField {
+                                width: 250px;
+                                choices: root.sheet-devs;
+                                picked: root.sheet-dev;
+                                spoken: "On which device";
+                                open <=> root.choosing-dev;
+                                pick(i) => {
+                                    root.sheet-dev = i;
+                                }
+                            }
+                            if root.choosing-dev: SelectList {
+                                width: 250px;
+                                choices: root.sheet-devs;
+                                picked: root.sheet-dev;
+                                dismissed => {
+                                    root.choosing-dev = false;
+                                }
+                                chosen(i) => {
+                                    root.sheet-dev = i;
+                                    root.choosing-dev = false;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "UNTIL";
+                                font-size: TypeSize.label;
+                                font-weight: 600;
+                                color: Theme.sub;
+                            }
+                            HorizontalLayout {
+                                spacing: Space.s8;
+                                SelectField {
+                                    width: 110px;
+                                    choices: root.sheet-lens;
+                                    picked: root.sheet-len;
+                                    spoken: "Until";
+                                    open <=> root.choosing-len;
+                                    pick(i) => {
+                                        root.sheet-len = i;
+                                    }
+                                }
+                                Text {
+                                    text: "until " + body.until;
+                                    color: Theme.sub;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            if root.choosing-len: SelectList {
+                                width: 110px;
+                                choices: root.sheet-lens;
+                                picked: root.sheet-len;
+                                dismissed => {
+                                    root.choosing-len = false;
+                                }
+                                chosen(i) => {
+                                    root.sheet-len = i;
+                                    root.choosing-len = false;
+                                }
+                            }
+                            Rectangle {
+                                vertical-stretch: 1;
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.sheet == "sheet" && root.sheet-what == 2: HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                size: 13px;
+                                commands: Icons.warn;
+                                tone: Theme.warn;
+                            }
+                        }
+                        Text {
+                            text: "A shell lets them do anything you can on " + body.on-name + ".";
+                            font-size: TypeSize.small;
+                            color: Theme.warn;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.sheet == "sheet": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: gl.preferred-height + 2 * Space.s12;
+                        gl := Text {
+                            x: Space.s12;
+                            y: Space.s12;
+                            width: parent.width - 2 * Space.s12;
+                            height: self.preferred-height;
+                            text: body.remote
+                                ? (root.sheet-live ? body.on-name + " makes this code. Confirm with " + Words.proof + " and " + root.this-lower + " asks " + body.on-name + "; the code shows here when " + body.on-name + " has made it. Whoever uses it can " + body.what + " on " + body.on-name + " until " + body.until + "." : body.on-name + " makes codes for itself. Asking " + body.on-name + " for one from this window is not available yet: make the code on " + body.on-name + ".")
+                                : (root.sheet-live ? "" : "When codes come to this window: ") + "Whoever uses this code can " + body.what + (root.sheet-what == 0 ? " to " : " on ") + root.this-lower + " until " + body.until + ". The code works once, for 10 minutes.";
+                            color: Theme.ink;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                        }
+                    }
+                    if root.sheet == "sheet" && body.remote && root.sheet-live: Why {
+                        padding-top: 0px;
+                        text: "Or run this on " + body.on-name + ":";
+                        cmd: "tl pair --long-code --for 1h";
+                        action: "Copy";
+                        act => {
+                            root.copy("tl pair --long-code --for 1h");
+                        }
+                    }
+                    if root.sheet == "sheet" && !root.sheet-live && !body.remote: Text {
+                        text: "These codes are not made from this window yet: Show code pairs them with " + root.this-lower + " as a person, without this access and length.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "rwait": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: rw.preferred-height;
+                        rw := VerticalLayout {
+                            padding: Space.s12;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: Space.s8;
+                                Mark {
+                                    size: 18px;
+                                    pulse: true;
+                                }
+                                Text {
+                                    text: "Asked " + body.on-name + " · waiting";
+                                    font-weight: 600;
+                                    color: Theme.ink;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: body.on-name + " makes the code when it hears from you. No code yet, and nothing has changed on " + body.on-name + ".";
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.sheet == "rwait": Text {
+                        text: "Asked for: " + body.what + " on " + body.on-name + ", until " + body.until + ", by whoever uses the code.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "code" && root.sheet-made-by != "": HorizontalLayout {
+                        spacing: Space.s8;
+                        VerticalLayout {
+                            alignment: center;
+                            StatusDot { }
+                        }
+                        Text {
+                            text: root.sheet-made-by + " made this code.";
+                            font-size: TypeSize.small;
+                            font-weight: 600;
+                            color: Theme.ok;
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.sheet == "code" || root.sheet == "mcode": Text {
+                        text: root.sheet-code;
+                        font-family: Words.mono;
+                        font-size: TypeSize.code;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        accessible-role: AccessibleRole.text;
+                        accessible-label: "The code: " + root.sheet-code;
+                    }
+                    if root.sheet == "long": Text {
+                        text: root.sheet-code;
+                        font-family: Words.mono;
+                        font-size: TypeSize.title;
+                        font-weight: 600;
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                    }
+                    // Two lines, as the mockup: on one line the `tl join`
+                    // chip ran past the sheet's right edge.
+                    if root.sheet == "code" || root.sheet == "mcode": VerticalLayout {
+                        spacing: Space.s4;
+                        HorizontalLayout {
+                            spacing: Space.s4;
+                            Text {
+                                text: "On their side: open";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "tunlion.autumated.com";
+                                font-weight: 600;
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Text {
+                                text: "and type";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Cmd {
+                                    text: root.sheet-code;
+                                }
+                            }
+                            Text {
+                                text: ",";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Space.s4;
+                            Text {
+                                text: "or run";
+                                color: Theme.ink;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Cmd {
+                                    text: "tl join " + root.sheet-code;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                    }
+                    if root.sheet == "long": Text {
+                        text: "Send it in a message. It works once, within 24 hours. Their access lasts " + root.sheet-lens[root.sheet-len].label + " from when they join.";
+                        color: Theme.ink;
+                        wrap: word-wrap;
+                    }
+                    if root.sheet == "code" || root.sheet == "long" || root.sheet == "mcode": HorizontalLayout {
+                        spacing: Space.s8;
+                        Button {
+                            text: "Copy link";
+                            icon: Icons.copy;
+                            clicked => {
+                                root.copy("https://tunlion.autumated.com/#code=" + root.sheet-code);
+                            }
+                        }
+                        Button {
+                            text: "Copy code";
+                            clicked => {
+                                root.copy(root.sheet-code);
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                    if root.sheet == "code": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: cw.preferred-height;
+                        cw := VerticalLayout {
+                            padding: Space.s12;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: Space.s8;
+                                Mark {
+                                    size: 18px;
+                                    pulse: true;
+                                }
+                                Text {
+                                    text: "Waiting for them to join · the code works until " + root.sheet-code-until;
+                                    color: Theme.ink;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "You can close this window. tunlion tells you when they're in.";
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                            }
+                        }
+                    }
+                    if root.sheet == "mcode": Rectangle {
+                        border-width: 1px;
+                        border-color: Theme.rule;
+                        border-radius: Radius.card;
+                        height: mw.preferred-height;
+                        mw := VerticalLayout {
+                            padding: Space.s12;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: Space.s8;
+                                Mark {
+                                    size: 18px;
+                                    pulse: true;
+                                }
+                                Text {
+                                    text: "Waiting for them to join";
+                                    color: Theme.ink;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Text {
+                                text: "Keep this window open: closing it, or Cancel code, ends the code.";
+                                font-size: TypeSize.small;
+                                color: Theme.sub;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.sheet == "mcode": Text {
+                        text: root.make-kind == 0 && root.fleet-here ? "For your device " + root.make-name + "." : "For " + root.make-name + ".";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                    }
+                    if root.sheet == "code": Text {
+                        text: "They get: " + body.what + " on " + body.on-name + ", until " + body.until + ".";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                    }
+                    if root.sheet == "long": Text {
+                        text: "They get: " + body.what + (root.sheet-what == 0 ? " to " : " on ") + root.this-lower + ". The code shows under Fleet until it is used or ends.";
+                        font-size: TypeSize.small;
+                        color: Theme.sub;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        padding-top: Space.s4;
+                        spacing: Space.s8;
+                        if root.sheet == "sheet" || root.sheet == "make" || root.sheet == "join" || root.sheet == "rename": Button {
+                            text: "Cancel";
+                            clicked => {
+                                root.sheet = "";
+                            }
+                        }
+                        if root.sheet == "making" || root.sheet == "mcode": Button {
+                            text: "Cancel code";
+                            clicked => {
+                                root.cancel-code();
+                            }
+                        }
+                        if root.sheet == "rwait": Button {
+                            text: "Cancel the ask";
+                            clicked => {
+                                root.cancel-code();
+                            }
+                        }
+                        if root.sheet == "code" || root.sheet == "long": Button {
+                            text: "Cancel code";
+                            clicked => {
+                                root.cancel-code();
+                            }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                        if root.sheet == "sheet" && !body.remote: Button {
+                            text: "Long code to send later";
+                            clicked => {
+                                root.long-code();
+                            }
+                        }
+                        if root.sheet == "sheet" && !body.remote: Button {
+                            text: "Show code";
+                            icon: Icons.code;
+                            kind: ButtonKind.primary;
+                            clicked => {
+                                root.show-code();
+                            }
+                        }
+                        if root.sheet == "sheet" && body.remote: Button {
+                            text: "Confirm with " + Words.proof;
+                            icon: Icons.touch;
+                            kind: ButtonKind.primary;
+                            enabled: root.sheet-live;
+                            spoken: root.sheet-live ? "Confirm with " + Words.proof + " and ask " + body.on-name + " for the code" : "Confirm with " + Words.proof + ", not available yet";
+                            clicked => {
+                                root.show-code();
+                            }
+                        }
+                        if root.sheet == "rwait": Button {
+                            text: "Close";
+                            is-default: true;
+                            clicked => {
+                                root.sheet = "";
+                            }
+                        }
+                        if root.sheet == "code" || root.sheet == "long" || root.sheet == "mdone": Button {
+                            text: "Done";
+                            is-default: true;
+                            clicked => {
+                                root.sheet = "";
+                            }
+                        }
+                        if root.sheet == "make": Button {
+                            text: "Show code";
+                            icon: Icons.code;
+                            kind: ButtonKind.primary;
+                            enabled: root.make-name != "";
+                            clicked => {
+                                root.make-code(root.make-kind, root.make-name);
+                            }
+                        }
+                        if root.sheet == "join": Button {
+                            text: "Join";
+                            kind: ButtonKind.primary;
+                            enabled: root.entry != "";
+                            clicked => {
+                                root.join-code(root.entry);
+                            }
+                        }
+                        if root.sheet == "rename": Button {
+                            text: "Rename";
+                            kind: ButtonKind.primary;
+                            enabled: root.entry != "" && root.entry != root.device.name;
+                            clicked => {
+                                root.rename-device(root.entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+}

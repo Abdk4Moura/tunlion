@@ -522,7 +522,7 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
                 "state": word,
                 "detail": detail,
                 "fix": fix,
-                "local_names": names.mesh,
+                "local_names": names.names.join(", <device>."),
             }),
             None => json!(null),
         };
@@ -727,7 +727,7 @@ fn signaling_failure_kind(error: &str) -> ExitKind {
 
 fn print_history(h: &diag::Summary) {
     if h.considered == 0 {
-        crate::outln!("  {}", ui::paint(Tone::Dim, "no recorded connect attempts yet (send, shell, exec and forward to a known device record them; `tunlion doctor <device>` measures one now)"));
+        crate::outln!("  {}", ui::paint(Tone::Dim, "no recorded connect attempts yet (send, shell, exec and forward to a known device record them; `tunlion doctor` with a device name measures one now)"));
         return;
     }
     crate::outln!("  attempts     {}", h.considered);
@@ -1056,7 +1056,7 @@ fn preflight_json(
         IceResult::NoServer => json!({ "works": false, "reason": "no stun server in config" }),
         IceResult::Failed(e) => json!({ "works": false, "error": e }),
     };
-    let identity = crate::status_cmd::identity_fields();
+    let identity = crate::status_cmd::identity_fields(crate::auth_keys::self_membership().as_ref());
     let mut v = json!({
         // Healthy means the tunlion server answered (the exit code agrees).
         "ok": sig.is_ok(),

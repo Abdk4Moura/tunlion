@@ -139,6 +139,10 @@ pub(super) enum StoreDone {
     AuthKeyHandled {
         pid: String,
         reply: Value,
+        /// The transport the request arrived on. The reply goes back on THIS
+        /// one, not on whatever the pid maps to when the store job finishes:
+        /// a reconnect or adoption in between must not lose an admission.
+        transport: Option<std::sync::Arc<dyn filament_transport::net::Transport>>,
         gossip_messages: Vec<(String, Value)>,
         newly_cut_devices: Vec<[u8; 32]>,
         authkey_channels: Option<std::collections::BTreeSet<String>>,

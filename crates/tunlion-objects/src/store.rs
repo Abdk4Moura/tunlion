@@ -37,6 +37,9 @@ pub struct Store {
     /// Every kind each credential key was added as.
     credentials: BTreeMap<PublicKey, BTreeSet<CredKind>>,
     authkeys: BTreeMap<KeyId, Vec<[u8; 32]>>,
+    /// Each batch item's name ([`Signed::item_name`]): the batch and the
+    /// item's index in it.
+    items: BTreeMap<Hash, (Hash, usize)>,
 }
 
 impl Store {
@@ -48,6 +51,7 @@ impl Store {
             by_ref: BTreeMap::new(),
             credentials: BTreeMap::new(),
             authkeys: BTreeMap::new(),
+            items: BTreeMap::new(),
         }
     }
 
@@ -93,11 +97,12 @@ impl Store {
 
     fn check_signer(&self, s: &Signed) -> Result<(), Refusal> {
         let kinds = self.credentials.get(&s.signer);
-        let rank2 = kinds.is_some_and(|k| k.iter().any(|c| c.rank() == 2));
+        let rank = kinds.and_then(|k| k.iter().map(|c| c.rank()).max()).unwrap_or(0);
         match s.object.kind().signed_by() {
             SignedBy::Itself => {
+                // The genesis is always the recovery phrase.
                 let Object::Genesis { cred } = &s.object else { unreachable!() };
-                if cred.kind.rank() != 2 || cred.key != s.signer || owner_fingerprint(&s.signer) != self.root {
+                if cred.kind != CredKind::Phrase || cred.key != s.signer || owner_fingerprint(&s.signer) != self.root {
                     return Err(Refusal::SignerNotAllowed);
                 }
             }
@@ -105,14 +110,18 @@ impl Store {
                 if kinds.is_none() {
                     return Err(Refusal::UnknownSigner);
                 }
-                // Only rank 2 adds rank 2, removes any credential (section 4),
-                // or makes an exception (section 10).
-                let needs_rank2 = match &s.object {
-                    Object::CredAdd { cred } => cred.kind.rank() == 2,
-                    Object::CredRm { .. } | Object::Exception { .. } => true,
-                    _ => false,
+                // A credential is added only by a signer of at least its rank,
+                // and the phrase only as the genesis; removing a credential or
+                // making an allowance takes rank 2 (section 4). Which ranks a
+                // removal may reach is the engine's rule: this check stays
+                // monotone in what the store holds.
+                let needs = match &s.object {
+                    Object::CredAdd { cred } if cred.kind == CredKind::Phrase => u8::MAX,
+                    Object::CredAdd { cred } => cred.kind.rank(),
+                    Object::CredRm { .. } | Object::Exception { .. } => 2,
+                    _ => 0,
                 };
-                if needs_rank2 && !rank2 {
+                if rank < needs {
                     return Err(Refusal::SignerNotAllowed);
                 }
             }
@@ -143,6 +152,11 @@ impl Store {
                 self.credentials.entry(cred.key.clone()).or_default().insert(cred.kind);
             }
             Object::AuthKey { key_id, public, .. } => self.authkeys.entry(*key_id).or_default().push(*public),
+            Object::Batch { items } => {
+                for (i, it) in items.iter().enumerate() {
+                    self.items.entry(Signed::item_name(&it.object, &s.signer)).or_insert((h, i));
+                }
+            }
             _ => {}
         }
         self.objects.insert(h, s);
@@ -159,6 +173,22 @@ impl Store {
     }
     pub fn get(&self, h: &Hash) -> Option<&Signed> {
         self.objects.get(h)
+    }
+
+    /// The object named `h` and its signer: a held object, or an item of a
+    /// held batch by its item name. A batch item counts as signed by the
+    /// batch's signer, so a revoke or an unfreeze names it the same way it
+    /// names an object signed on its own.
+    pub fn named(&self, h: &Hash) -> Option<(&Object, &PublicKey)> {
+        if let Some(s) = self.objects.get(h) {
+            return Some((&s.object, &s.signer));
+        }
+        let (b, i) = self.items.get(h)?;
+        let s = &self.objects[b];
+        match &s.object {
+            Object::Batch { items } => Some((&items[*i].object, &s.signer)),
+            _ => None,
+        }
     }
 
     /// Every object, in hash order.
@@ -212,7 +242,7 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
     };
     match o {
         Object::Genesis { cred } | Object::CredAdd { cred } => vec![Ref::Credential(cred.key.clone())],
-        Object::CredRm { key } => vec![Ref::Credential(key.clone())],
+        Object::CredRm { key, keep } => std::iter::once(key).chain(keep).map(|k| Ref::Credential(k.clone())).collect(),
         Object::Enrol { device, .. }
         | Object::Remove { device }
         | Object::Freeze { device }

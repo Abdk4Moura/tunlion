@@ -52,19 +52,20 @@ pub struct Notice {
 }
 
 impl Notice {
-    fn info(key: &str, title: String, body: &str) -> Notice {
-        Notice { key: key.to_string(), title, body: body.to_string(), accept: None, decline: false }
+    fn info(key: &str, title: String, body: impl Into<String>) -> Notice {
+        Notice { key: key.to_string(), title, body: body.into(), accept: None, decline: false }
     }
 }
 
 /// What the heads-up's Extend did, said in a notification (it used to
 /// reach only the log): it moved the end, or it changed nothing. Pure.
-pub fn extend_result(device: &str, cap: &str, ok: bool) -> Notice {
+pub fn extend_result(device: &str, cap: &str, r: &tunlion_desktop_common::grants::Outcome) -> Notice {
+    use tunlion_desktop_common::grants::{Outcome, QUEUED_LINE};
     let key = format!("extend-{device}-{cap}");
-    if ok {
-        Notice::info(&key, format!("{device}'s {cap} extended by 1 hour"), "It now ends an hour later")
-    } else {
-        Notice::info(&key, format!("Could not extend {device}'s {cap}"), "Nothing changed. Open tunlion to see why")
+    match r {
+        Outcome::Signed => Notice::info(&key, format!("{device}'s {cap} extended by 1 hour"), "It now ends an hour later"),
+        Outcome::Queued => Notice::info(&key, format!("Extending {device}'s {cap} waits for you"), QUEUED_LINE),
+        Outcome::Refused(why) => Notice::info(&key, format!("Could not extend {device}'s {cap}"), why.clone()),
     }
 }
 
@@ -90,7 +91,7 @@ pub struct Shown {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Update {
     pub show: Option<Notice>,
-    /// Keys whose asks were all answered elsewhere (menu, dashboard, CLI).
+    /// Keys whose asks were all answered elsewhere (menu, window, CLI).
     pub withdraw: Vec<String>,
 }
 
@@ -198,7 +199,7 @@ fn and_list(xs: &[&str]) -> String {
 pub enum Resolution {
     /// Run this menu command (Accept or Decline) for this ask.
     Answer(Cmd, Pending),
-    /// Open the dashboard on the asks.
+    /// Open the asks.
     Open,
     /// Do nothing, and show this instead.
     Refuse(Notice),
@@ -275,7 +276,7 @@ mod tests {
     #[test]
     fn each_ask_is_announced_once() {
         let mut t = Tracker::default();
-        let r = report(vec![ask(1, "pop-os", "shell", Some("1h"))]);
+        let r = report(vec![ask(1, "studio", "shell", Some("1h"))]);
         let u = t.observe(Some(&r));
         assert_eq!(u.show.as_ref().unwrap().key, "ask-1");
         assert_eq!(t.observe(Some(&r)), Update::default());
@@ -284,20 +285,20 @@ mod tests {
         assert_eq!(t.observe(None), Update::default());
         assert_eq!(t.observe(Some(&r)), Update::default());
         // A second ask later gets its own notification.
-        let r2 = report(vec![ask(1, "pop-os", "shell", Some("1h")), ask(2, "jade", "mount", None)]);
+        let r2 = report(vec![ask(1, "studio", "shell", Some("1h")), ask(2, "jade", "mount", None)]);
         assert_eq!(t.observe(Some(&r2)).show.unwrap().key, "ask-2");
     }
 
     #[test]
     fn a_burst_is_one_notification_without_buttons() {
         let mut t = Tracker::default();
-        let r = report(vec![ask(1, "pop-os", "shell", None), ask(2, "jade", "mount", None), ask(3, "web", "shell", Some("2h"))]);
+        let r = report(vec![ask(1, "studio", "shell", None), ask(2, "jade", "mount", None), ask(3, "web", "shell", Some("2h"))]);
         let n = t.observe(Some(&r)).show.unwrap();
         assert_eq!(n.title, "3 devices ask for access");
-        assert_eq!(n.body, "pop-os, jade and web");
+        assert_eq!(n.body, "studio, jade and web");
         assert_eq!(n.accept, None);
-        let same = many(&[Pending::from(&ask(4, "pop-os", "shell", None)), Pending::from(&ask(5, "pop-os", "mount", None))]);
-        assert_eq!(same.title, "pop-os asks for shell and mount");
+        let same = many(&[Pending::from(&ask(4, "studio", "shell", None)), Pending::from(&ask(5, "studio", "mount", None))]);
+        assert_eq!(same.title, "studio asks for shell and mount");
         // Its buttons-less notification cannot accept anything.
         let s = t.take("asks-1").unwrap();
         assert!(matches!(resolve("asks-1", Some(&s), Act::Accept, Some(&r)), Resolution::Refuse(_)));
@@ -307,7 +308,7 @@ mod tests {
     #[test]
     fn answered_elsewhere_withdraws_the_notification() {
         let mut t = Tracker::default();
-        t.observe(Some(&report(vec![ask(1, "pop-os", "shell", None)])));
+        t.observe(Some(&report(vec![ask(1, "studio", "shell", None)])));
         let u = t.observe(Some(&report(vec![])));
         assert_eq!(u.withdraw, vec!["ask-1".to_string()]);
         assert!(t.keys().is_empty());
@@ -315,24 +316,24 @@ mod tests {
 
     #[test]
     fn the_labels_say_who_what_and_how_long() {
-        let n = one(&Pending::from(&ask(1, "pop-os", "shell", Some("1h"))));
-        assert_eq!(n.title, "pop-os asks for shell");
+        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("1h"))));
+        assert_eq!(n.title, "studio asks for shell");
         assert_eq!(n.body, format!("For 1 hour on {HERE}"));
         assert_eq!(n.accept.as_deref(), Some("Accept"));
-        let n = one(&Pending::from(&ask(1, "pop-os", "shell", Some("never"))));
+        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("never"))));
         assert_eq!(n.body, format!("With no end on {HERE}"));
         assert_eq!(n.accept.as_deref(), Some("Accept for 1 hour"));
-        let n = one(&Pending::from(&ask(1, "pop-os", "mount", None)));
+        let n = one(&Pending::from(&ask(1, "studio", "mount", None)));
         assert_eq!(n.body, format!("On {HERE}"));
         assert_eq!(n.accept.as_deref(), Some("Accept for 1 hour"));
-        let n = one(&Pending::from(&ask(1, "pop-os", "mount", Some("3d"))));
+        let n = one(&Pending::from(&ask(1, "studio", "mount", Some("3d"))));
         assert_eq!((n.body.as_str(), n.accept.as_deref()), (format!("For 3 days on {HERE}").as_str(), Some("Accept")));
     }
 
     #[test]
     fn accept_grants_what_the_menu_grants_and_never_no_end() {
         for (wants, window) in [(Some("never"), "1h"), (None, "1h"), (Some("3d"), "3d"), (Some("30m"), "30m")] {
-            let a = ask(7, "pop-os", "shell", wants);
+            let a = ask(7, "studio", "shell", wants);
             let s = Shown { key: "ask-7".into(), asks: vec![Pending::from(&a)] };
             let r = report(vec![a.clone()]);
             match resolve("ask-7", Some(&s), Act::Accept, Some(&r)) {
@@ -348,14 +349,14 @@ mod tests {
 
     #[test]
     fn a_stale_ask_is_never_acted_on() {
-        let a = ask(7, "pop-os", "shell", Some("1h"));
+        let a = ask(7, "studio", "shell", Some("1h"));
         let s = Shown { key: "ask-7".into(), asks: vec![Pending::from(&a)] };
         let refused = |r: Resolution| matches!(r, Resolution::Refuse(_));
         // Gone (answered elsewhere, expired).
         assert!(refused(resolve("ask-7", Some(&s), Act::Accept, Some(&report(vec![])))));
         assert!(refused(resolve("ask-7", Some(&s), Act::Decline, Some(&report(vec![])))));
         // Changed under the same id: a longer window, another capability, another peer.
-        for b in [ask(7, "pop-os", "shell", Some("never")), ask(7, "pop-os", "mount", Some("1h")), ask(7, "jade", "shell", Some("1h"))] {
+        for b in [ask(7, "studio", "shell", Some("never")), ask(7, "studio", "mount", Some("1h")), ask(7, "jade", "shell", Some("1h"))] {
             assert!(refused(resolve("ask-7", Some(&s), Act::Accept, Some(&report(vec![b])))));
         }
         // The CLI did not answer: nothing is done blind.
@@ -363,7 +364,7 @@ mod tests {
         // A notification this process did not show (an older run's).
         assert!(refused(resolve("ask-7", None, Act::Accept, Some(&report(vec![a.clone()])))));
         if let Resolution::Refuse(n) = resolve("ask-7", Some(&s), Act::Accept, Some(&report(vec![]))) {
-            assert_eq!(n.title, "pop-os's ask is no longer waiting");
+            assert_eq!(n.title, "studio's ask is no longer waiting");
             assert_eq!(n.accept, None);
         }
         assert_eq!(resolve("ask-7", None, Act::Closed, None), Resolution::Nothing);
@@ -372,15 +373,15 @@ mod tests {
     #[test]
     fn a_refiled_ask_is_announced_again_and_a_press_on_the_old_one_says_changed() {
         let mut t = Tracker::default();
-        let first = ask(7, "pop-os", "shell", Some("1h"));
+        let first = ask(7, "studio", "shell", Some("1h"));
         assert!(t.observe(Some(&report(vec![first]))).show.is_some());
         let shown = t.take("ask-7");
         // The same id, re-filed for no end.
-        let again = ask(7, "pop-os", "shell", Some("never"));
+        let again = ask(7, "studio", "shell", Some("never"));
         let u = t.observe(Some(&report(vec![again.clone()])));
         assert_eq!(u.show.as_ref().map(|n| n.body.clone()), Some(format!("With no end on {HERE}")));
         match resolve("ask-7", shown.as_ref(), Act::Accept, Some(&report(vec![again]))) {
-            Resolution::Refuse(n) => assert_eq!(n.title, "pop-os's ask has changed"),
+            Resolution::Refuse(n) => assert_eq!(n.title, "studio's ask has changed"),
             other => panic!("{other:?}"),
         }
     }
@@ -388,7 +389,7 @@ mod tests {
     #[test]
     fn a_long_or_odd_window_has_decline_but_no_accept_button() {
         for w in ["31535999s", "31d", "1y"] {
-            let a = ask(9, "pop-os", "shell", Some(w));
+            let a = ask(9, "studio", "shell", Some(w));
             let n = one(&Pending::from(&a));
             assert_eq!(n.accept, None, "{w}");
             assert!(n.decline);
@@ -402,14 +403,14 @@ mod tests {
 
     #[test]
     fn the_confirmation_is_one_short_line() {
-        let p = Pending::from(&ask(7, "pop-os", "shell", Some("1h")));
+        let p = Pending::from(&ask(7, "studio", "shell", Some("1h")));
         let acc = Cmd::Accept { id: 7, capability: "shell".into(), window: "1h".into() };
-        assert_eq!(answered("ask-7", &acc, &p, true, Some("15:30")).title, "pop-os has shell until 15:30");
-        assert_eq!(answered("ask-7", &acc, &p, true, None).title, "pop-os has shell for 1 hour");
+        assert_eq!(answered("ask-7", &acc, &p, true, Some("15:30")).title, "studio has shell until 15:30");
+        assert_eq!(answered("ask-7", &acc, &p, true, None).title, "studio has shell for 1 hour");
         let long = Cmd::Accept { id: 7, capability: "shell".into(), window: "3d".into() };
-        assert_eq!(answered("ask-7", &long, &p, true, Some("15:30")).title, "pop-os has shell for 3 days");
-        assert_eq!(answered("ask-7", &Cmd::Decline(7), &p, true, None).title, "Declined pop-os's ask for shell");
-        assert_eq!(answered("ask-7", &acc, &p, false, None).title, "Couldn't accept pop-os's ask");
+        assert_eq!(answered("ask-7", &long, &p, true, Some("15:30")).title, "studio has shell for 3 days");
+        assert_eq!(answered("ask-7", &Cmd::Decline(7), &p, true, None).title, "Declined studio's ask for shell");
+        assert_eq!(answered("ask-7", &acc, &p, false, None).title, "Couldn't accept studio's ask");
         assert_eq!(window_secs("30m"), Some(1800));
         assert_eq!(window_secs("never"), None);
     }
@@ -439,7 +440,7 @@ mod tests {
             }
         }
         let mut lines = Vec::new();
-        walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, browser: true, updates: true, notifications_off: false }), &mut lines);
+        walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false }), &mut lines);
         for x in a.iter().map(Pending::from).map(|p| one(&p)) {
             lines.extend([x.title, x.body, x.accept.unwrap_or_default()]);
         }
@@ -450,7 +451,7 @@ mod tests {
 
     #[test]
     fn nothing_in_a_notification_carries_a_secret_or_a_link() {
-        let mut all = vec![one(&Pending::from(&ask(1, "pop-os", "shell", None)))];
+        let mut all = vec![one(&Pending::from(&ask(1, "studio", "shell", None)))];
         all.push(many(&[Pending::from(&ask(1, "a", "shell", None)), Pending::from(&ask(2, "b", "shell", None))]));
         for n in all {
             for s in [&n.title, &n.body, &n.key] {

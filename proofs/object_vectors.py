@@ -190,7 +190,8 @@ def make(kind, body, sk, pub):
 # --- body schemas ---------------------------------------------------------------
 # Each field: (name, type, required). Types: dev (bytes 32), hash (bytes 32),
 # uint, text, bool, verb, grantee, target, gverb, cred, pk, keyid (bytes 8),
-# sig64, groups (sorted unique text array), items, grantbody.
+# sig64, groups (sorted unique text array), keep (a non-empty sorted unique pk
+# array of at most 256), items, grantbody.
 
 VERBS = ("files", "folders", "shell")
 OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
@@ -198,6 +199,7 @@ OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze",
 DEVICE = {"pair", "publish", "history", "request", "left", "redeem"}
 EITHER = {"grant", "revoke", "answer"}
 CRED_KINDS = {"genesis", "cred_add", "cred_rm"}
+RANK = {"phrase": 3, "passkey": 2, "device": 1}
 
 GRANT_FIELDS = [("from", "grantee", 1), ("verb", "gverb", 1), ("target", "target", 1), ("until", "uint", 0)]
 SCHEMA = {
@@ -205,7 +207,8 @@ SCHEMA = {
     "mesh": [("window", "uint", 1), ("until", "uint", 0)],
     "meshname": [("name", "text", 1), ("at", "uint", 1)],
     "cred_add": [("cred", "cred", 1)],
-    "cred_rm": [("key", "pk", 1)],
+    # keep: the keys the removed key added that keep counting; absent when none
+    "cred_rm": [("key", "pk", 1), ("keep", "keep", 0)],
     "enrol": [("device", "dev", 1), ("until", "uint", 0)],
     "remove": [("device", "dev", 1)],
     "freeze": [("device", "dev", 1)],
@@ -219,7 +222,7 @@ SCHEMA = {
     "grant": GRANT_FIELDS + [("intro", "hash", 0)],
     "revoke": [("grant", "hash", 1)],
     "never": [("device", "dev", 1), ("verb", "verb", 1)],
-    "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 1)],
+    "exception": [("device", "dev", 1), ("subject", "dev", 1), ("verb", "verb", 1), ("until", "uint", 0)],
     "authkey": [("key_id", "keyid", 1), ("public", "dev", 1), ("groups", "groups", 1), ("uses", "uint", 0),
                 ("expires", "uint", 1), ("ephemeral", "bool", 1)],
     "redeem": [("key_id", "keyid", 1), ("device", "dev", 1), ("nonce", "uint", 1), ("at", "uint", 1),
@@ -278,12 +281,22 @@ def check_type(v, ty):
         check_fields(v, [("kind", "text", 1), ("key", "pk", 1), ("label", "text", 1), ("held_on", "dev", 0)])
         if v["kind"] not in ("passkey", "phrase", "device"):
             raise Refused("malformed")
-        ok = ("held_on" in v) == (v["kind"] == "device")
+        # an owner-device key names its device; a passkey may (the
+        # primary-device key, held in that device's secure hardware); the
+        # phrase never does
+        ok = v["kind"] == "passkey" or ("held_on" in v) == (v["kind"] == "device")
     elif ty == "groups":
         if not isinstance(v, list) or not all(isinstance(g, str) for g in v):
             raise Refused("malformed")
         if [enc(g) for g in v] != sorted({enc(g) for g in v}):
             raise Refused("noncanonical")
+    elif ty == "keep":
+        if not isinstance(v, list) or len(v) > 256:
+            raise Refused("malformed")
+        if not v or [enc(k) for k in v] != sorted({enc(k) for k in v}):
+            raise Refused("noncanonical")
+        for k in v:
+            check_type(k, "pk")
     elif ty == "grantee":
         ok = isinstance(v, list) and (v[:1] == ["all"] and len(v) == 1 or len(v) == 2 and (
             v[0] in ("device", "mesh") and is_bytes(v[1], 32) or v[0] == "group" and isinstance(v[1], str)))
@@ -351,6 +364,8 @@ class Store:
             raise Refused("malformed")
         check_type(signer, "pk")
         check_fields(body, SCHEMA[kind])
+        if kind == "cred_rm" and body["key"] in body.get("keep", []):
+            raise Refused("malformed")
         h = obj_hash(kind, body, signer)
         if h in self.objs:
             return "dup", h
@@ -369,15 +384,21 @@ class Store:
         # turn into an acceptance once more objects arrive, never the reverse,
         # so every order of arrival converges on the same store.
         cred = self.creds.get(enc(signer))
-        rank2 = bool(cred and cred & {"passkey", "phrase"})
+        rank = max((RANK[k] for k in cred), default=0) if cred else 0
         if kind == "genesis":
-            if body["cred"]["kind"] == "device" or body["cred"]["key"] != signer or owner_fp(signer) != self.root:
+            # the genesis is always the recovery phrase
+            if body["cred"]["kind"] != "phrase" or body["cred"]["key"] != signer or owner_fp(signer) != self.root:
                 raise Refused("signer-not-allowed")
         elif kind in OWNER:
             if cred is None:
                 raise Refused("unknown-signer")
-            adds_rank2 = kind == "cred_add" and body["cred"]["kind"] != "device"
-            if (adds_rank2 or kind in ("cred_rm", "exception")) and not rank2:
+            # a credential is added only by a signer of at least its rank, the
+            # phrase never; removing one or making an allowance takes rank 2
+            if kind == "cred_add":
+                needs = 99 if body["cred"]["kind"] == "phrase" else RANK[body["cred"]["kind"]]
+            else:
+                needs = 2 if kind in ("cred_rm", "exception") else 0
+            if rank < needs:
                 raise Refused("signer-not-allowed")
         elif kind in DEVICE:
             if signer[0] != "ed25519":
@@ -410,13 +431,15 @@ DAY = 86_400
 PHRASE, PHRASE_PUB = key(1)
 PK1, PK1_PUB = key(2)          # stands in for a passkey; real passkeys are P-256 (owner-proof work)
 OKMAC, OKMAC_PUB = key(3)
+PKMAC, PKMAC_PUB = key(4)      # stands in for the Mac's primary-device key (P-256 in the product)
 MAC, MAC_PUB = key(10)
 POP, POP_PUB = key(11)
-DOVM, DOVM_PUB = key(12)
+DVPS, DVPS_PUB = key(12)
 X1, X1_PUB = key(13)
 CI1, CI1_PUB = key(14)
 ANA, ANA_PUB = key(20)
 _, BOB_OWNER_PUB = key(30)
+_, SPARE_PUB = key(40)     # named only by the second batch
 KEY_ID = bytes.fromhex("0102030405060708")
 KEY_SECRET = bytes(range(16))
 AK, AK_PUB = None, None
@@ -443,6 +466,9 @@ def samples():
     add("cred-add-passkey", "cred_add", {"cred": {"kind": "passkey", "key": ed(PK1_PUB), "label": "iPhone"}}, P)
     add("cred-add-device-key", "cred_add",
         {"cred": {"kind": "device", "key": ed(OKMAC_PUB), "label": "mac", "held_on": MAC_PUB}}, P)
+    # the primary-device key: a passkey held in the Mac's secure hardware
+    add("cred-add-primary-key", "cred_add",
+        {"cred": {"kind": "passkey", "key": ed(PKMAC_PUB), "label": "Mac (Touch ID)", "held_on": MAC_PUB}}, P)
     add("mesh", "mesh", {"window": DAY}, P)
     add("meshname", "meshname", {"name": "home", "at": NOW}, P)
     add("enrol-forever", "enrol", {"device": POP_PUB}, P)
@@ -453,7 +479,7 @@ def samples():
     add("tag", "tag", {"device": POP_PUB, "group": "servers"}, P)
     add("svctag", "svctag", {"device": POP_PUB, "service": "jellyfin", "group": "media"}, P)
     add("link", "link", {"mesh": owner_fp(ed(BOB_OWNER_PUB)), "petname": "Parents", "until": NOW + 7 * DAY}, P)
-    pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DOVM_PUB},
+    pr = add("pair-introduced", "pair", {"subject": ANA_PUB, "until": NOW + DAY, "introduced_by": DVPS_PUB},
         (POP, POP_PUB))
     add("publish", "publish", {"service": "jellyfin", "port": 8096}, (POP, POP_PUB))
     add("grant-under-pair", "grant", {"from": ["device", ANA_PUB], "verb": ["files"], "target": ["device", POP_PUB],
@@ -461,7 +487,7 @@ def samples():
     g = add("grant-route-v4", "grant", {"from": ["device", MAC_PUB], "verb": ["route", bytes([192, 168, 1, 0]), 24],
                                         "target": ["device", POP_PUB]}, (POP, POP_PUB))
     add("grant-exit-v6", "grant", {"from": ["group", "laptops"], "verb": ["route", bytes(16), 0],
-                                   "target": ["device", DOVM_PUB], "until": NOW + DAY}, P)
+                                   "target": ["device", DVPS_PUB], "until": NOW + DAY}, P)
     add("grant-shell-group", "grant", {"from": ["group", "laptops"], "verb": ["shell"],
                                        "target": ["group", "servers"]}, P)
     add("grant-mesh-service", "grant", {"from": ["mesh", owner_fp(ed(BOB_OWNER_PUB))], "verb": ["connect"],
@@ -471,16 +497,30 @@ def samples():
     add("revoke", "revoke", {"grant": g}, (POP, POP_PUB))
     add("never", "never", {"device": POP_PUB, "verb": "shell"}, P)
     add("exception", "exception", {"device": POP_PUB, "subject": MAC_PUB, "verb": "shell", "until": NOW + 3600}, P)
+    add("exception-standing", "exception", {"device": MAC_PUB, "subject": POP_PUB, "verb": "shell"}, (PK1, PK1_PUB))
     add("authkey", "authkey", {"key_id": KEY_ID, "public": AK_PUB, "groups": ["ci", "runners"], "uses": 1,
                                "expires": NOW + 30 * DAY, "ephemeral": True}, P)
     proof = AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))
     add("redeem", "redeem", {"key_id": KEY_ID, "device": CI1_PUB, "nonce": 77, "at": NOW, "proof": proof},
-        (DOVM, DOVM_PUB))
+        (DVPS, DVPS_PUB))
     add("keyrevoke", "keyrevoke", {"key_id": KEY_ID, "at": NOW + DAY}, P)
-    add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DOVM, DOVM_PUB))
+    add("left", "left", {"device": CI1_PUB, "at": NOW + 600}, (DVPS, DVPS_PUB))
     add("batch", "batch", {"items": [["freeze", MAC_PUB, {"device": X1_PUB}],
                                      ["grant", POP_PUB, {"from": ["group", "laptops"], "verb": ["files"],
                                                          "target": ["device", POP_PUB]}]]}, P)
+    # A second batch by the same signer. It carries the first batch's grant
+    # again (the same signed value, so the same name), and a grant and a
+    # freeze for a device nothing else uses, which its revoke and unfreeze
+    # name by item name. No other vector's outcome changes.
+    bgrant = {"from": ["group", "laptops"], "verb": ["files"], "target": ["device", POP_PUB]}
+    sgrant = {"from": ["device", SPARE_PUB], "verb": ["files"], "target": ["device", POP_PUB]}
+    sfreeze = {"device": SPARE_PUB}
+    add("batch-names-items", "batch", {"items": [
+        ["grant", POP_PUB, bgrant],
+        ["grant", MAC_PUB, sgrant],
+        ["revoke", MAC_PUB, {"grant": obj_hash("grant", sgrant, ed(P[1]))}],
+        ["freeze", MAC_PUB, sfreeze],
+        ["unfreeze", MAC_PUB, {"freeze": obj_hash("freeze", sfreeze, ed(P[1]))}]]}, P)
     rq = add("request", "request", {"grant": {"from": ["device", ANA_PUB], "verb": ["connect"],
                                               "target": ["service", POP_PUB, "jellyfin"], "until": NOW + 4 * DAY},
                                     "at": NOW, "note": "for movie night"}, (ANA, ANA_PUB))
@@ -494,6 +534,8 @@ def samples():
         prev = add(f"history-{i}", "history", {"seq": i, "at": NOW + 60 * i, "subject": subj, "verb": verb,
                                                "outcome": outcome, "prev": prev}, (POP, POP_PUB))
     add("cred-rm", "cred_rm", {"key": ed(OKMAC_PUB)}, P)
+    keep = sorted([ed(ANA_PUB), ed(X1_PUB)], key=enc)
+    add("cred-rm-keep", "cred_rm", {"key": ed(OKMAC_PUB), "keep": keep}, P)
     return out
 
 
@@ -532,17 +574,32 @@ def refusals():
                                                               "label": "x"}}, OKMAC, OKMAC_PUB),
         "signer-not-allowed")
     bad("device-key-removes", make("cred_rm", {"key": ed(PK1_PUB)}, OKMAC, OKMAC_PUB), "signer-not-allowed")
+    # a removal's keep: absent when empty, sorted, distinct, never the removed key
+    keep = sorted([ed(ANA_PUB), ed(X1_PUB)], key=enc)
+    bad("keep-empty", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": []}, *P), "noncanonical")
+    bad("keep-unsorted", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": keep[::-1]}, *P), "noncanonical")
+    bad("keep-duplicate", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": [keep[0], keep[0]]}, *P), "noncanonical")
+    bad("keep-removed-key", make("cred_rm", {"key": ed(OKMAC_PUB), "keep": sorted([ed(OKMAC_PUB), ed(ANA_PUB)], key=enc)},
+                                 *P), "malformed")
     bad("genesis-other-root", make("genesis", {"cred": {"kind": "passkey", "key": ed(ANA_PUB), "label": "x"}},
                                    ANA, ANA_PUB), "signer-not-allowed")
+    # the genesis is always the phrase, even with the root's own key
+    bad("genesis-not-phrase", make("genesis", {"cred": {"kind": "passkey", "key": ed(PHRASE_PUB), "label": "x"}},
+                                   *P), "signer-not-allowed")
+    # the phrase is only ever the genesis
+    bad("cred-add-phrase", make("cred_add", {"cred": {"kind": "phrase", "key": ed(ANA_PUB), "label": "x"}}, *P),
+        "signer-not-allowed")
+    bad("phrase-held-on", make("cred_add", {"cred": {"kind": "phrase", "key": ed(ANA_PUB), "label": "x",
+                                                     "held_on": MAC_PUB}}, *P), "malformed")
     wrong = Ed25519PrivateKey.from_private_bytes(authkey_seed(KEY_ID, bytes(16)))
     bad("redeem-wrong-secret", make("redeem", {"key_id": KEY_ID, "device": X1_PUB, "nonce": 1, "at": NOW,
                                                "proof": wrong.sign(redeem_bytes(KEY_ID, X1_PUB, 1, NOW))},
-                                    DOVM, DOVM_PUB), "redeem-proof")
+                                    DVPS, DVPS_PUB), "redeem-proof")
     bad("redeem-other-device", make("redeem", {"key_id": KEY_ID, "device": X1_PUB, "nonce": 77, "at": NOW,
                                                "proof": AK.sign(redeem_bytes(KEY_ID, CI1_PUB, 77, NOW))},
-                                    DOVM, DOVM_PUB), "redeem-proof")
+                                    DVPS, DVPS_PUB), "redeem-proof")
     bad("redeem-unknown-key", make("redeem", {"key_id": bytes(8), "device": X1_PUB, "nonce": 1, "at": NOW,
-                                              "proof": bytes(64)}, DOVM, DOVM_PUB), "unknown-authkey")
+                                              "proof": bytes(64)}, DVPS, DVPS_PUB), "unknown-authkey")
     bad("batch-carries-credential", make("batch", {"items": [["cred_add", MAC_PUB, {"cred": {
         "kind": "passkey", "key": ed(ANA_PUB), "label": "x"}}]]}, *P), "batch-credential")
     bad("batch-item-without-queuer", make("batch", {"items": [["freeze", {"device": X1_PUB}]]}, *P), "malformed")
@@ -578,18 +635,28 @@ def build():
             assert e.reason == r["reason"], (r["name"], e.reason)
     hashes = [bytes.fromhex(o["hash"]) for o in objs]
     hist = [o for o in objs if o["kind"] == "history"]
+    # A batch item's name: the hash it would have signed on its own by the
+    # batch's signer. Revoke and Unfreeze name batch items by it.
+    item_names = []
+    for o in objs:
+        env = dec(bytes.fromhex(o["bytes"]))[0]
+        if env["kind"] == "batch":
+            for i, (kind, _queued_by, body) in enumerate(env["body"]["items"]):
+                item_names.append({"batch": o["name"], "index": i, "kind": kind,
+                                   "name": obj_hash(kind, body, env["signer"]).hex()})
     return {
         "generator": "proofs/object_vectors.py",
         "spec": "crates/tunlion-objects/src/lib.rs (format), docs/design-access.md sections 6, 14, 18",
         "signature_backend": "ed25519",
         "now": NOW,
         "seeds": "each Ed25519 key is the 32-byte seed of one repeated byte: phrase 1, passkey stand-in 2, "
-                 "mac owner key 3, mac 10, pop 11, dovm 12, x1 13, ci1 14, ana 20, bob's owner 30",
+                 "mac owner key 3, mac primary-device key 4, mac 10, pop 11, dvps 12, x1 13, ci1 14, ana 20, bob's owner 30",
         "owner_fp": root.hex(),
         "authkey": {"key_id": KEY_ID.hex(), "secret": KEY_SECRET.hex(), "public": AK_PUB.hex()},
         "objects": objs,
         "refusals": refs,
         "history_heads": [{"len": i + 1, "hash": h["hash"]} for i, h in enumerate(hist)],
+        "item_names": item_names,
         "set_fingerprint": set_fingerprint(hashes).hex(),
         "buckets": [b.hex() for b in buckets(hashes)],
     }

@@ -78,6 +78,33 @@ fn malformed_entry_banner(arg: &str) {
 /// not silently re-filed.
 pub(crate) static FOR_PERSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set by `add --for KIND --via code --json`: a program shows the code (the
+/// desktop app's Make a code), so no terminal is needed, the code is one
+/// event line, and the result line names the outcome. That program holds
+/// this command's stdin as a pipe: when it closes (the program ended, by any
+/// means), the code is withdrawn.
+pub(crate) static FOR_PROGRAM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static STDIN_WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STDIN_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The `--json` result word for how a code pairing ended, for the program
+/// that showed the code: `member` (certified here, or already this owner's),
+/// `external` (one of my devices was asked, but it holds another identity:
+/// paired, not one of yours), `paired`, `browser` (a browser claimed it:
+/// paired, never a member) or `unconfirmed` (certified, but the device did
+/// not confirm it). None for an outcome that is an error. Pure.
+pub(crate) fn outcome_word(o: &EnrolOutcome, owner_asked_own: bool, certified_here: bool, already_same_owner: bool) -> Option<&'static str> {
+    match o {
+        EnrolOutcome::Fine if certified_here || already_same_owner => Some("member"),
+        EnrolOutcome::Fine if owner_asked_own => Some("external"),
+        EnrolOutcome::Fine | EnrolOutcome::DeviceNoAnswer => Some("paired"),
+        EnrolOutcome::OwnerBrowserNotFleet => Some("browser"),
+        EnrolOutcome::OwnerUnconfirmed => Some("unconfirmed"),
+        EnrolOutcome::OwnerNotEnrolled { .. } | EnrolOutcome::DeviceGrantRefused(_) => None,
+    }
+}
+
 /// Whether the "filed as EXTERNAL" notice applies: only when this side asked
 /// for one of its own devices and the peer turned out to hold a different
 /// identity. Pure.
@@ -463,7 +490,10 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             ui::caution(
                 &format!("{peer} did not answer whether this device is one of its owner's devices, so this is only a pairing"),
                 None,
-                &[format!("to make it one: on {peer} run `tunlion add <this device>`, then `tunlion join <code>` here")],
+                &[format!(
+                    "to make it one: on {peer} run `tunlion add {}`, then the `tunlion join` line it prints, here",
+                    crate::refusal::word(&crate::display_name())
+                )],
             );
             None
         }
@@ -471,7 +501,10 @@ fn report_enrolment_outcome(o: &EnrolOutcome, peer: &str) -> Option<anyhow::Erro
             ui::caution(
                 &format!("{peer} sent a certificate this device could not accept, so this is only a pairing"),
                 Some(why.as_str()),
-                &[format!("on {peer}: `tunlion add <this device>`, then `tunlion join <code>` here")],
+                &[format!(
+                    "on {peer}: `tunlion add {}`, then the `tunlion join` line it prints, here",
+                    crate::refusal::word(&crate::display_name())
+                )],
             );
             Some(crate::exit_codes::reported_because(
                 crate::exit_codes::ExitKind::Other,
@@ -934,7 +967,7 @@ pub(crate) fn shell_not_granted_hint(
     match grant_vs_ceiling(ceiling, "shell", false) {
         GrantVsCeiling::AlreadyCovered => None,
         GrantVsCeiling::Proceed => Some(format!(
-            "shell was not granted to {}; its owner can grant one later with owner proof ({})",
+            "shell was not granted to {}; to grant it later, run here: {}",
             crate::refusal::word(name),
             crate::refusal::owner_grant_shell_here(name)
         )),
@@ -1049,11 +1082,12 @@ pub(crate) async fn pair_cmd(
 
 pub(crate) async fn temporary_cmd(
     server: &str,
-    spec: filament_peerloop::access::AccessSpec,
+    mut spec: filament_peerloop::access::AccessSpec,
     lifetime: filament_peerloop::access::Lifetime,
     relay: bool,
 ) -> Result<()> {
     spec.validate()?;
+    crate::access_ui::settle_shell_account(&mut spec)?;
     pair_with_purpose(server, None, None, None, relay, false, Vec::new(), None, true, Some((spec, lifetime)), false).await
 }
 
@@ -1080,7 +1114,11 @@ async fn pair_with_purpose(
             );
         }
     }
-    if code.is_none() && word.is_none() && !interactive_allowed() {
+    // `add --for KIND --via code --json`: a program is there to read the code
+    // (its event line) and show it to the person, so it is not refused for
+    // want of a terminal. Temporary access and a plain pair still are.
+    let for_program = crate::exit_codes::json_mode() && FOR_PROGRAM.load(std::sync::atomic::Ordering::Relaxed) && temporary_spec.is_none();
+    if code.is_none() && word.is_none() && !interactive_allowed() && !for_program {
         let (message, exit_code) = fleet_ui::pair_ui::err_pair_interactive();
         eprintln!("{message}");
         std::process::exit(exit_code);
@@ -1956,6 +1994,14 @@ async fn pair_with_purpose(
                             grant_refused: grant_refused.clone(),
                         });
                         let failed = report_enrolment_outcome(&outcome, &n);
+                        // The program that showed the code learns what the
+                        // pairing became, in the result line.
+                        if for_program && failed.is_none() {
+                            let owner_asked_own = internal && load_owner_key().is_some();
+                            if let Some(w) = outcome_word(&outcome, owner_asked_own, issued_cert.is_some(), same_person || same_identity_member) {
+                                ui::json_out(&json!({ "ok": true, "verb": "add", "name": n, "outcome": w }));
+                            }
+                        }
                         if expose_x.should_linger() {
                             // We acknowledged the peer's certificate, and that
                             // acknowledgement may be lost: answer re-sent copies
@@ -2099,7 +2145,12 @@ async fn pair_with_purpose(
         } else {
             poll_interval
         };
-        let ev = match tokio::time::timeout(poll_interval, rx.recv()).await {
+        let ev = tokio::time::timeout(poll_interval, rx.recv()).await;
+        if STDIN_CLOSED.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = sio.disconnect().await;
+            bail!("the program showing the code went away (its pipe closed), so the code ended; the server frees it at its timeout");
+        }
+        let ev = match ev {
             Ok(Some(ev)) => ev,
             Ok(None) => bail!("signaling closed"),
             Err(_) => continue,
@@ -2132,6 +2183,24 @@ async fn pair_with_purpose(
                 // from OUR OWN local mint (the server never echoed any words).
                 let full = format!("{my_words}-{my_nameplate}");
                 ui::timing("pairing code shown");
+                // Under --json, a program shows the code (the desktop app's
+                // Make a code): one event line ahead of the result, as
+                // `send --json` does for its code.
+                if crate::exit_codes::json_mode() {
+                    ui::json_event(&code_event(&full));
+                }
+                // The program showing the code holds our stdin: its end
+                // (the window closed, crashed or was killed) withdraws the
+                // code, so no code outlives the screen that shows it.
+                if for_program && crate::platform::stdin_is_pipe() && !STDIN_WATCHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::spawn(|| {
+                        use std::io::Read;
+                        let mut sink = [0u8; 256];
+                        let mut stdin = std::io::stdin();
+                        while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
+                        STDIN_CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                }
                 ui::clipboard(&full);
                 ui::say("");
                 ui::say(&format!(
@@ -2966,13 +3035,12 @@ mod promise_tests {
         };
         let caps = default_device_ceiling();
 
-        // An owner's own device: no ceiling binds it, so a grant is the way,
-        // made with owner proof.
+        // An owner's own device: no ceiling binds it, so a grant here is the
+        // way, naming both devices by name.
         let hint = shell_not_granted_hint("p5-b", &caps, None).expect("a hint is printed");
-        // Copyable: the subject's and this device's keys, or a named placeholder.
-        assert!(hint.contains("tunlion pending add grant --from device:"), "{hint}");
-        assert!(hint.contains(" --verb shell --target device:"), "{hint}");
-        assert!(!hint.contains("device:<key>"), "an unnamed placeholder cannot be copied: {hint}");
+        assert!(hint.contains("tunlion grant p5-b shell --on "), "{hint}");
+        // Copyable as printed: no key and no placeholder to type in.
+        assert_eq!(crate::tests::hint_problems(&hint), Vec::<String>::new(), "{hint}");
         assert_eq!(grant_vs_ceiling(None, "shell", false), GrantVsCeiling::Proceed);
 
         // A delegated device whose ceiling excludes shell: `grant` refuses,
@@ -3014,12 +3082,17 @@ mod promise_tests {
     }
 }
 
+/// The `--json` event that carries a pairing code: `{"event":"code","code":...}`.
+pub(crate) fn code_event(full: &str) -> Value {
+    json!({ "event": "code", "code": full })
+}
+
 /// The rename hint printed after a pairing saved a device under a default
 /// name, with the name quoted so it pastes as ONE argument: a browser called
-/// `Abdul's iPad` used to print `tunlion devices rename Abdul's iPad <name>`,
+/// `Alice's iPad` used to print `tunlion devices rename Alice's iPad <name>`,
 /// which a shell reads as an unterminated quote. Pure.
 pub(crate) fn rename_hint(name: &str) -> String {
-    format!("tunlion devices rename {} <name>", crate::refusal::word(name))
+    format!("tunlion devices rename {} <new-name>", crate::refusal::word(name))
 }
 
 /// What to say when a pairing filed the peer as EXTERNAL because the two
@@ -3062,11 +3135,11 @@ pub(crate) fn external_pairing_notice(
 mod hint_quoting_tests {
     use super::rename_hint;
 
-    /// What a POSIX shell makes of a hint line: its argv, `<name>` filled in.
+    /// What a POSIX shell makes of a hint line: its argv, `<new-name>` filled in.
     /// Unix only, by a runtime check (the hints use PowerShell quoting on
     /// Windows, and platform cfg blocks belong in platform/).
     fn sh_argv(line: &str) -> Vec<String> {
-        let line = line.replace("<name>", "NewName");
+        let line = line.replace("<new-name>", "NewName");
         let out = crate::platform::command("sh")
             .arg("-c")
             .arg(format!("set -- {line}; for a; do printf '%s\\0' \"$a\"; done"))
@@ -3084,14 +3157,14 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        for name in ["Abdul's iPad", "laptop", "Kabir Laptop", "it's \"x\"", "$HOME;rm"] {
+        for name in ["Alice's iPad", "laptop", "Robin Laptop", "it's \"x\"", "$HOME;rm"] {
             let hint = rename_hint(name);
             let argv = sh_argv(&hint);
             assert_eq!(argv, ["tunlion", "devices", "rename", name, "NewName"], "{hint}");
             assert!(crate::Cli::try_parse_from(&argv).is_ok(), "does not parse: {hint}");
         }
-        assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <name>");
-        assert!(!rename_hint("Abdul's iPad").contains("Abduls"));
+        assert_eq!(rename_hint("laptop"), "tunlion devices rename laptop <new-name>");
+        assert!(!rename_hint("Alice's iPad").contains("Alices"));
     }
 
     /// The quoting rule itself: a real `sh` reads every name back intact, as
@@ -3101,7 +3174,7 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        for name in ["Abdul's iPad", "it's", "two  spaces", "a\"b", "$HOME `x` \\ ;|&", "Zo\u{eb}'s", "''", "plain-name"] {
+        for name in ["Alice's iPad", "it's", "two  spaces", "a\"b", "$HOME `x` \\ ;|&", "Zo\u{eb}'s", "''", "plain-name"] {
             let argv = sh_argv(&format!("x {}", crate::refusal::word(name)));
             assert_eq!(argv, ["x", name], "{name}");
         }
@@ -3114,21 +3187,21 @@ mod hint_quoting_tests {
         if !cfg!(unix) {
             return;
         }
-        let n = "Abdul's iPad";
+        let n = "Alice's iPad";
         let w = crate::refusal::word(n);
         let lines = [
             crate::reset_hints::offline_hint(n, None),
-            crate::reset_hints::offline_hint(n, Some("Abdul's iPad 2")),
+            crate::reset_hints::offline_hint(n, Some("Alice's iPad 2")),
             crate::reset_hints::name_taken_note(n, None),
-            crate::enrollment::renamed_note("Abdul's Mac", "abdul-s-mac-2").unwrap_or_default(),
+            crate::enrollment::renamed_note("Alice's Mac", "alice-s-mac-2").unwrap_or_default(),
         ];
         for l in &lines {
-            assert!(!l.contains("forget Abdul's iPad -y"), "unquoted: {l}");
-            assert!(!l.contains("Abduls"), "apostrophe dropped: {l}");
+            assert!(!l.contains("forget Alice's iPad -y"), "unquoted: {l}");
+            assert!(!l.contains("Alices"), "apostrophe dropped: {l}");
         }
         assert!(lines[0].contains(&format!("tunlion devices forget {w} -y")), "{}", lines[0]);
         assert!(lines[0].contains(&format!("tunlion add {w}")), "{}", lines[0]);
-        assert!(lines[1].contains(&format!("tunlion devices rename {} {w}", crate::refusal::word("Abdul's iPad 2"))), "{}", lines[1]);
+        assert!(lines[1].contains(&format!("tunlion devices rename {} {w}", crate::refusal::word("Alice's iPad 2"))), "{}", lines[1]);
         assert!(lines[2].contains(&format!("tunlion devices forget {w} -y")), "{}", lines[2]);
         // Each backticked command reads back as the exact name.
         for l in &lines {
@@ -3136,7 +3209,7 @@ mod hint_quoting_tests {
                 if i % 2 == 1 && seg.starts_with("tunlion ") {
                     for cmd in seg.split(" && ") {
                         let argv = sh_argv(cmd);
-                        assert!(argv.iter().all(|a| !a.contains("Abduls")), "{cmd} -> {argv:?}");
+                        assert!(argv.iter().all(|a| !a.contains("Alices")), "{cmd} -> {argv:?}");
                     }
                 }
             }
@@ -3274,7 +3347,7 @@ mod enrol_flow_tests {
     const DEVICE_FP: &str = "BB:22";
 
     fn offer(k: &[u8], dev: &Dev, key: [u8; 32]) -> Value {
-        build_enrol_offer(k, DEVICE_FP, OWNER_FP, CAPS, 1, key, "pop-os", &|m| dev.sign(m)).unwrap()
+        build_enrol_offer(k, DEVICE_FP, OWNER_FP, CAPS, 1, key, "studio", &|m| dev.sign(m)).unwrap()
     }
 
     #[test]
@@ -3427,10 +3500,29 @@ mod enrol_flow_tests {
     }
 
     #[test]
+    fn the_json_result_names_what_a_code_pairing_became() {
+        use super::{EnrolOutcome as O, outcome_word as w};
+        assert_eq!(w(&O::Fine, true, true, false), Some("member"));
+        assert_eq!(w(&O::Fine, true, false, true), Some("member"), "already this owner's");
+        assert_eq!(w(&O::Fine, true, false, false), Some("external"), "asked for mine, but it holds another identity: never member");
+        assert_eq!(w(&O::Fine, false, false, false), Some("paired"), "a person, or a device here with no owner key");
+        assert_eq!(w(&O::OwnerBrowserNotFleet, true, false, false), Some("browser"), "a browser claim is never a member");
+        assert_eq!(w(&O::OwnerUnconfirmed, true, true, false), Some("unconfirmed"));
+        assert_eq!(w(&O::OwnerNotEnrolled { offer_seen: false, failed_proof: false }, true, false, false), None, "an error, not a result");
+    }
+
+    #[test]
+    fn a_pairing_code_is_one_json_event_line() {
+        let v = code_event("brave-otter-1234");
+        assert_eq!((v["event"].as_str(), v["code"].as_str()), (Some("code"), Some("brave-otter-1234")));
+        assert_eq!(v.as_object().unwrap().len(), 2, "nothing else on the line");
+    }
+
+    #[test]
     fn the_code_screen_says_what_the_device_will_become() {
         let caps = default_device_ceiling();
-        let own = ui::strip_ansi(&code_screen_promise(Some("pop-os"), true, false, true, &caps));
-        assert!(own.contains("pop-os will be one of YOUR devices"), "{own}");
+        let own = ui::strip_ansi(&code_screen_promise(Some("studio"), true, false, true, &caps));
+        assert!(own.contains("studio will be one of YOUR devices"), "{own}");
         assert!(own.contains("send you files"), "{own}");
         assert!(!own.contains("shared folder"), "mount is not in the default: {own}");
         let person = code_screen_promise(None, false, true, true, &caps);
@@ -3446,8 +3538,8 @@ mod enrol_flow_tests {
 
     #[test]
     fn the_question_names_the_device_and_the_stakes() {
-        let (q, stakes, items) = own_device_question("pop-os");
-        assert_eq!(q, "Is pop-os one of your devices?");
+        let (q, stakes, items) = own_device_question("studio");
+        assert_eq!(q, "Is studio one of your devices?");
         assert!(stakes.contains("owner key"), "{stakes}");
         assert_eq!(items.len(), 2);
         assert!(items[0].starts_with("Yes"), "{items:?}");

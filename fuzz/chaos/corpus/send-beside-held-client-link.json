@@ -1,7 +1,7 @@
 {
   "version": 1,
   "seed": 0,
-  "origin": "2026-11-29, dovm -> pop-os: a `tunlion shell dovm` on pop-os held direct links to dovm, proven as pop-os, beside pop-os's daemon link; dovm's warm send rode a shell client's link, the offer was never answered and the send failed after 60 s (rc 6). Here a one-shot exec bravo->alpha stays connected; bravo's daemon is killed and restarted so its new daemon link is younger than the client's; then alpha's warm send to bravo, with no fault near, must succeed (O14), and the held exec must finish (it must not be dropped as a zombie)",
+  "origin": "2026-11-29, dvps -> studio: a `tunlion shell dvps` on studio held direct links to dvps, proven as studio, beside studio's daemon link; dvps's warm send rode a shell client's link, the offer was never answered and the send failed after 60 s (rc 6). Here a one-shot exec bravo->alpha stays connected; bravo's daemon is killed and restarted so its new daemon link is younger than the client's; then alpha's warm send to bravo, with no fault near, must succeed (O14), and the held exec must finish (it must not be dropped as a zombie)",
   "hooks": {},
   "steps": [
     {

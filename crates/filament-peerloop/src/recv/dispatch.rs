@@ -111,7 +111,7 @@ use recv_loop::*;
 use store_lane::*;
 use tasks::*;
 
-pub use binding::proof_for;
+pub use binding::{mac_eq, proof_for};
 pub use fleet_link::{
     admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
     OwedArm, OwedStep,
@@ -121,7 +121,7 @@ pub(crate) use gates::{consented_identity_peer, file_offer_gate};
 pub use gates::{offer_has_consent, overlay_key_refused, refuse_forgotten_dial};
 pub use offers::{offer_question, resume_replaces_own_stream, stdout_streams_of_transfer, transfer_moved_link, Lingering};
 pub use outcome::{
-    cancelled, quiet_exit_reason, receive_timed_out, receive_timeout_failure, recv_pake_expired_message,
+    cancelled, note_version_refusal, quiet_exit_reason, receive_timed_out, receive_timeout_failure, recv_pake_expired_message,
     validate_expect_sha256, DispatchFailure, DispatchFailureKind,
 };
 pub(crate) use park::SweepArm;
@@ -1700,6 +1700,7 @@ async fn recv_run(
             #[cfg(feature = "mesh")]
             l3_state_job,
             last_expose_tick,
+            wg: crate::wg_exchange::Exchange::default(),
         },
         ticks: Ticks {
             lan_started,

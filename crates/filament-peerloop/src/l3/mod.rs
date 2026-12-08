@@ -750,7 +750,7 @@ impl L3 {
         self.routes.lock().await.contains_host(&addr)
     }
 
-    /// Resolve a device name (`dovm` or `dovm.<mesh>`) to its overlay address,
+    /// Resolve a device name (`dvps` or `dvps.<mesh>`) to its overlay address,
     /// so a `dial` targets an address DERIVED from a paired identity, never one
     /// the client asserts. The zone's rules, read from the table now: a name two
     /// devices share resolves to nothing. Shadowing is not applied: a name typed
@@ -1402,7 +1402,7 @@ fn open_kernel(
         if let Some(v4) = addr_v4 {
             // Best-effort for the DATA PLANE, never silent: a missing v4 address
             // is exactly what made native IPv4 traffic fail while `addr --v4`
-            // still printed the derived address (incident: dgmfa). Say it at a
+            // still printed the derived address (incident: a Windows device). Say it at a
             // level a person sees, with the captured cause.
             let problem = if let Err(e) = tun::add_addr(&format!("{v4}/32"), &name) {
                 log.critical(&format!("  ! native IPv4 {v4} was NOT installed on {name}: {e:#}. IPv6 overlay unaffected; IPv4 overlay traffic will not use this adapter."));
@@ -1833,7 +1833,7 @@ mod route_reconcile_tests {
 #[cfg(test)]
 mod tests {
 
-    /// Incident dgmfa: a kernel adapter without its IPv4 looked like a working
+    /// Incident on a Windows device: a kernel adapter without its IPv4 looked like a working
     /// start. Explicit kernel mode must refuse it; auto keeps the kernel path
     /// and records the problem so `addr`/`status` can say so.
     #[test]
@@ -1981,8 +1981,8 @@ mod tests {
     fn hostname_is_the_short_os_label() {
         use super::short_host_label as l;
         assert_eq!(l("laptop"), "laptop");
-        assert_eq!(l("Kabir-MacBook-Pro.local"), "kabir-macbook-pro");
-        assert_eq!(l("vps3584156.trouble-free.net"), "vps3584156");
+        assert_eq!(l("Robin-MacBook-Pro.local"), "robin-macbook-pro");
+        assert_eq!(l("box123.example.net"), "box123");
         assert_eq!(l("DESKTOP-7Q2K1"), "desktop-7q2k1");
         assert_eq!(l("my_box  two"), "my-box-two");
         assert_eq!(l("-edge-"), "edge");
@@ -1990,7 +1990,7 @@ mod tests {
         assert_eq!(l("...."), "device");
         assert_eq!(l(&"a".repeat(80)).len(), 63);
         // The host supplies the name; the pure rule only shortens it.
-        assert_eq!(super::hostname_from(Some("Kabir-MacBook-Pro.local")), "kabir-macbook-pro");
+        assert_eq!(super::hostname_from(Some("Robin-MacBook-Pro.local")), "robin-macbook-pro");
         assert_eq!(super::hostname_from(None), "device");
     }
 

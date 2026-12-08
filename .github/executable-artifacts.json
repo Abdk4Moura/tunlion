@@ -45,17 +45,6 @@
       ]
     },
     {
-      "path": "cli/tests/dashboard-gates.sh",
-      "disposition": "required",
-      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/dashboard-gates.sh",
-      "matrix": [
-        {
-          "platform": "linux",
-          "topology": "local-fixture"
-        }
-      ]
-    },
-    {
       "path": "cli/tests/known-device-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/known-device-gates.sh",
@@ -334,6 +323,17 @@
       "path": "cli/tests/ask-tty-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/ask-tty-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/prompt-tty-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/prompt-tty-gates.sh",
       "matrix": [
         {
           "platform": "linux",
@@ -1013,6 +1013,28 @@
       "invoked_by": []
     },
     {
+      "path": "proofs/join_sas_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/join_sas_model.py --self-test",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
+      "path": "proofs/wg_psk_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/wg_psk_model.py --self-test",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/card_vectors.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/card_vectors.py --check",
@@ -1370,6 +1392,17 @@
         {
           "platform": "linux",
           "topology": "two-leased-hosts"
+        }
+      ]
+    },
+    {
+      "path": "cli/macos/touchid/build.sh",
+      "disposition": "required",
+      "entrypoint": "bash cli/macos/touchid/build.sh selftest out/selftest",
+      "matrix": [
+        {
+          "platform": "macos",
+          "topology": "unit"
         }
       ]
     }

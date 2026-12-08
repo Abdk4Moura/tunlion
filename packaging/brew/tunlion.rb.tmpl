@@ -23,6 +23,10 @@ class Tunlion < Formula
 
   def install
     bin.install "tunlion"
+    on_macos do
+      # The Touch ID owner key's helper, invoked from beside the CLI only.
+      bin.install "tunlion-touchid"
+    end
     # `tl` is a convenience alias; it resolves to the canonical binary, so
     # `tl update` and `tl --version` behave exactly like `tunlion ...`.
     bin.install_symlink "tunlion" => "tl"

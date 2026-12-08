@@ -38,8 +38,8 @@ pub(crate) fn persisted_principal_for_cert(
 
 /// Reject a peer name that is not in the device store, and say what IS.
 ///
-/// #241: `reach DGMFA` on a name that had never been paired reported
-/// "unreachable, gave up at the establishing phase (~0ms) — DGMFA may be
+/// #241: `reach LAPTOP` on a name that had never been paired reported
+/// "unreachable, gave up at the establishing phase (~0ms) — LAPTOP may be
 /// offline, or not running `tunlion up`". It described a lookup miss as a
 /// reachability outcome and sent the user to go and check a machine that was
 /// not in their store. The `~0ms` was the tell: it gave up instantly because
@@ -60,6 +60,14 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
     // resolve, and `devices` shows them), but they carry no reconnect secret, so
     // they are recognised, not reachable: a connection to them is not in v1.
     for n in crate::roster::roster_device_names() {
+        if !known.iter().any(|k| k == &n) {
+            known.push(n);
+        }
+    }
+    // Members through an auth key, by petname or key name: reached over the
+    // link the daemon holds with them (what they may do is the engine's call).
+    for m in crate::device_names::key_members_here() {
+        let n = filament_peerloop::petname::key_name(&m.device);
         if !known.iter().any(|k| k == &n) {
             known.push(n);
         }
@@ -493,7 +501,7 @@ mod tests {
         // Lone control chars dropped; surrounding whitespace trimmed.
         assert_eq!(sanitize_device_name("  lap\u{7}top \n"), "laptop");
         // A clean name is unchanged.
-        assert_eq!(sanitize_device_name("agboola@pop-os"), "agboola@pop-os");
+        assert_eq!(sanitize_device_name("someone@studio"), "someone@studio");
     }
 
     #[test]

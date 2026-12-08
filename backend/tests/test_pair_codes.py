@@ -543,6 +543,109 @@ _PAKE_WORDS = _PAKE_ADJ | _PAKE_ANIMAL | {
 }
 
 
+# A random identifier the server fills in (a socket id, a generation): 8
+# to 32 URL-safe base64 characters with at least one capital letter. A
+# random id can contain a short word ("ox", "gnu") by chance; the leak check
+# used to look inside them and failed a few percent of clean runs.
+#
+# Ids are masked by SHAPE, never by field name, so a code written into a
+# field such as `sid` is still caught. A string of that shape is not masked
+# if any word-shaped run of 4 or more letters in it (lowercase, Capitalized
+# or ALL CAPS, so "BraveOtter" is read as "Brave" and "Otter") is a code
+# word or two run together: "BraveOtter5151", "Brave_Otter_5151" and
+# "Brave-Otter-5151" are all checked. Random mixed case ("RaPid") is not
+# word-shaped, which keeps chance matches in random ids rare.
+_RANDOM_ID = re.compile(r"^(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{8,32}$")
+
+
+def _without_random_ids(v):
+    """`v` with every string that has a random id's shape masked, at any
+    depth and under any key."""
+    if isinstance(v, dict):
+        return {k: _without_random_ids(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_without_random_ids(x) for x in v]
+    if isinstance(v, str) and _RANDOM_ID.match(v) and not any(
+        _code_word(w) for w in re.findall(r"[A-Z]{4,}(?![a-z])|[A-Z][a-z]{3,}|[a-z]{4,}", v)
+    ):
+        return "<id>"
+    return v
+
+
+def _code_word(run):
+    """The code word(s) a run of letters is, in any case: one word, or two run
+    together ("braveotter"); None for anything else."""
+    run = run.lower()
+    if not run.isalpha():
+        return None
+    if run in _PAKE_WORDS:
+        return repr(run)
+    for k in range(2, len(run) - 1):
+        if run[:k] in _PAKE_WORDS and run[k:] in _PAKE_WORDS:
+            return f"{run[:k]!r}+{run[k:]!r}"
+    return None
+
+
+def _server_view(log, *event_lists):
+    """What the server saw: each TEL record and each event with the random
+    ids masked; any other log line as is."""
+    out = []
+    for line in log.splitlines():
+        if line.startswith("TEL "):
+            try:
+                out.append(_json.dumps(_without_random_ids(_json.loads(line[4:]))))
+                continue
+            except ValueError:
+                pass
+        out.append(line)
+    for evs in event_lists:
+        out.append(_json.dumps(_without_random_ids(evs)))
+    return "\n".join(out)
+
+
+def _leaked_words(text):
+    """Every code word in `text`, in any case: as a whole word (not inside a
+    longer run of letters), or two code words run together ("braveotter").
+    Each with what surrounds it, so a real leak prints what matched."""
+    hits = []
+
+    def show(m):
+        return text[max(0, m.start() - 30):m.end() + 30]
+
+    for m in re.finditer(r"[A-Za-z]+", text):
+        word = _code_word(m.group(0))
+        if word:
+            hits.append(f"{word} in {show(m)!r}")
+    return hits
+
+
+class LeakCheck(unittest.TestCase):
+    """The leak check itself must be able to fail: a code's words are found in
+    an event or a TEL record, in any case, joined, or written into a field
+    such as `sid`; a random id that happens to contain a word is not.
+
+    Residual false positives: a random 20-character id with a word-shaped
+    run of 4 or more letters that happens to be a code word is left unmasked
+    and flagged. Measured offline over 100,000 random 20-character ids
+    (two seeds): 1, so about 1 in 15,000 runs of test_v2_claim_relay_blind
+    (about 6 ids each)."""
+
+    def test_words_are_found_and_random_ids_are_not(self):
+        leak = _server_view('TEL {"ev":"pair-claim","code":"brave-otter-314","sid":"x"}', [])
+        self.assertTrue(any("'otter'" in h for h in _leaked_words(leak)), _leaked_words(leak))
+        evs = [{"name": "pair-ok", "args": [{"note": "swift ox"}]}]
+        self.assertTrue(_leaked_words(_server_view("", evs)))
+        self.assertTrue(_leaked_words(_server_view("", [{"args": [{"n": "Brave-Otter"}]}])), "any case")
+        self.assertTrue(_leaked_words(_server_view("", [{"args": [{"n": "braveotter"}]}])), "joined")
+        self.assertTrue(_leaked_words(_server_view('TEL {"ev":"join","sid":"brave-otter-5151"}', [])), "in an id field")
+        for written in ("BraveOtter5151", "Brave_Otter_5151", "Brave-Otter-5151"):
+            view = _server_view("", [{"name": "pair-ok", "args": [{"sid": written}]}])
+            self.assertTrue(_leaked_words(view), f"{written} in an id field")
+        quiet = _server_view('TEL {"ev":"join","sid":"8N0PHboxV3BnBAAAA","gen":"oxA_C35j8"}',
+                             [{"name": "pair-used", "args": [{"creator": "_onaLVhSgnuYlLu0AAAA"}]}])
+        self.assertEqual(_leaked_words(quiet), [])
+
+
 class PakeV2Nameplate(unittest.TestCase):
     """L1-a: v2-only nameplate allocation. The server only sees the numeric
     nameplate and NEVER the password words."""
@@ -607,9 +710,9 @@ class PakeV2Nameplate(unittest.TestCase):
         self.assertIn("pair-matched", cl_names, f"claimer should be matched, got {cl_names}")
         self.assertIn("pair-used", {e["name"] for e in creator_evs}, "creator told code was used")
 
-        server_saw = buf.getvalue() + _json.dumps(creator_evs) + _json.dumps(claimer_evs)
-        leaked = sorted(w for w in _PAKE_WORDS if w in server_saw)
-        self.assertEqual(leaked, [], f"PASSWORD LEAKED to the server: {leaked}")
+        server_saw = _server_view(buf.getvalue(), creator_evs, claimer_evs)
+        leaked = _leaked_words(server_saw)
+        self.assertEqual(leaked, [], "PASSWORD LEAKED to the server:\n" + "\n".join(leaked))
         self.assertNotRegex(server_saw, r"[a-z]{3,10}-[a-z]{3,10}-[0-9]{3,5}",
                             "a full minted code (words+nameplate) leaked server-side")
 

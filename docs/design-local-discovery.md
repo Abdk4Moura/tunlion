@@ -249,7 +249,8 @@ mDNS host candidates connect them if the LAN passes multicast.
 - Zero config: `lan` is on by default everywhere it is allowed; no new commands.
 - One route word: `lan`. `tunlion reach laptop` prints
   `pong via 192.168.1.20:47821 (lan, direct) 2 ms`; `devices` shows
-  `online lan` for such a link; `--json` carries `"route": "lan"`. As in
+  `online lan` for such a link; `--json` carries `"route": "lan"` (and `"direct"`
+  or `"relay"` for the other held links, null with none). As in
   carriers section 7, only shown forms change; the internal route labels stay
   as they are, and the vocabulary unification is the carriers follow-up.
 - `doctor` gains one row: on/off, the listener, beacons sent and recognized,

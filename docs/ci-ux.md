@@ -47,26 +47,19 @@ That works today. The rest of this file is what it costs.
    what arrived".
 5. **A way to wait for a peer.** The owner cannot say "block until the runner
    joins". It polls `tunlion devices --json`. That is a loop in every script.
-6. **Cleanup.** A box joined with a runner invitation is an ephemeral device:
-   the owner lists it under EPHEMERAL (never on its other devices), its access
-   ends at its lease (`TUNLION_LEASE=120m` on the box, default 6h, never past
-   the invitation), and the owner removes its record when it departs (`down`
-   on the box says goodbye first) or after 15 minutes without a live link. A
-   box joined with a `--for device` invitation is a permanent fleet member
-   instead, and leaves a record the owner must forget. A pool
-   invitation can now be retired in one step: `tunlion devices` lists it with
-   its uses left, and `tunlion add --withdraw <name> -y` makes the file
-   unclaimable at once (the boxes that already joined are unaffected; cut each
-   off with `tunlion demote <box> --to cut -y`).
+6. **Cleanup.** A box joined with the ephemeral `ci` auth key leaves on its
+   last step: `down` tells the mesh, and its membership ends (or after 30
+   minutes unheard by an owner-enrolled member). `tunlion keys` lists the
+   devices each key joined; `tunlion key revoke <id>` stops new joins.
 7. **Error text for machines.** The exit-code table in
    `cli/skills/tunlion/SKILL.md` is good. What is missing is an exit code for
    "nobody arrived before the deadline" distinct from "the peer went away".
 
 ## What the dogfood run actually does
 
-`ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The owner mints one
-single-use runner invitation, sets it as the `TUNLION_INVITE` secret, dispatches,
-waits until the device answers (`reach`, not `devices --json`), and sends a
+`ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The box joins with
+the standing `TUNLION_CI_AUTH_KEY` auth key into the group `ci`. The script
+dispatches, waits until the device answers (`reach`, not `devices --json`), and sends a
 payload tarball. The box joins, runs `up --detach --dir`, waits for the payload,
 executes `job.json`'s declared `cmd`, bundles the outputs with their hashes, and
 sends one bundle back. The owner verifies `sha256sum -c` and prints the build

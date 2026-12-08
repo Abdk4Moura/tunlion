@@ -95,6 +95,31 @@ pub(super) fn hmac_sha256(key: &[u8], msg: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
+/// Compare two MAC strings in constant time. Equal length is public (a MAC is
+/// fixed-width); the bytes go through the vetted `subtle` primitive.
+pub fn mac_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.ct_eq(b).unwrap_u8() == 1
+}
+
+#[cfg(test)]
+mod mac_eq_tests {
+    use super::mac_eq;
+
+    #[test]
+    fn equal_unequal_and_different_lengths() {
+        assert!(mac_eq("aabbcc", "aabbcc"));
+        assert!(!mac_eq("aabbcc", "aabbcd"));
+        assert!(!mac_eq("aabbcc", "aabbcc00"));
+        assert!(!mac_eq("", "a"));
+        assert!(mac_eq("", ""));
+    }
+}
+
 pub fn proof_for(
     secret: &str,
     prover_uid: &str,

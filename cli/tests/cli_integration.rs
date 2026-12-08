@@ -7,12 +7,12 @@
 
 #[path = "cli_integration/access_bootstrap.rs"]
 mod access_bootstrap;
+#[path = "cli_integration/access_cut_target.rs"]
+mod access_cut_target;
 #[path = "cli_integration/arm_mechanism_tests.rs"]
 mod arm_mechanism_tests;
 #[path = "cli_integration/caps_display_tests.rs"]
 mod caps_display_tests;
-#[path = "cli_integration/dashboard_stdin_tests.rs"]
-mod dashboard_stdin_tests;
 #[path = "cli_integration/daemon_identity_tests.rs"]
 mod daemon_identity_tests;
 #[path = "cli_integration/devices_status_tests.rs"]

@@ -4,9 +4,9 @@ Status: DESIGN. Realizes the long-stubbed `Transport` trait second impl
 (`net.rs`: "DataChannelTransport is implementation #1; a QUIC transport for
 CLI↔CLI bulk speed slots in later without touching the transfer logic").
 Motivated by — but NOT causally pinned to — a live failure: two CLIs, one of
-them do-vm (public IP, no firewall), failed to pair, forced through
+them dvps (public IP, no firewall), failed to pair, forced through
 WebRTC/ICE. The exact root cause was never reproduced cross-machine (test B
-below proves only do-vm's half can allocate on coturn; whether the *remote*
+below proves only dvps's half can allocate on coturn; whether the *remote*
 box could is the unconfirmed unknown). The honest framing: **this transport
 sidesteps the whole NAT-traversal class regardless of that incident's root
 cause.** It stands on its own merits — 1-RTT, no relay tax (the
@@ -17,9 +17,9 @@ two full network stacks should not need browser NAT-traversal machinery.
 
 WebRTC/ICE/STUN/TURN exist because **browsers cannot open raw sockets**. Two
 CLIs are full network stacks. When either end is directly reachable — a
-public IP (servers, do-vm, VPS), a shared LAN, a Tailscale/WireGuard overlay
+public IP (servers, dvps, VPS), a shared LAN, a Tailscale/WireGuard overlay
 — a plain dial connects with none of ICE's fragility and none of the TURN
-relay tax (the state-machine diagram showed even do-vm↔phone paying it). ICE
+relay tax (the state-machine diagram showed even dvps↔phone paying it). ICE
 should be the **fallback** for the hard case (both behind symmetric NAT,
 neither reachable), not the default for every pair.
 
@@ -111,10 +111,10 @@ the (published) channel hash.
 
 ## What it fixes / improves (all measurable)
 
-- the live cli↔cli failure: do-vm is directly dialable ⇒ connects in 1 RTT,
+- the live cli↔cli failure: dvps is directly dialable ⇒ connects in 1 RTT,
   no ICE, no watchdog, no orphan
 - the relay tax: known-device transfers that currently go `route: relayed`
-  (observed do-vm↔phone, though phone is browser so stays WebRTC — but
+  (observed dvps↔phone, though phone is browser so stays WebRTC — but
   cli↔cli daemon transfers stop relaying)
 - throughput: a direct TCP/QUIC stream beats SCTP-over-DTLS for bulk
 - the gate-L philosophy extends: a new chaos cell drops the direct path and

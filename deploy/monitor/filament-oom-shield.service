@@ -8,6 +8,9 @@ Type=oneshot
 # Must run as root: reading and writing /proc/PID/oom_score_adj for another
 # user's processes needs it, and so does lowering the value at all.
 User=root
+# MONITOR_ALERT_TO (the alert recipient) is required and has no default in
+# code; install-timers.sh refuses to install without it in this file.
+EnvironmentFile=/etc/filament-monitor.env
 # ExecStart is rewritten by install-timers.sh at install time to point at
 # /usr/local/lib/filament-monitor, so production never runs from a git checkout.
 ExecStart=/usr/bin/python3 /root/stunning-tribble/deploy/monitor/oom-shield-monitor.py

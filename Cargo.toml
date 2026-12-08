@@ -133,3 +133,18 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.tar]
 opt-level = "z"
+
+# webrtc-ice 0.17.1 sends on an unvalidated candidate pair while an ICE
+# restart re-converges; the failed send ends the SCTP association (see
+# https://github.com/Abdk4Moura/tunlion/pull/1016). Before nomination it sends
+# only on a pair that passed its checks. Two commits on v0.17.1, tagged
+# tunlion-webrtc-0.17.1-p1.1 in the fork.
+# util, stun, turn and mdns are byte-identical to their crates.io 0.17.1
+# releases; they come from the same rev only because webrtc-ice depends on
+# them by path, and two copies of webrtc-util do not type-check.
+[patch.crates-io]
+webrtc-ice = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
+webrtc-util = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
+stun = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
+turn = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }
+webrtc-mdns = { git = "https://github.com/Abdk4Moura/webrtc", rev = "fbc1fe673085fc80081640c9a553cf17c1bec8c1" }

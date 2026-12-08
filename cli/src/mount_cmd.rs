@@ -253,7 +253,7 @@ pub(crate) fn resolve_mount_plan(
     if peer.is_none() {
         if !caps.interactive {
             bail!(
-                "mount needs a device in non-interactive mode: tunlion mount <device> <remote> [local]"
+                "mount needs a device in non-interactive mode: name one after `tunlion mount`, then the remote path (`tunlion devices` lists them)"
             );
         }
         let devices = devices_load();

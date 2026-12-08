@@ -54,7 +54,7 @@ fn main() {
     };
     let _ = std::fs::remove_file(common::state_file(common::QUIT_REQUEST));
     // Requests left by a popover of an earlier run are never acted on.
-    for f in [common::OPEN_VIEW_REQUEST, common::answer::OLD_FILES[0], common::answer::OLD_FILES[1]] {
+    for f in [common::OPEN_VIEW_REQUEST, common::START_REQUEST, common::TRAY_SET_REQUEST, common::answer::OLD_FILES[0], common::answer::OLD_FILES[1]] {
         let _ = std::fs::remove_file(common::state_file(f));
     }
     app::log(&format!("tray {} starting; cli {}", env!("CARGO_PKG_VERSION"), common::cli_exe().display()));
@@ -66,8 +66,6 @@ fn main() {
     // `--open VIEW`: the launcher started this tray and wants a window, too.
     if let Some(i) = args.iter().position(|a| a == "--open") {
         match args.get(i + 1).map(String::as_str) {
-            // No tray icon here: the tray view is the main window, a webview.
-            Some("tray") => core.open_launcher_tray(),
             Some("send") => core.open(&model::View::Send),
             Some("code") => core.open(&model::View::Code),
             // The popover as a click opens it, optionally on an ask and at a

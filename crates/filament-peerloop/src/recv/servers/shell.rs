@@ -649,7 +649,7 @@ pub async fn open_pty(
         install_end_cleanup(&mux, sid, &sess).await;
         conn.log.say(&format!(
             "l2: pty REATTACHED to '{}', {cols}x{rows}",
-            dev.unwrap_or_default()
+            dev.or_else(|| device_pub.map(|k| crate::petname::key_name(&k))).unwrap_or_default()
         ));
         return;
     }
@@ -679,7 +679,7 @@ pub async fn open_pty(
         install_end_cleanup(&mux, sid, &sess).await;
         conn.log.say(&format!(
             "l2: pty REATTACHED to '{}', {cols}x{rows}",
-            dev.unwrap_or_default()
+            dev.or_else(|| device_pub.map(|k| crate::petname::key_name(&k))).unwrap_or_default()
         ));
         return;
     }
@@ -726,7 +726,7 @@ pub async fn open_pty(
         .insert(sid, session_id.clone());
     conn.log.say(&format!(
         "l2: pty granted to '{}', {cols}x{rows}",
-        dev.unwrap_or_default()
+        dev.or_else(|| device_pub.map(|k| crate::petname::key_name(&k))).unwrap_or_default()
     ));
 }
 
@@ -1087,6 +1087,9 @@ mod tests {
             established_at: None,
             peer_daemon: false,
             identity_device_pub: Some(if verified_name == "phone-b" { DEVICE_B } else { DEVICE }),
+            announced_device_pub: None,
+            transport_id: crate::conn::next_transport_id(),
+            pair_proof_answered_epoch: None,
             identity_user_pub: Some([3; 32]),
             identity_binding: BindingStrength::Proven,
             identity_state: cap::IdentityState::Resolved,

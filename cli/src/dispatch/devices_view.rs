@@ -1,5 +1,5 @@
 //! The `devices --json` rows and envelope, and the daemon's answering links
-//! that decide each row's online state. Shared with the dashboard.
+//! that decide each row's online state. Shared with `requests --json`.
 
 use super::*;
 
@@ -68,7 +68,8 @@ pub(crate) fn silent_names(warm: Option<&Value>) -> std::collections::HashSet<St
 
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
 /// the gate enforces now, liveness from the daemon's answering links, and the
-/// address. Shared by `devices --json` and the dashboard so both say the same.
+/// address. Shared by `devices --json` and `requests --json` so both say the
+/// same.
 pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
     let warm = answering_links(ctl::try_list_warm().await).await;
     let entries = device_entries(warm.as_ref());
@@ -157,8 +158,9 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                 // within PRESENCE_FRESH_SECS
                 // (device_view::presence).
                 "online": online.get(n).copied().flatten(),
-                // `lan` when the held link met by local discovery.
-                "route": crate::warm_device_route(warm.as_ref(), n),
+                // The held link's route: `lan`, `direct` or `relay`
+                // (null with no held link).
+                "route": crate::warm_route_kind(warm.as_ref(), n),
                 // The human row's word for the same
                 // value, not a second opinion.
                 "status": match online.get(n).copied().flatten() {
@@ -169,10 +171,152 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
             })
         })
         .collect();
+    let mut arr = arr;
+    arr.extend(key_member_rows(&records, warm.as_ref()));
     arr
 }
 
-/// The row's tier in the words the dashboard's perms use. `MESH` is one of
+/// The rows for devices that are members of this mesh through an auth key and
+/// have no record here (a record's row already lists its device). Named by
+/// key name, never by a name the device chose.
+fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
+    let here = crate::warm_device_names(warm);
+    let silent = silent_names(warm);
+    crate::device_names::key_members_here()
+        .iter()
+        .filter(|m| {
+            let hex = hex::encode(m.device);
+            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+        })
+        .map(|m| {
+            let name = filament_peerloop::petname::key_name(&m.device);
+            let online = key_member_online(&name, warm.is_some(), &here, &silent);
+            key_member_row(m, &name, online, crate::warm_device_route(warm, &name))
+        })
+        .collect()
+}
+
+/// The `--json` rows for members through an auth key that have no record
+/// here, for the human `devices` block. Temporary ones are counted there,
+/// not listed; `devices --json` lists each one.
+pub(crate) fn key_member_rows_here(warm: Option<&Value>) -> Vec<Value> {
+    let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    key_member_rows(&records, warm)
+}
+
+fn key_member_groups(r: &Value) -> Vec<&str> {
+    r["membership"]["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+/// The text of that block, from the `--json` rows. Temporary members (CI
+/// runners, which come and go by the dozen under one key) are one line per
+/// group, "6 runners (temporary, group ci), 2 online"; `devices --json`
+/// lists each one (a `-v` view would mix debug logging into the list). Pure.
+pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
+    use crate::fleet_ui::devices::{name_cell, status_cell};
+    let mut out = vec![format!(
+        "  {}  {}",
+        ui::paint(ui::Tone::Bold, "KEY-JOINED"),
+        ui::paint(ui::Tone::Dim, "members through an auth key")
+    )];
+    let mut temporary: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
+    for r in rows {
+        let groups = key_member_groups(r);
+        if r["ephemeral"].as_bool() == Some(true) {
+            let e = temporary.entry(groups.join(",")).or_default();
+            e.0 += 1;
+            e.1 += usize::from(r["status"].as_str() == Some("online"));
+            continue;
+        }
+        // `doctor`'s shape: name, one status word (the only colour), a
+        // short detail. Its key and membership are in `devices --json`.
+        let (word, tone) = match r["status"].as_str() {
+            Some("online") => ("online", ui::Tone::Ok),
+            Some("offline") => ("offline", ui::Tone::Dim),
+            _ => ("unknown", ui::Tone::Dim),
+        };
+        out.push(format!(
+            "    {} {}{}",
+            name_cell(r["name"].as_str().unwrap_or(""), w),
+            status_cell(word, tone),
+            ui::paint(ui::Tone::Dim, &format!("group {}", groups.join(", "))),
+        ));
+    }
+    for (groups, (n, online)) in &temporary {
+        let what = if *n == 1 { "runner" } else { "runners" };
+        let group = match groups.as_str() {
+            "" => String::new(),
+            g if g.contains(',') => format!(", groups {g}"),
+            g => format!(", group {g}"),
+        };
+        out.push(format!("    {n} {what} (temporary{group}), {online} online"));
+    }
+    if !temporary.is_empty() {
+        out.push(ui::paint(ui::Tone::Dim, "    each one: tunlion devices --json"));
+    }
+    out.join("\n")
+}
+
+/// Online for a key member: its daemon link answered (true); the daemon
+/// answered and holds no answering link to it (false); no daemon (null). Pure.
+pub(crate) fn key_member_online(
+    name: &str,
+    daemon_answered: bool,
+    here: &std::collections::HashSet<String>,
+    silent: &std::collections::HashSet<String>,
+) -> Option<bool> {
+    if here.contains(name) {
+        Some(true)
+    } else if daemon_answered || silent.contains(name) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// One `devices --json` row for a member through an auth key. What it may do
+/// is the engine's call per request, so no caps are claimed here. Pure.
+pub(crate) fn key_member_row(
+    m: &filament_peerloop::authkey_access::KeyMember,
+    name: &str,
+    online: Option<bool>,
+    route: Option<String>,
+) -> Value {
+    let addr = filament_overlay::addr_from_pubkey(&m.device).to_string();
+    json!({
+        "name": name,
+        "tier": "KEY",
+        "key": hex::encode(m.device),
+        "keyName": filament_peerloop::petname::key_name(&m.device),
+        "membership": {
+            "by": "key",
+            "keyId": m.key_id,
+            "groups": m.groups,
+            // null: no end of its own (the key and recorders do not end).
+            "until": (m.until != tunlion_access::FOREVER).then_some(m.until),
+            "ephemeral": m.ephemeral,
+        },
+        "ephemeral": m.ephemeral,
+        "channel": Value::Null,
+        "caps": [],
+        "state": "active",
+        "lastSeen": Value::Null,
+        "address": addr,
+        "mesh": format!("{name}.mesh"),
+        "online": online,
+        "route": route,
+        "status": match online {
+            Some(true) => json!("online"),
+            Some(false) => json!("offline"),
+            None => Value::Null,
+        },
+    })
+}
+
+/// The row's tier in the words the window's rows use. `MESH` is one of
 /// your devices known only from your owner's roster.
 /// `capEnds` for a `devices --json` row: each capability in `caps` that ends
 /// on its own, with the end the gates hold it to (the earliest end applies),
@@ -204,6 +348,55 @@ pub(crate) fn tier_word(t: crate::fleet_ui::devices::DeviceTier) -> &'static str
 mod split_by_ping_tests {
     use super::*;
 
+    /// A key member's row: named as given (petname or key name), its key and
+    /// membership, and nothing it may do claimed.
+    #[test]
+    fn a_key_member_row_names_its_key_and_membership() {
+        let m = filament_peerloop::authkey_access::KeyMember {
+            device: [0xab; 32],
+            key_id: "79f5a8270fccf810".into(),
+            groups: vec!["ci".into()],
+            until: 1_900_000_000,
+            ephemeral: true,
+        };
+        let r = key_member_row(&m, "abababababababababab", Some(true), None);
+        assert_eq!(r["name"], json!("abababababababababab"));
+        assert_eq!(r["key"], json!(hex::encode([0xab; 32])));
+        assert_eq!(r["membership"]["by"], json!("key"));
+        assert_eq!(r["membership"]["groups"], json!(["ci"]));
+        assert_eq!(r["caps"], json!([]));
+        assert_eq!(r["status"], json!("online"));
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<_>>();
+        assert_eq!(key_member_online("k", true, &set(&["k"]), &set(&[])), Some(true));
+        assert_eq!(key_member_online("k", true, &set(&[]), &set(&[])), Some(false));
+        assert_eq!(key_member_online("k", true, &set(&[]), &set(&["k"])), Some(false));
+        assert_eq!(key_member_online("k", false, &set(&[]), &set(&[])), None);
+    }
+
+    /// Temporary key members are counted per group, not listed one by one:
+    /// the owner's list held a line per CI runner. `--json` lists each.
+    #[test]
+    fn temporary_key_members_are_one_line_per_group() {
+        let member = |b: u8, groups: &[&str], ephemeral: bool| filament_peerloop::authkey_access::KeyMember {
+            device: [b; 32],
+            key_id: "79f5a8270fccf810".into(),
+            groups: groups.iter().map(|g| g.to_string()).collect(),
+            until: 1_900_000_000,
+            ephemeral,
+        };
+        let mut rows: Vec<Value> = (1..=6u8)
+            .map(|b| key_member_row(&member(b, &["ci"], true), &format!("runner{b}"), Some(b <= 2), None))
+            .collect();
+        rows.push(key_member_row(&member(9, &["lab"], false), "lab-box", Some(true), None));
+        let s = ui::strip_ansi(&key_members_text(&rows, 20));
+        assert!(s.contains("6 runners (temporary, group ci), 2 online"), "{s}");
+        assert!(!s.contains("runner1"), "no per-runner line: {s}");
+        assert!(s.contains("lab-box"), "a standing member keeps its line: {s}");
+        assert!(s.contains("tunlion devices --json"), "{s}");
+        // The JSON rows still carry every runner, one row each.
+        assert_eq!(rows.iter().filter(|r| r["ephemeral"] == json!(true)).count(), 6);
+    }
+
     fn warm(names: &[&str]) -> Value {
         json!({ "ok": true, "links": names.iter().map(|n| json!({ "name": n, "warm": true })).collect::<Vec<_>>() })
     }
@@ -218,10 +411,10 @@ mod split_by_ping_tests {
     #[test]
     fn answered_and_command_process_links_are_kept() {
         let v = split_by_ping(
-            warm(&["pop-os", "mac"]),
-            &[("pop-os".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
+            warm(&["studio", "mac"]),
+            &[("studio".into(), Ok(())), ("mac".into(), Err("no warm link".into()))],
         );
-        assert_eq!(kept(&v), vec!["mac".to_string(), "pop-os".to_string()]);
+        assert_eq!(kept(&v), vec!["mac".to_string(), "studio".to_string()]);
         assert!(silent_names(Some(&v)).is_empty());
     }
 

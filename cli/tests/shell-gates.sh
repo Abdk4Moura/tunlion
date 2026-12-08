@@ -18,7 +18,7 @@
 #   D  NEGATIVE revoked: after the grant is revoked, the shell is refused
 #      (nonzero, reason). PENDING: waits on batch-item revoke.
 #   A1 PRECISE no-cap: that refusal names the real cause (no grant there) and
-#      the owner-proof fix (`tunlion pending add grant`), and never claims
+#      the grant fix (`tunlion grant`), and never claims
 #      serving is off.
 #   E2 LIVE grant: a device that held nothing (boxc) is granted AFTER the daemon
 #      is up (#219 repro order) and is served WITHOUT a restart.
@@ -107,7 +107,7 @@ fi
 # grant and the fix is a grant made with owner proof, not "serving is off".
 say A1
 if grep -q "refused a shell: .*no grant allows it" "$WORK/A.err" \
-   && grep -q "tunlion pending add grant" "$WORK/A.err" \
+   && grep -q "tunlion grant " "$WORK/A.err" \
    && ! grep -qi "serving is off" "$WORK/A.err"; then
   ok "gateA1: no-cap refusal names the missing grant and the owner-proof fix, not 'serving is off'"
 else
@@ -116,10 +116,26 @@ else
 fi
 
 # ===================================================================== grant ===
-access_allow "$DB" "$DA" shell >"$WORK/grant.log" 2>&1 || { echo "## grant failed"; cat "$WORK/grant.log"; }
+# No fixture grant: run the grant the refusal PRINTED, exactly as printed, on
+# the device it names. Gate B then proves the shell works through it, so the
+# hint is shown to work as typed (only the binary path is substituted).
+PRINTED=$(sed -n "s/.*Or its owner runs on 'boxb': \(tunlion grant [^ ]* shell\).*/\1/p" "$WORK/A.err" | head -1)
+echo "## printed grant: '$PRINTED'"
+if [ -n "$PRINTED" ]; then
+  read -ra GRANT_ARGV <<<"${PRINTED#tunlion }"
+  if env TUNLION_CONFIG_DIR="$DB" TUNLION_NAME=boxb "$BIN" "${GRANT_ARGV[@]}" </dev/null >"$WORK/grant.log" 2>&1; then
+    ok "gateA1b: the grant the refusal printed ran as typed on boxb: $PRINTED"
+  else
+    cat "$WORK/grant.log"
+    bad "gateA1b: the printed grant failed on boxb: $PRINTED"
+  fi
+else
+  bad "gateA1b: the refusal printed no grant to run on boxb"
+fi
 
 # ===================================================================== GATE B ==
-# POSITIVE: granted, one-shot exec returns the command output, rc=0.
+# POSITIVE: granted by the printed grant (gate A1b), one-shot exec returns the
+# command output, rc=0.
 say B
 OUTB=$(timeout 30 "${A_ENV[@]}" "$BIN" --server "$SERVER" shell boxb -- 'echo HELLO' 2>"$WORK/B.err" </dev/null)
 rcB=$?

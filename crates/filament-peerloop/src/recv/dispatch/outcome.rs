@@ -87,6 +87,14 @@ pub fn cut_sender_refusal(sender: &str) -> String {
     format!("declined everything from '{sender}': device revoked (frozen or removed in this device's access store)")
 }
 
+/// A one-shot receive's refusal of a peer whose identity proof is of another
+/// tunlion version (`recv::identity::proof_version_mismatch`): the line says
+/// which side to update, classed Denied (the refused-peer exit). The reason
+/// token in `--json` is `peer-version`.
+pub fn note_version_refusal(report: &crate::recv::report::RecvReport, shown: &str, why: &str) {
+    report.note_refused(shown, 0, "peer-version", why, crate::recv::report::RefusalClass::Denied);
+}
+
 /// The real producer of the one-shot "nothing arrived" failure.
 pub fn receive_timeout_failure(secs: u64) -> DispatchFailure {
     DispatchFailure {

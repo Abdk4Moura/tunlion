@@ -33,7 +33,7 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
   - A **mesh** is a group whose members the owner certified. Its ID is the
     owner key's fingerprint; its name is your petname for it.
   - A **service** is a named port on a device, published deliberately.
-  - Internally everything is a service (`pop-os/shell`, `pop-os/files`,
+  - Internally everything is a service (`studio/shell`, `studio/files`,
     `home-nas/jellyfin`) with one verb, "use". The UI shows devices and
     services with familiar verbs. Groups are typed (devices or services); a
     mismatched rule is refused when it is made, with a plain sentence.
@@ -69,7 +69,7 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
 ```
 from  laptops        may  open a shell  on  servers   until  revoked
 from  Parents (mesh) may  connect       on  jellyfin  until  31 Dec 23:59
-from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
+from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
 ```
 
 ## 3. Rules
@@ -84,9 +84,9 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
    over every rule. Owner proof may switch a remote never **on** (that only
    narrows). Only the device itself switches it off, or a passkey grants a
    temporary exception (section 10).
-   - Owner devices are closed to shell unless admin rights on that device open
-     it. That closure behaves like a never switch: a passkey exception can open
-     it for one subject for an hour.
+   - An owner device opens a shell by grant like any device, or by an
+     allowance (granting one prints a one-line warning); with neither its
+     refusal says it is an owner device.
    - **Yes if any rule allows it, unless that device switched it off.**
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
@@ -141,46 +141,132 @@ from  phone          may  route 192.168.1.0/24  via  pop-os  until  revoked
 
 ## 4. Owner proof
 
-Any one of these is enough:
+Any one of these is enough for routine work, and the phrase for the rest:
 
-1. **Passkeys or security keys**, as many as you like (Mac Touch ID, iPhone,
-   iPad, YubiKey). Each use needs a touch (user presence); a PIN or
-   biometric (user verification) is accepted but not required, because
-   physical access to the key is the boundary and anything more is theatre
-   (a self-hoster may opt in to requiring it). An iCloud-synced passkey
-   counts as one key, and the UI says so.
-2. **Owner devices**, for people without passkeys: 1 to 3 chosen devices hold
-   an owner key, protected by their login.
-3. **Recovery phrase**, on paper. It is **required until at least one passkey
-   exists**. Never typed on a server such as dovm. If it is stolen, the clean
-   exit is a new identity.
+1. **The primary-device key.** The device you run your fleet from (the Mac)
+   holds a key in its secure hardware, unlocked by Touch ID or the OS
+   password. It signs every routine owner action on that device: no phrase.
+2. **Passkeys or security keys**, as many as you like (iPhone, iPad,
+   YubiKey). Each use needs a touch (user presence); a PIN or biometric (user
+   verification) is accepted but not required, because physical access to the
+   key is the boundary and anything more is theatre (a self-hoster may opt in
+   to requiring it). An iCloud-synced passkey counts as one key, and the UI
+   says so.
+3. **Owner devices**: other chosen devices may hold an owner-device key,
+   protected by their login.
+4. **Recovery phrase**, on paper, made at setup and kept forever. It is only
+   for recovery, for handing the owner role to a new primary device, and for
+   owner actions from a device that is not the primary. A routine phrase
+   prompt is a bug. Never typed on a server such as dvps. If it is stolen, the
+   clean exit is a new identity.
 
-**Ranks.** Passkeys and the phrase are rank 2; owner-device keys rank 1.
+**Ranks.** A credential's rank is its kind's, never what an object states and
+never where the key is held: the phrase is rank 3; passkeys rank 2 (the
+primary-device key is a passkey like any other, so a passkey on the phone or a
+second Mac ranks 2 too; "primary" names the device you work from, not a rule);
+owner-device keys rank 1.
 
-- **Genesis.** The phrase if there is one, else the first passkey. Because the
-  phrase is required until a passkey exists, a fleet of owner devices alone
-  always has the phrase to settle disputes between them.
-- **Adding and removing.** A credential's rank is capped at its adder's. Only
-  rank-2 credentials add passkeys and the phrase, and **only rank-2
-  credentials remove any credential**; a rank-1 key may add rank-1 keys but
-  never remove one. The phrase can be removed only while another passkey
-  remains.
-- **Evaluation.** Ranks are evaluated one at a time (rank 2, then rank 1), so
-  nothing is circular.
-- **Liveness follows cuts.** A rank-1 key is cut when its device is cut, or when
-  its adder (or the adder's device) is cut, all the way back to rank 2. A cut
-  key's signatures count for nothing, including its freezes and removals; see
-  section 5 for the one exception between rank-1 keys.
-- **Freezes and removals signed at rank 2 never lapse**, even when that passkey
-  is later removed. A rank-1 key's freezes and removals lapse when the key is
-  cut or removed; the removal screen lists them, pre-ticked, and re-signs the
-  ones you keep at rank 2.
+- **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
+  rank-2 claim assumes you register hardware keys that need your presence (a
+  secure enclave behind Touch ID, a phone passkey, a security key), not a
+  software key from a file.
+- **Holding decides liveness.** A key held on a device (an owner-device key,
+  or a passkey made in that device's hardware) counts for nothing while the
+  device is cut, at any rank. So a rank-1 freeze of the primary (a stolen
+  laptop's owner-device key, say) suspends the primary key; the primary key's
+  rank-2 freeze of that laptop then ends the rank-1 freeze, and the primary key
+  counts again.
+- **Declarations decide rank and holder.** Each `Credential` add of a key is a
+  declaration of its kind (so its rank) and of the device holding it. The
+  live declarations decide, by tier: the phrase's, then the key's own (signed
+  by that key), then any other key's. Declarations that differ within the
+  deciding tier poison the key: it counts for nothing. No hash or arrival
+  order decides. A key that only other keys declared counts once it declares
+  itself. So an enrolment either has the new key sign its own declaration
+  (`owner add-device` on the device that holds it) or is approved with the
+  phrase (a key the phrase declares needs none); adding a key that is not on
+  this device (`owner add-passkey <HEX>`, `owner add-device --public-key`)
+  therefore asks for the phrase, and refuses any other signer. A key's own
+  declaration decides only where it agrees with a live key that added it, so
+  it never moves itself off the device its adder named. An owner-device key
+  added before keys declared themselves declares itself the next time its
+  device runs `tunlion up`. So a thief cannot re-declare the stolen
+  Mac's key as held elsewhere to escape a freeze of the Mac, cannot
+  re-declare the owner's other keys, and a cut key's declarations make no
+  device an owner device.
+- **Holding a key makes an owner device.** A device that a live declaration
+  names as holding an owner key of any kind (an owner-device key, or a
+  hardware passkey made on it) is an owner device: explicit-only by default,
+  and a shell there rests on a grant or an allowance, as on any device.
+
+- **Genesis.** Always the phrase. It is never removed and never added again.
+- **Adding and removing.** A credential is added only by a signer of at least
+  its rank, so the primary-device key adds passkeys and owner-device keys.
+  **Only the phrase removes a rank-2 key** (a lost phone's passkey, or the
+  primary key of a stolen Mac: that is recovery); rank 2 or 3 removes a rank-1
+  key; a rank-1 key may add rank-1 keys but never remove one.
+- **What a removal keeps.** A removal names the keys, among those the removed
+  key added, that keep counting. `tunlion owner remove` lists the keys it added
+  that this device knows and, at a terminal, keeps each unless you drop it;
+  with `--yes`, `--json` or no terminal it keeps none. It shows what lifts
+  with the keys it does not keep, before you sign. Nothing else the removed key declared
+  counts, whenever it was signed: a key it adds later never counts. When a key
+  is removed more than once, a key counts only if every removal keeps it. A
+  passkey's removal of an owner-device key stands until the phrase removes
+  that passkey.
+- **Evaluation.** Ranks are evaluated one at a time (rank 3, then 2, then 1),
+  so nothing is circular.
+- **Liveness follows cuts.** A key is cut when its device is cut, or when every
+  key that added it is cut, all the way back to the genesis. A cut key's
+  signatures count for nothing, including its freezes and removals; see
+  section 5 for the exception between keys of the same rank. A key stays live
+  while any chain of the keys that added it survives; the owner re-signs what
+  it keeps.
+- **Freezes and removals signed with the phrase never lapse.** A rank-2 key's
+  lapse when a rank-3 cut removes the key (its removal, or a freeze or removal
+  of the device holding it). A rank-1 key's lapse when the key is cut or
+  removed. The removal screen lists them, pre-ticked, and re-signs the ones
+  you keep at a higher rank.
 - **Never batched.** Credential additions and removals are each confirmed on
   their own.
 
-**The passkey is the ultimate authority.** It can make any decision on behalf
-of any of your devices. Changes collect in a **pending queue** that one
-confirmation signs as a batch:
+Why the phrase is above the primary key: the primary key also opens with the
+OS password, so a thief with the Mac and its password could otherwise add a
+key of their own and remove the phrase, and so take the fleet. With the phrase
+at rank 3, all such a thief signs lapses when the owner freezes the Mac with
+the phrase, and the phrase and the other passkeys cannot be touched.
+
+**The primary-device key on macOS.** The Mac's key is a P-256 key in the
+Secure Enclave, created and used by a small helper installed beside the CLI. It
+is a passkey like any other: rank 2, held on that Mac, no protocol change.
+`tunlion owner add-passkey` with no key on macOS creates it (one phrase entry,
+because adding a credential is a credential add) and records the key's own
+declaration with one touch. After that, every routine owner action on that Mac
+asks "Confirm with Touch ID? [Y/n]" before the owner-device key and the phrase.
+
+The assertion is WebAuthn-shaped, so every device verifies it with the same
+verifier as a real passkey. Three honest notes:
+
+- `clientDataJSON` names `https://tunlion.autumated.com` although no browser
+  ran. The origin check stops phishing of browser credentials; this key is
+  usable only by code on this Mac holding the sealed file, so the bytes are a
+  convention, not an attestation.
+- The user-presence and user-verification flags in `authenticatorData` are set
+  by our code, not by an authenticator. The guarantee is the Secure Enclave
+  access policy fixed at creation: Touch ID, with the login password as the
+  system's fallback.
+- The key is device-bound and never synced, so it is not a recovery method:
+  losing the Mac loses it. The phrase stays. A key whose credential is not
+  live, a missing helper, a refused prompt or a signature that does not verify
+  all fall through to the existing prompts; nothing weaker is accepted.
+- The CLI pins the helper's digest when it is built: it runs only the helper
+  its own release shipped, and a helper that changed or is not the pinned
+  shape is refused, falling through like a missing one.
+
+**The phrase is the ultimate authority; the primary-device key and passkeys
+do the routine work.** They can make any routine decision on behalf of any of
+your devices. Changes collect in a **pending queue** that one confirmation
+signs as a batch:
 
 - The confirming screen is the phone by default (a separate screen; QR to hand
   over).
@@ -213,7 +299,7 @@ Owner keys
 ```
 Pending changes (3)
   • Freeze old-laptop                          from mac
-  • pop-os: allow shell from laptops           from pop-os
+  • studio: allow shell from laptops           from studio
   • Share jellyfin with Parents until 31 Dec   from mac
         [ Review ]  [ Confirm on phone ]
 ```
@@ -224,7 +310,8 @@ Pending changes (3)
 | Answer a request for *this* device | Device | access to it (or passkey) |
 | Add or remove devices, auth keys, fleet-wide rules, link meshes | Fleet | owner proof |
 | Freeze a lost device | Fleet | owner proof (Face ID on your phone) |
-| Add or remove an owner key | Fleet | owner proof (never batched) |
+| Add an owner key | Fleet | owner proof of at least its rank (never batched) |
+| Remove a passkey or the primary key; hand the owner role to a new primary | Fleet | the recovery phrase |
 
 Any device without owner proof can **report a device lost**. That only prompts
 where owner proof is available, is rate-limited, and changes nothing by itself.
@@ -235,19 +322,24 @@ where owner proof is available, is rate-limited, and changes nothing by itself.
   - A freeze signed by a live credential freezes its target. The frozen
     device's sessions close everywhere, and nothing its keys sign counts,
     including owner keys held on it and keys they added.
-  - Rank-2 freezes apply first. A rank-1 key's freezes, removals and
-    unfreezes count unless the key was cut at rank 2. Two owner devices freezing
-    each other both stay frozen until a passkey or the phrase settles it.
-  - **An unfreeze names the freeze object's hash.** It is signed by owner proof
-    of at least the freeze's rank, not held on the frozen device, and exists
-    only to undo a thief's spite freeze. A rank-2 freeze is final.
+  - The phrase's freezes apply first, then rank 2's, then rank 1's. A rank-2
+    key's freezes and removals count unless a rank-3 cut removed the key; a
+    rank-1 key's count unless the key was cut at rank 2 or 3. Two keys of the
+    same rank freezing each other's devices both hold until a higher rank
+    settles it (the phrase, for two rank-2 keys).
+  - **An unfreeze names the freeze object's hash** and exists only to undo a
+    thief's spite freeze. A rank-1 freeze is lifted by owner proof of rank 1
+    or more not held on the frozen device; a rank-2 freeze only by the phrase.
+    A freeze signed with the phrase is final, even for the phrase: a mistake
+    there is undone only by adding the device back as a new key.
 - **The freeze screen says so:**
 
 ```
-Freeze macs-macbook-pro?
+Freeze work-macbook-pro?
   Its sessions close everywhere now, and everything it added stops counting
   until you decide (keep or remove each one when you remove it).
-  This is final: to use this Mac again later, you add it back as a new device.
+  Only your recovery phrase can lift this; to use this Mac again otherwise,
+  you add it back as a new device.
   It created 1 auth key (ci, reusable). ☑ Revoke it too
                                      [ Cancel ]  [ Freeze with Face ID ]
 ```
@@ -257,7 +349,7 @@ Freeze macs-macbook-pro?
   (re-signed with one confirmation) or **remove**:
 
 ```
-Remove macs-macbook-pro
+Remove work-macbook-pro
   It added:  x1 (2 Dec 10:06)        ○ keep  ● remove
              ci-runner-3 (1 Dec)     ● keep  ○ remove
              rule: laptops → shell   ● keep  ○ remove
@@ -265,15 +357,15 @@ Remove macs-macbook-pro
 ```
 
 - Removal is permanent, by key, never forgotten. A recovered stolen device
-  comes back only through "this is still macs-macbook-pro, replace it" (a new
+  comes back only through "this is still work-macbook-pro, replace it" (a new
   key); unfreeze is not the way back.
 - **Device-view toggles.**
   - ⏻ on a verb or service line, on that device, switches its never on or off
     for that service.
   - ⏻ on a line for one grantee signs a Revoke of those grants.
-  - `tl block pop-os shell` on pop-os sets its own never; anywhere else it
+  - `tl block studio shell` on studio sets its own never; anywhere else it
     queues a remote never (owner proof).
-  - `tl unblock pop-os shell` works only on pop-os, or with owner proof for a
+  - `tl unblock studio shell` works only on studio, or with owner proof for a
     remote never.
   - `tl revoke <grant>` signs a Revoke.
 
@@ -286,9 +378,19 @@ Remove macs-macbook-pro
 - **Tamper evidence.** Each device's history is a hash chain; its head (length
   and hash) is gossiped with every exchange. A peer whose stored head is no
   longer a prefix of the device's chain has caught a rewrite or truncation.
-  Every device that can confirm owner actions then shows "pop-os's history was
-  changed after 14:02", and the device view flags it. Nothing is frozen
-  automatically; the owner decides.
+  Only the contiguous prefix is judged: a restart re-gossips a history, and a
+  newer entry can arrive before its predecessor, so a gap above the held head
+  is an incomplete view, not a rewrite. A gap at or below the held head, a
+  fork (two entries at one sequence number) or a hash mismatch at the held head
+  is still caught. Every device that can confirm owner actions then shows
+  "studio's history was changed after 14:02", and the device view flags it.
+  Alerts are evidence and display-only: nothing is frozen automatically, and
+  an alert is withdrawn when the alerted sequence later verifies contiguously
+  under a held head. Two limits are accepted: a gap that never fills stays
+  silent (the held head never advances, so withheld entries are never
+  credited), and a rewrite that is reverted before the next exchange, or a
+  fork branch deleted after the fact, cannot be told apart from a transient
+  gap and leaves no alert. The owner decides.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
@@ -321,27 +423,27 @@ Who can do what
   [ Add a rule ]
 ```
 ```
-tl tag pop-os servers
+tl tag studio servers
 tl allow laptops shell servers
-tl block pop-os shell      ·   tl unblock pop-os shell
+tl block studio shell      ·   tl unblock studio shell
 ```
 
 Device view, app:
 
 ```
 ┌────────────────────────────────────────────────────────┐
-│ pop-os                                   ● online   ⋯  │
+│ studio                                   ● online   ⋯  │
 │ Linux · groups: servers, home                          │
 ├────────────────────────────────────────────────────────┤
 │ ON THIS DEVICE, OTHERS CAN                              │
 │ Send files      everyone                               │
-│ Open folders    macs-macbook-pro                [ ⏻ ]  │
+│ Open folders    work-macbook-pro                [ ⏻ ]  │
 │ Open a shell    laptops                         [ ⏻ ]  │
 │ jellyfin        Parents (mesh) · until revoked  [ ⏻ ]  │
 ├────────────────────────────────────────────────────────┤
 │ RECENT                                                 │
-│ 03:12  macs-macbook-pro opened a shell                 │
-│ 02:58  dovm sent report.pdf               See all  →   │
+│ 03:12  work-macbook-pro opened a shell                 │
+│ 02:58  dvps sent report.pdf               See all  →   │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -351,22 +453,21 @@ Freeze, Rename, Change groups and Remove, destructive actions last.
 Device view, CLI:
 
 ```
-$ tl devices pop-os
-pop-os  ● online  · groups: servers, home
+$ tl devices studio
+studio  ● online  · groups: servers, home
 On this device, others can
   Send files     everyone
-  Open folders   macs-macbook-pro
+  Open folders   work-macbook-pro
   Open a shell   laptops
 Recent
-  03:12  macs-macbook-pro opened a shell
-Change: tl block pop-os shell · tl unblock pop-os shell · tl freeze pop-os
+  03:12  work-macbook-pro opened a shell
+Change: tl block studio shell · tl unblock studio shell · tl freeze studio
 ```
 
 An owner device's lines:
 
 ```
-Open a shell   nobody · owner devices are closed to shell
-               (allow on this device with admin rights)
+Open a shell   nobody · an owner device opens a shell only by grant
 Ports          only what you share (owner devices default to explicit)
 ```
 
@@ -393,9 +494,9 @@ Connect with Ana's laptop
   share" but never shares on its own. Clashes become `jellyfin.home-nas`;
   grants follow renames.
 - **Names.** `http://jellyfin` resolves through a local resolver and forwarder,
-  port implied. Outsiders see their own petname for you: `jellyfin.abdul`.
-  - **Device names.** A device answers to its bare name (`ssh dovm`) and to
-    the local name `<device>.<mesh label>` (`ssh dovm.aerukz4jvp`). The mesh
+  port implied. Outsiders see their own petname for you: `jellyfin.alice`.
+  - **Device names.** A device answers to its bare name (`ssh dvps`) and to
+    the local name `<device>.<mesh label>` (`ssh dvps.aerukz4jvp`). The mesh
     label is the first 50 bits of the mesh root (the genesis credential's
     fingerprint) in base32, derived as section 20 derives its label. It is
     for local resolution only: it is not the public tunlion.net name, which
@@ -407,8 +508,8 @@ Connect with Ana's laptop
     tunlion's own commands, and `status` and `doctor` say that device names
     start after `tunlion setup`. The owner may add a local mesh name (`tunlion
     set mesh-name lion`, an owner-signed `MeshName`, section 14, gossiped in
-    the mesh and never published): `dovm.lion` then resolves alongside
-    `dovm.aerukz4jvp`, never instead of it. It is not the public friendly
+    the mesh and never published): `dvps.lion` then resolves alongside
+    `dvps.aerukz4jvp`, never instead of it. It is not the public friendly
     alias of section 20, which is a separate claim at the service. The
     daemon answers these names from a DNS stub. The OS sends it only the
     label and local-name domains (split DNS, routing only) and searches
@@ -510,6 +611,10 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   - Only a device enrolled with owner proof, and not cut, may record a
     redemption. Its membership is checked, not assumed. Records from a recorder
     that is later cut stop counting.
+  - So freezing or removing a device that recorded redemptions cuts every
+    device whose redemption it recorded, for example the device that records
+    the CI leases' redemptions. Recovery is enrolling those devices again with
+    a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
 - **Use counts** are settled by recorder time, never by an order an attacker
@@ -562,22 +667,37 @@ Answering it creates the grant.
 - **The asker** is offered it at the point of refusal, and Enter is safe:
 
 ```
-$ tl shell pop-os
-pop-os doesn't allow you a shell.
-Ask Abdul for 1 hour? [Y/n]
+$ tl shell studio
+studio doesn't allow you a shell.
+Ask Alice for 1 hour? [Y/n]
 ```
 
-- **Same-mesh override with a passkey:** a device's own never (or an owner
-  device's shell closure) yields to a temporary exception (default 1 hour). It
-  counts as the grant for its hour, is scoped to that exact subject and verb,
-  works inside the mesh only, and is recorded in that device's history. The
-  switch itself is unchanged.
+- **Same-mesh override, an allowance:** a device's own never (or an owner
+  device's shell closure) yields to an allowance, made with owner proof of
+  rank 2 or more (Touch ID on the primary). It names one device, one subject
+  and one verb; the subject must be a device of the same mesh enrolled with
+  owner proof (never a key-joined device or an outsider). Its end is optional:
+  timed, or standing until revoked. It ends when it is revoked (by the device
+  it opens or any owner proof), when its subject is frozen, or when a rank-3
+  cut ends the key that made it. It is recorded in that device's history, and
+  the switch itself is unchanged.
 
 ```
-$ tl shell pop-os
-pop-os has shell switched off for itself.
-Allow it anyway for 1 hour with your passkey? [Y/n]
-✓ Shell open · pop-os allows this for 1 hour (made by your passkey)
+$ tl shell studio
+studio has shell switched off for itself.
+Allow it anyway for 1 hour with Touch ID? [Y/n]
+✓ Shell open · studio allows this for 1 hour (made with your Mac's key)
+```
+
+- **Shell into an owner device** is off by default and stays discouraged, not
+  impossible: an ordinary shell grant from the owner device (or an allowance)
+  lets a named device in, with a single plain warning, and the owner device
+  shows that it is open (`status` and the window) until it is revoked or ends:
+
+```
+Let dvps open a shell on this Mac?
+  dvps could then act as you here, including approving devices.
+  Until: [ revoked ▾ ]                    [ Cancel ]  [ Allow with Touch ID ]
 ```
 
 - A request grants nothing until answered; the signed answer is re-checked
@@ -611,7 +731,7 @@ Scan the code with your phone…  ✓ passkey "iPhone" added
 What should your devices be able to do with each other?
  ● Send files (recommended)
 On the other device run:  tl join 4-river-coat
-Confirm on your phone…  ✓ pop-os joined (send files)
+Confirm on your phone…  ✓ studio joined (send files)
 ```
 
 **Every interactive flow has a non-interactive one-liner** with the same
@@ -622,7 +742,7 @@ tl join 4-river-coat
 tunlion up --auth-key "$TLK"
 tl pair --long-code --for 1d               # a code to send a guest later
 tl allow laptops shell servers --until "2026-12-21 08:27"
-tl ask jellyfin.abdul --for 2h --note "movie night"
+tl ask jellyfin.alice --for 2h --note "movie night"
 tl requests approve <id> --for 1h
 tl freeze x1 --yes
 tl share 8096 --name jellyfin --to Parents --until revoked
@@ -640,8 +760,9 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
 - `tl skill install` writes an agent skill generated from the same source, so
   it never drifts.
 - Every error names the next command to run.
-- Owner actions: an agent queues them (`tl pending add …`, or any owner command
-  with `--queue`), and the human confirms with one passkey tap. Agents never
+- Owner actions: an agent queues them (any owner command run with `--json`,
+  `--yes` or no terminal queues instead of signing, and exits 17), and the
+  human confirms with one passkey tap (`tl pending confirm`). Agents never
   hold owner proof.
 
 ## 12. Hubs, local data, browser, self-hosting
@@ -662,36 +783,45 @@ No prompt ever blocks a non-TTY: it fails fast and names the flag to pass
   a shared web service from a link with no install (over WebRTC). It cannot
   serve, route or hold long-lived membership.
 - **Self-hosting:** passkeys on the self-hoster's own domain.
-- The dashboard's "Exposure" page becomes "what's open to outsiders".
+- The window's "Exposure" page becomes "what's open to outsiders".
 
 ## 13. Stolen-laptop walkthrough
 
-The setup after migration: the Mac and the iPhone are owner devices (the Mac
-also holds a passkey); pop-os and dovm are servers; laptops may shell into
-servers.
+The setup after migration: the Mac is the primary device and holds the
+primary-device key (Touch ID or the login password); the iPhone holds a
+passkey; the phrase is on paper; studio and dvps are servers; laptops may
+shell into servers.
 
 ```
 10:00  Mac stolen, unlocked.
-10:02  Thief: `tl shell pop-os` → works (device layer: laptops may shell servers).
-       pop-os records it in its hash-chained history and gossips the head.
+10:02  Thief: `tl shell studio` → works (device layer: laptops may shell servers).
+       studio records it in its hash-chained history and gossips the head.
 10:04  `tl shell iphone` / `ssh` to the iPhone over the mesh → refused (an owner
-       device: closed to shell, and explicit-only, so nothing unshared is
-       reachable).
+       device: no grant opens a shell there, and it is explicit-only, so nothing
+       unshared is reachable).
 10:05  The thief copies an auth key saved in the Mac's shell history or a CI
        config, and starts a runner with it → it joins only the key's group (ci),
        which reaches only what ci is granted.
-10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the passkey
-       needs YOUR Touch ID → blocked.
-       (If the Mac held only an owner-device key, the thief could succeed here.
-        That is the honest risk the passkey nudge explains.)
-10:20  Your phone: Face ID → Freeze macs-macbook-pro, with "revoke the auth keys
+10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the primary
+       key needs YOUR Touch ID or the Mac's login password → blocked, unless
+       the thief also knows the password. Then it can enrol devices, add a key
+       of its own and freeze your other devices (the honest risk of the
+       password fallback), but it can never remove the phrase or your iPhone's
+       passkey.
+10:20  Your phone: Face ID → Freeze work-macbook-pro, with "revoke the auth keys
        created on it" ticked → its sessions close everywhere; anything it added,
-       and any key the thief added through its owner key, stops counting.
+       and any key the thief added through its key, stops counting for routine
+       work. A spite freeze the thief signed with the Mac's key still holds,
+       because two rank-2 keys freezing each other both hold.
+10:25  The phrase settles it: Freeze work-macbook-pro with the phrase → every
+       freeze, removal and key the thief signed with the Mac's key lapses, for
+       good.
 Later  Remove permanently, choosing keep or remove for each thing it added;
        revoke the copied auth key if it was made elsewhere, and remove the runner
-       it joined. pop-os's history shows 10:02-10:20, so you check pop-os for
-       anything planted inside the shell (tunlion can't undo what happens inside
-       a shell). If the thief edited pop-os's history, the chain check says so.
+       it joined. Hand the owner role to the new Mac with the phrase. studio's
+       history shows 10:02-10:25, so you check studio for anything planted
+       inside the shell (tunlion can't undo what happens inside a shell). If the
+       thief edited studio's history, the chain check says so.
 ```
 
 ## 14. Objects
@@ -703,7 +833,7 @@ verify path.
 | Object | Signed by | Fields |
 |---|---|---|
 | `Mesh` | owner key | owner fingerprint, until, fail-closed window |
-| `Credential` add / remove | rank-2 for passkeys and phrase; rank-1 or above for device keys | credential, rank (capped at the adder's), label |
+| `Credential` add / remove | add: a signer of at least its rank (the phrase is only the genesis); remove: the phrase for a rank-2 key, rank 2 or more for a device key; the phrase is never removed | credential (its kind is its rank), label, the device holding it (device keys and primary-device keys) |
 | `Enrol`, `Remove`, `Freeze` | owner proof | device key |
 | `Unfreeze` | owner proof not held on the frozen device | freeze hash |
 | `Group` / `Tag` | owner proof | group, kind, member |
@@ -715,9 +845,9 @@ verify path.
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
-| `Revoke` | grant signer, target, or owner proof | grant hash |
+| `Revoke` | grant signer, target, or owner proof; for an allowance, the device it opens or owner proof | grant or allowance hash |
 | `Never` | owner proof (remote, on only) | device, service |
-| `Exception` | passkey or phrase | device, subject, verb, until |
+| `Exception` (an allowance) | owner proof of rank 2 or more | device, subject, verb, optional until |
 | `Batch` | owner proof | items (never credentials), digest |
 | `Request` / `Answer` | asker / answerer | proposed grant, note / request hash, shown scope |
 | History entry | the target device | time, subject, verb, outcome, previous hash |
@@ -754,7 +884,12 @@ engine:
     use counts settled by recorder time);
   - batches;
   - requests (3,656 states);
-  - history chains;
+  - history chains, and the local history view (what of a device's history
+    counts here: a chain walked by `prev` with the held head on it; a gap above
+    the held head is incomplete, so the verified prefix counts and nothing
+    above it is judged, while on a fork, a break at or below the held head or a
+    lost head nothing counts), replayed from
+    `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface
     address, including loopback, a Docker bridge and a public address;
@@ -771,12 +906,12 @@ engine:
 
 On the Mac: `tl setup` (app: "Set up your fleet").
 
-1. It creates a **new identity** on the Mac (dovm has held the old key on a
+1. It creates a **new identity** on the Mac (dvps has held the old key on a
    cloud disk). You add a passkey (phone recommended); a phrase is required
    until one exists.
 2. It shows a code for each of your other devices (about five). On each one,
    `tl join <code>` (or the app's "Join your new fleet") re-anchors it to the
-   new identity. Then dovm's old `identity.ed25519` is deleted. There is no
+   new identity. Then dvps's old `identity.ed25519` is deleted. There is no
    rotation object: nothing signed by the old key counts afterwards.
 3. The new identity signs, in one confirmation:
    - an `Enrol` for every device re-anchored;
@@ -788,7 +923,7 @@ On the Mac: `tl setup` (app: "Set up your fleet").
    pairings become `Pair` objects that **end in 30 days**. Each device then
    asks once per pairing: "Keep your connection with ana-laptop? [Keep] [Let it
    end]".
-4. Done. dovm becomes an ordinary server. Nothing old is read afterwards.
+4. Done. dvps becomes an ordinary server. Nothing old is read afterwards.
 
 ## 17. Retired
 
@@ -836,7 +971,7 @@ never authority; nothing received changes a local setting.
 - **One pure access engine**, a crate with no I/O (`tunlion-access`). It takes
   the held signed objects, local settings, the request and the time, and returns
   a decision with its reason. It is the only place rules live; the CLI, the
-  daemon, the inbound filter, the dashboard and the desktop app call it. Its
+  daemon, the inbound filter and the desktop app call it. Its
   tests replay `proofs/access_vectors.json`.
 - **Functional core, imperative shell.** Signing, verification, the store and
   gossip are thin adapters around the engine.

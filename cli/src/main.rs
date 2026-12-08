@@ -25,6 +25,11 @@ mod ask_window;
 mod access_ask;
 mod authkey;
 mod auth_keys;
+mod access_target;
+mod owner_sign;
+mod grant_cmd;
+mod freeze_cmd;
+mod history_cmd;
 mod ctl;
 mod lan_doctor;
 mod lan_send;
@@ -167,6 +172,10 @@ pub(crate) use first_screen::{classify_bare_token, first_screen_actions};
 mod update_cmd;
 pub(crate) use update_cmd::update_cmd;
 mod owner_proof;
+/// The macOS Touch ID owner key (a Secure Enclave passkey behind Touch ID).
+mod touchid;
+/// The bytes of the Touch ID helper that its pinned digest covers.
+mod touchid_digest;
 /// Device lookups and views.
 mod device_view;
 pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
@@ -675,7 +684,6 @@ mod exit_codes;
 pub(crate) use cli_def::{Cli, Cmd, DevicesAction, IdAction};
 mod demo;
 mod skill;
-mod dashboard;
 mod api_types;
 #[cfg(test)]
 mod api_types_tests;
@@ -804,13 +812,13 @@ pub(crate) fn display_name() -> String {
 }
 
 /// The computed display name when nothing is configured: the short hostname
-/// (`laptop`, not `kabir@laptop.home.lan`). Kept separate so the settings
+/// (`laptop`, not `robin@laptop.home.lan`). Kept separate so the settings
 /// readout can show the true default.
 pub(crate) fn default_display_name() -> String {
     short_host_label(&crate::platform::os_hostname().unwrap_or_default())
 }
 
-/// `Kabir-MacBook.local` -> `kabir-macbook`. The first DNS label, lowercased,
+/// `Robin-MacBook.local` -> `robin-macbook`. The first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
 /// DNS label (`<name>.<mesh name>`) and reads the same on every peer. Falls back to
 /// "device" when nothing usable is left.
@@ -993,7 +1001,7 @@ fn enrollment_refusal(prior: &Value) -> Option<String> {
     let revoked = prior["certRevoked"].as_bool() == Some(true)
         || prior["principalState"].as_str() == Some(PRINCIPAL_STATE_REVOKED);
     if revoked {
-        Some("this device was revoked; the owner must forget it ('tunlion devices forget <name>') before it can join again".to_string())
+        Some("this device was revoked; the owner must forget it there first (`tunlion devices` there lists it) before it can join again".to_string())
     } else {
         None
     }
@@ -1272,8 +1280,8 @@ fn expire_requests(requests: &mut Vec<PendingRequest>) {
             r.status = "expired".to_string();
             changed = true;
         } else if request_covered(r, now) {
-            // The access arrived by another route (`grant`, a dashboard
-            // extend, fleet policy): the ask is settled ("granted directly"),
+            // The access arrived by another route (`grant`, an Extend,
+            // fleet policy): the ask is settled ("granted directly"),
             // not waiting. Approving it still works and only widens.
             r.status = filament_peerloop::consent::REQUEST_GRANTED.to_string();
             r.granted_at = Some(now);
@@ -1473,6 +1481,28 @@ pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<Str
         .find_map(|l| (l["route"].as_str() == Some("lan")).then(|| "lan".to_string()))
 }
 
+/// The route of the held link to `name`, for `devices --json`, read only
+/// from the daemon's own `route` label: `lan` (met by local discovery),
+/// `relay`, or `direct` (`direct-quic`, `direct over <iface>`,
+/// `holepunched`). None with no held link, or a label this does not know:
+/// it says less rather than guess. The human row keeps
+/// [`warm_device_route`], which calls out only `lan`.
+pub(crate) fn warm_route_kind(value: Option<&Value>, name: &str) -> Option<&'static str> {
+    let link = value?
+        .get("links")?
+        .as_array()?
+        .iter()
+        .filter(|l| l["warm"].as_bool() == Some(true))
+        .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    match link["route"].as_str()? {
+        "lan" => Some("lan"),
+        "relay" => Some("relay"),
+        "holepunched" => Some("direct"),
+        r if r.starts_with("direct") => Some("direct"),
+        _ => None,
+    }
+}
+
 fn pending_request_count(value: Option<&Value>) -> usize {
     value
         .and_then(|v| v.get("requests"))
@@ -1657,7 +1687,7 @@ fn down_cmd() -> Result<()> {
                 }
                 // Windows: no `kill` program and no SIGTERM (spawning `kill`
                 // failed with "program not found" and the daemon kept running,
-                // incident: dgmfa). The daemon's stop event was set instead.
+                // incident: a Windows device). The daemon's stop event was set instead.
                 Ok(platform::StopAsk::Sent) => {}
                 Ok(platform::StopAsk::Denied) => bail!(
                     "could not stop the daemon (pid {pid}): it runs elevated (as Administrator) and this \

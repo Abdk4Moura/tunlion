@@ -32,7 +32,7 @@ optimization wireguard-go added. Confirmed structural ceilings:
 3. Single core: one task pumps the TUN for the whole node (`l3.rs:216`); one task
    per link drains datagrams to the TUN (`l3.rs:376`). Classic one-flow-one-core.
 4. UDP-only, so it eats the same UDP rate policer we measured on the
-   do-vm <-> other-do link (TCP 2.0 Gbps, UDP throttled ~1.3 Gbps). Relay links
+   dvps <-> other-do link (TCP 2.0 Gbps, UDP throttled ~1.3 Gbps). Relay links
    carry no L3 at all. Default overlay MTU ~1280, which maximizes packet count.
 
 ### Why it was built this way (the real reason, not a strawman)
@@ -237,8 +237,8 @@ become the security layer for that path and boringtun would earn its place.
 Both daemons in ROOT namespaces on their real public IPs. No namespace, no
 MASQUERADE, no DNAT in the path:
 
-    owner  endpoint 162.35.114.254:51820  handshake 1m40s ago  220 B recv / 180 B sent
-    peer   endpoint 165.22.207.231:51820  handshake 1m42s ago  180 B recv / 400 B sent
+    owner  endpoint 198.51.100.20:51820  handshake 1m40s ago  220 B recv / 180 B sent
+    peer   endpoint 203.0.113.10:51820  handshake 1m42s ago  180 B recv / 400 B sent
 
 Real addresses on both sides, not 127.0.0.1, so nothing is being relayed: kernel
 crypto, kernel data path, zero userspace hops. That is the design this ADR asked
@@ -270,9 +270,9 @@ name; that is worth a separate fix and is not done.
 
 ## 2026-09-07, correction: kernel-direct works, and my rig said otherwise
 
-Plain kernel WireGuard between do-vm and the KVM VPS, no tunlion involved:
+Plain kernel WireGuard between dvps and the KVM VPS, no tunlion involved:
 
-    endpoint: 162.35.114.254:51999
+    endpoint: 198.51.100.20:51999
     latest handshake: 11 seconds ago
     3 packets transmitted, 3 received, rtt avg 76.345 ms
 

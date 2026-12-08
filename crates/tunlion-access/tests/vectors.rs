@@ -13,7 +13,7 @@ use tunlion_access::filter::{self, Conntrack, Own};
 use tunlion_access::packet::{self, build, Body, Flow, Packet};
 use tunlion_access::*;
 
-const DEVICES: [&str; 10] = ["mac", "pop", "dovm", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
+const DEVICES: [&str; 10] = ["mac", "pop", "dvps", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
 
 /// A plain literal path, so CI's impact analysis (scripts/ci_impact.py) sees
 /// the vectors file as an input of this crate.
@@ -55,18 +55,13 @@ fn world() -> World {
         },
     );
     interfaces.insert(
-        "dovm".into(),
+        "dvps".into(),
         Interfaces { addrs: ips(&["100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"]), subnets: vec![] },
     );
     World {
         own_mesh: "M".into(),
-        owner_devices: s(&["mac", "phone"]),
-        held_on: [("okmac", "mac"), ("okphone", "phone"), ("okT", "eve")]
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect(),
         device_groups: s(&["laptops", "servers", "ci"]),
-        listening: [("pop", ports(&[8096, 22, 9000])), ("dovm", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
+        listening: [("pop", ports(&[8096, 22, 9000])), ("dvps", ports(&[8080, 5432])), ("mac", ports(&[3000, 22]))]
             .into_iter()
             .map(|(d, p)| (d.to_string(), p))
             .collect(),
@@ -81,7 +76,7 @@ fn service_port(d: &str, svc: &str) -> u16 {
     match (d, svc) {
         ("pop", "jellyfin") => 8096,
         ("pop", "ssh") => 22,
-        ("dovm", "web") => 8080,
+        ("dvps", "web") => 8080,
         ("mac", "dev") => 3000,
         _ => panic!("no service {svc} on {d}"),
     }
@@ -174,6 +169,28 @@ fn digest_ok(items: &Value, digest: &Value) -> bool {
     h[..16] == *digest.as_str().unwrap()
 }
 
+/// The model's HELD_ON: the device the cast's declaration of a key names.
+fn cast_holder(name: &Value) -> Option<String> {
+    let holder = match name.as_str().unwrap() {
+        "pkmac" | "okmac" => "mac",
+        "pkphone" | "okphone" => "phone",
+        "okT" => "eve",
+        _ => return None,
+    };
+    Some(holder.to_string())
+}
+
+/// An allowance; a `null` end stands until revoked.
+fn allowance(a: &[Value]) -> Allowance {
+    Allowance {
+        device: st(&a[1]),
+        subject: st(&a[2]),
+        verb: verb(a[3].as_str().unwrap()),
+        until: if a[4].is_null() { FOREVER } else { time(&a[4]) },
+        signer: signer(a.last().unwrap()),
+    }
+}
+
 /// One model tuple as an engine object. `None`: an object that does not
 /// verify (a batch whose digest is not what was signed) never reaches the
 /// engine.
@@ -182,14 +199,21 @@ fn object(v: &Value) -> Option<Object> {
     let k = a[0].as_str().unwrap();
     let last = a.last().unwrap();
     Some(match k {
-        "genesis" => Object::Genesis { cred: st(&a[1]), rank: a[2].as_u64().unwrap() as u8, phrase: a[1] == "phrase" },
+        // A declaration: the rank of its declared kind, and the device it says
+        // holds the key (a 5-tuple names it; a 4-tuple takes the cast's).
+        "genesis" => Object::Genesis { cred: st(&a[1]), rank: a[2].as_u64().unwrap() as u8, held_on: cast_holder(&a[1]) },
         "cred_add" => Object::CredAdd {
             cred: st(&a[1]),
             rank: a[2].as_u64().unwrap() as u8,
-            phrase: a[1] == "phrase",
+            held_on: if a.len() == 5 { a[3].as_str().map(String::from) } else { cast_holder(&a[1]) },
             signer: signer(last),
         },
-        "cred_rm" => Object::CredRm { cred: st(&a[1]), signer: signer(last) },
+        // ("cred_rm", c, keep, s) names the keys the removal keeps
+        "cred_rm" => Object::CredRm {
+            cred: st(&a[1]),
+            keep: if a.len() == 4 { a[2].as_array().unwrap().iter().map(st).collect() } else { BTreeSet::new() },
+            signer: signer(last),
+        },
         "mesh" => Object::Mesh { until: time(&a[1]), signer: signer(last) },
         "enrol" => Object::Enrol { device: st(&a[1]), until: time(&a[2]), signer: signer(last) },
         "remove" => Object::Remove { device: st(&a[1]), signer: signer(last) },
@@ -210,15 +234,16 @@ fn object(v: &Value) -> Option<Object> {
             Object::Publish { device: d, service: svc, port, signer: signer(last) }
         }
         "grant" => Object::Grant(grant(a)),
-        "revoke" => Object::Revoke { grant: grant(a[1].as_array().unwrap()), signer: signer(last) },
+        "revoke" => {
+            let named = a[1].as_array().unwrap();
+            let of = match named[0].as_str().unwrap() {
+                "exception" => Revoked::Allowance(allowance(named)),
+                _ => Revoked::Grant(grant(named)),
+            };
+            Object::Revoke { of, signer: signer(last) }
+        }
         "never" => Object::Never { device: st(&a[1]), verb: verb(a[2].as_str().unwrap()), signer: signer(last) },
-        "exception" => Object::Exception {
-            device: st(&a[1]),
-            subject: st(&a[2]),
-            verb: verb(a[3].as_str().unwrap()),
-            until: time(&a[4]),
-            signer: signer(last),
-        },
+        "exception" => Object::Exception(allowance(a)),
         "authkey" => Object::AuthKey {
             key_id: st(&a[1]),
             groups: a[2].as_array().unwrap().iter().map(st).collect(),
@@ -260,8 +285,8 @@ fn locals(v: &Value) -> BTreeMap<Id, Local> {
                 last_heard: l.get("last_heard").map(time).unwrap_or(0),
                 never: l.get("never").map(|n| n.as_array().unwrap().iter().map(|x| verb(x.as_str().unwrap())).collect()).unwrap_or_default(),
                 explicit_only: b("explicit_only"),
-                admin_shell_open: b("admin_shell_open").unwrap_or(false),
                 local_only: b("local_only").unwrap_or(false),
+                left: l.get("left").map(time),
             };
             (d.clone(), local)
         })
@@ -322,7 +347,7 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 322, "row count changed; regenerate and update");
+    assert_eq!(rows.len(), 577, "row count changed; regenerate and update");
     assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");

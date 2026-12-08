@@ -840,7 +840,7 @@ fn port_in_use_msg_saturates_at_u16_max() {
     );
 }
 
-// ---- warm-reuse zombie self-heal (the popos pty/ssh hang) ----------------
+// ---- warm-reuse zombie self-heal (the homebox pty/ssh hang) ----------------
 
 /// THE proof for "tunlion definitively works no matter what": warm-reuse over
 /// a ZOMBIE held link (alive at QUIC, black-holing new streams: NOTHING ever

@@ -21,6 +21,7 @@ SCAN_ROOTS = (
     "deploy/",
     "proofs/",
     "runner/sim/relay_upgrade_test.sh",
+    "cli/macos/touchid/build.sh",
     "scripts/macos-utun-helper-acceptance.sh",
     "scripts/macos-utun-helper-linux-peer.sh",
     "scripts/demo/",

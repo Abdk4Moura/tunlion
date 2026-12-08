@@ -485,12 +485,6 @@ pub fn glyph_fleet() -> &'static str {
 pub fn glyph_extern() -> &'static str {
     if caps().unicode { "○" } else { "[extern]" }
 }
-pub fn glyph_review() -> &'static str {
-    if caps().unicode { "◐" } else { "[review]" }
-}
-pub fn glyph_mesh() -> &'static str {
-    if caps().unicode { "◇" } else { "[mesh]" }
-}
 pub fn glyph_warn() -> &'static str {
     if caps().unicode { "⚠" } else { "!" }
 }

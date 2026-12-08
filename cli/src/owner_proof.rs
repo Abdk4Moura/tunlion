@@ -32,7 +32,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tunlion_access::{Engine, Signer as AccessSigner};
+use tunlion_access::{DeclState, Engine, Signer as AccessSigner};
 use tunlion_objects::{
     Alg, BatchItem, CredKind, Credential, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
     Kind, Object, Prefix, PublicKey, Signed, Store, Target, Verb, cbor, owner_fingerprint,
@@ -42,7 +42,7 @@ use tunlion_owner_proof::webauthn::{self, Assertion, RelyingParty, UserCheck};
 use tunlion_owner_proof::{OwnerVerifier, batch, challenge};
 use zeroize::Zeroizing;
 
-use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction, PendingAddAction};
+use crate::cli_def::{OwnerAction, OwnerAuthArgs, PendingAction};
 use crate::exit_codes::{ExitKind, err};
 use crate::net::{self, Ev};
 use crate::platform::SecretFile;
@@ -154,6 +154,9 @@ pub(crate) struct CredentialSummary {
     pub(crate) held_on: Option<String>,
     pub(crate) live: bool,
     pub(crate) removed: bool,
+    /// live, removed, cut, "declarations disagree" or "waiting for its own
+    /// declaration".
+    pub(crate) state: &'static str,
 }
 
 pub(crate) fn decode_hex_32(s: &str, label: &str) -> Result<[u8; 32]> {
@@ -171,6 +174,60 @@ pub(crate) fn decode_p256_compressed_hex(s: &str, label: &str) -> Result<[u8; 33
     }
     webauthn::public_key(&raw).map_err(|e| err(ExitKind::Usage, format!("{label}: {e}")))?;
     Ok(raw.try_into().expect("checked length 33"))
+}
+
+/// The owner credential `input` names among `creds`: its full key hex, its
+/// label, or (only when `prefix_ok`: a person is at the prompt, as for
+/// `enrol`) a unique prefix of its key, at least 8 hex characters. A removed
+/// credential's label does not count. A label or prefix that matches more
+/// than one credential is refused, and so is a hex-looking label that is also
+/// another credential's prefix: the candidates are listed by label. Pure.
+pub(crate) fn resolve_cred(input: &str, creds: &[CredentialSummary], prefix_ok: bool) -> Result<PublicKey> {
+    let t = input.trim();
+    if t.len() == 64 || t.len() == 66 {
+        if let Ok(pk) = decode_cred_public_key_hex(t) {
+            return Ok(pk);
+        }
+    }
+    let by_label: Vec<&CredentialSummary> = creds.iter().filter(|c| !c.removed && c.label == t).collect();
+    let lower = t.to_ascii_lowercase();
+    let hexish = lower.len() >= 8 && lower.chars().all(|c| c.is_ascii_hexdigit());
+    let by_prefix: Vec<&CredentialSummary> =
+        if hexish { creds.iter().filter(|c| c.key_hex.starts_with(&lower)).collect() } else { Vec::new() };
+    if !prefix_ok && by_label.is_empty() && !by_prefix.is_empty() {
+        bail_usage!("'{t}' is part of a key: without a person at the prompt, give the credential's label or its full key");
+    }
+    let mut hits = by_label;
+    if prefix_ok || hits.is_empty() {
+        for c in by_prefix {
+            if !hits.iter().any(|h| h.key == c.key) {
+                hits.push(c);
+            }
+        }
+    }
+    match hits.as_slice() {
+        [one] => Ok(one.key.clone()),
+        [] => bail_usage!(
+            "no owner credential '{t}' here: give its label, its full key, or at a prompt at least 8 hex characters of it (`tunlion owner list` shows them)"
+        ),
+        many => bail_usage!(
+            "'{t}' matches {} owner credentials: {}; name one of them",
+            many.len(),
+            crate::access_target::name_candidates(&many.iter().map(|c| (c.label.clone(), c.key_hex.clone())).collect::<Vec<_>>())
+        ),
+    }
+}
+
+/// How a hint names the owner credential with key `key_hex` and label
+/// `label` so `owner remove` takes it as typed: its label when no other live
+/// credential has that label, else its full key (a prefix needs a person at
+/// the prompt). `creds` may or may not include the credential itself. Pure.
+pub(crate) fn cred_word(creds: &[CredentialSummary], key_hex: &str, label: &str) -> String {
+    if creds.iter().any(|c| !c.removed && c.label == label && c.key_hex != key_hex) {
+        key_hex.to_string()
+    } else {
+        crate::refusal::word(label)
+    }
 }
 
 pub(crate) fn decode_cred_public_key_hex(s: &str) -> Result<PublicKey> {
@@ -246,7 +303,13 @@ pub(crate) fn build_batch_plan(
     Ok(BatchPlan { items, queuers, notes, batch_object, needs_review })
 }
 
+/// One line for an object on a confirming screen, safe to print (see
+/// [`crate::access_target::shown`]).
 pub(crate) fn describe_object(obj: &Object) -> String {
+    crate::access_target::shown(&describe_object_raw(obj))
+}
+
+fn describe_object_raw(obj: &Object) -> String {
     let short_dev = |dk: &DeviceKey| -> String {
         let h = device_id(dk);
         h[..8].to_string()
@@ -294,12 +357,17 @@ pub(crate) fn describe_object(obj: &Object) -> String {
         }
         Object::MeshName { name, .. } => format!("name this mesh '{name}' (devices answer as <device>.{name})"),
         Object::CredAdd { cred } => format!("add credential {} ({})", cred.label, cred_kind_name(cred.kind)),
-        Object::CredRm { key } => format!("remove credential {}", cred_id(key)),
+        Object::CredRm { key, keep } if keep.is_empty() => format!("remove credential {}", cred_id(key)),
+        Object::CredRm { key, keep } => format!(
+            "remove credential {}, keeping {}",
+            cred_id(key),
+            keep.iter().map(cred_id).collect::<Vec<_>>().join(", ")
+        ),
         // The full key: the person confirming compares it with the joining
         // device's own screen.
         Object::Enrol { device, until } => format!("enrol {} ({})", device_id(device), fmt_until(*until)),
-        Object::Remove { device } => format!("remove device {}", short_dev(device)),
-        Object::Freeze { device } => format!("freeze {}", short_dev(device)),
+        Object::Remove { device } => format!("remove device {} (permanent)", device_id(device)),
+        Object::Freeze { device } => format!("freeze {} (its sessions close everywhere)", device_id(device)),
         Object::Unfreeze { freeze } => format!("unfreeze {}", short_hash(freeze)),
         Object::Tag { device, group } => format!("tag {} in {group}", short_dev(device)),
         Object::SvcTag { device, service, group } => {
@@ -315,14 +383,16 @@ pub(crate) fn describe_object(obj: &Object) -> String {
             fmt_target(&g.target),
             fmt_until(g.until)
         ),
-        Object::Revoke { grant } => format!("revoke grant {}", short_hash(grant)),
+        // A revoke names a grant or an allowance by hash; the object alone
+        // does not say which.
+        Object::Revoke { grant } => format!("revoke grant or allowance {}", short_hash(grant)),
         Object::Never { device, verb } => {
             let v = match verb {
                 Verb::Files => "files",
                 Verb::Folders => "folders",
                 Verb::Shell => "shell",
             };
-            format!("never {v} on {}", short_dev(device))
+            format!("never {v} on {}", device_id(device))
         }
         Object::Exception { device, subject, verb, until } => {
             let v = match verb {
@@ -330,11 +400,8 @@ pub(crate) fn describe_object(obj: &Object) -> String {
                 Verb::Folders => "folders",
                 Verb::Shell => "shell",
             };
-            format!(
-                "exception {v} on {} for {} until {until}",
-                short_dev(device),
-                short_dev(subject)
-            )
+            let end = until.map_or_else(|| "until revoked".to_string(), |t| format!("until {t}"));
+            format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
         }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
             "create auth key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
@@ -406,6 +473,13 @@ pub(crate) fn verify_and_encode_assertion(
     Ok((PublicKey { alg: Alg::P256, key: pub_bytes.to_vec() }, encoded, next_count))
 }
 
+/// [`CredentialSummary::state`] of a key only other keys declared.
+pub(crate) const STATE_NEEDS_OWN: &str = "waiting for its own declaration";
+
+/// [`CredentialSummary::state`] of a key whose every adder was removed by a
+/// removal that did not keep it.
+pub(crate) const STATE_REMOVED_WITH_ADDER: &str = "removed with the key that added it";
+
 pub(crate) fn collect_credentials(
     store: &Store,
     self_key: Option<&DeviceKey>,
@@ -425,25 +499,80 @@ pub(crate) fn collect_credentials(
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
 
     let mut explicitly_removed: BTreeSet<PublicKey> = BTreeSet::new();
+    // The keys each removed key's removals keep, by removed key.
+    let mut keeps: BTreeMap<PublicKey, Vec<&Vec<PublicKey>>> = BTreeMap::new();
     for (_, s) in store.of_kind(Kind::CredRm) {
-        if let Object::CredRm { key } = &s.object {
+        if let Object::CredRm { key, keep } = &s.object {
             explicitly_removed.insert(key.clone());
+            keeps.entry(key.clone()).or_default().push(keep);
         }
     }
+    // Dropped with its adder: every key that added it was removed, and some
+    // removal of each did not keep it.
+    let dropped_with_adder = |key: &PublicKey| {
+        let adders: Vec<&PublicKey> = store
+            .iter()
+            .filter_map(|(_, s)| match &s.object {
+                Object::CredAdd { cred } if cred.key == *key && s.signer != *key => Some(&s.signer),
+                _ => None,
+            })
+            .collect();
+        !adders.is_empty()
+            && adders.iter().all(|a| keeps.get(*a).is_some_and(|ks| ks.iter().any(|k| !k.contains(key))))
+    };
 
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
+    // A key may be declared more than once: show a declaration that decides
+    // its kind and holder (the first by label, so no store order shows
+    // through); one whose declarations disagree shows no holder.
+    let mut decls: BTreeMap<PublicKey, Vec<&tunlion_objects::Credential>> = BTreeMap::new();
+    let mut order = Vec::new();
     for (_, s) in store.iter() {
-        let cred = match &s.object {
-            Object::Genesis { cred } | Object::CredAdd { cred } => cred,
-            _ => continue,
-        };
-        if !seen.insert(cred.key.clone()) {
-            continue;
+        if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
+            let v = decls.entry(cred.key.clone()).or_default();
+            if v.is_empty() {
+                order.push(cred.key.clone());
+            }
+            v.push(cred);
         }
-        let cid = cred_id(&cred.key);
-        let live = engine.cred_ok(&AccessSigner::Credential(cid));
+    }
+    let mut out = Vec::new();
+    for key in order {
+        let ds = &decls[&key];
+        let cid = cred_id(&key);
+        let (live, declared) = engine.credential(&cid);
+        let mut shown: Vec<&tunlion_objects::Credential> = match &declared {
+            Some((rank, holder)) => ds
+                .iter()
+                .copied()
+                .filter(|c| c.kind.rank() == *rank && c.held_on.as_ref().map(device_id) == *holder)
+                .collect(),
+            None => Vec::new(),
+        };
+        if shown.is_empty() {
+            shown = ds.clone();
+        }
+        // Undecided (its declarations disagree, or none decides): show the
+        // highest rank any declaration states, so a removal pre-check asks
+        // for the strictest proof, never the lowest.
+        shown.sort_by(|a, b| {
+            (std::cmp::Reverse(a.kind.rank()), &a.label, a.kind, &a.held_on)
+                .cmp(&(std::cmp::Reverse(b.kind.rank()), &b.label, b.kind, &b.held_on))
+        });
+        let cred = shown[0];
         let removed = !live && explicitly_removed.contains(&cred.key);
+        let state = if live {
+            "live"
+        } else if removed {
+            "removed"
+        } else if dropped_with_adder(&cred.key) {
+            STATE_REMOVED_WITH_ADDER
+        } else {
+            match engine.declaration_state(&cid) {
+                DeclState::NeedsOwn => STATE_NEEDS_OWN,
+                DeclState::Disagree => "declarations disagree",
+                DeclState::Agreed => "cut",
+            }
+        };
         out.push(CredentialSummary {
             kind: cred.kind,
             rank: cred.kind.rank(),
@@ -453,17 +582,14 @@ pub(crate) fn collect_credentials(
                 Alg::Ed25519 => "ed25519",
                 Alg::P256 => "p256",
             },
-            held_on: cred.held_on.as_ref().map(device_id),
+            held_on: declared.and_then(|(_, h)| h),
             key: cred.key.clone(),
             live,
             removed,
+            state,
         });
     }
     out
-}
-
-pub(crate) fn phrase_removal_allowed(creds: &[CredentialSummary]) -> bool {
-    creds.iter().any(|c| c.live && c.kind == CredKind::Passkey)
 }
 
 pub(crate) fn check_cred_removal_allowed(
@@ -490,58 +616,271 @@ pub(crate) fn check_cred_removal_allowed(
     if !signer.live {
         return Err(err(ExitKind::Denied, "signing credential is no longer live"));
     }
-    if signer.rank < 2 {
+    if target.kind == CredKind::Phrase {
         return Err(err(
             ExitKind::Denied,
-            "an owner-device key (rank 1) cannot remove owner credentials; sign with a passkey or recovery phrase (rank 2)",
+            "the recovery phrase is never removed: it is how you recover and hand over the owner role",
         ));
     }
     if signer_key == target_key {
+        return Err(err(ExitKind::Denied, "a credential cannot remove itself"));
+    }
+    // Only the phrase (rank 3) removes a passkey or a primary-device key
+    // (rank 2); rank 2 or more removes an owner-device key (rank 1). The
+    // engine's rule (`may_remove`) decides what counts; this check refuses
+    // early. Interim: the passkey family lets a passkey remove another.
+    let needs = if target.rank >= 2 { 3 } else { 2 };
+    if signer.rank < needs {
         return Err(err(
             ExitKind::Denied,
-            "a credential cannot remove itself; sign with another rank-2 owner key",
+            if needs == 3 {
+                "removing a passkey or a primary-device key needs the recovery phrase"
+            } else {
+                "an owner-device key (rank 1) cannot remove owner credentials; sign with a passkey, this device's primary key, or the recovery phrase"
+            },
         ));
-    }
-    if target.kind == CredKind::Phrase && !phrase_removal_allowed(&creds) {
-        return Err(err(
-            ExitKind::Denied,
-            "cannot remove the recovery phrase until at least one passkey exists",
-        ));
-    }
-    if target.rank == 2 {
-        let remaining_rank2 = creds
-            .iter()
-            .filter(|c| c.live && c.rank == 2 && &c.key != target_key)
-            .count();
-        if remaining_rank2 == 0 {
-            return Err(err(
-                ExitKind::Denied,
-                "cannot remove the last rank-2 owner credential",
-            ));
-        }
     }
     Ok(())
 }
 
-fn parse_grantee(s: &str) -> Result<Grantee> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("everyone") {
-        return Ok(Grantee::All);
-    }
-    if let Some(name) = s.strip_prefix("group:") {
-        if name.is_empty() {
-            bail_usage!("group grantee needs a name: group:<name>");
-        }
-        return Ok(Grantee::Group(name.to_string()));
-    }
-    if let Some(h) = s.strip_prefix("mesh:") {
-        return Ok(Grantee::Mesh(decode_hex_32(h, "mesh hash")?));
-    }
-    let hex_part = s.strip_prefix("device:").unwrap_or(s);
-    Ok(Grantee::Device(decode_hex_32(hex_part, "grantee device_key")?))
+/// A key `owner remove` may keep: one the removed key added (signed its
+/// `CredAdd` of), as this device's store holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AddedKey {
+    pub(crate) key: PublicKey,
+    pub(crate) label: String,
+    pub(crate) held_on: Option<DeviceKey>,
 }
 
-fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
+/// The keys `target` added that this device's store holds, each once, in key
+/// order: what `owner remove` offers to keep. Additions this device has not
+/// received are not among them. Pure.
+pub(crate) fn keys_added_by(store: &Store, target: &PublicKey) -> Vec<AddedKey> {
+    let mut out: BTreeMap<PublicKey, AddedKey> = BTreeMap::new();
+    for (_, s) in store.iter() {
+        if let Object::CredAdd { cred } = &s.object {
+            if s.signer == *target && cred.key != *target {
+                out.entry(cred.key.clone()).or_insert_with(|| AddedKey {
+                    key: cred.key.clone(),
+                    // a label is signed text: made safe to print
+                    label: crate::access_target::shown(&cred.label),
+                    held_on: cred.held_on,
+                });
+            }
+        }
+    }
+    out.into_values().collect()
+}
+
+/// "a", "a and b", "a, b and c". Pure.
+fn and_list(xs: &[String]) -> String {
+    match xs {
+        [] => String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// How `owner remove` names each key it may keep, in order: by its label;
+/// with the device that holds it when two share a label; with the shortest
+/// key prefix that tells them apart when that is not enough. `name` names a
+/// device. Pure.
+pub(crate) fn added_key_names(added: &[AddedKey], name: impl Fn(&DeviceKey) -> String) -> Vec<String> {
+    let count = |xs: &[String], x: &String| xs.iter().filter(|y| *y == x).count();
+    let labels: Vec<String> = added.iter().map(|k| k.label.clone()).collect();
+    let on: Vec<String> = added
+        .iter()
+        .zip(&labels)
+        .map(|(k, l)| match (&k.held_on, count(&labels, l) > 1) {
+            (Some(d), true) => format!("{l} on {}", name(d)),
+            _ => l.clone(),
+        })
+        .collect();
+    added
+        .iter()
+        .zip(&on)
+        .map(|(k, n)| {
+            if count(&on, n) == 1 {
+                return n.clone();
+            }
+            let hex = hex::encode(&k.key.key);
+            let twins: Vec<String> =
+                added.iter().zip(&on).filter(|(o, m)| *m == n && o.key != k.key).map(|(o, _)| hex::encode(&o.key.key)).collect();
+            let len = (4..=hex.len()).find(|l| twins.iter().all(|t| !t.starts_with(&hex[..*l]))).unwrap_or(hex.len());
+            format!("{n} ({})", &hex[..len])
+        })
+        .collect()
+}
+
+/// The line `owner remove` lists a key it may keep on: its name, and the
+/// device that holds it unless the name says so already. Pure.
+pub(crate) fn added_key_line(k: &AddedKey, shown_as: &str, name: impl Fn(&DeviceKey) -> String) -> String {
+    match &k.held_on {
+        Some(d) if !shown_as.contains(" on ") => format!("{shown_as} on {}", name(d)),
+        _ => shown_as.to_string(),
+    }
+}
+
+/// The one line `owner remove` prints after signing when the removed key had
+/// added keys: which still count and what stops them, or that they stop
+/// counting. Prose naming keys and devices, no command and no key. `names`
+/// are [`added_key_names`] for `added`; `name` names a device. Pure.
+pub(crate) fn removed_key_hint(
+    added: &[AddedKey],
+    names: &[String],
+    kept: &[AddedKey],
+    name: impl Fn(&DeviceKey) -> String,
+) -> Option<String> {
+    if added.is_empty() {
+        return None;
+    }
+    if kept.is_empty() {
+        return Some(
+            "Nothing it added was kept: the keys it added stop counting, and so do the keys they added, unless another key that still counts added them."
+                .to_string(),
+        );
+    }
+    let name_of = |k: &AddedKey| added.iter().zip(names).find(|(a, _)| a.key == k.key).map(|(_, n)| n.clone()).unwrap_or_default();
+    let kept_names: Vec<String> = kept.iter().map(name_of).collect();
+    let (counts, them) = if kept.len() == 1 { ("still counts", "it") } else { ("still count", "them") };
+    let mut devices: Vec<String> = kept.iter().filter_map(|k| k.held_on.as_ref().map(&name)).collect();
+    devices.sort();
+    devices.dedup();
+    let unheld: Vec<String> = kept.iter().filter(|k| k.held_on.is_none()).map(name_of).collect();
+    let mut ways = Vec::new();
+    if !devices.is_empty() {
+        ways.push(format!("freeze {}", and_list(&devices)));
+    }
+    if !unheld.is_empty() {
+        ways.push(format!("remove {} with your recovery phrase", and_list(&unheld)));
+    }
+    let mut line = format!("{} {counts}. To stop {them}, {}.", and_list(&kept_names), ways.join(", or "));
+    if kept.len() < added.len() {
+        line.push_str(" The other keys it added stop counting.");
+    }
+    Some(line)
+}
+
+/// What lapses when a key is removed: the devices whose freezes and device
+/// removals lift, and the credentials whose removals lapse, so they count
+/// again (see [`cuts_lapsing_with`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Lapsing {
+    pub(crate) devices: Vec<DeviceKey>,
+    pub(crate) keys: Vec<PublicKey>,
+}
+
+/// What lapses when `target` is removed keeping the keys in `keep`: the
+/// freezes and device removals signed by it, or by a key that counts only
+/// through it (added by it, or by such a key, by no other key, and not
+/// kept), and the credential removals such a passkey signed, whose keys count
+/// again. At least these: a key a second adder also added is left out, even
+/// when that adder does not count itself, so the list can under-report. What
+/// those keys enrolled and granted stops counting too. Pure.
+pub(crate) fn cuts_lapsing_with(store: &Store, target: &PublicKey, keep: &BTreeSet<PublicKey>) -> Lapsing {
+    let mut through: BTreeSet<PublicKey> = BTreeSet::from([target.clone()]);
+    let mut grew = true;
+    while grew {
+        grew = false;
+        let candidates: Vec<PublicKey> = store
+            .iter()
+            .filter_map(|(_, s)| match &s.object {
+                Object::CredAdd { cred }
+                    if through.contains(&s.signer) && !through.contains(&cred.key) && !keep.contains(&cred.key) =>
+                {
+                    Some(cred.key.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for k in candidates {
+            let other_adder = store.iter().any(|(_, s)| {
+                matches!(&s.object, Object::CredAdd { cred } if cred.key == k)
+                    && s.signer != k
+                    && !through.contains(&s.signer)
+            }) || store.iter().any(|(_, s)| matches!(&s.object, Object::Genesis { cred } if cred.key == k));
+            if !other_adder && through.insert(k) {
+                grew = true;
+            }
+        }
+    }
+    let mut devices: Vec<DeviceKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Freeze { device } | Object::Remove { device } if through.contains(&s.signer) => Some(*device),
+            _ => None,
+        })
+        .collect();
+    devices.sort();
+    devices.dedup();
+    // Only a passkey's removals of credentials ever counted (RECOVER).
+    let passkey = |k: &PublicKey| {
+        store.iter().any(|(_, s)| {
+            matches!(&s.object, Object::Genesis { cred } | Object::CredAdd { cred } if cred.key == *k && cred.kind == CredKind::Passkey)
+        })
+    };
+    let mut keys: Vec<PublicKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::CredRm { key, .. } if through.contains(&s.signer) && passkey(&s.signer) && key != target => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    keys.sort();
+    keys.dedup();
+    Lapsing { devices, keys }
+}
+
+/// A credential's label as the store declares it, made safe to print, or
+/// `None` when the store holds no declaration of it. Pure.
+fn cred_label(store: &Store, k: &PublicKey) -> Option<String> {
+    let mut labels: Vec<&str> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } if cred.key == *k => Some(cred.label.as_str()),
+            _ => None,
+        })
+        .collect();
+    labels.sort();
+    labels.first().map(|l| crate::access_target::shown(l))
+}
+
+/// Whether `owner remove` keeps one key the removed key added (owner
+/// decision): at a terminal the person's answer, keep by default; with
+/// `--yes`, `--json` or no terminal (`ask` false), never, so automation
+/// does not quietly keep what a removed key added.
+pub(crate) fn keep_answer(ask: bool, answer: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if ask {
+        answer()
+    } else {
+        Ok(false)
+    }
+}
+
+/// Splits the keys the removed key added into kept and dropped, asking
+/// `keep` for each in order. Pure apart from `keep`.
+pub(crate) fn choose_keep(
+    added: &[AddedKey],
+    mut keep: impl FnMut(&AddedKey) -> Result<bool>,
+) -> Result<(Vec<AddedKey>, Vec<AddedKey>)> {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for k in added {
+        if keep(k)? {
+            kept.push(k.clone());
+        } else {
+            dropped.push(k.clone());
+        }
+    }
+    Ok((kept, dropped))
+}
+
+/// Whether this device's view of the mesh may be missing additions: it has
+/// not heard from another device for over a day. Pure.
+pub(crate) fn stale_view(last_heard: u64, now: u64) -> bool {
+    now.saturating_sub(last_heard) > 86_400
+}
+
+pub(crate) fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     let s = s.trim();
     match s.to_ascii_lowercase().as_str() {
         "files" => Ok(GrantVerb::Use(Verb::Files)),
@@ -569,37 +908,7 @@ fn parse_grant_verb(s: &str) -> Result<GrantVerb> {
     }
 }
 
-fn parse_target(s: &str) -> Result<Target> {
-    let s = s.trim();
-    if s.eq_ignore_ascii_case("all") {
-        return Ok(Target::All);
-    }
-    if let Some(name) = s.strip_prefix("group:") {
-        if name.is_empty() {
-            bail_usage!("group target needs a name: group:<name>");
-        }
-        return Ok(Target::Group(name.to_string()));
-    }
-    if let Some(name) = s.strip_prefix("svcgroup:") {
-        if name.is_empty() {
-            bail_usage!("service group target needs a name: svcgroup:<name>");
-        }
-        return Ok(Target::ServiceGroup(name.to_string()));
-    }
-    if let Some(rest) = s.strip_prefix("service:") {
-        let (dk_s, svc) = rest
-            .split_once(':')
-            .ok_or_else(|| err(ExitKind::Usage, "service target needs service:<device_hex>:<service>"))?;
-        if svc.is_empty() {
-            bail_usage!("service target needs a service name");
-        }
-        return Ok(Target::Service(decode_hex_32(dk_s, "target device_key")?, svc.to_string()));
-    }
-    let hex_part = s.strip_prefix("device:").unwrap_or(s);
-    Ok(Target::Device(decode_hex_32(hex_part, "target device_key")?))
-}
-
-fn parse_use_verb(s: &str) -> Result<Verb> {
+pub(crate) fn parse_use_verb(s: &str) -> Result<Verb> {
     match s.trim().to_ascii_lowercase().as_str() {
         "files" => Ok(Verb::Files),
         "folders" => Ok(Verb::Folders),
@@ -608,57 +917,10 @@ fn parse_use_verb(s: &str) -> Result<Verb> {
     }
 }
 
-pub(crate) fn build_pending_object(action: &PendingAddAction) -> Result<Object> {
-    match action {
-        PendingAddAction::Grant { from, verb, target, until } => Ok(Object::Grant(Grant {
-            intro: None,
-            from: parse_grantee(from)?,
-            verb: parse_grant_verb(verb)?,
-            target: parse_target(target)?,
-            until: *until,
-        })),
-        PendingAddAction::Tag { device_key, group } => {
-            if group.trim().is_empty() {
-                bail_usage!("group name cannot be empty");
-            }
-            Ok(Object::Tag {
-                device: decode_hex_32(device_key, "device_key")?,
-                group: group.trim().to_string(),
-            })
-        }
-        PendingAddAction::Enrol { device_key, until } => Ok(Object::Enrol {
-            device: decode_hex_32(device_key, "device_key")?,
-            until: *until,
-        }),
-        PendingAddAction::Freeze { device_key } => {
-            Ok(Object::Freeze { device: decode_hex_32(device_key, "device_key")? })
-        }
-        PendingAddAction::Never { device_key, verb } => Ok(Object::Never {
-            device: decode_hex_32(device_key, "device_key")?,
-            verb: parse_use_verb(verb)?,
-        }),
-        PendingAddAction::Revoke { grant_hash } => {
-            Ok(Object::Revoke { grant: decode_hex_32(grant_hash, "grant_hash")? })
-        }
-        PendingAddAction::Object { kind, body_cbor_hex } => {
-            let k = Kind::parse(kind.trim())
-                .ok_or_else(|| err(ExitKind::Usage, format!("unknown object kind '{}'", kind)))?;
-            batch::batchable(k).map_err(|e| err(ExitKind::Denied, e.to_string()))?;
-            let raw = hex::decode(body_cbor_hex.trim()).context("invalid body CBOR hex")?;
-            let val = cbor::decode(&raw)
-                .map_err(|r| err(ExitKind::Usage, format!("invalid CBOR body: {}", r.as_str())))?;
-            if cbor::encode(&val) != raw {
-                bail_usage!("body CBOR is not canonical");
-            }
-            Object::from_body(k, &val)
-                .map_err(|r| err(ExitKind::Usage, format!("invalid {} body: {}", k.name(), r.as_str())))
-        }
-    }
-}
 
 // ---- Imperative Shell: Paths & Storage Helpers ------------------------------
 
-fn access_dir(config_dir: &Path) -> PathBuf {
+pub(crate) fn access_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(ACCESS_DIR)
 }
 
@@ -674,47 +936,7 @@ fn webauthn_counters_path(config_dir: &Path) -> PathBuf {
     access_dir(config_dir).join(WEBAUTHN_COUNTERS_FILE)
 }
 
-/// An owner-proof grant names its subject's key and no introduction, so it
-/// counts only for a member of the mesh (enrolled, or joined by key). Refuse
-/// one for any other device before it is queued, with the paths that do work:
-/// the device asks and the request is approved here (which grants under its
-/// pairing), or it is paired again with what it may do. An enrolment queued
-/// in the same batch makes it a member.
-fn refuse_grant_to_outsider(config_dir: &Path, subject: &[u8; 32]) -> Result<()> {
-    let enrolled_pending = load_pending_entries(config_dir)?.iter().any(|e| {
-        e.kind == "enrol"
-            && hex::decode(&e.body_cbor_hex)
-                .ok()
-                .and_then(|raw| cbor::decode(&raw).ok())
-                .and_then(|v| Object::from_body(Kind::Enrol, &v).ok())
-                .is_some_and(|o| matches!(o, Object::Enrol { device, .. } if device == *subject))
-    });
-    if enrolled_pending {
-        return Ok(());
-    }
-    let member = PersistentAccessStore::has_files(config_dir)
-        && PersistentAccessStore::open(config_dir).is_ok_and(|ps| {
-            let me = crate::overlay::overlay_pubkey_bytes().ok();
-            filament_peerloop::access_store::member_keys(ps.store(), me.as_ref(), ps.local_state(), crate::identity::now_secs())
-                .contains(subject)
-        });
-    if member {
-        return Ok(());
-    }
-    Err(err(
-        ExitKind::Denied,
-        format!(
-            "device:{} is not a member of this mesh, so an owner-proof grant to it would rest on no introduction and allow nothing. \
-             For a device paired with this one (a browser, or someone else's device), have it ask and approve the request here \
-             (`tunlion requests approve <id>`), or pair it again with what it may do (`tunlion add --for person --allow transfer,shell`). \
-             To make it one of your devices, queue `tunlion pending add enrol {}` first.",
-            hex::encode(subject),
-            hex::encode(subject)
-        ),
-    ))
-}
-
-fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
+pub(crate) fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     let path = pending_path(config_dir);
     match std::fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str(&raw)
@@ -724,7 +946,7 @@ fn load_pending_entries(config_dir: &Path) -> Result<Vec<PendingEntry>> {
     }
 }
 
-fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
+pub(crate) fn save_pending_entries(config_dir: &Path, entries: &[PendingEntry]) -> Result<()> {
     let path = pending_path(config_dir);
     let raw = serde_json::to_string_pretty(entries)?;
     SecretFile::write_str(&path, &raw)
@@ -748,14 +970,13 @@ fn save_webauthn_counters(config_dir: &Path, counters: &BTreeMap<String, u32>) -
         .with_context(|| format!("write {}", path.display()))
 }
 
-fn generate_and_store_owner_device_key(config_dir: &Path) -> Result<(Ed25519KeyPair, [u8; 32])> {
-    let path = owner_device_key_path(config_dir);
+/// A fresh owner-device key, in memory only: its PKCS#8 bytes and public key.
+/// Nothing is written until the credential naming it is in the store.
+fn new_owner_device_key() -> Result<(Zeroizing<Vec<u8>>, [u8; 32])> {
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
         .map_err(|_| anyhow!("generate owner-device keypair"))?;
     let pkcs8_bytes = Zeroizing::new(pkcs8.as_ref().to_vec());
-    SecretFile::write(&path, &pkcs8_bytes)
-        .with_context(|| format!("write {}", path.display()))?;
     let kp = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
         .map_err(|_| anyhow!("parse generated owner-device key"))?;
     let pub_bytes: [u8; 32] = kp
@@ -763,7 +984,330 @@ fn generate_and_store_owner_device_key(config_dir: &Path) -> Result<(Ed25519KeyP
         .as_ref()
         .try_into()
         .expect("Ed25519 public key is 32 bytes");
-    Ok((kp, pub_bytes))
+    Ok((pkcs8_bytes, pub_bytes))
+}
+
+fn write_owner_device_key_file(config_dir: &Path, pkcs8: &[u8]) -> Result<()> {
+    let path = owner_device_key_path(config_dir);
+    SecretFile::write(&path, pkcs8).with_context(|| format!("write {}", path.display()))
+}
+
+/// The owner-device key in its file and its public key, read once; `None`
+/// when there is no readable key.
+fn read_owner_device_key(config_dir: &Path) -> Option<(Ed25519KeyPair, [u8; 32])> {
+    let kp = load_owner_device_key(config_dir).ok()?;
+    let public: [u8; 32] = kp.public_key().as_ref().try_into().ok()?;
+    Some((kp, public))
+}
+
+/// Pure: is `disk_pub` a live owner-device credential held on `self_dev`?
+/// Only such a key is offered or used to sign: a key file that is not (yet)
+/// a credential, one held elsewhere, or one cut (its device frozen) or
+/// removed, would not count.
+pub(crate) fn owner_device_key_offerable(
+    creds: &[CredentialSummary],
+    self_dev: &DeviceKey,
+    disk_pub: &[u8; 32],
+) -> bool {
+    let holder = device_id(self_dev);
+    let key = PublicKey::ed25519(*disk_pub);
+    creds.iter().any(|c| {
+        c.live && c.kind == CredKind::Device && c.key == key && c.held_on.as_deref() == Some(holder.as_str())
+    })
+}
+
+/// Pure: the credential whose key `disk_pub` is, unless it was removed. Its
+/// key file is never overwritten: a live key would be lost, and a frozen one
+/// may count again after an unfreeze.
+fn owner_device_key_kept<'c>(creds: &'c [CredentialSummary], disk_pub: &[u8; 32]) -> Option<&'c CredentialSummary> {
+    let key = PublicKey::ed25519(*disk_pub);
+    creds.iter().find(|c| c.key == key && (c.live || !c.removed))
+}
+
+/// The on-disk owner-device key, only when it is a live owner-device
+/// credential held on this device.
+pub(crate) fn offered_owner_device_key(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+) -> Option<Ed25519KeyPair> {
+    let self_dev = self_dev?;
+    let (kp, disk_pub) = read_owner_device_key(config_dir)?;
+    let creds = collect_credentials(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs());
+    owner_device_key_offerable(&creds, self_dev, &disk_pub).then_some(kp)
+}
+
+/// The owner-device key the interactive prompt may offer: the one
+/// [`offered_owner_device_key`] gives, when rank 1 may sign at all.
+fn interactive_offer(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    allow_rank1: bool,
+) -> Option<Ed25519KeyPair> {
+    if !allow_rank1 {
+        return None;
+    }
+    offered_owner_device_key(config_dir, ps, self_dev)
+}
+
+/// Pure: is `public` a live passkey credential this device may sign with? A
+/// passkey declared as held on another device is not offered here even if a
+/// copy of the sealed key exists.
+pub(crate) fn touchid_key_offerable(
+    creds: &[CredentialSummary],
+    self_dev: &DeviceKey,
+    public: &[u8; 33],
+) -> bool {
+    let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+    let holder = device_id(self_dev);
+    creds.iter().any(|c| {
+        c.live
+            && c.kind == CredKind::Passkey
+            && c.key == key
+            && c.held_on.as_deref().is_none_or(|h| h == holder.as_str())
+    })
+}
+
+/// Pure: the credential whose key `public` is, unless it was removed. Its
+/// sealed key is never overwritten: a live key would be lost, and a frozen one
+/// may count again after an unfreeze.
+fn touchid_key_kept<'c>(creds: &'c [CredentialSummary], public: &[u8; 33]) -> Option<&'c CredentialSummary> {
+    let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+    // Live, or cut but able to count again (a frozen holder). A credential
+    // dropped with the key that added it is gone for good and must not block
+    // creating a new key: its sealed file is free to be replaced.
+    creds.iter().find(|c| {
+        c.key == key && (c.live || (!c.removed && c.state != STATE_REMOVED_WITH_ADDER))
+    })
+}
+
+/// The Touch ID key the interactive prompt may offer: only when the helper is
+/// installed, the verifier is the built-in relying party the key was made for,
+/// and the stored public key is a live passkey credential this device holds.
+pub(crate) fn offered_touchid_key(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    verifier: &OwnerVerifier,
+) -> Option<[u8; 33]> {
+    if !crate::touchid::available() || verifier.rp != RelyingParty::tunlion() {
+        return None;
+    }
+    let self_dev = self_dev?;
+    if !crate::touchid::paths(config_dir).sealed.is_file() {
+        return None;
+    }
+    let public = crate::touchid::stored_public_key(config_dir)?;
+    let creds = collect_credentials(ps.store(), Some(self_dev), ps.local_state(), now_utc_secs());
+    touchid_key_offerable(&creds, self_dev, &public).then_some(public)
+}
+
+/// A credential the interactive prompt may sign with, in the order offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptedSigner {
+    TouchId,
+    OwnerDevice,
+    /// The fallback: the recovery phrase, typed at the prompt.
+    Phrase,
+}
+
+/// The order the interactive prompt offers credentials: this Mac's Touch ID
+/// key first, then an owner-device key, then the recovery phrase. Pure, so the
+/// order is tested without a terminal.
+pub(crate) fn prompted_signers(touchid: bool, owner_device: bool) -> Vec<PromptedSigner> {
+    let mut out = Vec::new();
+    if touchid {
+        out.push(PromptedSigner::TouchId);
+    }
+    if owner_device {
+        out.push(PromptedSigner::OwnerDevice);
+    }
+    out.push(PromptedSigner::Phrase);
+    out
+}
+
+type OwnerSigned = (Signed, Option<(String, u32)>);
+
+/// A key added whose holder is not this device cannot sign its own
+/// declaration here, so it counts only if the recovery phrase approves its
+/// addition (KEYDECL). Refuse, before anything is signed, every way of
+/// signing other than the phrase. Pure.
+pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, key_hex: &str) -> Result<()> {
+    if auth.owner_device || auth.assertion_file.is_some() || auth.challenge {
+        return Err(err(
+            ExitKind::Denied,
+            format!(
+                "the new key {} is not on this device, so it cannot sign its own declaration: it counts only if the recovery \
+                 phrase approves its addition. Run the same command again without --owner-device, --assertion-file or \
+                 --challenge, and confirm with the recovery phrase (at the prompt, or with --phrase-file -)",
+                &key_hex[..16.min(key_hex.len())]
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `owner add-passkey` with no key on macOS creates the key here, so it can
+/// declare itself; adding it is still a credential add, approved by the
+/// recovery phrase as every `owner add-passkey` is. Refuse the other ways of
+/// signing before the key is created, so a run that cannot finish leaves
+/// nothing behind. Pure.
+pub(crate) fn local_add_needs_phrase(auth: &OwnerAuthArgs) -> Result<()> {
+    if auth.owner_device || auth.assertion_file.is_some() || auth.challenge {
+        return Err(err(
+            ExitKind::Denied,
+            "adding the Touch ID key needs the recovery phrase: the key is created here and declares itself, and the phrase is \
+             what approves its addition. Run the same command again without --owner-device, --assertion-file or --challenge, and \
+             confirm with the recovery phrase (at the prompt, or with --phrase-file -)",
+        ));
+    }
+    Ok(())
+}
+
+/// The recovery phrase's key: the genesis credential. Pure.
+fn phrase_key(store: &Store) -> Option<PublicKey> {
+    store.iter().find_map(|(_, s)| match &s.object {
+        Object::Genesis { cred } if cred.kind == CredKind::Phrase => Some(cred.key.clone()),
+        _ => None,
+    })
+}
+
+/// After signing a foreign key's addition: only the phrase's signature makes
+/// it count, so anything else is refused before it is recorded. Pure.
+fn require_phrase_signed(store: &Store, signed: &Signed) -> Result<()> {
+    if phrase_key(store).as_ref() == Some(&signed.signer) {
+        return Ok(());
+    }
+    Err(err(
+        ExitKind::Denied,
+        "this addition was not signed with the recovery phrase, so the new key would not count; nothing was recorded",
+    ))
+}
+
+/// add-device `--public-key`: add another device's owner-device key. That
+/// key cannot sign its own declaration here, so it counts only if the phrase
+/// approves it: every other way of signing is refused before `sign` runs
+/// (an owner-device key, a passkey assertion, a challenge), and a signature
+/// by anything but the phrase is refused before it is recorded.
+fn add_remote_owner_device_key(
+    ps: &mut PersistentAccessStore,
+    label: &str,
+    target_dev: DeviceKey,
+    pk_hex: &str,
+    auth: &OwnerAuthArgs,
+    sign: impl FnOnce(&PersistentAccessStore, Object) -> Result<OwnerSigned>,
+) -> Result<(OwnerSigned, [u8; 32])> {
+    foreign_add_needs_phrase(auth, pk_hex)?;
+    let pub_bytes = decode_hex_32(pk_hex, "--public-key")?;
+    let obj = Object::CredAdd {
+        cred: Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(pub_bytes),
+            label: label.to_string(),
+            held_on: Some(target_dev),
+        },
+    };
+    let signed = sign(ps, obj)?;
+    require_phrase_signed(ps.store(), &signed.0)?;
+    ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    Ok((signed, pub_bytes))
+}
+
+/// What a local add-device recorded. `key_file` is the result of writing the
+/// key file, which happens only after the credential is recorded: the caller
+/// finishes its own bookkeeping first, then reports a failed write.
+struct LocalKeyAdd {
+    signed: OwnerSigned,
+    public: [u8; 32],
+    key_file: Result<()>,
+}
+
+/// Add an owner-device key for this device: refuse first if the key file
+/// holds the key of a credential that was not removed, then generate the key
+/// in memory, sign the credential with `sign` (which can therefore never be
+/// offered the new key), record it with the new key's own declaration of
+/// itself, and only then write the key file.
+fn add_local_owner_device_key(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    label: &str,
+    target_dev: DeviceKey,
+    sign: impl FnOnce(&PersistentAccessStore, Object) -> Result<OwnerSigned>,
+) -> Result<LocalKeyAdd> {
+    let creds = collect_credentials(ps.store(), Some(&target_dev), ps.local_state(), now_utc_secs());
+    if let Some((_, disk_pub)) = read_owner_device_key(config_dir) {
+        if let Some(kept) = owner_device_key_kept(&creds, &disk_pub) {
+            let hex = hex::encode(disk_pub);
+            let path = owner_device_key_path(config_dir);
+            let msg = if kept.live {
+                format!(
+                    "the key file {} holds the key of live owner credential '{}' ({}); remove that credential first",
+                    path.display(),
+                    kept.label,
+                    &hex[..16]
+                )
+            } else {
+                format!(
+                    "the key file {} holds the key of owner credential '{}' ({}), which is not live (its device is frozen, or a key it rests on was cut) but not removed: it counts again once the freeze is lifted with owner proof, so its key is kept. To replace it instead, move {} aside first",
+                    path.display(),
+                    kept.label,
+                    &hex[..16],
+                    path.display()
+                )
+            };
+            return Err(err(ExitKind::Denied, msg));
+        }
+    }
+    let (pkcs8, pub_bytes) = new_owner_device_key()?;
+    let obj = Object::CredAdd {
+        cred: Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(pub_bytes),
+            label: label.to_string(),
+            held_on: Some(target_dev),
+        },
+    };
+    let signed = sign(&*ps, obj.clone())?;
+    ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    // The new key declares itself (KEYDECL): a key only other keys declared
+    // does not count, unless the phrase declared it.
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner-device key"))?;
+    ps.insert_signed(&self_declaration(obj, &kp)).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
+        format!(
+            "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
+            &hex::encode(pub_bytes)[..16],
+            cred_word(&creds, &hex::encode(pub_bytes), label)
+        )
+    });
+    Ok(LocalKeyAdd { signed, public: pub_bytes, key_file })
+}
+
+/// The key's own declaration: the same credential object, signed by the
+/// owner-device key it declares. A key declared only by other keys counts
+/// once it has declared itself (KEYDECL).
+fn self_declaration(obj: Object, kp: &Ed25519KeyPair) -> Signed {
+    let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+    Signed::sign(obj, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec())
+}
+
+/// [`record_own_declaration`] for this device, at `up` (the daemon's path;
+/// owner commands record it when they open the store). Best effort: a store
+/// or key that cannot be read declares nothing. Returns whether a
+/// declaration was written.
+pub(crate) fn declare_own_key_here(config_dir: &Path) -> bool {
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    declare_own_key_as(config_dir, &me)
+}
+
+/// [`declare_own_key_here`] for the device `me`.
+fn declare_own_key_as(config_dir: &Path, me: &DeviceKey) -> bool {
+    if !PersistentAccessStore::has_files(config_dir) || !owner_device_key_path(config_dir).exists() {
+        return false;
+    }
+    let Ok(mut ps) = open_initialized_store_only(config_dir, OwnerVerifier::tunlion()) else { return false };
+    record_own_declaration(config_dir, &mut ps, me)
 }
 
 fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
@@ -820,7 +1364,7 @@ fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
     norm_cand.starts_with(&norm_dir)
 }
 
-fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+pub(crate) fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     let ans = crate::prompt_line(prompt)?;
     if ans.is_empty() {
         return Ok(default_yes);
@@ -832,15 +1376,79 @@ fn confirm_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
     }
 }
 
-fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> {
+pub(crate) fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> {
     Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
+}
+
+/// The line the prompt prints when the Touch ID arm signed nothing. Prose
+/// only: no command and no key, so the next credential can be offered.
+pub(crate) fn touchid_failure_line(error: &anyhow::Error) -> String {
+    format!("  Touch ID did not sign: {error:#}. Use another owner credential.")
+}
+
+/// The Touch ID arm of the interactive prompt: offer it only when the caller
+/// allowed it for this object and a live key is held here, ask once, and sign.
+/// A cancel, a missing helper or a signature that does not verify signs
+/// nothing and says why, so the next credential is offered. Split out so the
+/// arm is tested with a software signer, without a terminal or an enclave.
+fn prompt_touchid(
+    config_dir: &Path,
+    object: &Object,
+    verifier: &OwnerVerifier,
+    offered: bool,
+    confirm: impl FnOnce() -> Result<bool>,
+    sign: impl FnOnce(&Path, Object, &OwnerVerifier) -> Result<Signed>,
+) -> Result<Option<Signed>> {
+    if !offered {
+        return Ok(None);
+    }
+    if !confirm()? {
+        return Ok(None);
+    }
+    match sign(config_dir, object.clone(), verifier) {
+        Ok(signed) => Ok(Some(signed)),
+        Err(e) => {
+            ui::say(&touchid_failure_line(&e));
+            Ok(None)
+        }
+    }
 }
 
 pub(crate) fn sign_with_owner_auth(
     config_dir: &Path,
+    ps: &PersistentAccessStore,
     object: Object,
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    sign_with_owner_auth_for(
+        config_dir,
+        ps,
+        self_dev.as_ref(),
+        object,
+        auth,
+        allow_rank1,
+        allow_touchid,
+        verifier,
+    )
+}
+
+/// [`sign_with_owner_auth`] for a given device identity (`None`: this
+/// device's identity could not be read). The two scopes are separate because
+/// they answer different questions: may a rank-1 key sign at all, and may the
+/// Touch ID key be offered for this object (a phrase-only removal says no).
+#[allow(clippy::too_many_arguments)]
+fn sign_with_owner_auth_for(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    auth: &OwnerAuthArgs,
+    allow_rank1: bool,
+    allow_touchid: bool,
     verifier: &OwnerVerifier,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     if let Some(ref assertion_path) = auth.assertion_file {
@@ -866,7 +1474,21 @@ pub(crate) fn sign_with_owner_auth(
                 "an owner-device key (rank 1) cannot authorize this operation; provide a passkey or recovery phrase (rank 2)",
             ));
         }
-        let kp = load_owner_device_key(config_dir)?;
+        if self_dev.is_none() {
+            return Err(err(
+                ExitKind::Denied,
+                "this device's identity could not be read, so its owner-device key cannot be checked",
+            ));
+        }
+        let kp = offered_owner_device_key(config_dir, ps, self_dev).ok_or_else(|| {
+            err(
+                ExitKind::Denied,
+                format!(
+                    "the key at {} is not a live owner-device credential held on this device (see `tunlion owner list`)",
+                    owner_device_key_path(config_dir).display()
+                ),
+            )
+        })?;
         let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
         let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
             kp.sign(m).as_ref().to_vec()
@@ -883,16 +1505,41 @@ pub(crate) fn sign_with_owner_auth(
     }
 
     if interactive_allowed() {
-        let has_dev_key = owner_device_key_path(config_dir).exists();
-        if allow_rank1 && has_dev_key {
-            if confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
-                let kp = load_owner_device_key(config_dir)?;
-                let pub_bytes: [u8; 32] =
-                    kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
-                let signed = Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| {
-                    kp.sign(m).as_ref().to_vec()
-                });
-                return Ok((signed, None));
+        // A phrase-only operation must not offer Touch ID: accepting the
+        // prompt would sign an object its rank cannot authorize, and the run
+        // would fail after the touch. The caller states what the object needs.
+        let touchid = if allow_touchid {
+            offered_touchid_key(config_dir, ps, self_dev, verifier)
+        } else {
+            None
+        };
+        let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
+        for offered in prompted_signers(touchid.is_some(), owner_device.is_some()) {
+            match offered {
+                PromptedSigner::TouchId => {
+                    if let Some(signed) = prompt_touchid(
+                        config_dir,
+                        &object,
+                        verifier,
+                        touchid.is_some(),
+                        || confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true),
+                        crate::touchid::sign_object,
+                    )? {
+                        return Ok((signed, None));
+                    }
+                }
+                PromptedSigner::OwnerDevice => {
+                    let Some(kp) = owner_device.as_ref() else { continue };
+                    if !confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
+                        continue;
+                    }
+                    let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+                    let signed = Signed::sign(object.clone(), PublicKey::ed25519(pub_bytes), |m| {
+                        kp.sign(m).as_ref().to_vec()
+                    });
+                    return Ok((signed, None));
+                }
+                PromptedSigner::Phrase => break,
             }
         }
         let words = Zeroizing::new(
@@ -927,13 +1574,23 @@ pub(crate) fn persist_counter_update(config_dir: &Path, update: Option<(String, 
 }
 
 pub(crate) fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
+    let mut ps = open_initialized_store_only(config_dir, verifier)?;
+    if let Ok(self_dev) = crate::overlay::overlay_pubkey_bytes() {
+        record_own_declaration(config_dir, &mut ps, &self_dev);
+    }
+    Ok(ps)
+}
+
+/// [`open_initialized_store`] without recording this device's key's own
+/// declaration.
+fn open_initialized_store_only(config_dir: &Path, verifier: OwnerVerifier) -> Result<PersistentAccessStore> {
     if !PersistentAccessStore::exists(config_dir) {
         return Err(err(
             ExitKind::NoIdentity,
             "access store is not initialized yet; run `tunlion setup` first",
         ));
     }
-    let ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(verifier))?;
+    let mut ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(verifier))?;
     if ps.store().of_kind(Kind::Genesis).next().is_none() {
         return Err(err(
             ExitKind::NoIdentity,
@@ -941,6 +1598,56 @@ pub(crate) fn open_initialized_store(config_dir: &Path, verifier: OwnerVerifier)
         ));
     }
     Ok(ps)
+}
+
+/// The owner-device key held here, added by another owner-device key that
+/// named this device, counts once it has declared itself (keys added before
+/// that was recorded at enrolment have no such declaration). Record it, the
+/// same credential its adder declared, signed by the key itself. Best effort:
+/// a failure leaves the key waiting, as before. Returns whether a
+/// declaration was written.
+fn record_own_declaration(config_dir: &Path, ps: &mut PersistentAccessStore, self_dev: &DeviceKey) -> bool {
+    let Some((kp, key_pub)) = read_owner_device_key(config_dir) else { return false };
+    let Some(obj) = own_declaration_due(ps.store(), ps.local_state(), self_dev, &key_pub, now_utc_secs()) else {
+        return false;
+    };
+    matches!(ps.insert_signed(&self_declaration(obj, &kp)), Ok(Inserted::New(_)))
+}
+
+/// Pure: the declaration the owner-device key `key_pub` held on `self_dev`
+/// should make of itself, if it is waiting for one: a live key's declaration
+/// that names it a device key on this device.
+fn own_declaration_due(
+    store: &Store,
+    local_state: &filament_peerloop::access_store::LocalState,
+    self_dev: &DeviceKey,
+    key_pub: &[u8; 32],
+    now: u64,
+) -> Option<Object> {
+    let key = PublicKey::ed25519(*key_pub);
+    let now = effective_now(now, store, Some(self_dev), local_state);
+    let b = bridge_store(store, Some(self_dev), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    if engine.declaration_state(&cred_id(&key)) != DeclState::NeedsOwn {
+        return None;
+    }
+    let mut found: Vec<&tunlion_objects::Credential> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::CredAdd { cred }
+                if cred.key == key
+                    && s.signer != key
+                    && cred.kind == CredKind::Device
+                    && cred.held_on.as_ref() == Some(self_dev)
+                    && engine.cred_ok(&AccessSigner::Credential(cred_id(&s.signer))) =>
+            {
+                Some(cred)
+            }
+            _ => None,
+        })
+        .collect();
+    found.sort_by(|a, b| a.label.cmp(&b.label));
+    found.first().map(|c| Object::CredAdd { cred: (*c).clone() })
 }
 
 pub(crate) fn print_or_json_challenge(
@@ -1460,12 +2167,57 @@ fn validate_accept_join_policy(
 }
 
 /// Pure: may `pending confirm` sign with the on-disk rank-1 owner-device key?
-/// Not for an enrolment confirmed without its prompt (no terminal or `--yes`):
-/// that is the path an unattended `accept-join` queues for a person, so it
-/// needs a passkey assertion or the phrase.
+/// Only with a person at the prompt, whatever the batch holds: without one (no
+/// terminal or `--yes`) the key on disk would sign for whoever runs the
+/// command, so it needs a passkey assertion or the phrase.
 fn pending_confirm_allows_rank1(items: &[BatchItem], interactive: bool, yes: bool) -> bool {
-    let prompted = interactive && !yes;
-    prompted || !items.iter().any(|i| matches!(i.object, Object::Enrol { .. }))
+    let objects: Vec<Object> = items.iter().map(|i| i.object.clone()).collect();
+    interactive && !yes && !resigns_cut_narrowing(&objects)
+}
+
+/// Pure: may `pending confirm` offer Touch ID for this batch? A removal of a
+/// passkey or primary-device key (rank 2) needs the recovery phrase, so a
+/// batch holding one does not offer Touch ID; without a person at the prompt
+/// (or with `--yes`) nothing is offered either.
+fn pending_confirm_allows_touchid(
+    items: &[BatchItem],
+    creds: &[CredentialSummary],
+    interactive: bool,
+    yes: bool,
+) -> bool {
+    interactive && !yes && batch_allows_touchid(items, creds)
+}
+
+/// Pure: may a rank-2 credential (the Touch ID key) sign this batch? A
+/// removal of a rank-2 credential needs the phrase, and so does an unfreeze
+/// (it may lift a freeze made with a passkey, and the batch cannot see the
+/// freeze's signer here). A removal whose target this store does not know is
+/// refused too: the safe answer when the rank cannot be established.
+fn batch_allows_touchid(items: &[BatchItem], creds: &[CredentialSummary]) -> bool {
+    !items.iter().any(|it| match &it.object {
+        Object::CredRm { key, .. } => creds
+            .iter()
+            .find(|c| &c.key == key)
+            .is_none_or(|c| c.rank >= 2),
+        Object::Unfreeze { .. } => true,
+        _ => false,
+    })
+}
+
+/// Pure: may a rank-2 credential sign these objects outside a pending batch?
+/// An unfreeze may lift a passkey's freeze, which only the phrase lifts, and
+/// the caller does not resolve the freeze's signer here, so it says no and the
+/// phrase decides. Everything else that reaches `sign_now` is grant/freeze/
+/// enrol work a passkey may sign.
+pub(crate) fn objects_allow_touchid(objects: &[Object]) -> bool {
+    !objects.iter().any(|o| matches!(o, Object::Unfreeze { .. }))
+}
+
+/// A removal that re-signs kept freezes or removals (the removal screen's
+/// keep): those are re-signed at rank 2 only (design section 4). Pure.
+fn resigns_cut_narrowing(objects: &[Object]) -> bool {
+    objects.iter().any(|o| matches!(o, Object::Remove { .. }))
+        && objects.iter().filter(|o| matches!(o, Object::Freeze { .. } | Object::Remove { .. })).count() >= 2
 }
 
 /// What to do with one verified joiner.
@@ -1560,7 +2312,7 @@ fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
         .map_err(|_| anyhow!("{what} must be {N} bytes"))
 }
 
-fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
+pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
     let trimmed = peer.trim();
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
@@ -2059,28 +2811,28 @@ pub(crate) async fn setup_cmd(
 
     let mut owner_device_pub_hex: Option<String> = None;
     if owner_device {
-        let pub_bytes: [u8; 32] = if resumed && owner_device_key_path(&config_dir).exists() {
-            let kp = load_owner_device_key(&config_dir)?;
-            kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B")
+        let kp = if resumed && owner_device_key_path(&config_dir).exists() {
+            load_owner_device_key(&config_dir)?
         } else {
-            generate_and_store_owner_device_key(&config_dir)?.1
+            let (pkcs8, _) = new_owner_device_key()?;
+            write_owner_device_key_file(&config_dir, &pkcs8)?;
+            load_owner_device_key(&config_dir)?
         };
+        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
         let pub_hex = hex::encode(pub_bytes);
         owner_device_pub_hex = Some(pub_hex);
-        record_signed_object(
-            &mut ps,
-            &genesis_pk,
-            sign_phrase_fn,
-            Object::CredAdd {
-                cred: Credential {
-                    kind: CredKind::Device,
-                    key: PublicKey::ed25519(pub_bytes),
-                    label: crate::display_name(),
-                    held_on: Some(self_dev),
-                },
+        let obj = Object::CredAdd {
+            cred: Credential {
+                kind: CredKind::Device,
+                key: PublicKey::ed25519(pub_bytes),
+                label: crate::display_name(),
+                held_on: Some(self_dev),
             },
-            &mut inserted_count,
-        )?;
+        };
+        record_signed_object(&mut ps, &genesis_pk, sign_phrase_fn, obj.clone(), &mut inserted_count)?;
+        if matches!(ps.insert_signed(&self_declaration(obj, &kp))?, Inserted::New(_)) {
+            inserted_count += 1;
+        }
     }
 
     let mut passkey_hex: Option<String> = None;
@@ -2234,6 +2986,115 @@ pub(crate) async fn setup_cmd(
     Ok(())
 }
 
+/// `owner add-passkey` with no key on macOS: create this Mac's Touch ID key,
+/// add it as a rank-2 passkey held on this device (the recovery phrase approves
+/// the addition, as for any passkey), then record the key's own declaration
+/// with one Touch ID touch so it counts without the phrase from then on. The
+/// sealed key and its public key are written before the credential exists; a
+/// run that fails leaves an orphan the prompt never offers (it is not live),
+/// and a retry replaces it. A live key is never overwritten.
+async fn add_touchid_key_cmd(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    label: &str,
+    auth: &OwnerAuthArgs,
+    verifier: &OwnerVerifier,
+    json_output: bool,
+) -> Result<()> {
+    local_add_needs_phrase(auth)?;
+    // A run that cannot finish must not create a sealed key. The key is bound
+    // to the hosted relying party, and the add is approved by the phrase:
+    // refuse before the key exists, not after the person has touched the
+    // sensor and the run fails.
+    if auth.rp_id.is_some() || auth.origin.is_some() {
+        bail_usage!(
+            "a Touch ID key is bound to the hosted relying party; it cannot be created with --rp-id or --origin"
+        );
+    }
+    if auth.phrase_file.is_none() && !interactive_allowed() {
+        bail_usage!(
+            "adding a Touch ID key needs the recovery phrase: run it at a terminal, or pipe the phrase with --phrase-file -"
+        );
+    }
+    if !crate::touchid::available() {
+        bail_usage!(
+            "cannot create a Touch ID key on this device: pass the passkey public key as <HEX> (33-byte SEC1 compressed P-256, 66 hex chars)"
+        );
+    }
+    let self_dev = crate::overlay::overlay_pubkey_bytes()?;
+    let creds = collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+    if let Some(existing) = crate::touchid::stored_public_key(config_dir) {
+        if let Some(kept) = touchid_key_kept(&creds, &existing) {
+            let key_hex = hex::encode(existing);
+            let sealed = crate::touchid::paths(config_dir).sealed;
+            let msg = if kept.live {
+                format!(
+                    "a Touch ID key is already stored here ({}), and it is live as '{}'; remove that owner key first",
+                    &key_hex[..16],
+                    kept.label
+                )
+            } else {
+                format!(
+                    "a Touch ID key is stored here ({}), and its credential '{}' is not live (its device is frozen, or a key it rests on was cut) but not removed: it counts again once that is lifted, so its key is kept. To replace it instead, move {} aside first",
+                    &key_hex[..16],
+                    kept.label,
+                    sealed.display()
+                )
+            };
+            return Err(err(ExitKind::Denied, msg));
+        }
+    }
+    let public = crate::touchid::create_key(config_dir)?;
+    let key_hex = hex::encode(public);
+    let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+    let obj = Object::CredAdd {
+        cred: Credential {
+            kind: CredKind::Passkey,
+            key,
+            label: label.to_string(),
+            held_on: Some(self_dev),
+        },
+    };
+    if !json_output {
+        ui::say("  Creating this Mac's Touch ID key: one touch now, then the recovery phrase approves adding it.");
+    }
+    // KEYDECL: the key's own declaration, signed by the key with one Touch ID
+    // touch, made before the phrase is asked for so a refused prompt records
+    // nothing. Its adder names this device and the same rank, so it counts.
+    let declaration = crate::touchid::sign_object(config_dir, obj.clone(), verifier)?;
+    let (signed, counter_upd) = sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)?;
+    require_phrase_signed(ps.store(), &signed)?;
+    ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    ps.insert_signed(&declaration).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    persist_counter_update(config_dir, counter_upd)?;
+    // Holding an owner key makes this an owner device: explicit-only by
+    // default, as for a local owner-device key.
+    ps.update_local_settings(|ls| {
+        if ls.explicit_only.is_none() {
+            ls.explicit_only = Some(true);
+        }
+    })?;
+    let _ = crate::ctl::try_access_sync().await;
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "action": "add-passkey",
+            "object_hash": hash_id(&signed.hash()),
+            "label": label,
+            "public_key": key_hex,
+            "held_on": device_id(&self_dev),
+        }));
+    } else {
+        ui::say(&format!(
+            "{} Added Touch ID key '{}' ({}); owner actions on this Mac now ask for a touch",
+            ui::paint(ui::Tone::Ok, "ok"),
+            label,
+            &key_hex[..16]
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn owner_cmd(
     action: Option<OwnerAction>,
     server: &str,
@@ -2265,7 +3126,6 @@ pub(crate) async fn owner_cmd(
             let now = now_utc_secs();
             let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
             let live_creds = creds.iter().filter(|c| c.live).count();
-            let phrase_removable = phrase_removal_allowed(&creds);
             let own_history_count = self_dev
                 .as_ref()
                 .map(|d| ps.store().history(d).len())
@@ -2279,7 +3139,7 @@ pub(crate) async fn owner_cmd(
                     "object_count": ps.store().len(),
                     "credential_count": creds.len(),
                     "live_credential_count": live_creds,
-                    "phrase_removable": phrase_removable,
+                    "needs_own_declaration_count": creds.iter().filter(|c| c.state == STATE_NEEDS_OWN).count(),
                     "own_history_count": own_history_count,
                     "own_history_cap": MAX_OWN_HISTORY_ENTRIES,
                     "denied_history_cap": HISTORY_DENIED_CAP,
@@ -2295,11 +3155,16 @@ pub(crate) async fn owner_cmd(
                     .unwrap_or("-");
                 ui::say(&format!("Access store: active (mesh {mesh_short})"));
                 ui::say(&format!("  objects:      {}", ps.store().len()));
+                let unanchored = creds.iter().filter(|c| c.state == STATE_NEEDS_OWN).count();
                 ui::say(&format!(
-                    "  credentials:  {}/{} live (phrase {})",
+                    "  credentials:  {}/{} live{}",
                     live_creds,
                     creds.len(),
-                    if phrase_removable { "removable" } else { "required" }
+                    if unanchored > 0 {
+                        format!(" ({unanchored} need their own declaration: run `tunlion up` on the device holding each)")
+                    } else {
+                        String::new()
+                    }
                 ));
                 ui::say(&format!(
                     "  own history:  {own_history_count}/{MAX_OWN_HISTORY_ENTRIES} (denied cap {HISTORY_DENIED_CAP})"
@@ -2387,12 +3252,10 @@ pub(crate) async fn owner_cmd(
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now);
-            let phrase_removable = phrase_removal_allowed(&creds);
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
                     "mesh_id": ps.local_state().root,
-                    "phrase_removable": phrase_removable,
                     "credentials": creds.iter().map(|c| json!({
                         "kind": cred_kind_name(c.kind),
                         "rank": c.rank,
@@ -2400,8 +3263,11 @@ pub(crate) async fn owner_cmd(
                         "alg": c.alg,
                         "public_key": c.key_hex,
                         "held_on": c.held_on,
+                        // Held on this device: the app's Fleet page names it.
+                        "here": c.held_on.is_some() && c.held_on == self_dev.as_ref().map(device_id),
                         "live": c.live,
                         "removed": c.removed,
+                        "state": c.state,
                     })).collect::<Vec<_>>(),
                 }));
             } else {
@@ -2410,12 +3276,10 @@ pub(crate) async fn owner_cmd(
                     ps.local_state().root.as_deref().map(|r| &r[..12.min(r.len())]).unwrap_or("-")
                 ));
                 for c in &creds {
-                    let state = if c.live {
-                        "live"
-                    } else if c.removed {
-                        "removed"
+                    let state = if c.state == STATE_NEEDS_OWN {
+                        "waiting for its own declaration (recorded by `tunlion up` on the device holding it)"
                     } else {
-                        "cut"
+                        c.state
                     };
                     let held = c
                         .held_on
@@ -2432,16 +3296,18 @@ pub(crate) async fn owner_cmd(
                         held
                     ));
                 }
-                if !phrase_removable {
-                    ui::say("  recovery phrase stays required until at least one passkey exists");
-                }
             }
             Ok(())
         }
         OwnerAction::AddPasskey { public_key, label, auth } => {
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
-            let pk_bytes = decode_p256_compressed_hex(&public_key, "<HEX>")?;
+            let Some(key_hex) = public_key else {
+                let label = label.as_deref().unwrap_or("Touch ID");
+                return add_touchid_key_cmd(&config_dir, &mut ps, label, &auth, &verifier, json_output).await;
+            };
+            let label = label.unwrap_or_else(|| "passkey".to_string());
+            let pk_bytes = decode_p256_compressed_hex(&key_hex, "<HEX>")?;
             let obj = Object::CredAdd {
                 cred: Credential {
                     kind: CredKind::Passkey,
@@ -2450,14 +3316,12 @@ pub(crate) async fn owner_cmd(
                     held_on: None,
                 },
             };
-            if auth.challenge {
-                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
-            }
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, false, &verifier)?;
+            foreign_add_needs_phrase(&auth, &key_hex)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
+            require_phrase_signed(ps.store(), &signed)?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             let _ = crate::ctl::try_access_sync().await;
-            let key_hex = hex::encode(pk_bytes);
             if json_output {
                 ui::json_out(&json!({
                     "ok": true,
@@ -2486,46 +3350,30 @@ pub(crate) async fn owner_cmd(
             let local_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let is_local = local_dev == Some(target_dev) && public_key.is_none();
 
-            if auth.challenge {
-                let pk_hex = public_key.as_deref().ok_or_else(|| {
-                    err(
-                        ExitKind::Usage,
-                        "--challenge with add-device requires --public-key <64-hex>",
-                    )
-                })?;
-                let pub_bytes = decode_hex_32(pk_hex, "--public-key")?;
-                let obj = Object::CredAdd {
-                    cred: Credential {
-                        kind: CredKind::Device,
-                        key: PublicKey::ed25519(pub_bytes),
-                        label: label.clone(),
-                        held_on: Some(target_dev),
-                    },
-                };
-                return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
+            // Another device's key: refused below unless the phrase signs
+            // (a passkey challenge would be signed by something else).
+            if auth.challenge && public_key.is_none() {
+                bail_usage!("add-device on this device signs with owner proof here; it prints no passkey challenge");
             }
 
-            let pub_bytes = match public_key {
-                Some(ref pk_hex) => decode_hex_32(pk_hex, "--public-key")?,
+            let ((signed, counter_upd), pub_bytes, key_file) = match public_key {
+                Some(ref pk_hex) => {
+                    let (signed, pub_bytes) =
+                        add_remote_owner_device_key(&mut ps, &label, target_dev, pk_hex, &auth, |ps, obj| {
+                            sign_with_owner_auth(&config_dir, ps, obj, &auth, false, false, &verifier)
+                        })?;
+                    (signed, pub_bytes, Ok(()))
+                }
                 None => {
                     if !is_local {
                         bail_usage!("--public-key <64-hex> is required when adding another device's owner key");
                     }
-                    let (_kp, pk) = generate_and_store_owner_device_key(&config_dir)?;
-                    pk
+                    let added = add_local_owner_device_key(&config_dir, &mut ps, &label, target_dev, |ps, obj| {
+                        sign_with_owner_auth(&config_dir, ps, obj, &auth, true, true, &verifier)
+                    })?;
+                    (added.signed, added.public, added.key_file)
                 }
             };
-
-            let obj = Object::CredAdd {
-                cred: Credential {
-                    kind: CredKind::Device,
-                    key: PublicKey::ed25519(pub_bytes),
-                    label: label.clone(),
-                    held_on: Some(target_dev),
-                },
-            };
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, true, &verifier)?;
-            ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             if is_local {
                 ps.update_local_settings(|ls| {
@@ -2535,6 +3383,9 @@ pub(crate) async fn owner_cmd(
                 })?;
             }
             let _ = crate::ctl::try_access_sync().await;
+            // The credential is recorded and its bookkeeping done; now report a
+            // key file that could not be written.
+            key_file?;
             let key_hex = hex::encode(pub_bytes);
             if json_output {
                 ui::json_out(&json!({
@@ -2559,22 +3410,75 @@ pub(crate) async fn owner_cmd(
         OwnerAction::Remove { key, auth } => {
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
-            let target_pk = decode_cred_public_key_hex(&key)?;
-            let obj = Object::CredRm { key: target_pk.clone() };
+            let creds = collect_credentials(
+                ps.store(),
+                crate::overlay::overlay_pubkey_bytes().ok().as_ref(),
+                ps.local_state(),
+                now_utc_secs(),
+            );
+            // A key prefix only with a person at the prompt (as `enrol`).
+            let target_pk = resolve_cred(&key, &creds, !yes && interactive_allowed())?;
+            let target_label = creds.iter().find(|c| c.key == target_pk).map(|c| c.label.clone());
+            // The keys it added that this device holds keep counting unless
+            // the person drops one here: shown, and in a terminal asked per
+            // key (keep is the default), before anything is signed.
+            let added = keys_added_by(ps.store(), &target_pk);
+            let names = added_key_names(&added, crate::access_target::label);
+            let ask = !yes && !json_output && interactive_allowed();
+            if !added.is_empty() && !json_output {
+                ui::say(if ask {
+                    "  Keys it added keep counting unless you drop them here:"
+                } else {
+                    "  Keys it added, which stop counting with it (it keeps them only when you answer at a terminal):"
+                });
+                for (k, n) in added.iter().zip(&names) {
+                    ui::say(&format!("    {}", added_key_line(k, n, crate::access_target::label)));
+                }
+                if stale_view(ps.local_state().last_heard, now_utc_secs()) {
+                    ui::say("  This device has not heard from your other devices for over a day, so keys it added that have not reached this device are not kept.");
+                }
+            }
+            let mut asked = names.iter();
+            let (kept, dropped) = choose_keep(&added, |_| {
+                let n = asked.next().cloned().unwrap_or_default();
+                keep_answer(ask, || confirm_yes_no(&format!("  Keep '{n}'? [Y/n]: "), true))
+            })?;
+            let keep: BTreeSet<PublicKey> = kept.iter().map(|k| k.key.clone()).collect();
+            let obj = Object::CredRm { key: target_pk.clone(), keep: keep.iter().cloned().collect() };
             if auth.challenge {
                 return print_or_json_challenge(&obj, Some(&ps), &auth, &verifier, json_output, None, None);
             }
 
+            let lapsing = cuts_lapsing_with(ps.store(), &target_pk, &keep);
+            let shown_name =
+                target_label.as_deref().map(crate::access_target::shown).unwrap_or_else(|| "this credential".to_string());
+            if !json_output {
+                if !lapsing.devices.is_empty() {
+                    let names: Vec<String> = lapsing.devices.iter().map(crate::access_target::label).collect();
+                    ui::say(&format!(
+                        "  Removing it also lifts the freezes and device removals that it, or keys that count only through it, made on: {}",
+                        names.join(", ")
+                    ));
+                }
+                if !lapsing.keys.is_empty() {
+                    let names: Vec<String> = lapsing
+                        .keys
+                        .iter()
+                        .map(|k| cred_label(ps.store(), k).unwrap_or_else(|| "a key this device does not know".to_string()))
+                        .collect();
+                    ui::say(&format!("  The keys it removed count again: {}.", and_list(&names)));
+                }
+            }
             if !yes {
                 if !interactive_allowed() {
                     bail_usage!("removing an owner credential in non-interactive mode requires --yes");
                 }
-                if !confirm_yes_no(&format!("  Remove owner credential {}? [y/N]: ", cred_id(&target_pk)), false)? {
+                if !confirm_yes_no(&format!("  Remove owner credential '{shown_name}'? [y/N]: "), false)? {
                     bail!("cancelled");
                 }
             }
 
-            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, obj, &auth, false, &verifier)?;
+            let (signed, counter_upd) = sign_with_owner_auth(&config_dir, &ps, obj, &auth, false, false, &verifier)?;
             let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
             let now = now_utc_secs();
             check_cred_removal_allowed(
@@ -2594,13 +3498,20 @@ pub(crate) async fn owner_cmd(
                     "action": "remove",
                     "object_hash": hash_id(&signed.hash()),
                     "removed_key": cred_id(&target_pk),
+                    "hint": removed_key_hint(&added, &names, &kept, crate::access_target::label),
+                    "kept": kept.iter().map(|k| cred_id(&k.key)).collect::<Vec<_>>(),
+                    "dropped": dropped.iter().map(|k| cred_id(&k.key)).collect::<Vec<_>>(),
+                    "cuts_lifted": lapsing.devices.iter().map(device_id).collect::<Vec<_>>(),
+                    "removals_lifted": lapsing.keys.iter().map(cred_id).collect::<Vec<_>>(),
                 }));
             } else {
                 ui::say(&format!(
-                    "{} Removed owner credential {}",
+                    "{} Removed owner credential '{shown_name}'",
                     ui::paint(ui::Tone::Ok, "ok"),
-                    cred_id(&target_pk)
                 ));
+                if let Some(hint) = removed_key_hint(&added, &names, &kept, crate::access_target::label) {
+                    ui::say(&format!("  {hint}"));
+                }
             }
             Ok(())
         }
@@ -3086,8 +3997,10 @@ pub(crate) async fn owner_cmd(
 
                 let (signed, counter_update) = match sign_with_owner_auth(
                     &config_dir,
+                    &ps,
                     sign_obj,
                     &auth,
+                    true,
                     true,
                     &verifier,
                 ) {
@@ -3684,13 +4597,6 @@ pub(crate) async fn pending_cmd(
             }
             Ok(())
         }
-        PendingAction::Add { action } => {
-            let obj = build_pending_object(&action)?;
-            if let Object::Grant(Grant { from: Grantee::Device(subject), .. }) = &obj {
-                refuse_grant_to_outsider(&config_dir, subject)?;
-            }
-            queue_pending(&config_dir, &obj, json_output)
-        }
         PendingAction::Confirm { auth, review } => {
             let entries = load_pending_entries(&config_dir)?;
             if entries.is_empty() {
@@ -3772,14 +4678,19 @@ pub(crate) async fn pending_cmd(
                 }
             }
 
-            let (signed, counter_upd) =
-                sign_with_owner_auth(
-                    &config_dir,
-                    plan.batch_object.clone(),
-                    &auth,
-                    pending_confirm_allows_rank1(&plan.items, interactive, yes),
-                    &verifier,
-                )?;
+            let creds_now =
+                collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+            let touchid_ok =
+                pending_confirm_allows_touchid(&plan.items, &creds_now, interactive, yes);
+            let (signed, counter_upd) = sign_with_owner_auth(
+                &config_dir,
+                &ps,
+                plan.batch_object.clone(),
+                &auth,
+                pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid_ok,
+                touchid_ok,
+                &verifier,
+            )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
             persist_counter_update(&config_dir, counter_upd)?;
             save_pending_entries(&config_dir, &[])?;
@@ -3790,6 +4701,12 @@ pub(crate) async fn pending_cmd(
                     "ok": true,
                     "batch_hash": bhash,
                     "items_confirmed": plan.items.len(),
+                    // Each item's name: what `revoke` and `unfreeze` name it by.
+                    "items": plan.items.iter().map(|it| json!({
+                        "kind": it.object.kind().name(),
+                        "summary": describe_object(&it.object),
+                        "name": hash_id(&Signed::item_name(&it.object, &signed.signer)),
+                    })).collect::<Vec<_>>(),
                     "needs_review": plan.needs_review,
                     "signer_alg": match signed.signer.alg {
                         Alg::Ed25519 => "ed25519",
@@ -3829,6 +4746,70 @@ pub(crate) async fn pending_cmd(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `owner remove` takes a credential by its label, a unique prefix of its
+    /// key, or its full key; an ambiguous label or prefix is refused with the
+    /// candidates listed by label.
+    #[test]
+    fn owner_remove_names_a_credential_by_label_or_prefix() {
+        let cred = |label: &str, b: u8| {
+            let key = PublicKey::ed25519([b; 32]);
+            CredentialSummary {
+                kind: CredKind::Device,
+                rank: CredKind::Device.rank(),
+                label: label.into(),
+                key_hex: hex::encode(&key.key),
+                key,
+                alg: "ed25519",
+                held_on: None,
+                live: true,
+                removed: false,
+                state: "live",
+            }
+        };
+        let mut c2 = cred("laptop", 0xab);
+        c2.key = PublicKey::ed25519({ let mut k = [0xab; 32]; k[31] = 0; k });
+        c2.key_hex = hex::encode(&c2.key.key);
+        c2.label = "spare".into();
+        let creds = vec![cred("laptop", 0xab), cred("phone", 0xcd), c2.clone(), cred("twin", 0x11), cred("twin", 0x22)];
+        let at_prompt = true;
+        assert_eq!(resolve_cred("phone", &creds, at_prompt).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        assert_eq!(resolve_cred("cdcdcdcd", &creds, at_prompt).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        assert_eq!(resolve_cred(&hex::encode([0xcd; 32]), &creds, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // Without a person at the prompt (`--yes`, a script) a bare prefix
+        // is refused, as for `enrol`; a label and the full key still work.
+        let e = resolve_cred("cdcdcdcd", &creds, false).unwrap_err().to_string();
+        assert!(e.contains("part of a key"), "{e}");
+        assert_eq!(resolve_cred("phone", &creds, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // Ambiguous: listed by label; two that share a label are told apart
+        // by the shortest key prefix that does it, and the line says why.
+        let e = resolve_cred("twin", &creds, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("matches 2") && e.contains("twin (key 11111111)") && e.contains("twin (key 22222222)"), "{e}");
+        assert!(e.contains("two share a name"), "{e}");
+        let e = resolve_cred("abababab", &creds, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("laptop, spare;") && !e.contains("abababababab"), "distinct labels, no key fragments: {e}");
+        assert!(resolve_cred("nobody", &creds, at_prompt).is_err());
+        // A removed credential's label does not count.
+        let mut gone = cred("phone", 0x33);
+        gone.removed = true;
+        gone.live = false;
+        let with_gone = [creds.clone(), vec![gone]].concat();
+        assert_eq!(resolve_cred("phone", &with_gone, false).unwrap(), PublicKey::ed25519([0xcd; 32]));
+        // A hex-looking label that is also another credential's key prefix
+        // is refused as ambiguous, not taken silently.
+        let hexy = [creds.clone(), vec![cred("cdcdcdcd", 0x44)]].concat();
+        let e = resolve_cred("cdcdcdcd", &hexy, at_prompt).unwrap_err().to_string();
+        assert!(e.contains("matches 2"), "{e}");
+        // The hint names it by its label when no other credential has it,
+        // else by its full key, and either resolves as printed.
+        assert_eq!(cred_word(&creds, &creds[1].key_hex, "phone"), "phone");
+        assert_eq!(cred_word(&creds, &creds[3].key_hex, "twin"), "1".repeat(64));
+        assert_eq!(cred_word(&creds, &hex::encode([0x55; 32]), "fresh"), "fresh", "a new key's unique label");
+        for (k, l) in [(&creds[1].key_hex, "phone"), (&creds[3].key_hex, "twin")] {
+            let printed = cred_word(&creds, k, l);
+            assert_eq!(hex::encode(&resolve_cred(&printed, &creds, false).unwrap().key), *k, "{printed}");
+        }
+    }
     use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
     use sha2::{Digest, Sha256};
 
@@ -3913,7 +4894,7 @@ mod tests {
     }
 
     #[test]
-    fn phrase_until_passkey_and_rank_enforcement() {
+    fn phrase_is_never_removed_and_ranks_are_enforced() {
         let dir = TempDir::new("rank");
         let phrase = RecoveryPhrase::generate().unwrap();
         let phrase_pk = phrase.signing_key().public_key();
@@ -3953,10 +4934,6 @@ mod tests {
         ))
         .unwrap();
 
-        // Denied: cannot remove phrase while no passkey exists.
-        let creds = collect_credentials(ps.store(), Some(&dev_key), ps.local_state(), 100);
-        assert!(!phrase_removal_allowed(&creds));
-
         // Denied: rank-1 owner device cannot add a rank-2 passkey.
         let add_pk_by_r1 = Signed::sign(
             Object::CredAdd {
@@ -3972,7 +4949,7 @@ mod tests {
         );
         assert!(ps.insert_signed(&add_pk_by_r1).is_err());
 
-        // Allowed: rank-2 phrase adds passkey.
+        // Allowed: the phrase (rank 3) adds a passkey.
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::CredAdd {
@@ -3986,40 +4963,37 @@ mod tests {
         ))
         .unwrap();
 
-        // Denied: phrase cannot remove itself.
-        let err_self = check_cred_removal_allowed(
-            ps.store(),
-            Some(&dev_key),
-            ps.local_state(),
-            &phrase_pk,
-            &phrase_pk,
-            100,
-        )
-        .unwrap_err();
-        assert!(err_self.to_string().contains("cannot remove itself"));
-
-        // Denied: rank-1 cannot remove phrase either.
-        let err_r1 = check_cred_removal_allowed(
-            ps.store(),
-            Some(&dev_key),
-            ps.local_state(),
-            &phrase_pk,
-            &owner_pk,
-            100,
-        )
-        .unwrap_err();
-        assert!(err_r1.to_string().contains("rank 1"));
-
-        // Allowed: passkey (another rank-2 key) removes phrase once passkey exists.
-        check_cred_removal_allowed(
-            ps.store(),
-            Some(&dev_key),
-            ps.local_state(),
-            &phrase_pk,
-            &passkey_pk,
-            100,
-        )
+        let removal = |target: &PublicKey, signer: &PublicKey| {
+            check_cred_removal_allowed(ps.store(), Some(&dev_key), ps.local_state(), target, signer, 100)
+        };
+        // Denied: nothing removes the phrase, not even the phrase or a passkey.
+        for signer in [&phrase_pk, &passkey_pk, &owner_pk] {
+            let e = removal(&phrase_pk, signer).unwrap_err();
+            assert!(e.to_string().contains("never removed"), "{e}");
+        }
+        // Denied: a passkey (rank 2) does not remove a passkey; the phrase does.
+        let (_pk2_kp, passkey2_comp) = gen_p256();
+        let passkey2_pk = PublicKey { alg: Alg::P256, key: passkey2_comp.to_vec() };
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Passkey, key: passkey2_pk.clone(), label: "phone".into(), held_on: None },
+            },
+        ))
         .unwrap();
+        let removal = |target: &PublicKey, signer: &PublicKey| {
+            check_cred_removal_allowed(ps.store(), Some(&dev_key), ps.local_state(), target, signer, 100)
+        };
+        let e = removal(&passkey2_pk, &passkey_pk).unwrap_err();
+        assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
+        removal(&passkey2_pk, &phrase_pk).unwrap();
+        // A rank-1 key removes nothing; a passkey removes an owner-device key.
+        let e = removal(&passkey_pk, &owner_pk).unwrap_err();
+        assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
+        removal(&owner_pk, &passkey_pk).unwrap();
+        // Denied: a credential cannot remove itself.
+        let e = removal(&passkey_pk, &passkey_pk).unwrap_err();
+        assert!(e.to_string().contains("cannot remove itself"), "{e}");
     }
 
     #[test]
@@ -4576,17 +5550,23 @@ mod tests {
     }
 
     #[test]
-    fn pending_confirm_without_prompt_needs_rank2_for_enrolments() {
+    fn pending_confirm_without_prompt_never_signs_with_the_owner_device_key() {
+        // Every batch kind: the on-disk rank-1 key signs only with a person at
+        // the prompt. Unattended, only a passkey assertion or the phrase on
+        // stdin can confirm.
         let (_kp, me) = gen_ed();
-        let enrol = vec![BatchItem { queued_by: me, object: Object::Enrol { device: [1; 32], until: None } }];
-        let tag = vec![BatchItem {
-            queued_by: me,
-            object: Object::Tag { device: [1; 32], group: "g".into() },
-        }];
-        assert!(pending_confirm_allows_rank1(&enrol, true, false));
-        assert!(!pending_confirm_allows_rank1(&enrol, true, true));
-        assert!(!pending_confirm_allows_rank1(&enrol, false, true));
-        assert!(pending_confirm_allows_rank1(&tag, false, true));
+        let tag = vec![BatchItem { queued_by: me, object: Object::Tag { device: [1; 32], group: "g".into() } }];
+        assert!(pending_confirm_allows_rank1(&tag, true, false));
+        assert!(!pending_confirm_allows_rank1(&tag, true, true));
+        assert!(!pending_confirm_allows_rank1(&tag, false, false));
+        assert!(!pending_confirm_allows_rank1(&tag, false, true));
+        // a removal that re-signs a kept freeze needs rank 2, even at the prompt
+        let keep = vec![
+            BatchItem { queued_by: me, object: Object::Remove { device: [1; 32] } },
+            BatchItem { queued_by: me, object: Object::Freeze { device: [2; 32] } },
+        ];
+        assert!(!pending_confirm_allows_rank1(&keep, true, false));
+        assert!(pending_confirm_allows_rank1(&keep[..1], true, false));
     }
 
     #[test]
@@ -4800,5 +5780,975 @@ mod tests {
         // Bundle ids name the exact bytes.
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[0; 12], b"b"));
         assert_ne!(bundle_id(&[0; 12], b"a"), bundle_id(&[1; 12], b"a"));
+    }
+
+    /// A phrase-genesis store with this device enrolled, as `tunlion setup`
+    /// leaves it without an owner-device key.
+    fn phrase_store(dir: &TempDir) -> (PersistentAccessStore, RecoveryPhrase, DeviceKey) {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_dev_kp, dev_key) = gen_ed();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "paper".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev_key, until: None })).unwrap();
+        (ps, phrase, dev_key)
+    }
+
+    fn live_device_keys(ps: &PersistentAccessStore, dev: &DeviceKey) -> Vec<PublicKey> {
+        collect_credentials(ps.store(), Some(dev), ps.local_state(), now_utc_secs())
+            .into_iter()
+            .filter(|c| c.live && c.kind == CredKind::Device)
+            .map(|c| c.key)
+            .collect()
+    }
+
+    /// add-device with the phrase as the signer; the recorded key's public half.
+    fn add_with_phrase(dir: &TempDir, ps: &mut PersistentAccessStore, phrase: &RecoveryPhrase, dev: DeviceKey) -> [u8; 32] {
+        let added =
+            add_local_owner_device_key(&dir.0, ps, "laptop", dev, |_ps, obj| Ok((sign_phrase(phrase, obj), None))).unwrap();
+        added.key_file.unwrap();
+        added.public
+    }
+
+    /// `owner remove` offers the keys the removed key added, and lists the
+    /// freezes and device removals that lift with the keys it does not keep:
+    /// a kept key's, and a key another adder also added, are not listed.
+    #[test]
+    fn removing_a_key_offers_what_it_added_and_lists_what_lifts() {
+        let dir = TempDir::new("remove-hint");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, _) = read_owner_device_key(&dir.0).expect("key file");
+        let none = BTreeSet::new();
+        assert!(keys_added_by(ps.store(), &PublicKey::ed25519(first)).is_empty());
+        let (_z_kp, z_pub) = gen_ed();
+        let (_d2, dev2) = gen_ed();
+        let z = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(z, PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        let added = keys_added_by(ps.store(), &PublicKey::ed25519(first));
+        assert_eq!(added, vec![AddedKey { key: PublicKey::ed25519(z_pub), label: "z".into(), held_on: Some(dev2) }]);
+        // freezes by the key, or by a key that counts only through it, lift with it
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first), &none), Lapsing::default());
+        let (_d3, frozen_dev) = gen_ed();
+        let z_kp = _z_kp;
+        ps.insert_signed(&Signed::sign(Object::Freeze { device: frozen_dev }, PublicKey::ed25519(z_pub), |m| {
+            z_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first), &none).devices, vec![frozen_dev]);
+        // a grandchild's device removal lapses too
+        let (y_kp, y_pub) = gen_ed();
+        let (_d4, removed_dev) = gen_ed();
+        let y = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(y_pub), label: "y".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(y, PublicKey::ed25519(z_pub), |m| z_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Remove { device: removed_dev }, PublicKey::ed25519(y_pub), |m| {
+            y_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        let mut want = vec![frozen_dev, removed_dev];
+        want.sort();
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first), &none).devices, want);
+        // a key that a second adder (the phrase) also added counts through it,
+        // so its freeze is not listed
+        let (w_kp, w_pub) = gen_ed();
+        let (_d5, w_frozen) = gen_ed();
+        let w = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(w_pub), label: "w".into(), held_on: Some(dev2) },
+        };
+        ps.insert_signed(&Signed::sign(w.clone(), PublicKey::ed25519(first), |m| first_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, w)).unwrap();
+        ps.insert_signed(&Signed::sign(Object::Freeze { device: w_frozen }, PublicKey::ed25519(w_pub), |m| {
+            w_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        assert!(!cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first), &none).devices.contains(&w_frozen));
+        // keeping z keeps what z and the keys it added did
+        let keep_z = BTreeSet::from([PublicKey::ed25519(z_pub)]);
+        assert_eq!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first), &keep_z), Lapsing::default());
+        // every key it added is offered, each once
+        let offered: Vec<PublicKey> = keys_added_by(ps.store(), &PublicKey::ed25519(first)).into_iter().map(|k| k.key).collect();
+        let mut want: Vec<PublicKey> = vec![PublicKey::ed25519(z_pub), PublicKey::ed25519(w_pub)];
+        want.sort();
+        assert_eq!(offered, want);
+        // owner list: a key dropped with its removed adder says so
+        let rm = Object::CredRm { key: PublicKey::ed25519(first), keep: vec![PublicKey::ed25519(w_pub)] };
+        ps.insert_signed(&sign_phrase(&phrase, rm)).unwrap();
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        let state = |k: [u8; 32]| creds.iter().find(|c| c.key == PublicKey::ed25519(k)).map(|c| c.state);
+        assert_eq!(state(z_pub), Some(STATE_REMOVED_WITH_ADDER));
+        assert_eq!(state(first), Some("removed"));
+    }
+
+    fn file_key(dir: &TempDir) -> [u8; 32] {
+        read_owner_device_key(&dir.0).expect("key file").1
+    }
+
+    #[test]
+    fn add_device_never_offers_the_key_being_added() {
+        let dir = TempDir::new("adddev-offer");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let added = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |ps, obj| {
+            // What the prompt would offer while the credential is being signed.
+            assert!(!owner_device_key_path(&dir.0).exists(), "key file written before the credential exists");
+            assert!(offered_owner_device_key(&dir.0, ps, Some(&dev)).is_none());
+            Ok((sign_phrase(&phrase, obj), None))
+        })
+        .unwrap();
+        added.key_file.unwrap();
+        assert_eq!(added.signed.0.signer, phrase.signing_key().public_key());
+        assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(added.public)]);
+        let offered = offered_owner_device_key(&dir.0, &ps, Some(&dev)).expect("live key offered");
+        assert_eq!(offered.public_key().as_ref(), &added.public[..]);
+        // Held on another device, the same file is not offered here.
+        let (_kp, other) = gen_ed();
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&other)).is_none());
+    }
+
+    #[test]
+    fn failed_add_device_writes_no_key_file_and_an_orphan_is_never_offered() {
+        let dir = TempDir::new("adddev-fail");
+        let (mut ps, _phrase, dev) = phrase_store(&dir);
+        let (stranger, _) = gen_ed();
+        let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
+            let pk = PublicKey::ed25519(stranger.public_key().as_ref().try_into().unwrap());
+            Ok((Signed::sign(obj, pk, |m| stranger.sign(m).as_ref().to_vec()), None))
+        });
+        assert!(res.is_err(), "the store must refuse an unknown signer");
+        assert!(!owner_device_key_path(&dir.0).exists(), "a failed add left a key file behind");
+        assert!(live_device_keys(&ps, &dev).is_empty());
+
+        // An orphan file (from an older run) is never offered.
+        let (pkcs8, _orphan_pub) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none());
+    }
+
+    /// add-device signed by another device's owner-device key (rank 1): the
+    /// new key declares itself too, so it counts.
+    #[test]
+    fn add_device_by_an_owner_device_key_records_the_keys_own_declaration() {
+        let dir = TempDir::new("adddev-rank1");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, first_pub) = read_owner_device_key(&dir.0).expect("key file");
+        let dir2 = TempDir::new("adddev-rank1-other");
+        let (_kp, dev2) = gen_ed();
+        let added = add_local_owner_device_key(&dir2.0, &mut ps, "desk", dev2, |_ps, obj| {
+            Ok((Signed::sign(obj, PublicKey::ed25519(first_pub), |m| first_kp.sign(m).as_ref().to_vec()), None))
+        })
+        .unwrap();
+        added.key_file.unwrap();
+        assert_eq!(added.signed.0.signer, PublicKey::ed25519(first_pub));
+        let creds = collect_credentials(ps.store(), Some(&dev2), ps.local_state(), now_utc_secs());
+        let new = creds.iter().find(|c| c.key == PublicKey::ed25519(added.public)).expect("recorded");
+        assert!(new.live, "the new key counts once it has declared itself");
+        assert_eq!(new.held_on, Some(device_id(&dev2)));
+    }
+
+    /// A key another owner-device key added before keys declared themselves
+    /// at enrolment waits for its own declaration; the device holding it
+    /// records one, agreeing with its adder, and the key counts again. A key
+    /// held elsewhere is not declared from here.
+    #[test]
+    fn a_key_waiting_for_its_own_declaration_gets_it_from_its_device() {
+        let dir = TempDir::new("own-decl-upgrade");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (first_kp, first_pub) = read_owner_device_key(&dir.0).expect("key file");
+        let (_kp, dev2) = gen_ed();
+        let (new_kp, new_pub) = gen_ed();
+        let cred = Credential {
+            kind: CredKind::Device,
+            key: PublicKey::ed25519(new_pub),
+            label: "desk".into(),
+            held_on: Some(dev2),
+        };
+        // as recorded before: the adder's declaration only
+        ps.insert_signed(&Signed::sign(Object::CredAdd { cred: cred.clone() }, PublicKey::ed25519(first_pub), |m| {
+            first_kp.sign(m).as_ref().to_vec()
+        }))
+        .unwrap();
+        let state = |ps: &PersistentAccessStore| {
+            let creds = collect_credentials(ps.store(), Some(&dev2), ps.local_state(), now_utc_secs());
+            let c = creds.into_iter().find(|c| c.key == PublicKey::ed25519(new_pub)).expect("listed");
+            (c.live, c.state)
+        };
+        assert_eq!(state(&ps), (false, "waiting for its own declaration"));
+        assert!(own_declaration_due(ps.store(), ps.local_state(), &dev, &new_pub, now_utc_secs()).is_none());
+        let obj = own_declaration_due(ps.store(), ps.local_state(), &dev2, &new_pub, now_utc_secs()).expect("due");
+        assert_eq!(obj, Object::CredAdd { cred });
+        ps.insert_signed(&self_declaration(obj, &new_kp)).unwrap();
+        assert_eq!(state(&ps), (true, "live"));
+        assert!(own_declaration_due(ps.store(), ps.local_state(), &dev2, &new_pub, now_utc_secs()).is_none());
+    }
+
+    /// add-device `--public-key` end to end, through the command's branch
+    /// with a real store and a live owner-device key file here: an
+    /// owner-device signer, a passkey assertion and a challenge are refused
+    /// before anything is signed, with the phrase message; a signature by
+    /// another key is refused before it is recorded; the phrase is accepted,
+    /// and the key it adds counts without declaring itself.
+    #[test]
+    fn add_device_of_a_remote_key_needs_the_phrase_end_to_end() {
+        let dir = TempDir::new("adddev-remote");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (_remote_kp, remote_pub) = gen_ed();
+        let (_kp2, dev2) = gen_ed();
+        let pk_hex = hex::encode(remote_pub);
+        let remote = PublicKey::ed25519(remote_pub);
+        let verifier = OwnerVerifier::tunlion();
+        let before = ps.store().len();
+        let refusals = [
+            OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() },
+            OwnerAuthArgs { assertion_file: Some(dir.0.join("assertion.json")), ..OwnerAuthArgs::default() },
+            OwnerAuthArgs { challenge: true, ..OwnerAuthArgs::default() },
+        ];
+        for auth in refusals {
+            let mut signed_anything = false;
+            let e = add_remote_owner_device_key(&mut ps, "desk", dev2, &pk_hex, &auth, |ps, obj| {
+                signed_anything = true;
+                sign_with_owner_auth_for(&dir.0, ps, Some(&dev), obj, &auth, false, false, &verifier)
+            })
+            .unwrap_err();
+            assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
+            assert!(!signed_anything, "signed before refusing");
+            assert_eq!(ps.store().len(), before, "recorded a refused addition");
+        }
+        // signed by another key (as a passkey would): refused, not recorded
+        let (other_kp, other_pub) = gen_ed();
+        let e = add_remote_owner_device_key(&mut ps, "desk", dev2, &pk_hex, &OwnerAuthArgs::default(), |_ps, obj| {
+            Ok((Signed::sign(obj, PublicKey::ed25519(other_pub), |m| other_kp.sign(m).as_ref().to_vec()), None))
+        })
+        .unwrap_err();
+        assert!(e.to_string().contains("not signed with the recovery phrase"), "{e}");
+        assert_eq!(ps.store().len(), before);
+        // the phrase: recorded, and the key counts on the device it names
+        let auth = OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() };
+        let (signed, public) =
+            add_remote_owner_device_key(&mut ps, "desk", dev2, &pk_hex, &auth, |_ps, obj| Ok((sign_phrase(&phrase, obj), None)))
+                .unwrap();
+        assert_eq!(public, remote_pub);
+        assert_eq!(signed.0.signer, phrase.signing_key().public_key());
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        let c = creds.iter().find(|c| c.key == remote).expect("recorded");
+        assert!(c.live, "{}", c.state);
+        assert_eq!(c.held_on, Some(device_id(&dev2)));
+    }
+
+    #[test]
+    fn second_add_device_keeps_the_live_key_file() {
+        let dir = TempDir::new("adddev-twice");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let before = std::fs::read(owner_device_key_path(&dir.0)).unwrap();
+        let mut signed_again = false;
+        let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
+            signed_again = true;
+            Ok((sign_phrase(&phrase, obj), None))
+        });
+        assert!(res.is_err(), "a second add must refuse while the first key is live");
+        assert!(!signed_again, "asked for a signature before refusing");
+        assert_eq!(std::fs::read(owner_device_key_path(&dir.0)).unwrap(), before, "live key file overwritten");
+        assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(first)]);
+    }
+
+    #[test]
+    fn a_frozen_holders_key_is_neither_offered_nor_overwritten() {
+        let dir = TempDir::new("adddev-frozen");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: dev })).unwrap();
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none(), "a frozen holder's key was offered");
+        // The credential may count again after an unfreeze: its file stays.
+        let before = std::fs::read(owner_device_key_path(&dir.0)).unwrap();
+        let res = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| {
+            Ok((sign_phrase(&phrase, obj), None))
+        });
+        let msg = format!("{:#}", res.err().expect("add-device overwrote a frozen key's file"));
+        assert!(msg.contains("move") && msg.contains("aside") && !msg.contains("owner remove"), "{msg}");
+        assert_eq!(std::fs::read(owner_device_key_path(&dir.0)).unwrap(), before);
+        assert_eq!(file_key(&dir), first);
+    }
+
+    #[test]
+    fn a_removed_key_is_not_offered_and_its_file_may_be_replaced() {
+        let dir = TempDir::new("adddev-removed");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        ps.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: PublicKey::ed25519(first), keep: vec![] })).unwrap();
+        assert!(offered_owner_device_key(&dir.0, &ps, Some(&dev)).is_none(), "a removed key was offered");
+        let second = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        assert_eq!(file_key(&dir), second);
+        assert_eq!(live_device_keys(&ps, &dev), vec![PublicKey::ed25519(second)]);
+    }
+
+    /// KEYDECL: a key enrolled by another key (not the phrase) counts only
+    /// once it declared itself; add-device has the new key sign its own
+    /// declaration, so it counts.
+    #[test]
+    fn a_key_added_by_another_key_counts_only_once_it_declared_itself() {
+        let dir = TempDir::new("adddev-selfdecl");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (adder_kp, adder_pub) = gen_ed();
+        let adder = PublicKey::ed25519(adder_pub);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: adder.clone(), label: "adder".into(), held_on: Some(dev) },
+            },
+        ))
+        .unwrap();
+        let by_adder = |obj: Object| Signed::sign(obj, adder.clone(), |m| adder_kp.sign(m).as_ref().to_vec());
+        // Control: declared only by the adder, the key does not count.
+        let (_lone_kp, lone_pub) = gen_ed();
+        let lone = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(lone_pub), label: "lone".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&by_adder(lone)).unwrap();
+        assert!(!live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(lone_pub)), "a key that never declared itself counts");
+        // add-device signs the new key's own declaration too.
+        let added = add_local_owner_device_key(&dir.0, &mut ps, "laptop", dev, |_ps, obj| Ok((by_adder(obj), None))).unwrap();
+        added.key_file.unwrap();
+        assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(added.public)), "the self-declared key does not count");
+        let own = ps
+            .store()
+            .iter()
+            .filter(|(_, s)| matches!(&s.object, Object::CredAdd { cred } if cred.key == PublicKey::ed25519(added.public)))
+            .filter(|(_, s)| s.signer == PublicKey::ed25519(added.public))
+            .count();
+        assert_eq!(own, 1, "add-device recorded the key's own declaration");
+    }
+
+    /// A key added from elsewhere (add-passkey HEX, add-device
+    /// --public-key) cannot sign its own declaration, so only the phrase may
+    /// approve it: every other signer is refused before anything is signed,
+    /// and a signature by anything but the phrase is not recorded.
+    #[test]
+    fn a_key_that_cannot_declare_itself_needs_the_phrase() {
+        let hex = "ab".repeat(32);
+        let mut a = OwnerAuthArgs::default();
+        assert!(foreign_add_needs_phrase(&a, &hex).is_ok(), "the phrase prompt");
+        a.phrase_file = Some("-".into());
+        assert!(foreign_add_needs_phrase(&a, &hex).is_ok(), "the piped phrase");
+        for (owner_device, assertion, challenge) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let a = OwnerAuthArgs {
+                owner_device,
+                assertion_file: assertion.then(|| PathBuf::from("a.json")),
+                challenge,
+                ..OwnerAuthArgs::default()
+            };
+            let e = foreign_add_needs_phrase(&a, &hex).unwrap_err();
+            assert!(e.to_string().contains("counts only if the recovery phrase approves its addition"), "{e}");
+        }
+        let dir = TempDir::new("foreign-add");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (other_kp, other_pub) = gen_ed();
+        let obj = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519([5; 32]), label: "x".into(), held_on: Some(dev) },
+        };
+        assert!(require_phrase_signed(ps.store(), &sign_phrase(&phrase, obj.clone())).is_ok());
+        let by_other = Signed::sign(obj, PublicKey::ed25519(other_pub), |m| other_kp.sign(m).as_ref().to_vec());
+        assert!(require_phrase_signed(ps.store(), &by_other).is_err());
+        let _ = &mut ps;
+    }
+
+    /// Upgrade, end to end: a key an owner-device key added before keys
+    /// declared themselves counts once the device holding it records its own
+    /// declaration from its key file (at store open and at `up`), and that
+    /// survives reopening the store; nothing is written for a key the phrase
+    /// declared.
+    /// `up`'s wrapper: an initialized store and a waiting key file here make
+    /// it write the key's own declaration once; with no key file, or before
+    /// setup finished, it writes nothing.
+    #[test]
+    fn up_wrapper_declares_once_and_only_when_set_up() {
+        let dir = TempDir::new("up-wrapper");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        assert!(!declare_own_key_as(&dir.0, &dev), "no key file: nothing to declare");
+        let (adder_kp, adder_pub) = gen_ed();
+        let adder = PublicKey::ed25519(adder_pub);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: adder.clone(), label: "adder".into(), held_on: Some(dev) },
+            },
+        ))
+        .unwrap();
+        let (pkcs8, pub_bytes) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        let old = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(pub_bytes), label: "old".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&Signed::sign(old, adder, |m| adder_kp.sign(m).as_ref().to_vec())).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        assert!(!declare_own_key_as(&dir.0, &dev), "before setup finished nothing is written");
+        ps.mark_setup_complete_and_activate(&dev).unwrap();
+        drop(ps);
+        assert!(declare_own_key_as(&dir.0, &dev));
+        assert!(!declare_own_key_as(&dir.0, &dev), "declared twice");
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)));
+    }
+
+    /// After `owner remove`, one line: the keys it kept and how to cut them,
+    /// or that the keys it added stop counting; nothing for a key that added
+    /// none. The person's answers decide what is kept, in the order shown.
+    #[test]
+    fn removing_a_key_says_what_it_kept() {
+        let name = |_: &DeviceKey| "laptop".to_string();
+        let (_d, dev2) = gen_ed();
+        let z = AddedKey { key: PublicKey::ed25519(gen_ed().1), label: "z".into(), held_on: Some(dev2) };
+        let p = AddedKey { key: PublicKey::ed25519(gen_ed().1), label: "yubikey".into(), held_on: None };
+        assert_eq!(removed_key_hint(&[], &[], &[], name), None);
+        let added = vec![z.clone(), p.clone()];
+        let names = added_key_names(&added, name);
+        assert_eq!(names, ["z", "yubikey"]);
+        assert_eq!(
+            removed_key_hint(&added, &names, &[], name).as_deref(),
+            Some("Nothing it added was kept: the keys it added stop counting, and so do the keys they added, unless another key that still counts added them.")
+        );
+        assert_eq!(
+            removed_key_hint(&added, &names, &added, name).as_deref(),
+            Some("z and yubikey still count. To stop them, freeze laptop, or remove yubikey with your recovery phrase.")
+        );
+        assert_eq!(
+            removed_key_hint(&added, &names, std::slice::from_ref(&z), name).as_deref(),
+            Some("z still counts. To stop it, freeze laptop. The other keys it added stop counting.")
+        );
+        let mut asked = Vec::new();
+        let (kept, dropped) = choose_keep(&added, |k| {
+            asked.push(k.label.clone());
+            Ok(k.label == "z")
+        })
+        .unwrap();
+        assert_eq!(asked, ["z", "yubikey"]);
+        assert_eq!((kept, dropped), (vec![z.clone()], vec![p.clone()]));
+        let (kept, dropped) = choose_keep(&added, |_| Ok(true)).unwrap();
+        assert_eq!((kept, dropped.len()), (added.clone(), 0));
+        // owner decision: at a terminal the answer decides, keep by default;
+        // with --yes, --json or no terminal nothing is kept, and nothing asked
+        assert!(keep_answer(true, || Ok(true)).unwrap());
+        assert!(!keep_answer(true, || Ok(false)).unwrap());
+        let (kept, dropped) = choose_keep(&added, |_| keep_answer(false, || panic!("asked without a terminal"))).unwrap();
+        assert_eq!((kept.len(), dropped), (0, added.clone()));
+        assert_eq!(added_key_line(&z, "z", name), "z on laptop");
+        assert_eq!(added_key_line(&p, "yubikey", name), "yubikey");
+        assert!(stale_view(0, 86_401) && !stale_view(10, 86_410));
+        // two keys of one label are told apart by device, then by the
+        // shortest key prefix; no line or prompt carries a key otherwise
+        let z2 = AddedKey { key: PublicKey::ed25519([0xab; 32]), label: "z".into(), held_on: Some(dev2) };
+        let z3 = AddedKey { key: PublicKey::ed25519([0xac; 32]), label: "z".into(), held_on: Some(dev2) };
+        let dev = |d: &DeviceKey| if *d == dev2 { "laptop".to_string() } else { "server".to_string() };
+        let (_d3, dev3) = gen_ed();
+        let z4 = AddedKey { held_on: Some(dev3), ..z2.clone() };
+        assert_eq!(added_key_names(&[z4, z3.clone()], dev), ["z on server", "z on laptop"]);
+        assert_eq!(added_key_names(&[z2, z3], dev), ["z on laptop (abab)", "z on laptop (acac)"]);
+    }
+
+    /// Removing a passkey with the phrase lapses what it removed: those keys
+    /// count again, and `owner remove` lists them before signing.
+    #[test]
+    fn removing_a_passkey_lists_the_keys_it_removed() {
+        let dir = TempDir::new("remove-lapses-removals");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let first = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (p_kp, p_pub) = gen_ed();
+        let p = Object::CredAdd {
+            cred: Credential { kind: CredKind::Passkey, key: PublicKey::ed25519(p_pub), label: "yubikey".into(), held_on: None },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, p)).unwrap();
+        let none = BTreeSet::new();
+        assert!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(p_pub), &none).keys.is_empty());
+        let rm = Object::CredRm { key: PublicKey::ed25519(first), keep: vec![] };
+        ps.insert_signed(&Signed::sign(rm, PublicKey::ed25519(p_pub), |m| p_kp.sign(m).as_ref().to_vec())).unwrap();
+        let lapsing = cuts_lapsing_with(ps.store(), &PublicKey::ed25519(p_pub), &none);
+        assert_eq!(lapsing.keys, vec![PublicKey::ed25519(first)]);
+        assert_eq!(cred_label(ps.store(), &PublicKey::ed25519(first)).as_deref(), Some("laptop"));
+        // an owner-device key's removals never counted: nothing to list
+        assert!(cuts_lapsing_with(ps.store(), &PublicKey::ed25519(first), &none).keys.is_empty());
+    }
+
+    #[test]
+    fn up_declares_the_key_this_device_holds() {
+        let dir = TempDir::new("declare-own");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (adder_kp, adder_pub) = gen_ed();
+        let adder = PublicKey::ed25519(adder_pub);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: adder.clone(), label: "adder".into(), held_on: Some(dev) },
+            },
+        ))
+        .unwrap();
+        // The old local add-device: only the adder's declaration, and the key file.
+        let (pkcs8, pub_bytes) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        let old = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(pub_bytes), label: "old".into(), held_on: Some(dev) },
+        };
+        ps.insert_signed(&Signed::sign(old, adder, |m| adder_kp.sign(m).as_ref().to_vec())).unwrap();
+        assert!(!live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)));
+        let state = |ps: &PersistentAccessStore| {
+            collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs())
+                .into_iter()
+                .find(|c| c.key == PublicKey::ed25519(pub_bytes))
+                .map(|c| c.state)
+        };
+        assert_eq!(state(&ps), Some(STATE_NEEDS_OWN), "owner list does not say it waits for its own declaration");
+        let (_other_kp, other_dev) = gen_ed();
+        assert!(!record_own_declaration(&dir.0, &mut ps, &other_dev), "declared from a device it is not held on");
+        assert!(record_own_declaration(&dir.0, &mut ps, &dev));
+        assert_eq!(state(&ps), Some("live"));
+        assert!(!record_own_declaration(&dir.0, &mut ps, &dev), "declared twice");
+        drop(ps);
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        assert!(live_device_keys(&ps, &dev).contains(&PublicKey::ed25519(pub_bytes)), "the upgraded key does not count");
+        // A key the phrase declared needs nothing.
+        let dir2 = TempDir::new("declare-own-phrase");
+        let (mut ps2, phrase2, dev2) = phrase_store(&dir2);
+        let _ = add_with_phrase(&dir2, &mut ps2, &phrase2, dev2);
+        let before = ps2.store().len();
+        assert!(!record_own_declaration(&dir2.0, &mut ps2, &dev2));
+        assert_eq!(ps2.store().len(), before);
+    }
+
+    #[test]
+    fn owner_device_flag_signs_only_with_a_live_key_held_here() {
+        let dir = TempDir::new("adddev-flag");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let auth = OwnerAuthArgs { owner_device: true, ..OwnerAuthArgs::default() };
+        let obj = || Object::Enrol { device: [9; 32], until: None };
+        let sign = |ps: &PersistentAccessStore, self_dev: Option<&DeviceKey>| {
+            sign_with_owner_auth_for(&dir.0, ps, self_dev, obj(), &auth, true, true, &OwnerVerifier::tunlion())
+        };
+        // An unrecorded key file is not used.
+        let (pkcs8, _) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        assert!(sign(&ps, Some(&dev)).is_err(), "--owner-device signed with an unrecorded key file");
+        std::fs::remove_file(owner_device_key_path(&dir.0)).unwrap();
+        // A live key held here signs; held on another device, or with no identity, it does not.
+        let public = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let (signed, _) = sign(&ps, Some(&dev)).unwrap();
+        assert_eq!(signed.signer, PublicKey::ed25519(public));
+        let (_kp, other) = gen_ed();
+        assert!(sign(&ps, Some(&other)).is_err());
+        assert!(sign(&ps, None).is_err());
+    }
+
+    #[test]
+    fn the_prompt_offers_only_a_live_key_held_here() {
+        let dir = TempDir::new("adddev-prompt");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (pkcs8, _) = new_owner_device_key().unwrap();
+        write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
+        assert!(interactive_offer(&dir.0, &ps, Some(&dev), true).is_none(), "the prompt offered an unrecorded key file");
+        std::fs::remove_file(owner_device_key_path(&dir.0)).unwrap();
+        let public = add_with_phrase(&dir, &mut ps, &phrase, dev);
+        let kp = interactive_offer(&dir.0, &ps, Some(&dev), true).expect("live key offered");
+        assert_eq!(kp.public_key().as_ref(), &public[..]);
+        assert!(interactive_offer(&dir.0, &ps, Some(&dev), false).is_none(), "offered where rank 1 may not sign");
+    }
+
+    // ---- The macOS Touch ID owner key (Secure Enclave) ----
+
+    /// The software stand-in for the helper: the same message, signed with a
+    /// P-256 key held in memory.
+    fn touchid_signer(kp: &EcdsaKeyPair) -> impl FnMut(&[u8]) -> Result<Vec<u8>> + '_ {
+        let rng = SystemRandom::new();
+        move |message: &[u8]| Ok(kp.sign(&rng, message).unwrap().as_ref().to_vec())
+    }
+
+    fn touchid_credential(public: &[u8; 33], label: &str, held_on: DeviceKey) -> Object {
+        Object::CredAdd {
+            cred: Credential {
+                kind: CredKind::Passkey,
+                key: PublicKey { alg: Alg::P256, key: public.to_vec() },
+                label: label.into(),
+                held_on: Some(held_on),
+            },
+        }
+    }
+
+    /// The assertion is built and verified with the verifier every device
+    /// runs; a signature from another key is refused; a cancel signs nothing.
+    #[test]
+    fn a_touchid_assertion_verifies_like_a_passkey_and_never_on_trust() {
+        use tunlion_objects::Verifier as _;
+        let (kp, public) = gen_p256();
+        let obj = Object::Enrol { device: [7u8; 32], until: None };
+        let verifier = OwnerVerifier::tunlion();
+        let mut sign = touchid_signer(&kp);
+        let signed = crate::touchid::signed_object_with(&public, obj.clone(), &verifier, &mut sign).unwrap();
+        assert_eq!(signed.signer, PublicKey { alg: Alg::P256, key: public.to_vec() });
+        assert_eq!(signed.object, obj);
+        assert!(verifier.verify(&signed.signer, &signed.signing_bytes(), &signed.sig), "the object's own signature does not verify");
+
+        // The public key names another key: the signature cannot verify for it.
+        let (_other_kp, other) = gen_p256();
+        let mut sign = touchid_signer(&kp);
+        let e = crate::touchid::signed_object_with(&other, obj.clone(), &verifier, &mut sign).unwrap_err();
+        assert!(format!("{e:#}").contains("refused"), "{e}");
+
+        // Cancel: the helper returns nothing, so no object is signed.
+        let mut cancel = |_: &[u8]| -> Result<Vec<u8>> { Err(crate::policy::cancelled()) };
+        let e = crate::touchid::signed_object_with(&public, obj, &verifier, &mut cancel).unwrap_err();
+        assert!(format!("{e:#}").contains("cancelled"), "{e}");
+    }
+
+    /// Sets the process-global non-interactive flag for one test and restores
+    /// the previous value when it drops, so one test cannot leak the mode into
+    /// another that runs after it.
+    struct NoInteractiveGuard(bool);
+
+    impl NoInteractiveGuard {
+        fn on() -> Self {
+            Self(crate::NO_INTERACTIVE.swap(true, std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for NoInteractiveGuard {
+        fn drop(&mut self) {
+            crate::NO_INTERACTIVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// The prompt asks for Touch ID first, then an owner-device key, then the
+    /// phrase; a non-interactive run is unchanged (no prompt, the same error).
+    #[test]
+    fn the_prompt_asks_touchid_then_owner_device_then_the_phrase() {
+        use PromptedSigner::{OwnerDevice, Phrase, TouchId};
+        assert_eq!(prompted_signers(true, true), vec![TouchId, OwnerDevice, Phrase]);
+        assert_eq!(prompted_signers(true, false), vec![TouchId, Phrase]);
+        assert_eq!(prompted_signers(false, true), vec![OwnerDevice, Phrase]);
+        assert_eq!(prompted_signers(false, false), vec![Phrase]);
+
+        let dir = TempDir::new("touchid-noninteractive");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (_, public) = gen_p256();
+        ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&public, "Touch ID", dev))).unwrap();
+        std::fs::write(crate::touchid::paths(&dir.0).public, hex::encode(public)).unwrap();
+        let before = ps.store().len();
+        let _no_interactive = NoInteractiveGuard::on();
+        let e = sign_with_owner_auth_for(
+            &dir.0,
+            &ps,
+            Some(&dev),
+            Object::Enrol { device: [8u8; 32], until: None },
+            &OwnerAuthArgs::default(),
+            true,
+            true,
+            &OwnerVerifier::tunlion(),
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("owner proof required in non-interactive mode"), "{e}");
+        assert_eq!(ps.store().len(), before, "a non-interactive run signed something");
+
+        // With the phrase piped in, the same run signs and records nothing new
+        // by itself, as before.
+        let auth = OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() };
+        assert!(local_add_needs_phrase(&auth).is_ok());
+    }
+
+    fn cred_summary(
+        key: PublicKey,
+        rank: u8,
+        live: bool,
+        removed: bool,
+        state: &'static str,
+    ) -> CredentialSummary {
+        CredentialSummary {
+            kind: if rank >= 2 { CredKind::Passkey } else { CredKind::Device },
+            rank,
+            label: format!("k{rank}"),
+            key_hex: hex::encode(&key.key),
+            alg: match key.alg {
+                Alg::P256 => "p256",
+                Alg::Ed25519 => "ed25519",
+            },
+            held_on: None,
+            live,
+            removed,
+            state,
+            key,
+        }
+    }
+
+    /// The Touch ID arm of the prompt: it signs with the held key when the
+    /// person confirms, asks nothing and signs nothing when the operation is
+    /// phrase-only, and a signer that fails closed signs nothing and lets the
+    /// next credential be offered. The software signer stands in for the
+    /// helper, so this runs without a terminal, an enclave or hardware.
+    #[test]
+    fn the_touchid_prompt_arm_signs_only_when_offered_and_confirmed() {
+        use tunlion_objects::Verifier as _;
+        let dir = TempDir::new("touchid-arm");
+        let (kp, public) = gen_p256();
+        let verifier = OwnerVerifier::tunlion();
+        let obj = Object::Enrol { device: [9u8; 32], until: None };
+
+        let mut asked = false;
+        let mut sign = touchid_signer(&kp);
+        let signed = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            true,
+            || {
+                asked = true;
+                Ok(true)
+            },
+            |_, o, v| crate::touchid::signed_object_with(&public, o, v, &mut sign),
+        )
+        .unwrap()
+        .expect("a confirmed Touch ID prompt signs");
+        assert!(asked, "the prompt was not asked");
+        assert_eq!(signed.signer, PublicKey { alg: Alg::P256, key: public.to_vec() });
+        assert!(verifier.verify(&signed.signer, &signed.signing_bytes(), &signed.sig));
+
+        // The person declines: nothing is signed.
+        let mut called = false;
+        let declined = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            true,
+            || Ok(false),
+            |_, _, _| {
+                called = true;
+                panic!("a declined prompt signed")
+            },
+        )
+        .unwrap();
+        assert!(declined.is_none() && !called);
+
+        // Phrase-only: not offered, so not even asked.
+        let mut prompted = false;
+        let phrase_only = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            false,
+            || {
+                prompted = true;
+                Ok(true)
+            },
+            |_, _, _| panic!("a phrase-only operation signed with Touch ID"),
+        )
+        .unwrap();
+        assert!(phrase_only.is_none() && !prompted);
+
+        // The signer fails closed (here a cancel): nothing is signed and the
+        // caller falls through to the phrase.
+        let failed = prompt_touchid(
+            &dir.0,
+            &obj,
+            &verifier,
+            true,
+            || Ok(true),
+            |_, _, _| Err(anyhow::anyhow!("cancelled, nothing signed")),
+        )
+        .unwrap();
+        assert!(failed.is_none());
+    }
+
+    /// A pending batch that holds a removal of a passkey or primary-device key
+    /// does not offer Touch ID: only the phrase may sign it. A batch that
+    /// removes an owner-device key (rank 1) still may.
+    #[test]
+    fn a_phrase_only_batch_does_not_offer_touchid() {
+        let p256 = PublicKey { alg: Alg::P256, key: vec![2u8; 33] };
+        let ed = PublicKey::ed25519([3u8; 32]);
+        let creds = vec![
+            cred_summary(p256.clone(), 2, true, false, "live"),
+            cred_summary(ed.clone(), 1, true, false, "live"),
+        ];
+        let queued_by = [7u8; 32];
+        let remove_passkey =
+            BatchItem { queued_by, object: Object::CredRm { key: p256, keep: vec![] } };
+        let remove_device =
+            BatchItem { queued_by, object: Object::CredRm { key: ed, keep: vec![] } };
+        assert!(
+            !batch_allows_touchid(&[remove_passkey.clone()], &creds),
+            "a rank-2 removal offered Touch ID"
+        );
+        assert!(
+            !pending_confirm_allows_touchid(&[remove_passkey], &creds, true, false),
+            "the pending gate offered Touch ID for a rank-2 removal"
+        );
+        assert!(batch_allows_touchid(&[remove_device.clone()], &creds));
+        assert!(pending_confirm_allows_touchid(&[remove_device], &creds, true, false));
+        // A removal whose target this store does not know is refused: the
+        // rank cannot be established, so the safe answer is no.
+        let unknown = BatchItem {
+            queued_by,
+            object: Object::CredRm { key: PublicKey::ed25519([4u8; 32]), keep: vec![] },
+        };
+        assert!(!batch_allows_touchid(&[unknown], &creds));
+        // An unfreeze may lift a passkey's freeze: only the phrase, never a
+        // rank-2 credential, and the objects helper agrees outside a batch.
+        let unfreeze = Object::Unfreeze { freeze: [6u8; 32] };
+        let item = BatchItem { queued_by, object: unfreeze.clone() };
+        assert!(!batch_allows_touchid(&[item.clone()], &creds));
+        assert!(!pending_confirm_allows_touchid(&[item], &creds, true, false));
+        assert!(!objects_allow_touchid(&[unfreeze]));
+        assert!(objects_allow_touchid(&[Object::Freeze { device: [2u8; 32] }]));
+        // No person at the prompt, or --yes: nothing is offered either.
+        let other = BatchItem { queued_by, object: Object::Enrol { device: [8u8; 32], until: None } };
+        assert!(!pending_confirm_allows_touchid(&[other.clone()], &creds, false, false));
+        assert!(!pending_confirm_allows_touchid(&[other], &creds, true, true));
+    }
+
+    /// A Touch ID credential dropped with the key that added it is gone for
+    /// good: it must not block creating a new key, unlike a cut holder, which
+    /// counts again when the cut is lifted.
+    #[test]
+    fn a_touchid_key_dropped_with_its_adder_does_not_block_a_new_one() {
+        let public = [5u8; 33];
+        let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
+        let mk = |live: bool, removed: bool, state: &'static str| {
+            cred_summary(key.clone(), 2, live, removed, state)
+        };
+        assert!(touchid_key_kept(&[mk(true, false, "live")], &public).is_some());
+        assert!(
+            touchid_key_kept(&[mk(false, false, "cut")], &public).is_some(),
+            "a cut holder counts again when the cut is lifted"
+        );
+        assert!(touchid_key_kept(&[mk(false, true, "removed")], &public).is_none());
+        assert!(
+            touchid_key_kept(&[mk(false, false, STATE_REMOVED_WITH_ADDER)], &public).is_none(),
+            "a key dropped with its adder blocked a new key"
+        );
+    }
+
+    /// A run that cannot finish must not create a sealed key: the relying
+    /// party is fixed at creation and the add needs the phrase.
+    #[tokio::test]
+    async fn a_touchid_key_refuses_a_custom_relying_party_before_creating_one() {
+        let dir = TempDir::new("touchid-rp");
+        let (mut ps, _phrase, _dev) = phrase_store(&dir);
+        let verifier = OwnerVerifier::tunlion();
+        let auth =
+            OwnerAuthArgs { rp_id: Some("example.internal".into()), ..OwnerAuthArgs::default() };
+        let e = add_touchid_key_cmd(&dir.0, &mut ps, "Touch ID", &auth, &verifier, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("--rp-id"), "{e}");
+        assert!(
+            !crate::touchid::paths(&dir.0).sealed.exists(),
+            "a refused run created a sealed key"
+        );
+    }
+
+    /// Without a terminal and without a piped phrase, the add cannot finish,
+    /// so it refuses before the key exists.
+    #[tokio::test]
+    async fn a_touchid_key_needs_a_way_to_supply_the_phrase_before_creating_one() {
+        let dir = TempDir::new("touchid-phrase");
+        let (mut ps, _phrase, _dev) = phrase_store(&dir);
+        let verifier = OwnerVerifier::tunlion();
+        let auth = OwnerAuthArgs::default();
+        let _no_interactive = NoInteractiveGuard::on();
+        let e = add_touchid_key_cmd(&dir.0, &mut ps, "Touch ID", &auth, &verifier, false)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("recovery phrase"), "{e}");
+        assert!(
+            !crate::touchid::paths(&dir.0).sealed.exists(),
+            "a run that could not finish created a sealed key"
+        );
+    }
+
+    /// A stored Touch ID key is offered only while it is a live passkey
+    /// credential this device holds; a live key is never overwritten.
+    #[test]
+    fn a_touchid_key_is_offered_only_while_it_is_live_here() {
+        let dir = TempDir::new("touchid-offer");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (_, public) = gen_p256();
+        let creds = |ps: &PersistentAccessStore| collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        assert!(!touchid_key_offerable(&creds(&ps), &dev, &public), "offered before it is a credential");
+        ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&public, "Touch ID", dev))).unwrap();
+        assert!(touchid_key_offerable(&creds(&ps), &dev, &public));
+        assert!(touchid_key_kept(&creds(&ps), &public).is_some_and(|c| c.live));
+        // The same key declared held on another device is not offered here.
+        let (_k, other) = gen_ed();
+        let (_, other_public) = gen_p256();
+        ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&other_public, "elsewhere", other))).unwrap();
+        assert!(!touchid_key_offerable(&creds(&ps), &dev, &other_public), "offered a key held elsewhere");
+        // A frozen holder's key counts again after an unfreeze: kept, not live.
+        let (_k2, frozen) = gen_ed();
+        let (_, frozen_public) = gen_p256();
+        ps.insert_signed(&sign_phrase(&phrase, touchid_credential(&frozen_public, "frozen", frozen))).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: frozen })).unwrap();
+        assert!(touchid_key_kept(&creds(&ps), &frozen_public).is_some_and(|c| !c.live && !c.removed));
+        // A removed key may be replaced.
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredRm { key: PublicKey { alg: Alg::P256, key: public.to_vec() }, keep: vec![] },
+        ))
+        .unwrap();
+        assert!(touchid_key_kept(&creds(&ps), &public).is_none());
+        assert!(!touchid_key_offerable(&creds(&ps), &dev, &public));
+    }
+
+    /// The enrolment's own declaration and a batch signed with Touch ID are
+    /// accepted by a second store opened with the default verifier, the way
+    /// another device receives them.
+    #[test]
+    fn a_touchid_signed_declaration_and_batch_survive_a_reopen() {
+        let dir = TempDir::new("touchid-store");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (kp, public) = gen_p256();
+        let cred = touchid_credential(&public, "Touch ID", dev);
+        ps.insert_signed(&sign_phrase(&phrase, cred.clone())).unwrap();
+        let mut sign = touchid_signer(&kp);
+        let declaration = crate::touchid::signed_object_with(&public, cred, &OwnerVerifier::tunlion(), &mut sign).unwrap();
+        ps.insert_signed(&declaration).unwrap();
+        let batch = Object::Batch {
+            items: vec![BatchItem { queued_by: dev, object: Object::Enrol { device: [11u8; 32], until: None } }],
+        };
+        let batch_signed = crate::touchid::signed_object_with(&public, batch.clone(), &OwnerVerifier::tunlion(), &mut sign).unwrap();
+        ps.insert_signed(&batch_signed).unwrap();
+        drop(ps);
+
+        let ps = PersistentAccessStore::open(&dir.0).unwrap();
+        let creds = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        let c = creds.iter().find(|c| c.key == PublicKey { alg: Alg::P256, key: public.to_vec() }).expect("credential");
+        assert!(c.live, "{}", c.state);
+        assert_eq!(c.kind, CredKind::Passkey);
+        assert_eq!(c.held_on, Some(device_id(&dev)));
+        assert!(ps.store().iter().any(|(_, s)| s.object == batch), "the Touch ID-signed batch did not survive reopen");
+        assert!(touchid_key_offerable(&creds, &dev, &public));
+    }
+
+    /// Creating a key here is a credential add: the phrase is what approves it,
+    /// and the other ways of signing are refused before anything is created.
+    #[test]
+    fn adding_the_touchid_key_needs_the_phrase() {
+        assert!(local_add_needs_phrase(&OwnerAuthArgs::default()).is_ok());
+        assert!(local_add_needs_phrase(&OwnerAuthArgs { phrase_file: Some("-".into()), ..OwnerAuthArgs::default() }).is_ok());
+        for (owner_device, assertion, challenge) in [(true, false, false), (false, true, false), (false, false, true)] {
+            let auth = OwnerAuthArgs {
+                owner_device,
+                assertion_file: assertion.then(|| PathBuf::from("a.json")),
+                challenge,
+                ..OwnerAuthArgs::default()
+            };
+            let e = local_add_needs_phrase(&auth).unwrap_err();
+            assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
+        }
     }
 }

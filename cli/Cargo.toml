@@ -1,7 +1,7 @@
 [package]
 name = "tunlion"
 version = "0.9.4"
-authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
+authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2024"
 description = "P2P file transfer between terminals and browsers, no upload, no account. The terminal end of tunlion.autumated.com."
 license = "MIT"
@@ -81,6 +81,10 @@ mount-windows = ["dep:winfsp", "dep:winfsp-sys"]
 # test-hooks bug, found the same way, by reading what the warnings said.
 mount-macos = ["dep:fuser"]
 
+
+[build-dependencies]
+# The Touch ID helper's pin (build.rs, src/touchid_digest.rs).
+sha2 = "0.11.0"
 
 [dependencies]
 anyhow = "1.0.102"
@@ -209,10 +213,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_IO",
     "Win32_System_Pipes",
-    # The dashboard's sign-in check: which process owns the client end of a
-    # loopback connection (GetExtendedTcpTable), and whose token it runs on.
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
 ] }
 
 # The PTY crate pulls in `serial`/`termios`, which do not build for Android. A

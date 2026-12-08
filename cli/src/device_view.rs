@@ -10,7 +10,6 @@
 //! fifteen has a cfg attribute, a spawn, a nested fn or a function-local use.
 //! The fourteen that other files call are `pub(crate)` here because anyhow::{ Result };
 use crate::delegated_device_state;
-use crate::device_access::effective_device_caps;
 use crate::devices_store::{devices_path, devices_upsert_atomic};
 use crate::fleet_ui;
 use crate::identity;
@@ -220,13 +219,13 @@ mod presence_tests {
         assert_eq!(presence(Some(&set(&[])), &set(&["mac"]), "mac", NOW, NOW), Some(false));
     }
 
-    /// No daemon link at all: a command process here (`tunlion shell dovm` on
-    /// the Mac, whose daemon has no link to dovm) stamps the device it holds
+    /// No daemon link at all: a command process here (`tunlion shell dvps` on
+    /// the Mac, whose daemon has no link to dvps) stamps the device it holds
     /// a link to. It was "seen 43m ago" while the owner typed into it.
     #[test]
     fn with_no_daemon_link_a_fresh_stamp_is_online() {
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dovm", NOW - 3, NOW), Some(true));
-        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dovm", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - 3, NOW), Some(true));
+        assert_eq!(presence(Some(&set(&[])), &set(&[]), "dvps", NOW - PRESENCE_FRESH_SECS, NOW), Some(true));
     }
 
     #[test]
@@ -278,9 +277,8 @@ pub(crate) fn roster_row_label(petname: &str, my_name: &str) -> &'static str {
     }
 }
 
-/// THE device-expiry sentence. `devices` and the dashboard both print it, so
-/// one device never reads "cert expires in 90d" on one screen and "no
-/// expiry" on the other. Pure.
+/// THE device-expiry sentence, so one device never reads "cert expires in
+/// 90d" on one screen and "no expiry" on another. Pure.
 pub(crate) fn cert_expiry_text(cert_expires: Option<u64>, now: u64) -> String {
     let Some(expires) = cert_expires else {
         return "no certificate".to_string();
@@ -327,36 +325,10 @@ pub(crate) fn remaining_span(secs: u64) -> String {
     }
 }
 
-fn device_caps_summary(caps: &[String], tier: fleet_ui::devices::DeviceTier) -> String {
-    let mut labels = Vec::new();
-    for cap in caps {
-        let label = match (tier, cap.as_str()) {
-            (fleet_ui::devices::DeviceTier::External, "transfer") => "can send you files",
-            (fleet_ui::devices::DeviceTier::Paired, "transfer" | "send") => "files",
-            (_, "transfer") => "inbox",
-            (_, "shell") => "OWNER-EQUIVALENT shell",
-            (_, "mount") => "mount",
-            (_, "send") => "can send you files",
-            (_, "read") => "read ~/share",
-            _ => cap.as_str(),
-        };
-        if !labels.contains(&label) {
-            labels.push(label);
-        }
-    }
-    if labels.is_empty() {
-        "(none)".to_string()
-    } else {
-        labels.join(" ")
-    }
-}
-
 /// The key that identifies "same mesh as me": my own owner key if I have one,
 /// else the issuer key held in my own device certificate (the owner I joined
 /// under). A device whose cert chains to THIS key is fleet, not external; so
-/// a spoke stops filing its owner under "other people". Shared by `devices`
-/// and the dashboard's permission rows so the two cannot disagree on who is
-/// fleet.
+/// a spoke stops filing its owner under "other people". Used by `devices`.
 pub(crate) fn same_owner_key() -> Option<[u8; 32]> {
     load_owner_key()
         .map(|key| key.public_key_bytes())
@@ -380,11 +352,68 @@ pub(crate) fn own_access_expired_label(expired_at: u64) -> String {
     format!("your access expired {}", crate::format_approval_expiry(expired_at))
 }
 
+/// What decides a `devices` row's verdict. Pure data.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RowFacts {
+    pub revoked: bool,
+    pub removed_by_owner: bool,
+    /// This device's own access under that owner ended, at this time.
+    pub own_access_ended: Option<u64>,
+    /// The gate's state word for ended access: "expired" or "lapsed".
+    pub access_ended: Option<&'static str>,
+    pub uncertified: bool,
+    pub cert_expires: Option<u64>,
+    /// One of the owner's own devices (FLEET). Only for one of those is a
+    /// certificate's near end worth a warning: a CI lease's certificate is
+    /// short by design (6 h by default), and the delegated countdown already
+    /// states a guest's deadline.
+    pub fleet: bool,
+}
+
+/// How soon a certificate's end is worth a warning on the row ("expiring").
+const EXPIRING_SOON_SECS: u64 = 7 * 86_400;
+
+/// A row's verdict, `doctor`'s way: the worst state as one word with its
+/// severity (None for a healthy row, whose word is its liveness), and the
+/// detail that goes with it. Worst first: revoked, removed, expired (access
+/// or certificate), lapsed, review, expiring. Pure.
+pub(crate) fn row_verdict(f: &RowFacts, now: u64) -> (Option<fleet_ui::devices::Verdict>, String) {
+    use fleet_ui::devices::Verdict as V;
+    let v = |word, tone, ended| Some(V { word, tone, ended });
+    if f.revoked {
+        return (v("revoked", ui::Tone::Err, true), String::new());
+    }
+    if f.removed_by_owner {
+        return (v("removed", ui::Tone::Err, true), "by your owner".to_string());
+    }
+    if let Some(at) = f.own_access_ended {
+        return (v("expired", ui::Tone::Err, true), own_access_expired_label(at));
+    }
+    if let Some(word) = f.access_ended {
+        let tone = if word == "lapsed" { ui::Tone::Warn } else { ui::Tone::Err };
+        return (v(word, tone, true), String::new());
+    }
+    if f.uncertified {
+        return (v("review", ui::Tone::Warn, false), "no certificate".to_string());
+    }
+    match f.cert_expires {
+        Some(at) if at <= now => (
+            v("expired", ui::Tone::Err, true),
+            format!("certificate expired {}", crate::format_approval_expiry(at)),
+        ),
+        Some(at) if f.fleet && at - now <= EXPIRING_SOON_SECS => (
+            v("expiring", ui::Tone::Warn, false),
+            format!("certificate expires in {}", remaining_span(at - now)),
+        ),
+        _ => (None, String::new()),
+    }
+}
+
 /// The tier `devices` renders TODAY from a stored certificate. Deliberately
 /// takes `device_cert_for`'s output, which skips expiry, so an expired cert
-/// still files as FLEET here; the caps view says "cert expired" beside it
-/// rather than silently re-tiering (docs/design-relationship-ux.md §2.2 is
-/// the planned change, not this).
+/// still files as FLEET here, and its row's verdict says "expired" (see
+/// `row_verdict`) rather than silently re-tiering
+/// (docs/design-relationship-ux.md §2.2 is the planned change, not this).
 /// A record the owner invited as a PERSON (`add --for person`) holds an
 /// owner-signed certificate like a device's, and is still someone else's: it
 /// files as EXTERNAL, never as one of the owner's devices.
@@ -404,7 +433,7 @@ pub(crate) fn tier_for(
 /// The tier the `devices` LIST shows. A device with no identity of its own
 /// (paired by code, never joined anyone) has nobody to call "other people",
 /// so a peer that holds an identity is simply paired there.
-/// The dashboard's permission rows keep `tier_for`. Pure.
+/// Pure.
 pub(crate) fn list_tier(
     cert: Option<&identity::DeviceCert>,
     same_owner: Option<&[u8; 32]>,
@@ -430,7 +459,7 @@ pub(crate) const PRESENCE_FRESH_SECS: u64 = 25;
 const PRESENCE_CLOCK_SLACK_SECS: u64 = 5;
 
 /// Is `name` online? The one rule every surface uses (`devices`, its
-/// `--json`, the dashboard, the tray through `requests --json`, the ladder
+/// `--json`, the window and the tray through `requests --json`, the ladder
 /// picker). Pure.
 ///
 /// - Online when the daemon holds a link to it whose peer is there now
@@ -508,10 +537,8 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             } else {
                 list_tier(cert.as_ref(), same_owner.as_ref(), invited_as_person)
             };
-            let caps = effective_device_caps(&name);
-            let (last_seen, stored_v6, stored_v4) = devices_info(&name).unwrap_or((0, None, None));
+            let (last_seen, _, _) = devices_info(&name).unwrap_or((0, None, None));
             let online = presence(warm.map(|_| &warm_names), &silent, &name, last_seen, now);
-            let address = stored_v6.or(stored_v4);
             let last_seen = (last_seen > 0).then(|| {
                 let ago = now.saturating_sub(last_seen);
                 if ago < 60 {
@@ -569,25 +596,27 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .and(cert.as_ref())
                 .filter(|c| same_owner.as_ref() == Some(&c.user_pub) && load_owner_key().is_none())
                 .map(|c| c.device_pub);
-            let caps_summary = if revoked {
-                "no access (revoked)".to_string()
-            } else if sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)) {
-                "no access (removed by your owner)".to_string()
-            } else if sibling_pub.is_some() {
-                format!("your device · {}", device_caps_summary(&caps, tier))
-            } else if let Some(own) = own_ended_here {
-                own_access_expired_label(own.expires)
-            } else if let Some(st) = &ended {
-                format!("no access ({st})")
-            } else if tier == fleet_ui::devices::DeviceTier::NeedsReview {
-                format!("uncertified · {}", device_caps_summary(&caps, tier))
-            } else {
-                device_caps_summary(&caps, tier)
+            // The row's verdict, as `doctor` gives one: the worst state, in
+            // a word and a severity, and a few plain words of detail. What it
+            // may do, its address and a valid certificate's expiry date are
+            // in `devices --json` (`caps`, `address`, `certExpires`).
+            let facts = RowFacts {
+                revoked,
+                removed_by_owner: sibling_pub.is_some_and(|p| crate::devices_store::store().device_cert_revoked(&p)),
+                own_access_ended: own_ended_here.map(|own| own.expires),
+                access_ended: ended.as_deref().map(|st| if st == "lapsed" { "lapsed" } else { "expired" }),
+                uncertified: tier == fleet_ui::devices::DeviceTier::NeedsReview,
+                // A paired device's certificate is its owner's business.
+                cert_expires: cert.as_ref().filter(|_| tier != fleet_ui::devices::DeviceTier::Paired).map(|c| c.expires),
+                fleet: tier == fleet_ui::devices::DeviceTier::Fleet,
             };
-            let caps_summary = match address {
-                Some(address) => format!("{caps_summary}  {address}"),
-                None => caps_summary,
-            };
+            let (verdict, detail) = row_verdict(&facts, now);
+            // An access deadline keeps its severity colour; it is not said
+            // twice when the verdict already says it ("revoked", "expired").
+            let countdown = delegated_device_state(&name, cert.as_ref(), now, &records)
+                .filter(|(text, _)| !verdict.as_ref().is_some_and(|v| text.starts_with(v.word)))
+                .map(|(text, tone)| ui::paint(tone, &text))
+                .unwrap_or_default();
             fleet_ui::devices::DeviceEntry {
                 name: name.clone(),
                 tier,
@@ -597,11 +626,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 // rendering "offline" for every device always (`presence`).
                 online,
                 route: crate::warm_device_route(warm, &name),
-                caps_summary,
-                countdown: match delegated_device_state(&name, cert.as_ref(), now, &records) {
-                    Some((text, tone)) => ui::paint(tone, &text),
-                    None => device_countdown(tier, cert.as_ref()),
-                },
+                verdict,
+                detail,
+                countdown,
                 last_seen,
             }
         })
@@ -636,13 +663,14 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                                     }
                                 }
                             }
-                            let caps_summary = roster_row_label(&name, &my_name).to_string();
+                            let detail = roster_row_label(&name, &my_name).to_string();
                             Some(fleet_ui::devices::DeviceEntry {
+                                verdict: None,
                                 name,
                                 tier: fleet_ui::devices::DeviceTier::MeshRoster,
                                 online: None, // unknown liveness (#217), never idle/offline
                                 route: None,
-                                caps_summary,
+                                detail,
                                 countdown: String::new(),
                                 last_seen: None,
                             })
@@ -652,6 +680,41 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 .unwrap_or_default(),
         )
         .collect()
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::{RowFacts, row_verdict};
+
+    /// The row's verdict is the worst state, in order; an expired
+    /// certificate is a state (only a valid one's date is left to --json),
+    /// and one that ends within a week says so.
+    #[test]
+    fn the_verdict_is_the_worst_state_and_an_expired_certificate_shows() {
+        let now = 1_800_000_000;
+        let word = |f: &RowFacts| row_verdict(f, now).0.map(|v| v.word);
+        assert_eq!(word(&RowFacts::default()), None);
+        assert_eq!(word(&RowFacts { cert_expires: Some(now + 90 * 86_400), ..Default::default() }), None);
+        let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now - 60), ..Default::default() }, now);
+        assert_eq!(v.map(|v| (v.word, v.ended)), Some(("expired", true)));
+        assert!(detail.starts_with("certificate expired"), "{detail}");
+        let (v, detail) = row_verdict(&RowFacts { cert_expires: Some(now + 3 * 86_400), fleet: true, ..Default::default() }, now);
+        assert_eq!(v.map(|v| v.word), Some("expiring"));
+        assert!(detail.contains("3d"), "{detail}");
+        // A CI lease's 6 h certificate is short by design: no verdict, so a
+        // live runner never reads amber. Only an owner's device warns.
+        assert_eq!(word(&RowFacts { cert_expires: Some(now + 6 * 3600), ..Default::default() }), None);
+        // Lapsed is amber; expired and revoked are red.
+        let tone = |f: &RowFacts| row_verdict(f, now).0.map(|v| v.tone);
+        assert_eq!(tone(&RowFacts { access_ended: Some("lapsed"), ..Default::default() }), Some(crate::ui::Tone::Warn));
+        assert_eq!(tone(&RowFacts { access_ended: Some("expired"), ..Default::default() }), Some(crate::ui::Tone::Err));
+        assert_eq!(word(&RowFacts { uncertified: true, ..Default::default() }), Some("review"));
+        assert_eq!(word(&RowFacts { access_ended: Some("lapsed"), uncertified: true, ..Default::default() }), Some("lapsed"));
+        assert_eq!(
+            word(&RowFacts { revoked: true, access_ended: Some("expired"), cert_expires: Some(now - 1), ..Default::default() }),
+            Some("revoked")
+        );
+    }
 }
 
 #[cfg(test)]

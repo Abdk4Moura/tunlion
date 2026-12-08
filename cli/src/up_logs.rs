@@ -167,6 +167,12 @@ pub(crate) async fn up_cmd(
     shell_user: Option<String>,
     no_proxy_fallback: bool,
 ) -> Result<()> {
+    // A device that left its mesh (an ephemeral `down`) does not serve again
+    // from this config directory, with or without a key, by any way in (the
+    // verb, the first-run offer, a service). First, before anything starts.
+    if let Some(e) = crate::auth_keys::departed_refusal(crate::auth_keys::departed_at()) {
+        return Err(e);
+    }
     let UpMode {
         install,
         system,
@@ -192,6 +198,9 @@ pub(crate) async fn up_cmd(
             ));
         }
     }
+    // An owner-device key this device holds, added by another key before keys
+    // declared themselves, declares itself now so it keeps counting (KEYDECL).
+    let _ = crate::owner_proof::declare_own_key_here(&crate::settings::config_dir());
     let daemon_argv = daemon.daemon_argv();
     // The daemon flags given explicitly (#391's raw `DaemonOpts`, before
     // settings fold in): what `up` compares against a running daemon's report.
@@ -729,6 +738,17 @@ pub(crate) fn launch_report(
 /// control socket. Measured in CI: five racing `up --detach` on one config dir.
 const DAEMON_START_GRACE: Duration = Duration::from_secs(10);
 
+/// The pidfile was written less than [`DAEMON_START_GRACE`] ago: its daemon
+/// may still be opening its control socket, so not answering yet is
+/// starting, not wedged. `up` (below) and `status` read it the same way.
+pub(crate) fn pidfile_is_young() -> bool {
+    std::fs::metadata(crate::pidfile())
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < DAEMON_START_GRACE)
+}
+
 /// What the running daemon `pid` reports via `cap-status`, waiting for one that
 /// is still starting.
 ///
@@ -744,12 +764,7 @@ async fn running_daemon_status(pid: u32) -> Option<serde_json::Value> {
         if let Some(st) = crate::ctl::try_cap_status().await {
             return Some(st);
         }
-        let starting = std::fs::metadata(crate::pidfile())
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age < DAEMON_START_GRACE);
-        if !starting || daemon_alive() != Some(pid) {
+        if !pidfile_is_young() || daemon_alive() != Some(pid) {
             return None;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

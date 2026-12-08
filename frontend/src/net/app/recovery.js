@@ -40,6 +40,54 @@ export function decideStuckRecovery({ attempts, visible, secondWindUsed, maxRetr
   return { action: 'fail' }
 }
 
+// Which peer connection a remote description came from. Every description
+// carries its sender's `pc` tag (the CLI's link generation, a PeerLink's random
+// tag). An ANSWER from a different tag than the one this link negotiated with
+// means the far end rebuilt its peer connection: its DTLS endpoint is new, so
+// no renegotiation of this one can reach it. Rebuild a fresh link instead.
+// Only an answer to an offer this link has outstanding counts: a stray answer
+// on a stable link is not evidence of anything.
+// An OFFER under a new tag (the peer rebuilt and is the offerer) is recorded
+// and applied as usual: a new DTLS fingerprint in a renegotiation makes the
+// browser set up a new DTLS transport on this connection, and if that fails
+// the link fails into the ordinary stuck/rebuild path.
+//   recorded        the tag this link last accepted (null before the first)
+//   incoming        the description's tag (non-numbers are untagged peers)
+//   type            'offer' | 'answer'
+//   signalingState  this connection's RTCPeerConnection.signalingState
+// Returns { action }: 'record' (accept, remember incoming), 'keep' (accept,
+// nothing to remember), or 'rotated' (drop this link, build a fresh one).
+export function decideRemotePc({ recorded, incoming, type, signalingState }) {
+  if (typeof incoming !== 'number') return { action: 'keep' }
+  if (type === 'answer' && signalingState === 'have-local-offer' && recorded !== null && incoming !== recorded) {
+    return { action: 'rotated' }
+  }
+  return { action: 'record' }
+}
+
+// Rotation rebuilds are budgeted: a peer that keeps answering from a new
+// connection (a bug on its side) must not drive an endless rebuild loop.
+// More than `max` rotations inside `windowMs` FAILS the peer, terminally for
+// this episode. (Not the stuck path: its retry count resets whenever a channel
+// opens, and every rotation follows an open channel, so it never ends.) The
+// count lives with the caller and survives the rebuilds it causes.
+//   recent  timestamps (ms) of this peer's earlier rotations
+// Returns { action: 'rebuild' | 'fail', recent } (recent pruned, now added).
+export function decideRotation({ recent, now, windowMs = 60000, max = 2 }) {
+  const kept = recent.filter((t) => now - t < windowMs).concat(now)
+  return { action: kept.length > max ? 'fail' : 'rebuild', recent: kept }
+}
+
+// The effect of one rotation, given the caller's per-peer store and effects:
+// rebuild the link, or fail the peer once the budget is spent.
+export function applyRotation({ store, id, now, rebuild, fail }) {
+  const d = decideRotation({ recent: store.get(id) || [], now })
+  store.set(id, d.recent)
+  if (d.action === 'fail') fail()
+  else rebuild()
+  return d.action
+}
+
 // M3/#13: on a "we may be on a new network now" recovery pass, which links to
 // rebuild. A link whose RTCPeerConnection is failed/closed/disconnected has a
 // dead ICE path (e.g. a wifi↔cellular handoff black-holed it); rebuild it.

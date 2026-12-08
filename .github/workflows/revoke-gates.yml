@@ -75,6 +75,7 @@ on:
       - 'cli/tests/approve-widen-gates.sh'
       - 'cli/tests/access-length-gates.sh'
       - 'cli/tests/ask-tty-gates.sh'
+      - 'cli/tests/prompt-tty-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
@@ -302,7 +303,8 @@ jobs:
             # C0 alive-before-the-end control + X1..X8 after the end + X9..X11
             # (requests, device lists, one remedy: fix/rc-polish) + X12 (exec,
             # forward and send print one re-invite line: fix/concurrent-code-sends).
-            [cli/tests/invite-expiry-gates.sh]=16
+            # +1: X1c, a no-expiry device's held exec stays open across the end.
+            [cli/tests/invite-expiry-gates.sh]=17
             # 4 = A1 (an open-ended grant is not shortened) + A2 (a first
             # approval applies) + A3 (a longer one extends) + A4 (a shorter
             # one changes nothing). 12: A5-A11 + A7b (bare approve grants the
@@ -320,6 +322,14 @@ jobs:
             # confirm) + T7 at 10 and 30 rows (the home list scrolls to an entry
             # once under More... and runs it).
             [cli/tests/ask-tty-gates.sh]=8
+            # 11 = P0 (control: this tmux keeps a cleared top row in its
+            # history) + P1a-c (the recovery-phrase prompt with stdout
+            # captured: one prompt, nothing shown, stdout only the token) +
+            # P2a-c (the same at the terminal) + P3a-c (a visible [Y/n] line
+            # prompt) + P4 (Esc cancels the hidden prompt). 14: P5a-c (a
+            # 30-column pane, the prompt and answer wrap). Each arm is
+            # NOT-EXERCISED unless its prompt starts on the top row.
+            [cli/tests/prompt-tty-gates.sh]=14
             # 11 = W0 positive + W1/W2 listed + W3 withdraw report + W4 unlisted
             # + W5 refused by the RUNNING daemon + W6 joined device unaffected
             # + W7 refused after restart + W8 a 0.9.1 joiner refused + W9 the
@@ -355,6 +365,7 @@ jobs:
                 cli/tests/approve-widen-gates.sh
                 cli/tests/access-length-gates.sh
                 cli/tests/ask-tty-gates.sh
+                cli/tests/prompt-tty-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh
               )

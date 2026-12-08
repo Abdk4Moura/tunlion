@@ -40,9 +40,9 @@ pub(crate) fn old_hosts_grant(getfacl: &str, user: &str) -> bool {
 mod tests {
     #[test]
     fn the_old_hosts_grant_is_recognised() {
-        let acl = "user::rw-\nuser:kabir:rw-\ngroup::r--\nmask::rw-\nother::r--\n";
-        assert!(super::old_hosts_grant(acl, "kabir"));
+        let acl = "user::rw-\nuser:robin:rw-\ngroup::r--\nmask::rw-\nother::r--\n";
+        assert!(super::old_hosts_grant(acl, "robin"));
         assert!(!super::old_hosts_grant(acl, "kab"));
-        assert!(!super::old_hosts_grant("user::rw-\ngroup::r--\n", "kabir"));
+        assert!(!super::old_hosts_grant("user::rw-\ngroup::r--\n", "robin"));
     }
 }

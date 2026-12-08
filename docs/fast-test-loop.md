@@ -139,9 +139,9 @@ When the commit under test has `scripts/ci_impact.py` (Project 1, #817), the cra
 ## The warm pool (scripts/warm-pool/)
 
 ```
- owner box (dovm): pool.py  -- coordinator only, never runs cargo
+ owner box (dvps): pool.py  -- coordinator only, never runs cargo
    |  git ls-remote every 1.5 s      -> new branch heads become jobs
-   |  gh workflow run ci-dogfood.yml -> leases (worker mode, TUNLION_CI_WORKER_INVITE)
+   |  gh workflow run ci-dogfood.yml -> leases (worker mode, TUNLION_CI_AUTH_KEY)
    |  tunlion exec                   -> runner.sh on a lease
    |  gh api statuses                -> `fast-lane` on the commit
    v
@@ -158,7 +158,7 @@ When the commit under test has `scripts/ci_impact.py` (Project 1, #817), the cra
 - **Prewarm.** When `main` moves, every idle `ready` runner whose target dirs were not yet built at `main`'s new tip runs `runner.sh prewarm`: it checks out the tip and builds every test set with the job's own planner (`--all`), commands and `fast-test` profile (`fast_lane_exec.py --build-only`), runs no tests and posts no status. Runners prewarm in parallel, one prewarm per runner, once per tip of `main` (a second try only when a `main` job cut the first one short). A real job **preempts** a prewarm instead of waiting for it: the job's entry point SIGTERMs the prewarm's process group, takes the job lock as soon as those processes have exited (SIGKILL after 10 s), clears any git lock file a killed checkout left, and starts. Cargo keeps every unit it finished, so a preempted prewarm still leaves the target dir warmer. Dispatch prefers a runner already built at `main`'s tip and not prewarming (after branch affinity). The prewarm reads `main` from the branch poll and adds no network calls; only when that poll has not succeeded for 60 s does it run its own `git ls-remote` of `main`, at most once per 60 s. A prewarm never requests a lease and never counts toward the provisioning failures or the breaker; a runner that dies during one is found by the health probe like any idle runner. Events: `prewarm_started`, `prewarm_done` (with per-set build seconds), `prewarm_preempted`, `prewarm_busy`, `prewarm_failed`, `prewarm_reattach`. `WARM_POOL_PREWARM=0` turns it off.
 - **Runner side.** `runner.sh job` fetches the commit, checks it out in the stable dir, plans with `fast_lane_plan.py` and runs `fast_lane_exec.py`: each test set builds with `cargo nextest list` and runs with `cargo nextest run --binaries-metadata`, so a set's tests run while the next set builds. The job runs detached (setsid) and prints `FASTLANE_RESULT {json}`; if the exec link drops, the pool reattaches with `runner.sh wait`.
 - **Failures.** A lost job is retried once on another runner, then reported as `error`. An idle runner that misses three health probes in a row, or whose workflow run has ended, is released. Provisioning failures back off 1, 2, 4 ... 60 minutes; four in a row open a breaker that stops leasing until `pool.py undrain`. This is the defence against the 2026-11-26 owner retry storm: the pool never re-requests in a tight loop.
-- **Hard caps.** At most `--max-leases` (default 5) leases alive at once in any state, including ones being requested or released; at most 2 being provisioned at once; at most `--max-leases-per-day` (default 20) requests per 24 h. Each lease spends one use of `TUNLION_CI_WORKER_INVITE`.
+- **Hard caps.** At most `--max-leases` (default 5) leases alive at once in any state, including ones being requested or released; at most 2 being provisioned at once; at most `--max-leases-per-day` (default 20) requests per 24 h. Each lease joins with the reusable `TUNLION_CI_AUTH_KEY` auth key into the group `ci`.
 
 ### Operating it
 
@@ -168,12 +168,30 @@ systemctl enable --now tunlion-warm-pool     # start (and on boot)
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py status    # leases, queue, recent verdicts
 journalctl -u tunlion-warm-pool -f           # live log; /root/warm-pool/events.jsonl has every event
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py drain     # stop leasing, release runners as they idle
+python3 /root/warm-pool/app/scripts/warm-pool/pool.py hold      # stop leasing, keep the runners that are up serving until their deadlines
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py down      # release every lease now
 python3 /root/warm-pool/app/scripts/warm-pool/pool.py undrain   # resume (also resets the breaker)
 systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT and re-adopted on start
 ```
 
-Tunables go in `/root/warm-pool/pool.env` (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
+`/root/warm-pool/pool.env` must set `WARM_POOL_HOST_NAME`, the owner device name the leases send back to (they join as `ci-worker-<host>-N`; `run` refuses to start without it). Tunables go there too (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
+
+#### Upgrading a running pool to the host-named leases
+
+`run` exits at startup unless `WARM_POOL_HOST_NAME` is set, and every new lease is labelled `ci-worker-<host>-<n>`. Use the name the leases already use, so release recognises them. Exact steps on the owner box:
+
+1. Read the live label prefix. `python3 /root/warm-pool/app/scripts/warm-pool/pool.py status` lists labels as `ci-worker-<host>-<n>`; `<host>` is the value to set. If the pool is empty, use the owner device name the leases join as.
+2. Put it in the environment file, appending only when absent:
+   `grep -Eq '^WARM_POOL_HOST_NAME=.+' /root/warm-pool/pool.env || echo 'WARM_POOL_HOST_NAME=<host>' >> /root/warm-pool/pool.env`
+   (a bare or empty assignment does not count: `run` refuses an empty value, so test for a non-empty one)
+3. Install the new manager code: `scripts/warm-pool/install.sh`
+4. Restart the manager: `systemctl restart tunlion-warm-pool`
+5. Verify: `systemctl is-active tunlion-warm-pool` says `active`, and
+   `journalctl -u tunlion-warm-pool -n 20 --no-pager` has no
+   `run needs the owner device name`. The next lease requested is labelled
+   `ci-worker-<host>-<n>`.
+
+Do not choose a different short name while leases named with the old prefix are still up: release skips name-based cleanup for a label it does not recognise, so those workers stay until their own deadline instead of being forgotten on release.
 
 `scripts/warm-pool/bench.py KIND RUNS` measures push-to-verdict from outside: it commits one line through the GitHub contents API on a throwaway `bench/` branch (`[skip ci]`, so no final-boss runs start), polls the commit's `fast-lane` status and deletes the branch.
 
@@ -199,7 +217,7 @@ Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a5
 |---|---|---|
 | rebuild on the new lease before admission (used) | 6.6 to 14.5 min of lease time, zero job latency, no shared storage | robust, free |
 | Actions cache of the target dir | restore measured at 16 s for 3 GB, but the repo's Actions cache is at its 10 GB limit (11.7 GB in use), a 4 to 6 GB entry would evict the final boss's caches, it saves only when a lease ends at its deadline, and a fresh checkout's mtimes make cargo rebuild every workspace crate unless the checkout is pinned to the cached commit first | rejected |
-| copy the target dir old lease -> new lease | leases cannot reach each other without a vouch, and relaying GBs through dovm is the heavy work dovm must not do | rejected |
+| copy the target dir old lease -> new lease | leases cannot reach each other without a vouch, and relaying GBs through dvps is the heavy work dvps must not do | rejected |
 | R2 sccache (rbuild) | helps only third-party crates; its credentials are rbuild's, not this repo's | not used |
 
 ### The remaining gap to ~12 s
@@ -207,6 +225,6 @@ Re-measured with the final planner (impact from `ci_impact.py`) on `main` at 2a5
 The floor on a 4-core lease is build plus the slowest test binary: 4.4 s + 8.5 s for a CLI change, and for peerloop three parallel builds that share four cores. What would close it:
 
 1. **An always-on box with more cores** (16+). The three builds stop contending and the CLI unit tests' 22.6 s of total test time spreads across more threads (the longest single test is 4.1 s). Expected: cli about 9 s, peerloop about 12 s, plus 2.5 s of round trips. This also removes leases, invite uses and the 15-minute warm-up.
-2. **A push hook instead of polling** (a webhook to dovm): saves the 0.75 s average poll delay.
+2. **A push hook instead of polling** (a webhook to dvps): saves the 0.75 s average poll delay.
 3. **Virtual time in the slow unit tests** (section 4.2): `transfer_history::tests::concurrent_process_append_preserves_both_outcomes` (4.1 s) and the `l2::h1_tests` sessions (2.0 s, 0.8 s) bound the CLI set; peerloop's `warm_identity_tests` (5.1 s, 3.0 s) bound its set.
 4. **Cranelift for the workspace crates** (section 1.2: 4.2 s rebuilds) once the CLI's clap stack overflow and the crypto AVX-512 abort are handled.

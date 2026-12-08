@@ -361,6 +361,31 @@ pub(crate) fn classify(
     }
 }
 
+/// The process holding this config dir's daemon election, read WITHOUT
+/// taking the lock: `status` runs at any moment, and taking the lock even for
+/// an instant could make a daemon starting at that instant lose its own
+/// election. The kernel's answer where there is one (Linux); elsewhere the
+/// pid the holder recorded in the lock, while that pid still runs this
+/// executable (a daemon that exited leaves its pid in the file).
+pub(crate) fn election_holder() -> Option<u32> {
+    let lock = platform::Paths::config_path("up.lock");
+    match platform::instance_lock_holder(&lock) {
+        platform::LockHolder::Held(Some(pid)) => Some(pid),
+        platform::LockHolder::Free => None,
+        // The lock file keeps a dead daemon's pid, and a pid can be reused:
+        // only a live process whose executable is READ and is this one
+        // counts. An unreadable executable is not taken as a match here (it
+        // is in `still_ours`), so a reused pid never reads as starting.
+        platform::LockHolder::Held(None) | platform::LockHolder::Unknown => {
+            let exe = std::env::current_exe().ok()?;
+            platform::InstanceLock::recorded_owner(&lock).filter(|p| {
+                platform::process_exists(*p)
+                    && platform::process_exe_path(*p).is_some_and(|live| crate::same_executable(&live, &exe))
+            })
+        }
+    }
+}
+
 /// Name the process holding the election at `lock_path`, waiting briefly for a
 /// winner that has just taken the lock to record itself.
 pub(crate) fn lock_holder(lock_path: &Path) -> Holder {

@@ -221,8 +221,8 @@ pub(crate) async fn async_main() -> Result<()> {
                     argv.insert(2, dev_port);
                 }
                 BareTarget::Shell => {
-                    // Bare device name = shell in. `tunlion dovm` opens an interactive
-                    // PTY. `tunlion dovm <cmd...>` runs a one-shot command over PTY
+                    // Bare device name = shell in. `tunlion dvps` opens an interactive
+                    // PTY. `tunlion dvps <cmd...>` runs a one-shot command over PTY
                     // (no sshd needed; the PTY protocol handles it).
                     argv.insert(1, "shell".into());
                 }
@@ -299,7 +299,10 @@ pub(crate) async fn async_main() -> Result<()> {
         && argv.get(2).map(String::as_str) == Some("remove")
     {
         eprintln!("tunlion: `devices remove` is not a command");
-        eprintln!("  did you mean `tunlion devices forget <name>`?");
+        match argv.get(3) {
+            Some(name) => eprintln!("  did you mean `tunlion devices forget {}`?", crate::refusal::word(name)),
+            None => eprintln!("  did you mean to forget a device? `tunlion devices` lists their names"),
+        }
         std::process::exit(2);
     }
     if argv.len() == 1 && std::io::stdin().is_terminal() {
@@ -796,7 +799,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 match (crate::l3::local_mesh_name(), crate::l3::mesh_names().first()) {
                     (Some(m), _) => crate::outln!("{m}"),
                     (None, Some(label)) => ui::say(&format!(
-                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <name>` (gossiped in this mesh, never published)"
+                        "no local mesh name set: devices answer locally as <device>.{label}; add a friendlier local name with `tunlion set mesh-name <new-name>` (gossiped in this mesh, never published)"
                     )),
                     (None, None) => ui::say(crate::names_doctor::BEFORE_SETUP),
                 }
@@ -988,7 +991,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                                     "ok": true,
                                                     "verb": "id",
                                                     // This device's own name, as `tunlion devices` on another
-                                                    // device and the dashboard call it.
+                                                    // device and the window call it.
                                                     "name": crate::display_name(),
                                                     "configured": true,
                                                     "identity": fingerprint,
@@ -1033,7 +1036,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                             "ok": true,
                                             "verb": "id",
                                             // This device's own name, as `tunlion devices` on another
-                                            // device and the dashboard call it.
+                                            // device and the window call it.
                                             "name": crate::display_name(),
                                             "configured": false,
                                             "identity": Value::Null,
@@ -1045,6 +1048,14 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "this device holds a joined certificate that could not be read; `tunlion join` again from a clean device."
                                     ));
                                 }
+                            } else if let Some(view) = crate::status_cmd::id_key_member_view(
+                                crate::auth_keys::self_membership().as_ref(),
+                                &crate::display_name(),
+                                ui_caps.json,
+                            ) {
+                                // Joined with an auth key: a mesh member with no
+                                // owner key and no certificate. Say what it is.
+                                crate::outln!("{view}");
                             } else {
                                 return Err(crate::identity_flow::no_identity(ui_caps.json));
                             }
@@ -1069,7 +1080,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                         "ok": true,
                                         "verb": "id",
                                         // This device's own name, as `tunlion devices` on another
-                                        // device and the dashboard call it.
+                                        // device and the window call it.
                                         "name": crate::display_name(),
                                         "configured": true,
                                         "identity": uk.fingerprint(),
@@ -1195,13 +1206,23 @@ pub(crate) async fn async_main() -> Result<()> {
             // the offline budget runs out. Asked over the control socket
             // because a stop signal drops the daemon loop at once. Advisory:
             // a box that cannot say goodbye still stops.
-            if crate::enrollment::joined_ephemeral() || crate::auth_keys::self_ephemeral() {
+            let key_ephemeral = crate::auth_keys::self_ephemeral();
+            if crate::enrollment::joined_ephemeral() || key_ephemeral {
                 if let Some(reply) = crate::ctl::try_depart().await {
                     if reply["told"].as_u64().unwrap_or(0) > 0 {
                         crate::ui::say("  told the owner this ephemeral device is leaving");
                         // Let the goodbye leave before the links close.
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     }
+                }
+            }
+            // Gone for good in its own view too, told or not: a daemon started
+            // again on this config directory serves nobody under that key.
+            if key_ephemeral {
+                // Best effort: a store that cannot be written must not leave
+                // the daemon running. Said, and the stop goes ahead.
+                if let Err(e) = crate::auth_keys::record_own_departure() {
+                    crate::ui::critical(&format!("  could not record this device's departure in its store: {e:#}"));
                 }
             }
             down_cmd()
@@ -1252,9 +1273,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 allow: &allow, expires: expires.as_deref(), reuse: reuse.as_deref(), out: out.is_some(),
                 via: via.as_deref(), nearby,
             };
-            if let crate::add_for::AddPlan::Temporary(spec, lifetime) =
+            if let crate::add_for::AddPlan::Temporary(mut spec, lifetime) =
                 crate::add_for::add_plan(args, crate::identity::now_secs())?
             {
+                // Whose account the shell runs as is settled (or refused)
+                // before the review, so the review shows the signed answer.
+                crate::access_ui::settle_shell_account(&mut spec)?;
                 for line in crate::access_ui::flag_review(&spec, lifetime, who.as_deref())? {
                     crate::ui::say(&format!("  {line}"));
                 }
@@ -1475,7 +1499,13 @@ pub(crate) async fn async_main() -> Result<()> {
                 // before the ceremony so a bad value fails before a code shows.
                 let enrol_ttl = crate::pair_cmd::code_pair_ttl(expires.as_deref())?;
                 let quick = ui_caps.interactive && who_given && via_defaulted;
-                if code.is_none() && word.is_none() && !crate::interactive_allowed() {
+                // Under --json the code is one event line for a program to
+                // show (the desktop app's Make a code), so no terminal is
+                // needed. Only this `--for` pairing: temporary access and a
+                // plain pair keep their refusal.
+                let for_program = crate::exit_codes::json_mode();
+                crate::pair_cmd::FOR_PROGRAM.store(for_program, std::sync::atomic::Ordering::Relaxed);
+                if code.is_none() && word.is_none() && !crate::interactive_allowed() && !for_program {
                     return Err(add_code_needs_people(named.as_deref()));
                 }
                 pair_cmd(
@@ -1592,7 +1622,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     // `status` that exits nonzero. A keyless device that
                     // paired by code still lists its devices, with the hint.
                     let nothing_to_list = crate::identity_flow::devices_has_nothing_to_list(
-                        crate::identity_flow::has_identity(),
+                        crate::identity_flow::has_identity_or_membership(),
                         crate::device_view::device_entries(None).len(),
                     );
                     if nothing_to_list && (json || ui_caps.json) {
@@ -1650,11 +1680,22 @@ pub(crate) async fn async_main() -> Result<()> {
                             ),
                             crate::roster::RosterStaleness::None => None,
                         };
+                        // One name column for the whole screen: the device
+                        // list and the key-joined block line up.
+                        let entries = device_entries(warm.as_ref());
+                        let key_rows = devices_view::key_member_rows_here(warm.as_ref());
+                        let w = fleet_ui::devices::name_width(
+                            entries
+                                .iter()
+                                .map(|d| d.name.as_str())
+                                .chain(key_rows.iter().filter_map(|r| r["name"].as_str())),
+                        );
                         let rendered = fleet_ui::devices::render_devices_for(
-                            &device_entries(warm.as_ref()),
+                            &entries,
                             pending_request_count(pending.as_ref()),
                             roster_heading,
                             load_owner_key().is_some(),
+                            w,
                         );
                         // Outstanding invitations, beside the devices they may
                         // yet become: an invitation is access already handed
@@ -1667,9 +1708,12 @@ pub(crate) async fn async_main() -> Result<()> {
                             None => rendered,
                         };
                         crate::outln!("{rendered}");
+                        if !key_rows.is_empty() {
+                            crate::outln!("\n{}", devices_view::key_members_text(&key_rows, w));
+                        }
                         // Read only: a device with no identity is told how to
                         // get one, and nothing is minted by looking.
-                        if !crate::identity_flow::has_identity() {
+                        if !crate::identity_flow::has_identity_or_membership() {
                             // Paired by code with no identity of its own: `init`
                             // would make this device its OWN owner, the wrong
                             // thing for a device that belongs to someone here.
@@ -1789,7 +1833,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     devices[selected].0.clone()
                 }
                 None => {
-                    crate::bail_usage!("shell needs a device in non-interactive mode: tunlion shell <device>")
+                    crate::bail_usage!("shell needs a device in non-interactive mode: name one after `tunlion shell` (`tunlion devices` lists them)")
                 }
             };
             require_known_device(&peer)?;
@@ -1839,7 +1883,6 @@ pub(crate) async fn async_main() -> Result<()> {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
                     verb: "shell",
-                    ask_cmd: crate::access_ask::shell_ask_cmd(&peer, &args),
                     request: request_window(request, for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
@@ -1874,7 +1917,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
                 None => {
                     crate::bail_usage!(
-                        "exec needs a device in non-interactive mode: tunlion exec <device> -- <cmd>"
+                        "exec needs a device in non-interactive mode: name one after `tunlion exec` (`tunlion devices` lists them)"
                     )
                 }
             };
@@ -1888,7 +1931,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             if argv.is_empty() {
-                crate::bail_usage!("exec needs a command: tunlion exec <device> -- <cmd>");
+                crate::bail_usage!("exec needs a command: tunlion exec {} -- <command>", crate::refusal::word(&peer));
             }
             // --shell wraps here, visibly, on the initiator side: the receiver
             // never invokes a shell on its own.
@@ -1900,7 +1943,6 @@ pub(crate) async fn async_main() -> Result<()> {
             let ctx = crate::access_ask::AskCtx {
                 peer: peer.clone(),
                 verb: "exec",
-                ask_cmd: crate::access_ask::exec_ask_cmd(&peer, &argv),
                 request: request_window(request, for_.as_deref())?,
                 interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
             };
@@ -1960,9 +2002,15 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         Cmd::Reach { dev, until_direct, timeout, json, socks } => {
             if socks {
-                crate::bail_usage!(
-                    "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward <device>:<port> --socks`"
-                );
+                match dev.as_deref() {
+                    Some(d) => crate::bail_usage!(
+                        "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward {}:<port> --socks`",
+                        crate::refusal::word(d)
+                    ),
+                    None => crate::bail_usage!(
+                        "`reach --socks` moved to `forward --socks`: reach now probes only. `tunlion forward` takes the device and port, then --socks"
+                    ),
+                }
             }
             let json = json || ui_caps.json;
             crate::exit_codes::set_json_mode(json, Some("reach"));
@@ -1992,7 +2040,7 @@ pub(crate) async fn async_main() -> Result<()> {
                     }
                 }
                 None => crate::bail_usage!(
-                    "reach needs a device to probe: `tunlion reach <device>`. To tunnel a port use `tunlion forward <device>:<port>`."
+                    "reach needs a device to probe: name one after `tunlion reach` (`tunlion devices` lists them). To tunnel a port, `tunlion forward` takes the device and port."
                 ),
             }
         }
@@ -2100,6 +2148,29 @@ pub(crate) async fn async_main() -> Result<()> {
             doctor::doctor_cmd(&server, device, watch, repeat, json || ui_caps.json, relay, timeout)
                 .await
         }
+        Cmd::Grant { from, verb, on, until, auth } => {
+            crate::grant_cmd::grant_cmd(from, verb, on, until, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Grants => crate::grant_cmd::grants_cmd(ui_caps.json || cli.json),
+        Cmd::Revoke { grant, auth } => {
+            crate::grant_cmd::revoke_cmd(grant, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Never { device, verb, off, auth } => {
+            crate::grant_cmd::never_cmd(device, verb, off, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Freeze { device, auth } => {
+            crate::freeze_cmd::freeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Enrol { device, until, auth } => {
+            crate::freeze_cmd::enrol_cmd(device, until, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Unfreeze { device, auth } => {
+            crate::freeze_cmd::unfreeze_cmd(device, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::Remove { device, keep, auth } => {
+            crate::freeze_cmd::remove_cmd(device, keep, auth, ui_caps.json || cli.json, cli.yes).await
+        }
+        Cmd::History { device } => crate::history_cmd::history_cmd(device, ui_caps.json || cli.json),
         Cmd::Mount {
             peer,
             remote,
@@ -2175,7 +2246,6 @@ pub(crate) async fn async_main() -> Result<()> {
         Cmd::Requests { action: None } if ui_caps.json || cli.json => crate::requests_report::requests_json().await,
         Cmd::Requests { action } => requests_cmd(action).await,
         Cmd::Skill { action } => crate::skill::skill_cmd(action, ui_caps.json || cli.json),
-        Cmd::Dashboard { no_open, port } => crate::dashboard::dashboard_cmd(no_open, port, &server, ui_caps.json || cli.json).await,
         Cmd::Demo { auto, step, speed, reduced_motion } => {
             crate::demo::demo_cmd(crate::demo::Opts { auto, step, speed, reduced_motion }).await
         }

@@ -1107,12 +1107,12 @@ mod imp {
 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let p = path.clone();
-            let client = tokio::spawn(async move { try_open_at(&p, "popos", 22).await });
+            let client = tokio::spawn(async move { try_open_at(&p, "homebox", 22).await });
 
             let req = rx.recv().await.expect("request reached the loop");
             match &req.kind {
                 ReqKind::Open { peer, rport } => {
-                    assert_eq!(peer, "popos");
+                    assert_eq!(peer, "homebox");
                     assert_eq!(*rport, 22);
                 }
                 _ => panic!("expected an Open request"),
