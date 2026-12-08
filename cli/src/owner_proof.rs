@@ -4564,9 +4564,12 @@ pub(crate) async fn pending_cmd(
     yes: bool,
 ) -> Result<()> {
     let config_dir = crate::settings::config_dir();
-    // Your own devices added without owner proof wait here, offered once.
-    match crate::own_device::backfill(&config_dir) {
-        Ok(names) if !names.is_empty() && !json_output => ui::say(&format!(
+    // Your own devices added without owner proof wait here, offered once,
+    // and only to a person at the prompt: a script's `--json` or `--yes`
+    // confirm signs what it queued, never an Enrol it did not ask for.
+    let offer = crate::own_device::backfill_runs(json_output, yes, interactive_allowed());
+    match if offer { crate::own_device::backfill(&config_dir) } else { Ok(Vec::new()) } {
+        Ok(names) if !names.is_empty() => ui::say(&format!(
             "Your own {} not enrolled in your mesh yet; {} queued below.",
             if names.len() == 1 { format!("device {} is", names[0]) } else { format!("devices {} are", names.join(", ")) },
             if names.len() == 1 { "its enrolment is" } else { "their enrolments are" },

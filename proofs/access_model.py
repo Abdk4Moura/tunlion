@@ -145,7 +145,8 @@ Invariants:
               that owner-enrols it and that inviter
   OWNADD      a device the owner adds as his own is owner-enrolled iff an owner
               credential signed its Enrol: one touch at the add, or the queued
-              item confirmed later; the fleet certificate and the introduction
+              item confirmed later, ending with the device's access; the fleet
+              certificate and the introduction
               enrol nothing, a person or runner is never enrolled by the add, and
               a device recorded as an own-device join is offered once
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
@@ -2669,7 +2670,7 @@ def accept_own_join(objs, inviter, joiner, kind, until, at_hand, mutant=None):
     out = introduce(objs, inviter, joiner, until, ["files"]) + [("fleetcert", joiner, until, kind, "USER")]
     if not (kind == "device" or mutant == "add-enrols-person") or mutant == "add-skips-enrol":
         return out, []
-    enrol = ("enrol", joiner, FOREVER)
+    enrol = ("enrol", joiner, FOREVER if mutant == "enrol-outlives-access" else until)
     if mutant == "enrol-by-device-key":
         return out + [enrol + (inviter,)], []
     if at_hand:
@@ -2696,7 +2697,8 @@ def backfill_own(objs, offered, mutant=None):
         has = any(x[0] == "enrol" and x[1] == o[1] and e.cred_ok(x[-1]) for x in objs)
         if not has and (o[1] not in offered or mutant == "backfill-repeats"):
             out.append(o[1])
-    return [("enrol", d, FOREVER) for d in out]
+    ends = {o[1]: o[2] for o in objs if o[0] == "fleetcert"}
+    return [("enrol", d, FOREVER if mutant == "enrol-outlives-access" else ends[d]) for d in out]
 
 
 def own_add_check(mutant=None):
@@ -2724,6 +2726,8 @@ def own_add_check(mutant=None):
                         return n, f"OWNADD violated: the owner's own device added with {at_hand} at hand is not enrolled"
                     if kind == "device" and not at_hand and not queued:
                         return n, "OWNADD violated: the owner's own device added with nothing at hand left nothing to confirm"
+                    if Engine(o, local, 10).owner_enrolled("x1"):
+                        return n, "OWNADD violated: the own device's enrolment outlived its access (ended at 9)"
                     if later is None:
                         continue
                     o2 = confirm_queued(o, queued, "pk1" if later == "owner" and "pk1" in owner
@@ -2740,7 +2744,7 @@ def own_add_check(mutant=None):
         old = objs + [("fleetcert", "x1", 9, "device", "USER")]
         n += 1
         first = backfill_own(old, set(), mutant)
-        if first != [("enrol", "x1", FOREVER)]:
+        if first != [("enrol", "x1", 9)]:
             return n, f"OWNADD violated: a device added before was offered {first}"
         if backfill_own(old, {"x1"}, mutant):
             return n, "OWNADD violated: a device added before was offered a second time"
@@ -2760,6 +2764,7 @@ OWNADD_MUTANTS = [
     ("enrol-by-device-key", "the inviter's device key signs the Enrol"),
     ("backfill-repeats", "a device added before is offered every time"),
     ("backfill-any-kind", "a person's or a runner's device is offered as the owner's own"),
+    ("enrol-outlives-access", "the own device's Enrol has no end while its access ends"),
     ("adopt-from-any-paired", "a rootless device adopts a root from any device it paired"),
     ("adopt-unsolicited", "a rootless device adopts a root it did not ask for"),
     ("adopt-from-other-fleet", "a rootless device adopts a root from a device of another fleet"),

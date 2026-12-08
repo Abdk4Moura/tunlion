@@ -74,6 +74,21 @@ pub(crate) struct Candidate {
     pub(crate) ephemeral: bool,
     /// Owner-enrolled in this store already.
     pub(crate) enrolled: bool,
+    /// When its access ends (the record's `principalExpires`), if bounded:
+    /// its Enrol ends then too, never later.
+    pub(crate) access_end: Option<u64>,
+}
+
+/// Whether `pending` offers the own-device Enrols in this run: only to a
+/// person at the prompt, never under `--json` or `--yes`, where a script
+/// signs only what it queued. Pure.
+pub(crate) fn backfill_runs(json: bool, yes: bool, interactive: bool) -> bool {
+    interactive && !json && !yes
+}
+
+/// The Enrol for `c`: until its access ends, or with no end. Pure.
+pub(crate) fn enrol_for(c: &Candidate) -> Object {
+    Object::Enrol { device: c.key, until: c.access_end }
 }
 
 /// Whether `c` is the owner's own device, as far as the offer may trust:
@@ -85,11 +100,16 @@ pub(crate) fn is_own(c: &Candidate, me: &DeviceKey) -> bool {
 
 /// The own devices to offer an `Enrol` for now: [`is_own`], not enrolled,
 /// never offered. Pure.
-pub(crate) fn to_offer<'a>(cands: &'a [Candidate], me: &DeviceKey, offered: &BTreeSet<String>) -> Vec<&'a Candidate> {
+pub(crate) fn to_offer<'a>(
+    cands: &'a [Candidate],
+    me: &DeviceKey,
+    offered: &BTreeSet<String>,
+    now: u64,
+) -> Vec<&'a Candidate> {
     let mut seen = BTreeSet::new();
     cands
         .iter()
-        .filter(|c| is_own(c, me) && !c.enrolled)
+        .filter(|c| is_own(c, me) && !c.enrolled && c.access_end.is_none_or(|end| end > now))
         .filter(|c| !offered.contains(&device_id(&c.key)))
         .filter(|c| seen.insert(c.key))
         .collect()
@@ -117,6 +137,7 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
                 recorded_own: r["invitedAs"].as_str() == Some("device"),
                 ephemeral: filament_peerloop::recv::store::record_is_ephemeral(r),
                 enrolled: is_owner_enrolled(ps.store(), Some(me), ps.local_state(), &cert.device_pub, now),
+                access_end: r["principalExpires"].as_u64().filter(|e| *e > 0),
                 name,
             })
         })
@@ -132,11 +153,11 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let ps = open_initialized_store(config_dir, OwnerVerifier::tunlion())?;
     let cands = candidates(&ps, &me);
-    let offer = to_offer(&cands, &me, &load_offered(config_dir));
+    let offer = to_offer(&cands, &me, &load_offered(config_dir), now_utc_secs());
     if offer.is_empty() {
         return Ok(Vec::new());
     }
-    let objects: Vec<Object> = offer.iter().map(|c| Object::Enrol { device: c.key, until: None }).collect();
+    let objects: Vec<Object> = offer.iter().map(|c| enrol_for(c)).collect();
     owner_sign::queue(&objects, me)?;
     let keys: Vec<DeviceKey> = offer.iter().map(|c| c.key).collect();
     mark_offered(config_dir, &keys)?;
@@ -158,10 +179,10 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     // again: certified by this owner, recorded as his own device, not
     // ephemeral. Anything else is not offered.
     let cands = candidates(&ps, &me);
-    if !cands.iter().any(|c| c.name == name && c.key == dev && is_own(c, &me)) {
+    let Some(joined) = cands.iter().find(|c| c.name == name && c.key == dev && is_own(c, &me)) else {
         return Ok(());
-    }
-    let object = Object::Enrol { device: dev, until: None };
+    };
+    let object = enrol_for(joined);
     // One touch: a key at hand here (Touch ID, this device's owner-device
     // key). The phrase is never at hand: it is not asked for here.
     let at_hand = offered_touchid_key(&config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some()
@@ -203,6 +224,7 @@ mod tests {
             recorded_own: true,
             ephemeral: false,
             enrolled: false,
+            access_end: None,
         }
     }
 
@@ -222,7 +244,25 @@ mod tests {
             Candidate { key: me, ..cand(6) },
             cand(7),
         ];
-        assert_eq!(names(to_offer(&cands, &me, &BTreeSet::new())), ["d1", "d7"]);
+        assert_eq!(names(to_offer(&cands, &me, &BTreeSet::new(), 100)), ["d1", "d7"]);
+    }
+
+    #[test]
+    fn a_bounded_device_is_enrolled_until_its_access_ends_and_an_ended_one_not_at_all() {
+        let me = [9u8; 32];
+        let cands = vec![Candidate { access_end: Some(500), ..cand(1) }, Candidate { access_end: Some(50), ..cand(2) }, cand(3)];
+        let got = to_offer(&cands, &me, &BTreeSet::new(), 100);
+        assert_eq!(names(got.clone()), ["d1", "d3"], "the device whose access ended at 50 is not offered");
+        assert_eq!(enrol_for(got[0]), Object::Enrol { device: [1; 32], until: Some(500) });
+        assert_eq!(enrol_for(got[1]), Object::Enrol { device: [3; 32], until: None });
+    }
+
+    #[test]
+    fn only_a_person_at_the_prompt_is_offered_the_enrols() {
+        assert!(backfill_runs(false, false, true));
+        assert!(!backfill_runs(true, false, true), "--json");
+        assert!(!backfill_runs(false, true, true), "--yes");
+        assert!(!backfill_runs(false, false, false), "no terminal");
     }
 
     #[test]
@@ -230,16 +270,16 @@ mod tests {
         let me = [9u8; 32];
         let cands = vec![cand(1), cand(2)];
         let offered: BTreeSet<String> = [device_id(&[1u8; 32])].into_iter().collect();
-        assert_eq!(names(to_offer(&cands, &me, &offered)), ["d2"]);
+        assert_eq!(names(to_offer(&cands, &me, &offered, 100)), ["d2"]);
         let all: BTreeSet<String> = [device_id(&[1u8; 32]), device_id(&[2u8; 32])].into_iter().collect();
-        assert!(to_offer(&cands, &me, &all).is_empty());
+        assert!(to_offer(&cands, &me, &all, 100).is_empty());
     }
 
     #[test]
     fn two_records_of_one_key_offer_it_once() {
         let me = [9u8; 32];
         let cands = vec![cand(1), Candidate { name: "again".into(), ..cand(1) }];
-        assert_eq!(names(to_offer(&cands, &me, &BTreeSet::new())), ["d1"]);
+        assert_eq!(names(to_offer(&cands, &me, &BTreeSet::new(), 100)), ["d1"]);
     }
 
     #[test]
