@@ -84,7 +84,12 @@ jobs:
             case "$st" in C/sheet|C/shell|C/code|C/long|C/remote|C/rwait|C/rcode|C/make|C/making|C/mcode|C/mdone|C/cancelled|A/join|A/rename) name="sheet-$name" ;; esac
             for t in light dark; do
               TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
-              case "$st" in B/*)
+              case "$st" in B/loading)
+                # The popover's first-read state is a pulse and one line; the
+                # window's render is the evidence (render-check's ink floor
+                # is for panels with content).
+                ;;
+              B/*)
                 pflag=""
                 case "$st" in B/files|B/other|B/touch|B/cancelledproof) pflag=--preview ;; esac
                 TZ=UTC $bin --png "../popover-renders/pop-${st#B/}-$t.png" --theme "$t" --state "$st" $pflag ;;
