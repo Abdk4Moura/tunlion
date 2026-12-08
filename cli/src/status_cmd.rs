@@ -9,6 +9,7 @@
 //! and no dependency this group calls is gated (checked with cfg-pair awareness).
 //! No spawns and no nested fns either. All six are called from non-test modules, so
 //! the crate-root re-export is a single unconditional group.
+use crate::exit_codes::{err, ExitKind};
 use crate::DeadlineClock;
 use crate::PRINCIPAL_STATE_LAPSED;
 use crate::PRINCIPAL_STATE_REVOKED;
@@ -26,6 +27,7 @@ use crate::pidfile;
 use crate::request_entries;
 use crate::ui;
 use crate::up_log;
+use std::io::IsTerminal;
 use anyhow::{Result, anyhow};
 use filament_peerloop::authkey_access::SelfMembership;
 use serde_json::{Value, json};
@@ -861,161 +863,632 @@ mod deadline_text_tests {
 
 /// CLI handler for `tunlion requests`
 pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
+    // One JSON document, nothing else: the report the tray and the window read.
+    if crate::exit_codes::json_mode() {
+        return crate::requests_report::requests_json().await;
+    }
     match action {
-        None | Some(RequestsAction::List { all: false }) => {
-            let reply = crate::ctl::try_list_pending().await;
-            match reply {
-                Some(v) => ui::say(&fleet_ui::requests::render_requests(&request_entries(
-                    &v, false,
-                ))),
-                // `None` means the control socket did not answer, which is not
-                // the same as "no daemon". Saying "not running" while `status`
-                // shows it up is the contradiction a first-time-user test hit.
-                None => match crate::shell_support::daemon_alive() {
-                    Some(pid) => ui::say(&format!(
-                        "  the daemon is running (pid {pid}) but did not answer on its control socket at {}; \
-                         check `tunlion up`'s output for why",
-                        crate::ctl::control_sock_path().display()
-                    )),
-                    None => ui::say("  daemon not running; no pending request state"),
-                },
+        None => requests_list(false).await,
+        Some(RequestsAction::List { all }) => requests_list(all).await,
+        Some(RequestsAction::Approve { id, allow, duration }) => match id {
+            Some(id) if signed_id(&id) => approve_signed(&id, allow.as_deref(), duration.as_deref()).await,
+            Some(id) => approve_legacy(&id, allow, duration).await,
+            None => pick_and_answer(false).await,
+        },
+        Some(RequestsAction::Deny { id }) => match id {
+            Some(id) if signed_id(&id) => deny_signed(&id).await,
+            Some(id) => deny_legacy(&id).await,
+            None => pick_and_answer(true).await,
+        },
+    }
+}
+
+/// Whether a request id is a signed request's (hex, at least 8 digits) rather
+/// than the consent store's decimal number (docs/requests-contract.md 5). Pure.
+fn signed_id(id: &str) -> bool {
+    id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The plain, non-interactive list (3.5): live rows, the hidden count, the
+/// footer, and a prose line for an older peer's consent asks (which have no
+/// signed card; a working command is printed for them, C4).
+async fn requests_list(all: bool) -> Result<()> {
+    // C6's verbose view is the one `-v` names, and the hidden-count line
+    // prints `tunlion requests -v`, so the flag must show them.
+    let all = all || matches!(ui::verbosity(), ui::Level::Debug | ui::Level::Trace);
+    let now = crate::capability::now_secs();
+    let rows = crate::requests_report::signed_rows_here(now);
+    let live: Vec<&crate::requests_report::SignedRow> =
+        rows.iter().filter(|r| crate::requests_report::live_answerable(r)).collect();
+    // Older requests this device could have answered: answered, withdrawn or
+    // expired, which the default view leaves out (C6). Our own asks waiting
+    // elsewhere are not "hidden" here.
+    let hidden = rows
+        .iter()
+        .filter(|r| (r.request.answer_here || r.request.owner_here) && r.request.state != "open")
+        .count();
+    let interactive = !all
+        && ui::caps().live
+        && std::io::stdin().is_terminal()
+        && crate::policy::interactive_allowed();
+    // An older tunlion's consent ask has no signed card (there is no device
+    // key here to sign an answer with). When it is the only thing waiting, it
+    // keeps its own list; the prose line below says how to answer it.
+    let legacy = crate::ctl::try_list_pending().await;
+    let legacy_rows = legacy
+        .as_ref()
+        .map(|v| request_entries(v, false))
+        .unwrap_or_default();
+    if live.is_empty() && !all && !legacy_rows.is_empty() {
+        ui::say(&fleet_ui::requests::render_requests(&legacy_rows));
+        return Ok(());
+    }
+    if interactive {
+        return requests_screen(&live, now).await;
+    }
+    if live.is_empty() && !all {
+        ui::say(&format!("  {}", crate::request_flow::NOTHING_WAITING));
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, crate::request_flow::NEW_REQUESTS_HERE)));
+    } else {
+        let mut plain: Vec<crate::request_flow::PlainRow> = Vec::new();
+        if all {
+            for r in rows.iter() {
+                let mut row = plain_row(r);
+                if r.request.state != "open" {
+                    row.wants = None;
+                    row.ago = format!("{} · {}", row.ago, r.request.state);
+                }
+                plain.push(row);
+            }
+        } else {
+            for r in &live {
+                plain.push(plain_row(r));
             }
         }
-        Some(RequestsAction::List { all: true }) => {
-            let reply = crate::ctl::try_list_pending().await;
-            match reply {
-                Some(v) => ui::say(&fleet_ui::requests::render_requests(&request_entries(
-                    &v, true,
-                ))),
-                None => ui::say("  daemon not running; no request state"),
+        for line in crate::request_flow::plain_rows(&plain) {
+            ui::say(&line);
+        }
+        if hidden > 0 && !all {
+            ui::say(&format!("  {}", crate::request_flow::hidden_line(hidden)));
+        }
+        if !live.is_empty() {
+            ui::say(&format!("  {}", crate::request_flow::LIST_FOOTER));
+        }
+    }
+    // Mixed: signed cards above, an older peer's asks named after them.
+    if let Some(v) = legacy {
+        let ids: Vec<u64> = v
+            .get("requests")
+            .and_then(|r| r.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter(|r| r["status"].as_str() == Some("pending"))
+                    .filter_map(|r| r["id"].as_u64())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(id) = ids.first().filter(|_| !live.is_empty()) {
+            ui::say(&format!(
+                "  {} requests from an older tunlion are waiting; approve them by their id:  tunlion requests approve {id}",
+                ids.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One row of the plain list, with names only (P6).
+fn plain_row(r: &crate::requests_report::SignedRow) -> crate::request_flow::PlainRow {
+    let verb = crate::request_flow::VerbTag::from_wire(&r.request.verb).unwrap_or(crate::request_flow::VerbTag::Shell);
+    crate::request_flow::PlainRow {
+        name: r.request.asker.clone(),
+        verb,
+        on: if r.request.answer_here {
+            crate::request_flow::here_in_sentence()
+        } else {
+            r.request.target.clone()
+        },
+        ago: crate::request_flow::ago_text(crate::capability::now_secs(), r.request.made),
+        wants: r.request.wants.as_deref().and_then(|w| {
+            crate::request_flow::wants_phrase(Some(w)).map(|s| s.trim_start_matches("wants ").to_string())
+        }),
+    }
+}
+
+/// The interactive card list (3.4): the open requests waiting on this device,
+/// newest first, one card each, answered in place.
+async fn requests_screen(live: &[&crate::requests_report::SignedRow], now: u64) -> Result<()> {
+    if live.is_empty() {
+        ui::say(&format!("  {}", crate::request_flow::NOTHING_WAITING));
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Dim, crate::request_flow::NEW_REQUESTS_HERE)));
+        return Ok(());
+    }
+    let mut rows: Vec<crate::requests_report::SignedRow> = live.iter().map(|r| (**r).clone()).collect();
+    rows.sort_by(|a, b| b.request.made.cmp(&a.request.made));
+    let today = crate::request_flow::today_end(now);
+    let creds = crate::request_flow::credentials_here();
+    let mut cards: Vec<crate::request_flow::ScreenCard> = rows
+        .iter()
+        .map(|r| crate::request_flow::ScreenCard::new(answer_card(r, &creds, now, today)))
+        .collect();
+    let header = crate::request_flow::list_header(rows.len());
+    let mut answer = |ci: usize, accept: bool, pick: &str| -> Result<crate::request_flow::AnswerDone> {
+        let row = rows[ci].clone();
+        let verb = crate::request_flow::VerbTag::from_wire(&row.request.verb)
+            .unwrap_or(crate::request_flow::VerbTag::Shell);
+        // A second answer, or a request answered, withdrawn or expired
+        // meanwhile, is refused: read the state again before signing (2.4).
+        let fresh = crate::requests_report::signed_rows_here(now)
+            .into_iter()
+            .find(|r| r.request.id == row.request.id);
+        let Some(fresh) = fresh else {
+            return Ok(crate::request_flow::AnswerDone::Gone { done: "No longer waiting".into() });
+        };
+        if fresh.request.state != "open" {
+            let device = fresh.request.route.device.clone().unwrap_or_default();
+            return Ok(crate::request_flow::AnswerDone::Gone {
+                done: crate::request_flow::done_elsewhere(&fresh.request.state, &device),
+            });
+        }
+        let hash = match hex::decode(&row.request.id).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
+            Some(h) => h,
+            None => return Ok(crate::request_flow::AnswerDone::Gone { done: "No longer waiting".into() }),
+        };
+        let on = if row.request.answer_here {
+            crate::request_flow::here_in_sentence()
+        } else {
+            row.request.target.clone()
+        };
+        let len = crate::request_flow::len_label(
+            &crate::api_types::card_lengths(row.request.wants.as_deref())
+                .into_iter()
+                .find(|(v, _)| v.as_str() == pick)
+                .map(|(_, l)| l)
+                .unwrap_or_default(),
+        );
+        if accept {
+            let end = crate::request_flow::pick_end(pick, now, today);
+            let object = crate::request_flow::answer_object(hash, &row.asker_key, &row.target_key, verb, end);
+            let signed = if row.request.answer_here {
+                crate::request_flow::sign_this_device(object)
+            } else if let Some(proof) = creds.first() {
+                crate::request_flow::sign_here(proof.proof, object)
+            } else {
+                return Ok(crate::request_flow::AnswerDone::Disabled {
+                    line: crate::request_flow::answer_elsewhere_line(&row.request.target, &crate::display_name()),
+                });
+            };
+            match signed {
+                Ok(signed) => {
+                    crate::request_flow::record(&signed)?;
+                    Ok(crate::request_flow::AnswerDone::Signed {
+                        done: crate::request_flow::done_accepted(&len),
+                        result: Some(crate::request_flow::result_accepted(
+                            &row.request.asker,
+                            verb,
+                            &on,
+                            end,
+                            now,
+                        )),
+                        ok: true,
+                    })
+                }
+                Err(_) => Ok(crate::request_flow::AnswerDone::Disabled {
+                    line: crate::request_flow::answer_elsewhere_line(&row.request.target, &crate::display_name()),
+                }),
+            }
+        } else {
+            let object = crate::request_flow::withdraw_object(hash);
+            let signed = if row.request.answer_here {
+                crate::request_flow::sign_this_device(object)
+            } else if let Some(proof) = creds.first() {
+                crate::request_flow::sign_here(proof.proof, object)
+            } else {
+                return Ok(crate::request_flow::AnswerDone::Disabled {
+                    line: crate::request_flow::answer_elsewhere_line(&row.request.target, &crate::display_name()),
+                });
+            };
+            match signed {
+                Ok(signed) => {
+                    crate::request_flow::record(&signed)?;
+                    Ok(crate::request_flow::AnswerDone::Signed {
+                        done: crate::request_flow::done_declined(),
+                        result: Some(crate::request_flow::result_declined()),
+                        ok: false,
+                    })
+                }
+                Err(_) => Ok(crate::request_flow::AnswerDone::Disabled {
+                    line: crate::request_flow::answer_elsewhere_line(&row.request.target, &crate::display_name()),
+                }),
             }
         }
-        Some(RequestsAction::Approve {
-            id,
-            allow,
-            duration,
-        }) => {
-            let now = crate::capability::now_secs();
-            let req = local_request(id);
-            // What to grant: the capability asked for, unless --allow names
-            // one (which must still match it; the daemon checks).
-            let allow = match (allow, req.as_ref()) {
-                (Some(a), _) => a,
-                (None, Some(r)) => r.capability.clone(),
-                (None, None) => return Err(request_reply_missing(id, "approve")),
-            };
-            let asked = req.as_ref().and_then(|r| r.ask());
-            let plan = approve_window(duration.as_deref(), asked, now, approve_can_confirm())
-                .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e))?;
-            let window = match plan {
-                ApprovePlan::Grant(w) => w,
-                ApprovePlan::ConfirmNoEnd => {
-                    let peer = req.as_ref().map(|r| r.peer.as_str()).unwrap_or("the device");
-                    if confirm_no_end(peer, &allow)? {
-                        filament_peerloop::consent::Ask::NoEnd
-                    } else {
-                        return Err(crate::exit_codes::err(
-                            crate::exit_codes::ExitKind::Denied,
-                            format!("Nothing granted. To grant a bounded window instead: tunlion requests approve {id} --for 1d"),
-                        ));
-                    }
-                }
-            };
-            let expires = match window {
-                filament_peerloop::consent::Ask::For(s) => Some(now.saturating_add(s)),
-                filament_peerloop::consent::Ask::NoEnd => None,
-            };
-            let why_window = window_reason(duration.is_some(), asked, window);
-            // A revoked, forgotten or expired device cannot be let in by a
-            // grant: the gate refuses it first. Approving used to exit 0 with
-            // "ok ... can act as you" while every open was still refused.
-            if let Some(req) = req {
-                if let Some(bar) = crate::request_bar(&req.peer) {
-                    crate::withdraw_requests_for(&req.peer);
-                    return Err(crate::exit_codes::err(
-                        crate::exit_codes::ExitKind::Denied,
-                        crate::request_bar_refusal(id, &req.peer, bar),
-                    ));
-                }
+    };
+    let end = crate::request_flow::run_screen(
+        &mut cards,
+        false,
+        Some(header.as_str()),
+        crate::request_flow::LIST_LEGEND,
+        &mut answer,
+    )?;
+    match end {
+        crate::request_flow::ScreenEnd::AllAnswered => {
+            ui::say(&format!("  {}", crate::request_flow::NOTHING_ELSE));
+            Ok(())
+        }
+        crate::request_flow::ScreenEnd::Interrupted => std::process::exit(130),
+        _ => Ok(()),
+    }
+}
+
+/// The answerer's card for one signed request (3.4): who, what, which device,
+/// until, and the credential the accept button names.
+fn answer_card(
+    r: &crate::requests_report::SignedRow,
+    creds: &[crate::request_flow::HereProof],
+    now: u64,
+    today: u64,
+) -> crate::request_flow::Card {
+    let verb = crate::request_flow::VerbTag::from_wire(&r.request.verb).unwrap_or(crate::request_flow::VerbTag::Shell);
+    let answer_here = r.request.answer_here;
+    let proof = if answer_here { None } else { creds.first().map(|c| c.proof) };
+    let facts = crate::request_flow::Facts {
+        asker: r.request.asker.clone(),
+        asker_kind: r.asker_kind,
+        target: r.request.target.clone(),
+        target_is_here: answer_here,
+        verb,
+        as_root: false,
+        wants: r.request.wants.clone(),
+        made: r.request.made,
+        note: r.request.note.clone(),
+        holds_until: None,
+        lockdown: false,
+        target_headless: false,
+        kind: if answer_here { crate::request_flow::Kind::Here } else { crate::request_flow::Kind::Proof },
+        proof,
+        one_touch: false,
+    };
+    let mut card = crate::request_flow::Card::build(&facts, now, today);
+    if !answer_here && proof.is_none() {
+        card.disable(crate::request_flow::answer_elsewhere_line(&r.request.target, &crate::display_name()));
+    }
+    card
+}
+
+/// A bare `requests approve` / `requests deny` (C0): a picker of the open
+/// requests, by their card title (names, never ids).
+async fn pick_and_answer(decline: bool) -> Result<()> {
+    let now = crate::capability::now_secs();
+    let rows: Vec<crate::requests_report::SignedRow> = crate::requests_report::signed_rows_here(now)
+        .into_iter()
+        .filter(crate::requests_report::live_answerable)
+        .collect();
+    if rows.is_empty() {
+        ui::say(&format!("  {}", crate::request_flow::NOTHING_WAITING));
+        return Ok(());
+    }
+    if !(ui::caps().live && std::io::stdin().is_terminal() && crate::policy::interactive_allowed()) {
+        let first = &rows[0];
+        if decline {
+            crate::bail_usage!(
+                "a request id is needed: list them with `tunlion requests`, then withdraw the first: tunlion requests deny {id}",
+                id = first.request.id
+            );
+        } else {
+            crate::bail_usage!(
+                "a request id is needed: list them with `tunlion requests`, then answer the first: tunlion requests approve {id}",
+                id = first.request.id
+            );
+        }
+    }
+    let labels: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let verb = crate::request_flow::VerbTag::from_wire(&r.request.verb)
+                .unwrap_or(crate::request_flow::VerbTag::Shell);
+            format!("{} asks to {}", r.request.asker, verb.words(false))
+        })
+        .collect();
+    let Some(picked) = crate::codeentry::pick("Answer a request", &labels)? else {
+        return Ok(());
+    };
+    let id = rows[picked].request.id.clone();
+    if decline {
+        deny_signed(&id).await
+    } else {
+        approve_signed(&id, None, None).await
+    }
+}
+
+/// `requests approve <hex>`: sign the answer with the credential that can,
+/// exactly the length picked (REQ-CARD), and say what was granted (2.4).
+async fn approve_signed(id: &str, allow: Option<&str>, duration: Option<&str>) -> Result<()> {
+    let now = crate::capability::now_secs();
+    let rows = crate::requests_report::signed_rows_here(now);
+    let Some(row) = find_signed(&rows, id) else {
+        crate::bail_usage!("no request {id} is waiting; `tunlion requests` lists the open ones");
+    };
+    let verb = crate::request_flow::VerbTag::from_wire(&row.request.verb).unwrap_or(crate::request_flow::VerbTag::Shell);
+    if row.request.mine {
+        crate::bail_usage!(
+            "request {} is yours; wait for its answer, or withdraw it: tunlion requests deny {}",
+            short_id(&row.request.id),
+            row.request.id
+        );
+    }
+    if row.request.state != "open" {
+        return Err(err(ExitKind::Denied, "No longer waiting. Nothing was granted."));
+    }
+    if let Some(a) = allow {
+        if !allow_matches(a, verb) {
+            crate::bail_usage!(
+                "request {} asks to {}; --allow must name it",
+                short_id(&row.request.id),
+                verb.words(false)
+            );
+        }
+    }
+    let (_pick, end) = choose_length(row, duration, now)?;
+    let Some(hash) = decode_id(&row.request.id) else {
+        crate::bail_usage!("request {} is not a request id", row.request.id);
+    };
+    let object = crate::request_flow::answer_object(hash, &row.asker_key, &row.target_key, verb, end);
+    let signed = if row.request.answer_here {
+        crate::request_flow::sign_this_device(object)?
+    } else if let Some(proof) = crate::request_flow::credentials_here().first().map(|c| c.proof) {
+        // The owner's own devices, answered from the primary: the one touch is
+        // the OS presence prompt (or the file owner key, which has none).
+        crate::request_flow::sign_here(proof, object)?
+    } else {
+        return Err(err(
+            ExitKind::Denied,
+            "The owner's answer needs one touch, and no owner key is at hand here. Answer it on your primary device:  tunlion requests",
+        ));
+    };
+    crate::request_flow::record(&signed)?;
+    let on = if row.request.answer_here {
+        crate::request_flow::here_in_sentence()
+    } else {
+        row.request.target.clone()
+    };
+    ui::say(&format!(
+        "  {}",
+        crate::request_flow::result_accepted(&row.request.asker, verb, &on, end, now)
+    ));
+    Ok(())
+}
+
+/// `requests deny <hex>`: a decline from the target, or the asker's own
+/// withdraw (the same object: an answer with no scope, told apart by signer).
+async fn deny_signed(id: &str) -> Result<()> {
+    let now = crate::capability::now_secs();
+    let rows = crate::requests_report::signed_rows_here(now);
+    let Some(row) = find_signed(&rows, id) else {
+        crate::bail_usage!("no request {id} is waiting; `tunlion requests` lists the open ones");
+    };
+    if row.request.state != "open" {
+        return Err(err(ExitKind::Denied, crate::request_flow::result_gone(&row.request.asker)));
+    }
+    let Some(hash) = decode_id(&row.request.id) else {
+        crate::bail_usage!("request {} is not a request id", row.request.id);
+    };
+    let object = crate::request_flow::withdraw_object(hash);
+    let signed = if row.request.answer_here || row.request.mine {
+        crate::request_flow::sign_this_device(object)?
+    } else if let Some(proof) = crate::request_flow::credentials_here().first().map(|c| c.proof) {
+        crate::request_flow::sign_here(proof, object)?
+    } else {
+        return Err(err(
+            ExitKind::Denied,
+            "The owner's answer needs one touch, and no owner key is at hand here. Answer it on your primary device:  tunlion requests",
+        ));
+    };
+    crate::request_flow::record(&signed)?;
+    if row.request.mine {
+        ui::say("  Withdrawn. Nothing was granted.");
+    } else {
+        ui::say(&format!("  {}", crate::request_flow::result_declined()));
+    }
+    Ok(())
+}
+
+/// The row whose id starts with `id` (a prefix is enough to name one).
+fn find_signed<'a>(
+    rows: &'a [crate::requests_report::SignedRow],
+    id: &str,
+) -> Option<&'a crate::requests_report::SignedRow> {
+    let want = id.to_ascii_lowercase();
+    rows.iter().find(|r| r.request.id.starts_with(&want))
+}
+
+/// A hash from a request id. Pure.
+fn decode_id(id: &str) -> Option<[u8; 32]> {
+    hex::decode(id).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+}
+
+/// The first 8 characters of a request id, for an error that has to name it
+/// (ids are `--json`/verbose material, P6, so this never leads a row).
+fn short_id(id: &str) -> &str {
+    let end = id.char_indices().nth(8).map(|(i, _)| i).unwrap_or(id.len());
+    &id[..end]
+}
+
+/// The length a signed answer grants: `--for` when given (never no end), the
+/// one-click length, else a picker in a terminal or a working command (C0).
+fn choose_length(
+    row: &crate::requests_report::SignedRow,
+    duration: Option<&str>,
+    now: u64,
+) -> Result<(String, u64)> {
+    let today = crate::request_flow::today_end(now);
+    if let Some(d) = duration {
+        if d.trim().eq_ignore_ascii_case("never") {
+            return Err(err(
+                ExitKind::Usage,
+                "--for never: a request's answer has an end; pick a length, e.g. --for 1d",
+            ));
+        }
+        let ask = crate::ask_window::parse_window(d, now, false).map_err(|e| {
+            err(ExitKind::Usage, format!("--for: {e}; a request's answer has an end"))
+        })?;
+        if let filament_peerloop::consent::Ask::For(s) = ask {
+            let pick = crate::request_flow::wire_word(s);
+            return Ok((pick.clone(), now.saturating_add(s)));
+        }
+    }
+    if let Some(w) = crate::api_types::accept_window(row.request.wants.as_deref()) {
+        let end = crate::request_flow::pick_end(&w, now, today);
+        return Ok((w, end));
+    }
+    let lengths = crate::api_types::card_lengths(row.request.wants.as_deref());
+    if ui::caps().live && std::io::stdin().is_terminal() && crate::policy::interactive_allowed() {
+        let labels: Vec<String> = lengths.iter().map(|(_, l)| crate::request_flow::len_label(l)).collect();
+        let initial = lengths
+            .iter()
+            .position(|(v, _)| *v == crate::request_flow::default_pick(row.request.wants.as_deref()))
+            .unwrap_or(0);
+        if let crate::codeentry::Picked::Item(i) = crate::codeentry::pick_opts(
+            "How long?",
+            &labels,
+            crate::codeentry::PickOpts {
+                initial,
+                collapse: Some(crate::codeentry::Collapse::Summary),
+                ..Default::default()
+            },
+        )? {
+            let (v, _) = &lengths[i];
+            let end = crate::request_flow::pick_end(v, now, today);
+            return Ok((v.clone(), end));
+        }
+        return Err(err(ExitKind::Denied, "Nothing was granted."));
+    }
+    crate::bail_usage!(
+        "request {} asks for a length this answer does not grant without one you pick: tunlion requests approve {} --for 1d",
+        short_id(&row.request.id),
+        row.request.id
+    )
+}
+
+/// Whether `--allow` names the request's verb: the CLI's capability names and
+/// the wire words are both accepted (existing values, no new flag).
+fn allow_matches(allow: &str, verb: crate::request_flow::VerbTag) -> bool {
+    match verb {
+        crate::request_flow::VerbTag::Shell => allow == "shell",
+        crate::request_flow::VerbTag::Folders => matches!(allow, "folders" | "mount"),
+        crate::request_flow::VerbTag::Files => matches!(allow, "files" | "transfer"),
+    }
+}
+
+/// `requests approve <decimal>`: the consent store's ask, answered by the
+/// daemon (the path an older tunlion's ask takes).
+async fn approve_legacy(id: &str, allow: Option<String>, duration: Option<String>) -> Result<()> {
+    let id: u64 = id
+        .parse()
+        .map_err(|_| err(ExitKind::Usage, format!("'{id}' is not a request id")))?;
+    let now = crate::capability::now_secs();
+    let req = local_request(id);
+    let allow = match (allow, req.as_ref()) {
+        (Some(a), _) => a,
+        (None, Some(r)) => r.capability.clone(),
+        (None, None) => return Err(request_reply_missing(id, "approve")),
+    };
+    let asked = req.as_ref().and_then(|r| r.ask());
+    let plan = approve_window(duration.as_deref(), asked, now, approve_can_confirm())
+        .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e))?;
+    let window = match plan {
+        ApprovePlan::Grant(w) => w,
+        ApprovePlan::ConfirmNoEnd => {
+            let peer = req.as_ref().map(|r| r.peer.as_str()).unwrap_or("the device");
+            if confirm_no_end(peer, &allow)? {
+                filament_peerloop::consent::Ask::NoEnd
+            } else {
+                return Err(crate::exit_codes::err(
+                    crate::exit_codes::ExitKind::Denied,
+                    format!("Nothing granted. To grant a bounded window instead: tunlion requests approve {id} --for 1d"),
+                ));
             }
-            let reply = crate::ctl::try_approve_request(id, &allow, expires).await;
-            match reply {
-                Some(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
-                    // The device already holds it at least as long: an
-                    // approval only widens, so nothing was written.
-                    let peer = v.get("peer").and_then(|v| v.as_str()).unwrap_or("the device");
-                    let cap = v.get("capability").and_then(|v| v.as_str()).unwrap_or(&allow);
-                    ui::say(&format!(
-                        "  {}",
-                        filament_peerloop::consent::approval_unchanged_line(peer, cap, v.get("expires").and_then(|e| e.as_u64()))
-                    ));
-                }
-                Some(v) => {
-                    let peer = v.get("peer").and_then(|v| v.as_str());
-                    let cap = v.get("capability").and_then(|v| v.as_str());
-                    // `expires: null` is a grant with no end (only after the
-                    // owner confirmed it); absent is a malformed reply.
-                    let granted = match v.get("expires") {
-                        Some(Value::Null) if expires.is_none() => Some(None),
-                        Some(e) => e.as_u64().map(Some),
-                        None => None,
+        }
+    };
+    let expires = match window {
+        filament_peerloop::consent::Ask::For(s) => Some(now.saturating_add(s)),
+        filament_peerloop::consent::Ask::NoEnd => None,
+    };
+    let why_window = window_reason(duration.is_some(), asked, window);
+    if let Some(req) = req {
+        if let Some(bar) = crate::request_bar(&req.peer) {
+            crate::withdraw_requests_for(&req.peer);
+            return Err(crate::exit_codes::err(
+                crate::exit_codes::ExitKind::Denied,
+                crate::request_bar_refusal(id, &req.peer, bar),
+            ));
+        }
+    }
+    let reply = crate::ctl::try_approve_request(id, &allow, expires).await;
+    match reply {
+        Some(v) if v.get("unchanged").and_then(|u| u.as_bool()) == Some(true) => {
+            let peer = v.get("peer").and_then(|v| v.as_str()).unwrap_or("the device");
+            let cap = v.get("capability").and_then(|v| v.as_str()).unwrap_or(&allow);
+            ui::say(&format!(
+                "  {}",
+                filament_peerloop::consent::approval_unchanged_line(peer, cap, v.get("expires").and_then(|e| e.as_u64()))
+            ));
+        }
+        Some(v) => {
+            let peer = v.get("peer").and_then(|v| v.as_str());
+            let cap = v.get("capability").and_then(|v| v.as_str());
+            let granted = match v.get("expires") {
+                Some(Value::Null) if expires.is_none() => Some(None),
+                Some(e) => e.as_u64().map(Some),
+                None => None,
+            };
+            match (peer, cap, granted) {
+                (Some(peer), Some(cap), Some(granted_expires)) => {
+                    let expiry = match granted_expires {
+                        Some(t) => format_approval_expiry(t),
+                        None => "no end".to_string(),
                     };
-                    match (peer, cap, granted) {
-                        (Some(peer), Some(cap), Some(granted_expires)) => {
-                            let expiry = match granted_expires {
-                                Some(t) => format_approval_expiry(t),
-                                None => "you revoke it (NO END)".to_string(),
-                            };
-                            ui::say(&format!(
-                                "{} {}",
-                                fleet_ui::requests::render_approve_success(peer, cap, &expiry),
-                                ui::paint(ui::Tone::Dim, &format!("({why_window})"))
-                            ));
-                            // The earliest end applies: an invitation's
-                            // deadline or an owner grant's end before this
-                            // one ends the access sooner. Say so.
-                            let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
-                            if let Some(line) = clamped_line(peer, granted_expires, held) {
-                                ui::say(&format!("  {line}"));
-                            }
-                        }
-                        // The daemon said ok but the reply does not say what
-                        // was granted to whom, or until when. Printing nothing
-                        // and exiting 0 read as success with no evidence.
-                        _ => {
-                            return Err(anyhow!(
-                                "the daemon accepted request {id} but its reply is missing {}; \
-                                 check `tunlion devices --json` for what was granted",
-                                [("peer", peer.is_none()), ("capability", cap.is_none()), ("expiry", granted.is_none())]
-                                    .iter()
-                                    .filter(|(_, missing)| *missing)
-                                    .map(|(f, _)| *f)
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ));
-                        }
+                    ui::say(&format!(
+                        "{} {}",
+                        fleet_ui::requests::render_approve_success(peer, cap, &expiry),
+                        ui::paint(ui::Tone::Dim, &format!("({why_window})"))
+                    ));
+                    let held = crate::access_held_until(peer, cap, crate::capability::now_secs());
+                    if let Some(line) = clamped_line(peer, granted_expires, held) {
+                        ui::say(&format!("  {line}"));
                     }
                 }
-                None => return Err(request_reply_missing(id, "approve")),
-            }
-        }
-        Some(RequestsAction::Deny { id }) => {
-            let peer = local_request(id).map(|request| request.peer);
-            let reply = crate::ctl::try_deny_request(id).await;
-            match reply {
-                Some(_) => {
-                    if let Some(peer) = peer {
-                        ui::say(&fleet_ui::requests::render_deny_success(&peer));
-                    } else {
-                        ui::say(&format!(
-                            "  {} request {id} denied",
-                            ui::paint(ui::Tone::Ok, ui::glyph_ok())
-                        ));
-                    }
+                _ => {
+                    return Err(anyhow!(
+                        "the daemon accepted request {id} but its reply is missing {}; \
+                         check `tunlion devices --json` for what was granted",
+                        [("peer", peer.is_none()), ("capability", cap.is_none()), ("expiry", granted.is_none())]
+                            .iter()
+                            .filter(|(_, missing)| *missing)
+                            .map(|(f, _)| *f)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
                 }
-                None => return Err(request_reply_missing(id, "deny")),
             }
         }
+        None => return Err(request_reply_missing(id, "approve")),
+    }
+    Ok(())
+}
+
+/// `requests deny <decimal>`: the old consent store's decline.
+async fn deny_legacy(id: &str) -> Result<()> {
+    let id: u64 = id
+        .parse()
+        .map_err(|_| err(ExitKind::Usage, format!("'{id}' is not a request id")))?;
+    let peer = local_request(id).map(|request| request.peer);
+    let reply = crate::ctl::try_deny_request(id).await;
+    match reply {
+        Some(_) => match peer {
+            Some(peer) => ui::say(&fleet_ui::requests::render_deny_success(&peer)),
+            None => ui::say(&format!("  request {id} denied")),
+        },
+        None => return Err(request_reply_missing(id, "deny")),
     }
     Ok(())
 }
@@ -1103,7 +1576,6 @@ pub(crate) fn window_reason(
 /// and not `--no-interactive` / TUNLION_NONINTERACTIVE. `--yes` does NOT
 /// count: "no end" is only ever granted by a person or by `--for never`.
 fn approve_can_confirm() -> bool {
-    use std::io::IsTerminal;
     std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal()
         && !crate::NO_INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)

@@ -1282,27 +1282,28 @@ pub(crate) enum RequestsAction {
         #[arg(long)]
         all: bool,
     },
-    /// Approve a pending request by id and grant the capability.
+    /// Approve a pending request and grant the capability.
     ///
-    /// With no flags it grants exactly what was asked, for the window the
-    /// asker asked for (1h when it named none), and says which window it
-    /// chose. An ask for NO END is never granted by a bare approve: a terminal
-    /// asks to confirm, and anything else needs `--for never`.
+    /// With no id it asks which one (a terminal), and with no flags it grants
+    /// exactly what was asked, for the length the asker asked for (1h when it
+    /// named none). A request never offers "no end": an answer has an end.
     Approve {
-        /// Request id (the number `tunlion requests` shows)
-        id: u64,
+        /// Request id: a signed request's hex id (a prefix is enough), or the
+        /// number an older tunlion's consent ask carries
+        id: Option<String>,
         /// Capability to grant (default: the one asked for; must match it)
         #[arg(long)]
         allow: Option<String>,
-        /// How long: 30m, 1h, 2d, 2w, never, "until fri 18:00" (default: what
-        /// was asked, else 1h)
+        /// How long: 30m, 1h, 3d, "until fri 18:00" (default: what was asked,
+        /// else 1h)
         #[arg(long = "for")]
         duration: Option<String>,
     },
-    /// Deny a pending request by id.
+    /// Deny a pending request, or withdraw your own.
     Deny {
-        /// Request id
-        id: u64,
+        /// Request id: a signed request's hex id (a prefix is enough), or the
+        /// number an older tunlion's consent ask carries
+        id: Option<String>,
     },
 }
 

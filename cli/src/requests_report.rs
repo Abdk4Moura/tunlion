@@ -7,8 +7,14 @@
 //! writes nothing: an expired or barred ask is left out of the answer, not
 //! rewritten in the store.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
+
+use filament_peerloop::access_store::{request_rows, PersistentAccessStore, RequestRow};
+
 use crate::api_types as api;
+use crate::request_flow;
 
 /// Access that ends within this window is "ending soon".
 const SOON_SECS: u64 = 7 * 86400;
@@ -93,6 +99,7 @@ pub(crate) fn report(
     devices: &[Value],
     perms: &[Value],
     now: u64,
+    access_requests: Vec<api::AccessRequest>,
 ) -> api::RequestsReport {
     let asks = requests
         .iter()
@@ -130,7 +137,7 @@ pub(crate) fn report(
     ending_soon.sort_by_key(|e| e.ends);
 
     api::RequestsReport {
-        access_requests: vec![],
+        access_requests,
         api_version: api::API_VERSION,
         asks,
         devices: api::DeviceCounts { online, total: counted.len() as u32 },
@@ -150,9 +157,163 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     // (read-only here: left in the store, out of the answer).
     let requests: Vec<crate::PendingRequest> =
         crate::load_requests().into_iter().filter(|r| r.status != "pending" || !crate::request_covered(r, now)).collect();
-    let r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
+    let signed = signed_rows_here(now)
+        .into_iter()
+        .filter(|r| wire_listed(r, now))
+        .map(|r| r.request)
+        .collect();
+    let r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now, signed);
     crate::ui::json_out(&serde_json::to_value(&r)?);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The signed requests (docs/requests-contract.md section 4)
+
+/// The names and owners this device knows, by device key: what a request's
+/// `asker` and `target` read as (P6: names, never keys).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Names {
+    pub by_key: BTreeMap<[u8; 32], String>,
+    pub owner_of: BTreeMap<[u8; 32], [u8; 32]>,
+}
+
+impl Names {
+    /// The name for a device key. A key this device cannot name yet reads as
+    /// `a device`, never as hex.
+    pub(crate) fn name(&self, key: &[u8; 32]) -> String {
+        self.by_key.get(key).cloned().unwrap_or_else(|| "a device".to_string())
+    }
+
+    /// The owner fingerprint of a device, when a certificate here says.
+    pub(crate) fn owner(&self, key: &[u8; 32]) -> Option<[u8; 32]> {
+        self.owner_of.get(key).copied()
+    }
+}
+
+/// The local name and owner, added to a map (this device need not be paired
+/// with itself).
+pub(crate) fn add_here(names: &mut Names, me: &[u8; 32], owner: Option<[u8; 32]>) {
+    names.by_key.entry(*me).or_insert_with(crate::display_name);
+    if let Some(o) = owner {
+        names.owner_of.entry(*me).or_insert(o);
+    }
+}
+
+/// Every device name and owner known here, by key. Reads the same stores
+/// `devices` does; writes nothing.
+pub(crate) fn names_here() -> Names {
+    let mut names = Names::default();
+    for known in crate::device_names::known_devices() {
+        let Some(key) = known.key else { continue };
+        names.by_key.entry(key).or_insert(known.name.clone());
+        if let Some(cert) = crate::device_view::device_cert_for(&known.name) {
+            names.owner_of.entry(key).or_insert(cert.user_pub);
+        }
+    }
+    if let Ok(me) = crate::overlay::overlay_pubkey_bytes() {
+        add_here(&mut names, &me, request_flow::local_owner());
+    }
+    names
+}
+
+/// One signed request with what the CLI needs to answer it: the wire shape it
+/// reports, its two device keys and its state.
+#[derive(Clone, Debug)]
+pub(crate) struct SignedRow {
+    pub request: api::AccessRequest,
+    pub asker_key: [u8; 32],
+    pub target_key: [u8; 32],
+    /// Who asks, as the card says it: a device of the owner, or a person.
+    pub asker_kind: crate::request_flow::AskKind,
+}
+
+/// The contract's listing rule over a named row (4): a request this device or
+/// one of its owner's devices can answer while it is open, and every request
+/// this device asked until it expires, in any state. Pure.
+pub(crate) fn wire_listed(row: &SignedRow, now: u64) -> bool {
+    let answerable = row.request.answer_here || row.request.owner_here;
+    (answerable && row.request.state == "open") || (row.request.mine && now <= row.request.expires)
+}
+
+/// The cards `tunlion requests` shows: the open requests waiting on this
+/// device (its own person, or the owner). Pure.
+pub(crate) fn live_answerable(row: &SignedRow) -> bool {
+    (row.request.answer_here || row.request.owner_here) && row.request.state == "open"
+}
+
+/// One row in the wire shape (4). Pure.
+pub(crate) fn access_request(
+    row: &RequestRow,
+    names: &Names,
+    local: &[u8; 32],
+    local_owner: Option<[u8; 32]>,
+    owner_cred: bool,
+) -> SignedRow {
+    let asked = row.held.asked().filter(|s| *s > 0).map(|s| s as u64);
+    let wants = match row.held.until {
+        None => Some("never".to_string()),
+        Some(_) => asked.map(request_flow::wire_word),
+    };
+    let accept = api::accept_window(wants.as_deref());
+    let answer_here = row.target == *local;
+    let target_is_ours = names.owner(&row.target) == local_owner;
+    let owner_here = !answer_here && target_is_ours && owner_cred;
+    let mine = row.asker == *local;
+    let target = names.name(&row.target);
+    let holder = if owner_here { names.name(local) } else { target.clone() };
+    let to = if owner_here { "primary" } else { "target_person" };
+    let asker_kind = if names.owner(&row.asker) == local_owner {
+        crate::request_flow::AskKind::YourDevice
+    } else {
+        crate::request_flow::AskKind::Person
+    };
+    SignedRow {
+        request: api::AccessRequest {
+            accept,
+            answer_here,
+            asker: names.name(&row.asker),
+            expires: u64::try_from(row.held.expires()).unwrap_or(0),
+            id: request_flow::hash_hex(&row.hash),
+            made: u64::try_from(row.held.made()).unwrap_or(0),
+            mine,
+            note: row.note.clone(),
+            owner_here,
+            route: api::RouteTo { device: Some(holder), to: to.to_string() },
+            state: row.state.word().to_string(),
+            target,
+            until: row.held.until.and_then(|u| u64::try_from(u).ok()),
+            verb: match row.held.verb {
+                tunlion_access::Verb::Shell => "shell",
+                tunlion_access::Verb::Folders => "folders",
+                tunlion_access::Verb::Files => "files",
+            }
+            .to_string(),
+            wants,
+        },
+        asker_key: row.asker,
+        target_key: row.target,
+        asker_kind,
+    }
+}
+
+/// Every signed request this device can see, in the wire order (contract 4):
+/// read through `request_rows` only.
+pub(crate) fn signed_rows_here(now: u64) -> Vec<SignedRow> {
+    let dir = crate::settings::config_dir();
+    if !PersistentAccessStore::has_files(&dir) {
+        return Vec::new();
+    }
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return Vec::new() };
+    let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
+    let rows = request_rows(ps.store(), &me, ps.local_state(), now);
+    let names = names_here();
+    let creds = request_flow::credentials_here();
+    let owner_cred = !creds.is_empty();
+    let owner = request_flow::local_owner();
+    rows.iter()
+        .map(|r| access_request(r, &names, &me, owner, owner_cred))
+        .collect()
 }
 
 #[cfg(test)]
@@ -164,6 +325,74 @@ mod tests {
 
     fn req(id: u64, peer: &str, cap: &str, at: u64, status: &str) -> crate::PendingRequest {
         crate::PendingRequest { id, peer: peer.into(), capability: cap.into(), timestamp: at, status: status.into(), granted_at: None, wants_secs: None, wants_no_end: None, device: None }
+    }
+
+    /// The contract's wire shape for a signed request: `wants` from
+    /// `until - at`, one-click `accept`, a shell request living an hour, and
+    /// the listing rule (4).
+    #[test]
+    fn signed_requests_carry_route_state_and_lengths() {
+        use tunlion_access::objects::Verb;
+        use tunlion_access::requests::{HeldRequest, RequestState};
+        let me: [u8; 32] = [1; 32];
+        let peer: [u8; 32] = [2; 32];
+        let owner: [u8; 32] = [3; 32];
+        let at = NOW as i64 - 120;
+        let row = RequestRow {
+            hash: [4; 32],
+            asker: peer,
+            target: me,
+            note: Some("deploy".into()),
+            held: HeldRequest {
+                id: hex::encode(peer),
+                asker: hex::encode(peer),
+                target: hex::encode(me),
+                verb: Verb::Shell,
+                at,
+                until: Some(at + 3 * 86400),
+                held_at: at,
+            },
+            state: RequestState::Open,
+        };
+        let mut names = Names::default();
+        names.by_key.insert(peer, "jane-phone".into());
+        names.by_key.insert(me, "studio".into());
+        names.owner_of.insert(peer, owner);
+        names.owner_of.insert(me, owner);
+        let r = access_request(&row, &names, &me, Some(owner), false);
+        assert_eq!(r.request.asker, "jane-phone");
+        assert_eq!(r.request.target, "studio");
+        assert_eq!(r.request.verb, "shell");
+        assert_eq!(r.request.wants.as_deref(), Some("3d"));
+        assert_eq!(r.request.accept.as_deref(), Some("3d"));
+        assert_eq!(r.request.made, at as u64);
+        assert_eq!(r.request.expires, (at + 3600) as u64, "a shell ask lives an hour");
+        assert!(r.request.answer_here);
+        assert!(!r.request.mine);
+        assert_eq!(r.request.route.to, "target_person");
+        assert_eq!(r.request.route.device.as_deref(), Some("studio"));
+        assert_eq!(r.request.state, "open");
+        assert_eq!(r.request.until, Some((at + 3 * 86400) as u64));
+        let named = access_request(&row, &names, &me, Some(owner), false);
+        assert!(wire_listed(&named, NOW));
+        assert!(live_answerable(&named));
+        // A request for another device of the same owner is answerable as the
+        // owner (kind 2), and the route names this device as the holder.
+        let mut other = row.clone();
+        other.target = peer;
+        other.asker = me;
+        let r = access_request(&other, &names, &me, Some(owner), true);
+        assert!(r.request.owner_here);
+        assert!(r.request.mine);
+        assert_eq!(r.request.route.to, "primary");
+        // Not mine, not my device: not listed.
+        let mut far = row.clone();
+        far.target = [9; 32];
+        far.asker = [8; 32];
+        names.by_key.insert([8; 32], "dana".into());
+        let far = access_request(&far, &names, &me, Some(owner), false);
+        assert!(!live_answerable(&far));
+        assert!(!wire_listed(&far, NOW));
     }
 
     #[test]
@@ -183,7 +412,7 @@ mod tests {
         let perms = vec![json!({"name": "dana", "caps": [
             {"action": "transfer", "resource": "self", "valid_until": NOW + 3600, "effective": true},
             {"action": "route", "resource": "net-1", "valid_until": NOW + 60, "effective": true}]})];
-        let r = report(&requests, None, &devices, &perms, NOW);
+        let r = report(&requests, None, &devices, &perms, NOW, vec![]);
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
             format!(
@@ -215,7 +444,7 @@ mod tests {
                 {"action": "mount", "resource": "self", "valid_until": NOW + 7200, "effective": true},
                 {"action": "transfer", "resource": "self", "valid_until": NOW - 5, "effective": true}]}),
         ];
-        let r = report(&[], None, &devices, &perms, NOW);
+        let r = report(&[], None, &devices, &perms, NOW, vec![]);
         let got: Vec<(String, Option<String>, u64)> = r.ending_soon.iter().map(|e| (e.name.clone(), e.cap.clone(), e.ends)).collect();
         assert_eq!(
             got,
@@ -245,7 +474,7 @@ mod tests {
             json!({"name": "devbox", "tier": "NEEDS REVIEW", "caps": []}),
             json!({"name": "old", "tier": "FLEET", "caps": []}),
         ];
-        let r = report(&[], None, &devices, &perms, NOW);
+        let r = report(&[], None, &devices, &perms, NOW, vec![]);
         assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
     }
 
@@ -261,7 +490,7 @@ mod tests {
             json!({"name": "laptop", "tier": "MESH", "state": "active", "online": null, "caps": []}),
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
-        let r = report(&[], None, &devices, &[], NOW);
+        let r = report(&[], None, &devices, &[], NOW, vec![]);
         assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 3 });
     }
 
@@ -273,14 +502,14 @@ mod tests {
             json!({"name": "b", "state": "active", "online": false, "caps": []}),
             json!({"name": "ci", "state": "active", "online": true, "ephemeral": true, "caps": []}),
         ];
-        let r = report(&[], None, &devices, &[], NOW);
+        let r = report(&[], None, &devices, &[], NOW, vec![]);
         assert_eq!(r.devices, api::DeviceCounts { online: Some(1), total: 2 });
     }
 
     #[test]
     fn with_no_daemon_online_is_unknown_not_zero() {
         let devices = vec![json!({"name": "a", "state": "active", "online": null, "caps": []})];
-        let r = report(&[], None, &devices, &[], NOW);
+        let r = report(&[], None, &devices, &[], NOW, vec![]);
         assert_eq!(r.devices, api::DeviceCounts { online: None, total: 1 });
         assert!(r.asks.is_empty() && r.ending_soon.is_empty());
     }

@@ -1,60 +1,53 @@
-//! Asking a device's owner for shell access, from the side that was refused.
+//! Asking a device's owner for access, from the side that was refused: the
+//! one request model's CLI half.
 //!
-//! A refused `exec` or `shell` used to queue an access request on the peer
-//! silently, then print a different command (`tunlion grant ...`) than the
-//! request flow the owner would see. Now nothing is asked unless the person
-//! chooses to:
+//! A refused `exec` or `shell` an approval could lift is never a dead end and
+//! never a menu of routes. The engine decides where the ask goes; the CLI draws
+//! the one shape that route gives:
 //!
-//! - On a terminal, a refusal an approval could lift (serving off, no grant, a
-//!   withdrawn grant) offers a short menu: ask for 1 hour, ask with no end, or
-//!   a custom window. Choosing sends the ask (the retried open carries `ask`),
-//!   then waits on one line for the owner's answer and connects once approved.
-//! - `--request [--for <window>]` asks without the menu (scripts).
-//! - Otherwise (a pipe, `--no-interactive`) it fails at once, exit 4, with the
-//!   exact command that would ask.
+//! - **one touch** (this device holds the target owner's credential): the card
+//!   of requests-ux-spec 3.2, one Space signs the answer, and the refused
+//!   command runs again;
+//! - **filed** (the target's person, or their owner's primary): the signed
+//!   request is filed at once, one waiting line names who has it, Esc withdraws
+//!   it, and the command runs again the moment it is accepted (3.3);
+//! - **lockdown**: the 2.6 refusal, and no request.
 //!
-//! The owner's side is unchanged in kind: the request lands in `tunlion
-//! requests`, nothing is granted until they approve, and an approval is
-//! bounded unless they confirm "no end" themselves.
+//! In a pipe or under `--json` nothing waits: the request is filed (or, for a
+//! one touch, routed again without this device's credential), said once, and
+//! the command exits 4 (3.5, C8). The strings, the card, the length chooser and
+//! the signed objects live in [`crate::request_flow`]; this file is the wiring.
+//!
+//! The request and its answer are the existing signed objects: no new verb,
+//! flag, setting or object field. A withdraw is the asker's own `Answer` with
+//! no scope (docs/requests-contract.md section 1).
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 
 use anyhow::Result;
-use filament_peerloop::consent::{Ask, AskState};
+use filament_peerloop::consent::Ask;
+use filament_peerloop::access_store::{request_rows, PersistentAccessStore};
+use serde_json::json;
+use tunlion_access::objects::Local;
+use tunlion_access::requests::{self, RequestState, Route, RouteQuery, TargetUi};
+use tunlion_objects::{DeviceKey, Hash, Object};
 
-use crate::ask_window::{FORMS, end_text, parse_window, short};
-use crate::exit_codes::{ExitKind, err};
+use crate::exit_codes::{self, ExitKind, err};
 use crate::refusal::Code;
+use crate::request_flow::{
+    self as flow, AnswerDone, Card, Facts, Kind, Offer, Outcome, Proof, ScreenCard, ScreenEnd, WaitEnd,
+};
 use crate::ui;
-
-/// How long the asker waits for an answer before giving up (the request
-/// itself stays pending on the peer for its own TTL).
-const WAIT: Duration = Duration::from_secs(120);
-/// How often the waiting asker retries.
-const POLL: Duration = Duration::from_secs(3);
-
-fn wait_window() -> Duration {
-    std::env::var("TUNLION_ASK_WAIT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .map(Duration::from_secs)
-        .unwrap_or(WAIT)
-}
 
 static PTY_ASK: Mutex<Option<Ask>> = Mutex::new(None);
 
-/// The ask the next PTY open carries, if the person chose to ask.
+/// The ask the next PTY open carries, if the person chose to ask. The signed
+/// request is the model now, so nothing sets this; the control socket's
+/// reader still asks, so a build without it keeps compiling.
 pub(crate) fn pty_ask() -> Option<Ask> {
     PTY_ASK.lock().ok().and_then(|g| *g)
-}
-
-fn set_pty_ask(ask: Option<Ask>) {
-    if let Ok(mut g) = PTY_ASK.lock() {
-        *g = ask;
-    }
 }
 
 /// A shell-class refusal an approval could lift, kept typed so the command
@@ -66,8 +59,9 @@ pub(crate) struct Refused {
     pub me: String,
     /// `'peer' refused exec: <reason>`.
     pub head: String,
-    /// The request the peer reports for this device, if any.
-    pub request: Option<AskState>,
+    /// The request the peer reports for this device, if any (an older peer's
+    /// consent ask, which the prose fallback still names).
+    pub request: Option<filament_peerloop::consent::AskState>,
     /// The full explanation as before (head plus remedy).
     pub text: String,
 }
@@ -103,12 +97,11 @@ fn build(verb: &str, peer: &str, reason: &str, code: Option<Code>, as_name: Opti
 }
 
 /// The error for a refusal frame: [`Refused`] when an approval could lift it,
-/// else the plain explanation, exactly as before.
+/// else the plain explanation.
 pub(crate) fn refused_from_frame(verb: &str, peer: &str, v: &serde_json::Value, reason_key: &str) -> anyhow::Error {
     let (code, as_name) = crate::refusal::from_frame(v, reason_key);
     let reason = v[reason_key].as_str().unwrap_or("closed").to_string();
     let reason = match filament_peerloop::refusal::request_from_frame(v) {
-        // The frame field and the reason suffix say the same thing; keep one.
         Some(a) if filament_peerloop::refusal::request_from_reason(&reason).is_none() => {
             format!("{reason}{}", filament_peerloop::refusal::request_suffix(&a))
         }
@@ -122,32 +115,29 @@ pub(crate) fn refused_from_reason(verb: &str, peer: &str, reason: &str) -> anyho
     build(verb, peer, reason, None, None)
 }
 
-/// What the refused command was, to print the command that asks.
+/// What the refused command was.
 pub(crate) struct AskCtx {
     pub peer: String,
     /// `exec` or `shell`.
     pub verb: &'static str,
-    /// `--request` (with its `--for`): ask without the menu.
+    /// `--request` (with its `--for`): file without drawing the card.
     pub request: Option<Ask>,
-    /// A person is at a terminal to answer the menu.
+    /// A person is at a terminal to answer the card.
     pub interactive: bool,
 }
 
 /// The command that asks `peer`'s owner for shell access, which `exec` rides
-/// too: `tunlion shell <peer> --request`, with the name filled in, so it runs
-/// as printed. The refused command is never repeated: a refusal written to
-/// stderr must not contain the command's own words, or a script that reads
-/// both streams for the command's output (`exec box -- echo DONE 2>&1 | grep
-/// DONE`) sees them in the refusal and takes the command for having run (the
-/// fleet gates did exactly that). It used to end in `-- <command>`, a
-/// placeholder a shell cannot even parse. Pure.
+/// too. Kept for the prose fallback (a peer whose device key is unknown here,
+/// where no signed request can be filed) and for an ended grant's sentence.
+/// It never carries the refused command's own words (a script reading both
+/// streams for its output must not find them in the refusal). Pure.
 pub(crate) fn ask_cmd(peer: &str) -> String {
     format!("tunlion shell {} --request", crate::refusal::word(peer))
 }
 
-/// The refusal text when nothing was asked: how to ask, and (because the
-/// owner may be the same person) the direct grant, where one can count: for
-/// a device of the same mesh. `verb` is the refused command.
+/// The prose fallback when no signed request can be filed: how to ask, and
+/// (because the owner may be the same person) the direct grant, where one can
+/// count. `verb` is the refused command.
 pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     if let Some(a) = r.request.as_ref().filter(|a| a.status == "pending") {
         return format!("{}\n  {}", r.head, queued_text(&r.peer, a.id));
@@ -158,8 +148,6 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     } else {
         format!("\n  Or its owner runs on '{}': {}", r.peer, crate::refusal::grant_there_cmd(&r.me))
     };
-    // A script's `exec` is asked for by the same exec with --request: that
-    // one runs the command once approved. `shell --request` opens a terminal.
     let ask = if verb == "exec" {
         format!("run the same exec again with --request after the device name, or:\n    {}", ask_cmd(&r.peer))
     } else {
@@ -168,112 +156,12 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
     format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = r.peer)
 }
 
-/// What the owner runs to answer request `id`. Pure.
+/// What the owner runs to answer request `id`. Kept for the prose fallback on
+/// an older peer's consent ask. Pure.
 pub(crate) fn queued_text(peer: &str, id: u64) -> String {
     format!(
         "Request {id} is waiting on '{peer}'. On '{peer}':  tunlion requests approve {id}   (or run `tunlion requests`)"
     )
-}
-
-/// The one waiting line. Pure.
-pub(crate) fn waiting_line(peer: &str, ask: Ask) -> String {
-    format!("Asked {peer} for shell ({}) \u{b7} waiting\u{2026} ctrl-c to stop", short(ask))
-}
-
-/// How a wait ended, as told to the person. Pure.
-pub(crate) fn decided_text(peer: &str, id: u64, status: &str) -> Option<String> {
-    match status {
-        "denied" => Some(format!("'{peer}' denied request {id}; nothing was granted.")),
-        // "approved" and "granted" (settled by a grant) mean the open is about
-        // to work: keep retrying.
-        "expired" => Some(format!("request {id} expired on '{peer}' before anyone answered it.")),
-        "withdrawn" => Some(format!(
-            "request {id} was withdrawn on '{peer}': this device can no longer be let in there by an approval."
-        )),
-        _ => None,
-    }
-}
-
-/// The menu: 1 hour, no end, custom. Letters h, n, c choose at once.
-pub(crate) const MENU: [(&str, char); 3] = [("1 hour", 'h'), ("No end", 'n'), ("Custom\u{2026}", 'c')];
-
-fn choose(peer: &str) -> Result<Option<Ask>> {
-    let labels: Vec<String> = MENU.iter().map(|(l, _)| l.to_string()).collect();
-    let keys: Vec<char> = MENU.iter().map(|(_, k)| *k).collect();
-    loop {
-        // The question is the picker's own header: drawn, erased and kept off
-        // a raw terminal by the one menu component.
-        let title = format!("No shell on {peer}. Ask for:");
-        let picked = crate::codeentry::pick_opts(
-            &title,
-            &labels,
-            crate::codeentry::PickOpts {
-                collapse: Some(crate::codeentry::Collapse::Erase),
-                item_keys: &keys,
-                ..Default::default()
-            },
-        )?;
-        match picked {
-            crate::codeentry::Picked::Item(0) => return Ok(Some(Ask::For(3600))),
-            crate::codeentry::Picked::Item(1) => return Ok(Some(Ask::NoEnd)),
-            crate::codeentry::Picked::Item(_) => {
-                if let Some(ask) = custom()? {
-                    return Ok(Some(ask));
-                }
-                // esc: back to the menu.
-            }
-            _ => return Ok(None),
-        }
-    }
-}
-
-/// The custom line's preview for `input` at `now`: the exact end, or the
-/// valid forms. Pure.
-pub(crate) fn custom_preview(input: &str, now: u64) -> (Option<Ask>, String) {
-    if input.trim().is_empty() {
-        return (None, format!("e.g. {FORMS}"));
-    }
-    match parse_window(input, now, true) {
-        Ok(Ask::NoEnd) => (Some(Ask::NoEnd), "\u{2192} no end (until they revoke it)".to_string()),
-        Ok(Ask::For(s)) => (Some(Ask::For(s)), format!("\u{2192} until {}", end_text(now.saturating_add(s)))),
-        Err(_) => (None, format!("use {FORMS}")),
-    }
-}
-
-fn custom() -> Result<Option<Ask>> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    let _guard = crate::codeentry::RawGuard::enable_inline()?;
-    let mut input = String::new();
-    let outcome = loop {
-        let (_, preview) = custom_preview(&input, crate::capability::now_secs());
-        crate::codeentry::write_frame(&format!(
-            "\r\x1b[2K  > {input}  {}  {}",
-            ui::paint(ui::Tone::Dim, &preview),
-            ui::paint(ui::Tone::Dim, "(enter to ask, esc back)")
-        ));
-        let Event::Key(k) = event::read()? else { continue };
-        if k.kind == KeyEventKind::Release {
-            continue;
-        }
-        match k.code {
-            KeyCode::Esc => break None,
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break None,
-            KeyCode::Enter => {
-                // A form it does not understand keeps the prompt open, with
-                // the valid forms shown in the preview.
-                if let (Some(ask), _) = custom_preview(&input, crate::capability::now_secs()) {
-                    break Some(ask);
-                }
-            }
-            KeyCode::Backspace => {
-                input.pop();
-            }
-            KeyCode::Char(c) if input.chars().count() < 40 => input.push(c),
-            _ => {}
-        }
-    };
-    crate::codeentry::write_frame("\r\x1b[2K");
-    Ok(outcome)
 }
 
 enum Step<T> {
@@ -291,103 +179,451 @@ fn step<T>(r: Result<T>) -> Step<T> {
     }
 }
 
-/// Run `attempt` (one open; `Some(ask)` carries an ask) with the ask flow
-/// around it. Returns the attempt's own result once it opens.
+/// The card's verb for the refused command: `exec` rides the shell grant.
+fn verb_tag(verb: &str) -> flow::VerbTag {
+    match verb {
+        "mount" => flow::VerbTag::Folders,
+        "send" => flow::VerbTag::Files,
+        _ => flow::VerbTag::Shell,
+    }
+}
+
+/// The peer's device key as this device knows it: from the certificate a
+/// pairing or an enrolment recorded, or from a key-joined member's record.
+fn target_key(peer: &str) -> Option<DeviceKey> {
+    if let Some(c) = crate::device_view::device_cert_for(peer) {
+        return Some(c.device_pub);
+    }
+    crate::device_names::key_members_here()
+        .into_iter()
+        .find(|m| filament_peerloop::petname::key_name_matches(peer, &m.device))
+        .map(|m| m.device)
+}
+
+/// The target's owner fingerprint, when the peer has a certificate.
+fn target_owner(peer: &str) -> Option<[u8; 32]> {
+    crate::device_view::device_cert_for(peer).map(|c| c.user_pub)
+}
+
+/// The route the model gives for this refusal, from what this device knows:
+/// its own owner credentials at hand, the target, its owner and (no roster of
+/// primaries exists here yet) no owner primary. Pure but for the stores the
+/// credentials were read from.
+fn route_here(
+    ctx: &AskCtx,
+    creds: &[flow::HereProof],
+    peer_key: &DeviceKey,
+    owner: Option<[u8; 32]>,
+) -> Result<Route> {
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let target = flow::device_hex(peer_key);
+    let asker = flow::device_hex(&me);
+    let owner_id = owner.map(|o| flow::owner_id(&o)).unwrap_or_default();
+    let at_hand = flow::at_hand_for(creds, &owner_id);
+    let verb = match verb_tag(ctx.verb) {
+        flow::VerbTag::Shell => tunlion_access::Verb::Shell,
+        flow::VerbTag::Folders => tunlion_access::Verb::Folders,
+        flow::VerbTag::Files => tunlion_access::Verb::Files,
+    };
+    let q = RouteQuery {
+        at_hand: &at_hand,
+        asker: &asker,
+        target: &target,
+        target_owner: &owner_id,
+        owner_primary: None,
+        target_ui: TargetUi::Unknown,
+        lockdown: requests::lockdown(&Local::default()),
+        verb,
+    };
+    Ok(requests::route(&q))
+}
+
+/// The holder's name for the waiting line, from the route (2.5). Pure but for
+/// this device's own name.
+fn holder_of(route: &Route, target: &str) -> String {
+    match route {
+        Route::OneTouch(_) => target.to_string(),
+        Route::TargetPerson(device) => flow::holder_name(device, false, true, None, target),
+        Route::Primary(device) => {
+            let mine = crate::overlay::overlay_pubkey_bytes().is_ok_and(|me| flow::device_hex(&me) == *device);
+            flow::holder_name(device, true, mine, None, target)
+        }
+        Route::Refused(_) => target.to_string(),
+    }
+}
+
+/// The refusal's card, for the asker's one touch: who (this device), what,
+/// which device, until (2.3, P5).
+fn one_touch_facts(ctx: &AskCtx, target: &str, proof: Proof) -> Facts {
+    let now = crate::capability::now_secs();
+    Facts {
+        asker: crate::display_name(),
+        asker_kind: flow::AskKind::YourDevice,
+        target: target.to_string(),
+        target_is_here: false,
+        verb: verb_tag(ctx.verb),
+        as_root: false,
+        wants: ctx.request.as_ref().and_then(|a| match a {
+            Ask::For(s) => Some(crate::ask_window::short(Ask::For(*s))),
+            Ask::NoEnd => Some("never".to_string()),
+        }),
+        made: now,
+        note: None,
+        holds_until: None,
+        lockdown: false,
+        target_headless: false,
+        kind: Kind::Proof,
+        proof: Some(proof),
+        one_touch: true,
+    }
+}
+
+/// File `object` (signed by this device) and return its hash.
+fn file_as_device(object: Object) -> Result<Hash> {
+    let signed = flow::sign_this_device(object)?;
+    flow::record(&signed)?;
+    Ok(signed.hash())
+}
+
+/// The end a request asked for, from `--for`: no flag names no end. Pure.
+pub(crate) fn asked_until(ask: Option<&Ask>, now: u64) -> Option<u64> {
+    match ask {
+        Some(Ask::For(s)) => Some(now.saturating_add(*s)),
+        _ => None,
+    }
+}
+
+/// Run `attempt` (one open) with the one request model around it. Returns the
+/// attempt's own result once it opens.
 pub(crate) async fn with_ask<T, F, Fut>(ctx: &AskCtx, mut attempt: F) -> Result<T>
 where
     F: FnMut(Option<Ask>) -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let run = |ask: Option<Ask>, attempt: &mut F| {
-        if ctx.verb == "shell" {
-            set_pty_ask(ask);
-        }
-        attempt(ask)
-    };
-    // The retries after asking run hushed: their connect lines ("waiting for
-    // known device") would bury the one waiting line.
-    let quiet = |fut: Fut| async move {
-        let level = ui::hush();
-        let r = fut.await;
-        ui::restore_verbosity(level);
-        r
-    };
-    let refused = match step(run(ctx.request, &mut attempt).await) {
+    let refused = match step(attempt(None).await) {
         Step::Done(r) => return r,
         Step::Refused(r) => r,
     };
-    let (ask, refused) = match ctx.request {
-        Some(ask) => (ask, refused),
-        None => {
-            if !ctx.interactive {
-                return Err(err(ExitKind::Denied, not_asked_text(&refused, ctx.verb)));
-            }
-            ui::say(&refused.head);
-            let Some(ask) = choose(&ctx.peer)? else {
-                return Err(err(ExitKind::Denied, "Cancelled; nothing was asked."));
-            };
-            match step(quiet(run(Some(ask), &mut attempt)).await) {
-                Step::Done(r) => return r,
-                Step::Refused(r) => (ask, r),
-            }
-        }
+    let peer = refused.peer.clone();
+    // A signed request needs the peer's device key and this device's access
+    // store. Without them (a pairing with no certificate, or no mesh here),
+    // the refusal keeps its prose and its one working command (C4).
+    let (Some(peer_key), true) = (
+        target_key(&peer),
+        PersistentAccessStore::has_files(&crate::settings::config_dir()),
+    ) else {
+        return Err(err(ExitKind::Denied, not_asked_text(&refused, ctx.verb)));
     };
-    let Some(id) = refused.request.as_ref().filter(|a| a.status == "pending").map(|a| a.id) else {
-        // The peer did not record it: an older build, or the device is barred.
-        let peer = &refused.peer;
-        let f = crate::refusal::peer_facts(peer);
-        let then = if f.in_mesh {
-            format!("Its owner can grant it: {}", crate::refusal::owner_grant_shell_text(peer, &f))
+    let owner = target_owner(&peer);
+    let creds = flow::credentials_here();
+    let route = route_here(ctx, &creds, &peer_key, owner)?;
+    let json = exit_codes::json_mode();
+    let tty = ctx.interactive && !json && ui::caps().live;
+    let verb = verb_tag(ctx.verb);
+
+    if let Route::Refused(_) = &route {
+        // W6 supplies the lockdown-off command; until then lockdown() is false
+        // and this branch cannot run.
+        let lines = flow::lockdown_lines(&peer, None);
+        let text = lines.join("\n");
+        if json {
+            ui::json_out(&exit_codes::json_error(ExitKind::Denied, &text, None));
         } else {
-            format!("Its owner can run on '{peer}': {}", crate::refusal::grant_there_cmd(&refused.me))
-        };
-        return Err(err(
-            ExitKind::Denied,
-            format!("{}\n  '{peer}' did not record an access request (it may run an older tunlion). {then}", refused.head),
-        ));
-    };
-    ui::say(&format!("  {}", queued_text(&ctx.peer, id)));
-    let deadline = tokio::time::Instant::now() + wait_window();
-    let live = ui::caps().live;
-    if !live {
-        ui::say(&format!("  {}", waiting_line(&ctx.peer, ask)));
-    }
-    loop {
-        if live {
-            ui::status(&format!("  {}", waiting_line(&ctx.peer, ask)));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            ui::clear_status();
-            return Err(err(
-                ExitKind::Denied,
-                format!(
-                    "'{peer}' has not answered request {id} in {}s. It stays waiting there for up to an hour; run this again once it is approved.",
-                    wait_window().as_secs(),
-                    peer = ctx.peer
-                ),
-            ));
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(POLL) => {}
-            _ = tokio::signal::ctrl_c() => {
-                ui::clear_status();
-                ui::say(&format!("  Stopped waiting. Request {id} is still waiting on '{}'.", ctx.peer));
-                std::process::exit(130);
+            for l in &lines {
+                ui::say(l);
             }
         }
-        ui::clear_status();
-        match step(quiet(run(None, &mut attempt)).await) {
-            Step::Done(r) => return r,
+        return Err(exit_codes::reported(ExitKind::Denied));
+    }
+
+    // The one touch, unless a pipe has nobody to touch, or `--request` was
+    // given: then the model routes again without this device's credential.
+    let mut route = route;
+    if let Route::OneTouch(_) = &route {
+        if !tty || ctx.request.is_some() {
+            route = route_here(ctx, &[], &peer_key, owner)?;
+        }
+    }
+
+    let holder = holder_of(&route, &peer);
+    let offer = flow::offer_for(route.word(), Some(holder.as_str()), &peer);
+    match offer {
+        Offer::Card => one_touch(ctx, &peer, &peer_key, &creds, verb).await?,
+        Offer::Filed { holder } => filed(ctx, &peer, &peer_key, &holder, route.word(), verb, tty, json).await?,
+        // Handled above; kept total rather than panicking on a router change.
+        Offer::Lockdown => {
+            for l in flow::lockdown_lines(&peer, None) {
+                ui::say(&l);
+            }
+            return Err(exit_codes::reported(ExitKind::Denied));
+        }
+    }
+    resume(&mut attempt).await
+}
+
+/// Run the refused action again after the answer: the grant may take a moment
+/// to reach the peer over gossip, so a still-askable refusal is retried for a
+/// few seconds, hushed (one waiting line was the whole wait). Any other
+/// outcome is returned as it is.
+async fn resume<T, F, Fut>(attempt: &mut F) -> Result<T>
+where
+    F: FnMut(Option<Ask>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let quiet = ui::hush();
+    let mut last: Option<Box<Refused>> = None;
+    // Up to 30 s: the answer was signed here, and the target sees it once the
+    // daemons gossip it; the same open then goes through.
+    for round in 0..60 {
+        match step(attempt(None).await) {
+            Step::Done(r) => {
+                ui::restore_verbosity(quiet);
+                return r;
+            }
             Step::Refused(r) => {
-                if let Some(a) = r.request.as_ref().filter(|a| a.id == id) {
-                    if let Some(text) = decided_text(&ctx.peer, id, &a.status) {
-                        return Err(err(ExitKind::Denied, text));
+                last = Some(r);
+                if round < 59 {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    ui::restore_verbosity(quiet);
+    Err(err(ExitKind::Denied, last.map(|r| r.text.clone()).unwrap_or_default()))
+}
+
+/// Draw the asker's one-touch card and sign with it. Returns once the answer
+/// is signed, or with the cancel's exit kind.
+async fn one_touch(ctx: &AskCtx, peer: &str, peer_key: &DeviceKey, creds: &[flow::HereProof], verb: flow::VerbTag) -> Result<()> {
+    let proof = creds
+        .first()
+        .map(|c| c.proof)
+        .ok_or_else(|| err(ExitKind::Denied, not_asked_text_default(peer)))?;
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let now = crate::capability::now_secs();
+    let today = flow::today_end(now);
+    let facts = one_touch_facts(ctx, peer, proof);
+    let card = Card::build(&facts, now, today);
+    let lengths = card.lengths.clone();
+    let holder = peer.to_string();
+    let mut screen = vec![ScreenCard::new(card)];
+    let mut signed = false;
+    let mut current = proof;
+    let mut answer = |_ci: usize, accept: bool, pick: &str| -> Result<AnswerDone> {
+        if !accept {
+            return Ok(AnswerDone::Cancelled);
+        }
+        let end = flow::pick_end(pick, now, today);
+        let len = lengths
+            .iter()
+            .find(|(v, _)| v.as_str() == pick)
+            .map(|(_, l)| flow::len_label(l))
+            .unwrap_or_default();
+        // The signed Request and its Answer, both built before either is
+        // written: a cancelled prompt leaves nothing behind (3.2).
+        let request = flow::request_object(&me, peer_key, verb, Some(end), now, None);
+        let request = flow::sign_this_device(request)?;
+        let answer = flow::answer_object(request.hash(), &me, peer_key, verb, end);
+        match flow::sign_here(current, answer) {
+            Ok(signed_answer) => {
+                let dir = crate::settings::config_dir();
+                let mut ps = PersistentAccessStore::open(&dir)?;
+                ps.insert_signed(&request)?;
+                ps.insert_signed(&signed_answer)?;
+                signed = true;
+                Ok(AnswerDone::Signed { done: flow::allowed_line(&len, end, now), result: None, ok: true })
+            }
+            Err(e) => {
+                let notice = if flow::was_cancelled(&e) {
+                    current.cancelled_line()
+                } else {
+                    current.failed_line()
+                };
+                match notice {
+                    Some(notice) => {
+                        // The next credential at hand, else the next route.
+                        let next = creds.iter().map(|c| c.proof).find(|p| *p != current);
+                        if let Some(next) = next {
+                            current = next;
+                        }
+                        Ok(AnswerDone::NotSigned { notice, ask: next.is_none().then(|| holder.clone()), next })
+                    }
+                    // The owner key file has no prompt: a failure is a real
+                    // error, not a card state.
+                    None => Err(e),
+                }
+            }
+        }
+    };
+    let end = flow::run_screen(&mut screen, true, None, flow::CARD_LEGEND, &mut answer)?;
+    if signed {
+        return Ok(());
+    }
+    ui::say(&format!("  {}", flow::NOTHING_SIGNED_OR_ASKED));
+    if end == ScreenEnd::Interrupted {
+        std::process::exit(130);
+    }
+    Err(exit_codes::reported(ExitKind::Denied))
+}
+
+/// The prose fallback with no typed refusal (only reachable if the card was
+/// offered with no credential, which cannot happen: the route needs one).
+fn not_asked_text_default(peer: &str) -> String {
+    format!("No shell access on '{peer}'. Its owner can grant it there; nothing on this device needs to change.")
+}
+
+/// File the request and wait on one line, or say it once in a pipe (3.3,
+/// 3.5). Returns when the request is accepted (the caller retries the action)
+/// or with the outcome's exit kind.
+async fn filed(
+    ctx: &AskCtx,
+    peer: &str,
+    peer_key: &DeviceKey,
+    holder: &str,
+    route_word: &str,
+    verb: flow::VerbTag,
+    tty: bool,
+    json: bool,
+) -> Result<()> {
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let now = crate::capability::now_secs();
+    let until = asked_until(ctx.request.as_ref(), now);
+    let lead = flow::lead_line(verb, peer, false);
+    let request = flow::request_object(&me, peer_key, verb, until, now, None);
+    let hash = file_as_device(request)?;
+    let expires = now.saturating_add(match verb {
+        flow::VerbTag::Shell => 3600,
+        _ => 86400,
+    });
+
+    if json {
+        let text = format!("{lead}\n{}", flow::asked_line(holder, verb));
+        let mut v = exit_codes::json_error(ExitKind::Denied, &text, None);
+        v["request"] = json!({
+            "id": flow::hash_hex(&hash),
+            "status": "pending",
+            "route": route_word,
+            "holder": holder,
+            "expires_at": expires,
+        });
+        ui::json_out(&v);
+        return Err(exit_codes::reported(ExitKind::Denied));
+    }
+    if !tty {
+        ui::say(&lead);
+        ui::say(&flow::asked_line(holder, verb));
+        return Err(exit_codes::reported(ExitKind::Denied));
+    }
+
+    ui::say(&format!("  {lead}"));
+    let dir = crate::settings::config_dir();
+    let mut poll = || -> Option<WaitEnd> {
+        // The request's own end, even if it never reaches the store's view
+        // (an empty read must not wait forever).
+        if crate::capability::now_secs() >= expires {
+            return Some(WaitEnd::Expired);
+        }
+        let ps = PersistentAccessStore::open(&dir).ok()?;
+        let rows = request_rows(ps.store(), &me, ps.local_state(), crate::capability::now_secs());
+        let row = rows.iter().find(|r| r.hash == hash)?;
+        match &row.state {
+            RequestState::Open => None,
+            RequestState::Accepted { .. } => Some(WaitEnd::Accepted),
+            RequestState::Declined { .. } => Some(WaitEnd::Declined),
+            RequestState::Withdrawn => Some(WaitEnd::Withdrawn),
+            RequestState::Expired => Some(WaitEnd::Expired),
+            RequestState::Stale { .. } => Some(WaitEnd::Superseded),
+        }
+    };
+    let end = flow::run_wait(flow::waiting_line(holder), None, &mut poll).await?;
+    match end {
+        WaitEnd::Accepted => {
+            let (end, asked) = accepted_end(&dir, &me, &hash);
+            let line = match end {
+                Some(end) => {
+                    let asked_secs = asked.unwrap_or(0);
+                    let granted = end.saturating_sub(crate::capability::now_secs());
+                    let granted_words = if end == flow::today_end(crate::capability::now_secs()) {
+                        "today".to_string()
+                    } else {
+                        flow::duration_words(granted)
+                    };
+                    if asked_secs > 0 && granted < asked_secs {
+                        Outcome::AcceptedShorter {
+                            holder: holder.to_string(),
+                            granted: granted_words,
+                            asked: flow::duration_words(asked_secs),
+                            end,
+                        }
+                    } else {
+                        Outcome::Accepted { holder: holder.to_string(), end }
                     }
                 }
-                // Still pending (or approved and landing): keep waiting.
+                None => Outcome::Accepted {
+                    holder: holder.to_string(),
+                    end: asked.unwrap_or_else(|| crate::capability::now_secs().saturating_add(3600)),
+                },
+            };
+            ui::say(&format!("  {}", line.text(verb, peer, crate::capability::now_secs())));
+            Ok(())
+        }
+        WaitEnd::Declined => {
+            let text = Outcome::Declined { holder: holder.to_string() }.text(verb, peer, now);
+            ui::say(&format!("  {text}"));
+            Err(exit_codes::reported(ExitKind::Denied))
+        }
+        WaitEnd::Withdrawn => {
+            let text = Outcome::Withdrawn.text(verb, peer, now);
+            ui::say(&format!("  {text}"));
+            Err(exit_codes::reported(ExitKind::Denied))
+        }
+        WaitEnd::Expired => {
+            let text = Outcome::Expired { holder: holder.to_string(), ttl: verb.ttl_words() }.text(verb, peer, now);
+            ui::say(&format!("  {text}"));
+            Err(exit_codes::reported(ExitKind::Denied))
+        }
+        WaitEnd::Superseded => {
+            let text = Outcome::Superseded.text(verb, peer, now);
+            ui::say(&format!("  {text}"));
+            Err(exit_codes::reported(ExitKind::Denied))
+        }
+        WaitEnd::Escaped | WaitEnd::Interrupted => {
+            withdraw(flow::withdraw_object(hash))?;
+            let text = Outcome::Withdrawn.text(verb, peer, now);
+            ui::say(&format!("  {text}"));
+            if end == WaitEnd::Interrupted {
+                std::process::exit(130);
             }
+            Err(exit_codes::reported(ExitKind::Denied))
         }
     }
+}
+
+/// Sign the withdraw (the asker's own answer, no scope) and record it.
+fn withdraw(object: Object) -> Result<()> {
+    let signed = flow::sign_this_device(object)?;
+    flow::record(&signed)?;
+    Ok(())
+}
+
+/// The accepted grant's end and the request's asked length, from the store.
+fn accepted_end(dir: &Path, me: &DeviceKey, request: &Hash) -> (Option<u64>, Option<u64>) {
+    let Ok(ps) = PersistentAccessStore::open(dir) else { return (None, None) };
+    let rows = request_rows(ps.store(), me, ps.local_state(), crate::capability::now_secs());
+    let Some(row) = rows.iter().find(|r| r.hash == *request) else { return (None, None) };
+    let asked = u64::try_from(row.held.asked().unwrap_or(0)).ok().filter(|a| *a > 0);
+    let RequestState::Accepted { answer } = &row.state else { return (None, asked) };
+    let Some(bytes) = hex::decode(answer).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) else {
+        return (None, asked);
+    };
+    let end = match ps.store().get(&bytes) {
+        Some(s) => match &s.object {
+            Object::Answer { scope: Some(g), .. } => g.until,
+            _ => None,
+        },
+        None => None,
+    };
+    (end, asked)
 }
 
 #[cfg(test)]
@@ -395,60 +631,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_menu_is_three_lettered_choices() {
-        let keys: Vec<char> = MENU.iter().map(|(_, k)| *k).collect();
-        assert_eq!(keys, ['h', 'n', 'c']);
-        assert_eq!(crate::codeentry::row_for_key(&keys, 'N'), Some(1));
-        assert_eq!(crate::codeentry::row_for_key(&keys, 'x'), None);
-        assert_eq!(crate::codeentry::keyed_label("1 hour", 'h', 7), "1 hour   h");
+    fn the_ask_command_names_a_device_and_parses() {
+        use clap::Parser;
+        assert_eq!(ask_cmd("mac"), "tunlion shell mac --request");
+        assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac' --request");
+        let cmd = ask_cmd("mac");
+        let argv: Vec<&str> = cmd.split_whitespace().collect();
+        assert!(crate::Cli::try_parse_from(&argv).is_ok());
     }
 
     #[test]
-    fn the_custom_line_echoes_the_exact_end_or_the_forms() {
-        let now = 1_796_032_800; // Mon 30 Nov 10:00 UTC
-        assert_eq!(custom_preview("3d", now), (Some(Ask::For(3 * 86400)), "\u{2192} until Thu 3 Dec 10:00 UTC".to_string()));
-        assert_eq!(custom_preview("never", now).0, Some(Ask::NoEnd));
-        let (a, p) = custom_preview("3x", now);
-        assert!(a.is_none() && p.contains(FORMS), "{p}");
-        assert!(custom_preview("", now).1.contains(FORMS));
-    }
-
-    #[test]
-    fn messages_name_the_request_and_the_command_that_answers_it() {
-        let q = queued_text("work-macbook-pro", 3);
-        assert!(q.contains("tunlion requests approve 3") && q.contains("tunlion requests"), "{q}");
-        assert!(!q.contains("tunlion grant"), "{q}");
-        assert_eq!(waiting_line("mac", Ask::For(3600)), "Asked mac for shell (1h) \u{b7} waiting\u{2026} ctrl-c to stop");
-        assert!(decided_text("mac", 3, "denied").unwrap().contains("denied request 3"));
-        assert!(decided_text("mac", 3, "pending").is_none());
-        assert!(decided_text("mac", 3, "approved").is_none());
-    }
-
-    #[test]
-    fn a_refusal_with_nothing_asked_prints_the_command_that_asks() {
+    fn a_refusal_with_nothing_filed_prints_the_command_that_asks() {
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
         let r = e.downcast::<Refused>().expect("serving off is askable");
         let t = not_asked_text(&r, "exec");
         assert!(t.contains("tunlion shell mac --request") && t.contains("same exec again with --request"), "{t}");
         assert!(!t.contains('<'), "nothing to fill in: {t}");
-        // The refused command's own words never appear: a script reading both
-        // streams for its output must not find them in the refusal.
         assert!(!t.contains("EXEC-MARK") && !t.contains("echo"), "{t}");
-        // A queued one names the request instead.
         let reason = format!(
             "{}{}",
             filament_peerloop::refusal::SHELL_OFF_REASON,
-            filament_peerloop::refusal::request_suffix(&AskState { id: 7, status: "pending".into() })
+            filament_peerloop::refusal::request_suffix(&filament_peerloop::consent::AskState {
+                id: 7,
+                status: "pending".into()
+            })
         );
         let r = refused_from_reason("exec", "mac", &reason).downcast::<Refused>().unwrap();
         assert_eq!(r.request.as_ref().map(|a| a.id), Some(7));
         let t = not_asked_text(&r, "shell");
         assert!(t.contains("tunlion requests approve 7") && !t.contains("--request"), "{t}");
         assert!(!r.head.contains("[request"), "the suffix is not shown: {}", r.head);
-        // A ceiling cannot be approved away: a plain error, as before.
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::CEILING_REASON);
         assert!(e.downcast_ref::<Refused>().is_none());
-        assert_eq!(ask_cmd("mac"), "tunlion shell mac --request");
-        assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac' --request");
+    }
+
+    #[test]
+    fn the_asked_until_is_the_for_flag_and_never_no_end_by_default() {
+        let now = 1_796_032_800;
+        assert_eq!(asked_until(None, now), None);
+        assert_eq!(asked_until(Some(&Ask::For(3600)), now), Some(now + 3600));
+        assert_eq!(asked_until(Some(&Ask::NoEnd), now), None);
+    }
+
+    #[test]
+    fn the_verb_tag_follows_the_refused_command() {
+        assert_eq!(verb_tag("exec"), flow::VerbTag::Shell);
+        assert_eq!(verb_tag("shell"), flow::VerbTag::Shell);
+        assert_eq!(verb_tag("mount"), flow::VerbTag::Folders);
+        assert_eq!(verb_tag("send"), flow::VerbTag::Files);
+    }
+
+    #[test]
+    fn the_offer_is_never_a_menu() {
+        assert_eq!(flow::offer_for("one_touch", Some("studio"), "build-server"), Offer::Card);
+        assert!(matches!(flow::offer_for("target_person", Some("build-server"), "build-server"), Offer::Filed { .. }));
     }
 }
