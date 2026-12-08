@@ -1019,14 +1019,14 @@ impl RecvLoop<'_> {
                     // Reply on the transport the request arrived on. A
                     // reconnect or adoption between the request and this job
                     // must not lose an admission, and a failed send is said.
-                    match transport {
-                        Some(t) => {
+                    match authkey_reply_route(transport) {
+                        AuthKeyReplyRoute::Captured(t) => {
                             let log = log.clone();
                             tokio::spawn(async move {
                                 send_authkey_reply(t, &pid, reply, log.as_ref()).await;
                             });
                         }
-                        None => spawn_send_controls(conn, vec![(pid, reply)]),
+                        AuthKeyReplyRoute::ByPid => spawn_send_controls(conn, vec![(pid, reply)]),
                     }
                     if let Some(ak) = new_ak {
                         let mesh_copy = mesh_root_channel.clone();
@@ -1154,6 +1154,23 @@ impl RecvLoop<'_> {
     }
 }
 
+/// The route a finished auth-key reply takes. The transport captured with the
+/// request is the session the challenge went out on, so it wins; only a reply
+/// with none falls back to the pid lookup. Pure, so the choice is tested.
+enum AuthKeyReplyRoute {
+    Captured(Arc<dyn filament_transport::net::Transport>),
+    ByPid,
+}
+
+fn authkey_reply_route(
+    transport: Option<Arc<dyn filament_transport::net::Transport>>,
+) -> AuthKeyReplyRoute {
+    match transport {
+        Some(t) => AuthKeyReplyRoute::Captured(t),
+        None => AuthKeyReplyRoute::ByPid,
+    }
+}
+
 /// Deliver an auth-key reply on the transport the request came in on. The
 /// link list is deliberately not consulted again: a reconnect between the
 /// request and the store job must not lose an admission. A failure is logged,
@@ -1167,11 +1184,14 @@ async fn send_authkey_reply(
     match tokio::time::timeout(Duration::from_secs(5), t.send_control(&reply)).await {
         Ok(Ok(())) => true,
         Ok(Err(e)) => {
-            log.debug(&format!("auth-key reply to {pid} failed: {e}"));
+            // A lost admission is visible at the default verbosity: it is the
+            // difference between a joiner being admitted and being told that
+            // nobody answered.
+            log.say(&format!("auth-key reply to {pid} failed: {e}"));
             false
         }
         Err(_) => {
-            log.debug(&format!("auth-key reply to {pid} timed out"));
+            log.say(&format!("auth-key reply to {pid} timed out"));
             false
         }
     }
@@ -1472,6 +1492,21 @@ mod authkey_reply_tests {
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
+    }
+
+    /// The route choice: a captured transport is used, and no captured
+    /// transport is the only case that falls back to the pid lookup. Revert
+    /// arm: return `ByPid` unconditionally (or ignore `transport`), and the
+    /// first assertion fails.
+    #[test]
+    fn a_captured_transport_is_the_reply_route() {
+        let rec = Arc::new(Rec::default());
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        assert!(matches!(
+            authkey_reply_route(Some(t)),
+            AuthKeyReplyRoute::Captured(_)
+        ));
+        assert!(matches!(authkey_reply_route(None), AuthKeyReplyRoute::ByPid));
     }
 
     /// The field defect: the reply was resolved by pid when the store job
