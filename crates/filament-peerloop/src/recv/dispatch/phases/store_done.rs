@@ -1609,7 +1609,8 @@ mod authkey_reply_tests {
     async fn a_direct_transport_is_capped_at_the_control_limit() {
         let rec = Arc::new(Rec::with_max(1024 * 1024));
         let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
-        let objects: Vec<String> = (0..3000).map(|i| format!("{i:0>200}")).collect();
+        // Over the 256 KiB direct control limit, under the 512 KiB join cap.
+        let objects: Vec<String> = (0..1500).map(|i| format!("{i:0>200}")).collect();
         let ack = serde_json::json!({
             "type": "authkey-redeem-ack",
             "root": "00",

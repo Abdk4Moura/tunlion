@@ -898,6 +898,12 @@ pub fn split_redeem_ack(reply: &Value, transport_max: usize) -> Vec<Value> {
         return vec![reply.clone()];
     }
     let of = ((full.len() + slice - 1) / slice) as u64;
+    if of > MAX_ACK_PARTS {
+        return vec![json!({
+            "type": AUTHKEY_DENY_TYPE,
+            "reason": "this link is too small to hand a new device the mesh's visible store; join over a direct link",
+        })];
+    }
     full.chunks(slice)
         .enumerate()
         .map(|(i, chunk)| {
@@ -1561,8 +1567,10 @@ mod tests {
         assert!(!accept_redeem_ack_part(&mut map, &part(1, 3, "aa", &ok)), "different of accepted");
         assert!(!accept_redeem_ack_part(&mut map, &part(1, 2, "bb", &ok)), "different root accepted");
         assert!(!accept_redeem_ack_part(&mut map, &part(2, 2, "aa", &ok)), "out of range accepted");
+        // A fresh buffer, so the part-cap check is the one that fires.
+        let mut capped = BTreeMap::new();
         assert!(
-            !accept_redeem_ack_part(&mut map, &part(0, MAX_ACK_PARTS + 1, "aa", &ok)),
+            !accept_redeem_ack_part(&mut capped, &part(0, MAX_ACK_PARTS + 1, "aa", &ok)),
             "over the part cap accepted"
         );
         // A part whose decoded bytes take the total over the join cap.
@@ -1573,9 +1581,13 @@ mod tests {
             "a part over the byte cap accepted"
         );
         // The assembler refuses a mixed set even if a caller bypassed accept.
+        // The two parts join into one valid ack, so the only reason to refuse
+        // is the root check; without it the parse would succeed.
+        let full = br#"{"type":"authkey-redeem-ack","root":"aa","objects":[]}"#;
+        let (a, b) = full.split_at(full.len() / 2);
         let mut mixed = BTreeMap::new();
-        mixed.insert(0, part(0, 2, "aa", &ok));
-        mixed.insert(1, part(1, 2, "bb", &ok));
+        mixed.insert(0, part(0, 2, "aa", &B64.encode(a)));
+        mixed.insert(1, part(1, 2, "bb", &B64.encode(b)));
         assert!(assemble_redeem_ack(&mixed).is_none(), "the assembler accepted a mixed set");
     }
 
