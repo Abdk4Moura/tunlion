@@ -6,8 +6,8 @@ crates, each under its own licence, pinned in `desktop/Cargo.lock`.
 
 ## Slint
 
-The popover (`tunlion-popover`, built from `desktop/popover` and
-`desktop/ui-slint`) links [Slint](https://slint.dev) 1.19.1, by SixtyFPS
+The popover and the native window (`tunlion-popover`, built from
+`desktop/popover` and `desktop/ui-slint`) link [Slint](https://slint.dev) 1.19.1, by SixtyFPS
 GmbH.
 
 - Slint is offered as `GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR

@@ -1,0 +1,110 @@
+//! The popover's ask cards and Ending soon, through the real `Popover`
+//! filled from the window's fixture (fixtures/window.json), as the mockup
+//! draws them:
+//! - "No end" is two steps in place, as in the window: the first press only
+//!   changes the card, Return never presses "Yes, no end", and only that
+//!   second press reaches `accept-no-end` (the one way the tray grants no
+//!   end, common::answer::plan);
+//! - Ending soon offers Let it end and Extend 1 hour;
+//! - another device's request (#964) is drawn only in a --preview render,
+//!   its proof button ready, and the proof under way waits with Cancel.
+//!
+//! One test in its own process: the testing platform is installed once.
+#[cfg(not(feature = "renders"))]
+compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
+
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+use slint::{ComponentHandle, Model};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use std::cell::RefCell;
+use std::rc::Rc;
+use tunlion_popover as pop;
+
+fn by(ui: &pop::Popover, label: &str, role: AccessibleRole) -> Option<ElementHandle> {
+    ElementHandle::find_by_accessible_label(ui, label).find(|e| e.accessible_role() == Some(role))
+}
+
+fn button(ui: &pop::Popover, label: &str) -> ElementHandle {
+    by(ui, label, AccessibleRole::Button).unwrap_or_else(|| panic!("no button {label:?}"))
+}
+
+fn state(s: &str, preview: bool) -> pop::Popover {
+    let ui = pop::Popover::new().unwrap();
+    pop::popover_state(&ui, s, preview).unwrap();
+    ui.window().set_size(slint::LogicalSize::new(340.0, 1600.0));
+    ui.show().unwrap();
+    ui
+}
+
+#[test]
+fn the_popover_draws_the_mockups_states() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    // jane asks for a shell: the warning, though the popover does not know
+    // who jane is (it fails safe); studio's folders ask has none.
+    let ui = state("B/person", false);
+    assert!(by(&ui, "A shell lets jane do anything you can on this Mac.", AccessibleRole::Text).is_some() || by(&ui, "A shell lets jane do anything you can on this computer.", AccessibleRole::Text).is_some(), "the shell warning in the popover");
+    assert_eq!(ui.get_asks().row_data(0).unwrap().warn.as_str(), "", "no warning on a folders ask");
+    // No end, then Accept, then Yes.
+    let (accept, no_end): (Rc<RefCell<Vec<i32>>>, Rc<RefCell<Vec<i32>>>) = Default::default();
+    let a = accept.clone();
+    ui.on_accept_ask(move |k| a.borrow_mut().push(k));
+    let n = no_end.clone();
+    ui.on_accept_no_end(move |k| n.borrow_mut().push(k));
+    // A pick, as the popover's own handler applies it (a render has no tray).
+    let w = ui.as_weak();
+    ui.on_pick(move |id, k| {
+        let asks = w.unwrap().get_asks();
+        for i in 0..asks.row_count() {
+            if let Some(mut a) = asks.row_data(i).filter(|a| a.id == id) {
+                a.picked = k;
+                asks.set_row_data(i, a);
+            }
+        }
+    });
+    button(&ui, "Change how long jane gets shell, now 1 hour").invoke_accessible_default_action();
+    by(&ui, "No end", AccessibleRole::ListItem).expect("No end, offered in the popover").invoke_accessible_default_action();
+    button(&ui, "Accept jane for shell with no end").invoke_accessible_default_action();
+    assert!(accept.borrow().is_empty() && no_end.borrow().is_empty(), "the first press answered");
+    let yes = button(&ui, "Yes, jane keeps shell with no end");
+    assert!(by(&ui, "Cancel, keep jane's ask waiting", AccessibleRole::Button).is_some());
+    yes.mock_single_click(PointerEventButton::Left);
+    assert_eq!(*no_end.borrow(), [8]);
+    no_end.borrow_mut().clear();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+    assert!(no_end.borrow().is_empty() && accept.borrow().is_empty(), "Return pressed Yes, no end");
+
+    // The noend render: the second step, in place.
+    let ui = state("B/noend", false);
+    assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");
+
+    // Receive now has not landed: no button for it in a live popover.
+    let receive = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().filter(|e| e.accessible_label().is_some_and(|l| l.starts_with("Receiv"))).count();
+    assert_eq!(receive, 0, "a Receive now that cannot act");
+    assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Send"))), "the query finds the footer's buttons");
+
+    // Ending soon: Let it end, Extend 1 hour.
+    let ui = state("B/ending", false);
+    let ext: Rc<RefCell<Vec<i32>>> = Rc::default();
+    let e = ext.clone();
+    ui.on_extend_ending(move |k| e.borrow_mut().push(k));
+    assert_eq!(ui.get_ending().row_count(), 1, "the Ending soon section");
+    // "this Mac", "this computer": the OS's word for this device.
+    let title = ui.get_ending().row_data(0).unwrap().title.to_string();
+    assert!(title.starts_with("sam can use this ") && title.ends_with(" for: files"), "{title}");
+    let x = button(&ui, &format!("Extend 1 hour: {title}"));
+    assert_eq!(x.accessible_enabled(), Some(true));
+    x.invoke_accessible_default_action();
+    assert_eq!(*ext.borrow(), [0]);
+    assert!(by(&ui, &format!("Let it end: no more reminders for {title}"), AccessibleRole::Button).is_some());
+
+    // Another device's request: preview only; the proof ready, then under way.
+    assert!(pop::popover_state(&pop::Popover::new().unwrap(), "B/other", false).is_err(), "B/other renders only as a preview");
+    let ui = state("B/other", true);
+    let proof = button(&ui, "Confirm with Touch ID: dvps gets shell for 1 hour");
+    assert_eq!(proof.accessible_enabled(), Some(true));
+    let ui = state("B/touch", true);
+    assert!(by(&ui, "Confirm with Touch ID: dvps gets shell for 1 hour", AccessibleRole::Button).is_none(), "the proof is under way");
+    assert!(by(&ui, "Cancel", AccessibleRole::Button).is_some());
+}

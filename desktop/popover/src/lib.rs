@@ -11,10 +11,13 @@
 //! Make a code) are opened by the tray, through OPEN_VIEW_REQUEST.
 //!
 //! Its look comes from desktop/ui-slint (tokens and components), which the
-//! app's native window will share.
+//! app's native window (`window`, `--window`) shares.
 
+#[cfg(feature = "renders")]
 pub mod headless;
 pub mod model;
+pub mod window;
+pub mod window_model;
 
 slint::include_modules!();
 
@@ -42,6 +45,8 @@ pub struct Opts {
     pub at: Option<(i32, i32)>,
     /// This device's name, when the tray knows it.
     pub me: Option<String>,
+    /// The first run after install: say where tunlion lives (Q6).
+    pub first: bool,
     /// When the click happened, as Unix ns from the tray, for the
     /// click-to-first-frame figure (benchmarks).
     pub t0_unix_ns: Option<u128>,
@@ -56,25 +61,27 @@ pub struct Hooks {
 }
 
 /// Select the winit backend with the software renderer. Call once, before
-/// any window. On macOS the process is an accessory: no Dock icon, no menu
-/// bar of its own.
-pub fn init_backend() -> Result<(), slint::PlatformError> {
+/// any window. The popover is an accessory: no Dock icon or menu bar of its
+/// own on macOS, no taskbar button on Windows. The app window (`popover`
+/// false) is a normal app's window, found with Cmd-Tab or the taskbar.
+pub fn init_backend(popover: bool) -> Result<(), slint::PlatformError> {
     #[allow(unused_mut)]
     let mut b = winit::event_loop::EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
     {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        b.with_activation_policy(ActivationPolicy::Accessory);
+        b.with_activation_policy(if popover { ActivationPolicy::Accessory } else { ActivationPolicy::Regular });
     }
     slint::BackendSelector::new()
         .backend_name("winit-software".into())
         .with_winit_event_loop_builder(b)
-        .with_winit_window_attributes_hook(|a| {
+        .with_winit_window_attributes_hook(move |a| {
             #[cfg(windows)]
             let a = {
                 use winit::platform::windows::WindowAttributesExtWindows;
-                a.with_skip_taskbar(true)
+                a.with_skip_taskbar(popover)
             };
+            let _ = popover;
             a
         })
         .select()
@@ -89,11 +96,22 @@ pub fn wayland() -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub version: bool,
+    /// The app window instead of the popover.
+    pub window: bool,
+    /// The popover's first-run note (Q6).
+    pub first: bool,
+    /// List the window's render states.
+    pub states: bool,
+    /// A render of a state whose command has not landed (send-as-request,
+    /// Receive now, Touch ID): drawn from the fixture, never shipped.
+    pub preview: bool,
     pub values: HashMap<String, String>,
 }
 
-/// The flags that take a value.
-const VALUE_FLAGS: [&str; 9] = ["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status"];
+/// The flags that take a value. `--state` picks what a window render shows
+/// (`A/pop`, the mockup's screen and state); `--route` is a deep link the
+/// tray hands the window (`device=studio`, `ask=7`, `requests`).
+const VALUE_FLAGS: &[&str] = &["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status", "--state", "--route"];
 
 pub fn parse_args(args: &[String]) -> Args {
     let mut out = Args::default();
@@ -101,6 +119,14 @@ pub fn parse_args(args: &[String]) -> Args {
     while let Some(a) = it.next() {
         if a == "--version" {
             out.version = true;
+        } else if a == "--window" {
+            out.window = true;
+        } else if a == "--first" {
+            out.first = true;
+        } else if a == "--states" {
+            out.states = true;
+        } else if a == "--preview" {
+            out.preview = true;
         } else if VALUE_FLAGS.contains(&a.as_str())
             && let Some(v) = it.next()
         {
@@ -137,6 +163,10 @@ struct State {
     guard_until: Instant,
     report: Option<RequestsReport>,
     status_gen: u64,
+    /// Ending soon rows answered here, by "name/cap": what became of them.
+    ending_done: HashMap<String, String>,
+    /// A render's fixed clock (the fixture's `now`); else the real one.
+    now: Option<u64>,
     /// The rows as Slint sees them, updated in place so their items (and
     /// the keyboard focus) survive a refresh.
     model: Rc<VecModel<AskRow>>,
@@ -158,29 +188,87 @@ impl State {
             guard_until: Instant::now(),
             report: None,
             status_gen: 0,
+            ending_done: HashMap::new(),
+            now: None,
             model: Rc::new(VecModel::default()),
         }
     }
 
     fn row(&self, r: &model::RowState) -> AskRow {
-        let a = &r.ask;
-        let lens = model::lengths(a.wants.as_deref());
-        let picked = self.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-        let focused = self.focus == Some(a.id);
-        AskRow {
-            id: a.id as i32,
-            peer: a.peer.clone().into(),
-            what: model::cap_word(&a.capability).into(),
-            sub: model::sub_line(a).into(),
-            focused,
-            lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
-            picked: picked.min(model::lengths(a.wants.as_deref()).len() - 1) as i32,
-            busy: self.in_flight.as_ref().is_some_and(|(_, id)| *id == a.id),
-            locked: self.in_flight.is_some(),
-            done: r.done.clone().unwrap_or_default().into(),
-            spoken: model::spoken(a, &self.me, focused).into(),
-        }
+        let at = AskPlace { here: window_model::this_word(), person: None };
+        ask_row(r, self.picked.get(&r.ask.id).copied(), self.in_flight.as_ref().map(|(_, id)| *id), self.focus == Some(r.ask.id), &at)
     }
+}
+
+/// Where an ask was made, as the card's line says it.
+#[derive(Clone, Copy)]
+pub struct AskPlace<'a> {
+    /// "This Mac": the ask is for this device.
+    pub here: &'a str,
+    /// Is the asker a person (Some(true)) or one of your devices
+    /// (Some(false)); None when this surface does not know.
+    pub person: Option<bool>,
+}
+
+/// The lengths an ask offers, in the window and the popover alike: the
+/// shared rule's, then "No end" last (granted only by its second step).
+pub fn ask_lengths(wants: Option<&str>) -> Vec<(String, String)> {
+    let mut l = model::lengths(wants);
+    l.push(("never".into(), "No end".into()));
+    l
+}
+
+/// An ask as the card shows it (the popover and the window): `picked`, the
+/// length chosen so far; `in_flight`, the ask whose answer is under way
+/// (every row waits meanwhile).
+pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Option<u64>, focused: bool, at: &AskPlace) -> AskRow {
+    let a = &r.ask;
+    let lens = ask_lengths(a.wants.as_deref());
+    let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len() - 1);
+    let mut sub = vec![format!("on {}", lower_first(at.here))];
+    match at.person {
+        Some(true) => sub.push("person".into()),
+        Some(false) => sub.push("your device".into()),
+        None => {}
+    }
+    let when = model::sub_line(a);
+    if !when.is_empty() {
+        sub.push(when);
+    }
+    let what = model::cap_word(&a.capability);
+    AskRow {
+        id: a.id as i32,
+        peer: a.peer.clone().into(),
+        title: format!("{} asks to {}", a.peer, window_model::ask_verb(&a.capability)).into(),
+        sub: sub.join(" · ").into(),
+        // A shell ask warns unless the asker is known to be one of your own
+        // devices: not knowing (the popover, a failed read, a person not yet
+        // listed) fails safe, with the warning.
+        warn: if a.capability == "shell" && at.person != Some(false) {
+            format!("A shell lets {} do anything you can on {}.", a.peer, lower_first(at.here)).into()
+        } else {
+            SharedString::default()
+        },
+        note: SharedString::default(),
+        kind: 0,
+        owner_ready: false,
+        owner_why: SharedString::default(),
+        step: SharedString::default(),
+        what: what.into(),
+        focused,
+        lengths: ModelRc::new(VecModel::from(lens.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect::<Vec<_>>())),
+        picked: picked as i32,
+        busy: in_flight == Some(a.id),
+        locked: in_flight.is_some(),
+        done: r.done.clone().unwrap_or_default().into(),
+        spoken: model::spoken(a, at.here, focused).into(),
+    }
+}
+
+/// "This Mac" in a sentence: "this Mac".
+pub fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
 }
 
 /// How far to scroll so the clicked ask shows: about 96 px per row under a
@@ -197,6 +285,10 @@ fn render(ui: &Popover, s: &State) {
         ui.set_online(model::online_line(r).into());
     }
     ui.set_waiting(s.rows.iter().filter(|r| r.done.is_none()).count() as i32);
+    let ending: Vec<EndRow> = s.report.as_ref().map(|r| r.ending_soon.as_slice()).unwrap_or_default().iter().enumerate().map(|(i, e)| ending_row(i, e, &s.ending_done, s.now.unwrap_or_else(common::now_secs))).collect();
+    if ui.get_ending().iter().collect::<Vec<_>>() != ending {
+        ui.set_ending(ModelRc::new(VecModel::from(ending)));
+    }
     for (i, r) in s.rows.iter().enumerate() {
         let row = s.row(r);
         if i < s.model.row_count() {
@@ -207,6 +299,50 @@ fn render(ui: &Popover, s: &State) {
             s.model.push(row);
         }
     }
+}
+
+/// The key an end is remembered by while the popover is open.
+fn ending_key(e: &tunlion_desktop_common::api_types::EndingSoon) -> String {
+    format!("{}/{}", e.name, e.cap.clone().unwrap_or_default())
+}
+
+/// One end under Ending soon, as the window says it. Pure.
+pub fn ending_row(i: usize, e: &tunlion_desktop_common::api_types::EndingSoon, done: &HashMap<String, String>, now: u64) -> EndRow {
+    let what = window_model::ending_what(e.cap.as_deref(), &e.caps);
+    EndRow {
+        key: i as i32,
+        title: format!("{} can use {} for: {what}", e.name, lower_first(window_model::this_word())).into(),
+        sub: format!("{}{}", window_model::until_word(e.ends, now), if window_model::ending_soon(e.ends, now) { " · ending soon" } else { "" }).into(),
+        done: done.get(&ending_key(e)).cloned().unwrap_or_default().into(),
+    }
+}
+
+/// Extend 1 hour: handed to the tray on the answer pipe (it reads the asks
+/// again and moves only an end still coming); the outcome is its
+/// notification.
+fn extend_ending(ui: &Popover, st: &Rc<RefCell<State>>, k: usize) {
+    let Some(e) = st.borrow().report.as_ref().and_then(|r| r.ending_soon.get(k)).cloned() else { return };
+    // One capability's end, or (all its access ends together) every one,
+    // as the window's Extend does.
+    let caps: Vec<String> = e.cap.clone().map(|c| vec![c]).unwrap_or_else(|| e.caps.clone());
+    let at = common::now_secs();
+    let sent = {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        caps.iter().try_for_each(|cap| {
+            let req = common::answer::ExtendRequest { at, extend: e.name.clone(), capability: cap.clone() };
+            writeln!(out, "{}", serde_json::to_string(&req).unwrap_or_default())
+        })
+        .and_then(|_| out.flush())
+    };
+    match sent {
+        Ok(()) => {
+            note(&format!("extend {}", e.name));
+            st.borrow_mut().ending_done.insert(ending_key(&e), "Extending by 1 hour. tunlion says when it's done.".into());
+        }
+        Err(err) => say(ui, st, 2, format!("Couldn't hand Extend to tunlion ({err}). Nothing changed."), false),
+    }
+    render(ui, &st.borrow());
 }
 
 /// Apply a fresh `requests --json` (None: the CLI did not answer).
@@ -258,11 +394,11 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
     });
 }
 
-fn read_requests() -> Option<RequestsReport> {
+pub(crate) fn read_requests() -> Option<RequestsReport> {
     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
 }
 
-fn read_me() -> Option<String> {
+pub(crate) fn read_me() -> Option<String> {
     common::run_json(&["set", "name", "--json"], Duration::from_secs(8))
         .and_then(|v| v.get("value").and_then(|x| x.as_str()).map(str::to_string))
         .filter(|s| !s.is_empty())
@@ -306,8 +442,9 @@ fn keep(t: Rc<slint::Timer>) {
 
 /// Run `work` on a thread and `done` with its result on the UI thread. The
 /// state stays on the UI thread (it is not Send); the result comes back
-/// through a short poll of a channel.
-fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl Fn(T) + 'static) {
+/// through a short poll of a channel. `done` gets None when the thread died
+/// without a result (a panic), so whatever waits on it is released.
+pub(crate) fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done: impl Fn(Option<T>) + 'static) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(work());
@@ -315,12 +452,22 @@ fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static, done
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(10), move || {
-        if let Ok(v) = rx.try_recv() {
+        if let Some(r) = outcome(&rx) {
             k.stop();
-            done(v);
+            done(r);
         }
     });
     keep(t);
+}
+
+/// What a worker's channel says: None while it works, then its result, or
+/// Some(None) once it died without one.
+fn outcome<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<Option<T>> {
+    match rx.try_recv() {
+        Ok(v) => Some(Some(v)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+    }
 }
 
 /// Load the asks off the UI thread; the window shows "Loading" meanwhile.
@@ -332,7 +479,8 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
             let me = if need_me { read_me() } else { None };
             (read_requests(), me)
         },
-        move |(rep, me)| {
+        move |r| {
+            let (rep, me) = r.unwrap_or_default();
             if let Some(ui) = w.upgrade() {
                 apply(&ui, &st, rep, me);
                 if let Some(t) = &timing {
@@ -347,27 +495,40 @@ fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<
 /// change between a press and its handling). The tray runs it
 /// (common::answer), so closing the popover never loses the answer and its
 /// outcome is always shown, here or as a notification.
-fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool) {
+/// The answer a press on ask `id` hands the tray, or None when there is
+/// nothing to hand: no such ask waiting, or a single press on "No end"
+/// (only the second press, "Yes, no end", grants it). Pure.
+fn answer_request(s: &State, id: u64, accept: bool, no_end: bool) -> Option<common::answer::AnswerRequest> {
+    let r = s.rows.iter().find(|r| r.ask.id == id && r.done.is_none())?;
+    let a = &r.ask;
+    let lens = ask_lengths(a.wants.as_deref());
+    let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
+    let pick = lens[p.min(lens.len() - 1)].0.clone();
+    if accept && pick == "never" && !no_end {
+        return None;
+    }
+    Some(common::answer::AnswerRequest {
+        nonce: format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
+        at: common::now_secs(),
+        id: a.id,
+        peer: a.peer.clone(),
+        capability: a.capability.clone(),
+        wants: a.wants.clone(),
+        accept,
+        pick,
+        me: s.me.clone(),
+        no_end_confirmed: no_end,
+    })
+}
+
+fn answer(ui: &Popover, st: &Rc<RefCell<State>>, id: u64, accept: bool, no_end: bool) {
     let req = {
         let s = st.borrow();
         if s.in_flight.is_some() || Instant::now() < s.guard_until {
             return;
         }
-        let Some(r) = s.rows.iter().find(|r| r.ask.id == id && r.done.is_none()) else { return };
-        let a = &r.ask;
-        let lens = model::lengths(a.wants.as_deref());
-        let p = s.picked.get(&a.id).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref()));
-        common::answer::AnswerRequest {
-            nonce: format!("{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)),
-            at: common::now_secs(),
-            id: a.id,
-            peer: a.peer.clone(),
-            capability: a.capability.clone(),
-            wants: a.wants.clone(),
-            accept,
-            pick: lens[p.min(lens.len() - 1)].0.clone(),
-            me: s.me.clone(),
-        }
+        let Some(req) = answer_request(&s, id, accept, no_end) else { return };
+        req
     };
     // One JSON line on stdout: a pipe only the tray that started this
     // popover holds.
@@ -441,7 +602,7 @@ pub struct Timing {
 }
 
 impl Timing {
-    fn new(t0_unix_ns: Option<u128>, started: Instant) -> Timing {
+    pub(crate) fn new(t0_unix_ns: Option<u128>, started: Instant) -> Timing {
         // A Unix time from the tray: shift it onto this Instant clock.
         let t0 = match t0_unix_ns {
             Some(ns) => {
@@ -452,13 +613,13 @@ impl Timing {
         };
         Timing { t0, first: Default::default(), data: Default::default() }
     }
-    fn frame(&self) {
+    pub(crate) fn frame(&self) {
         if self.first.get().is_none() {
             self.first.set(Some(self.t0.elapsed().as_secs_f64() * 1000.0));
             self.write();
         }
     }
-    fn data(&self) {
+    pub(crate) fn data(&self) {
         if self.data.get().is_none() {
             self.data.set(Some(self.t0.elapsed().as_secs_f64() * 1000.0));
             self.write();
@@ -596,6 +757,9 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     ui.set_rounded(cfg!(target_os = "macos") && !framed);
     ui.set_framed(framed);
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
+    ui.set_first(o.first);
+    ui.global::<Words>().set_proof(window_model::proof_word().into());
+    ui.global::<Words>().set_mono(window_model::mono_family().into());
     render(&ui, &st.borrow());
     {
         let st2 = st.clone();
@@ -607,19 +771,40 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
             }
         });
     }
-    for accept in [true, false] {
+    for (accept, no_end) in [(true, false), (true, true), (false, false)] {
         let st2 = st.clone();
         let w = ui.as_weak();
         let f = move |id: i32| {
             if let Some(ui) = w.upgrade() {
-                answer(&ui, &st2, id as u64, accept);
+                answer(&ui, &st2, id as u64, accept, no_end);
             }
         };
-        if accept {
-            ui.on_accept_ask(f);
-        } else {
-            ui.on_decline_ask(f);
+        match (accept, no_end) {
+            (true, false) => ui.on_accept_ask(f),
+            (true, true) => ui.on_accept_no_end(f),
+            _ => ui.on_decline_ask(f),
         }
+    }
+    {
+        let st2 = st.clone();
+        let w = ui.as_weak();
+        ui.on_let_end(move |k| {
+            let Some(ui) = w.upgrade() else { return };
+            let e = st2.borrow().report.as_ref().and_then(|r| r.ending_soon.get(k as usize)).cloned();
+            if let Some(e) = e {
+                st2.borrow_mut().ending_done.insert(ending_key(&e), format!("Ends at {}. No more reminders.", window_model::local(e.ends, "%H:%M")));
+                render(&ui, &st2.borrow());
+            }
+        });
+    }
+    {
+        let st2 = st.clone();
+        let w = ui.as_weak();
+        ui.on_extend_ending(move |k| {
+            if let Some(ui) = w.upgrade() {
+                extend_ending(&ui, &st2, k as usize);
+            }
+        });
     }
     {
         let h = hooks.clone();
@@ -828,11 +1013,14 @@ pub fn ask_tray(what: &str) {
     let _ = common::write_atomic(&common::state_file(common::OPEN_VIEW_REQUEST), what.as_bytes());
 }
 
+#[cfg(feature = "renders")]
 /// Fixture data for headless renders: a RequestsReport, `me`, the clicked
 /// ask and a confirmation line.
-pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, ui: &Popover) {
+pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, now: Option<u64>, ui: &Popover) {
     let st = Rc::new(RefCell::new(State::new(Some(me.into()), focus)));
+    st.borrow_mut().now = now;
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
+    ui.global::<Words>().set_mono(window_model::mono_family().into());
     apply(ui, &st, Some(rep), None);
     if let Some((k, t)) = status {
         ui.set_status(k);
@@ -840,9 +1028,149 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
     }
 }
 
+#[cfg(feature = "renders")]
+/// The popover beside the window in one of the mockup's B states, from the
+/// window's fixture (fixtures/window.json). `preview` allows the states
+/// whose commands have not landed (a file offer, Receive now).
+pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), String> {
+    let key = state.strip_prefix("B/").ok_or_else(|| format!("{state}: the popover shows only B states"))?;
+    if matches!(key, "files" | "expect" | "other" | "touch") && !preview {
+        return Err(format!("{state} waits on a command that has not landed: render it with --preview"));
+    }
+    let v: serde_json::Value = serde_json::from_str(window::FIXTURE).map_err(|e| e.to_string())?;
+    let mut req = v["requests"].clone();
+    if matches!(key, "first" | "expect" | "ending" | "empty") {
+        req["asks"] = serde_json::Value::Array(vec![]);
+    }
+    if matches!(key, "first" | "expect" | "empty") {
+        req["ending_soon"] = serde_json::Value::Array(vec![]);
+    }
+    let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
+    let focus = match key {
+        "person" | "noend" => Some(8),
+        "files" => Some(9),
+        "other" | "touch" => None,
+        _ => Some(7),
+    };
+    let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
+    fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), ui);
+    ui.set_first(key == "first");
+    if key == "expect" {
+        ui.set_receive(2);
+        ui.set_receive_until("14:45".into());
+    }
+    let asks = ui.get_asks();
+    if key == "answered"
+        && let Some(mut a) = asks.row_data(0)
+    {
+        a.done = "Accepted for 1 hour".into();
+        asks.set_row_data(0, a);
+    }
+    if key == "noend"
+        && let Some(mut a) = asks.row_data(1)
+    {
+        // "No end" picked, then Accept pressed: the second step, in place.
+        a.picked = a.lengths.row_count() as i32 - 1;
+        a.step = "noend".into();
+        asks.set_row_data(1, a);
+    }
+    // A preview draws what has not landed: another device's request (#964,
+    // the owner answers with proof) and a file offer (send-as-request).
+    if preview
+        && matches!(key, "files" | "other" | "touch")
+        && let Some(m) = asks.as_any().downcast_ref::<VecModel<AskRow>>()
+    {
+        if let Some(r) = v.pointer("/requests/access_requests/0") {
+            let g = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+            let what = g("verb").replace("open a ", "").replace("open ", "");
+            m.push(AskRow {
+                id: 1 << 24,
+                peer: g("asker").into(),
+                what: what.clone().into(),
+                title: format!("{} asks to {}", g("asker"), g("verb")).into(),
+                sub: format!("on {} · your device · asked 9m ago", g("target")).into(),
+                note: format!("{} can answer this itself, or you confirm as the owner.", g("target")).into(),
+                kind: 2,
+                owner_ready: true,
+                step: if key == "touch" { "touch".into() } else { SharedString::default() },
+                focused: matches!(key, "other" | "touch"),
+                lengths: ModelRc::new(VecModel::from(vec![Choice { value: "1h".into(), label: "1 hour".into() }])),
+                spoken: format!("{} asks to {} on {}", g("asker"), g("verb"), g("target")).into(),
+                ..Default::default()
+            });
+        }
+        let o = &v["preview"]["offer"];
+        let g = |k: &str| o[k].as_str().unwrap_or_default().to_string();
+        m.push(AskRow {
+            id: 9,
+            peer: g("peer").into(),
+            what: g("count").into(),
+            title: format!("{} wants to send you {}", g("peer"), g("count")).into(),
+            sub: format!("on this Mac · your device · asked {} ago", g("ago")).into(),
+            note: format!("{} · {} · saves to ~/Downloads", g("names"), g("size")).into(),
+            kind: 1,
+            focused: key == "files",
+            spoken: format!("{} wants to send you {}", g("peer"), g("count")).into(),
+            ..Default::default()
+        });
+        ui.set_waiting(ui.get_waiting() + 2);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A worker that panics releases what waits on it: its channel reads
+    /// as died, not as still working (which left the window's `loading`
+    /// stuck and its polling stopped for good).
+    #[test]
+    fn a_worker_that_died_is_told_apart_from_one_still_working() {
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        assert_eq!(outcome(&rx), None, "working");
+        tx.send(7).unwrap();
+        assert_eq!(outcome(&rx), Some(Some(7)));
+        let (tx, rx) = std::sync::mpsc::channel::<u8>();
+        let _ = std::thread::spawn(move || {
+            let _keep = tx;
+            panic!("read failed");
+        })
+        .join();
+        assert_eq!(outcome(&rx), Some(None), "died");
+    }
+
+    #[test]
+    fn a_shell_ask_warns_unless_the_asker_is_one_of_yours() {
+        let r = model::RowState { ask: tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 3, peer: "jane".into(), wants: None }, done: None };
+        let warn = |person| ask_row(&r, None, None, false, &AskPlace { here: "This Mac", person }).warn.to_string();
+        assert_eq!(warn(Some(true)), "A shell lets jane do anything you can on this Mac.");
+        assert_eq!(warn(None), warn(Some(true)), "unknown asker (the popover, a failed read): the warning shows");
+        assert_eq!(warn(Some(false)), "", "one of your own devices");
+        let files = model::RowState { ask: tunlion_desktop_common::api_types::Ask { capability: "transfer".into(), ..r.ask.clone() }, done: None };
+        assert_eq!(ask_row(&files, None, None, false, &AskPlace { here: "This Mac", person: None }).warn.as_str(), "");
+    }
+
+    /// The popover hands the tray no end only for the second press; a
+    /// single press on "No end" hands it nothing at all.
+    #[test]
+    fn the_popover_hands_no_end_only_for_the_second_press() {
+        let mut s = State::new(Some("mac".into()), None);
+        let ask = tunlion_desktop_common::api_types::Ask { accept: None, ago: "1m ago".into(), capability: "shell".into(), id: 8, peer: "jane".into(), wants: None };
+        model::merge(&mut s.rows, &[ask]);
+        s.picked.insert(8, ask_lengths(None).len() - 1);
+        assert!(answer_request(&s, 8, true, false).is_none(), "a single press handed no end to the tray");
+        let r = answer_request(&s, 8, true, true).expect("the second press");
+        assert!(r.no_end_confirmed && r.pick == "never");
+        assert!(answer_request(&s, 8, false, false).is_some(), "Decline needs no second step");
+        s.picked.insert(8, 0);
+        assert!(!answer_request(&s, 8, true, false).unwrap().no_end_confirmed);
+    }
+
+    #[test]
+    fn both_surfaces_offer_no_end_last() {
+        assert_eq!(ask_lengths(Some("3d")).last().unwrap(), &("never".to_string(), "No end".to_string()));
+    }
 
     #[test]
     fn a_bottom_anchor_opens_upwards_inside_the_work_area() {

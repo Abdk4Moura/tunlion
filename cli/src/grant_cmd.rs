@@ -292,6 +292,9 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
     json!({
         "name": hash_id(&r.name),
         "summary": grant_text(&r.grant),
+        // Its own end, Unix seconds; null when it has none (until revoked).
+        // The app window's Undo re-grants exactly this end.
+        "until": r.grant.until,
         "state": row_state(r),
         "counts": r.counts(),
         "signed_by_this_device": r.signer.device_key().as_ref() == Some(me),
@@ -443,6 +446,17 @@ pub(crate) async fn never_cmd(
 mod tests {
     use super::*;
     use tunlion_objects::PublicKey;
+
+    #[test]
+    fn grants_json_names_each_grants_own_end() {
+        let me = [1u8; 32];
+        let mut r = row(Target::Device(me), PublicKey::ed25519(me));
+        assert_eq!(row_json(&r, &me)["until"], Value::Null, "no end: null, never absent");
+        r.grant.until = Some(1_796_398_200);
+        let v = row_json(&r, &me);
+        assert_eq!(v["until"], 1_796_398_200u64);
+        assert_eq!(v["signed_by_this_device"], true);
+    }
 
     fn row(target: Target, signer: PublicKey) -> GrantRow {
         GrantRow {
