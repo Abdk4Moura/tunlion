@@ -284,11 +284,10 @@ pub(crate) fn access_request(
     names: &Names,
     owner_key_file_here: bool,
 ) -> SignedRow {
-    let asked = row.held.asked().filter(|s| *s > 0).map(|s| s as u64);
-    let wants = match row.held.until {
-        None => Some("never".to_string()),
-        Some(_) => asked.map(request_flow::wire_word),
-    };
+    // The asked length as the card shows it: `today` keeps its token rather
+    // than being rebuilt from the hours to midnight (the review's `--for
+    // today` case; M2 will carry the exact token across devices).
+    let wants = request_flow::asked_token(row.held.until, row.held.at);
     let accept = api::accept_window(wants.as_deref());
     let device = names.device(&row.asker);
     let asker_name = match row.asker_kind {
@@ -450,10 +449,27 @@ mod tests {
         let mut mine = a.clone();
         mine.request.mine = true;
         assert!(wire_listed(&mine, NOW));
+        // `--for today`: the row keeps the asked token, not the hours to
+        // midnight (the review's case; M2 carries it across devices).
+        let mut today = row.clone();
+        today.held.at = 1_800_000_000; // 08:00 local in the test environment
+        today.held.until = Some(request_flow::today_end(today.held.at as u64) as i64);
+        let t = access_request(&today, &names, false);
+        assert_eq!(t.request.wants.as_deref(), Some("today"));
+        assert_eq!(t.request.accept.as_deref(), Some("today"));
         // The contract's words for a superseded request and a refused route.
         let mut sup = row.clone();
         sup.state = RequestState::Superseded { by: "b".into() };
-        assert_eq!(access_request(&sup, &names, false).request.status, "superseded");
+        let sup = access_request(&sup, &names, false);
+        assert_eq!(sup.request.status, "superseded");
+        // A newer ask to the same target wins: the card list no longer offers
+        // it, and its card reads the spec's done line.
+        assert!(!live_answerable(&sup));
+        assert!(!wire_listed(&sup, NOW));
+        assert_eq!(
+            crate::request_flow::done_elsewhere(&sup.request.status, "studio"),
+            "Replaced by a newer request"
+        );
         let mut refused = row.clone();
         refused.route = Route::Refused(Refusal::Lockdown);
         refused.holder = None;

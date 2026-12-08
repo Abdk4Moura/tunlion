@@ -291,11 +291,43 @@ pub(crate) fn wants_phrase(wants: Option<&str>) -> Option<String> {
     if w == "never" {
         return Some("wants no end".to_string());
     }
+    if w == "today" {
+        return Some("wants today".to_string());
+    }
     if api::valid_duration(w) {
         Some(format!("wants {}", api::dur_words(w)))
     } else {
         Some("wants a length it named".to_string())
     }
+}
+
+/// The asked length as the card shows it, from a held request's signed times:
+/// `never` for no end, `today` when the end is the ask's next local midnight,
+/// else the `--for` word for `until - at`. Pure. The asker's exact token is
+/// M2's to carry across devices; this is the same rule where the signed end
+/// answers it (an ask for today ends at the asker's local midnight).
+pub(crate) fn asked_token(until: Option<i64>, at: i64) -> Option<String> {
+    match until {
+        None => Some("never".to_string()),
+        Some(u) if u > 0 && u == today_end(at.max(0) as u64) as i64 => Some("today".to_string()),
+        Some(u) => u
+            .saturating_sub(at)
+            .try_into()
+            .ok()
+            .filter(|s: &u64| *s > 0)
+            .map(wire_word),
+    }
+}
+
+/// The end a typed length grants, only when the card offered it: the values
+/// are `card_lengths(wants)` (R5: every surface offers exactly those, so an
+/// answer never grants a length the asker's card did not offer). `None` when
+/// the token is not one of them. Pure.
+pub(crate) fn offered_end(wants: Option<&str>, pick: &str, now: u64, today_end: u64) -> Option<u64> {
+    api::card_lengths(wants)
+        .iter()
+        .any(|(v, _)| v.as_str() == pick)
+        .then(|| pick_end(pick, now, today_end))
 }
 
 /// `{len}`: the picked length's label lowercased, with ` (asked)` removed.
@@ -2155,6 +2187,74 @@ mod tests {
         }
         assert_eq!(human_note(Some("ask:shell")).as_deref(), None);
         assert_eq!(human_note(Some("ask:shell do it")).as_deref(), Some("do it"));
+    }
+
+    /// `--for today` keeps its token: the card shows "wants today", offers the
+    /// usual four and preselects today, and an end at the ask's local midnight
+    /// reads back as today rather than a rebuilt "8h" (the review's case).
+    #[test]
+    fn today_keeps_its_token_on_the_card_and_the_row() {
+        let at = 1_800_000_000u64; // 08:00 UTC
+        let midnight = today_end(at);
+        assert_eq!(asked_token(Some(midnight as i64), at as i64).as_deref(), Some("today"));
+        // A duration that happens to end at midnight reads as today (the same
+        // signed end); the exact token for other ends is the wire word.
+        for (secs, word) in [(3 * 86400u64, "3d"), (8 * 3600, "8h")] {
+            let until = at + secs;
+            let want = if until == today_end(at) { "today" } else { word };
+            assert_eq!(asked_token(Some(until as i64), at as i64).as_deref(), Some(want), "{word}");
+        }
+        assert_eq!(asked_token(None, at as i64).as_deref(), Some("never"));
+        assert_eq!(wants_phrase(Some("today")).as_deref(), Some("wants today"));
+        let mut f = facts(Kind::Here, false);
+        f.proof = None;
+        f.wants = Some("today".into());
+        f.made = at;
+        let c = Card::build(&f, at, midnight);
+        let values: Vec<String> = c.lengths.iter().map(|(v, _)| v.clone()).collect();
+        assert_eq!(values, ["1h", "today", "7d", "30d"], "the card still offers the usual four");
+        assert_eq!(c.picked, 1, "the asked today is preselected");
+        assert_eq!(c.accept_label(), "Accept for today");
+        assert_eq!(c.until_line(), "For today, until midnight");
+        assert_eq!(c.sub, format!("on build-server · your device · asked just now · wants today"));
+        // `--for today` is the ask's end at the next local midnight, not hours.
+        assert!(api::accept_window(Some("today")).as_deref() == Some("today"));
+        assert_eq!(default_pick(Some("today")), "today");
+    }
+
+    /// An answer takes one of the card's lengths: the 1h ask offers today and
+    /// the usual lengths, never 14 days, and a 14d ask offers 14 days first.
+    #[test]
+    fn an_answer_takes_only_a_length_the_card_offered() {
+        let day = today_end(NOW);
+        assert_eq!(offered_end(Some("1h"), "1h", NOW, day), Some(NOW + 3600));
+        assert_eq!(offered_end(Some("1h"), "today", NOW, day), Some(day));
+        assert_eq!(offered_end(Some("1h"), "30d", NOW, day), Some(NOW + 30 * 86400));
+        assert_eq!(offered_end(Some("1h"), "14d", NOW, day), None, "14 days is not on a 1h card");
+        assert_eq!(offered_end(Some("1h"), "2h", NOW, day), None);
+        assert_eq!(offered_end(Some("14d"), "14d", NOW, day), Some(NOW + 14 * 86400));
+        assert_eq!(offered_end(Some("45d"), "45d", NOW, day), Some(NOW + 45 * 86400));
+        assert_eq!(offered_end(Some("45d"), "1h", NOW, day), Some(NOW + 3600));
+        assert_eq!(offered_end(Some("1h"), "until fri 18:00", NOW, day), None);
+    }
+
+    /// The withdraw is the asker's own Answer with no scope, the card's done
+    /// line is `Withdrawn`, and the asker reads 2.5's sentence.
+    #[test]
+    fn the_withdraw_is_the_askers_own_answer_and_reads_withdrawn() {
+        let request = [6u8; 32];
+        let Object::Answer { request: named, scope } = withdraw_object(request) else { panic!() };
+        assert_eq!(named, request, "it names exactly the request Esc was waiting on");
+        assert!(scope.is_none(), "a withdraw carries no scope");
+        assert_eq!(
+            Outcome::Withdrawn.text(VerbTag::Shell, "build-server", NOW),
+            "Withdrawn. Nothing was granted."
+        );
+        assert_eq!(done_elsewhere("withdrawn", "build-server"), "Withdrawn");
+        // Esc on the waiting line is Back, which the waiting loop signs as the
+        // withdraw above (WaitEnd::Escaped).
+        assert_eq!(key_of(KeyCode::Esc, KeyModifiers::NONE), Key::Back);
+        assert_eq!(nav(Key::Back, Focus::Accept, true, false), Nav::Cancel);
     }
 
     /// P6: the offer names devices, never ids.

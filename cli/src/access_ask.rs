@@ -124,7 +124,7 @@ pub(crate) struct AskCtx {
     pub verb: &'static str,
     /// The length `--for` named, if any: what the request asks for (the card
     /// preselects one hour when it is None).
-    pub asked: Option<Ask>,
+    pub asked: Option<AskedLength>,
     /// A person is at a terminal to answer the card.
     pub interactive: bool,
 }
@@ -276,10 +276,7 @@ fn one_touch_facts(ctx: &AskCtx, target: &str, proof: Proof) -> Facts {
         target_is_here: false,
         verb: verb_tag(ctx.verb),
         as_root: false,
-        wants: ctx.asked.as_ref().and_then(|a| match a {
-            Ask::For(s) => Some(crate::ask_window::short(Ask::For(*s))),
-            Ask::NoEnd => Some("never".to_string()),
-        }),
+        wants: asked_words(ctx.asked.as_ref()),
         made: now,
         note: None,
         holds_until: None,
@@ -304,11 +301,42 @@ fn file_ask(asker: &DeviceKey, target: &DeviceKey, verb: flow::VerbTag, until: O
     Ok(signed[0].hash())
 }
 
+/// The length `--for` named: the card's `today` (its own end, local
+/// midnight), or any `ask_window` form (a duration, `never`, an `until ...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AskedLength {
+    Today,
+    Ask(Ask),
+}
+
+/// Parse `--for` for an ask. `today` is the card's length (next local
+/// midnight), kept as its own token so the card and the row show "today"
+/// rather than a rebuilt number of hours. Pure but for the clock.
+pub(crate) fn parse_asked(for_: Option<&str>) -> Result<Option<AskedLength>> {
+    match for_ {
+        None => Ok(None),
+        Some(w) if w.trim().eq_ignore_ascii_case("today") => Ok(Some(AskedLength::Today)),
+        Some(w) => crate::ask_window::parse_window(w, crate::capability::now_secs(), true)
+            .map(|a| Some(AskedLength::Ask(a)))
+            .map_err(|e| err(ExitKind::Usage, format!("--for: {e}"))),
+    }
+}
+
 /// The end a request asked for, from `--for`: no flag names no end. Pure.
-pub(crate) fn asked_until(ask: Option<&Ask>, now: u64) -> Option<u64> {
+pub(crate) fn asked_until(ask: Option<&AskedLength>, now: u64) -> Option<u64> {
     match ask {
-        Some(Ask::For(s)) => Some(now.saturating_add(*s)),
+        Some(AskedLength::Today) => Some(flow::today_end(now)),
+        Some(AskedLength::Ask(Ask::For(s))) => Some(now.saturating_add(*s)),
         _ => None,
+    }
+}
+
+/// The asked token as the card words it. Pure.
+pub(crate) fn asked_words(ask: Option<&AskedLength>) -> Option<String> {
+    match ask? {
+        AskedLength::Today => Some("today".to_string()),
+        AskedLength::Ask(Ask::For(s)) => Some(crate::ask_window::short(Ask::For(*s))),
+        AskedLength::Ask(Ask::NoEnd) => Some("never".to_string()),
     }
 }
 
@@ -655,8 +683,21 @@ mod tests {
     fn the_asked_until_is_the_for_flag_and_never_no_end_by_default() {
         let now = 1_796_032_800;
         assert_eq!(asked_until(None, now), None);
-        assert_eq!(asked_until(Some(&Ask::For(3600)), now), Some(now + 3600));
-        assert_eq!(asked_until(Some(&Ask::NoEnd), now), None);
+        assert_eq!(asked_until(Some(&AskedLength::Ask(Ask::For(3600))), now), Some(now + 3600));
+        assert_eq!(asked_until(Some(&AskedLength::Ask(Ask::NoEnd)), now), None);
+        // `today` is the card's own length: next local midnight, not hours.
+        assert_eq!(asked_until(Some(&AskedLength::Today), now), Some(flow::today_end(now)));
+        assert_eq!(parse_asked(None).unwrap(), None);
+        assert_eq!(parse_asked(Some("today")).unwrap(), Some(AskedLength::Today));
+        assert_eq!(parse_asked(Some("Today")).unwrap(), Some(AskedLength::Today));
+        assert_eq!(
+            parse_asked(Some("3d")).unwrap(),
+            Some(AskedLength::Ask(Ask::For(3 * 86400)))
+        );
+        assert!(parse_asked(Some("whenever")).is_err());
+        assert_eq!(asked_words(Some(&AskedLength::Today)).as_deref(), Some("today"));
+        assert_eq!(asked_words(Some(&AskedLength::Ask(Ask::For(7 * 86400)))).as_deref(), Some("7d"));
+        assert_eq!(asked_words(Some(&AskedLength::Ask(Ask::NoEnd))).as_deref(), Some("never"));
     }
 
     #[test]

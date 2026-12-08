@@ -1327,6 +1327,23 @@ fn short_id(id: &str) -> &str {
     &id[..end]
 }
 
+/// An answer may only grant a length the card offered (R5): name them and
+/// print a working command with one of them (C4).
+fn offered_length_error(row: &crate::requests_report::SignedRow) -> anyhow::Error {
+    let lengths = crate::api_types::card_lengths(row.request.wants.as_deref());
+    let labels: Vec<String> = lengths.iter().map(|(_, l)| crate::request_flow::len_label(l)).collect();
+    let first = lengths.first().map(|(v, _)| v.clone()).unwrap_or_else(|| "1h".to_string());
+    err(
+        ExitKind::Usage,
+        format!(
+            "request {} takes one of its card's lengths ({}): tunlion requests approve {} --for {first}",
+            short_id(&row.request.request_id),
+            labels.join(", "),
+            row.request.request_id
+        ),
+    )
+}
+
 /// The length a signed answer grants: `--for` when given (never no end), the
 /// one-click length, else a picker in a terminal or a working command (C0).
 fn choose_length(
@@ -1342,13 +1359,28 @@ fn choose_length(
                 "--for never: a request's answer has an end; pick a length, e.g. --for 1d",
             ));
         }
-        let ask = crate::ask_window::parse_window(d, now, false).map_err(|e| {
-            err(ExitKind::Usage, format!("--for: {e}; a request's answer has an end"))
-        })?;
-        if let filament_peerloop::consent::Ask::For(s) = ask {
-            let pick = crate::request_flow::wire_word(s);
-            return Ok((pick.clone(), now.saturating_add(s)));
-        }
+        // An answer takes one of the card's lengths (R5): `today` keeps its
+        // token, a plain duration is the token as typed, and anything else
+        // (an `until ...` end, a length in seconds) is not a card length.
+        let token = if d.trim().eq_ignore_ascii_case("today") {
+            Some("today".to_string())
+        } else if crate::api_types::valid_duration(d.trim()) {
+            Some(d.trim().to_ascii_lowercase())
+        } else {
+            None
+        };
+        let Some(token) = token else {
+            return Err(offered_length_error(row));
+        };
+        let Some(end) = crate::request_flow::offered_end(
+            row.request.wants.as_deref(),
+            &token,
+            now,
+            today,
+        ) else {
+            return Err(offered_length_error(row));
+        };
+        return Ok((token, end));
     }
     if let Some(w) = crate::api_types::accept_window(row.request.wants.as_deref()) {
         let end = crate::request_flow::pick_end(&w, now, today);

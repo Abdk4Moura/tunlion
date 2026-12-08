@@ -1085,7 +1085,7 @@ pub(crate) enum Cmd {
         /// PATH stays the daemon's search path unless overridden here.
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
-        /// If refused, ask for this long: 30m, 3h, 2d, 2w, never, or
+        /// If refused, ask for this long: today, 30m, 3h, 2d, 2w, never, or
         /// "until 2026-12-15" / "until fri 18:00" (UTC). The card preselects
         /// 1 hour when it is not given
         #[arg(long = "for", value_name = "WINDOW")]
@@ -1140,7 +1140,7 @@ pub(crate) enum Cmd {
         /// Use your own ssh client (ProxyCommand over tunlion) instead of the native PTY
         #[arg(long, hide = true)]
         ssh: bool,
-        /// If refused, ask for this long: 30m, 3h, 2d, 2w, never, or
+        /// If refused, ask for this long: today, 30m, 3h, 2d, 2w, never, or
         /// "until 2026-12-15" / "until fri 18:00" (UTC). The card preselects
         /// 1 hour when it is not given
         #[arg(long = "for", value_name = "WINDOW")]
