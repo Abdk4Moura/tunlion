@@ -1743,9 +1743,11 @@ impl Conn {
     /// Whether a `known-peer` roster push for this pid can change nothing.
     /// The server re-pushes the roster on every (re)subscribe and sync tick,
     /// so a push for a link that is already live, bound to the same secret,
-    /// and past any slot decision is a duplicate: `start_direct` is a no-op
-    /// and `maybe_adopt` only repeats what the link's ChannelReady did. A
-    /// reconnect removes the link first, so a real re-dial is never skipped.
+    /// and past any slot decision is a duplicate: `maybe_adopt` only repeats
+    /// what the link's ChannelReady did, and `start_direct` has nothing to dial
+    /// (its flap-cooldown commit is deferred to the next real dial, the moment
+    /// it matters). A reconnect removes the link first, so a real re-dial is
+    /// never skipped.
     pub fn roster_push_changes_nothing(
         &self,
         pid: &str,
@@ -1778,7 +1780,6 @@ impl Conn {
         // The one remaining side effect is claiming a free or deferred slot.
         match self.active.as_deref() {
             None => false,
-            Some(a) if a == pid => true,
             Some(a) => !self.digest.deferred_left.contains_key(a),
         }
     }
