@@ -2774,9 +2774,15 @@ pub(crate) async fn send_cmd(
                         conn.transport_epoch(&pid),
                     );
                     let proven_here = proven_on(&proven_send, &pid, conn.transport_epoch(&pid));
+                    // A room send names no device: the room is the rendezvous
+                    // the user chose, and the offer goes to whoever joined it,
+                    // as before. The proof gate is for DEVICE-targeted sends.
+                    let room_send = known_target.is_none() && key_target.is_none() && !fleet_target;
                     // A fleet transfer is authorized ONLY by the fleet session's
                     // proof: the shared rendezvous secret is not an identity.
-                    let may = if fleet_target {
+                    let may = if room_send {
+                        true
+                    } else if fleet_target {
                         fleet_proven
                     } else {
                         may_offer_on(
@@ -3153,7 +3159,9 @@ pub(crate) async fn send_cmd(
                 // again; a channel match alone accepts nothing.
                 Some("file-accept" | "delivery-ack" | "file-decline")
                     if !(conn.is_active(&pid)
-                        && if fleet_target {
+                        && if known_target.is_none() && key_target.is_none() && !fleet_target {
+                            true
+                        } else if fleet_target {
                             fleet_proven_now(
                                 fleet_target,
                                 &fleet_sess,
@@ -3231,7 +3239,12 @@ pub(crate) async fn send_cmd(
                                             o.name, o.size
                                         ),
                                     ));
-                                    let may = if fleet_target {
+                                    let may = if known_target.is_none()
+                                        && key_target.is_none()
+                                        && !fleet_target
+                                    {
+                                        true
+                                    } else if fleet_target {
                                         fleet_proven_now(
                                             fleet_target,
                                             &fleet_sess,
@@ -3720,10 +3733,14 @@ pub(crate) async fn send_cmd(
                         .unwrap_or_default();
                     // A cancel names the file, so it goes only to a link that
                     // proved it is the target.
-                    let cancel_ok = conn.active.as_ref().is_some_and(|p| {
-                        proven_on(&proven_send, p, conn.transport_epoch(p))
-                            || conn.link_may_carry(p, use_code, known_target.as_ref())
-                    });
+                    let cancel_ok = if known_target.is_none() && key_target.is_none() && !fleet_target {
+                        true
+                    } else {
+                        conn.active.as_ref().is_some_and(|p| {
+                            proven_on(&proven_send, p, conn.transport_epoch(p))
+                                || conn.link_may_carry(p, use_code, known_target.as_ref())
+                        })
+                    };
                     if cancel_ok {
                         if let Some(t) = conn.transport() {
                             let _ = tokio::time::timeout(
@@ -3842,7 +3859,12 @@ pub(crate) async fn send_cmd(
                             ui::debug(&format!(
                                 "  resume skipped: no live transport for {pid}, awaiting next repair cycle"
                             ));
-                        } else if !(if fleet_target {
+                        } else if !(if known_target.is_none()
+                            && key_target.is_none()
+                            && !fleet_target
+                        {
+                            true
+                        } else if fleet_target {
                             fleet_proven_now(
                                 fleet_target,
                                 &fleet_sess,
