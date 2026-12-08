@@ -367,6 +367,16 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
 pub(crate) const GRANTS_FOOTER: &str =
     "  To revoke one, name it from the first column (at least 6 characters) when you run the revoke command.";
 
+/// The one line that says rows are hidden. It names no flag: the verbose view
+/// is a place to look, not a command to type. None when nothing is hidden.
+pub(crate) fn hidden_grants_line(hidden: usize) -> Option<String> {
+    match hidden {
+        0 => None,
+        1 => Some("  1 grant does not count now and is hidden; the verbose view shows it.".into()),
+        n => Some(format!("  {n} grants do not count now and are hidden; the verbose view shows them.")),
+    }
+}
+
 /// The rows the default view shows: the ones that count now. Ended, revoked
 /// and cut rows are behind the existing verbose path, and JSON always has
 /// every row. Pure.
@@ -398,10 +408,8 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     for r in shown {
         ui::say(&format!("{}  {:<10} {}", owner_sign::short(&r.name), row_state(r), grant_text(&r.grant)));
     }
-    if hidden == 1 {
-        ui::say("  1 grant does not count now and is hidden; -v shows it.");
-    } else if hidden > 1 {
-        ui::say(&format!("  {hidden} grants do not count now and are hidden; -v shows them."));
+    if let Some(line) = hidden_grants_line(hidden) {
+        ui::say(&line);
     }
     ui::say(GRANTS_FOOTER);
     Ok(())
@@ -579,8 +587,19 @@ mod tests {
         assert!(crate::tests::hint_problems(GRANTS_FOOTER).is_empty(), "{}", GRANTS_FOOTER);
     }
 
+    #[test]
+    fn the_hidden_rows_line_names_no_flag() {
+        assert!(hidden_grants_line(0).is_none());
+        let one = hidden_grants_line(1).expect("one hidden row is named");
+        assert!(one.contains("1 grant") && one.contains("verbose view"), "{one}");
+        assert!(!one.contains("-v") && !one.contains('`'), "names no flag: {one}");
+        let many = hidden_grants_line(3).expect("several hidden rows are named");
+        assert!(many.contains("3 grants") && many.contains("verbose view"), "{many}");
+        assert!(!many.contains("-v") && !many.contains('`'), "names no flag: {many}");
+    }
+
     /// The doctor style: the default view is the rows that count now; ended,
-    /// revoked and cut rows are behind `-v` (and the JSON output keeps all).
+    /// revoked and cut rows are behind the verbose view (JSON keeps all).
     #[test]
     fn the_default_grants_view_shows_only_rows_that_count() {
         let me = [1u8; 32];
