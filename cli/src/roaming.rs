@@ -94,6 +94,67 @@ pub(crate) fn check_created(rp_id: &str, auth_data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The x and y of the ES256 P-256 key in a new credential's authenticator
+/// data (attested credential data: AAGUID, credential id, then the COSE key).
+/// Only the COSE EC2 shape the WebAuthn spec fixes for ES256 is accepted:
+/// kty 2, alg -7, crv 1, x and y of 32 bytes. Pure.
+pub(crate) fn cose_xy_from_auth_data(auth_data: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+    if auth_data.len() < 55 || auth_data[32] & 0x40 == 0 {
+        bail!("the new key's data holds no credential");
+    }
+    let id_len = u16::from_be_bytes([auth_data[53], auth_data[54]]) as usize;
+    let mut r = &auth_data[(55 + id_len).min(auth_data.len())..];
+    let mut take = |n: usize| -> Result<&[u8]> {
+        if r.len() < n {
+            bail!("the new key is cut short");
+        }
+        let (a, b) = r.split_at(n);
+        r = b;
+        Ok(a)
+    };
+    // A small CBOR int (-24..=23) as i64.
+    let int = |b: u8| -> Option<i64> {
+        match b {
+            0x00..=0x17 => Some(b as i64),
+            0x20..=0x37 => Some(-1 - (b - 0x20) as i64),
+            _ => None,
+        }
+    };
+    let head = take(1)?[0];
+    if !(0xa1..=0xb7).contains(&head) {
+        bail!("the new key is not a COSE map");
+    }
+    let (mut kty, mut alg, mut crv, mut x, mut y) = (None, None, None, None, None);
+    for _ in 0..(head - 0xa0) {
+        let key = int(take(1)?[0]).ok_or_else(|| anyhow!("the new key has an unexpected field"))?;
+        let b = take(1)?[0];
+        if let Some(v) = int(b) {
+            match key {
+                1 => kty = Some(v),
+                3 => alg = Some(v),
+                -1 => crv = Some(v),
+                _ => {}
+            }
+            continue;
+        }
+        let len = match b {
+            0x40..=0x57 => (b - 0x40) as usize,
+            0x58 => take(1)?[0] as usize,
+            _ => bail!("the new key has an unexpected value"),
+        };
+        let bytes = take(len)?;
+        match key {
+            -2 => x = bytes.try_into().ok(),
+            -3 => y = bytes.try_into().ok(),
+            _ => {}
+        }
+    }
+    match (kty, alg, crv, x, y) {
+        (Some(2), Some(-7), Some(1), Some(x), Some(y)) => Ok((x, y)),
+        _ => bail!("the new key is not an ES256 P-256 key"),
+    }
+}
+
 /// The verifier's input for an assertion by the key `public`. Pure.
 pub(crate) fn assertion_input(public: &[u8; 33], auth_data: &[u8], client_data_json: &[u8], signature: &[u8]) -> WebAuthnAssertionInput {
     WebAuthnAssertionInput {
@@ -162,6 +223,8 @@ pub(crate) fn live_line(purpose: Purpose, e: &Event) -> Option<&'static str> {
         (Purpose::Add, Event::Touch) => "Touch your security key. Esc to go back.",
         (Purpose::Approve, Event::WaitingForKey) => "Insert and touch your security key to approve. Esc to use another way.",
         (Purpose::Approve, Event::Touch) => "Touch your security key to approve. Esc to use another way.",
+        (Purpose::Add, Event::SystemPrompt) => "Follow the Windows prompt to add your security key or phone.",
+        (Purpose::Approve, Event::SystemPrompt) => "Follow the Windows prompt to approve with your security key or phone.",
         _ => return None,
     })
 }
@@ -304,12 +367,21 @@ pub(crate) async fn add_cmd(
     let public = compressed_from_xy(&xy("x")?, &xy("y")?)?;
     let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
     let creds = crate::owner_proof::collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
-    let label = label.map(str::to_string).unwrap_or_else(|| new_label(Transport::SecurityKey, &creds));
+    let transport = if created.get("transport").and_then(Value::as_str) == Some("phone") {
+        Transport::Phone
+    } else {
+        Transport::SecurityKey
+    };
+    let label = label.map(str::to_string).unwrap_or_else(|| new_label(transport, &creds));
+    let kind_word = match transport {
+        Transport::SecurityKey => "security key",
+        Transport::Phone => "phone",
+    };
     let obj = Object::CredAdd {
         cred: Credential { kind: CredKind::Passkey, key: signer(&public), label: label.clone(), held_on: None },
     };
     if !json_output {
-        ui::say("  Your security key is ready. The recovery phrase approves adding it.");
+        ui::say(&format!("  Your {kind_word} is ready. The recovery phrase approves adding it."));
     }
     let signed = crate::owner_proof::sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)
         .and_then(|(signed, _)| crate::owner_proof::require_phrase_signed(ps.store(), &signed).map(|()| signed))
@@ -332,7 +404,7 @@ pub(crate) async fn add_cmd(
         }));
     } else {
         ui::say(&format!(
-            "{}  Added security key '{label}'. Owner actions on any of your devices can now be approved with it.",
+            "{}  Added {kind_word} '{label}'. Owner actions on any of your devices can now be approved with it.",
             ui::paint(ui::Tone::Ok, "ok")
         ));
     }
@@ -555,6 +627,37 @@ mod tests {
         let creds = [summary("Security key", &a, None, true), summary("Security key 2", &b, None, false)];
         assert_eq!(new_label(Transport::SecurityKey, &creds), "Security key 3");
         assert_eq!(new_label(Transport::Phone, &creds), "Phone");
+    }
+
+    /// The COSE key of a new credential is read from its authenticator data,
+    /// and anything but ES256 P-256 is refused.
+    #[test]
+    fn the_new_key_is_read_from_the_authenticator_data() {
+        let (sk, _) = key(6);
+        let point = sk.verifying_key().to_encoded_point(false);
+        let (x, y) = (point.x().unwrap().to_vec(), point.y().unwrap().to_vec());
+        let cose = |alg: u8| {
+            let mut c = vec![0xa5, 0x01, 0x02, 0x03, alg, 0x20, 0x01, 0x21, 0x58, 0x20];
+            c.extend_from_slice(&x);
+            c.extend_from_slice(&[0x22, 0x58, 0x20]);
+            c.extend_from_slice(&y);
+            c
+        };
+        let auth = |cose: Vec<u8>| {
+            let mut a = ctap_auth_data(TUNLION_RP_ID, 0x45, 0);
+            a.extend_from_slice(&[7; 16]); // AAGUID
+            a.extend_from_slice(&3u16.to_be_bytes());
+            a.extend_from_slice(&[1, 2, 3]); // credential id
+            a.extend_from_slice(&cose);
+            a
+        };
+        let (gx, gy) = cose_xy_from_auth_data(&auth(cose(0x26))).unwrap();
+        assert_eq!((gx.to_vec(), gy.to_vec()), (x.clone(), y.clone()));
+        assert!(cose_xy_from_auth_data(&auth(cose(0x27))).is_err(), "EdDSA (-8) is not ES256");
+        assert!(cose_xy_from_auth_data(&ctap_auth_data(TUNLION_RP_ID, 0x05, 0)).is_err(), "no attested data");
+        let mut short = auth(cose(0x26));
+        short.truncate(short.len() - 5);
+        assert!(cose_xy_from_auth_data(&short).is_err());
     }
 
     #[test]

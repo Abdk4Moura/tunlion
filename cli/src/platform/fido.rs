@@ -1,4 +1,5 @@
-//! The roaming key helper process, `tunlion-fido` (Linux and macOS).
+//! Roaming key ceremonies: the helper process `tunlion-fido` on Linux and
+//! macOS, and the system WebAuthn API (webauthn.dll) on Windows.
 //!
 //! The helper is installed beside the tunlion binary by the same artifact and
 //! run from that directory only, never from `PATH`, as `tunlion-touchid` is.
@@ -29,8 +30,12 @@ fn helper_path() -> Option<PathBuf> {
     helper.is_file().then_some(helper)
 }
 
-/// Whether the helper is installed beside this binary.
+/// Whether this device can run a ceremony: the helper beside this binary,
+/// or the system WebAuthn API on Windows.
 pub(crate) fn available() -> bool {
+    if cfg!(windows) {
+        return windows::available();
+    }
     helper_path().is_some()
 }
 
@@ -57,6 +62,9 @@ pub(crate) enum Event {
     Qr(String),
     PhoneConnected,
     PhoneError,
+    /// The system's own dialog is up (Windows): it asks for the PIN and the
+    /// touch, and offers the phone.
+    SystemPrompt,
 }
 
 /// Pure: one stdout line as an event, a final result, or nothing.
@@ -107,8 +115,18 @@ impl Drop for Kill {
     }
 }
 
-/// Run one ceremony through the helper.
+/// Run one ceremony: through the system API on Windows, else the helper.
 pub(crate) fn run(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
+    if cfg!(windows) {
+        screen.event(&Event::SystemPrompt);
+        let outcome = windows::run(req);
+        screen.done();
+        return outcome;
+    }
+    run_helper(req, screen)
+}
+
+fn run_helper(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
     let helper = helper_path().ok_or_else(|| anyhow!("the security key helper ({HELPER_NAME}) is not installed beside tunlion"))?;
     let child = crate::platform::command(&helper)
         .stdin(Stdio::piped())
@@ -161,6 +179,211 @@ pub(crate) fn run(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
     Ok(outcome)
 }
 
+/// The clientDataJSON for a request: what Windows hashes and the key signs.
+/// The helper's library builds the same fields itself. Pure.
+pub(crate) fn client_data_json(req: &Request) -> Vec<u8> {
+    let kind = if req.op == "create" { "webauthn.create" } else { "webauthn.get" };
+    serde_json::to_vec(&serde_json::json!({
+        "type": kind,
+        "challenge": req.challenge,
+        "origin": req.origin,
+        "crossOrigin": false,
+    }))
+    .expect("a fixed JSON object serializes")
+}
+
+/// The same result shape the helper prints, from a Windows ceremony.
+pub(crate) fn result_value(req: &Request, auth_data: &[u8], signature: &[u8], phone: bool) -> Result<Value> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+    let transport = if phone { "phone" } else { "usb" };
+    Ok(if req.op == "create" {
+        let (x, y) = crate::roaming::cose_xy_from_auth_data(auth_data)?;
+        serde_json::json!({"ok": true, "transport": transport, "auth_data": B64.encode(auth_data),
+            "x": B64.encode(x), "y": B64.encode(y)})
+    } else {
+        serde_json::json!({"ok": true, "transport": transport,
+            "client_data_json": B64.encode(client_data_json(req)),
+            "assertions": [{"auth_data": B64.encode(auth_data), "signature": B64.encode(signature)}]})
+    })
+}
+
+/// The system WebAuthn API (webauthn.dll, Windows 10 1903 and later): one
+/// module for every roaming ceremony, with the attachment and the user
+/// verification as parameters so the Windows Hello owner key can use it too.
+#[cfg(windows)]
+pub(crate) mod windows {
+    use super::{Outcome, Request};
+    use anyhow::Result;
+    use windows_sys::Win32::Foundation::{BOOL, HWND};
+    use windows_sys::Win32::Networking::WindowsWebServices::*;
+
+    /// Which authenticators may answer. `Platform` is for the Windows Hello
+    /// owner key (the paused one-key lane), which reuses this module.
+    #[derive(Clone, Copy, Debug)]
+    #[allow(dead_code)]
+    pub(crate) enum Attachment {
+        /// A security key or a phone (USB, NFC, Bluetooth, hybrid).
+        Roaming,
+        /// Windows Hello on this PC.
+        Platform,
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(crate) fn available() -> bool {
+        // SAFETY: takes no arguments; webauthn.dll is part of Windows 10 1903+.
+        unsafe { WebAuthNGetApiVersionNumber() >= WEBAUTHN_API_VERSION_1 }
+    }
+
+    fn hwnd() -> HWND {
+        // SAFETY: takes no arguments and only reads this process's console.
+        unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }
+    }
+
+    /// An HRESULT as one of the helper's reasons.
+    fn reason(hr: i32) -> String {
+        // SAFETY: returns a static string owned by webauthn.dll.
+        let name = unsafe { WebAuthNGetErrorName(hr) };
+        let mut s = String::new();
+        if !name.is_null() {
+            let mut n = 0;
+            // SAFETY: a NUL-terminated wide string from the DLL.
+            unsafe {
+                while *name.add(n) != 0 {
+                    n += 1;
+                }
+                s = String::from_utf16_lossy(std::slice::from_raw_parts(name, n));
+            }
+        }
+        match s.as_str() {
+            // Windows reports a cancel, a timeout and a refusal alike.
+            "NotAllowedError" => "cancelled",
+            "NotSupportedError" => "unsupported",
+            "InvalidStateError" => "no_credentials",
+            _ => "failed",
+        }
+        .to_string()
+    }
+
+    fn uv(req: &Request) -> u32 {
+        if req.uv == "required" {
+            WEBAUTHN_USER_VERIFICATION_REQUIREMENT_REQUIRED
+        } else {
+            WEBAUTHN_USER_VERIFICATION_REQUIREMENT_DISCOURAGED
+        }
+    }
+
+    pub(crate) fn run(req: &Request) -> Result<Outcome> {
+        run_with(req, Attachment::Roaming)
+    }
+
+    pub(crate) fn run_with(req: &Request, attachment: Attachment) -> Result<Outcome> {
+        use base64::Engine as _;
+        let attach = match attachment {
+            Attachment::Roaming => WEBAUTHN_AUTHENTICATOR_ATTACHMENT_CROSS_PLATFORM,
+            Attachment::Platform => WEBAUTHN_AUTHENTICATOR_ATTACHMENT_PLATFORM,
+        };
+        let mut cdj = super::client_data_json(req);
+        let client_data = WEBAUTHN_CLIENT_DATA {
+            dwVersion: WEBAUTHN_CLIENT_DATA_CURRENT_VERSION,
+            cbClientDataJSON: cdj.len() as u32,
+            pbClientDataJSON: cdj.as_mut_ptr(),
+            pwszHashAlgId: WEBAUTHN_HASH_ALGORITHM_SHA_256,
+        };
+        let rp_id = wide(&req.rp_id);
+        // SAFETY: every pointer below points into a buffer that lives until
+        // the call returns; the result is freed with its own free function.
+        unsafe {
+            if req.op == "create" {
+                let name = wide("tunlion");
+                let user_name = wide("tunlion owner");
+                let mut user_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&req.user_id).unwrap_or_default();
+                let rp = WEBAUTHN_RP_ENTITY_INFORMATION {
+                    dwVersion: WEBAUTHN_RP_ENTITY_INFORMATION_CURRENT_VERSION,
+                    pwszId: rp_id.as_ptr(),
+                    pwszName: name.as_ptr(),
+                    pwszIcon: std::ptr::null(),
+                };
+                let user = WEBAUTHN_USER_ENTITY_INFORMATION {
+                    dwVersion: WEBAUTHN_USER_ENTITY_INFORMATION_CURRENT_VERSION,
+                    cbId: user_id.len() as u32,
+                    pbId: user_id.as_mut_ptr(),
+                    pwszName: user_name.as_ptr(),
+                    pwszIcon: std::ptr::null(),
+                    pwszDisplayName: user_name.as_ptr(),
+                };
+                let mut alg = WEBAUTHN_COSE_CREDENTIAL_PARAMETER {
+                    dwVersion: WEBAUTHN_COSE_CREDENTIAL_PARAMETER_CURRENT_VERSION,
+                    pwszCredentialType: WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
+                    lAlg: WEBAUTHN_COSE_ALGORITHM_ECDSA_P256_WITH_SHA256,
+                };
+                let params = WEBAUTHN_COSE_CREDENTIAL_PARAMETERS { cCredentialParameters: 1, pCredentialParameters: &mut alg };
+                // credProtect 3: the key itself refuses to sign without its PIN.
+                let mut protect = WEBAUTHN_CRED_PROTECT_EXTENSION_IN { dwCredProtect: 3, bRequireCredProtect: 1 as BOOL };
+                let mut ext = WEBAUTHN_EXTENSION {
+                    pwszExtensionIdentifier: WEBAUTHN_EXTENSIONS_IDENTIFIER_CRED_PROTECT,
+                    cbExtension: std::mem::size_of::<WEBAUTHN_CRED_PROTECT_EXTENSION_IN>() as u32,
+                    pvExtension: (&mut protect as *mut WEBAUTHN_CRED_PROTECT_EXTENSION_IN).cast(),
+                };
+                let mut opts: WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS = std::mem::zeroed();
+                opts.dwVersion = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_VERSION_3;
+                opts.dwTimeoutMilliseconds = req.timeout_ms as u32;
+                if req.uv == "required" {
+                    opts.Extensions = WEBAUTHN_EXTENSIONS { cExtensions: 1, pExtensions: &mut ext };
+                }
+                opts.dwAuthenticatorAttachment = attach;
+                opts.bRequireResidentKey = 1;
+                opts.dwUserVerificationRequirement = uv(req);
+                opts.dwAttestationConveyancePreference = WEBAUTHN_ATTESTATION_CONVEYANCE_PREFERENCE_NONE;
+                let mut out: *mut WEBAUTHN_CREDENTIAL_ATTESTATION = std::ptr::null_mut();
+                let hr = WebAuthNAuthenticatorMakeCredential(hwnd(), &rp, &user, &params, &client_data, &opts, &mut out);
+                if hr < 0 || out.is_null() {
+                    return Ok(Outcome::Refused(reason(hr)));
+                }
+                let a = &*out;
+                let auth = std::slice::from_raw_parts(a.pbAuthenticatorData, a.cbAuthenticatorData as usize).to_vec();
+                let phone = a.dwVersion >= 3 && a.dwUsedTransport & WEBAUTHN_CTAP_TRANSPORT_HYBRID != 0;
+                WebAuthNFreeCredentialAttestation(out);
+                Ok(match super::result_value(req, &auth, &[], phone) {
+                    Ok(v) => Outcome::Done(v),
+                    Err(_) => Outcome::Refused("unsupported".into()),
+                })
+            } else {
+                let mut opts: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS = std::mem::zeroed();
+                opts.dwVersion = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_4;
+                opts.dwTimeoutMilliseconds = req.timeout_ms as u32;
+                opts.dwAuthenticatorAttachment = attach;
+                opts.dwUserVerificationRequirement = uv(req);
+                let mut out: *mut WEBAUTHN_ASSERTION = std::ptr::null_mut();
+                let hr = WebAuthNAuthenticatorGetAssertion(hwnd(), rp_id.as_ptr(), &client_data, &opts, &mut out);
+                if hr < 0 || out.is_null() {
+                    return Ok(Outcome::Refused(reason(hr)));
+                }
+                let a = &*out;
+                let auth = std::slice::from_raw_parts(a.pbAuthenticatorData, a.cbAuthenticatorData as usize).to_vec();
+                let sig = std::slice::from_raw_parts(a.pbSignature, a.cbSignature as usize).to_vec();
+                let phone = a.dwVersion >= 4 && a.dwUsedTransport & WEBAUTHN_CTAP_TRANSPORT_HYBRID != 0;
+                WebAuthNFreeAssertion(out);
+                Ok(Outcome::Done(super::result_value(req, &auth, &sig, phone)?))
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod windows {
+    use super::{Outcome, Request};
+    pub(crate) fn available() -> bool {
+        false
+    }
+    pub(crate) fn run(_: &Request) -> anyhow::Result<Outcome> {
+        anyhow::bail!("the system WebAuthn API is on Windows only")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +396,27 @@ mod tests {
         assert!(matches!(parse_line(r#"{"ok":false,"reason":"timeout"}"#), Some(Err(_))));
         assert_eq!(parse_line("not json"), None);
         assert_eq!(parse_line(r#"{"event":"something new"}"#), None);
+    }
+
+    /// Windows hashes the client data tunlion gives it, so it must carry the
+    /// owner-proof challenge and the hosted origin, and nothing cross-origin.
+    #[test]
+    fn the_windows_client_data_is_what_the_verifier_reads() {
+        let req = Request {
+            op: "assert",
+            rp_id: "tunlion.autumated.com".into(),
+            origin: "https://tunlion.autumated.com".into(),
+            challenge: "AAEC".into(),
+            transport: "usb",
+            uv: "required",
+            timeout_ms: 1,
+            user_id: String::new(),
+        };
+        let v: Value = serde_json::from_slice(&client_data_json(&req)).unwrap();
+        assert_eq!(v["type"], "webauthn.get");
+        assert_eq!(v["challenge"], "AAEC");
+        assert_eq!(v["origin"], "https://tunlion.autumated.com");
+        assert_eq!(v["crossOrigin"], false);
+        assert!(v.get("topOrigin").is_none());
     }
 }
