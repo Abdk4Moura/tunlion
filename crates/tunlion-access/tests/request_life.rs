@@ -5,8 +5,7 @@
 //! answer whatever order its objects are listed in; docs/requests-contract.md
 //! section 2 has the rules.
 //!
-//! The rows marked ignored are M2's: it is done when they pass with the
-//! `#[ignore]` removed. The rest test what this contract already fills in.
+//! Every row runs: the life is M2's proof (docs/requests-contract.md).
 
 use tunlion_access::requests::*;
 use tunlion_access::Verb;
@@ -113,7 +112,6 @@ fn lockdown_is_the_targets_own_setting_and_liveness_unknown_until_its_source_lan
 // --- M2 ------------------------------------------------------------------------
 
 #[test]
-#[ignore = "enabled by M2"]
 fn pending_until_answered_and_expired_after_its_ttl() {
     let r = req("r1", Verb::Files, T);
     let rs = [r.clone()];
@@ -126,7 +124,6 @@ fn pending_until_answered_and_expired_after_its_ttl() {
 /// restart) keeps every answered request accepted. Time only closes a
 /// request nobody answered.
 #[test]
-#[ignore = "enabled by M2"]
 fn an_old_store_keeps_every_grant() {
     let now = T + 200 * D;
     for (i, verb) in [Verb::Files, Verb::Folders, Verb::Shell].into_iter().enumerate() {
@@ -144,7 +141,6 @@ fn an_old_store_keeps_every_grant() {
 }
 
 #[test]
-#[ignore = "enabled by M2"]
 fn only_the_target_and_its_owner_answer() {
     let r = req("r1", Verb::Files, T);
     let rs = [r.clone()];
@@ -161,7 +157,6 @@ fn only_the_target_and_its_owner_answer() {
 }
 
 #[test]
-#[ignore = "enabled by M2"]
 fn a_withdraw_beats_every_answer_on_every_side() {
     let r = req("r1", Verb::Files, T);
     let rs = [r.clone()];
@@ -175,7 +170,6 @@ fn a_withdraw_beats_every_answer_on_every_side() {
 }
 
 #[test]
-#[ignore = "enabled by M2"]
 fn a_decline_beats_an_accept_and_the_earliest_end_wins() {
     let r = req("r1", Verb::Files, T);
     let rs = [r.clone()];
@@ -189,7 +183,6 @@ fn a_decline_beats_an_accept_and_the_earliest_end_wins() {
 }
 
 #[test]
-#[ignore = "enabled by M2"]
 fn a_newer_request_supersedes_only_an_unanswered_one() {
     let r1 = req("r1", Verb::Files, T);
     let r2 = req("r2", Verb::Files, T + 100);
@@ -208,7 +201,6 @@ fn a_newer_request_supersedes_only_an_unanswered_one() {
 }
 
 #[test]
-#[ignore = "enabled by M2"]
 fn an_accept_counts_only_as_the_card_with_skew() {
     let mut r = req("r1", Verb::Files, T);
     r.until = Some(T + 45 * D);
@@ -231,4 +223,46 @@ fn an_accept_counts_only_as_the_card_with_skew() {
         assert!(!scope_fits(&r, &rs, &bad), "{bad:?}");
         assert_eq!(state(&r, &rs, &[with(bad.clone())], T + 60), RequestState::Pending, "{bad:?}");
     }
+}
+
+/// REQ-OWNER, engine side: the target's own device key (not cut) and a live
+/// owner credential on an owner-enrolled target answer; the asker's own key
+/// is the withdraw's signer and answers nothing; anyone else counts for
+/// nothing.
+#[test]
+fn the_target_its_owner_and_the_asker_sign_answers() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use tunlion_access::{Engine, Freeze, Object, Signer, World};
+
+    let cred = |c: &str| Signer::credential(c);
+    let objects = vec![
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        Object::Mesh { until: 100, signer: cred("phrase") },
+        Object::CredAdd { cred: "owner-passkey".into(), rank: 2, held_on: None, signer: cred("phrase") },
+        Object::Enrol { device: "target".into(), until: 100, signer: cred("phrase") },
+        Object::Enrol { device: "asker".into(), until: 100, signer: cred("phrase") },
+    ];
+    let world = World {
+        own_mesh: "mesh".into(),
+        device_groups: BTreeSet::new(),
+        listening: BTreeMap::new(),
+        interfaces: BTreeMap::new(),
+        overlays: Vec::new(),
+        window: 10,
+    };
+    let local = BTreeMap::new();
+    let engine = Engine::new(&objects, &local, &world, 5);
+    let r = req("r1", Verb::Files, T);
+    assert_eq!(answer_from(&engine, &r, &Signer::device("target")), AnswerFrom::Target);
+    assert_eq!(answer_from(&engine, &r, &cred("owner-passkey")), AnswerFrom::TargetOwner);
+    assert_eq!(answer_from(&engine, &r, &cred("phrase")), AnswerFrom::TargetOwner);
+    assert_eq!(answer_from(&engine, &r, &Signer::device("asker")), AnswerFrom::Asker);
+    assert_eq!(answer_from(&engine, &r, &Signer::device("stranger")), AnswerFrom::Other);
+    assert_eq!(answer_from(&engine, &r, &cred("stranger")), AnswerFrom::Other);
+
+    // A cut target's own key is no answerer.
+    let mut cut = objects;
+    cut.push(Object::Freeze(Freeze { device: "target".into(), signer: cred("phrase") }));
+    let cut_engine = Engine::new(&cut, &local, &world, 5);
+    assert_eq!(answer_from(&cut_engine, &r, &Signer::device("target")), AnswerFrom::Other);
 }

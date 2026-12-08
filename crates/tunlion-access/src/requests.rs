@@ -159,8 +159,37 @@ impl Route {
 /// (a passkey anywhere, the primary key only on that primary) is one touch;
 /// a target whose UI is not `Live` goes to its owner's primary when the
 /// owner has one; everything else goes to the target's person.
-pub fn route(_q: &RouteQuery) -> Route {
-    todo!("M2: the model's route(); tests/request_route.rs replays every vector row")
+pub fn route(q: &RouteQuery) -> Route {
+    // Lockdown first: the target's own state, checked before any card
+    // (REQ-LOCK). Files are the one verb it leaves alone.
+    if q.lockdown && q.verb != Verb::Files {
+        return Route::Refused(Refusal::Lockdown);
+    }
+    // The asker can authorize right there (REQ-ROUTE, REQ-OWNER): a
+    // credential of the TARGET'S OWNER at hand on the asker's device. Only
+    // that owner's credentials count, and only via the at-hand rule of
+    // [`credential_at_hand`].
+    if q.at_hand.iter().any(|c| c.person == q.target_owner && credential_at_hand(c, q)) {
+        return Route::OneTouch(q.asker.to_string());
+    }
+    // Headless (or liveness unknown, which counts as headless): the owner's
+    // primary gets the card, unless the owner has none (REQ-TARGET-OWNER).
+    if q.target_ui != TargetUi::Live {
+        if let Some(primary) = q.owner_primary {
+            return Route::Primary(primary.to_string());
+        }
+    }
+    Route::TargetPerson(q.target.to_string())
+}
+
+/// The at-hand rule (REQ-AT-HAND) for one credential of the target's owner:
+/// the primary-device key counts only on that person's primary device (the
+/// `owner_primary` the query names); a passkey counts on any device.
+fn credential_at_hand(cred: &AtHand, q: &RouteQuery) -> bool {
+    match cred.kind {
+        CredKind::Primary => q.owner_primary == Some(q.asker),
+        CredKind::Passkey => true,
+    }
 }
 
 /// The one touch's signing order (REQ-SIGN): the target owner's
@@ -168,8 +197,21 @@ pub fn route(_q: &RouteQuery) -> Route {
 /// the passkeys. Empty unless [`route`] is `OneTouch`. A client tries them
 /// in order; one that fails or is cancelled is dropped from `at_hand`, and
 /// the ask is routed again (the model's `sign_route`).
-pub fn one_touch_order(_q: &RouteQuery) -> Vec<AtHand> {
-    todo!("M2: the model's sign_route order")
+pub fn one_touch_order(q: &RouteQuery) -> Vec<AtHand> {
+    if !matches!(route(q), Route::OneTouch(_)) {
+        return Vec::new();
+    }
+    let mut order: Vec<AtHand> = q
+        .at_hand
+        .iter()
+        .filter(|c| c.person == q.target_owner && credential_at_hand(c, q))
+        .cloned()
+        .collect();
+    // `AtHand` orders by person then kind, and `CredKind` puts `Primary`
+    // before `Passkey`: exactly the model's primary-first order (REQ-SIGN).
+    order.sort();
+    order.dedup();
+    order
 }
 
 /// Whether the target is locked down: its own local setting (`tunlion set
@@ -337,14 +379,38 @@ pub fn card_max_end(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
 /// Whether an accept's scope is the card of `req` (REQ-CARD, engine side):
 /// the same asker, target and verb; an end; after `req.at - SKEW`; and no
 /// later than [`card_max_end`].
-pub fn scope_fits(_req: &HeldRequest, _requests: &[HeldRequest], _scope: &Scope) -> bool {
-    todo!("M2: REQ-CARD, engine side")
+pub fn scope_fits(req: &HeldRequest, requests: &[HeldRequest], scope: &Scope) -> bool {
+    scope.from == req.asker
+        && scope.target == req.target
+        && scope.verb == req.verb
+        && scope.until.is_some_and(|until| {
+            until > req.at.saturating_sub(SKEW) && until <= card_max_end(req, requests)
+        })
 }
 
 /// Who signed an answer to `req` ([`AnswerFrom`]), from the engine's view of
 /// devices and credentials.
-pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> AnswerFrom {
-    todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for a primary device")
+///
+/// - the target's own device key, while the target is not cut: the local
+///   person accepted on it ([`AnswerFrom::Target`]);
+/// - the asker's device key: the withdraw's signer, and never an answer
+///   ([`AnswerFrom::Asker`]);
+/// - a live owner credential, on a target enrolled with owner proof: the
+///   owner answers for the owner's own devices, from anywhere
+///   ([`AnswerFrom::TargetOwner`], REQ-OWNER);
+/// - anything else counts for nothing ([`AnswerFrom::Other`]).
+pub fn answer_from(engine: &Engine, req: &HeldRequest, signer: &Signer) -> AnswerFrom {
+    match signer {
+        Signer::Device(d) if *d == req.target => match engine.device_ok(d) {
+            true => AnswerFrom::Target,
+            false => AnswerFrom::Other,
+        },
+        Signer::Device(d) if *d == req.asker => AnswerFrom::Asker,
+        Signer::Credential(_) if engine.cred_ok(signer) && engine.owner_enrolled(&req.target) => {
+            AnswerFrom::TargetOwner
+        }
+        _ => AnswerFrom::Other,
+    }
 }
 
 /// The state of `req` at `now`, from the held signed objects only.
@@ -364,8 +430,54 @@ pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> An
 ///
 /// Time never turns an accepted request back: an old store keeps every
 /// grant it holds.
-pub fn state(_req: &HeldRequest, _requests: &[HeldRequest], _answers: &[HeldAnswer], _now: Time) -> RequestState {
-    todo!("M2: the rules above; tests/request_life.rs")
+pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer], now: Time) -> RequestState {
+    let ours: Vec<&HeldAnswer> = answers.iter().filter(|a| a.request == req.id).collect();
+    // 1. A withdraw beats every answer on every side.
+    if ours.iter().any(|a| a.from == AnswerFrom::Asker && a.scope.is_none()) {
+        return RequestState::Withdrawn;
+    }
+    // 2. A decline from the target or its owner; two declines: the smaller id.
+    if let Some(answer) = ours
+        .iter()
+        .filter(|a| matches!(a.from, AnswerFrom::Target | AnswerFrom::TargetOwner) && a.scope.is_none())
+        .map(|a| a.id.as_str())
+        .min()
+    {
+        return RequestState::Declined { answer: answer.to_string() };
+    }
+    // 3. Accepts from the target or its owner that fit the card: the one with
+    // the earliest end, then the smallest id.
+    let mut accepted: Vec<(Time, &str)> = ours
+        .iter()
+        .filter_map(|a| match (a.from, &a.scope) {
+            (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
+                if scope_fits(req, requests, scope) =>
+            {
+                scope.until.map(|until| (until, a.id.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    accepted.sort();
+    if let Some((until, answer)) = accepted.first() {
+        return RequestState::Accepted { answer: (*answer).to_string(), until: *until };
+    }
+    // 4. A newer request for the same thing, while this one is unanswered:
+    // the newest is the one named.
+    if let Some(by) = requests
+        .iter()
+        .filter(|s| s.id != req.id && req.same_thing(s))
+        .filter(|s| s.at > req.at || (s.at == req.at && s.id > req.id))
+        .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)))
+    {
+        return RequestState::Superseded { by: by.id.clone() };
+    }
+    // 5. Time only closes a request nobody answered.
+    if now >= expires_at(req, requests) {
+        return RequestState::Expired;
+    }
+    // 6.
+    RequestState::Pending
 }
 
 /// The asker's relation to the target's owner: the spec's `asker_kind`.
