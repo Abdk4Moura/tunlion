@@ -1127,6 +1127,17 @@ pub(crate) fn prompted_signers(touchid: bool, owner_device: bool) -> Vec<Prompte
     out
 }
 
+/// The file key's question and its default. After a hardware prompt that was
+/// declined, cancelled or failed, Return alone must not sign with the weaker
+/// key, so the default is No (ergonomics C11). Pure.
+pub(crate) fn owner_device_question(hardware_declined: bool) -> (&'static str, bool) {
+    if hardware_declined {
+        ("  Sign with this device's owner key instead? [y/N]: ", false)
+    } else {
+        ("  Sign with this device's owner key? [Y/n]: ", true)
+    }
+}
+
 type OwnerSigned = (Signed, Option<(String, u32)>);
 
 /// A key added whose holder is not this device cannot sign its own
@@ -1533,9 +1544,13 @@ fn sign_with_owner_auth_for(
             None
         };
         let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
+        // Set once a hardware prompt was offered and did not sign (declined,
+        // cancelled or failed): the file key's prompt then defaults to No.
+        let mut hardware_declined = false;
         for offered in prompted_signers(touchid.is_some(), owner_device.is_some()) {
             match offered {
                 PromptedSigner::TouchId => {
+                    hardware_declined = true;
                     if let Some(signed) = prompt_touchid(
                         config_dir,
                         &object,
@@ -1549,7 +1564,8 @@ fn sign_with_owner_auth_for(
                 }
                 PromptedSigner::OwnerDevice => {
                     let Some(kp) = owner_device.as_ref() else { continue };
-                    if !confirm_yes_no("  Sign with this device's owner key? [Y/n]: ", true)? {
+                    let (question, default_yes) = owner_device_question(hardware_declined);
+                    if !confirm_yes_no(question, default_yes)? {
                         continue;
                     }
                     let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
@@ -6455,6 +6471,19 @@ mod tests {
         fn drop(&mut self) {
             crate::NO_INTERACTIVE.store(self.0, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    /// After a hardware prompt that did not sign, the file key's question
+    /// defaults to No; with no hardware prompt before it, today's default
+    /// stands.
+    #[test]
+    fn the_file_key_defaults_to_no_after_a_hardware_prompt() {
+        let (q, yes) = owner_device_question(true);
+        assert!(!yes);
+        assert!(q.contains("[y/N]"), "{q}");
+        let (q, yes) = owner_device_question(false);
+        assert!(yes);
+        assert!(q.contains("[Y/n]"), "{q}");
     }
 
     /// The prompt asks for Touch ID first, then an owner-device key, then the
