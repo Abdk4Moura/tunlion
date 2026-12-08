@@ -86,7 +86,7 @@ jobs:
               TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
               case "$st" in B/*)
                 pflag=""
-                case "$st" in B/files|B/other|B/touch) pflag=--preview ;; esac
+                case "$st" in B/files|B/other|B/touch|B/cancelled) pflag=--preview ;; esac
                 TZ=UTC $bin --png "../popover-renders/pop-${st#B/}-$t.png" --theme "$t" --state "$st" $pflag ;;
               esac
             done

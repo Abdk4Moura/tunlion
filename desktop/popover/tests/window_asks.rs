@@ -168,7 +168,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
 
     // The refused page offers Ask for 1 hour, which files the request.
     let ui = pop::AppWindow::new().unwrap();
-    pop::window::fixture(&ui, "A/ask", false).unwrap();
+    pop::window::fixture(&ui, "A/ask", true).unwrap();
     show(&ui);
     assert!(by(&ui, "You can't open a shell on media-pc yet.", AccessibleRole::Text).is_some());
     let calls = spy(&ui);
