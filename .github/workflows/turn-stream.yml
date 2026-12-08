@@ -16,6 +16,7 @@ name: TURN stream gates
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'crates/filament-transport/src/turn_bridge.rs'
       - 'crates/filament-transport/src/turn_bridge_tests.rs'
@@ -39,6 +40,7 @@ env:
 
 jobs:
   turn-stream:
+    if: ${{ !github.event.pull_request.draft }}
     name: turn stream gates (ubuntu, netns)
     runs-on: ubuntu-latest
     timeout-minutes: 45

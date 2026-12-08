@@ -4,6 +4,7 @@ name: packaging
 # The release itself is still built/tested by cli-release.yml and capability-ci.yml.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "packaging/**"
       - "Formula/**"
@@ -26,8 +27,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   package-shape:
+    if: ${{ !github.event.pull_request.draft }}
     name: package shape (brew, npm, Windows)
     runs-on: ubuntu-latest
     timeout-minutes: 5

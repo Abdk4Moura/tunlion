@@ -19,6 +19,7 @@ name: macOS network helper
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/filament-peerloop/src/l3/tun/macos.rs"
       - "crates/filament-peerloop/src/l3/tun/utun_helper.rs"
@@ -45,11 +46,12 @@ env:
 
 jobs:
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   linux-peer:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -89,7 +91,7 @@ jobs:
 
   macos:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     runs-on: macos-latest
     timeout-minutes: 90
     steps:

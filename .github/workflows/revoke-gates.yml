@@ -56,6 +56,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'cli/src/**'
       - 'crates/**'
@@ -97,6 +98,7 @@ env:
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   # BUILD ONCE. Each shard used to run its own `cargo build --profile ci-test`
@@ -106,7 +108,7 @@ jobs:
   # falls back to a build.
   build:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: revoke gates (build)
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -180,7 +182,7 @@ jobs:
 
   revoke-gates:
     needs: [changes, build]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: revoke gates (ubuntu, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 35

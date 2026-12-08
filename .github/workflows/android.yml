@@ -1,7 +1,8 @@
 # Android: the reduced Android CLI, the shared core library the app loads, its
 # Kotlin bindings, the native app, and the emulator acceptance runs for each
 # (docs/android-app-spec.md). Not a required check, so a trigger path filter is
-# fine: a browser-only change never starts this workflow.
+# fine: a browser-only change never starts this workflow, and on pull requests
+# a CLI-only change does not either (see the pull_request paths).
 #
 # BUILD ONCE. This file used to be two workflows (android.yml and
 # android-app.yml) that each built the per-ABI core, the Kotlin bindings and the
@@ -16,7 +17,9 @@
 # path lists, and the `android paths` job decides which half a change needs.
 #   cli  the reduced CLI and Core FFI lab paths: cli/, crates/, lab/android/,
 #        lab/android-core-smoke/, scripts/check_core_tooling_graph.py
-#   app  the native app paths: android/, cli/, crates/
+#   app  the native app paths: android/, and any change that can reach the
+#        Core FFI crate (crates/tunlion-core and its path dependencies,
+#        decided by scripts/ci_impact.py)
 # An android/-only change skips the CLI and lab jobs, and a lab/-only change
 # skips the app build. A change to this file runs everything. Every path in the
 # trigger lands in at least one half, so the shared builds always run.
@@ -24,11 +27,26 @@ name: Android
 
 on:
   workflow_dispatch: {}
+  # Pull requests run this only for Android's own paths, the Core FFI crate
+  # and the crates it depends on directly (crates/tunlion-core/Cargo.toml), and
+  # the workspace manifests. Other CLI and crate changes are caught by the push
+  # run on main below, which keeps the full path list.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "android/**"
-      - "cli/**"
-      - "crates/**"
+      - "crates/tunlion-core/**"
+      - "crates/filament-id/**"
+      - "crates/filament-pair/**"
+      - "crates/filament-peerloop/**"
+      - "crates/secret-write/**"
+      - "crates/filament-cap/**"
+      - "crates/filament-transport/**"
+      - "crates/filament-signal/**"
+      # tunlion-peerloop compiles this CLI file in (include_str).
+      - "cli/src/cli_def.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "lab/android/**"
       - "lab/android-core-smoke/**"
       - "scripts/check_core_tooling_graph.py"
@@ -57,6 +75,7 @@ jobs:
   # Which half of the workflow this change needs. Fails open: any doubt (an
   # unknown event, a missing commit, a git error, an empty diff) runs both.
   paths:
+    if: ${{ !github.event.pull_request.draft }}
     name: android paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -95,11 +114,33 @@ jobs:
             cli=false; app=false
             while IFS= read -r f; do
               case "$f" in
-                .github/workflows/android.yml|cli/*|crates/*) cli=true; app=true ;;
+                .github/workflows/android.yml|crates/tunlion-core/*) cli=true; app=true ;;
+                cli/*|crates/*) cli=true ;;
                 lab/android/*|lab/android-core-smoke/*|scripts/check_core_tooling_graph.py) cli=true ;;
                 android/*) app=true ;;
               esac
             done <<<"$files"
+            # The app half needs the Core FFI crate's inputs, not the whole
+            # CLI: scripts/ci_impact.py decides whether any changed path can
+            # reach crates/tunlion-core. Fails open: an error or a path outside
+            # cli/ and crates/<pkg>/ runs the app half.
+            if [ "$app" = false ]; then
+              need=$(printf '%s\n' "$files" | python3 -c '
+          import sys
+          sys.path.insert(0, "scripts")
+          from ci_changes import is_browser_only
+          from ci_impact import _confined, shard_needed
+          skip = ("android/", "lab/android/", "lab/android-core-smoke/", "scripts/check_core_tooling_graph.py")
+          rest = [p for p in sys.stdin.read().splitlines() if p.strip() and not is_browser_only(p) and not p.startswith(skip)]
+          if not rest:
+              print("false")
+          elif not all(_confined(p) for p in rest):
+              print("true")
+          else:
+              print("true" if shard_needed(["crates/tunlion-core"], rest)[0] else "false")
+          ') || need=true
+              [ "$need" = false ] || app=true
+            fi
             # A diff that matched nothing cannot have started this workflow;
             # treat it as doubt and run both.
             if [ "$cli" = false ] && [ "$app" = false ]; then cli=true; app=true; fi
@@ -113,7 +154,7 @@ jobs:
   peerloop-mount-server-boundary:
     name: peerloop sector feature boundaries
     needs: paths
-    if: ${{ needs.paths.outputs.cli != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -173,7 +214,7 @@ jobs:
   core-tooling-graph:
     name: core tooling dependency split
     needs: paths
-    if: ${{ needs.paths.outputs.cli != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -188,7 +229,7 @@ jobs:
   build:
     name: android build (${{ matrix.target }})
     needs: paths
-    if: ${{ needs.paths.outputs.cli != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -285,6 +326,7 @@ jobs:
   # FFI acceptance APK (x86_64) and the native app (both ABIs). Both halves need
   # it, so it is not gated and starts at once.
   core:
+    if: ${{ !github.event.pull_request.draft }}
     name: android library (${{ matrix.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -358,6 +400,7 @@ jobs:
   # two cannot drift. This machine is too small to run the bindgen tree; CI is
   # where it happens. Built once for both the Core FFI APK and the app.
   bindings:
+    if: ${{ !github.event.pull_request.draft }}
     name: kotlin bindings
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -401,6 +444,7 @@ jobs:
   # is never installed on Android. Built once and started at t=0, so the
   # emulator jobs no longer each spend a release build on it.
   host-peer:
+    if: ${{ !github.event.pull_request.draft }}
     name: host reference peer
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -431,7 +475,7 @@ jobs:
   core-emulator:
     name: android Core FFI acceptance
     needs: [paths, core, bindings, host-peer]
-    if: ${{ needs.paths.outputs.cli != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -490,7 +534,7 @@ jobs:
   emulator:
     name: android emulator acceptance
     needs: [paths, build, host-peer]
-    if: ${{ needs.paths.outputs.cli != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -584,7 +628,7 @@ jobs:
   app-build:
     name: build
     needs: [paths, core, bindings]
-    if: ${{ needs.paths.outputs.app != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.app != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -662,7 +706,7 @@ jobs:
   app-emulator:
     name: Native Compose client acceptance
     needs: [paths, app-build, host-peer]
-    if: ${{ needs.paths.outputs.app != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (needs.paths.outputs.app != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

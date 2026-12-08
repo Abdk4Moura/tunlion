@@ -26,6 +26,7 @@ on:
     branches: [main]        # no path filter; the changes job skips browser-only merges.
                             # Their Rust cache entries stay valid (nothing they cover changed).
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths-ignore:
       - "**/*.md"
       - "docs/**"
@@ -47,11 +48,12 @@ env:
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   capability-smoke:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -725,7 +727,7 @@ jobs:
   # that accidentally ships test-hooks is a security hole.
   release-no-test-hooks:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: release build (no test-hooks)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -785,7 +787,7 @@ jobs:
   # test ran (a filter that matches nothing must not read as a pass).
   hangup-probe-macos:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: hangup probe (macos)
     runs-on: macos-latest
     timeout-minutes: 30

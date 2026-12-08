@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch: {}
 
 permissions:
@@ -15,11 +16,12 @@ concurrency:
 
 jobs:
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   graph:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -36,7 +38,7 @@ jobs:
 
   compile:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: peerloop (${{ matrix.profile }})
     runs-on: ubuntu-latest
     timeout-minutes: 30

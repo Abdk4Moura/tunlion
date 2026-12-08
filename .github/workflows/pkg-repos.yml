@@ -11,6 +11,7 @@ name: pkg-repos
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "packaging/linux/**"
       - "packaging/repo/**"
@@ -43,6 +44,7 @@ env:
 
 jobs:
   scripts:
+    if: ${{ !github.event.pull_request.draft }}
     name: repo scripts (static)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -81,6 +83,7 @@ jobs:
           [ -z "$others" ] || { echo "::error::prune.py is referenced outside pkg-prune.yml: $others"; exit 1; }
 
   binary:
+    if: ${{ !github.event.pull_request.draft }}
     name: build tunlion (musl, pr-build)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -118,6 +121,7 @@ jobs:
           retention-days: 3
 
   e2e:
+    if: ${{ !github.event.pull_request.draft }}
     name: apt + dnf install, upgrade, negatives
     needs: binary
     runs-on: ubuntu-24.04

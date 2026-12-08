@@ -4,16 +4,22 @@ on:
   push:
     branches: [main, feat/capability-layer]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main, feat/capability-layer]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   ratchet:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

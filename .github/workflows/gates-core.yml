@@ -29,6 +29,7 @@ on:
   # Run the ratchet on demand for any ref, e.g. a diagnostic branch.
   workflow_dispatch: {}
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "cli/**"
       - "backend/**"
@@ -53,9 +54,14 @@ env:
   SCCACHE_GHA_ENABLED: "true"
   CARGO_INCREMENTAL: "0"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   # ONE QUEUE WAIT, PARALLEL GATES, ONE VERDICT. This used to run everything in
@@ -86,7 +92,7 @@ jobs:
   # a serial run no two of them overlap (see gates.sh, THE LAN LOCK).
   ratchet:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: deterministic core ratchet
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -293,7 +299,7 @@ jobs:
 
   unit:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: core gates (unit + pairing)
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -411,7 +417,7 @@ jobs:
 
   direct-flap:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: core gates (direct-flap)
     runs-on: ubuntu-latest
     timeout-minutes: 90
