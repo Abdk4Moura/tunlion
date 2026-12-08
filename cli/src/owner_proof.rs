@@ -3073,8 +3073,8 @@ fn add_passkey_choice(chip: bool, security_key: bool, interactive: bool) -> Resu
     match rows.as_slice() {
         [] => Err(err(
             ExitKind::Usage,
-            "this device cannot create a passkey (no Touch ID, no security key support). Add one made elsewhere by its public key: \
-             tunlion owner add-passkey <HEX>",
+            "this device can create no passkey (no Touch ID and no security key support). A passkey made elsewhere is added by \
+             giving its public key to this same command",
         )),
         [(only, _)] => Ok(*only),
         _ if !interactive => Ok(rows[0].0),

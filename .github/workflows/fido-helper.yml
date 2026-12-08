@@ -55,7 +55,9 @@ jobs:
       - name: Create and assert against a software key on hidraw
         run: |
           set -euo pipefail
-          sudo modprobe uhid || true
+          # The hosted runner's kernel keeps uhid in the extra modules package.
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe uhid
           ls -l /dev/uhid
           mkdir -p vk
           sudo lab/roaming-keys/virt-key/target/release/virt-key "$PWD/vk" > vk.log 2>&1 &
