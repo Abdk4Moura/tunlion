@@ -493,7 +493,7 @@ impl RecvLoop<'_> {
                     log.paint(Tone::Bold, label)
                 ));
             }
-            let same = l.transport.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t));
+            let same = l.transport.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, &t));
             if !same {
                 l.transport_id = crate::conn::next_transport_id();
             }

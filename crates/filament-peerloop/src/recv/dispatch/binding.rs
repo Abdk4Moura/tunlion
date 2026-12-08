@@ -95,9 +95,18 @@ pub(super) fn hmac_sha256(key: &[u8], msg: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
-/// Compare two MAC strings without an early exit.
+/// Compare two MAC strings without an early exit. Equal length is public (a
+/// MAC is fixed-width); the bytes are compared with one accumulating XOR.
 pub fn mac_eq(a: &str, b: &str) -> bool {
-    ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
 }
 
 pub fn proof_for(
