@@ -16,6 +16,8 @@ mod service;
 mod utun_helper;
 /// The Touch ID helper process; its own arms live here, never in the caller.
 pub(crate) mod touchid;
+/// The roaming key helper process (security keys and phones), Linux and macOS.
+pub(crate) mod fido;
 #[cfg(test)]
 mod tests;
 pub use control::{
