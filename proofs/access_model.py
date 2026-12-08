@@ -125,16 +125,19 @@ Invariants:
               person's primary; another owner's credential decides nothing
   REQ-AT-HAND the credentials that can sign at once: a person's primary key
               on that primary, or a passkey on any device; never the phrase
-  REQ-LENGTH  the card's lengths: 1 hour, today, 3 days, 7 days, the asked
-              length first when it is a plain one, and no end only with the
-              second press
-  REQ-END     a length ends when its own rule says: now + hours, local
-              midnight for today, never for no end
+  REQ-LENGTH  the card's lengths: 1 hour, today, 7 days, 30 days, the asked
+              length first when it is a plain length of at most a year; no end
+              is never offered
+  REQ-ONE-CLICK one click grants the asked length when it is plain and at most
+              30 days, else 1 hour when the ask named none or no end, else the
+              owner picks
+  REQ-END     a length ends when its own rule says: now + its hours, or local
+              midnight for today
   REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask
   REQ-SIGN    the one touch signs with the primary key first, then a passkey;
               a failure or a cancel drops that credential and routes again
-  REQ-CARD    the signed answer is the card: its verbs within the ask, a
-              length the card offers, no end only after the second press
+  REQ-CARD    the signed answer is the card: its verbs within the ask and a
+              length the card offers (no end is never offered)
   REQ-OWNER   only the target device and its owner's person answer, and an
               owner's approval counts for the owner's own devices only
   REQ-LOCK    lockdown is the target's, checked first: it refuses everything
@@ -2473,16 +2476,20 @@ REQ_TARGETS = ("device_a", "device_b", "device_c", "device_d", "device_e", "devi
 REQ_CREDS = (("person_a", "primary"), ("person_a", "passkey"), ("person_b", "primary"), ("person_b", "passkey"))
 TEMP_END = 2
 
-# The card's lengths: the owner's set is 1 hour, today, 3 days and 7 days
-# (brief, section 4), the asked length first when it is a plain length the
-# four do not hold, and no end only with the second press. At this base
-# desktop/common/src/length.rs offers 1h, today, 7d and 30d, and
-# desktop/common/src/answer.rs rejects "never" outright: the model follows the
-# brief, and the card must be brought in line at the #919/#1055 rebase. Any
-# plain length the CLI takes up to a year may be asked; the vector of hours
-# the model carries is what a card can offer back.
-REQ_USUAL = ("1h", "today", "3d", "7d")
-REQ_HOURS = {"1h": 1, "2h": 2, "3d": 72, "7d": 168, "30d": 720}
+# The card's lengths, from desktop/common/src/length.rs (the owner's decision):
+# the usual four are 1 hour, today, 7 days and 30 days; the asked length is
+# offered first when it is a plain length of at most a year (accept_window
+# returns None there, and lengths falls back to what was asked); one click
+# grants the asked length when it is plain and at most 30 days, else 1 hour
+# when the ask named none or no end (accept_window); and no end is never
+# offered (length.rs, "Never 'no end'"). The model carries the plain lengths
+# its cases use and reads any other value as not plain, so its tables cover a
+# unit the CLI does not take, a leading zero, over five digits, past a year, and
+# the 30-day boundary on both sides.
+REQ_USUAL = ("1h", "today", "7d", "30d")
+REQ_HOURS = {"1h": 1, "2h": 2, "3d": 72, "5w": 840, "7d": 168, "30d": 720,
+             "31d": 744, "45d": 1080}
+REQ_ONE_CLICK_HOURS = 720
 
 # The at-hand table, written out here on its own so that a bug in at_hand
 # shows: a person's primary key is at hand only on that person's primary, a
@@ -2501,20 +2508,38 @@ REQ_AT_HAND_DEVICES = {
     ("person_c", "phrase"): set(),
 }
 
-# The card's lengths and ends, stated as rows, so the rule and its check do
-# not share a predicate.
+# The card's lengths, ends and one-click default, stated as rows, so the rule
+# and its check do not share a predicate.
 REQ_CARD_LENGTHS = (
-    ("1h", ("1h", "today", "3d", "7d")),
-    ("today", ("1h", "today", "3d", "7d")),
-    ("3d", ("1h", "today", "3d", "7d")),
-    ("7d", ("1h", "today", "3d", "7d")),
-    ("2h", ("2h", "1h", "today", "3d", "7d")),
-    ("30d", ("30d", "1h", "today", "3d", "7d")),
-    ("never", ("1h", "today", "3d", "7d")),
+    (None, ("1h", "today", "7d", "30d")),
+    ("", ("1h", "today", "7d", "30d")),
+    ("1h", ("1h", "today", "7d", "30d")),
+    ("today", ("1h", "today", "7d", "30d")),
+    ("7d", ("1h", "today", "7d", "30d")),
+    ("30d", ("1h", "today", "7d", "30d")),
+    ("2h", ("2h", "1h", "today", "7d", "30d")),
+    ("3d", ("3d", "1h", "today", "7d", "30d")),
+    ("5w", ("5w", "1h", "today", "7d", "30d")),
+    ("31d", ("31d", "1h", "today", "7d", "30d")),
+    ("45d", ("45d", "1h", "today", "7d", "30d")),
+    ("never", ("1h", "today", "7d", "30d")),
+    ("90s", ("1h", "today", "7d", "30d")),
+    ("0h", ("1h", "today", "7d", "30d")),
+    ("01h", ("1h", "today", "7d", "30d")),
+    ("1y", ("1h", "today", "7d", "30d")),
+    ("100000m", ("1h", "today", "7d", "30d")),
+    ("99999w", ("1h", "today", "7d", "30d")),
 )
 REQ_END_CASES = (
-    ("1h", 0, 1), ("1h", 5, 6), ("today", 0, 24), ("today", 23, 24), ("today", 24, 48),
-    ("3d", 0, 72), ("7d", 0, 168), ("30d", 0, 720), ("never", 0, FOREVER),
+    ("1h", 0, 1), ("1h", 5, 6), ("2h", 0, 2), ("today", 0, 24), ("today", 23, 24),
+    ("today", 24, 48), ("3d", 0, 72), ("5w", 0, 840), ("7d", 0, 168), ("30d", 0, 720),
+    ("31d", 0, 744), ("45d", 0, 1080),
+)
+REQ_ONE_CLICK = (
+    (None, "1h"), ("", "1h"), ("never", "1h"),
+    ("1h", "1h"), ("2h", "2h"), ("3d", "3d"), ("30d", "30d"),
+    ("31d", None), ("5w", None), ("45d", None), ("90s", None), ("0h", None),
+    ("01h", None), ("1y", None), ("100000m", None), ("99999w", None),
 )
 
 # A request expires 24 h after it was made, 1 h for a shell ask (CONTRACT A12,
@@ -2567,16 +2592,42 @@ REQ_ROUTE_EXTRA = (
 )
 
 
+def plain(wants):
+    """A plain length the model carries: the shape valid_duration takes in
+    desktop/common/src/length.rs (1 to 5 digits with no leading zero, then m,
+    h, d or w), no longer than a year. The model holds the plain lengths its
+    cases use, so a value outside REQ_HOURS is not plain to it."""
+    return wants in REQ_HOURS
+
+
+def one_click(wants, mutant=None):
+    """accept_window: the asked length when it is plain and at most 30 days,
+    else 1 hour when the ask named none or no end, else None (the owner
+    picks)."""
+    if wants in (None, "", "never"):
+        return "1h"
+    if plain(wants) and (REQ_HOURS[wants] <= REQ_ONE_CLICK_HOURS or mutant == "one-click-asked"):
+        return wants
+    return None
+
+
 def req_lengths(wants, mutant=None):
     usual = tuple(l for l in REQ_USUAL if not (mutant == "usual-missing" and l == "7d"))
-    return ((wants,) if wants in REQ_HOURS and wants not in usual else ()) + usual
+    if mutant == "no-end-offered":
+        usual = usual + ("never",)
+    first = one_click(wants, mutant)
+    if first is None and plain(wants):
+        first = wants
+    return ((first,) if first is not None and first not in usual else ()) + usual
 
 
 def req_until(length, now, mutant=None):
-    if length == "never":
-        return FOREVER
     if length == "today":
         return now if mutant == "today-now" else (now // 24 + 1) * 24
+    if length not in REQ_HOURS:
+        # "never" and anything the card does not offer: no end is never
+        # offered, and the caller refuses such an answer first.
+        return None
     return now + REQ_HOURS[length] + (1 if mutant == "length-hours-off" else 0)
 
 
@@ -2620,6 +2671,27 @@ def req_length_cases(mutant=None):
     return None
 
 
+def req_one_click_cases(mutant=None):
+    for wants, want in REQ_ONE_CLICK:
+        got = one_click(wants, mutant)
+        if got != want:
+            return f"REQ-ONE-CLICK violated: one click on an ask for {wants or 'no length'} grants {got}, not {want}"
+    return None
+
+
+def req_refused_cases(mutant=None):
+    """A length the card does not offer is refused, "never" too: no end is
+    never offered, so no answer may sign it."""
+    for wants, length in (("1h", "never"), ("3d", "never"), ("1h", "45d"), ("1h", "2h"),
+                          ("1h", "31d"), ("1h", "5w"), ("1h", "90s"), ("1h", "0h")):
+        st = (0, ((0, frozenset({"shell"}), wants),), False, frozenset(), frozenset(), frozenset(), frozenset())
+        n = req_answer(("device_e", "device_c", False), st, (1, "device_c", frozenset({"shell"}), length), mutant)
+        if n[3]:
+            return (f"REQ-CARD violated: an answer for {length} counted, though the card for {wants} "
+                    f"does not offer it")
+    return None
+
+
 def req_end_cases(mutant=None):
     for length, now, want in REQ_END_CASES:
         got = req_until(length, now, mutant)
@@ -2651,7 +2723,7 @@ def req_expiry_cases(mutant=None):
             (24, 25, frozenset({"files"}), True),
             (0, 25, frozenset({"files"}), False)):
         st = (now, ((made, verbs, "1h"),), False, frozenset(), frozenset(), frozenset(), frozenset())
-        n = req_answer(("device_e", "device_c", False), st, (1, "device_c", verbs, "1h", False), mutant)
+        n = req_answer(("device_e", "device_c", False), st, (1, "device_c", verbs, "1h"), mutant)
         if bool(n[3]) != want:
             return (f"REQ-EXPIRY violated: an answer to a request made at {made} h arriving at {now} h "
                     f"for {sorted(verbs)} {'did not count' if want else 'counted'}")
@@ -2761,12 +2833,13 @@ def route_violation(creds, asker, target, headless, lock, verb, mutant):
 # one before, and restarts the clock), the asker's withdraw (Esc), the
 # target's own lockdown switch (local only), and every answer the target, its
 # owner, the asker or another person could send to any request, at any time.
-# The card shows the request's verbs and a length from req_lengths(wants).
-# For a temporary guest the card also shows the effective end, capped by its
-# access end. An answer is the card as signed: (rid, signer, verbs or None for
-# decline, length, second press). A request lives until its TTL (24 h, 1 h for
-# a shell ask); the clock visits only the first hours, so the 24 h boundary is
-# checked by req_expiry_cases' rows as well.
+# The card shows the request's verbs and a length from req_lengths(wants); a
+# length the card does not offer, "never" included, is refused. For a
+# temporary guest the card also shows the effective end, capped by its access
+# end. An answer is the card as signed: (rid, signer, verbs or None for
+# decline, length). A request lives until its TTL (24 h, 1 h for a shell ask);
+# the clock visits only the first hours, so the 24 h boundary is checked by
+# req_expiry_cases' rows as well.
 # State: (now, requests as (made, verbs, wants), lockdown, grants as (rid,
 # verbs, until), withdrawn, answered, declined); ends past the clock are kept
 # as LIFE_CLOCK + 1.
@@ -2775,8 +2848,7 @@ REQ_SETUPS = (("device_e", "device_c", False), ("device_e", "device_d", True),
 REQ_ASKS = ((frozenset({"shell"}), "1h"), (frozenset({"files", "shell"}), "3d"))
 REQ_ANSWER_VERBS = (None, frozenset({"files"}), frozenset({"shell"}), frozenset({"files", "shell"}),
                     frozenset({"files", "folders", "shell"}))
-REQ_ANSWER_LENGTHS = (("1h", False), ("today", False), ("3d", False), ("7d", False), ("30d", False),
-                      ("never", False), ("never", True))
+REQ_ANSWER_LENGTHS = ("1h", "today", "2h", "3d", "7d", "30d", "45d")
 LIFE_CLOCK = 3
 
 
@@ -2784,7 +2856,7 @@ def req_answer(setup, st, ans, mutant=None):
     """The answer rule: the state after `ans` arrives."""
     asker, target, _ = setup
     now, reqs, lock, grants, withdrawn, answered, declined = st
-    rid, signer, verbs, length, second = ans
+    rid, signer, verbs, length = ans
     if rid < 1 or rid > len(reqs):
         return st
     made, asked, wants = reqs[rid - 1]
@@ -2809,9 +2881,12 @@ def req_answer(setup, st, ans, mutant=None):
         return (now, reqs, lock, grants, withdrawn, answered | {rid}, declined | {rid})
     if not verbs <= asked and mutant != "card-widen":
         return st
-    if length not in req_lengths(wants, mutant) and not (length == "never" and (second or mutant == "no-end-one-press")):
+    if length not in req_lengths(wants, mutant) and not (length == "never" and mutant == "answer-never-accepted"):
         return st
-    until = req_until(wants if mutant == "sign-wants-not-pick" else length, now, mutant)
+    until = FOREVER if length == "never" else req_until(
+        wants if mutant == "sign-wants-not-pick" else length, now, mutant)
+    if until is None:
+        return st
     if asker == "guest" and mutant != "temp-outlives":
         until = min(until, TEMP_END)
     return (now, reqs, lock, grants | {(rid, verbs, until)}, withdrawn, answered | {rid}, declined)
@@ -2860,7 +2935,7 @@ def life_violation(setup, prev, ev, st, mutant):
         return None
     if ev[0] != "answer":
         return None
-    rid, signer, verbs, length, second = ev[1]
+    rid, signer, verbs, length = ev[1]
     p_now, p_reqs, _, p_grants, p_withdrawn, p_answered, p_declined = prev
     made, asked, wants = p_reqs[rid - 1]
     new = grants - p_grants
@@ -2868,7 +2943,7 @@ def life_violation(setup, prev, ev, st, mutant):
     open_ = (rid == len(p_reqs) and rid not in p_withdrawn and rid not in p_answered
              and rid not in p_declined and signer in REQ_ANSWERERS[(asker, target)]
              and (asker != "guest" or p_now < TEMP_END) and not expired)
-    shown = verbs is None or (verbs <= asked and (length in req_lengths(wants) or (length == "never" and second)))
+    shown = verbs is None or (verbs <= asked and length in req_lengths(wants))
     if verbs is None:
         newly = rid in declined and rid not in p_declined
         if open_ and not newly:
@@ -2897,7 +2972,8 @@ def life_violation(setup, prev, ev, st, mutant):
             if asker == "guest" and u > TEMP_END:
                 return f"REQ-TEMP violated: a grant to the temporary guest ends at {u}, after its access ({TEMP_END})"
             end = req_until(length, p_now)
-            if not shown or (v, u) != (verbs, min(end, TEMP_END) if asker == "guest" else end):
+            want_end = None if end is None else (min(end, TEMP_END) if asker == "guest" else end)
+            if not shown or (v, u) != (verbs, want_end):
                 return (f"REQ-CARD violated: the card showed {sorted(asked)} for {wants}; "
                         f"{sorted(verbs)} for {length} was signed; {sorted(v)} until {u} counted")
         if len(new) > 1:
@@ -2930,8 +3006,8 @@ def life_check(setup, mutant=None):
             succ.append((("withdraw", rid), (now, reqs, lock, grants, withdrawn | {rid}, answered, declined)))
             for signer in (target, REQ_PERSON[target], other, asker):
                 for verbs in REQ_ANSWER_VERBS:
-                    for length, second in (REQ_ANSWER_LENGTHS if verbs else (("-", False),)):
-                        ans = (rid, signer, verbs, length, second)
+                    for length in (REQ_ANSWER_LENGTHS if verbs else ("-",)):
+                        ans = (rid, signer, verbs, length)
                         succ.append((("answer", ans), req_answer(setup, st, ans, mutant)))
         for ev, n in succ:
             err = life_violation(setup, st, ev, n, mutant)
@@ -2962,8 +3038,9 @@ def request_route_check(mutant=None):
     setup's request life, exhaustively."""
     n = 0
     if mutant is None or mutant in REQ_ROUTE_MUTANTS:
-        for check in (req_at_hand_cases, req_length_cases, req_end_cases, req_ttl_cases,
-                      req_expiry_cases, req_sign_cases, req_route_extra_cases):
+        for check in (req_at_hand_cases, req_one_click_cases, req_length_cases, req_end_cases,
+                      req_ttl_cases, req_expiry_cases, req_refused_cases, req_sign_cases,
+                      req_route_extra_cases):
             err = check(mutant)
             if err:
                 return n, err
@@ -3498,16 +3575,15 @@ REQUEST_MUTANTS = [
 REQ_ROUTE_MUTANTS = frozenset({
     "lock-routes-card", "one-touch-any-target", "lock-blocks-files", "primary-of-asker",
     "unknown-is-live", "headless-to-person", "primaryless-none", "primary-on-any-device",
-    "passkey-primary-only", "phrase-at-hand", "usual-missing", "today-now",
-    "length-hours-off", "ttl-hours-off", "sign-passkey-first", "sign-fail-grants",
-    "answer-after-expiry",
+    "passkey-primary-only", "phrase-at-hand", "one-click-asked", "usual-missing",
+    "no-end-offered", "today-now", "length-hours-off", "ttl-hours-off",
+    "answer-never-accepted", "sign-passkey-first", "sign-fail-grants", "answer-after-expiry",
 })
 REQ_LIFE_MUTANTS = frozenset({
     "lock-routes-card", "one-touch-any-target", "lock-blocks-files", "lock-answer-overrides",
     "owner-any-device", "asker-answers", "withdraw-ignored", "answer-replay",
     "decline-stays-open", "answer-superseded", "card-widen", "sign-wants-not-pick",
-    "no-end-one-press", "grant-ignores-end", "answer-after-expiry", "temp-after-end",
-    "temp-outlives",
+    "grant-ignores-end", "answer-after-expiry", "temp-after-end", "temp-outlives",
 })
 REQ_MUTANTS = [
     ("lock-routes-card", "REQ-LOCK", "lockdown routes a forbidden request to a card"),
@@ -3525,7 +3601,9 @@ REQ_MUTANTS = [
     ("primary-on-any-device", "REQ-AT-HAND", "a primary key counts on any device"),
     ("passkey-primary-only", "REQ-AT-HAND", "a passkey counts only on its primary"),
     ("phrase-at-hand", "REQ-AT-HAND", "the phrase counts without a prompt"),
+    ("one-click-asked", "REQ-ONE-CLICK", "one click grants a length past 30 days"),
     ("usual-missing", "REQ-LENGTH", "the card omits 7 days"),
+    ("no-end-offered", "REQ-LENGTH", "the card offers no end"),
     ("today-now", "REQ-END", "Today ends now, not at local midnight"),
     ("length-hours-off", "REQ-END", "a plain length grants an hour too many"),
     ("ttl-hours-off", "REQ-TTL", "a request's TTL is the other verb's"),
@@ -3535,8 +3613,8 @@ REQ_MUTANTS = [
     ("decline-stays-open", "REQ-ONCE", "a decline leaves the request open"),
     ("answer-superseded", "REQ-STALE", "a superseded request can be answered"),
     ("card-widen", "REQ-CARD", "an answer widens the shown verbs"),
+    ("answer-never-accepted", "REQ-CARD", "no end is accepted though the card never offers it"),
     ("sign-wants-not-pick", "REQ-CARD", "the signed length differs from the selection"),
-    ("no-end-one-press", "REQ-CARD", "no end is accepted without confirmation"),
     ("grant-ignores-end", "REQ-UNTIL", "a counted grant allows its verb after its end"),
     ("temp-after-end", "REQ-TEMP", "an expired temporary guest can be answered"),
     ("temp-outlives", "REQ-TEMP", "a temporary guest's grant outlives its access"),
