@@ -172,18 +172,33 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     }
     ui::say("checksum ok");
 
-    // Unpack the single binary.
+    // Unpack the binary, and on macOS the Touch ID helper the archive also
+    // carries, so `tunlion update` keeps Touch ID working instead of leaving
+    // the old helper (or none) beside a new CLI.
+    #[cfg(target_os = "macos")]
+    let mut new_helper: Option<Vec<u8>> = None;
     let new_bin: Vec<u8> = if asset.ends_with(".tar.gz") {
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&bytes[..]));
         let mut ar = tar::Archive::new(gz);
         let mut out = None;
         for entry in ar.entries()? {
             let mut e = entry?;
-            if e.path()?.file_name().map(|n| n == inner).unwrap_or(false) {
+            let name = e.path()?.file_name().and_then(|n| n.to_str()).map(str::to_string);
+            let is_bin = name.as_deref() == Some(inner);
+            #[cfg(target_os = "macos")]
+            let is_helper = name.as_deref() == Some("tunlion-touchid");
+            if is_bin {
                 let mut v = Vec::new();
                 e.read_to_end(&mut v)?;
                 out = Some(v);
+                #[cfg(not(target_os = "macos"))]
                 break;
+            }
+            #[cfg(target_os = "macos")]
+            if is_helper {
+                let mut v = Vec::new();
+                e.read_to_end(&mut v)?;
+                new_helper = Some(v);
             }
         }
         out.ok_or_else(|| anyhow!("{inner} not found in archive"))?
@@ -245,6 +260,26 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
     }
     println!("updated to {latest_ver} -> {}", me.display());
+    #[cfg(target_os = "macos")]
+    if let Some(helper) = new_helper {
+        use std::os::unix::fs::PermissionsExt;
+        let dest = me.with_file_name("tunlion-touchid");
+        let staging = dest.with_extension("update-staging");
+        let installed = std::fs::write(&staging, &helper)
+            .and_then(|_| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
+            .and_then(|_| std::fs::rename(&staging, &dest));
+        match installed {
+            Ok(()) => println!("installed the Touch ID helper -> {}", dest.display()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&staging);
+                // The CLI is updated and works; Touch ID falls back to another
+                // owner credential, so this is a note, not a failed update.
+                ui::say(&format!(
+                    "note: the CLI updated, but the Touch ID helper could not be installed ({e}); Touch ID will use another owner credential"
+                ));
+            }
+        }
+    }
     crate::platform::network_helper_after_update();
     #[cfg(target_os = "linux")]
     if had_cap {
