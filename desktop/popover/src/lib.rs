@@ -195,7 +195,7 @@ impl State {
             focus,
             rows: vec![],
             signed: vec![],
-            next_key: 0,
+            next_key: -1,
             peers: HashMap::new(),
             picked: HashMap::new(),
             in_flight: None,
@@ -494,7 +494,7 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
                 .filter(|q| q.state == "open" && (q.answer_here || q.owner_here))
                 .collect();
             let State { signed, next_key, .. } = &mut *s;
-            changed |= model::merge_signed(signed, &fresh, next_key, now);
+            changed |= model::merge_signed(signed, &fresh, next_key, -1, now);
             if changed && !first {
                 s.guard_until = Instant::now() + GUARD;
             }
@@ -1235,7 +1235,7 @@ pub fn fixture_state_with_peers(me: &str, rep: RequestsReport, focus: Option<u64
             .filter(|q| q.state == "open" && (q.answer_here || q.owner_here))
             .collect();
         let mut next = s.next_key;
-        model::merge_signed(&mut s.signed, &fresh, &mut next, now.unwrap_or_else(common::now_secs));
+        model::merge_signed(&mut s.signed, &fresh, &mut next, -1, now.unwrap_or_else(common::now_secs));
         s.next_key = next;
     }
     apply(ui, &st, Some(rep), None);

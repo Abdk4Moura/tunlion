@@ -50,7 +50,7 @@ pub const DONE_ELSEWHERE: &str = "No longer waiting";
 /// Fold a fresh read of the signed requests into the rows, keeping each in
 /// its place: an answered one is marked, not removed; a new one joins at
 /// the end. True when a row a press could land on changed. Pure.
-pub fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[crate::window_model::Signed], next_key: &mut i32, now: u64) -> bool {
+pub fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[crate::window_model::Signed], next_key: &mut i32, step: i32, now: u64) -> bool {
     let mut changed = false;
     for r in rows.iter_mut().filter(|r| r.done.is_none()) {
         match fresh.iter().find(|f| f.id == r.req.id) {
@@ -67,8 +67,8 @@ pub fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[crate::window_model::Sig
     }
     for f in fresh {
         if !rows.iter().any(|r| r.req.id == f.id) {
-            *next_key -= 1;
             rows.push(SignedRow { req: f.clone(), key: *next_key, done: None, done_at: None });
+            *next_key += step;
             changed = true;
         }
     }

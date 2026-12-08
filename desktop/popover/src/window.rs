@@ -154,7 +154,7 @@ impl State {
             requests_failed: false,
             rows: vec![],
             signed: vec![],
-            next_key: SIGNED_KEYS + 1,
+            next_key: SIGNED_KEYS,
             picked: HashMap::new(),
             in_flight: None,
             settings: vec![],
@@ -413,7 +413,7 @@ fn offer_card(s: &State, o: &Value) -> AskRow {
 /// Fold a fresh read of the signed requests into the rows, keeping each in
 /// its place (the shared rule, model::merge_signed).
 fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[wm::Signed], next_key: &mut i32, now: u64) -> bool {
-    model::merge_signed(rows, fresh, next_key, now)
+    model::merge_signed(rows, fresh, next_key, 1, now)
 }
 
 fn render_asks(ui: &AppWindow, s: &State) {
@@ -2532,7 +2532,7 @@ mod tests {
     #[test]
     fn signed_requests_keep_their_place_and_offer_the_card_lengths() {
         let mut rows = vec![];
-        let mut k = SIGNED_KEYS + 1;
+        let mut k = SIGNED_KEYS;
         merge_signed(&mut rows, &[signed("aa", "me"), signed("bb", "me")], &mut k, 0);
         merge_signed(&mut rows, &[signed("bb", "me"), signed("cc", "me")], &mut k, 5);
         assert_eq!(rows.iter().map(|r| r.req.id.as_str()).collect::<Vec<_>>(), ["aa", "bb", "cc"]);
@@ -2550,7 +2550,7 @@ mod tests {
     #[test]
     fn a_signed_request_is_answered_with_its_id_and_a_card_length() {
         let mut s = State::new("me".into(), 10_000);
-        let mut k = SIGNED_KEYS + 1;
+        let mut k = SIGNED_KEYS;
         let mut owner = signed("aa", "pop-os");
         owner.answer_here = false;
         owner.owner_here = true;

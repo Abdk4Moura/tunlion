@@ -548,12 +548,19 @@ pub fn route_of(to: &str) -> ux::Route {
 
 /// The signed requests in one `requests --json` document.
 pub fn signed_requests(report: &Value) -> Vec<Signed> {
-    report["access_requests"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).map(|r: tunlion_desktop_common::api_types::AccessRequest| Signed::of(&r)).collect()
+    report["access_requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| serde_json::from_value(r.clone()).ok())
+        .filter(|r: &tunlion_desktop_common::api_types::AccessRequest| !r.id.is_empty())
+        .map(|r: tunlion_desktop_common::api_types::AccessRequest| Signed::of(&r))
+        .collect()
 }
 
 /// The signed requests in a parsed report.
 pub fn signed_requests_report(report: &tunlion_desktop_common::api_types::RequestsReport) -> Vec<Signed> {
-    report.access_requests.iter().map(Signed::of).collect()
+    report.access_requests.iter().filter(|r| !r.id.is_empty()).map(Signed::of).collect()
 }
 
 /// The argv that answers a signed request: `requests approve <hex> --for
