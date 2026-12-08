@@ -17,27 +17,28 @@ fn cred(c: &str) -> Signer {
     Signer::credential(c)
 }
 
-/// The model's `genesis(passkeys=True)`, as far as auth keys need it.
+/// The model's `genesis("passkeys")`, as far as auth keys need it.
 fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
     let mut objs = vec![
-        Object::Genesis { cred: "pk1".into(), rank: 2, phrase: false },
-        Object::CredAdd { cred: "pk2".into(), rank: 2, phrase: false, signer: cred("pk1") },
-        Object::CredAdd { cred: "phrase".into(), rank: 2, phrase: true, signer: cred("pk1") },
-        Object::CredAdd { cred: "okmac".into(), rank: 1, phrase: false, signer: cred("pk1") },
-        Object::CredAdd { cred: "okphone".into(), rank: 1, phrase: false, signer: cred("pk1") },
-        Object::Mesh { until: FOREVER, signer: cred("pk1") },
+        Object::Genesis { cred: "phrase".into(), rank: 3, held_on: None },
+        Object::CredAdd { cred: "pk1".into(), rank: 2, held_on: None, signer: cred("phrase") },
+        Object::CredAdd { cred: "pk2".into(), rank: 2, held_on: None, signer: cred("phrase") },
+        Object::CredAdd { cred: "pkmac".into(), rank: 2, held_on: Some("mac".into()), signer: cred("phrase") },
+        Object::CredAdd { cred: "okphone".into(), rank: 1, held_on: Some("phone".into()), signer: cred("phrase") },
+        Object::Mesh { until: FOREVER, signer: cred("phrase") },
     ];
-    for d in ["mac", "pop", "dovm", "phone"] {
-        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("pk1") });
+    for d in ["mac", "pop", "dvps", "phone"] {
+        objs.push(Object::Enrol { device: d.into(), until: FOREVER, signer: cred("phrase") });
     }
     objs.push(Object::Grant(Grant {
+        intro: None,
         from: Grantee::All,
         verb: GrantVerb::Use(Verb::Files),
         target: Target::All,
         until: FOREVER,
         signer: cred("pk1"),
     }));
-    let local = ["mac", "pop", "dovm", "phone", "x1", "ci1", "solo"]
+    let local = ["mac", "pop", "dvps", "phone", "x1", "ci1", "solo"]
         .iter()
         .map(|d| (d.to_string(), Local::default()))
         .collect();
@@ -47,11 +48,6 @@ fn genesis() -> (Vec<Object>, BTreeMap<String, Local>) {
 fn world() -> World {
     World {
         own_mesh: "M".into(),
-        owner_devices: ["mac", "phone"].iter().map(|s| s.to_string()).collect(),
-        held_on: [("okmac", "mac"), ("okphone", "phone")]
-            .iter()
-            .map(|(c, d)| (c.to_string(), d.to_string()))
-            .collect(),
         device_groups: ["laptops", "servers", "ci"].iter().map(|s| s.to_string()).collect(),
         listening: [("pop".to_string(), Ports::Only([8096, 22, 9000].into_iter().collect::<BTreeSet<u16>>()))]
             .into_iter()
@@ -96,9 +92,9 @@ fn every_redemption_subset_admits_only_proved_recorded_timely_uses() {
     let w = world();
     let key = authkey("k1", Some(1), 10, false);
     let recs: [Rec; 5] = [
-        ("ci1", 7, 3, true, "dovm"),
+        ("ci1", 7, 3, true, "dvps"),
         ("x1", 3, 2, true, "pop"), // earlier: wins the one use
-        ("x1", 4, 3, false, "dovm"), // forged
+        ("x1", 4, 3, false, "dvps"), // forged
         ("ci1", 5, 3, true, "ci1"), // recorded by itself
         ("ci1", 6, 11, true, "pop"), // after expiry
     ];
@@ -117,7 +113,7 @@ fn every_redemption_subset_admits_only_proved_recorded_timely_uses() {
             let e = Engine::new(&o, &local, &w, 5);
             let good: Vec<&&Rec> = subset
                 .iter()
-                .filter(|r| r.3 && r.2 < 10 && (r.4 == "pop" || r.4 == "dovm") && !(freeze_pop && r.4 == "pop"))
+                .filter(|r| r.3 && r.2 < 10 && (r.4 == "pop" || r.4 == "dvps") && !(freeze_pop && r.4 == "pop"))
                 .collect();
             for d in ["ci1", "x1"] {
                 let admitted = e.key_join(d).is_some();
@@ -149,9 +145,9 @@ fn an_ephemeral_membership_ends_when_a_member_records_the_departure() {
     let (objs, local) = genesis();
     let w = world();
     let key = authkey("k9", None, FOREVER, true);
-    let red = redeem("k9", &("ci1", 1, 1, true, "dovm"));
+    let red = redeem("k9", &("ci1", 1, 1, true, "dvps"));
     let mut left = objs.clone();
-    left.extend([key.clone(), red.clone(), Object::Left { device: "ci1".into(), at: 3, signer: "dovm".into() }]);
+    left.extend([key.clone(), red.clone(), Object::Left { device: "ci1".into(), at: 3, signer: "dvps".into() }]);
     assert!(Engine::new(&left, &local, &w, 5).member_until("ci1") <= 5, "stayed a member after it left");
     let mut stay = objs.clone();
     stay.extend([key.clone(), red.clone()]);
@@ -167,8 +163,9 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     let (mut objs, local) = genesis();
     let w = world();
     objs.push(authkey("k2", None, FOREVER, false));
-    objs.push(redeem("k2", &("ci1", 1, 1, true, "dovm")));
+    objs.push(redeem("k2", &("ci1", 1, 1, true, "dvps")));
     objs.push(Object::Grant(Grant {
+        intro: None,
         from: Grantee::Group("ci".into()),
         verb: GrantVerb::Connect,
         target: Target::Service("pop".into(), "web".into()),
@@ -185,8 +182,8 @@ fn a_key_joined_device_is_in_its_groups_only_and_reaches_only_what_they_are_gran
     // where an owner-enrolled device reaches it like a LAN.
     assert!(e.decide("pop", "ci1", &Ask::Connect(Service::Named("web".into()))).0);
     assert!(!e.decide("pop", "ci1", &Ask::Connect(Service::Port(8096))).0);
-    assert!(e.decide("pop", "dovm", &Ask::Connect(Service::Port(8096))).0);
+    assert!(e.decide("pop", "dvps", &Ask::Connect(Service::Port(8096))).0);
     // The Everyone files grant does not reach it.
     assert!(!e.decide("pop", "ci1", &Ask::Use(Verb::Files)).0);
-    assert!(e.decide("pop", "dovm", &Ask::Use(Verb::Files)).0);
+    assert!(e.decide("pop", "dvps", &Ask::Use(Verb::Files)).0);
 }

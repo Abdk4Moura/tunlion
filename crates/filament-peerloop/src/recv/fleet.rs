@@ -24,6 +24,67 @@ pub fn shaped_link(conn: &Conn, pid: &str, rv: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// What a `fleet-hello` that does not verify for this owner does to its link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectedHello {
+    /// Nothing: the link is paired, and its authority is the pairing's. A
+    /// device of another owner answers every nonce with its own hello; that
+    /// admits nothing here and ends nothing. Only a note is written.
+    Ignore,
+    /// A hello of this owner that fails (an expired certificate, a bad
+    /// binding) on a paired link: any fleet standing an earlier hello gave the
+    /// link ends; the link and its pairing stay.
+    Unadmit,
+    /// The link was met on the fleet channel and claims fleet standing it
+    /// cannot prove: refused and dropped.
+    Drop,
+}
+
+/// The rule behind [`RejectedHello`]: a fleet-shaped (sibling) link,
+/// [`shaped_link`], is dropped; on a paired link only another owner's hello is
+/// ignored, and this owner's failing one ends the link's fleet standing.
+/// `cross_owner`: the hello's certificate names an owner other than this one.
+/// Pure.
+pub fn rejected_hello_action(sibling_link: bool, cross_owner: bool) -> RejectedHello {
+    match (sibling_link, cross_owner) {
+        (true, _) => RejectedHello::Drop,
+        (false, true) => RejectedHello::Ignore,
+        (false, false) => RejectedHello::Unadmit,
+    }
+}
+
+/// The links a verified hello admitted (`verified`) that are NOT sibling links
+/// (a sibling link is closed by the revocation sweep instead) and whose
+/// certificate has ended by `now`: their fleet standing ends, the link stays.
+pub fn fleet_standing_expired<'a, L>(
+    links: L,
+    verified: &std::collections::HashSet<String>,
+    now: u64,
+) -> Vec<String>
+where
+    L: IntoIterator<Item = (&'a String, &'a crate::conn::Link)>,
+{
+    links
+        .into_iter()
+        .filter(|(pid, l)| {
+            verified.contains(*pid) && !l.is_sibling_link() && l.identity_cert_expires.is_some_and(|e| e <= now)
+        })
+        .map(|(pid, _)| pid.clone())
+        .collect()
+}
+
+/// A link adopted onto another transport starts its identity over (no
+/// certificate end, no proof): any fleet standing a hello gave it ends with
+/// that, and it is earned again only by a fresh hello on the new transport.
+pub fn end_standing_on_adoption(
+    verified: &mut std::collections::HashSet<String>,
+    standing: &mut crate::recv::fleet_bind::Standing,
+    pid: &str,
+) {
+    verified.remove(pid);
+    standing.forget(pid);
+}
+
 /// Must L3 wait for `fleet-hello` on this link?
 pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -> bool {
     if !pending || verified {
@@ -32,4 +93,89 @@ pub fn identity_pending(conn: &Conn, pid: &str, pending: bool, verified: bool) -
     conn.link(pid)
         .map(|l| l.expected_secret.is_none())
         .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod rejected_hello_tests {
+    use super::*;
+
+    /// A hello that does not verify is dropped only on a sibling link; on a
+    /// paired link it is ignored, and the ignoring arm writes notes and
+    /// nothing else (no record, principal, proven key, standing or link role).
+    #[test]
+    fn a_rejected_hello_drops_only_a_sibling_link() {
+        assert_eq!(rejected_hello_action(true, true), RejectedHello::Drop, "an impostor on the fleet channel is dropped");
+        assert_eq!(rejected_hello_action(true, false), RejectedHello::Drop, "a failing sibling is dropped");
+        assert_eq!(rejected_hello_action(false, true), RejectedHello::Ignore, "another owner's hello on a paired link");
+        assert_eq!(
+            rejected_hello_action(false, false),
+            RejectedHello::Unadmit,
+            "this owner's failing hello ends the paired link's fleet standing"
+        );
+        let src = include_str!("dispatch/handlers/control_fleet.rs");
+        let start = src.find("== crate::recv::fleet::RejectedHello::Ignore =>").expect("the ignore arm");
+        let arm = &src[start..];
+        let end = arm.find("\n                    Err(e) if").expect("the unadmit arm follows");
+        let arm = &arm[..end];
+        for effect in [
+            "drop_link", "link_mut", "admit", "insert(", "remove(", "fleet_standing", "fleet_verified",
+            "fleet_pending", "store", "set_peer", "identity_",
+        ] {
+            assert!(!arm.contains(effect), "the ignore arm changes state ({effect}): {arm}");
+        }
+        assert!(arm.contains("fleet_hello_note"), "the ignore arm still notes the hello");
+        let start = src.find("== crate::recv::fleet::RejectedHello::Unadmit =>").expect("the unadmit arm");
+        let arm = &src[start..];
+        let arm = &arm[..arm.find("\n                    Err(e) => {").expect("the drop arm follows")];
+        assert!(arm.contains("fleet_verified.remove(&pid)") && arm.contains("fleet_standing.forget(&pid)"), "the unadmit arm ends fleet standing: {arm}");
+        assert!(!arm.contains("drop_link"), "the unadmit arm keeps the paired link: {arm}");
+    }
+}
+
+#[cfg(test)]
+mod standing_expiry_tests {
+    use super::*;
+    use crate::shell_gate::link_fixture::{link, StoreHost};
+    use std::sync::Arc;
+
+    /// A paired link a hello admitted loses its fleet standing when the
+    /// certificate ends (the link stays); one still in date keeps it; a link
+    /// no hello admitted has none to lose.
+    #[test]
+    fn a_paired_link_s_fleet_standing_ends_with_its_certificate() {
+        let host: Arc<dyn crate::host::HostServices> = Arc::new(StoreHost { dir: std::env::temp_dir(), me: [5u8; 32] });
+        let mut paired = link(host.clone(), Some([6u8; 32]), None);
+        paired.trusted = true;
+        paired.identity_cert_expires = Some(100);
+        let mut fresh = link(host.clone(), Some([7u8; 32]), None);
+        fresh.trusted = true;
+        fresh.identity_cert_expires = Some(1_000);
+        let mut unadmitted = link(host, Some([8u8; 32]), None);
+        unadmitted.trusted = true;
+        unadmitted.identity_cert_expires = Some(100);
+        let links: std::collections::HashMap<String, crate::conn::Link> =
+            [("p".to_string(), paired), ("f".to_string(), fresh), ("u".to_string(), unadmitted)].into_iter().collect();
+        let verified: std::collections::HashSet<String> = ["p".to_string(), "f".to_string()].into_iter().collect();
+        assert_eq!(fleet_standing_expired(&links, &verified, 500), vec!["p".to_string()]);
+        assert!(fleet_standing_expired(&links, &verified, 50).is_empty(), "nothing has ended yet");
+    }
+
+    /// An adopted link has no fleet standing until a new hello: the adoption
+    /// clears it (its certificate end is cleared with its identity, so the
+    /// expiry sweep could never end it), and the DirectReady handler does so
+    /// right after a successful adoption.
+    #[test]
+    fn an_adopted_link_has_no_standing_without_a_new_hello() {
+        let mut verified: std::collections::HashSet<String> = ["p".to_string(), "q".to_string()].into_iter().collect();
+        let mut standing = crate::recv::fleet_bind::Standing::default();
+        end_standing_on_adoption(&mut verified, &mut standing, "p");
+        assert!(!verified.contains("p") && verified.contains("q"));
+        let src = include_str!("dispatch/handlers/links.rs");
+        let adopted = src.find("crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,").expect("the adoption");
+        let after = &src[adopted..adopted + 600];
+        assert!(
+            after.contains("end_standing_on_adoption(fleet_verified, fleet_standing, &pid)"),
+            "links.rs: an adopted link keeps the fleet standing its old transport earned"
+        );
+    }
 }

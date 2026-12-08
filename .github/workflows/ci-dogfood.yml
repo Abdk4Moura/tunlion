@@ -1,7 +1,8 @@
 # Dogfood: run one CI job whose payload and artifacts travel over tunlion.
 #
-# Dispatch only, from scripts/ci-dogfood.sh, which mints a single-use invitation,
-# sets it as TUNLION_INVITE, and sends the payload once the device shows up.
+# Dispatch only, from scripts/ci-dogfood.sh, which sends the payload once the
+# device shows up. The box joins with the TUNLION_CI_AUTH_KEY auth key into the
+# group `ci` (docs/design-access.md section 9).
 #
 # The box does NOT check out this repo and does NOT build tunlion. It downloads
 # the binary from the last green `publish-edge` run and verifies its sha256, so
@@ -14,12 +15,8 @@ on:
   workflow_dispatch:
     inputs:
       runner_name:
-        description: "Name this box joins as (must match the invitation)"
+        description: "Name this box joins as"
         required: true
-      host_name:
-        description: "Owner device to send the bundle back to"
-        required: true
-        default: "dovm"
       payload_timeout_s:
         description: "How long to wait for the payload to arrive"
         required: false
@@ -38,6 +35,9 @@ jobs:
     name: job on ${{ inputs.runner_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # The name this box joins under, for every tunlion call in the job.
+      TUNLION_NAME: ${{ inputs.runner_name }}
     steps:
       # No checkout. The binary comes from a published edge build, hash-checked.
       - name: Fetch the tunlion binary (no repo, no build)
@@ -69,34 +69,57 @@ jobs:
         env:
           # Read from the environment, not an argv and not a file: the key is
           # never echoed, never written by this job, and never visible in `ps`.
-          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_INVITE }}
-          # The job's own bound (timeout-minutes). With a runner invitation the
-          # owner ends this box's access then and removes it from its devices.
-          TUNLION_LEASE: 45m
+          # A reusable, ephemeral key into the group `ci`: the box reaches
+          # only what the owner granted that group, and its membership ends on
+          # `down` (the last step).
+          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
         run: |
           set -euo pipefail
           if [ -z "${TUNLION_AUTH_KEY:-}" ]; then
-            echo "::error::TUNLION_INVITE is not set; run scripts/ci-dogfood.sh, which mints it"
+            echo "::error::TUNLION_CI_AUTH_KEY is not set (docs/design-access.md section 9)"
             exit 2
           fi
-          # One command: `up` joins when it has no identity, then serves. The
-          # box does not name itself; the owner named this invitation when
-          # minting, and that name wins (renewal_lifecycle.rs:489).
+          # One command: `up` joins the key's mesh under runner_name, then
+          # serves.
           #
           # `up` has no --json (docs/ci-ux.md), so start it and then read
           # `status --json`, which is the machine-readable "is it up".
-          "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive
+          mkdir -p "$RUNNER_TEMP/lease-identity"
+          "$TUNLION_BIN" up --detach --dir "$WORK" --no-interactive 2>&1 | tee "$RUNNER_TEMP/up.out"
           for i in $(seq 1 30); do
             if "$TUNLION_BIN" status --json >/dev/null 2>&1; then break; fi
             sleep 1
           done
-          "$TUNLION_BIN" status --json
+          # Who this box is, for the caller: the first 20 hex of this device's
+          # key (its key name, as `up` used to print it), read from `status
+          # --json` into the artifact and never printed to this log. The caller
+          # takes the one device redeemed into `ci` whose key starts with it,
+          # never a device by its (self-chosen) name.
+          id=$("$TUNLION_BIN" status --json 2>/dev/null | jq -r '.device.key // empty' || true)
+          if ! [[ "$id" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::status --json did not name this device's key"
+            exit 7
+          fi
+          printf '%s\n' "${id:0:20}" > "$RUNNER_TEMP/lease-identity/device-id"
+          "$TUNLION_BIN" status --json 2>/dev/null | jq -c '{running, responding, role, groups: .membership.groups, ephemeral: .membership.ephemeral}'
+
+      - name: Name this box to its caller
+        uses: actions/upload-artifact@v4
+        with:
+          name: lease-identity-${{ inputs.runner_name }}
+          path: ${{ runner.temp }}/lease-identity/device-id
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Wait for the job payload
         env:
           DEADLINE: ${{ inputs.payload_timeout_s }}
         run: |
           set -euo pipefail
+          if ! [[ "$DEADLINE" =~ ^[0-9]+$ ]] || (( DEADLINE > 3600 )); then
+            echo "::error::payload_timeout_s must be 0-3600"
+            exit 2
+          fi
           mkdir -p "$WORK"
           end=$(( $(date +%s) + DEADLINE ))
           while [ "$(date +%s)" -lt "$end" ]; do
@@ -137,13 +160,20 @@ jobs:
           sha256sum bundle.tar
           echo "BUNDLE=$RUNNER_TEMP/job/bundle.tar" >> "$GITHUB_ENV"
 
-      - name: Send the bundle back over tunlion
-        env:
-          HOST_NAME: ${{ inputs.host_name }}
+      - name: Hold the bundle until the caller pulls it
         run: |
           set -euo pipefail
-          "$TUNLION_BIN" send "$BUNDLE" --to "$HOST_NAME" --timeout 600 --json
-          echo "bundle sent to $HOST_NAME"
+          # The caller pulls it over the shell grant it already holds
+          # (`tunlion exec <this box> -- cat`), so no grant lets a `ci` box
+          # put files on the caller. It marks the pull done with bundle.pulled.
+          printf '%s\n' "$BUNDLE" > "$WORK/bundle.ready"
+          end=$(( $(date +%s) + 600 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
+            [ -f "$WORK/bundle.pulled" ] && { echo "bundle pulled"; exit 0; }
+            sleep 2
+          done
+          echo "::error::nobody pulled the bundle within 600s"
+          exit 6
 
       - name: Keep it as a workflow artifact too (belt and braces)
         uses: actions/upload-artifact@v4

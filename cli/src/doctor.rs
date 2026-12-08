@@ -498,21 +498,17 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
     };
     let ifaces = list_interfaces();
     let history = diag::summarize(HISTORY_LIMIT);
-    // Local file read (fast, no IO worth joining): sshd CA trust presence.
-    #[cfg(feature = "ssh-server")]
-    let sshca = crate::sshd::check_sshd_ca();
-    #[cfg(not(feature = "ssh-server"))]
-    let sshca: std::result::Result<String, String> =
-        Err("sshd configuration is not available in this build".to_string());
     // The RUNNING daemon, not just a fresh connection from here: a daemon stuck
     // re-dialing the server passed every check above while no peer could reach
     // it. See daemon_health.
     let daemon = crate::daemon_health::inspect().await;
     let lan = crate::lan_doctor::facts(&context);
     let state = state_problems(&crate::settings::config_dir());
+    let names = crate::names_doctor::facts();
+    let names_row = crate::names_doctor::row(std::env::consts::OS, &names);
 
     if json_out {
-        let mut v = preflight_json(server, &sig, &ice, &ifaces, &history, &sshca);
+        let mut v = preflight_json(server, &sig, &ice, &ifaces, &history);
         v["daemon"] = daemon.to_json();
         // The running daemon's build, and whether it was left on a binary
         // that has since been replaced (status --json's `daemon`).
@@ -520,6 +516,16 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         v["lan"] = lan;
         v["state_files"] = json!({ "ok": state.is_empty(), "problems": state });
         v["key_exchange"] = kx.iter().map(KxRow::to_json).collect::<Vec<_>>().into();
+        v["names"] = match &names_row {
+            Some((tone, word, detail, fix)) => json!({
+                "ok": *tone == Tone::Ok,
+                "state": word,
+                "detail": detail,
+                "fix": fix,
+                "local_names": names.names.join(", <device>."),
+            }),
+            None => json!(null),
+        };
         // `ok` agrees with the exit code (see `preflight_result`).
         v["ok"] = json!(sig.is_ok() && state.is_empty());
         ui::json_out(&v);
@@ -649,29 +655,20 @@ async fn preflight_mode(server: &str, json_out: bool) -> Result<()> {
         ),
     }
 
-    // SSH CA trust (sshd side of `shell --ssh`). Human-facing row, so
-    // ui::say (not bare println!: the print ratchet counts those).
-    match &sshca {
-        Ok(how) => ui::say(&format!(
-            "  {:<13} {}  {}",
-            "sshd-ca",
-            ui::paint(Tone::Ok, "trusted CA configured"),
-            ui::paint(Tone::Dim, how),
-        )),
-        Err(e) => ui::say(&format!(
-            "  {:<13} {}  {}",
-            "sshd-ca",
-            ui::paint(Tone::Warn, "unconfigured"),
-            ui::paint(Tone::Dim, e),
-        )),
-    }
-
     // Local discovery.
     {
         let (tone, word, detail, cause) = crate::lan_doctor::row(&lan);
         crate::outln!("  {:<13} {}  {}", "lan", ui::paint(tone, &word), ui::paint(Tone::Dim, &detail));
         if let Some(c) = cause {
             crate::outln!("  {:<13} {}", "", ui::paint(Tone::Warn, &c));
+        }
+    }
+
+    // Device names: system-wide, or only through tunlion's own commands.
+    if let Some((tone, word, detail, fix)) = &names_row {
+        ui::say(&format!("  {:<13} {}  {}", "names", ui::paint(*tone, word), ui::paint(Tone::Dim, detail)));
+        if let Some(f) = fix {
+            ui::say(&format!("  {:<13} {}", "", ui::paint(Tone::Warn, f)));
         }
     }
 
@@ -730,7 +727,7 @@ fn signaling_failure_kind(error: &str) -> ExitKind {
 
 fn print_history(h: &diag::Summary) {
     if h.considered == 0 {
-        crate::outln!("  {}", ui::paint(Tone::Dim, "no recorded connect attempts yet (send, shell, exec and forward to a known device record them; `tunlion doctor <device>` measures one now)"));
+        crate::outln!("  {}", ui::paint(Tone::Dim, "no recorded connect attempts yet (send, shell, exec and forward to a known device record them; `tunlion doctor` with a device name measures one now)"));
         return;
     }
     crate::outln!("  attempts     {}", h.considered);
@@ -1043,7 +1040,6 @@ fn preflight_json(
     ice: &IceResult,
     ifaces: &[Iface],
     history: &diag::Summary,
-    sshca: &std::result::Result<String, String>,
 ) -> Value {
     let sig_json = match sig {
         Ok(ms) => json!({ "reachable": true, "round_trip_ms": ms }),
@@ -1060,11 +1056,7 @@ fn preflight_json(
         IceResult::NoServer => json!({ "works": false, "reason": "no stun server in config" }),
         IceResult::Failed(e) => json!({ "works": false, "error": e }),
     };
-    let sshca_json = match sshca {
-        Ok(how) => json!({ "configured": true, "detail": how }),
-        Err(e) => json!({ "configured": false, "detail": e }),
-    };
-    let identity = crate::status_cmd::identity_fields();
+    let identity = crate::status_cmd::identity_fields(crate::auth_keys::self_membership().as_ref());
     let mut v = json!({
         // Healthy means the tunlion server answered (the exit code agrees).
         "ok": sig.is_ok(),
@@ -1077,7 +1069,6 @@ fn preflight_json(
         "signaling": sig_json,
         "ice": ice_json,
         "interfaces": ifaces.iter().map(|i| json!({ "name": i.name, "ip": i.ip.to_string(), "vpn": i.vpn })).collect::<Vec<_>>(),
-        "sshd_ca": sshca_json,
         "history": {
             "considered": history.considered,
             "ups": history.ups,

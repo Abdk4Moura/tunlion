@@ -251,100 +251,6 @@ of a Tier-1 assumption — a real network fault — and Tier-1 proves each one
 recovers in bounded time. There is no GoodNet failure.** New protocol changes
 should update the model + mapping first, re-run this, and stay green.
 
-## Companion: the capability-ledger proof
-
-`capability_ledger_model.py` checks the authorization plane defined by
-CONTRACT.md's **Capability ledger (append-only signed ops)** section: an
-append-only log of signed ops, and `decide(facts, request)` as a pure function
-of it. Run it:
-
-```
-python3 capability_ledger_model.py              # the laws
-python3 capability_ledger_model.py --self-test  # break one law at a time
-```
-
-It is the only model here that checks a design **before** the code exists. The
-engine today (`crates/filament-cap/src/capability.rs`, `cli/src/shell_gate.rs`)
-has no deny, no pause, and no subject-signed accept: `CapOpKind` is
-`Grant | Revoke | Modify` and `Revoke` deletes the row. So gate 0 reproduces
-only the behaviour that DOES exist -- the oracle rows of
-`exec_matches_pty_across_gate_matrix` (revoked must deny, a narrow ceiling must
-deny, trusted-plus-granted must allow) and CONTRACT.md's "expiry IS the
-revocation mechanism" -- and prints the new primitives as new rather than
-claiming to have reproduced them.
-
-Eighteen laws, each a numbered clause in CONTRACT.md and a named check here.
-L14-L18 arrived as review rulings and the contract now declares them:
-
-| Law | What it pins |
-|---|---|
-| L1 / L2 | purity, and that display names -- and ONLY display names -- move no verdict |
-| L3 / L9 | every op has an interval; `valid_until` is returned, and the verdict cannot change before it |
-| L4 | deny absolute, ceiling only narrows, newest version per author wins |
-| L5 | widening needs a Grant AND a subject-signed Accept; narrowing needs one signature |
-| L6 | signature and version checks at ingest, never inside the evaluator |
-| L7 | `because` is a minimal sufficient cause, verified by deletion |
-| L8 | capabilities are opaque `(action, resource)` pairs plus `covers()` |
-| L10 | no widening by combination; a deny is a tombstone only its author lifts |
-| L11 | arrival order and replay change nothing |
-| L12 / L13 | pause is author-only, pattern-scoped, and reads `paused`, not `denied`; accept names one live grant |
-| L14 | `Pass` is a Grant species and attenuation-only: a pass its author cannot back is INERT, and "backed" excludes the author's own self-certified grant |
-| L15 | a revoked or expired certificate denies absolutely, with `revoked` and `expired` as DISTINCT reasons |
-| L16 | every allow needs `binding` at least as strong as the STRONGEST `min_binding` in its cause; `inferred` is a plain-Grant property only |
-| L17 | the held author key is the trust root: its own ops are effective, a delegated op is effective only inside a ceiling it granted, and ACCEPTS are exempt because L13 governs them |
-| L18 | compaction preserves every verdict AND every `because`; a Deny tombstone and a shorter-interval revision both agree with the deletion they replace |
-
-Two properties of the run matter as much as the green:
-
-**Vacuity is a failure, not a footnote, and now PER TIER.** The run asserts that
-every verdict shape -- `Allow`, `denied`, `paused`, `above-ceiling`,
-`unaccepted`, `no-grant`, `revoked`, `expired`, `unproven` -- was actually
-produced, that the checks guarding the rarest of them ran at least once, AND
-that each tier reaches the verdict shapes it must reach: a tier that ran and
-could only produce denials fails the run, and so does a tier that ran without
-declaring what it must reach.
-
-That last check exists because a global total hid a real defect. The first L17
-filtered the ACCEPT out of the trust model, so an owner-granted device could
-never allow: the DEPLOYED owner->device shape produced 544 denies and ZERO
-allows, every law still passed, and the run reported 2.88 million cells and no
-violations. Cell counts are not evidence that a law constrains the
-configurations that SHIP, so the deployed shape is its own tier now, its allow
-count is printed (`allows with held != subject`), and reintroducing the bug is a
-mutation -- `trust-filter-drops-accepts` -- that the per-tier gate must catch.
-
-The same gate also catches the older, milder hole: the first version of this
-model never reached `paused` or `above-ceiling` at all: at N=2 a grant and its accept fill the log, leaving
-no slot for a ceiling or a pause, so both checks passed without being tested.
-That is the `S1`-under-tier-0 failure from the fleet model in a new costume,
-and the N=3 tier exists because of it.
-
-**The checker is validated by mutation.** `--self-test` breaks one rule at a
-time -- deny no longer absolute, accept no longer required, a ceiling that
-grants, stale versions winning, `valid_until` pushed past the change point,
-`because` returned unminimised, ingest admitting a stale op or a bad
-signature, the evaluator reading the cert or the display name -- and requires
-the law that each breach violates to go red. The ceiling mutation had to be
-rewritten to make it bite: making a ceiling merely INERT still satisfies "only
-narrows" (it narrows by nothing), so the mutation had to be a ceiling that
-actually grants. A mutation that does not violate the law it targets proves
-nothing about the check.
-
-The model states its reading of the under-constrained points rather than
-resolving them quietly: `Certify` is not a ledger op at all (it is an
-identity-lifecycle event whose result reaches the evaluator as Facts.cert, law
-L15), `Pass` is a Grant species whose attenuation rule is L14, and a `Pause` is
-scoped by its own capability pattern. It also records that L10's plain-English form
-is contradicted by L5 -- a Grant and an Accept each deny alone and allow
-together -- and checks the restricted form, requiring that pair to be the
-ONLY widening combination in the whole universe.
-
-### Latest result
-
-```
-2,591,593 cells, 0 violations, 6.1 s      12/12 mutations caught
-```
-
 ## Companion: the fleet auto-mesh proof
 
 `fleet_automesh_model.py` model-checks auto-mesh on the access objects
@@ -391,7 +297,7 @@ Thief    N=3 cuts=1 atomic -> 75313  N=3 cuts=2 atomic -> 164842
 ```
 
 0 safety violations, 0 trap states. Tiers 0 to 2 and the mutants: about 8 s
-and 130 MB. Tier 3: about 12 s and 840 MB (run by CI, too large for do-vm).
+and 130 MB. Tier 3: about 12 s and 840 MB (run by CI, too large for dvps).
 
 `--full` (nightly job `fleet-automesh-full`), measured on a 16 GB lease:
 
@@ -430,35 +336,6 @@ peer the engine no longer counts as enrolled.
 DeviceCert v1 admission that still ships (`fleet::verify_hello`,
 `DeviceStore::sibling_admissible`), kept unchanged as a gate until step 4
 deletes that code.
-
-## Companion: the fleet trust proof
-
-`fleet_trust_model.py` checks owner-signed fleet grant sets
-(`docs/design-fleet-automesh.md`, "0.9.2 fleet trust") against a hostile
-network that replays every set ever minted, forges sets, relays genuine sets
-for another device and delivers sets from another owner, with a discrete clock
-for expiry, a local deny and the roster's revocation signal. Proven: P1 no
-forged, foreign or misdirected set is ever held; P2 no expired set is accepted
-or used; P3/P6 the held epoch never goes back, so a replay cannot resurrect a
-withdrawn grant, and every allow is backed by a genuine granting set; P4 a local
-deny always refuses; P5 a known-revoked subject is refused; P7 the target's
-local `fleet.owner_grants` knob (off | files | all) changes only by a local
-action, though the network also tries to set it; P8 an allow needs the knob to
-let an owner grant of that capability apply NOW (shell only under `all`,
-nothing under `off`), so narrowing applies at once to a set already held; P9
-nothing is accepted under `off`; no trap states. Runs once per capability
-class (`file`, `shell`).
-
-```
-python3 fleet_trust_model.py      # baseline (561528 states x 2 caps) + 10 mutants
-```
-
-Mutants that must fail: `no-sig`, `no-target` (P1), `no-monotone` (P6),
-`no-expiry`, `stale-use` (P2), `deny-last` (P4), `net-knob` (P7),
-`files-shell`, `accept-only` (P8; the latter caught for both caps),
-`off-keeps` (P9). `no-expiry` was NOT caught by
-the first version of this model, because the use-time expiry check masked it;
-acceptance is now checked on the transition itself.
 
 ## Companion: signed-object delivery after a code ceremony
 
@@ -559,10 +436,18 @@ python3 object_vectors.py --check   # self-check and fail on drift (the CI gate)
 reference decision (with a reason); the checks are invariants stated from the
 rules and ground truth: per-decision invariants over seeded random scenarios,
 an adversarial enumeration of everything a thief on a stolen owner device can
-sign, and exhaustive checks of stolen-key enrolments, auth-key redemptions,
-batches, requests,
+sign (with the Mac's rank-2 primary-device key, or a rank-1 key), and
+exhaustive checks of the owner-shell allowance, stolen-key enrolments, auth-key
+redemptions, batches, requests,
 history chains and the stateful per-peer inbound filter. Every mutant must fail.
-`access_vectors.json` samples every decision reason for the Rust replay.
+`Engine.grant_until` (when an allow by grant or exception ends, for a
+time-bound credential such as an ssh certificate) and
+`Engine.route_prefix_allowed` (may a device install a route another
+advertised) are checked against `decide`: GRANTUNTIL (an end is named exactly
+when decide allows by grant or exception, the allow holds up to it and not at
+it) and ROUTEPREFIX (a prefix is allowed only when every routable address in it
+is). `access_vectors.json` samples every decision reason, with its end, and
+route-prefix answers for the Rust replay.
 
 ```
 python3 access_model.py                      # all checks, vector drift check
@@ -579,3 +464,54 @@ cases exactly, and requires every mutant to fail except the few listed in
 and on demand (`access-model-full` in `.github/workflows/proof.yml`) and
 regenerates the whole vectors file byte for byte. The Rust replay is
 `crates/tunlion-access/tests/vectors.rs`.
+
+Ranks are the credential's kind, never what an object states and never where
+the key is held: the recovery phrase is rank 3 (always the genesis, never
+removed), passkeys rank 2 (the primary-device key is a passkey like any other,
+so a passkey on the phone ranks 2 too), owner-device keys rank 1. Holding
+decides liveness only: a key held on a device (an owner-device key, or a
+passkey made in that device's hardware) counts for nothing while the device is
+cut, so a rank-1 freeze of the primary suspends its rank-2 key, and the
+primary key's rank-2 counter-freeze of the freezing key's device ends it. Only
+rank 3 removes a rank-2 key; a rank-2 freeze or removal lapses when a rank-3
+cut ends its key; only rank 3 lifts a rank-2 freeze, and nothing lifts a
+freeze signed with the phrase. A key stays live while any chain of the keys
+that added it survives. The rank of each kind is checked against a table the
+checker writes out on its own (KIND).
+
+A key's rank and holder come from its declarations (its genesis or cred_add
+objects), by tier: the phrase's, then the key's own, then any other key's. The
+deciding tier must agree, or the key is poisoned and counts for nothing; no
+hash or arrival order decides. So a key re-declared by itself (a thief with the
+Mac re-declaring the Mac's key as held elsewhere) cannot escape the phrase's
+freeze of the Mac, another key cannot re-declare a key the phrase declared,
+and a cut key's declarations neither raise a rank nor make a device an owner
+device (KEYDECL). A key that only other keys declared does not count until it
+declares itself, and its own declaration decides only where it agrees with a
+declaration by a live key that added it: it never moves itself off the device
+its admitter named. Liveness is computed as a least fixpoint per cut, so a
+clique of mutually declaring keys costs no more than a chain.
+
+An allowance (the Exception object) opens what it names to one member of the
+mesh enrolled with owner proof, has an optional end, and ends on revoke, on a
+freeze of its subject, or when its signer stops counting. A thief holding the
+Mac and its password can make one until the owner freezes the Mac.
+
+## Companion: the join matching code
+
+`join_sas_model.py` checks the short matching code compared on a join, against
+an adversary on both links that holds the join code. The owner commits to its
+nonce, the joiner sends its proof, and only then does the owner reveal the
+nonce; both sides compute the code over the root, both nonces and the device
+key. Exhaustive over every adversary schedule (symbolic values, hashes as a
+random oracle): with an honest relay the two codes are equal, and in every run
+where the owner accepts another key, the adversary never chose a value while
+knowing every other input of both codes, so it cannot grind a match. Mutants:
+no commitment, a code over the join code only, a code without the owner's
+nonce, and the two nonces swapped on one side. Assumptions it does not model:
+a high-entropy owner nonce, a signature binding the joiner's nonce to its key,
+and one session per join code.
+
+```
+python3 join_sas_model.py --self-test   # milliseconds
+```

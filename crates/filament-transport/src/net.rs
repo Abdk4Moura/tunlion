@@ -42,6 +42,7 @@ use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
+use webrtc::ice_transport::ice_gathering_state::RTCIceGatheringState;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
@@ -1600,11 +1601,26 @@ impl Peer {
                     polite,
                     relay_only,
                     sio,
-                    tx,
+                    tx: tx.clone(),
                     generation,
                     source,
                 })
                 .await?;
+            // C3, as the real stack runs it below: a peer connection that has
+            // not connected `WATCHDOG_SECS` after it was made is reported
+            // stuck, so its link is retried or retired. (No handoff grace: a
+            // sim ICE never reaches Connected.)
+            {
+                let backend = backend.clone();
+                let tx = tx.clone();
+                let pid = peer_id.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_SECS)).await;
+                    if backend.is_live() && !backend.is_connected() {
+                        let _ = tx.send(Ev::Stuck(pid, generation));
+                    }
+                });
+            }
             return Ok(Arc::new(Peer {
                 id: peer_id,
                 polite,
@@ -1670,6 +1686,7 @@ impl Peer {
             se.set_ice_multicast_dns_mode(webrtc::ice::mdns::MulticastDnsMode::Disabled);
         }
         se.detach_data_channels(); // C1: we run our own read loop (see READ_BUF)
+        se.set_answering_dtls_role(answering_dtls_role(polite))?;
         let api = APIBuilder::new()
             .with_media_engine(m)
             .with_interceptor_registry(registry)
@@ -1735,22 +1752,16 @@ impl Peer {
             }));
         }
 
-        {
-            let tx = tx.clone();
-            let closed = closed.clone();
-            let pid = peer_id.clone();
-            pc.on_peer_connection_state_change(Box::new(move |s| {
-                crate::hooks::trace(&format!("[pc-state] {} -> {}", pid, s));
-                if !closed.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = tx.send(Ev::Sourced {
-                        pid: pid.clone(),
-                        source,
-                        inner: Box::new(Ev::PcState(pid.clone(), s.to_string())),
-                    });
-                }
-                Box::pin(async {})
-            }));
-        }
+        // Latched on the first Connected: the C3 watchdog below judges
+        // establishment, not a later ICE restart that is re-converging.
+        let established = Arc::new(EstablishLatch::default());
+        pc.on_peer_connection_state_change(pc_state_handler(
+            peer_id.clone(),
+            source,
+            tx.clone(),
+            closed.clone(),
+            established.clone(),
+        ));
 
         let state = Arc::new(Mutex::new(PeerSignalState {
             pending_candidates: Vec::new(),
@@ -1803,21 +1814,25 @@ impl Peer {
         // handoff: 31 transfer-link samples in the remapping-NAT lab at 100ms
         // delay and 3% loss measured 403-1611ms, so 2s leaves 389ms headroom.
         // Recheck after that one grace; a watchdog must still fire for a PC
-        // whose data-channel handshake never completes.
+        // whose data-channel handshake never completes. A PC that connected
+        // once is out of its scope: a remote ICE restart in progress at the
+        // deadline reads Connecting, and dropping it killed a healthy link.
         {
             let pc = pc.clone();
             let tx = tx.clone();
             let pid = peer_id.clone();
             let closed = closed.clone();
+            let established = established.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(WATCHDOG_SECS)).await;
                 if !closed.load(std::sync::atomic::Ordering::Relaxed)
+                    && !established.ever()
                     && c3_needs_handoff_grace(pc.connection_state(), pc.ice_connection_state())
                 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 if !closed.load(std::sync::atomic::Ordering::Relaxed)
-                    && pc.connection_state() != RTCPeerConnectionState::Connected
+                    && established.stuck(pc.connection_state())
                 {
                     let _ = tx.send(Ev::Stuck(pid, generation));
                 }
@@ -2310,6 +2325,26 @@ impl PcWorker {
                     let fps = self.fps.lock().await;
                     next_remote_fingerprint(fps.1.as_deref(), sdp_fingerprint(&desc.sdp))?
                 };
+                // webrtc-ice refuses an ICE restart while it is still gathering,
+                // and a refused restart is never answered: the offerer stays in
+                // have-local-offer and can restart ICE no more. Hold a
+                // renegotiation offer until our gathering is done (this is the
+                // peer's negotiation task, off the event loop; bounded).
+                let renegotiation = self.state.lock().await.has_remote;
+                if hold_offer_for_gathering(desc.sdp_type, renegotiation, self.pc.ice_gathering_state()) {
+                    let t0 = std::time::Instant::now();
+                    while self.pc.ice_gathering_state() == RTCIceGatheringState::Gathering
+                        && self.pc.connection_state() != RTCPeerConnectionState::Closed
+                        && t0.elapsed() < OFFER_GATHER_HOLD
+                    {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    crate::hooks::trace(&format!(
+                        "tunlion: held a renegotiation offer from {} {} ms until local ICE gathering finished",
+                        self.id,
+                        t0.elapsed().as_millis()
+                    ));
+                }
                 self.pc.set_remote_description(desc).await?;
                 // Recorded only once the description is in force.
                 self.fps.lock().await.1 = remote_fp;
@@ -2363,6 +2398,74 @@ impl PcWorker {
             _ => {}
         }
         Ok(SignalOutcome::Handled)
+    }
+}
+
+/// The peer connection's state callback: trace it, feed the C3 latch, and
+/// report it to the link's consumer unless the link is closed.
+fn pc_state_handler(
+    pid: String,
+    source: SourceId,
+    tx: EvSink,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    established: Arc<EstablishLatch>,
+) -> webrtc::peer_connection::OnPeerConnectionStateChangeHdlrFn {
+    Box::new(move |s| {
+        crate::hooks::trace(&format!("[pc-state] {} -> {}", pid, s));
+        established.observe(s);
+        if !closed.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tx.send(Ev::Sourced {
+                pid: pid.clone(),
+                source,
+                inner: Box::new(Ev::PcState(pid.clone(), s.to_string())),
+            });
+        }
+        Box::pin(async {})
+    })
+}
+
+/// The DTLS role this end states when it ANSWERS (a=setup). webrtc-rs answers
+/// `active` (client) by default, which is right for the polite end, whose
+/// first act is answering. The impolite end offers first (`actpass`) and its
+/// peer answers `active` (Chrome and webrtc-rs both do), so it is the DTLS
+/// SERVER; when it later answers the peer's renegotiation (an ICE restart),
+/// the default `active` contradicts the transport's role and the peer refuses
+/// the answer ("Failed to set SSL role"), which ends the restart and the link.
+fn answering_dtls_role(polite: bool) -> webrtc::dtls_transport::dtls_role::DTLSRole {
+    use webrtc::dtls_transport::dtls_role::DTLSRole;
+    if polite { DTLSRole::Client } else { DTLSRole::Server }
+}
+
+/// The longest a renegotiation offer waits for local ICE gathering to finish
+/// (the TURN stream dials bound gathering well inside it).
+const OFFER_GATHER_HOLD: Duration = Duration::from_secs(30);
+
+/// Whether a remote description must wait for local gathering: only a
+/// renegotiation offer (which may restart ICE) that arrives mid-gathering.
+fn hold_offer_for_gathering(kind: RTCSdpType, renegotiation: bool, gathering: RTCIceGatheringState) -> bool {
+    kind == RTCSdpType::Offer && renegotiation && gathering == RTCIceGatheringState::Gathering
+}
+
+/// What the C3 watchdog knows about one peer connection: whether it ever
+/// reached Connected. Fed every state change; read at the deadline.
+#[derive(Default)]
+struct EstablishLatch(std::sync::atomic::AtomicBool);
+
+impl EstablishLatch {
+    fn observe(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Connected {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn ever(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The verdict at the deadline: stuck only if the PC never reached
+    /// Connected, so a restart re-converging then (Connecting again) is not.
+    fn stuck(&self, state: RTCPeerConnectionState) -> bool {
+        !self.ever() && state != RTCPeerConnectionState::Connected
     }
 }
 

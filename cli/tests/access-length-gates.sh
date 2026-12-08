@@ -6,10 +6,11 @@
 #   TUNLION_BIN=/path/to/tunlion ./access-length-gates.sh
 #
 # The owner (alpha) enrols two of its devices: charlie, the device being
-# reached (the owner's Mac on 2026-12-01), and bravo, the one asking (dovm).
+# reached (the owner's Mac on 2026-12-01), and bravo, the one asking (dvps).
 # A device of the owner's own fleet holds no shell on another until it is
 # granted, so bravo's shell on charlie comes only from an ask charlie's owner
-# approves, filed by bravo's real `exec --request`.
+# approves, filed by bravo's real `exec --request`. charlie holds an access
+# store, so an approval is a grant charlie signs on itself.
 #
 #   N0  never granted: bravo's exec is refused (exit 4) as not granted, never
 #       as ended and never as a revoked certificate
@@ -25,8 +26,9 @@
 #       it ended and how to ask again; none says "revoked this device's
 #       certificate" or "promote"
 #   E2  charlie's daemon log says "bravo shell ended at ..."
-#   R0  a real revoke of the grant (`revoke bravo shell`) reads as a revoke,
-#       not as an end, and not as a revoked certificate
+#   R0  a real revoke of the grant reads as a revoke, not as an end, and not
+#       as a revoked certificate. PENDING: revoking a grant by its item name
+#       lands from the commands lane.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
@@ -83,6 +85,8 @@ for n in bravo charlie; do
   out=$(fs_bounded 45 as_node "$n" join --invite-file "$WORK/$n-inv.txt" --name "$n" --no-interactive)
   [ "$(fs_state)" = ok ] || fixture_die "setup: $n join: $out"
 done
+HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" >"$WORK/charlie-access.log" 2>&1 \
+  || fixture_die "setup: access store on charlie failed: $(tail -3 "$WORK/charlie-access.log" | tr '\n' ' ')"
 up_node bravo; up_node charlie
 CHARLIE_PID="${FIX_PIDS[-1]}"
 wait_log "$WORK/up-bravo.log" "fleet device 'charlie' joined the mesh" 60 || fixture_die "setup: bravo and charlie never met"
@@ -184,21 +188,10 @@ else
 fi
 
 say "R0: a revoke reads as a revoke"
-ID2=$(ask_id 2)
-as_node charlie requests approve "$ID2" --allow shell --for 10m >"$WORK/r0-a.out" 2>&1 </dev/null
-bexec r0-ok /bin/echo R0-OK
-as_node charlie revoke bravo shell --yes >"$WORK/r0-rv.out" 2>&1 </dev/null
-sleep 2
-bexec r0
-cat "$WORK/r0-a.out" "$WORK/r0-rv.out" "$WORK/r0.err"
-if grep -q R0-OK "$WORK/r0-ok.out" && [ "$rc" = 4 ] && ! grep -q "ended at" "$WORK/r0.err" && no_cert_text "$WORK/r0.err"; then
-  ok "gateR0: after a revoke the exec is refused (exit 4), not called an end or a revoked certificate"
-else
-  bad "gateR0: a revoke was misreported (rc=$rc)"
-fi
+access_pending_arm "gateR0: after a revoke the exec is refused (exit 4), not called an end or a revoked certificate"
 
 kill -0 "$CHARLIE_PID" 2>/dev/null || bad "charlie's daemon died during the gates"
 declare_known_red_summary
 echo
-echo "access-length gates: $PASS passed, $FAIL failed in $(( $(now) - T_START ))s"
+echo "access-length gates: $PASS passed, $FAIL failed, $ACCESS_PENDING pending in $(( $(now) - T_START ))s"
 [ "$FAIL" = 0 ]

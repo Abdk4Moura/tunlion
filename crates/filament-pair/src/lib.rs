@@ -187,6 +187,16 @@ impl Session {
     /// SPAKE2 alone does not prove the peer derived the same K: the caller
     /// MUST run key confirmation before trusting the session.
     pub fn finish(&mut self, peer_msg: &[u8], peer_ek: Option<&[u8]>) -> Result<(), PairError> {
+        let mut coins = [0u8; 32];
+        OsRngCompat.fill_bytes(&mut coins);
+        let out = self.finish_with_coins(peer_msg, peer_ek, coins);
+        wipe(&mut coins);
+        out
+    }
+
+    /// Test and vector seam: [`Session::finish`] with fixed encapsulation
+    /// coins. NEVER used on the real pairing path.
+    pub fn finish_with_coins(&mut self, peer_msg: &[u8], peer_ek: Option<&[u8]>, mut coins: [u8; 32]) -> Result<(), PairError> {
         if self.spake.is_none() {
             return Ok(());
         }
@@ -199,8 +209,6 @@ impl Session {
                 if !libcrux_ml_kem::mlkem768::portable::validate_public_key(&ek) {
                     return Err(PairError::Malformed);
                 }
-                let mut coins = [0u8; 32];
-                OsRngCompat.fill_bytes(&mut coins);
                 let (ct, ss) = libcrux_ml_kem::mlkem768::portable::encapsulate(&ek, coins);
                 wipe(&mut coins);
                 Some((ek.as_slice().to_vec(), ct.as_slice().to_vec(), ss))
@@ -279,6 +287,11 @@ impl Session {
 /// and `K_spake2 || ss_mlkem` as input. The transcript is length-prefixed:
 /// label, KEM name, the two elements in sorted order, the decapsulator's
 /// encapsulation key, the ciphertext. Public as a test seam.
+///
+/// The length prefixes are u32 LITTLE-endian (frozen; the vectors pin them).
+/// The link key exchange (channel key schedule in a later change) uses
+/// big-endian prefixes; the two transcripts start with different labels, so
+/// they never collide.
 pub fn session_key(k_spake: &[u8], ss: &[u8], msg_a: &[u8], msg_b: &[u8], ek: &[u8], ct: &[u8]) -> Vec<u8> {
     use sha2_pake::Digest;
     let (lo, hi) = if msg_a < msg_b { (msg_a, msg_b) } else { (msg_b, msg_a) };
@@ -518,6 +531,53 @@ pub fn canonical_caps(caps: &[String]) -> String {
     v.join(",")
 }
 
+/// Test and vector seam: a deterministic RNG (SHA-256 of seed and a counter),
+/// so known-answer vectors can pin a whole session. NEVER used on the real
+/// pairing path, which takes the OS CSPRNG.
+pub struct VectorRng {
+    seed: [u8; 32],
+    counter: u64,
+    buf: Vec<u8>,
+}
+
+impl VectorRng {
+    pub fn new(seed: [u8; 32]) -> VectorRng {
+        VectorRng { seed, counter: 0, buf: Vec::new() }
+    }
+}
+
+impl RngCore for VectorRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        self.fill_bytes(&mut b);
+        u32::from_le_bytes(b)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut b = [0u8; 8];
+        self.fill_bytes(&mut b);
+        u64::from_le_bytes(b)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        use sha2_pake::Digest;
+        for d in dest.iter_mut() {
+            if self.buf.is_empty() {
+                let mut h = Sha256::new();
+                h.update(self.seed);
+                h.update(self.counter.to_le_bytes());
+                self.counter += 1;
+                self.buf = h.finalize().to_vec();
+                self.buf.reverse();
+            }
+            *d = self.buf.pop().expect("refilled above");
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+impl CryptoRng for VectorRng {}
+
 // --------------------------------------------------------------------------
 // OsRng wrapper. spake2 0.4 needs rand_core 0.6's RngCore+CryptoRng. We feed
 // it directly from getrandom so there is no extra RNG dependency and the same
@@ -567,6 +627,26 @@ mod wasm {
         #[wasm_bindgen(constructor)]
         pub fn new(password: &[u8], nameplate: &[u8]) -> PakeSession {
             PakeSession { inner: Session::start(password, nameplate) }
+        }
+
+        /// Vector seam: a session whose randomness comes from a 32-byte seed.
+        #[wasm_bindgen(js_name = fromSeed)]
+        pub fn from_seed(password: &[u8], nameplate: &[u8], seed: &[u8]) -> Result<PakeSession, JsValue> {
+            let seed: [u8; 32] = seed.try_into().map_err(|_| JsValue::from_str("seed must be 32 bytes"))?;
+            Ok(PakeSession { inner: Session::start_with_rng(password, nameplate, VectorRng::new(seed)) })
+        }
+
+        /// Vector seam: [`PakeSession::finish_js`] with fixed encapsulation coins.
+        #[wasm_bindgen(js_name = finishWithCoins)]
+        pub fn finish_with_coins_js(&mut self, peer_msg: &[u8], peer_ek: &[u8], coins: &[u8]) -> String {
+            let Ok(coins) = <[u8; 32]>::try_from(coins) else { return "malformed".to_string() };
+            let ek = (!peer_ek.is_empty()).then_some(peer_ek);
+            match self.inner.finish_with_coins(peer_msg, ek, coins) {
+                Ok(()) => "ok",
+                Err(PairError::NeedKemKey) => "wait",
+                Err(PairError::Malformed) => "malformed",
+            }
+            .to_string()
         }
 
         /// The 33-byte outbound SPAKE2 element to relay to the peer.
@@ -813,6 +893,67 @@ mod wasm {
             JsValue::from_str(&pw),
             JsValue::from_str(np.as_deref().unwrap_or("")),
         ]
+    }
+}
+
+/// Known-answer vectors (vectors/pair_session_v1.json): a whole session from
+/// fixed seeds and coins. Shared with the browser test
+/// (frontend/src/net/app/__tests__/pakeVectors.test.mjs, through the wasm
+/// module).
+#[cfg(test)]
+mod session_vectors {
+    use super::*;
+
+    const PASSWORD: &[u8] = b"kind-hen";
+    const NAMEPLATE: &[u8] = b"587";
+    const FP_A: &str = "SHA-256 0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29";
+    const FP_B: &str = "SHA-256 F1:F2:F3:F4:F5:F6:F7:F8:F9:FA:FB:FC:FD:FE:E0:E1:E2:E3:E4:E5:E6:E7:E8:E9:EA:EB:EC:ED:EE:EF:D0:D1";
+    const CAPS: &str = "transfer";
+
+    fn h(b: &[u8]) -> String {
+        hex::encode(b)
+    }
+
+    fn vector_json() -> serde_json::Value {
+        let (seed_a, seed_b, coins) = ([0x11u8; 32], [0x22u8; 32], [0x33u8; 32]);
+        let mut a = Session::start_with_rng(PASSWORD, NAMEPLATE, VectorRng::new(seed_a));
+        let mut b = Session::start_with_rng(PASSWORD, NAMEPLATE, VectorRng::new(seed_b));
+        let (msg_a, ek_a, msg_b, ek_b) = (a.message().to_vec(), a.kem_key().to_vec(), b.message().to_vec(), b.kem_key().to_vec());
+        a.finish_with_coins(&msg_b, Some(&ek_b), coins).expect("a finishes");
+        b.finish_with_coins(&msg_a, Some(&ek_a), coins).expect("b finishes");
+        let (enc, dec) = if a.role() == Some(KemRole::Encapsulate) { (&mut a, &mut b) } else { (&mut b, &mut a) };
+        let ct = enc.ciphertext().expect("the encapsulating side has a ciphertext").to_vec();
+        dec.absorb_ciphertext(&ct).expect("the decapsulating side absorbs it");
+        let ka = a.key().expect("a keyed").clone();
+        let kb = b.key().expect("b keyed").clone();
+        assert_eq!(ka, kb, "both sides derive one session key");
+        serde_json::json!({
+            "password": String::from_utf8(PASSWORD.to_vec()).unwrap(),
+            "nameplate": String::from_utf8(NAMEPLATE.to_vec()).unwrap(),
+            "seed_a": h(&seed_a), "seed_b": h(&seed_b), "coins": h(&coins),
+            "fp_a": FP_A, "fp_b": FP_B, "caps": CAPS, "scope": BROWSER_SCOPE,
+            "msg_a": h(&msg_a), "msg_b": h(&msg_b),
+            "ek_a_sha256": h(&{ use sha2_pake::Digest; Sha256::digest(&ek_a) }),
+            "ek_b_sha256": h(&{ use sha2_pake::Digest; Sha256::digest(&ek_b) }),
+            "a_role": format!("{:?}", a.role().unwrap()),
+            "ciphertext": h(&ct),
+            "session_key": h(&ka),
+            "confirm_a": h(&our_confirm(&ka, FP_A, FP_B, CAPS, BROWSER_SCOPE)),
+            "confirm_b": h(&our_confirm(&kb, FP_B, FP_A, CAPS, BROWSER_SCOPE)),
+            "pinned_secret": secret_from_k(&ka),
+        })
+    }
+
+    #[test]
+    fn the_session_vectors_match() {
+        let want = vector_json();
+        let have: serde_json::Value =
+            serde_json::from_str(include_str!("../vectors/pair_session_v1.json")).expect("vectors json");
+        assert!(
+            have == want,
+            "the session vectors changed (the key schedule is frozen); computed:\n{}",
+            serde_json::to_string_pretty(&want).unwrap()
+        );
     }
 }
 

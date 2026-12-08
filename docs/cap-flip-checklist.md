@@ -1,5 +1,9 @@
 # Capability authoritative-flip checklist
 
+> SUPERSEDED: access decisions are the access engine's, over signed objects
+> ([docs/design-access.md](design-access.md)). The mechanism this file describes was deleted; it
+> is kept as history only.
+
 > **FLIP REVERTED — 0.7.1.** The 0.7.0 default-on throw was premature. Real
 > same-owner fleets show `flip_ready=false`: paired daemons aren't provisioned,
 > so authoritative-by-default denied the owner's OWN ssh/transfer/mount until
@@ -175,7 +179,7 @@ RECONCILE: WOULD remove` log lines), but is not a gating concern for this flip.
       detector-proof.
 - [x] Authoritative grant / evaluate / cap-status display: confirmed working under
       `TUNLION_CAP_AUTHORITATIVE=1`.
-- [~] Live-traffic authoritative ENFORCEMENT: PARTIAL, proven cross-machine (do-vm <->
+- [~] Live-traffic authoritative ENFORCEMENT: PARTIAL, proven cross-machine (dvps <->
       4-days-late/other-do over Tailscale, same DC, 2026-07-28). The same-box rig could
       not establish transport (a same-box/loopback limitation, NOT a cap issue); the
       cross-machine rig works. Demonstrated on real cross-machine traffic:
@@ -186,7 +190,7 @@ RECONCILE: WOULD remove` log lines), but is not a gating concern for this flip.
         * #19 real reason surfaced: "resource unprovisioned (no capability header); run
           tunlion grant/init" (the true cap cause, not a legacy assertion);
         * ROLLBACK: unsetting the flag returns to legacy gating, the transfer delivers again;
-        * SANDBOX HELD: the live destructive reconciler ran under sandboxed HOME; do-vm's
+        * SANDBOX HELD: the live destructive reconciler ran under sandboxed HOME; dvps's
           real ~/.ssh/authorized_keys byte-identical before/after.
       GRANTED->ALLOW now VERIFIED (2026-07-28, after #29 + #30): a granted peer's FIRST
       transfer under authoritative DELIVERS (cap-status transfer la_ok=1, "identity proven"

@@ -61,8 +61,9 @@ pub(crate) use pty_session::{effective_term, replay_skip};
 
 pub use ssh::ssh_cmd;
 pub(crate) use ssh::{
-    PeerSshInfo, ensure_peer_bootstrap, ensure_peer_bootstrap_port, l3_dest, rebootstrap_peer,
-    ssh_transport_args,
+    NO_PROMPT_SSH_OPTS, PeerSshInfo, ensure_peer_bootstrap, ensure_peer_bootstrap_port, l3_dest,
+    own_key_refusal, status_watching_auth,
+    rebootstrap_peer, ssh_transport_args,
 };
 
 pub use terminal::pty_cmd;
@@ -139,6 +140,12 @@ pub struct LinkGuard {
 }
 
 impl LinkGuard {
+    /// What an identity proof on `t`, the link this guard backs, signs
+    /// (`filament_peerloop::conn::proof_fps`).
+    pub(crate) async fn proof_fps(&self, t: &Arc<dyn Transport>) -> Option<(String, String)> {
+        filament_peerloop::conn::transport_proof_fps(Some(t), self.peer.as_deref()).await
+    }
+
     /// Keep the link alive forever (leaks sio+peer, as the long-lived tunnels
     /// want). Consumes the guard.
     pub(crate) fn forget(mut self) {
@@ -547,6 +554,15 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
+/// Why a device known here only through its auth key could not be reached:
+/// it has no pair secret to dial, so it is reached only over the link this
+/// device's daemon holds with it, and there was none. Pure.
+pub(crate) fn key_member_unreachable(peer: &str) -> String {
+    format!(
+        "'{peer}' joined this mesh with an auth key: it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+    )
+}
+
 /// The ICE route of the last WebRTC link this process brought up, per peer
 /// name ("relay", "direct over eth0", ...). Read once by the caller.
 static LAST_ROUTE: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
@@ -569,7 +585,7 @@ const PRESENCE_STAMP: Duration = Duration::from_secs(10);
 /// it, stamp the device's `lastSeen` every [`PRESENCE_STAMP`].
 ///
 /// Only the daemon stamped it, and only for links the daemon holds. A
-/// `tunlion shell dovm` on a Mac whose daemon had no link to dovm left dovm
+/// `tunlion shell dvps` on a Mac whose daemon had no link to dvps left dvps
 /// "seen 43m ago" in the Mac's tray while the owner was typing into it.
 /// `devices` counts a fresh stamp as online (device_view::presence), so every
 /// surface on this device now sees what this process sees. Holds the
@@ -669,6 +685,12 @@ async fn bring_up_to_known_in_span(
                 }
                 None => match (crate::fleet_indexed_name(peer_name), crate::fleet::rv()) {
                     (true, Some(rv)) => (rv, true),
+                    _ if crate::device_names::is_key_member_only(peer_name) => {
+                        return Err(crate::exit_codes::err(
+                            crate::exit_codes::ExitKind::Unreachable,
+                            key_member_unreachable(peer_name),
+                        ))
+                    }
                     _ => bail!(
                         "no known device named '{peer_name}', run `tunlion add` first (see `tunlion devices`)"
                     ),
@@ -755,7 +777,7 @@ async fn bring_up_to_known_in_span(
     // cross-NAT path that nominates a srflx/relay pair): the budget fired before
     // the real candidate finished, every rotation got cut at 4s, and the link
     // never came up ("establishment timed out", reproduced live as a consistent
-    // pop-os -> do-vm failure that 7s/12s established cleanly). Back to 7s, which
+    // home-box -> dvps failure that 7s/12s established cleanly). Back to 7s, which
     // clears the real ICE time with margin; field-overridable via
     // TUNLION_L2_CANDIDATE_SECS. It rotates only a SILENT candidate: one that has
     // answered keeps its connection until its hard bound, the C3 watchdog time
@@ -1663,6 +1685,17 @@ async fn pump_initiator(mut rx: mpsc::UnboundedReceiver<Ev>, mux: Arc<Mux>) {
                         }
                     }
                 }
+                // The peer cut this device (freeze, removal): record why on
+                // the mux, so a stream that ends with the link reports the
+                // refusal instead of a clean exit.
+                Some("link-revoked") => {
+                    let _ = filament_peerloop::l2::mux::answer_link_revoked(
+                        Some(&mux),
+                        vec![mux.transport()],
+                        &v,
+                    )
+                    .await;
+                }
                 _ => {}
             },
             Ev::Chunk(_pid, sid, _offset, data) if is_l2_sid(sid) => {
@@ -1819,6 +1852,12 @@ pub(crate) fn forward_unreachable_line(peer: &str, secs: u64) -> String {
 #[cfg(feature = "forward-server")]
 fn forward_refusal_fix(peer: &str, reason: &str) -> Option<(String, Option<String>)> {
     let code = crate::refusal::code_from_reason(reason)?;
+    // A forward asks to connect, never for a shell: a missing grant is the
+    // port's (connect) remedy, not the shell one.
+    let code = match code {
+        crate::refusal::Code::NotGranted | crate::refusal::Code::ShellOff => crate::refusal::Code::TunnelOff,
+        c => c,
+    };
     let me = crate::refusal::name_from_reason(reason).unwrap_or_else(crate::display_name);
     Some(crate::refusal::remedy_from_reason(code, peer, &me, reason))
 }
@@ -2154,7 +2193,7 @@ async fn bridge_streams<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
 /// original behavior. The warm path also sidesteps the single-link credit caveat:
 /// each connection is an independent stream over the daemon's link.
 /// Normalize a device name for self-comparison: lowercase, alphanumerics only, so
-/// "pop-os", "popos", and "Pop_OS" all compare equal.
+/// "home-box", "homebox", and "Home_Box" all compare equal.
 fn norm_device_name(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -2440,6 +2479,8 @@ pub async fn forward_cmd(
     if !crate::devices_load()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(peer))
+        // A member through an auth key: reached over the daemon's link.
+        && !crate::device_names::is_key_member_only(peer)
     {
         bail!(
             "tunlion: no known device named '{peer}'. Add it first with `tunlion add`, \
@@ -2990,6 +3031,7 @@ mod forward_exposed_note_tests {
     /// port; a refusal that has nothing to do with shell does not.
     #[test]
     fn a_shell_refusal_points_to_the_mesh_route_for_exposed_ports() {
+        let _config = crate::tests::scratch_config_dir("exposed_note");
         for reason in [
             crate::capability::CEILING_REASON,
             crate::capability::TUNNEL_OFF_REASON,
@@ -3139,6 +3181,7 @@ mod forward_refusal_tests {
 
     #[test]
     fn a_policy_probe_ends_the_forward_with_the_reason() {
+        let _config = crate::tests::scratch_config_dir("a_policy_probe_ends_the_forward_with_the_reason");
         let e = forward_probe_verdict(
             "bravo",
             8000,
@@ -3243,6 +3286,7 @@ mod forward_refusal_tests {
 
     #[test]
     fn only_a_policy_refusal_signals_the_accept_loop() {
+        let _config = crate::tests::scratch_config_dir("only_a_policy_refusal_signals_the_accept_loop");
         let view = crate::forward_view::ForwardView::new(8000, "bravo", 8000, crate::forward_view::Mode::Lines);
         let (act, mut rx) = ForwardActivity::new("bravo", 8000, view);
         act.refused_once("Connection refused (os error 111)");

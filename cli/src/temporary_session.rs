@@ -16,6 +16,8 @@ pub(crate) struct Session {
     binding: TemporaryBinding,
     role: TemporaryRole,
     host_spec: Option<AccessSpec>,
+    /// The time limit the host chose; bound into the code's digest.
+    lifetime: Lifetime,
     claim_expires: u64,
     local: Option<[u8; 32]>,
     peer: Option<ProvenPeer>,
@@ -48,15 +50,21 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub(crate) fn host(spec: AccessSpec) -> Result<Self> {
+    pub(crate) fn host(spec: AccessSpec, lifetime: Lifetime) -> Result<Self> {
         let local = crate::overlay::overlay_pubkey_bytes()?;
-        let claim_expires = crate::identity::now_secs().saturating_add(600);
-        let binding = TemporaryBinding::new(local, &spec, Lifetime::UntilEnded, claim_expires)?;
+        let claim_expires = claim_window_end(crate::identity::now_secs(), lifetime);
+        let binding = TemporaryBinding::new(local, &spec, lifetime, claim_expires)?;
         let mut session = Self::new(binding, TemporaryRole::Host);
         session.local = Some(local);
         session.host_spec = Some(spec);
+        session.lifetime = lifetime;
         session.claim_expires = claim_expires;
-        session.engine = Some(Arc::new(AgreementEngine::new(local, crate::devices_load().into_iter().map(|(name, _)| name))));
+        let engine = AgreementEngine::new(local, crate::devices_load().into_iter().map(|(name, _)| name));
+        // Root at a terminal, told "as root" in the review: the terminal is root's.
+        if crate::access_ui::this_host_serves_root_terminal() {
+            engine.allow_root_terminal();
+        }
+        session.engine = Some(Arc::new(engine));
         session.shell = shell_runtime();
         Ok(session)
     }
@@ -64,7 +72,7 @@ impl Session {
     pub(crate) fn recipient(binding: TemporaryBinding) -> Self { Self::new(binding, TemporaryRole::Recipient) }
 
     fn new(binding: TemporaryBinding, role: TemporaryRole) -> Self {
-        Self { binding, role, host_spec: None, claim_expires: 0, local: None, peer: None,
+        Self { binding, role, host_spec: None, lifetime: Lifetime::UntilEnded, claim_expires: 0, local: None, peer: None,
             engine: None, review: None, snapshot: None, sent_proof: false, mux: None,
             pending: Vec::new(), active: false, established: false, ended: false, proof_deadline: None, end_exchange: crate::access_end::Exchange::default(),
             tasks: Vec::new(), endpoints: Vec::new(), pending_opens: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())), controls: None,
@@ -78,6 +86,19 @@ impl Session {
     }
 
     pub(crate) fn is_active(&self) -> bool { self.established && !self.ended }
+
+    /// The code screen's line for a host: how long the code can be claimed
+    /// and when access ends at the latest, as local clock times.
+    pub(crate) fn code_window_line(&self) -> String {
+        use chrono::TimeZone;
+        let clock = |at: u64| chrono::Local.timestamp_opt(at as i64, 0).single()
+            .map(|t| t.format("%H:%M").to_string()).unwrap_or_default();
+        let claim = format!("works once \u{b7} claim by {}", clock(self.claim_expires));
+        match self.lifetime {
+            Lifetime::ExpiresAt(at) => format!("{claim} \u{b7} access ends by {} at the latest", clock(at)),
+            Lifetime::UntilEnded => format!("{claim} \u{b7} access ends when this window closes"),
+        }
+    }
 
     pub(crate) fn poll_interval(&self) -> std::time::Duration {
         if self.terminal.is_some() { crate::terminal_access::POLL_ACTIVE }
@@ -139,7 +160,7 @@ impl Session {
             let spec = self.host_spec.take().ok_or_else(|| anyhow!("temporary scope unavailable"))?;
             let label = conn.link(pid).map(|link| link.name.as_str()).unwrap_or("device");
             let snapshot = engine.offer_bound(self.peer.unwrap(), &self.binding, label, spec,
-                Lifetime::UntilEnded, self.claim_expires, crate::identity::now_secs())?;
+                self.lifetime, self.claim_expires, crate::identity::now_secs())?;
             send_review(engine, &snapshot, &mux).await?;
             self.snapshot = Some(snapshot);
         }
@@ -398,7 +419,7 @@ impl Session {
                             let result = if folder {
                                 engine.serve_folder(&id, revision, peer, &resource, sid, mux.clone(), crate::host_impl::cli_host()).await
                             } else {
-                                engine.serve_forward(&id, revision, peer, &resource, sid, mux.clone(), crate::identity::now_secs()).await
+                                engine.serve_forward(&id, revision, peer, &resource, sid, mux.clone(), crate::host_impl::cli_host()).await
                             };
                             if let Err(error) = result {
                                 let _ = mux.transport().send_control(&json!({"type":"l2-close","sid":sid,"err":error.to_string()})).await;
@@ -597,6 +618,15 @@ impl Drop for Session {
     }
 }
 
+/// A code is claimable for 10 minutes, never past the access it introduces.
+pub(crate) fn claim_window_end(now: u64, lifetime: Lifetime) -> u64 {
+    let window = now.saturating_add(crate::access_ui::claim_window_secs());
+    match lifetime {
+        Lifetime::ExpiresAt(at) => window.min(at),
+        Lifetime::UntilEnded => window,
+    }
+}
+
 fn supported_control(kind: &str) -> bool {
     kind.starts_with("access-")
         || matches!(kind, "l2-open-ack" | "l2-close" | "mount-open-ack" | "mount-cap-ack"
@@ -759,7 +789,7 @@ async fn reconcile_services(endpoints: &mut Vec<Endpoint>, snapshot: &AgreementS
                                 return;
                             }
                             match tokio::time::timeout(std::time::Duration::from_secs(10), ack).await {
-                                Ok(Ok(OpenOutcome::Opened(_))) => serve_stream(mux, sid, socket, pipe, true, None, None).await,
+                                Ok(Ok(OpenOutcome::Opened(_))) => serve_stream(mux, sid, socket, pipe, true, None, None, None).await,
                                 outcome => {
                                     let reason = match outcome {
                                         Ok(Ok(OpenOutcome::Refused(reason))) => reason,
@@ -817,6 +847,13 @@ fn bound_snapshot(snapshot: &Value) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_code_is_never_claimable_past_the_access_it_introduces() {
+        use filament_peerloop::access::Lifetime;
+        assert_eq!(super::claim_window_end(1_000, Lifetime::UntilEnded), 1_600);
+        assert_eq!(super::claim_window_end(1_000, Lifetime::ExpiresAt(1_120)), 1_120);
+        assert_eq!(super::claim_window_end(1_000, Lifetime::ExpiresAt(5_000)), 1_600);
+    }
     use super::*;
 
     #[test]

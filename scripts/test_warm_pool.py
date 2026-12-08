@@ -10,6 +10,8 @@ shell script, nothing is compiled): a prewarm builds and runs nothing, a job
 preempts a prewarm mid-build at once, and a prewarm never waits for a job.
 """
 import argparse
+import contextlib
+import io
 import fcntl
 import json
 import os
@@ -32,7 +34,7 @@ OLD = "b" * 40
 def args(state_dir, **kw):
     a = argparse.Namespace(state_dir=state_dir, size=3, max_leases=5, max_leases_per_day=20, max_inflight=2,
                            lease_minutes=330, replace_margin_min=35, drain_margin_min=8, stagger_min=40,
-                           breaker=4, poll_s=1.5, job_timeout_s=60, lease_ref="ci/x", host_name="dovm",
+                           breaker=4, poll_s=1.5, job_timeout_s=60, lease_ref="ci/x", host_name="dvps",
                            exclude="^$", json=False, prewarm=1)
     for k, v in kw.items():
         setattr(a, k, v)
@@ -40,7 +42,7 @@ def args(state_dir, **kw):
 
 
 def lease(n, state="ready", **kw):
-    l = {"state": state, "label": f"ci-worker-dovm-{90000 + n}", "worker": f"ci-worker-{n}",
+    l = {"state": state, "label": f"ci-worker-dvps-{90000 + n}", "worker": f"ci-worker-{n}",
          "expires": time.time() + 3 * 3600, "last_used": n, "warm_head": OLD, "last_head": OLD}
     l.update(kw)
     return l
@@ -377,6 +379,87 @@ class RunnerPrewarmTests(unittest.TestCase):
             self.assertLess(time.time() - t0, 10)
         self.assertEqual(pool.parse_result(r.stdout)["verdict"], "busy", r.stdout)
         self.assertEqual(self.cargo_calls(), [])
+
+
+class PoolModeTests(unittest.TestCase):
+    """`hold` stops leasing and keeps the leases that are up serving; `drain`
+    releases idle ones; `undrain` resumes leasing from either."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.p = pool.Pool(args(self.tmp))
+        self.released = []
+        self.p.release = lambda name, why: self.released.append((name, why))
+        self.provisioned = []
+        self.p.provision = lambda label: self.provisioned.append(label)
+        orig_thread = pool.threading.Thread
+
+        class SyncThread(orig_thread):
+            def start(inner):
+                inner.run()
+        pool.threading.Thread = SyncThread
+        self.addCleanup(setattr, pool.threading, "Thread", orig_thread)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        L = self.p.s["leases"]
+        L["r1"] = lease(1)
+        L["r2"] = lease(2, state="busy", job="j")
+
+    def test_hold_keeps_idle_leases_serving_and_requests_none(self):
+        self.p.apply_mode("hold")
+        for _ in range(3):
+            self.p.lease_tick()
+        self.assertEqual(self.released, [])
+        self.assertEqual(self.provisioned, [])
+        self.assertEqual(self.p.s["requests"], [])
+        self.assertEqual(self.p.s["leases"]["r1"]["state"], "ready")
+
+    def test_hold_still_retires_a_lease_at_its_deadline(self):
+        self.p.s["leases"]["r1"]["expires"] = time.time() + 60
+        self.p.apply_mode("hold")
+        self.p.lease_tick()
+        self.assertEqual(self.released, [("r1", "retired")])
+        self.assertEqual(self.provisioned, [])
+
+    def test_drain_releases_idle_leases_at_once(self):
+        self.p.apply_mode("drain")
+        self.p.lease_tick()
+        self.assertEqual(self.released, [("r1", "drained")])
+
+    def test_undrain_after_hold_leases_again(self):
+        self.p.apply_mode("hold")
+        self.p.lease_tick()
+        self.assertEqual(self.provisioned, [])
+        self.p.apply_mode("normal")
+        self.p.lease_tick()
+        self.assertEqual(len(self.provisioned), 1)
+        self.assertEqual(self.p.s["mode"], "normal")
+
+    def test_new_lease_is_named_after_the_configured_host(self):
+        self.p.lease_tick()
+        self.assertEqual(len(self.provisioned), 1)
+        self.assertRegex(self.provisioned[0], r"^ci-worker-dvps-9\d{4}$")
+        self.assertTrue(pool.is_lease_label("dvps", self.provisioned[0]))
+        self.assertFalse(pool.is_lease_label("other", self.provisioned[0]))
+        self.assertFalse(pool.is_lease_label("dvps", "ci-worker-dvps-x1"))
+
+
+class PoolHostRequiredTests(unittest.TestCase):
+    def test_run_without_a_host_name_exits_with_a_clear_error(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        started = []
+        orig_pool, orig_argv = pool.Pool, sys.argv
+        pool.Pool = lambda a: started.append(a) or (_ for _ in ()).throw(AssertionError("pool started"))
+        self.addCleanup(setattr, pool, "Pool", orig_pool)
+        self.addCleanup(setattr, sys, "argv", orig_argv)
+        os.environ.pop("WARM_POOL_HOST_NAME", None)
+        sys.argv = ["pool.py", "run", "--state-dir", tmp]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            pool.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("WARM_POOL_HOST_NAME", err.getvalue())
+        self.assertEqual(started, [])
 
 
 if __name__ == "__main__":

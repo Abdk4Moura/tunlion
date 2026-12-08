@@ -38,9 +38,32 @@ impl RecvLoop<'_> {
             let ceremony_peer = recv_code_path
                 && *recv_pake_done
                 && conn.holds_code_authority(&pid).await;
+            // The sender's device key, proven on this link by a proof bound
+            // to it (the challenge at the code ceremony's confirm): what the
+            // remember introduces. Without one nothing is remembered.
+            // The certificate is the one that proof recorded (its key is
+            // the link-bound one), so the remembered record is keyed by
+            // what the ceremony proved and nothing later.
+            let current = conn.proof_fps(&pid).await;
+            let proven = ports.identity.load_provisional_identity(&format!("peer-{pid}"));
+            let link_cert = conn.link(&pid).and_then(|l| {
+                crate::recv::remember::link_bound_cert(
+                    l,
+                    current.as_ref(),
+                    proven,
+                    crate::access_store::now_utc_secs(),
+                )
+            });
             let kept = match (&remember, ceremony_peer) {
-                (Some(name), true) => match ports.store.devices_store_remembered(name, &sec) {
-                    Ok(stored) => {
+                (Some(name), true) => match crate::recv::remember::remember_received(
+                    ports.store.as_ref(),
+                    &conn.host.config_dir(),
+                    name,
+                    &sec,
+                    link_cert.as_ref(),
+                    crate::access_store::now_utc_secs(),
+                ) {
+                    Ok((stored, done)) => {
                         ports
                             .env
                             .remember_stored
@@ -48,6 +71,9 @@ impl RecvLoop<'_> {
                         log.say(&format!(
                             "remembered this device as '{stored}', future sends auto-accept after proof"
                         ));
+                        if matches!(done, crate::access_gate::Introduced::Kept(_)) {
+                            log.say("  it was already paired with this device; that pairing and what it allows are kept as they are");
+                        }
                         true
                     }
                     Err(e) => {
@@ -146,16 +172,25 @@ impl RecvLoop<'_> {
             None
         } else {
             devices.iter().find(|(_, s)| {
-                proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp)
-                    == mac
+                mac_eq(
+                    &proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp),
+                    mac,
+                )
             })
         };
+        // Answer the prover with our own proof unless this link already has:
+        // one answer per transport epoch, whatever the binding state. A binding
+        // that arrived between channel-ready and this proof therefore cannot
+        // strand a sender, and two honest peers cannot ping-pong.
+        let epoch = conn.transport_epoch(&pid);
+        let should_answer = should_answer_pair_proof(
+            conn.link(&pid)
+                .is_some_and(|l| epoch.is_some() && l.pair_proof_answered_epoch == epoch),
+        );
         let ok = if let Some((n, secret)) = hit {
+            let view = conn.store_view();
             if let Some(l) = conn.link_mut(&pid) {
-                l.trusted = true;
-                l.verified_name = Some(n.clone());
-                l.expected_secret = Some((n.clone(), secret.clone()));
-                crate::identity::resolve_peer_identity(l);
+                crate::identity::admit_pair_proof(l, n, secret, view.as_deref());
             }
             // An overlay entry made before this proof is named by its key; it
             // takes the proved name now.
@@ -195,7 +230,7 @@ impl RecvLoop<'_> {
             // idempotent — if DirectReady already challenged this pid the call is a
             // no-op and does not clobber the in-flight nonce. The transport exists by
             // construction (this handler was reached by a control message on it).
-            if host.cap_authoritative() {
+            {
                 let needs_proven = conn
                     .link(&pid)
                     .map(|l| {
@@ -225,6 +260,27 @@ impl RecvLoop<'_> {
                             hold_pending.lock().unwrap().remove(&hold_pid);
                         });
                     }
+                }
+            }
+            // Answer the prover on this link. A sender that waits for OUR
+            // proof before it offers has only our proof to go on, and a
+            // receiver that never bound this link at ChannelReady sent none.
+            // Only in that case: two peers that both proved proactively must
+            // not answer each other forever.
+            if should_answer {
+                if let Some(l) = conn.link_mut(&pid) {
+                    l.pair_proof_answered_epoch = epoch;
+                }
+                if let Some(t) = conn.transport_of(&pid) {
+                    let mac = proof_for(
+                        secret.as_str(),
+                        &conn.my_uid,
+                        &conn.my_uid,
+                        &peer_uid,
+                        &my_fp,
+                        &their_fp,
+                    );
+                    let _ = t.send_control(&json!({ "type": "pair-proof", "mac": mac })).await;
                 }
             }
             log.say(&format!("identity verified: '{n}' (auto-accepting)"));
@@ -371,5 +427,30 @@ impl RecvLoop<'_> {
                 }
             }
         }
+    }
+}
+
+/// A verified prover is answered at most once per link, which is one transport
+/// epoch. The decision deliberately does not consult when the link was bound.
+fn should_answer_pair_proof(already_answered: bool) -> bool {
+    !already_answered
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::should_answer_pair_proof;
+
+    #[test]
+    fn a_binding_that_arrives_after_readiness_still_gets_an_answer() {
+        // The interleaving that used to strand a legitimate send: the link was
+        // unbound at channel-ready (so it sent no proactive proof) and bound
+        // just before the peer's proof arrived. The answer rule ignores the
+        // binding entirely, so the answer still goes out.
+        assert!(should_answer_pair_proof(false));
+    }
+
+    #[test]
+    fn a_link_answers_at_most_once() {
+        assert!(!should_answer_pair_proof(true));
     }
 }

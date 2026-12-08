@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 36);
+    assert_eq!(objs.len(), 41);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -70,7 +70,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     local_pop.last_heard = now + 100;
     local_pop.explicit_only = Some(false);
 
-    // Base 36-vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
+    // Base vector bridge: POP is enrolled forever, batch freezes X1, phrase freezes MAC.
     let base_bridge = bridge_store(
         &base_store,
         Some(&pop),
@@ -99,7 +99,7 @@ fn vector_store_bridges_into_access_engine_decisions() {
     assert_eq!(
         eng_base.decide(&pop_id, &mac_id, &Ask::Use(Verb::Folders)),
         (false, Reason::Freeze),
-        "rank-2 phrase freeze on MAC cannot be undone by unfreeze"
+        "the phrase's (rank-3) freeze on MAC cannot be undone by unfreeze"
     );
     assert_eq!(
         eng_base.decide(&pop_id, &eve_id, &Ask::Use(Verb::Folders)),
@@ -122,18 +122,18 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     let (mut store, now) = load_vector_store();
     let mac = seed_key(10).1;
     let pop = seed_key(11).1;
-    let dovm = seed_key(12).1;
+    let dvps = seed_key(12).1;
     let x1 = seed_key(13).1;
     let ci1 = seed_key(14).1;
     let ana = seed_key(20).1;
     let eve = seed_key(99).1;
 
-    // Enrol DOVM (and tag it "laptops") and pair EVE so batch, grant-folders-all, never,
-    // redeem (recorded by DOVM), pair-introduced (introduced_by DOVM), and outsider/fail-closed
+    // Enrol DVPS (and tag it "laptops") and pair EVE so batch, grant-folders-all, never,
+    // redeem (recorded by DVPS), pair-introduced (introduced_by DVPS), and outsider/fail-closed
     // paths all exercise real bridged objects from proofs/object_vectors.json.
     for raw in [
-        sign_as(Object::Enrol { device: dovm, until: None }, 1),
-        sign_as(Object::Tag { device: dovm, group: "laptops".into() }, 1),
+        sign_as(Object::Enrol { device: dvps, until: None }, 1),
+        sign_as(Object::Tag { device: dvps, group: "laptops".into() }, 1),
         sign_as(
             Object::Pair { subject: eve, until: Some(now + 10_000), introduced_by: None },
             11,
@@ -158,7 +158,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
     );
     let pop_id = device_id(&pop);
     let mac_id = device_id(&mac);
-    let dovm_id = device_id(&dovm);
+    let dvps_id = device_id(&dvps);
     let ci1_id = device_id(&ci1);
     let x1_id = device_id(&x1);
     let ana_id = device_id(&ana);
@@ -166,25 +166,25 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
 
     let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, (now + 100) as i64);
 
-    // Owner-enrolled DOVM gets Folders (grant-folders-all) and Files (from Batch second item).
+    // Owner-enrolled DVPS gets Folders (grant-folders-all) and Files (from Batch second item).
     assert_eq!(
-        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Folders)),
+        eng.decide(&pop_id, &dvps_id, &Ask::Use(Verb::Folders)),
         (true, Reason::Grant),
     );
     assert_eq!(
-        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Files)),
+        eng.decide(&pop_id, &dvps_id, &Ask::Use(Verb::Files)),
         (true, Reason::Grant),
     );
-    // Owner Never(POP, Shell) refuses DOVM even if grant-shell-group exists.
+    // Owner Never(POP, Shell) refuses DVPS even if grant-shell-group exists.
     assert_eq!(
-        eng.decide(&pop_id, &dovm_id, &Ask::Use(Verb::Shell)),
+        eng.decide(&pop_id, &dvps_id, &Ask::Use(Verb::Shell)),
         (false, Reason::Never),
     );
     // Un-granted route fails closed (and grant-route-v4 + revoke keeps MAC refused).
     assert_eq!(
         eng.decide(
             &pop_id,
-            &dovm_id,
+            &dvps_id,
             &Ask::Route(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)))
         ),
         (false, Reason::NoGrant),
@@ -225,7 +225,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         (false, Reason::FailClosed),
     );
 
-    // Key-joined CI1 (groups: ["ci", "runners"]) via authkey + redeem (recorded by DOVM):
+    // Key-joined CI1 (groups: ["ci", "runners"]) via authkey + redeem (recorded by DVPS):
     // Grantee::All (`grant-folders-all`) applies only to owner-enrolled devices (`everyone`),
     // so before a group grant CI1 gets NoGrant (not NoChain/FailClosed), proving it is in-mesh.
     assert_eq!(
@@ -238,6 +238,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
         .insert(
             &sign_as(
                 Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Use(ObjVerb::Folders),
                     target: Target::Device(pop),
@@ -294,7 +295,7 @@ fn vector_store_with_cast_enrolments_exercises_all_bridged_rules() {
 // ---- proofs/access_vectors.json replay through Store + bridge_store ----
 
 const MODEL_DEVICES: [&str; 10] =
-    ["mac", "pop", "dovm", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
+    ["mac", "pop", "dvps", "phone", "x1", "ci1", "ana", "bob", "eve", "solo"];
 
 struct ReplayVerifier;
 
@@ -364,7 +365,7 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
         let kp = model_keypair("cred", name);
         let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         (PublicKey::ed25519(pk), kp)
-    } else if matches!(name, "okmac" | "okphone" | "okT" | "okZ") {
+    } else if matches!(name, "okmac" | "okphone" | "okT" | "okZ" | "okY") {
         let kp = model_keypair("cred", name);
         let pk: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
         (PublicKey::ed25519(pk), kp)
@@ -378,27 +379,35 @@ fn model_signer(name: &str) -> (PublicKey, Ed25519KeyPair) {
     }
 }
 
-fn model_credential(name: &str, rank: u8) -> Credential {
+/// The model's HELD_ON: the device the cast's declaration of a key names.
+fn cast_holder(name: &str) -> Option<&'static str> {
+    match name {
+        "pkmac" | "okmac" => Some("mac"),
+        "pkphone" | "okphone" => Some("phone"),
+        "okT" => Some("eve"),
+        _ => None,
+    }
+}
+
+/// One declaration of the model's credential `name`: the kind its declared
+/// rank names (3 the phrase, 2 a passkey, 1 an owner-device key) and the
+/// device it says holds the key (a 5-tuple names it; a 4-tuple takes the
+/// cast's). An owner-device key always names one on the wire: where the model
+/// names none, it is held on a device of its own name, which no query asks
+/// about and nothing cuts.
+fn model_credential(name: &str, rank: u8, holder: Option<&str>) -> Option<Credential> {
     let (key, _) = model_signer(name);
-    let kind = if name == "phrase" {
-        CredKind::Phrase
-    } else if rank == 2 {
-        CredKind::Passkey
-    } else {
-        CredKind::Device
+    let kind = match rank {
+        3 => CredKind::Phrase,
+        2 => CredKind::Passkey,
+        _ => CredKind::Device,
     };
-    let held_on = if kind == CredKind::Device {
-        let dev_name = match name {
-            "okmac" => "mac",
-            "okphone" => "phone",
-            "okT" => "eve",
-            other => other,
-        };
-        Some(model_device_key(dev_name))
-    } else {
-        None
+    let held_on = match kind {
+        CredKind::Phrase => None,
+        CredKind::Passkey => holder.map(model_device_key),
+        CredKind::Device => Some(model_device_key(holder.unwrap_or(name))),
     };
-    Credential { kind, key, label: name.to_string(), held_on }
+    Some(Credential { kind, key, label: name.to_string(), held_on })
 }
 
 fn py_json_str(v: &Json) -> String {
@@ -440,13 +449,26 @@ fn parse_prefix(cidr: &str) -> Prefix {
     Prefix::new(p.addr, p.len).expect("clean host bits in model prefix")
 }
 
+thread_local! {
+    /// The row's own mesh: the model's "M" is the mesh the row's genesis
+    /// roots, whose id is the owner fingerprint (what `bridge_store` calls
+    /// `own_mesh`). Any other mesh name is a linked mesh.
+    static OWN_MESH: std::cell::Cell<Option<Hash>> = const { std::cell::Cell::new(None) };
+}
+
 fn parse_grantee(v: &Json) -> Grantee {
     let a = v.as_array().unwrap();
     match a[0].as_str().unwrap() {
         "dev" => Grantee::Device(model_device_key(a[1].as_str().unwrap())),
         "group" => Grantee::Group(a[1].as_str().unwrap().to_string()),
         "all" => Grantee::All,
-        "mesh" => Grantee::Mesh(model_hash(a[1].as_str().unwrap())),
+        "mesh" => {
+            let name = a[1].as_str().unwrap();
+            match OWN_MESH.with(|m| m.get()) {
+                Some(own) if name == "M" => Grantee::Mesh(own),
+                _ => Grantee::Mesh(model_hash(name)),
+            }
+        }
         other => panic!("unexpected grantee {other}"),
     }
 }
@@ -473,7 +495,12 @@ fn parse_grant(a: &[Json]) -> Grant {
         _ if v.starts_with("route:") => GrantVerb::Route(parse_prefix(&v["route:".len()..])),
         _ => GrantVerb::Use(parse_obj_verb(v)),
     };
+    // ("grant", frm, verb, tgt, until, intro, s): made under the pair
+    // `intro`, named by its hash. A pair the wire cannot carry (signed by a
+    // device other than its target) names a hash no store holds.
+    let intro = (a.len() == 7).then(|| build_model_signed(&a[5]).map_or([0xEE; 32], |p| p.hash()));
     Grant {
+        intro,
         from: parse_grantee(&a[1]),
         verb,
         target: parse_target(&a[3]),
@@ -485,7 +512,7 @@ fn model_service_port(dev: &str, svc: &str) -> u16 {
     match (dev, svc) {
         ("pop", "jellyfin") => 8096,
         ("pop", "ssh") => 22,
-        ("dovm", "web") => 8080,
+        ("dvps", "web") => 8080,
         ("mac", "dev") => 3000,
         other => panic!("unexpected model service {other:?}"),
     }
@@ -513,17 +540,22 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
     let obj = match k {
         "genesis" => {
             let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::Genesis { cred: model_credential(name, rank) }
+            Object::Genesis { cred: model_credential(name, a[2].as_u64().unwrap() as u8, cast_holder(name))? }
         }
         "cred_add" => {
             let name = a[1].as_str().unwrap();
-            let rank = a[2].as_u64().unwrap() as u8;
-            Object::CredAdd { cred: model_credential(name, rank) }
+            let holder = if a.len() == 5 { a[3].as_str() } else { cast_holder(name) };
+            Object::CredAdd { cred: model_credential(name, a[2].as_u64().unwrap() as u8, holder)? }
         }
         "cred_rm" => {
             let (target_pk, _) = model_signer(a[1].as_str().unwrap());
-            Object::CredRm { key: target_pk }
+            // ("cred_rm", c, keep, s) names the keys the removal keeps
+            let keep = if a.len() == 4 {
+                a[2].as_array().unwrap().iter().map(|k| model_signer(k.as_str().unwrap()).0).collect()
+            } else {
+                Vec::new()
+            };
+            Object::CredRm { key: target_pk, keep }
         }
         "mesh" => Object::Mesh { window: 24, until: Some(a[1].as_u64().unwrap()) },
         "enrol" => Object::Enrol {
@@ -584,7 +616,7 @@ fn build_model_signed(v: &Json) -> Option<Signed> {
             device: model_device_key(a[1].as_str().unwrap()),
             subject: model_device_key(a[2].as_str().unwrap()),
             verb: parse_obj_verb(a[3].as_str().unwrap()),
-            until: a[4].as_u64().unwrap(),
+            until: a[4].as_u64(),
         },
         "authkey" => {
             let kid = model_key_id(a[1].as_str().unwrap());
@@ -672,7 +704,7 @@ fn model_world_inputs() -> (BTreeMap<String, Ports>, BTreeMap<String, Interfaces
         },
     );
     interfaces.insert(
-        device_id(&model_device_key("dovm")),
+        device_id(&model_device_key("dvps")),
         Interfaces {
             addrs: ips(&["100.64.0.3", "fd7a:115c:a1e0::3", "127.0.0.1", "::1"]),
             subnets: vec![],
@@ -680,7 +712,7 @@ fn model_world_inputs() -> (BTreeMap<String, Ports>, BTreeMap<String, Interfaces
     );
     let listening = [
         (device_id(&model_device_key("pop")), ports(&[8096, 22, 9000])),
-        (device_id(&model_device_key("dovm")), ports(&[8080, 5432])),
+        (device_id(&model_device_key("dvps")), ports(&[8080, 5432])),
         (device_id(&model_device_key("mac")), ports(&[3000, 22])),
     ]
     .into_iter()
@@ -695,8 +727,8 @@ fn json_to_local_state(root: Hash, v: &Json) -> LocalState {
     ls.set_root_hash(root);
     ls.last_heard = obj.get("last_heard").and_then(Json::as_u64).unwrap_or(0);
     ls.explicit_only = obj.get("explicit_only").and_then(Json::as_bool);
-    ls.admin_shell_open = obj.get("admin_shell_open").and_then(Json::as_bool).unwrap_or(false);
     ls.local_only = obj.get("local_only").and_then(Json::as_bool).unwrap_or(false);
+    ls.departed_at = obj.get("left").and_then(Json::as_u64);
     if let Some(arr) = obj.get("never").and_then(Json::as_array) {
         for x in arr {
             ls.never.insert(x.as_str().unwrap().to_string());
@@ -736,6 +768,7 @@ fn access_vectors_replay_through_bridge_store() {
             .expect("row has genesis");
         let (gen_pk, _) = model_signer(genesis[1].as_str().unwrap());
         let root = owner_fingerprint(&gen_pk);
+        OWN_MESH.with(|m| m.set(Some(root)));
 
         let raws: Vec<Vec<u8>> = objs
             .iter()
@@ -772,8 +805,8 @@ fn access_vectors_replay_through_bridge_store() {
                     last_heard: ls.last_heard as i64,
                     never: ls.never_verbs(),
                     explicit_only: ls.explicit_only,
-                    admin_shell_open: ls.admin_shell_open,
                     local_only: ls.local_only,
+                    left: ls.departed_at.map(|t| t as i64),
                 }
             });
         }
@@ -783,6 +816,10 @@ fn access_vectors_replay_through_bridge_store() {
             "connect" => match &q[3] {
                 Json::String(s) => Ask::Connect(Service::Named(s.clone())),
                 Json::Number(n) => Ask::Connect(Service::Port(n.as_u64().unwrap() as u16)),
+                // ["lo", port]: a port on the target's loopback.
+                Json::Array(a) if a.first().and_then(Json::as_str) == Some("lo") => {
+                    Ask::Connect(Service::Loopback(a[1].as_u64().unwrap() as u16))
+                }
                 other => panic!("unexpected connect arg {other}"),
             },
             "route" => Ask::Route(q[3].as_str().unwrap().parse().unwrap()),
@@ -819,12 +856,60 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 217, "expected all 217 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 26, "expected 26 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 577, "expected all 577 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 38, "expected 38 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 40, "expected 40 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 41, "expected 41 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );
+}
+
+const HISTORY_VECTORS: &str = include_str!("../../../proofs/history_vectors.json");
+
+/// Replays every history view the model decided (`proofs/history_vectors.json`):
+/// which entries count, and the alert, for each store a thief can leave
+/// against each held head.
+#[test]
+fn history_views_match_the_model() {
+    use filament_peerloop::access_store::history_view;
+    use tunlion_objects::chain::{Head, Link};
+    let d: Json = serde_json::from_str(HISTORY_VECTORS).unwrap();
+    let zero = d["zero"].as_str().unwrap().to_string();
+    let h32 = |s: &str| -> Hash {
+        if s == zero {
+            [0; 32]
+        } else {
+            Sha256::digest(s.as_bytes()).as_slice().try_into().unwrap()
+        }
+    };
+    let cases = d["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 880);
+    for (n, c) in cases.iter().enumerate() {
+        let mut links: Vec<Link> = c["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| Link {
+                seq: e[0].as_u64().unwrap(),
+                prev: h32(e[1].as_str().unwrap()),
+                hash: h32(e[2].as_str().unwrap()),
+            })
+            .collect();
+        links.sort_by_key(|l| (l.seq, l.hash));
+        let held = c["held"].as_array().map(|h| Head { len: h[0].as_u64().unwrap(), hash: h32(h[1].as_str().unwrap()) });
+        let v = history_view(&links, held);
+        assert_eq!(v.counted.len() as u64, c["counted"].as_u64().unwrap(), "case {n}: {c}");
+        let want_entries: Vec<(u64, Hash)> = c["counted_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e[0].as_u64().unwrap(), h32(e[1].as_str().unwrap())))
+            .collect();
+        let got_entries: Vec<(u64, Hash)> = v.counted.iter().map(|&i| (links[i].seq, links[i].hash)).collect();
+        assert_eq!(got_entries, want_entries, "case {n}: the counted entries are the model's, not only as many");
+        let want = c["alert"].as_array().map(|a| (a[0].as_str().unwrap().to_string(), a[1].as_u64().unwrap()));
+        assert_eq!(v.alert.map(|(k, s)| (k.to_string(), s)), want, "case {n}: {c}");
+    }
 }

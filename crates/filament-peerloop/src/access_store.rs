@@ -32,14 +32,14 @@ use secret_write::SecretFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::{
-    Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
+    Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
     Interfaces, Local, Object as AccessObject, Ports, Prefix as AccessPrefix, Signer as AccessSigner,
-    Target as AccessTarget, Verb as AccessVerb, World, FOREVER,
+    Revoked, Target as AccessTarget, Verb as AccessVerb, World, FOREVER,
 };
 use tunlion_objects::chain::{self, ChainCheck, Head, ZERO as CHAIN_ZERO};
 use tunlion_objects::gossip;
 use tunlion_objects::{
-    redeem_bytes, Alg, BatchItem, CredKind, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
+    redeem_bytes, Alg, BatchItem, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
     KeyId, Kind, Object, Prefix, PublicKey, Ref, Refusal, Signed, SignedBy, Store, Target, Time,
     Verb, Verifier, MAX_OBJECT,
 };
@@ -142,8 +142,6 @@ pub struct LocalState {
     pub last_heard: u64,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
-    /// Admin rights opened this owner device to shell.
-    pub admin_shell_open: bool,
     /// "Only accept decisions made on this device".
     pub local_only: bool,
     /// Verbs switched off locally (`"files"`, `"folders"`, `"shell"`).
@@ -158,6 +156,16 @@ pub struct LocalState {
     /// Setup completed all initial steps (genesis, mesh, enrolment, posture).
     #[serde(default)]
     pub setup_complete: bool,
+    /// The pair this device's latest pairing by code wrote, per subject
+    /// device ID (pair hash ID). An approval is made under it, never under an
+    /// older pairing that pairing superseded.
+    #[serde(default)]
+    pub current_pairs: BTreeMap<String, String>,
+    /// When this device left its mesh: `tunlion down` on a device that joined
+    /// with an ephemeral auth key. Its own decisions treat its key membership
+    /// as ended from then on, whatever its store still holds.
+    #[serde(default)]
+    pub departed_at: Option<u64>,
 }
 
 impl LocalState {
@@ -289,18 +297,14 @@ pub fn bridge_store(
     now: u64,
 ) -> BridgeOutput {
     let mut creds = BTreeSet::new();
-    let mut held_on: BTreeMap<String, String> = BTreeMap::new();
-    let mut owner_devices: BTreeSet<String> = BTreeSet::new();
     let mut device_groups: BTreeSet<String> = BTreeSet::new();
 
+    // Which device holds a key, and which devices are owner devices, is the
+    // engine's to decide from each declaration (KEYDECL), never from the
+    // store's order.
     for (_, s) in store.iter() {
         if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
             creds.insert(cred.key.clone());
-            if let Some(dk) = cred.held_on {
-                let dev = device_id(&dk);
-                held_on.insert(cred_id(&cred.key), dev.clone());
-                owner_devices.insert(dev);
-            }
         }
     }
 
@@ -328,16 +332,14 @@ pub fn bridge_store(
                 last_heard: local_state.last_heard.min(i64::MAX as u64) as i64,
                 never: local_state.never_verbs(),
                 explicit_only: local_state.explicit_only,
-                admin_shell_open: local_state.admin_shell_open,
                 local_only: local_state.local_only,
+                left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
             },
         );
     }
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
-        owner_devices,
-        held_on,
         device_groups,
         listening,
         interfaces,
@@ -409,7 +411,14 @@ fn convert_target(t: &Target) -> AccessTarget {
     }
 }
 
-fn convert_grant(g: &Grant, signer: AccessSigner) -> Option<AccessGrant> {
+/// A wire grant as the engine's. A grant naming a pair this store does not
+/// hold as a pair converts to nothing (fail closed): it never reads as a
+/// grant made under no introduction.
+fn convert_grant(store: &Store, g: &Grant, signer: AccessSigner, creds: &BTreeSet<PublicKey>) -> Option<AccessGrant> {
+    let intro = match &g.intro {
+        None => None,
+        Some(h) => Some(resolve_pair(store, h, creds)?),
+    };
     let verb = match g.verb {
         GrantVerb::Use(v) => AccessGrantVerb::Use(convert_verb(v)),
         GrantVerb::Connect => AccessGrantVerb::Connect,
@@ -420,23 +429,69 @@ fn convert_grant(g: &Grant, signer: AccessSigner) -> Option<AccessGrant> {
         verb,
         target: convert_target(&g.target),
         until: to_time(g.until),
+        intro,
         signer,
     })
 }
 
-fn resolve_freeze(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<tunlion_access::Freeze> {
+fn pair_of(signer_pk: &PublicKey, subject: &DeviceKey, until: Option<Time>, introduced_by: &Option<DeviceKey>, signer: AccessSigner) -> Option<tunlion_access::Pair> {
+    let target = signer_pk.device_key()?;
+    Some(tunlion_access::Pair {
+        target: device_id(&target),
+        subject: device_id(subject),
+        until: to_time(until),
+        introduced_by: introduced_by.as_ref().map(device_id),
+        signer,
+    })
+}
+
+fn resolve_pair(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<tunlion_access::Pair> {
     let s = store.get(h)?;
-    let Object::Freeze { device } = &s.object else { return None };
-    let signer = signer_for(&s.signer, Kind::Freeze, creds)?;
+    let Object::Pair { subject, until, introduced_by } = &s.object else { return None };
+    let signer = signer_for(&s.signer, Kind::Pair, creds)?;
+    pair_of(&s.signer, subject, *until, introduced_by, signer)
+}
+
+/// The freeze an unfreeze names: a held freeze, or a freeze item of a held
+/// batch (by its item name), as signed by its signer.
+fn resolve_freeze(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<tunlion_access::Freeze> {
+    let (object, signer_pk) = store.named(h)?;
+    let Object::Freeze { device } = object else { return None };
+    let signer = signer_for(signer_pk, Kind::Freeze, creds)?;
     Some(tunlion_access::Freeze { device: device_id(device), signer })
 }
 
+/// The grant a revoke names: a held grant or answer, or a grant item of a
+/// held batch (by its item name), as signed by its signer.
 fn resolve_grant(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<AccessGrant> {
-    let s = store.get(h)?;
-    let signer = signer_for(&s.signer, s.object.kind(), creds)?;
-    match &s.object {
-        Object::Grant(g) => convert_grant(g, signer),
-        Object::Answer { scope: Some(g), .. } => convert_grant(g, signer),
+    let (object, signer_pk) = store.named(h)?;
+    let signer = signer_for(signer_pk, object.kind(), creds)?;
+    match object {
+        Object::Grant(g) => convert_grant(store, g, signer, creds),
+        Object::Answer { scope: Some(g), .. } => convert_grant(store, g, signer, creds),
+        _ => None,
+    }
+}
+
+fn convert_allowance(
+    device: &DeviceKey,
+    subject: &DeviceKey,
+    verb: Verb,
+    until: Option<Time>,
+    signer: AccessSigner,
+) -> Allowance {
+    Allowance { device: device_id(device), subject: device_id(subject), verb: convert_verb(verb), until: to_time(until), signer }
+}
+
+/// The allowance a revoke names: a held allowance, or an allowance item of a
+/// held batch (by its item name), as signed by its signer.
+fn resolve_allowance(store: &Store, h: &Hash, creds: &BTreeSet<PublicKey>) -> Option<Allowance> {
+    let (object, signer_pk) = store.named(h)?;
+    let signer = signer_for(signer_pk, object.kind(), creds)?;
+    match object {
+        Object::Exception { device, subject, verb, until } => {
+            Some(convert_allowance(device, subject, *verb, *until, signer))
+        }
         _ => None,
     }
 }
@@ -454,7 +509,7 @@ fn convert_object(
         Object::Genesis { cred } => Some(AccessObject::Genesis {
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
-            phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
         }),
         Object::Mesh { window, until } => {
             mesh_windows.push((signer.clone(), *window));
@@ -463,10 +518,12 @@ fn convert_object(
         Object::CredAdd { cred } => Some(AccessObject::CredAdd {
             cred: cred_id(&cred.key),
             rank: cred.kind.rank(),
-            phrase: cred.kind == CredKind::Phrase,
+            held_on: cred.held_on.as_ref().map(device_id),
             signer,
         }),
-        Object::CredRm { key } => Some(AccessObject::CredRm { cred: cred_id(key), signer }),
+        Object::CredRm { key, keep } => {
+            Some(AccessObject::CredRm { cred: cred_id(key), keep: keep.iter().map(cred_id).collect(), signer })
+        }
         Object::Enrol { device, until } => {
             Some(AccessObject::Enrol { device: device_id(device), until: to_time(*until), signer })
         }
@@ -503,14 +560,7 @@ fn convert_object(
             signer,
         }),
         Object::Pair { subject, until, introduced_by } => {
-            let target = signer_pk.device_key()?;
-            Some(AccessObject::Pair {
-                target: device_id(&target),
-                subject: device_id(subject),
-                until: to_time(*until),
-                introduced_by: introduced_by.as_ref().map(device_id),
-                signer,
-            })
+            Some(AccessObject::Pair(pair_of(signer_pk, subject, *until, introduced_by, signer)?))
         }
         Object::Publish { service, port } => {
             let dev = signer_pk.device_key()?;
@@ -521,9 +571,12 @@ fn convert_object(
                 signer,
             })
         }
-        Object::Grant(g) => Some(AccessObject::Grant(convert_grant(g, signer)?)),
+        Object::Grant(g) => Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?)),
         Object::Revoke { grant } => Some(AccessObject::Revoke {
-            grant: resolve_grant(store, grant, creds)?,
+            of: match resolve_grant(store, grant, creds) {
+                Some(g) => Revoked::Grant(g),
+                None => Revoked::Allowance(resolve_allowance(store, grant, creds)?),
+            },
             signer,
         }),
         Object::Never { device, verb } => Some(AccessObject::Never {
@@ -531,13 +584,9 @@ fn convert_object(
             verb: convert_verb(*verb),
             signer,
         }),
-        Object::Exception { device, subject, verb, until } => Some(AccessObject::Exception {
-            device: device_id(device),
-            subject: device_id(subject),
-            verb: convert_verb(*verb),
-            until: to_time(Some(*until)),
-            signer,
-        }),
+        Object::Exception { device, subject, verb, until } => {
+            Some(AccessObject::Exception(convert_allowance(device, subject, *verb, *until, signer)))
+        }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } => {
             for g in groups {
                 device_groups.insert(g.clone());
@@ -616,7 +665,7 @@ fn convert_object(
         }
         Object::Answer { request, scope: Some(g) } => {
             match store.get(request).map(|s| &s.object) {
-                Some(Object::Request { .. }) => Some(AccessObject::Grant(convert_grant(g, signer)?)),
+                Some(Object::Request { .. }) => Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?)),
                 _ => None,
             }
         }
@@ -680,11 +729,7 @@ pub fn member_keys(
 /// The one member whose device key starts with `name` (20 to 64 hex
 /// characters); `None` for any other name, no match, or more than one.
 pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey> {
-    let name = name.to_ascii_lowercase();
-    if !(20..=64).contains(&name.len()) || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut hits = members.iter().filter(|k| device_id(k).starts_with(&name));
+    let mut hits = members.iter().filter(|k| crate::petname::key_name_matches(name, k));
     let first = *hits.next()?;
     hits.next().is_none().then_some(first)
 }
@@ -741,17 +786,31 @@ pub fn cut_devices(
         .collect()
 }
 
-/// Return every cut device in `store` (across all `Freeze` / `Remove` objects).
+/// Every device whose links must close as cut: each device a `Freeze` or
+/// `Remove` names that the engine cuts, and each device an `Enrol` or a
+/// `Redeem` names of which no membership counts any more (its enrolments, or
+/// the auth key it joined with, were signed or recorded by keys that no longer
+/// count, such as an owner key on a frozen device) and that this device holds
+/// no live introduction of (an outsider with a live pair stays: the engine
+/// still counts its pair grants). A membership that only ended in time (an
+/// enrolment or an invitation that expired, an ephemeral departure, the mesh's
+/// end) is not a cut: the engine refuses it as expired, and live sessions end
+/// on the expiry path with that reason. The local device is listed only when
+/// a freeze or removal cuts it.
 pub fn all_cut_devices(
     store: &Store,
     local_device: Option<&DeviceKey>,
     local_state: &LocalState,
     clock_now: u64,
 ) -> Vec<DeviceKey> {
-    let mut candidates = BTreeSet::new();
+    let mut named = BTreeSet::new();
+    let mut enrolled = BTreeSet::new();
     let mut collect_obj = |o: &Object| match o {
         Object::Freeze { device } | Object::Remove { device } => {
-            candidates.insert(*device);
+            named.insert(*device);
+        }
+        Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
+            enrolled.insert(*device);
         }
         _ => {}
     };
@@ -765,8 +824,25 @@ pub fn all_cut_devices(
             other => collect_obj(other),
         }
     }
-    let list: Vec<DeviceKey> = candidates.into_iter().collect();
-    cut_devices(store, local_device, local_state, &list, clock_now)
+    if named.is_empty() && enrolled.is_empty() {
+        return Vec::new();
+    }
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let mut out: BTreeSet<DeviceKey> = named.into_iter().filter(|d| !engine.device_ok(&device_id(d))).collect();
+    // A device that is no longer a member but that this device still holds a
+    // live introduction of is an outsider the engine counts: its pair grants
+    // still apply, so its link stays.
+    let introduced = |d: &DeviceKey| {
+        local_device.is_some_and(|me| engine.intro_until(&device_id(me), &device_id(d)) > now.min(i64::MAX as u64) as i64)
+    };
+    out.extend(
+        enrolled
+            .into_iter()
+            .filter(|d| Some(d) != local_device && engine.member_until(&device_id(d)) == 0 && !introduced(d)),
+    );
+    out.into_iter().collect()
 }
 
 /// Whether `peer` is currently cut (frozen or removed) in `store`.
@@ -778,6 +854,148 @@ pub fn is_device_cut(
     clock_now: u64,
 ) -> bool {
     !cut_devices(store, local_device, local_state, &[*peer], clock_now).is_empty()
+}
+
+/// One grant the store holds, by the name a revoke gives it, with whether it
+/// counts now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantRow {
+    pub name: Hash,
+    pub grant: Grant,
+    pub signer: PublicKey,
+    /// The signer's signature counts (a live credential, or a device that is
+    /// not cut).
+    pub signer_live: bool,
+    /// A counting revoke names it.
+    pub revoked: bool,
+    /// Its `until` has passed.
+    pub ended: bool,
+    /// It names one device, and that device is cut (frozen or removed).
+    pub subject_cut: bool,
+}
+
+impl GrantRow {
+    pub fn counts(&self) -> bool {
+        self.signer_live && !self.revoked && !self.ended && !self.subject_cut
+    }
+}
+
+/// Every grant held, signed on its own, as a batch item, or by answering a
+/// request, named as a revoke names it, in name order. Pure.
+pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64) -> Vec<GrantRow> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let creds: BTreeSet<PublicKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => Some(cred.key.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut named: BTreeMap<Hash, (Grant, PublicKey)> = BTreeMap::new();
+    for (h, s) in store.iter() {
+        match &s.object {
+            Object::Grant(g) => {
+                named.insert(*h, (g.clone(), s.signer.clone()));
+            }
+            Object::Batch { items } => {
+                for it in items {
+                    if let Object::Grant(g) = &it.object {
+                        named.insert(Signed::item_name(&it.object, &s.signer), (g.clone(), s.signer.clone()));
+                    }
+                }
+            }
+            // A grant made by answering a request (named by the answer).
+            Object::Answer { request, scope: Some(g) }
+                if matches!(store.get(request).map(|r| &r.object), Some(Object::Request { .. })) =>
+            {
+                named.insert(*h, (g.clone(), s.signer.clone()));
+            }
+            _ => {}
+        }
+    }
+    named
+        .into_iter()
+        .map(|(name, (grant, signer))| {
+            // An answer signs as `Either`, like a grant.
+            let converted = signer_for(&signer, Kind::Grant, &creds).and_then(|sg| {
+                let live = match &sg {
+                    AccessSigner::Device(d) => engine.device_ok(d),
+                    AccessSigner::Credential(_) => engine.cred_ok(&sg),
+                };
+                convert_grant(store, &grant, sg, &creds).map(|g| (live, engine.is_revoked(&g)))
+            });
+            let (signer_live, revoked) = converted.unwrap_or((false, false));
+            let ended = grant.until.is_some_and(|u| u <= now);
+            let subject_cut = matches!(&grant.from, Grantee::Device(d) if !engine.device_ok(&device_id(d)));
+            GrantRow { name, grant, signer, signer_live, revoked, ended, subject_cut }
+        })
+        .collect()
+}
+
+/// One thing a device added: an object signed by an owner credential held on
+/// it, or an item of a batch such a credential signed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedItem {
+    /// Its name (its hash, or its item name in the batch).
+    pub name: Hash,
+    pub object: Object,
+    pub signer: PublicKey,
+}
+
+/// Everything signed by owner credentials held on `device`, in arrival order
+/// by kind. These stop counting when the device is frozen or removed; the
+/// removal screen offers to re-sign each. Pure.
+pub fn added_by_device(store: &Store, device: &DeviceKey) -> Vec<AddedItem> {
+    let held: BTreeSet<PublicKey> = store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } if cred.held_on.as_ref() == Some(device) => {
+                Some(cred.key.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (h, s) in store.iter() {
+        if !held.contains(&s.signer) || !matches!(s.object.kind().signed_by(), SignedBy::Owner | SignedBy::Either) {
+            continue;
+        }
+        match &s.object {
+            Object::Batch { items } => {
+                for it in items {
+                    out.push(AddedItem {
+                        name: Signed::item_name(&it.object, &s.signer),
+                        object: it.object.clone(),
+                        signer: s.signer.clone(),
+                    });
+                }
+            }
+            o => out.push(AddedItem { name: *h, object: o.clone(), signer: s.signer.clone() }),
+        }
+    }
+    out
+}
+
+/// The freezes of `device` the store holds, signed on their own or as batch
+/// items, by name. Pure.
+pub fn freezes_of(store: &Store, device: &DeviceKey) -> Vec<(Hash, PublicKey)> {
+    let mut out = Vec::new();
+    for (h, s) in store.iter() {
+        match &s.object {
+            Object::Freeze { device: d } if d == device => out.push((*h, s.signer.clone())),
+            Object::Batch { items } => {
+                for it in items {
+                    if matches!(&it.object, Object::Freeze { device: d } if d == device) {
+                        out.push((Signed::item_name(&it.object, &s.signer), s.signer.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 // ---- Section B: Per-Device History Hash Chain ------------------------------
@@ -807,6 +1025,9 @@ pub fn build_history_entry(
 }
 
 /// Current head of `device`'s history chain (handles compacted prefixes cleanly).
+/// This is the last stored entry: for this device's own chain it has no gaps. A
+/// peer view must use the contiguous prefix instead ([`chain::prefix_head`], as
+/// the audit does).
 pub fn history_head(store: &Store, device: &DeviceKey) -> Option<Head> {
     let links = store.history(device);
     links.last().map(|l| Head { len: l.seq + 1, hash: l.hash })
@@ -822,6 +1043,87 @@ pub fn latest_history_time(store: &Store, device: &DeviceKey) -> Option<u64> {
             _ => None,
         })
         .max()
+}
+
+/// What of a device's history counts here (`proofs/access_model.py`
+/// `history_view`). The held entries are walked from the lowest sequence
+/// number by `prev`: a gap ends the walk; a fork or an entry that does not
+/// name its predecessor at or below the held head is a rewrite, while a gap
+/// above it is only an incomplete view. The head this device held must lie on
+/// the walk. On any alert nothing counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryView {
+    /// Indices into the links, in chain order, of the entries that count.
+    pub counted: Vec<usize>,
+    /// `("rewritten" | "truncated", seq)`. A fork reports the sequence number
+    /// two entries share, the same number `chain::check` reports.
+    pub alert: Option<(&'static str, u64)>,
+}
+
+/// Pure. `links` as [`Store::history`] returns them (sorted by sequence
+/// number, forks included).
+pub fn history_view(links: &[chain::Link], held: Option<Head>) -> HistoryView {
+    let held = held.filter(|h| h.len > 0);
+    let held_len = held.map_or(0, |h| h.len);
+    let Some(start) = links.iter().map(|l| l.seq).min() else {
+        let alert = held.map(|h| ("truncated", h.len - 1));
+        return HistoryView { counted: Vec::new(), alert };
+    };
+    let mut walk: Vec<usize> = Vec::new();
+    let mut alert = None;
+    let mut prev: Option<Hash> = None;
+    let mut seq = start;
+    loop {
+        let at: Vec<usize> = (0..links.len()).filter(|&i| links[i].seq == seq).collect();
+        if at.is_empty() {
+            break;
+        }
+        if at.len() > 1 {
+            alert = Some(("rewritten", seq));
+            break;
+        }
+        let l = &links[at[0]];
+        let linked = if seq == 0 { l.prev == CHAIN_ZERO } else { prev.is_none_or(|p| l.prev == p) };
+        if !linked {
+            // A gap: at or below the held head it is a rewrite; above it the
+            // entry may simply have arrived before its predecessor.
+            if seq < held_len {
+                alert = Some(("rewritten", seq));
+            }
+            break;
+        }
+        walk.push(at[0]);
+        prev = Some(l.hash);
+        seq += 1;
+    }
+    if alert.is_none() {
+        let off: Vec<u64> =
+            (0..links.len()).filter(|&i| !walk.contains(&i)).map(|i| links[i].seq).collect();
+        // A fork is positive evidence at any sequence number, even beyond a gap.
+        let mut seqs: Vec<u64> = links.iter().map(|l| l.seq).collect();
+        seqs.sort_unstable();
+        let fork = seqs.windows(2).find(|w| w[0] == w[1]).map(|w| w[0]);
+        if let Some(s) = fork {
+            alert = Some(("rewritten", s));
+        } else if let Some(&s) = off.iter().min() {
+            // An entry above the held head beyond a gap is not judged yet.
+            if s < held_len {
+                alert = Some(("rewritten", s));
+            }
+        }
+    }
+    if let (None, Some(h)) = (alert, held) {
+        let pos = (h.len - 1).checked_sub(start).map(|i| i as usize).filter(|&i| i < walk.len());
+        match pos {
+            None => alert = Some(("truncated", h.len - 1)),
+            Some(i) if links[walk[i]].hash != h.hash => alert = Some(("rewritten", h.len - 1)),
+            Some(_) => {}
+        }
+    }
+    if alert.is_some() {
+        walk.clear();
+    }
+    HistoryView { counted: walk, alert }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -852,6 +1154,8 @@ pub fn audit_peer_history(
 
 /// Check `peer`'s stored history chain and optional gossiped `reported` head
 /// against our previously `held` head at `now` with `retention_secs`.
+/// `Incomplete` (a gap above the held head) is `Unchanged`: no alert and no
+/// held-head advance.
 /// Accepts a missing prefix below `held` only when THIS device locally recorded
 /// that held head at least `retention_secs` ago (`held_recorded_at + retention_secs <= now`).
 pub fn audit_peer_history_at(
@@ -864,6 +1168,17 @@ pub fn audit_peer_history_at(
     retention_secs: u64,
 ) -> HistoryAudit {
     let links = store.history(peer);
+    // A duplicate sequence number is a fork: positive evidence wherever it
+    // sits, including behind a gap above the held head. `history_view` reports
+    // the same sequence number.
+    if let Some(seq) = chain::fork(&links) {
+        return HistoryAudit::Tampered { seq, kind: "rewritten" };
+    }
+    // The contiguous prefix is all this device can judge. A restart re-gossips
+    // a history, so entries above a gap may be honest but early: they are not
+    // evidence of a rewrite.
+    let prefix = chain::prefix_head(&links);
+    let mut incomplete = false;
     if links.is_empty() {
         if let Some(h) = held {
             if h.len > 0 {
@@ -877,6 +1192,7 @@ pub fn audit_peer_history_at(
         if let Some(h) = held {
             match chain::check(&h, &links) {
                 ChainCheck::Extends => {}
+                ChainCheck::Incomplete => incomplete = true,
                 ChainCheck::Truncated => {
                     return HistoryAudit::Tampered {
                         seq: h.len.saturating_sub(1),
@@ -889,33 +1205,33 @@ pub fn audit_peer_history_at(
             }
         } else {
             let empty = Head { len: 0, hash: CHAIN_ZERO };
-            if let ChainCheck::Rewritten { seq } = chain::check(&empty, &links) {
-                return HistoryAudit::Tampered { seq, kind: "rewritten" };
+            match chain::check(&empty, &links) {
+                ChainCheck::Rewritten { seq } => {
+                    return HistoryAudit::Tampered { seq, kind: "rewritten" };
+                }
+                ChainCheck::Incomplete => incomplete = true,
+                ChainCheck::Extends | ChainCheck::Truncated => {}
             }
         }
     } else {
+        // A compacted prefix (the oldest entries were pruned): judge from the
+        // lowest stored entry with the same contiguous-prefix rule.
+        let tip = prefix.expect("links is not empty");
         for i in 1..links.len() {
             if links[i].seq != links[i - 1].seq + 1 || links[i].prev != links[i - 1].hash {
-                return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
+                // A forward gap is an alert only at or below the held head;
+                // above it the entry may simply have arrived early.
+                let above_held = held.is_none_or(|h| h.len == 0 || h.len - 1 <= links[i - 1].seq);
+                if !above_held {
+                    return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
+                }
+                incomplete = true;
+                break;
             }
         }
         if let Some(h) = held {
             if h.len > 0 {
-                let tip_len = links.last().map_or(0, |l| l.seq + 1);
-                if tip_len < h.len {
-                    return HistoryAudit::Tampered {
-                        seq: h.len.saturating_sub(1),
-                        kind: "truncated",
-                    };
-                }
-                if h.len - 1 >= links[0].seq {
-                    let idx = (h.len - 1 - links[0].seq) as usize;
-                    if let Some(l) = links.get(idx) {
-                        if l.hash != h.hash {
-                            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
-                        }
-                    }
-                } else {
+                if h.len - 1 < links[0].seq {
                     let aged_out_locally = held_recorded_at
                         .is_some_and(|recorded_at| recorded_at.saturating_add(retention_secs) <= now);
                     if !aged_out_locally {
@@ -924,6 +1240,19 @@ pub fn audit_peer_history_at(
                             kind: "truncated",
                         };
                     }
+                } else if h.len > tip.len {
+                    // the verified prefix ends below the held head
+                    return HistoryAudit::Tampered {
+                        seq: h.len.saturating_sub(1),
+                        kind: "truncated",
+                    };
+                } else {
+                    let idx = (h.len - 1 - links[0].seq) as usize;
+                    if let Some(l) = links.get(idx) {
+                        if l.hash != h.hash {
+                            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
+                        }
+                    }
                 }
             }
         }
@@ -931,12 +1260,19 @@ pub fn audit_peer_history_at(
 
     let find_by_seq = |seq_idx: u64| -> Option<&chain::Link> {
         let first_seq = links.first()?.seq;
-        if seq_idx < first_seq {
+        let tip = prefix?;
+        // Only the contiguous prefix can be judged: an index past a gap would
+        // name some other entry.
+        if seq_idx < first_seq || seq_idx >= tip.len {
             return None;
         }
         links.get((seq_idx - first_seq) as usize)
     };
 
+    // The reported head is judged before an incomplete view returns: it does
+    // not depend on the stored chain, and a peer reporting a shorter or
+    // different head must still alert when our chain has a gap above the held
+    // head.
     if let (Some(h), Some(r)) = (held, reported) {
         if r.len < h.len {
             return HistoryAudit::Tampered { seq: r.len, kind: "truncated" };
@@ -956,7 +1292,14 @@ pub fn audit_peer_history_at(
         }
     }
 
-    match links.last().map(|l| Head { len: l.seq + 1, hash: l.hash }) {
+    // A gap above the held head: no alert and no held-head advance; the next
+    // complete exchange decides.
+    if incomplete {
+        return HistoryAudit::Unchanged;
+    }
+
+    // The new head is the contiguous prefix's tip, never an entry beyond a gap.
+    match prefix {
         Some(new_head) if new_head.len > held.map_or(0, |h| h.len) => {
             HistoryAudit::Advanced(new_head)
         }
@@ -1473,6 +1816,16 @@ pub fn current_mesh_name(store: &Store, now: u64) -> Option<String> {
         })
         .max()
         .map(|(_, name)| name)
+}
+
+/// The mesh label (`dns::mesh_label`) from this device's verified store: its
+/// root, the owner fingerprint of the mesh's genesis credential, which every
+/// member's store is built on (the owner's at setup, a member's at its
+/// join). It never changes for the life of the mesh. `None` until the store
+/// holds the genesis (before setup or a join).
+pub fn mesh_label_of(store: &Store) -> Option<String> {
+    store.of_kind(Kind::Genesis).next()?;
+    Some(crate::dns::mesh_label(store.root()))
 }
 
 fn is_membership_object(obj: &Object) -> bool {
@@ -2667,12 +3020,12 @@ impl PersistentAccessStore {
             now,
             HISTORY_RETENTION_SECS,
         );
-        let changed = match audit {
+        let mut changed = match audit {
             HistoryAudit::Unchanged => false,
             HistoryAudit::Advanced(head) => {
                 self.local_state
                     .held_heads
-                    .insert(pid, StoredHead::from_head(head, now));
+                    .insert(pid.clone(), StoredHead::from_head(head, now));
                 true
             }
             HistoryAudit::Tampered { seq, kind } => {
@@ -2683,7 +3036,7 @@ impl PersistentAccessStore {
                     .map(|h| h.updated_at)
                     .or_else(|| latest_history_time(&self.store, peer));
                 self.local_state.tamper_alerts.insert(
-                    pid,
+                    pid.clone(),
                     TamperAlert {
                         seq,
                         kind: kind.to_string(),
@@ -2694,6 +3047,29 @@ impl PersistentAccessStore {
                 true
             }
         };
+        // An alert is evidence, and evidence can expire. A later audit that
+        // finds no tampering, and whose contiguous chain covers the alerted
+        // entry under a held head (that head's hash commits to everything
+        // below it), shows the alert came from a transient gap (entries
+        // arriving out of order), not a rewrite. A real rewrite keeps its
+        // alert: the audit stays Tampered at or below the held head. An alert
+        // at or above the held head stays too: nothing has verified it yet.
+        if !matches!(audit, HistoryAudit::Tampered { .. }) {
+            if let Some(alert) = self.local_state.tamper_alerts.get(&pid).map(|a| a.seq) {
+                let links = self.store.history(peer);
+                let held_now = self.local_state.held_heads.get(&pid).and_then(|s| s.to_head());
+                let verified = held_now.is_some_and(|h| {
+                    alert < h.len
+                        && chain::prefix_head(&links).is_some_and(|tip| {
+                            h.len <= tip.len && links.first().is_some_and(|f| f.seq <= alert)
+                        })
+                });
+                if verified {
+                    self.local_state.tamper_alerts.remove(&pid);
+                    changed = true;
+                }
+            }
+        }
         (audit, changed)
     }
 
@@ -2980,10 +3356,6 @@ fn salvage_local_state_from_raw(raw: &[u8]) -> Result<(LocalState, Vec<String>)>
     match obj.get("last_heard").and_then(|x| x.as_u64()) {
         Some(ts) => st.last_heard = ts,
         None => lost.push("last_heard".to_string()),
-    }
-    match obj.get("admin_shell_open").and_then(|x| x.as_bool()) {
-        Some(b) => st.admin_shell_open = b,
-        None => lost.push("admin_shell_open".to_string()),
     }
     match obj
         .get("held_heads")
@@ -3593,7 +3965,7 @@ mod tests {
     use ring::rand::SystemRandom;
     use ring::signature::{Ed25519KeyPair, KeyPair};
     use tunlion_access::{Reason, Service};
-    use tunlion_objects::{authkey_seed, owner_fingerprint, Credential};
+    use tunlion_objects::{authkey_seed, owner_fingerprint, CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
 
     struct TempDir(PathBuf);
@@ -3634,6 +4006,245 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// A device holding a hardware passkey (rank 2) is an owner device, like
+    /// one holding an owner-device key; a shell into it rests on a grant or
+    /// an allowance, as on any device.
+    #[test]
+    fn a_server_holding_a_passkey_is_an_owner_device() {
+        let dir = TempDir::new("held-passkey");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let cred = |kind, key, held_on| Credential { kind, key, label: "k".into(), held_on };
+        for o in [
+            Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
+            Object::Mesh { window: 3600, until: None },
+            Object::Enrol { device: srv, until: None },
+            Object::Enrol { device: mac, until: None },
+            Object::Grant(Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            }),
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        let shell = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+            Engine::new(&b.objects, &b.local, &b.world, 2500).decide(
+                &device_id(&srv),
+                &device_id(&mac),
+                &Ask::Use(AccessVerb::Shell),
+            )
+        };
+        // Control: a server with no owner key takes the shell grant.
+        assert_eq!(shell(&ps), (true, Reason::Grant));
+        assert!(!owner_device_here(&ps, &srv, &srv));
+        let mut p256 = vec![0x02];
+        p256.extend_from_slice(&[7u8; 32]);
+        let passkey = PublicKey { alg: Alg::P256, key: p256 };
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd { cred: cred(CredKind::Passkey, passkey, Some(srv)) },
+        ))
+        .unwrap();
+        assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is an owner device");
+        assert_eq!(shell(&ps), (true, Reason::Grant), "an owner device takes a shell grant like any device");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: "owners".into() })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: "others".into() })).unwrap();
+        let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, 2500);
+        assert!(engine.target_has_owner_device(&tunlion_access::Target::All));
+        assert!(engine.target_has_owner_device(&tunlion_access::Target::Group("owners".into())));
+        assert!(!engine.target_has_owner_device(&tunlion_access::Target::Group("others".into())));
+        assert!(!engine.target_has_owner_device(&tunlion_access::Target::Device(device_id(&mac))));
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None },
+        ))
+        .unwrap();
+        assert_eq!(shell(&ps), (true, Reason::Exception), "an allowance opens it");
+    }
+
+    /// A phrase-genesis mesh with `devices` enrolled, a shell grant to all,
+    /// and a rank-1 owner-device key held on `devices[0]` (the "Mac").
+    fn keydecl_mesh(dir: &TempDir, devices: &[DeviceKey]) -> (PersistentAccessStore, RecoveryPhrase, Ed25519KeyPair) {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let (okmac_kp, okmac) = gen_ed25519();
+        let mut objs = vec![
+            Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None } },
+            Object::Mesh { window: 3600, until: None },
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac), label: "mac".into(), held_on: Some(devices[0]) },
+            },
+            Object::Grant(Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            }),
+        ];
+        objs.extend(devices.iter().map(|d| Object::Enrol { device: *d, until: None }));
+        for o in objs {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        (ps, phrase, okmac_kp)
+    }
+
+    fn engine_decides(ps: &PersistentAccessStore, me: &DeviceKey, t: &DeviceKey, s: &DeviceKey, verb: AccessVerb) -> (bool, Reason) {
+        let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        Engine::new(&b.objects, &b.local, &b.world, 2500).decide(&device_id(t), &device_id(s), &Ask::Use(verb))
+    }
+
+    /// Whether `d` is an owner device in `me`'s view.
+    fn owner_device_here(ps: &PersistentAccessStore, me: &DeviceKey, d: &DeviceKey) -> bool {
+        let b = ps.bridge(Some(me), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        Engine::new(&b.objects, &b.local, &b.world, 2500).is_owner_device(&device_id(d))
+    }
+
+    /// KEYDECL: a key re-declaring itself as held elsewhere does not escape
+    /// the phrase's freeze of the device the phrase declared it on.
+    #[test]
+    fn a_self_redeclared_holder_does_not_escape_a_freeze() {
+        let dir = TempDir::new("keydecl-holder");
+        let (_, mac) = gen_ed25519();
+        let (_, pop) = gen_ed25519();
+        let (_, x1) = gen_ed25519();
+        let (mut ps, phrase, okmac_kp) = keydecl_mesh(&dir, &[mac, pop]);
+        let okmac = PublicKey::ed25519(okmac_kp.public_key().as_ref().try_into().unwrap());
+        let redeclare = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: okmac.clone(), label: "elsewhere".into(), held_on: Some(pop) },
+        };
+        ps.insert_signed(&sign_ed(&okmac_kp, redeclare)).unwrap();
+        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None })).unwrap();
+        assert_eq!(engine_decides(&ps, &pop, &pop, &x1, AccessVerb::Shell), (true, Reason::Grant), "control: the Mac's key enrols x1");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        assert_ne!(
+            engine_decides(&ps, &pop, &pop, &x1, AccessVerb::Shell).0,
+            true,
+            "the Mac's key still enrols after the freeze: its own re-declaration moved it off the Mac"
+        );
+    }
+
+    /// KEYDECL: another key's declaration about a key the phrase declared
+    /// changes nothing, and only live declarations make an owner device.
+    #[test]
+    fn foreign_and_dead_declarations_change_nothing() {
+        let dir = TempDir::new("keydecl-foreign");
+        let (_, mac) = gen_ed25519();
+        let (_, pop) = gen_ed25519();
+        let (_, phone) = gen_ed25519();
+        let (mut ps, phrase, okmac_kp) = keydecl_mesh(&dir, &[mac, pop, phone]);
+        // The phone's owner-device key, declared by the phrase.
+        let (okphone_kp, okphone) = gen_ed25519();
+        let okphone = PublicKey::ed25519(okphone);
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: okphone.clone(), label: "phone".into(), held_on: Some(phone) } },
+        ))
+        .unwrap();
+        // The Mac's key declares the phone's key as held on pop, and a key of
+        // its own held on pop.
+        let (w_kp, w) = gen_ed25519();
+        let w = PublicKey::ed25519(w);
+        for o in [
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: okphone.clone(), label: "x".into(), held_on: Some(pop) } },
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: w.clone(), label: "w".into(), held_on: Some(pop) } },
+        ] {
+            ps.insert_signed(&sign_ed(&okmac_kp, o)).unwrap();
+        }
+        // Declared only by another key, w does not count, so pop is no owner device.
+        assert!(!owner_device_here(&ps, &mac, &pop));
+        // w declares itself: now it counts, and pop holds an owner key.
+        ps.insert_signed(&sign_ed(
+            &w_kp,
+            Object::CredAdd { cred: Credential { kind: CredKind::Device, key: w, label: "w".into(), held_on: Some(pop) } },
+        ))
+        .unwrap();
+        assert!(owner_device_here(&ps, &mac, &pop));
+        // Freeze the Mac with the phone's key: the phrase's declaration holds
+        // the phone's key on the phone, so the Mac's declaration did not move it.
+        ps.insert_signed(&sign_ed(&okphone_kp, Object::Freeze { device: mac })).unwrap();
+        assert_eq!(engine_decides(&ps, &phone, &phone, &mac, AccessVerb::Shell).1, Reason::Freeze);
+        // The Mac is cut: its declarations die, w with them, and pop is no
+        // owner device again.
+        assert!(!owner_device_here(&ps, &phone, &pop));
+    }
+
+    /// An allowance confirmed in a batch is revoked by a revoke naming its
+    /// item name, as one signed on its own would be.
+    #[test]
+    fn a_batched_allowance_is_revoked_by_its_item_name() {
+        let dir = TempDir::new("batched-allowance");
+        let (_, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (mut ps, phrase, _okmac_kp) = keydecl_mesh(&dir, &[srv, mac]);
+        // srv holds the owner key here (it is the "Mac" of this mesh); the
+        // shell grant to all opens it until the allowance does.
+        assert!(owner_device_here(&ps, &srv, &srv));
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (true, Reason::Grant));
+        let allowance = Object::Exception { device: srv, subject: mac, verb: Verb::Shell, until: None };
+        let batch = Object::Batch { items: vec![BatchItem { queued_by: srv, object: allowance.clone() }] };
+        ps.insert_signed(&sign_phrase(&phrase, batch)).unwrap();
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (true, Reason::Exception));
+        let name = Signed::item_name(&allowance, &phrase.signing_key().public_key());
+        let revoke = Object::Batch { items: vec![BatchItem { queued_by: srv, object: Object::Revoke { grant: name } }] };
+        ps.insert_signed(&sign_phrase(&phrase, revoke)).unwrap();
+        assert_eq!(engine_decides(&ps, &srv, &srv, &mac, AccessVerb::Shell), (true, Reason::Grant));
+    }
+
+    /// The mesh label is the same on the owner after setup, after a restart,
+    /// after a local mesh name is set, and on a member that joined with the mesh ID;
+    /// none before the genesis; another mesh gets another label.
+    #[test]
+    fn the_mesh_label_is_one_per_mesh_and_never_moves() {
+        let genesis = |phrase: &RecoveryPhrase| {
+            let pk = phrase.signing_key().public_key();
+            sign_phrase(
+                phrase,
+                Object::Genesis { cred: Credential { kind: CredKind::Phrase, key: pk, label: "phrase".into(), held_on: None } },
+            )
+        };
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let root = owner_fingerprint(&phrase.signing_key().public_key());
+        let owner_dir = TempDir::new("label-owner");
+        let mut owner = PersistentAccessStore::open(owner_dir.0.as_path()).unwrap();
+        owner.set_root(root).unwrap();
+        assert_eq!(mesh_label_of(owner.store()), None, "no genesis yet: no label");
+        owner.insert_signed(&genesis(&phrase)).unwrap();
+        let label = mesh_label_of(owner.store()).unwrap();
+        assert_eq!(label, crate::dns::mesh_label(&root));
+        assert_eq!(label.len(), crate::dns::MESH_LABEL_LEN);
+        // A local mesh name changes nothing about the label.
+        owner.insert_signed(&sign_phrase(&phrase, Object::MeshName { name: "lion".into(), at: 1 })).unwrap();
+        assert_eq!(mesh_label_of(owner.store()).as_deref(), Some(label.as_str()));
+        drop(owner);
+        let reopened = PersistentAccessStore::open(owner_dir.0.as_path()).unwrap();
+        assert_eq!(mesh_label_of(reopened.store()).as_deref(), Some(label.as_str()), "after a restart");
+        // A member: its root arrives as the mesh ID text, the genesis by gossip.
+        let member_dir = TempDir::new("label-member");
+        let mut member = PersistentAccessStore::open(member_dir.0.as_path()).unwrap();
+        member.set_root(parse_hash_id(&hash_id(&root)).unwrap()).unwrap();
+        member.insert_signed(&genesis(&phrase)).unwrap();
+        assert_eq!(mesh_label_of(member.store()).as_deref(), Some(label.as_str()), "the same on a member");
+        // Denied arm: another mesh, another label.
+        let other = RecoveryPhrase::generate().unwrap();
+        let other_dir = TempDir::new("label-other");
+        let mut ps = PersistentAccessStore::open(other_dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&other.signing_key().public_key())).unwrap();
+        ps.insert_signed(&genesis(&other)).unwrap();
+        assert_ne!(mesh_label_of(ps.store()).as_deref(), Some(label.as_str()));
     }
 
     /// Whatever an owner credential signed, only a usable, not far-future
@@ -3734,6 +4345,7 @@ mod tests {
         let shell_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Group("laptops".into()),
                 verb: GrantVerb::Use(Verb::Shell),
                 target: Target::Group("servers".into()),
@@ -3744,12 +4356,10 @@ mod tests {
         pstore.insert_signed(&shell_grant).unwrap();
 
         // Batch: Publish + Grant connect for guest (Pair + Publish + Connect).
-        pstore
-            .insert_signed(&sign_ed(
-                &srv_kp,
-                Object::Pair { subject: guest_dev, until: Some(20_000), introduced_by: None },
-            ))
-            .unwrap();
+        let guest_pair =
+            sign_ed(&srv_kp, Object::Pair { subject: guest_dev, until: Some(20_000), introduced_by: None });
+        let guest_pair_hash = guest_pair.hash();
+        pstore.insert_signed(&guest_pair).unwrap();
         pstore
             .insert_signed(&sign_ed(
                 &srv_kp,
@@ -3760,6 +4370,7 @@ mod tests {
             .insert_signed(&sign_ed(
                 &srv_kp,
                 Object::Grant(Grant {
+                    intro: Some(guest_pair_hash),
                     from: Grantee::Device(guest_dev),
                     verb: GrantVerb::Connect,
                     target: Target::Service(srv_dev, "jellyfin".into()),
@@ -3805,6 +4416,7 @@ mod tests {
             .insert_signed(&sign_ed(
                 &srv_kp,
                 Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("ci".into()),
                     verb: GrantVerb::Connect,
                     target: Target::Service(srv_dev, "metrics".into()),
@@ -3826,7 +4438,7 @@ mod tests {
         assert_eq!(eng.decide(&device_id(&srv_dev), &device_id(&ci_dev), &Ask::Connect(Service::Named("metrics".into()))), (true, Reason::Grant));
         // Key-joined peer is explicit-only (denied LAN port 22).
         assert_eq!(eng.decide(&device_id(&srv_dev), &device_id(&ci_dev), &Ask::Connect(Service::Port(22))), (false, Reason::Expose));
-        // Owner device (mac) is closed to shell by default.
+        // Owner device (mac) refuses a shell no grant allows.
         let b_mac = pstore.bridge(Some(&mac_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
         let eng_mac = Engine::new(&b_mac.objects, &b_mac.local, &b_mac.world, 2500);
         assert_eq!(eng_mac.decide(&device_id(&mac_dev), &device_id(&srv_dev), &Ask::Use(AccessVerb::Shell)), (false, Reason::OwnerShell));
@@ -3841,7 +4453,7 @@ mod tests {
         // Own devices still allowed even when fail-closed to outsiders.
         assert_eq!(eng_stale.decide(&device_id(&srv_dev), &device_id(&mac_dev), &Ask::Use(AccessVerb::Shell)), (true, Reason::Grant));
 
-        // Never blocks shell, then rank-2 Exception temporarily overrides it.
+        // Never blocks shell, then an allowance overrides it until its end.
         pstore
             .insert_signed(&sign_phrase(&phrase, Object::Never { device: srv_dev, verb: Verb::Shell }))
             .unwrap();
@@ -3852,7 +4464,7 @@ mod tests {
         pstore
             .insert_signed(&sign_phrase(
                 &phrase,
-                Object::Exception { device: srv_dev, subject: mac_dev, verb: Verb::Shell, until: 3000 },
+                Object::Exception { device: srv_dev, subject: mac_dev, verb: Verb::Shell, until: Some(3000) },
             ))
             .unwrap();
         let b3 = pstore.bridge(Some(&srv_dev), srv_ports.clone(), BTreeMap::new(), Vec::new(), 2500);
@@ -3870,8 +4482,8 @@ mod tests {
         let b5 = pstore.bridge(Some(&srv_dev), srv_ports.clone(), BTreeMap::new(), Vec::new(), 2500);
         assert_eq!(Engine::new(&b5.objects, &b5.local, &b5.world, 2500).decide(&device_id(&srv_dev), &device_id(&mac_dev), &Ask::Use(AccessVerb::Shell)), (true, Reason::Exception));
 
-        // Cut mac_owner_kp by freezing mac_dev at rank 2, and ensure a rank-1 key
-        // cut at rank 2 cannot shrink or alter world.window via Mesh.
+        // Cut mac_owner_kp by freezing mac_dev with the phrase, and ensure a
+        // rank-1 key so cut cannot shrink or alter world.window via Mesh.
         pstore
             .insert_signed(&sign_ed(&mac_owner_kp, Object::Mesh { window: 10, until: None }))
             .unwrap();
@@ -3886,6 +4498,7 @@ mod tests {
         let u_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(u_dev),
                 verb: GrantVerb::Use(Verb::Folders),
                 target: Target::Device(srv_dev),
@@ -4144,6 +4757,448 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_above_the_held_head_is_incomplete_and_its_alert_withdraws_when_filled() {
+        let dir_a = TempDir::new("hist-gap-a");
+        let dir_b = TempDir::new("hist-gap-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let links = a.store().history(&a_dev);
+        let head = |i: usize| Head { len: i as u64 + 1, hash: links[i].hash };
+
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for i in 0..2 {
+            b.insert_signed(a.store().get(&links[i].hash).unwrap()).unwrap();
+        }
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(1)), 200).unwrap(),
+            HistoryAudit::Advanced(head(1))
+        );
+
+        // The newer entry 3 arrives before its predecessor 2: a gap above the
+        // held head, an incomplete view, not a rewrite.
+        b.insert_signed(a.store().get(&links[3].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(3)), 210).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert_eq!(
+            b.local_state().held_heads[&device_id(&a_dev)].len,
+            2,
+            "the held head does not advance"
+        );
+        assert!(b.local_state().tamper_alerts.is_empty());
+
+        // An alert recorded earlier (as the old rule did at the gap) stays
+        // while the gap is unverified...
+        b.update_local_settings(|l| {
+            l.tamper_alerts.insert(
+                device_id(&a_dev),
+                TamperAlert { seq: 2, kind: "rewritten".into(), detected_at: 190, after_time: Some(150) },
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(3)), 220).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert!(b.local_state().tamper_alerts.contains_key(&device_id(&a_dev)));
+
+        // ...and withdraws once the gap fills and the chain verifies over it.
+        b.insert_signed(a.store().get(&links[2].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(3)), 230).unwrap(),
+            HistoryAudit::Advanced(head(3))
+        );
+        assert!(!b.local_state().tamper_alerts.contains_key(&device_id(&a_dev)));
+    }
+
+    #[test]
+    fn a_rewrite_below_the_held_head_still_alerts() {
+        let dir_a = TempDir::new("hist-rw-a");
+        let dir_c = TempDir::new("hist-rw-c");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let held = chain::head(&a.store().history(&a_dev)).unwrap();
+
+        // The same first two entries, then a re-signed tail: a contiguous chain
+        // that no longer holds the held head.
+        let mut c = PersistentAccessStore::open(&dir_c.0).unwrap();
+        for i in 0..2 {
+            c.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        for i in 2..4 {
+            c.append_history(&a_dev, 100 + i, b_dev, "files", "denied", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            audit_peer_history_at(c.store(), &a_dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 3, kind: "rewritten" }
+        );
+    }
+
+    #[test]
+    fn a_fork_at_one_sequence_number_still_alerts() {
+        let dir = TempDir::new("hist-fork");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..3 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let links = ps.store().history(&dev);
+        let held = Head { len: 2, hash: links[1].hash };
+        let forked = sign_ed(
+            &kp,
+            Object::History {
+                seq: 2,
+                at: 999,
+                subject: other,
+                verb: "files".into(),
+                outcome: "denied".into(),
+                prev: links[1].hash,
+            },
+        );
+        ps.insert_signed(&forked).unwrap();
+        let got = audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS);
+        assert_eq!(
+            got,
+            HistoryAudit::Tampered { seq: 2, kind: "rewritten" },
+            "a fork alerts at the sequence number two entries share"
+        );
+    }
+
+    #[test]
+    fn a_fork_behind_a_gap_still_alerts() {
+        let dir = TempDir::new("hist-fork-gap");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.append_history(&dev, 100, other, "shell", "allowed", |m| kp.sign(m).as_ref().to_vec())
+            .unwrap();
+        let base = ps.store().history(&dev);
+        let held = Head { len: 1, hash: base[0].hash };
+        // Two entries at seq 2 with seq 1 withheld: a fork behind a gap, with
+        // the held head below it.
+        for at in [200u64, 201] {
+            ps.insert_signed(&sign_ed(
+                &kp,
+                Object::History {
+                    seq: 2,
+                    at,
+                    subject: other,
+                    verb: "files".into(),
+                    outcome: "denied".into(),
+                    prev: base[0].hash,
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 2, kind: "rewritten" },
+            "a duplicate sequence number alerts wherever it sits"
+        );
+    }
+
+    #[test]
+    fn a_fork_above_a_gap_alerts_with_the_held_head_below_it() {
+        let dir = TempDir::new("hist-fork-gap-high");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..2 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let base = ps.store().history(&dev);
+        let held = Head { len: 2, hash: base[1].hash };
+        // seq 2 is missing; two entries at seq 3 sit above the gap.
+        for at in [300u64, 301] {
+            ps.insert_signed(&sign_ed(
+                &kp,
+                Object::History {
+                    seq: 3,
+                    at,
+                    subject: other,
+                    verb: "files".into(),
+                    outcome: "denied".into(),
+                    prev: base[1].hash,
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 3, kind: "rewritten" },
+            "a fork above a gap alerts at its sequence number"
+        );
+    }
+
+    #[test]
+    fn a_gap_above_the_held_head_still_checks_the_reported_head() {
+        let dir = TempDir::new("hist-gap-reported");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..4 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = ps.store().history(&dev);
+        // 0, 1 and 3 arrive: a gap above the held head at seq 1.
+        let mut subset = Store::new([0u8; 32]);
+        for i in [0usize, 1, 3] {
+            subset
+                .insert(&ps.store().get(&all[i].hash).unwrap().encode(), &OwnerVerifier::tunlion())
+                .unwrap();
+        }
+        let held = Head { len: 2, hash: all[1].hash };
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 1, hash: all[0].hash }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 1, kind: "truncated" },
+            "a reported shorter head alerts even with a gap above the held head"
+        );
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                Some(held),
+                None,
+                Some(Head { len: 2, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 1, kind: "rewritten" },
+            "a reported head at the same length with another hash alerts"
+        );
+        // The same gap with nothing reported is only incomplete.
+        assert_eq!(
+            audit_peer_history_at(&subset, &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Unchanged
+        );
+        // With no held head, a reported head inside the contiguous prefix is
+        // still checked against the stored entry.
+        assert_eq!(
+            audit_peer_history_at(
+                &subset,
+                &dev,
+                None,
+                None,
+                Some(Head { len: 1, hash: [0x55; 32] }),
+                500,
+                HISTORY_RETENTION_SECS,
+            ),
+            HistoryAudit::Tampered { seq: 0, kind: "rewritten" }
+        );
+    }
+
+    #[test]
+    fn a_compacted_gap_above_the_held_head_is_incomplete() {
+        let dir = TempDir::new("hist-compacted-gap");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..6u64 {
+            ps.append_history(&dev, 1_700_000_000 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = ps.store().history(&dev);
+        assert_eq!(all.len(), 6);
+
+        // The oldest entries are gone and seq 4 has not arrived: 2, 3, 5.
+        let mut above = Store::new([0u8; 32]);
+        for i in [2usize, 3, 5] {
+            above.insert(&ps.store().get(&all[i].hash).unwrap().encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let held = Head { len: 4, hash: all[3].hash };
+        assert_eq!(
+            audit_peer_history_at(&above, &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Unchanged,
+            "a gap above the held head in a compacted prefix is incomplete"
+        );
+
+        // A gap below the held head is a rewrite: 2, 4, 5 against a head at 4.
+        let mut below = Store::new([0u8; 32]);
+        for i in [2usize, 4, 5] {
+            below.insert(&ps.store().get(&all[i].hash).unwrap().encode(), &OwnerVerifier::tunlion()).unwrap();
+        }
+        let held_below = Head { len: 5, hash: all[4].hash };
+        assert_eq!(
+            audit_peer_history_at(&below, &dev, Some(held_below), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 4, kind: "rewritten" },
+            "a gap at or below the held head in a compacted prefix is a rewrite"
+        );
+    }
+
+    #[test]
+    fn a_partly_filled_gap_stays_incomplete_and_advances_nothing() {
+        let dir_a = TempDir::new("hist-partial-a");
+        let dir_b = TempDir::new("hist-partial-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..6 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let all = a.store().history(&a_dev);
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for i in [0usize, 1] {
+            b.insert_signed(a.store().get(&all[i].hash).unwrap()).unwrap();
+        }
+        let head2 = Head { len: 2, hash: all[1].hash };
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head2), 200).unwrap(),
+            HistoryAudit::Advanced(head2)
+        );
+
+        // 4 and 5 arrive with 2 and 3 missing: a gap above the held head.
+        for i in [4usize, 5] {
+            b.insert_signed(a.store().get(&all[i].hash).unwrap()).unwrap();
+        }
+        let head6 = Head { len: 6, hash: all[5].hash };
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head6), 210).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert_eq!(b.local_state().held_heads[&device_id(&a_dev)].len, 2);
+
+        // seq 2 arrives: the gap is partly filled, 3 still missing.
+        b.insert_signed(a.store().get(&all[2].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head6), 220).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert_eq!(
+            b.local_state().held_heads[&device_id(&a_dev)].len,
+            2,
+            "a partly filled gap advances nothing"
+        );
+
+        // seq 3 arrives: the chain is contiguous from 0 and the head advances.
+        b.insert_signed(a.store().get(&all[3].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head6), 230).unwrap(),
+            HistoryAudit::Advanced(head6)
+        );
+    }
+
+    #[test]
+    fn a_real_rewrite_keeps_its_alert() {
+        let dir_a = TempDir::new("hist-keep-a");
+        let dir_b = TempDir::new("hist-keep-b");
+        let dir_c = TempDir::new("hist-keep-c");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let honest = a.store().history(&a_dev);
+        let held = Head { len: 2, hash: honest[1].hash };
+
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        b.update_local_settings(|l| {
+            l.held_heads.insert(device_id(&a_dev), StoredHead::from_head(held, 150));
+            l.tamper_alerts.insert(
+                device_id(&a_dev),
+                TamperAlert { seq: 1, kind: "rewritten".into(), detected_at: 160, after_time: Some(90) },
+            );
+        })
+        .unwrap();
+
+        // The device's chain was re-signed from genesis: contiguous, but it no
+        // longer holds the head this device recorded.
+        let mut c = PersistentAccessStore::open(&dir_c.0).unwrap();
+        for i in 0..4 {
+            c.append_history(&a_dev, 100 + i, b_dev, "files", "denied", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        for (_, s) in c.store().iter() {
+            b.insert_signed(s).unwrap();
+        }
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, None, 300).unwrap(),
+            HistoryAudit::Tampered { seq: 1, kind: "rewritten" }
+        );
+        let alert = &b.local_state().tamper_alerts[&device_id(&a_dev)];
+        assert_eq!(alert.seq, 1);
+        assert_eq!(alert.kind, "rewritten");
+    }
+
+    #[test]
+    fn a_contiguous_chain_advances_the_held_head() {
+        let dir = TempDir::new("hist-adv");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..4 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let links = ps.store().history(&dev);
+        let head2 = Head { len: 2, hash: links[1].hash };
+        let head4 = chain::head(&links).unwrap();
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, Some(head2), None, Some(head4), 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Advanced(head4)
+        );
+        // No held head: the whole contiguous chain is adopted.
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, None, None, Some(head4), 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Advanced(head4)
+        );
+    }
+
+    #[test]
     fn persistence_round_trips_and_refuses_corrupt_log_or_local_json() {
         let dir = TempDir::new("persist");
         let (kp, dev) = gen_ed25519();
@@ -4254,6 +5309,7 @@ mod tests {
         ps.insert_signed(&sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(mac_dev),
                 verb: GrantVerb::Use(Verb::Shell),
                 target: Target::Device(srv_dev),
@@ -4530,6 +5586,7 @@ mod tests {
         let real_grant = sign_phrase(
             &phrase,
             Object::Grant(Grant {
+                intro: None,
                 from: Grantee::Device(a_dev),
                 verb: GrantVerb::Use(Verb::Files),
                 target: Target::Device(a_dev),
@@ -4550,6 +5607,271 @@ mod tests {
         assert!(!ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains("late-ci"));
         ps.insert_signed(&real_grant).unwrap();
         assert!(ps.bridge(Some(&a_dev), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100).world.device_groups.contains("late-ci"));
+    }
+
+    /// A device enrolled only by an owner key held on a device that is then
+    /// frozen stops being a member, so its links close with the freeze,
+    /// although no freeze names it. A device the owner enrolled stays.
+    #[test]
+    fn links_close_for_every_device_the_engine_cuts() {
+        let dir = TempDir::new("sweep-enrolled-by-frozen");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (srv_kp, srv) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (okmac_kp, okmac_pub) = gen_ed25519();
+        let (_, x1) = gen_ed25519();
+        let (_, ci1) = gen_ed25519();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, mac, ci1] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_ed(&okmac_kp, Object::Enrol { device: x1, until: None })).unwrap();
+        let cuts = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        assert!(cuts(&ps).is_empty(), "nothing is cut before the freeze");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        let got = cuts(&ps);
+        assert!(got.contains(&mac), "the frozen device");
+        assert!(got.contains(&x1), "the device only the frozen device's key enrolled");
+        assert!(!got.contains(&ci1) && !got.contains(&srv), "devices the owner enrolled stay");
+        // a device that joined with an auth key the mac's key made drops too
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let (_, runner) = gen_ed25519();
+        let key_id: KeyId = [0x22; 8];
+        let dir2 = TempDir::new("sweep-keyjoined");
+        let mut ps2 = PersistentAccessStore::open(&dir2.0).unwrap();
+        ps2.set_root(root).unwrap();
+        let (rec_kp, rec) = gen_ed25519();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase.signing_key().public_key(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: mac, until: None }),
+            sign_phrase(&phrase, Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(okmac_pub), label: "mac".into(), held_on: Some(mac) },
+            }),
+            sign_ed(&okmac_kp, Object::AuthKey {
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+            }),
+        ] {
+            ps2.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner, 1, 50)).as_ref().try_into().unwrap();
+        ps2.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: runner, nonce: 1, at: 50, proof })).unwrap();
+        let cuts2 = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&rec), ps.local_state(), 100);
+        assert!(cuts2(&ps2).is_empty(), "the key-joined device is a member before the freeze");
+        ps2.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: mac })).unwrap();
+        assert!(cuts2(&ps2).contains(&runner), "a device joined with a key the frozen device's key made");
+
+        // x1 also paired with srv (a live introduction): it stays linked as an
+        // outsider, although it is no longer a member
+        ps.insert_signed(&sign_ed(&srv_kp, Object::Pair { subject: x1, until: None, introduced_by: None })).unwrap();
+        assert!(!cuts(&ps).contains(&x1), "a live pair keeps an ex-member's link");
+        assert!(cuts(&ps).contains(&mac), "a freeze still cuts whatever pairs it holds");
+
+        // the owner keeps x1 by re-signing its enrolment: it is a member again
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: x1, until: None })).unwrap();
+        assert!(!cuts(&ps).contains(&x1));
+    }
+
+    /// Expiry is not a cut. A device whose enrolment only ended in time is not
+    /// swept as frozen or removed; the engine still refuses it, not as frozen.
+    /// A frozen member, and a runner whose redemption a frozen device
+    /// recorded, are still cut.
+    #[test]
+    fn an_expired_membership_is_refused_as_expired_not_cut() {
+        let dir = TempDir::new("sweep-expiry-not-cut");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, srv) = gen_ed25519();
+        let (_, guest) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let (rec_kp, rec) = gen_ed25519();
+        let (ak_kp, ak_pub) = gen_ed25519();
+        let (_, runner) = gen_ed25519();
+        let key_id: KeyId = [0x33; 8];
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        for o in [
+            sign_phrase(&phrase, Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk.clone(), label: "p".into(), held_on: None },
+            }),
+            sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: srv, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: laptop, until: None }),
+            sign_phrase(&phrase, Object::Enrol { device: rec, until: None }),
+            // the guest's enrolment ends at 60; the clock below is 100
+            sign_phrase(&phrase, Object::Enrol { device: guest, until: Some(60) }),
+            sign_phrase(&phrase, Object::AuthKey {
+                key_id, public: ak_pub, uses: None, expires: 10_000, ephemeral: false, groups: vec!["ci".into()],
+            }),
+        ] {
+            ps.insert_signed(&o).unwrap();
+        }
+        let proof: [u8; 64] = ak_kp.sign(&redeem_bytes(&key_id, &runner, 1, 50)).as_ref().try_into().unwrap();
+        ps.insert_signed(&sign_ed(&rec_kp, Object::Redeem { key_id, device: runner, nonce: 1, at: 50, proof })).unwrap();
+        let cuts = |ps: &PersistentAccessStore| all_cut_devices(ps.store(), Some(&srv), ps.local_state(), 100);
+        let use_ask = Ask::Use(AccessVerb::Files);
+
+        let got = cuts(&ps);
+        assert!(!got.contains(&guest), "an expired enrolment is not a cut: {got:?}");
+        let (allowed, reason) = decide(ps.store(), &srv, ps.local_state(), &guest, &use_ask, 100);
+        assert!(!allowed, "the expired guest is still refused");
+        assert_ne!(reason, Reason::Freeze, "and not as frozen or removed");
+        assert!(!got.contains(&runner), "a runner recorded by a live member stays");
+
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: laptop })).unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: rec })).unwrap();
+        let got = cuts(&ps);
+        assert!(got.contains(&laptop), "a frozen member is cut");
+        assert!(got.contains(&runner), "a runner whose recorder is frozen is cut");
+        assert!(!got.contains(&guest), "the expired guest is still not reported as cut");
+    }
+
+    /// Grants and freezes confirmed in a batch (every `pending confirm`, and
+    /// `freeze` with its key revocations) are named by their item names, so a
+    /// revoke or an unfreeze can name them.
+    #[test]
+    fn revoke_and_unfreeze_name_batch_items() {
+        let dir = TempDir::new("batch-item-names");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let root = owner_fingerprint(&phrase_pk);
+        let (_, srv) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let (_, mac) = gen_ed25519();
+        let (phone_owner_kp, phone_owner_pub) = gen_ed25519();
+        let (_, phone) = gen_ed25519();
+
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(root).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, laptop, mac, phone] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519(phone_owner_pub), label: "phone".into(), held_on: Some(phone) },
+            },
+        ))
+        .unwrap();
+        let shell = Grant {
+            intro: None,
+            from: Grantee::Device(laptop),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        };
+        let batch = sign_phrase(
+            &phrase,
+            Object::Batch {
+                items: vec![
+                    BatchItem { queued_by: srv, object: Object::Tag { device: laptop, group: "laptops".into() } },
+                    BatchItem { queued_by: srv, object: Object::Grant(shell.clone()) },
+                ],
+            },
+        );
+        ps.insert_signed(&batch).unwrap();
+        let shell_ask = Ask::Use(AccessVerb::Shell);
+        let allowed = |ps: &PersistentAccessStore| {
+            decide(ps.store(), &srv, ps.local_state(), &laptop, &shell_ask, 100).0
+        };
+        assert!(allowed(&ps), "the batched grant counts");
+        let name = Signed::item_name(&Object::Grant(shell), &batch.signer);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Revoke { grant: name })).unwrap();
+        assert!(!allowed(&ps), "a revoke naming the batch item ends it");
+
+        // A rank-1 freeze in a batch, then an unfreeze naming the item.
+        let fb = sign_ed(
+            &phone_owner_kp,
+            Object::Batch {
+                items: vec![
+                    BatchItem { queued_by: phone, object: Object::Freeze { device: mac } },
+                    BatchItem { queued_by: phone, object: Object::Tag { device: mac, group: "x".into() } },
+                ],
+            },
+        );
+        ps.insert_signed(&fb).unwrap();
+        let ok = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 100);
+            Engine::new(&b.objects, &b.local, &b.world, 100).device_ok(&device_id(&mac))
+        };
+        assert!(!ok(&ps), "the batched freeze cuts");
+        let fname = Signed::item_name(&Object::Freeze { device: mac }, &fb.signer);
+        ps.insert_signed(&sign_phrase(&phrase, Object::Unfreeze { freeze: fname })).unwrap();
+        assert!(ok(&ps), "an unfreeze naming the batch item undoes it");
+    }
+
+    /// A grant to a device that is then frozen is listed as not counting,
+    /// although its signer is live and nothing revoked it.
+    #[test]
+    fn a_grant_to_a_cut_device_does_not_count_in_the_list() {
+        let dir = TempDir::new("grant-rows-cut-subject");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, srv) = gen_ed25519();
+        let (_, laptop) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: phrase_pk, label: "p".into(), held_on: None },
+            },
+        ))
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Mesh { window: 86_400, until: None })).unwrap();
+        for d in [srv, laptop] {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: d, until: None })).unwrap();
+        }
+        let shell = Grant {
+            intro: None,
+            from: Grantee::Device(laptop),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(srv),
+            until: None,
+        };
+        ps.insert_signed(&sign_phrase(&phrase, Object::Grant(shell))).unwrap();
+        let row = |ps: &PersistentAccessStore| {
+            let rows = grant_rows(ps.store(), Some(&srv), ps.local_state(), 100);
+            assert_eq!(rows.len(), 1);
+            rows[0].clone()
+        };
+        let before = row(&ps);
+        assert!(before.counts() && !before.subject_cut, "{before:?}");
+        ps.insert_signed(&sign_phrase(&phrase, Object::Freeze { device: laptop })).unwrap();
+        let after = row(&ps);
+        assert!(after.signer_live && !after.revoked && !after.ended, "{after:?}");
+        assert!(after.subject_cut && !after.counts(), "{after:?}");
     }
 
     #[test]
@@ -4592,7 +5914,7 @@ mod tests {
         .unwrap();
 
         // Rank-1 CredRm is refused by Store.
-        let r1_rm = sign_ed(&mac_owner_kp, Object::CredRm { key: PublicKey::ed25519(phone_owner_pub) });
+        let r1_rm = sign_ed(&mac_owner_kp, Object::CredRm { key: PublicKey::ed25519(phone_owner_pub), keep: vec![] });
         assert!(ps.insert_signed(&r1_rm).is_err());
 
         // Rank-1 freeze cannot be unfrozen by a credential held on the frozen device itself.

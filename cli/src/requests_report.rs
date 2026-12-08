@@ -1,6 +1,6 @@
 //! `tunlion requests --json`: what waits on this device, in one line.
 //!
-//! The same data the daemon's `list-pending` answer gives the dashboard, plus
+//! The asks the daemon's `list-pending` answer gives, plus
 //! the device counts and whose access ends soon, read straight from this
 //! device's stores (requests.json, the device store, the capability store).
 //! No control socket, so it answers on Windows and with no daemon, and it
@@ -144,7 +144,7 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let now = crate::capability::now_secs();
     let all = crate::devices_store::devices_load();
     let devices = crate::dispatch::devices_json_rows(&all).await;
-    let perms: Vec<Value> = crate::device_perms::all_device_perms(now).iter().map(crate::device_perms::to_json).collect();
+    let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
     // An ask the device's access already covers is settled, not waiting
     // (read-only here: left in the store, out of the answer).
     let requests: Vec<crate::PendingRequest> =
@@ -162,7 +162,7 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     fn req(id: u64, peer: &str, cap: &str, at: u64, status: &str) -> crate::PendingRequest {
-        crate::PendingRequest { id, peer: peer.into(), capability: cap.into(), timestamp: at, status: status.into(), granted_at: None, wants_secs: None, wants_no_end: None }
+        crate::PendingRequest { id, peer: peer.into(), capability: cap.into(), timestamp: at, status: status.into(), granted_at: None, wants_secs: None, wants_no_end: None, device: None }
     }
 
     #[test]
@@ -200,11 +200,11 @@ mod tests {
     #[test]
     fn a_capability_end_is_not_hidden_behind_the_invitation_deadline() {
         let devices = vec![
-            json!({"name": "dovm", "state": "active", "online": true, "caps": ["mount", "shell", "transfer"], "accessUntil": NOW + 60 * 86400}),
+            json!({"name": "dvps", "state": "active", "online": true, "caps": ["mount", "shell", "transfer"], "accessUntil": NOW + 60 * 86400}),
             json!({"name": "mac", "state": "active", "online": true, "caps": ["shell"], "accessUntil": null}),
         ];
         let perms = vec![
-            json!({"name": "dovm", "caps": [
+            json!({"name": "dvps", "caps": [
                 {"action": "mount", "resource": "self", "valid_until": NOW + 600, "effective": true},
                 {"action": "transfer", "resource": "self", "valid_until": null, "effective": true}]}),
             json!({"name": "mac", "caps": [
@@ -218,7 +218,7 @@ mod tests {
         let got: Vec<(String, Option<String>, u64)> = r.ending_soon.iter().map(|e| (e.name.clone(), e.cap.clone(), e.ends)).collect();
         assert_eq!(
             got,
-            vec![("dovm".into(), Some("mount".into()), NOW + 600), ("mac".into(), Some("mount".into()), NOW + 7200)]
+            vec![("dvps".into(), Some("mount".into()), NOW + 600), ("mac".into(), Some("mount".into()), NOW + 7200)]
         );
         assert!(r.ending_soon[0].heads_up(NOW));
         assert!(!r.ending_soon[1].heads_up(NOW));
@@ -230,7 +230,7 @@ mod tests {
     fn counts_your_devices_not_temporary_boxes() {
         let devices = vec![
             json!({"name": "mac", "state": "active", "online": true, "ephemeral": false, "caps": []}),
-            json!({"name": "pop-os", "state": "active", "online": false, "ephemeral": false, "caps": []}),
+            json!({"name": "studio", "state": "active", "online": false, "ephemeral": false, "caps": []}),
             json!({"name": "ci-1", "state": "active", "online": true, "ephemeral": true, "caps": []}),
             json!({"name": "ci-2", "state": "active", "online": true, "ephemeral": false, "caps": []}),
             json!({"name": "devbox", "state": "active", "online": true, "ephemeral": false, "caps": []}),
@@ -238,7 +238,7 @@ mod tests {
         ];
         let perms = vec![
             json!({"name": "mac", "tier": "FLEET", "caps": []}),
-            json!({"name": "pop-os", "tier": "FLEET", "caps": []}),
+            json!({"name": "studio", "tier": "FLEET", "caps": []}),
             json!({"name": "ci-1", "tier": "EPHEMERAL", "caps": []}),
             json!({"name": "ci-2", "tier": "EPHEMERAL", "caps": []}),
             json!({"name": "devbox", "tier": "NEEDS REVIEW", "caps": []}),
@@ -255,9 +255,9 @@ mod tests {
     #[test]
     fn a_joined_device_counts_its_siblings_and_roster_devices() {
         let devices = vec![
-            json!({"name": "dovm", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
-            json!({"name": "pop-os", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
-            json!({"name": "dgmfa", "tier": "MESH", "state": "active", "online": null, "caps": []}),
+            json!({"name": "dvps", "tier": "FLEET", "state": "active", "online": true, "caps": []}),
+            json!({"name": "studio", "tier": "FLEET", "state": "active", "online": false, "caps": []}),
+            json!({"name": "laptop", "tier": "MESH", "state": "active", "online": null, "caps": []}),
             json!({"name": "friend", "tier": "EXTERNAL", "state": "active", "online": true, "caps": []}),
         ];
         let r = report(&[], None, &devices, &[], NOW);

@@ -91,6 +91,10 @@ pub struct LinkObs<'a> {
     /// on a link of its own. Only the daemon answers the requests a warm
     /// reuse carries (a file offer, an exec, a pty, an open, a reach ping).
     pub peer_daemon: bool,
+    /// The device key this link authenticated (`access_gate::peer_device_key`:
+    /// a proven identity, or a verified overlay announce on this link). A
+    /// request addressed by key name is placed only by this, never by a name.
+    pub device_key: Option<[u8; 32]>,
 }
 
 /// Where a request goes.
@@ -112,10 +116,7 @@ pub enum Placement {
 /// link must be alive; a non-direct link must also not have gone quiet past
 /// `WARM_RELAY_STALE_MS`, since that is a relay path that may already be evicted.
 pub fn eligible(l: &LinkObs<'_>, peer: &str) -> bool {
-    let reaches_peer = (l.identity_known
-        && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
-        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer));
-    reaches_peer
+    reaches_peer(l, peer)
         && l.has_transport
         && l.alive
         && (l.direct || l.idle_ms < WARM_RELAY_STALE_MS)
@@ -126,10 +127,10 @@ pub fn eligible(l: &LinkObs<'_>, peer: &str) -> bool {
 ///
 /// A link that proved the right identity can still end at a command process
 /// of that device rather than at its daemon: on 2026-11-29 a `tunlion shell
-/// dovm` running on pop-os held three direct links to dovm, all proven as
-/// 'pop-os', while pop-os's daemon held a WebRTC one. dovm's warm `send` to
-/// pop-os was placed on a shell client's link (direct beats relay), the
-/// client never answered the offer, and the send failed after 60 s; dovm's
+/// dvps` running on studio held three direct links to dvps, all proven as
+/// 'studio', while studio's daemon held a WebRTC one. dvps's warm `send` to
+/// studio was placed on a shell client's link (direct beats relay), the
+/// client never answered the offer, and the send failed after 60 s; dvps's
 /// warm `exec` was placed there too, missed its preflight pong, and dropped
 /// the link as a zombie, cutting the user's shell. A link whose peer never
 /// said it is a daemon is not a place for a request; a cold dial reaches the
@@ -152,6 +153,11 @@ pub fn serves_requests(l: &LinkObs<'_>, peer: &str) -> bool {
 /// Ties are broken by the lexicographically smallest pid, not by iteration
 /// order, so the same link set always yields the same placement.
 pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
+    // A key name that reaches links of more than one device names no device:
+    // refuse to guess (never a placement on either).
+    if key_name_ambiguous(peer, links) {
+        return Placement::Establish;
+    }
     let decision = links
         .iter()
         .filter(|l| serves_requests(l, peer))
@@ -196,6 +202,29 @@ pub fn place(_work: Work, peer: &str, links: &[LinkObs<'_>]) -> Placement {
     }
 
     decision
+}
+
+/// Does this link reach `peer`: by the name it proved, by an exact
+/// authenticated LAN reservation, or by a key name of the key it
+/// authenticated? Routing only. Pure.
+fn reaches_peer(l: &LinkObs<'_>, peer: &str) -> bool {
+    (l.identity_known && l.verified_name.is_some_and(|n| n.eq_ignore_ascii_case(peer)))
+        || l.lan_device_name.is_some_and(|n| n.eq_ignore_ascii_case(peer))
+        || l.device_key.is_some_and(|k| crate::petname::key_name_matches(peer, &k))
+}
+
+/// Does the key name `peer` reach links of more than one device among
+/// `links`: two authenticated keys, or a key on one link and a proved name
+/// (equal to that key name) on a link that names another key or none? Pure.
+pub fn key_name_ambiguous(peer: &str, links: &[LinkObs<'_>]) -> bool {
+    if !crate::petname::is_key_name(peer) {
+        return false;
+    }
+    let mut ids = links.iter().filter(|l| reaches_peer(l, peer)).map(|l| l.device_key);
+    match ids.next() {
+        Some(first) => ids.any(|k| k != first),
+        None => false,
+    }
 }
 
 /// A link's lifetime for placement. Unknown ranks as youngest (0 ms), so it
@@ -300,7 +329,7 @@ pub enum WarmDecision {
 /// (#246: a build mid-establish, or a `shell`/`forward` command process of
 /// the device on a link of its own) does not stand for the device: on
 /// 2026-12-01 a never-answering sid's ladder and a FleetSibling CLI link
-/// each kept dovm from dialling the Mac's daemon (#892). Such a link is still
+/// each kept dvps from dialling the Mac's daemon (#892). Such a link is still
 /// never re-dialled or torn down from here; its sid is just not a candidate.
 ///
 /// Otherwise dial one of the sids actually present for the device that has
@@ -605,7 +634,68 @@ mod tests {
             idle_ms: 0,
             age_ms: Some(0),
             peer_daemon: true,
+            device_key: None,
         }
+    }
+
+    /// A key-joined runner's link: no name proved, no pair trust, only the
+    /// key its overlay announce proved.
+    fn keyed<'a>(pid: &'a str, key: [u8; 32]) -> LinkObs<'a> {
+        LinkObs { verified_name: None, identity_known: false, device_key: Some(key), ..obs(pid, None) }
+    }
+
+    #[test]
+    fn a_request_by_key_name_rides_the_link_that_authenticated_that_key() {
+        let mut a = [0u8; 32];
+        a[0] = 0xab;
+        let full = hex::encode(a);
+        let kn = crate::petname::key_name(&a);
+        let link = keyed("runner", a);
+        for name in [kn.as_str(), full.as_str(), &full[..32], &kn.to_ascii_uppercase()] {
+            assert_eq!(
+                place(Work::Interactive, name, &[link.clone()]),
+                Placement::Reuse { pid: "runner".into() },
+                "{name}"
+            );
+        }
+        // Too short to be a key name, or not a prefix of the key: no placement.
+        for name in [&kn[..16], "ab00000000000000000f", "runner", "ci-worker-1"] {
+            assert_eq!(place(Work::Interactive, name, &[link.clone()]), Placement::Establish, "{name}");
+        }
+        // A link with no authenticated key is never reached by a key name,
+        // whatever name it proved.
+        let named = obs("named", Some(&kn));
+        let unkeyed = LinkObs { device_key: None, ..keyed("x", a) };
+        assert_eq!(place(Work::Interactive, &full, &[unkeyed]), Placement::Establish);
+        // A proved petname equal to a key name still reaches its own link
+        // (exact-name rule, unchanged).
+        assert_eq!(place(Work::Interactive, &kn, &[named]), Placement::Reuse { pid: "named".into() });
+    }
+
+    #[test]
+    fn a_key_name_that_reaches_two_devices_places_nothing() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        a[31] = 1;
+        b[31] = 2;
+        let kn = crate::petname::key_name(&a);
+        assert_eq!(kn, crate::petname::key_name(&b));
+        let links = [keyed("a", a), keyed("b", b)];
+        assert_eq!(place(Work::Interactive, &kn, &links), Placement::Establish);
+        // The full key picks exactly one.
+        assert_eq!(
+            place(Work::Interactive, &hex::encode(b), &links),
+            Placement::Reuse { pid: "b".into() }
+        );
+        // Two links to ONE device are not ambiguous.
+        let links = [keyed("a1", a), keyed("a2", a)];
+        assert!(matches!(place(Work::Interactive, &kn, &links), Placement::Reuse { .. }));
+        // A link that PROVED a petname equal to another device's key name,
+        // beside that device's keyed link: two devices, no placement.
+        let named = LinkObs { device_key: Some(b), ..obs("named", Some(&kn)) };
+        assert_eq!(place(Work::Interactive, &kn, &[keyed("a", a), named.clone()]), Placement::Establish);
+        let unkeyed_named = obs("named", Some(&kn));
+        assert_eq!(place(Work::Interactive, &kn, &[keyed("a", a), unkeyed_named]), Placement::Establish);
     }
 
     #[test]
@@ -614,30 +704,30 @@ mod tests {
         // `tunlion shell` it runs holds a younger DIRECT one, both proven as
         // the same device. The request goes to the daemon's link, in either
         // order, though direct and age would both have picked the client.
-        let mut daemon = obs("daemon", Some("pop-os"));
+        let mut daemon = obs("daemon", Some("studio"));
         daemon.age_ms = Some(140_000);
-        let mut shell = obs("shell", Some("pop-os"));
+        let mut shell = obs("shell", Some("studio"));
         shell.direct = true;
         shell.age_ms = Some(18_000);
         shell.peer_daemon = false;
         for links in [[daemon.clone(), shell.clone()], [shell.clone(), daemon.clone()]] {
             assert_eq!(
-                place(Work::Interactive, "pop-os", &links),
+                place(Work::Interactive, "studio", &links),
                 Placement::Reuse { pid: "daemon".into() }
             );
         }
         // An older client link does not win on age either.
         shell.age_ms = Some(900_000);
         assert_eq!(
-            place(Work::Interactive, "pop-os", &[shell.clone(), daemon]),
+            place(Work::Interactive, "studio", &[shell.clone(), daemon]),
             Placement::Reuse { pid: "daemon".into() }
         );
         // With only the client's link, the request dials the daemon cold.
         for w in [Work::Interactive, Work::Bulk { bytes: 23 << 20 }, Work::Mesh] {
-            assert_eq!(place(w, "pop-os", &[shell.clone()]), Placement::Establish);
+            assert_eq!(place(w, "studio", &[shell.clone()]), Placement::Establish);
         }
         // The client's link still reaches the device (dedup), it just serves nothing.
-        assert!(eligible(&shell, "pop-os") && !serves_requests(&shell, "pop-os"));
+        assert!(eligible(&shell, "studio") && !serves_requests(&shell, "studio"));
     }
 
     #[test]

@@ -73,12 +73,21 @@ wait_gone() {
 }
 
 # $1 = config dir, $2 = lease, $3 = log name. A box that joins and serves in
-# one command, exactly as the CI workflow does it.
+# one command, exactly as the CI workflow does it. The shell it serves the
+# owner is an owner-proof grant in the box's own access store (runner_grant).
 start_runner() {
   env TUNLION_CONFIG_DIR="$1" TUNLION_AUTH_KEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE="$2" \
-    "$BIN" --server "$SERVER" up --dir "$1-drop" --shell-only alpha --i-know --no-interactive \
+    "$BIN" --server "$SERVER" up --dir "$1-drop" --no-interactive \
     >"$WORK/$3.log" 2>&1 &
   FIX_PIDS+=($!)
+}
+
+# $1 = box config dir: grant the owner shell on the box, once it has joined.
+runner_grant() {
+  local i
+  for i in $(seq 1 30); do [ -f "$1/overlay.ed25519" ] && break; sleep 1; done
+  access_allow "$1" "$DA" shell >"$1-grant.log" 2>&1 \
+    || bad "setup: granting the owner shell on $(basename "$1") failed: $(tail -3 "$1-grant.log" | tr '\n' ' ')"
 }
 
 start_backend
@@ -98,6 +107,7 @@ fs_cli 45 "${O_ENV[@]}" "$BIN" --server "$SERVER" add --for runner --name worker
 T1=$(now)
 start_runner "$W1" "${LEASE1}s" runner1
 for _ in $(seq 1 40); do [ -n "$(owner_record worker)" ] && break; sleep 1; done
+runner_grant "$W1"
 sleep 3
 
 # ==================================================================== GATE E0 ==
@@ -133,7 +143,9 @@ import re,sys
 text=re.sub(r'\x1b\[[0-9;]*m','',open(sys.argv[1]).read())
 section=None; seen={}
 for line in text.splitlines():
-    m=re.match(r'\s+\S+\s+([A-Z][A-Z ]+?)\s+/',line)
+    # A heading sits at a 2-space indent; rows at 4, so an all-caps
+    # device name (NAS) is never read as a heading.
+    m=re.match(r'^  ([A-Z][A-Z -]*[A-Z])(\s{2}|$)',line)
     if m: section=m.group(1).strip(); continue
     if not line.strip(): section=None; continue
     # The DEVICE row: the first section that names it. INVITATIONS, further
@@ -194,6 +206,7 @@ say "E6: a second box from the same invitation is reachable, under the freed nam
 T2=$(now)
 start_runner "$W2" "${LEASE2}s" runner2
 for _ in $(seq 1 30); do [ -n "$(owner_record worker)" ] && break; sleep 1; done
+runner_grant "$W2"
 sleep 2
 OUT6=$(timeout 30 "${O_ENV[@]}" "$BIN" --server "$SERVER" exec worker -- /bin/echo EPH-EXEC-2 2>"$WORK/E6.err" </dev/null)
 rc6=$?

@@ -42,7 +42,6 @@ use std::sync::{Arc, Mutex};
 use filament_transport::clock::Instant;
 use std::time::Duration;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 /// The code's own lifetime, matching the server's `pair-create` TTL.
 const CODE_TTL: Duration = Duration::from_secs(600);
@@ -291,6 +290,32 @@ enum Partner {
     NotOurs,
 }
 
+/// May a link carry the transfer yet? A code ceremony, a direct link (born
+/// verified by the pair-secret key) and a LAN link (authenticated device
+/// reservation) may; anything that only matched a roster channel hash must
+/// first PROVE the pairing secret over this link's fingerprints. This is the
+/// whole gate: a channel is a dial hint, never identity.
+fn may_carry(use_code: bool, direct: bool, lan: bool, proven: bool) -> bool {
+    use_code || direct || lan || proven
+}
+
+/// Is `offered` the peer's proof of the pairing secret over THIS link? The MAC
+/// covers the prover's uid and both DTLS fingerprints, so a proof made for
+/// another link, or by a session that does not hold the secret, does not match.
+pub fn peer_proof_ok(
+    secret: &str,
+    peer_uid: &str,
+    my_uid: &str,
+    my_fp: &str,
+    their_fp: &str,
+    offered: &str,
+) -> bool {
+    crate::recv::dispatch::mac_eq(
+        offered,
+        &proof_for(secret, peer_uid, peer_uid, my_uid, my_fp, their_fp),
+    )
+}
+
 async fn offer_unfinished(
     outgoing: &Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
     t: &Arc<dyn Transport>,
@@ -413,7 +438,7 @@ pub async fn drive(
         ports.host.clone(),
     );
 
-    let mut stream_tasks: Vec<JoinHandle<()>> = Vec::new();
+    let mut stream_tasks = crate::send::stream::StreamTasks::default();
     let result = match cancel
         .run(drive_over(
             &request,
@@ -440,7 +465,7 @@ pub async fn drive(
     // then drops the WebRTC/QUIC transports, and `Signaling::shutdown` sends the
     // Socket.IO disconnect, closes the websocket, and joins the reader and
     // forwarder. The forwarder's own timeout bounds a peer that ignores Close.
-    for task in stream_tasks {
+    for task in stream_tasks.drain() {
         task.abort();
         let _ = task.await;
     }
@@ -462,7 +487,7 @@ async fn drive_over(
     sess: &mut Session,
     rx: &mut mpsc::UnboundedReceiver<Ev>,
     conn: &mut Conn,
-    stream_tasks: &mut Vec<JoinHandle<()>>,
+    stream_tasks: &mut crate::send::stream::StreamTasks,
     outgoing: Arc<tokio::sync::Mutex<Vec<Outgoing>>>,
     known_target: Option<(String, String)>,
 ) -> Result<SendSummary, SendFailure> {
@@ -516,6 +541,12 @@ async fn drive_over(
     let mut pake_deadline: Option<Instant> = None;
     let mut pake_heard: HashSet<String> = HashSet::new();
     let mut code_used = !use_code && known_target.is_none();
+    // A known device whose key proves itself (a browser) is sent to only on a
+    // link that proved that key: the pair secret that finds it is readable by
+    // its page, the key is not.
+    let mut key_gate = known_target
+        .as_ref()
+        .and_then(|(name, _)| KeyGate::for_record(ports.host.as_ref(), name));
     let mut code_info: Option<CodeInfo> = None;
     let mut code_deadline: Option<Instant> = None;
     let mut code_sent_to_caller = false;
@@ -529,6 +560,13 @@ async fn drive_over(
         .unwrap_or_else(|| Instant::now() + CLAIM_WINDOW);
     let mut last_activity = Instant::now();
     let mut established = false;
+    // Links that have PROVED the target's pairing secret back to us, with the
+    // link generation they proved on. A roster channel match only says which
+    // link MIGHT be the device: until the peer proves over this link's
+    // fingerprints, the link is neither active nor offered a single byte, and a
+    // rebuilt link has a new generation that must prove again.
+    let mut peer_proven: std::collections::HashMap<String, (u32, u64)> =
+        std::collections::HashMap::new();
     let mut sent_all_at: Option<Instant> = None;
     let mut ack_reprobed = false;
     let mut stored: HashMap<String, String> = HashMap::new();
@@ -892,7 +930,7 @@ async fn drive_over(
                 }
                 if matches!(
                     data["type"].as_str(),
-                    Some("pake-msg") | Some("pake-confirm")
+                    Some("pake-msg") | Some("pake-confirm") | Some("pake-refused")
                 ) {
                     if let Some(cer) = send_cer.as_mut() {
                         pake_heard.insert(from.clone());
@@ -951,6 +989,11 @@ async fn drive_over(
                                 }
                             }
                             PakeInbound::Abort(why) => {
+                                // Tell the other side the code did not match, so it ends with
+                                // that instead of waiting out its deadline.
+                                if let Some(refusal) = cer.take_refusal() {
+                                    sio.emit("signal", json!({ "to": from, "data": refusal })).await.ok();
+                                }
                                 return Err(SendFailure::refused(format!(
                                     "transfer REFUSED: {why}. Nothing was sent; ask for a fresh code"
                                 )));
@@ -997,7 +1040,48 @@ async fn drive_over(
                     let proves = known_target
                         .as_ref()
                         .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec));
-                    if proves {
+                    // A direct link is born verified by the pair-secret key, and
+                    // a LAN link by its authenticated device reservation. Any
+                    // other link only matched a channel hash, so it must prove
+                    // before it can carry the transfer.
+                    let link = conn.link(&pid);
+                    let direct = link.is_some_and(|l| l.direct);
+                    let lan = link.is_some_and(|l| l.lan_binding.is_some());
+                    // Prove ourselves BEFORE asking for the slot: the proof is
+                    // an HMAC over this link, carries no file information, and
+                    // a receiver that never bound the link answers only in
+                    // response to it. Nothing is offered until it proves back.
+                    if proves && !direct && !use_code {
+                        let sec = link.and_then(|l| l.expected_secret.clone()).map(|(_, s)| s);
+                        if let Some(sec) = sec {
+                            // The SAME source the verifier uses: the DTLS peer
+                            // fingerprints, not the identity channel binding.
+                            let fps = match conn.link(&pid).and_then(|l| l.peer.clone()) {
+                                Some(p) => p.fingerprints().await,
+                                None => None,
+                            };
+                            if let Some((my_fp, their_fp)) = fps {
+                                if let Some(l) = conn.link(&pid) {
+                                    t.send_control(&json!({
+                                        "type": "pair-proof",
+                                        "mac": proof_for(&sec, &conn.my_uid, &conn.my_uid, l.uid.as_deref().unwrap_or(""), &my_fp, &their_fp),
+                                    }))
+                                    .await
+                                    .map_err(internal)?;
+                                }
+                            }
+                        }
+                    }
+                    let proven_here = {
+                        let epoch = conn.transport_epoch(&pid);
+                        epoch.is_some() && peer_proven.get(&pid).copied() == epoch
+                    };
+                    if proves
+                        && (may_carry(use_code, direct, lan, proven_here) || key_gate.is_some())
+                    {
+                        // A key-possession target (a browser) is claimed only so
+                        // the challenge below can be sent; nothing is offered
+                        // until that challenge is answered.
                         conn.active = Some(pid.clone());
                     }
                 }
@@ -1030,6 +1114,16 @@ async fn drive_over(
                 if use_code && !is_direct && !pake_done {
                     continue;
                 }
+                if let Some(gate) = key_gate.as_mut() {
+                    let fps = conn.proof_fps(&pid).await;
+                    let fps = fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+                    if !gate.proven_on(&pid, fps) {
+                        if let Some(challenge) = gate.challenge(&pid, fps) {
+                            t.send_control(&challenge).await.map_err(internal)?;
+                        }
+                        continue;
+                    }
+                }
                 // A code offers only on the link its ceremony confirmed (or that
                 // ceremony's own direct promotion), never on a rebuilt one.
                 // Offers are bound to the code-authorized link.
@@ -1041,6 +1135,23 @@ async fn drive_over(
                     }
                     continue;
                 }
+                // Point of use: whatever made this link active (adoption, a
+                // reconnect, a channel match), an unproven channel-bound link
+                // carries nothing. A direct link is keyed by the pair secret, a
+                // LAN link by its reservation, a code ceremony authenticated the
+                // session, and anything else must have passed the peer's proof
+                // or the key-possession challenge above.
+                let (direct, lan) = conn
+                    .link(&pid)
+                    .map(|l| (l.direct, l.lan_binding.is_some()))
+                    .unwrap_or((false, false));
+                let proven_here = {
+                    let epoch = conn.transport_epoch(&pid);
+                    epoch.is_some() && peer_proven.get(&pid).copied() == epoch
+                };
+                if !may_carry(use_code, direct, lan, proven_here) {
+                    continue;
+                }
                 offer_unfinished(&outgoing, &t).await?;
             }
             Ev::Control(pid, v) => match v["type"].as_str() {
@@ -1049,10 +1160,51 @@ async fn drive_over(
                 }
                 Some("identity-nonce-challenge") => {
                     if let Some(t) = conn.transport_of(&pid) {
-                        ports.identity.respond_to_identity_challenge(&t, &v).await;
+                        let fps = conn.proof_fps(&pid).await;
+                        ports.identity.respond_to_identity_challenge(&t, &v, fps).await;
+                    }
+                }
+                Some("identity-expose" | "identity-unavailable") if key_gate.is_some() => {
+                    let fps = conn.proof_fps(&pid).await;
+                    let gate = key_gate.as_mut().expect("checked");
+                    match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
+                        KeyAnswer::Proven => {
+                            // The challenge was answered over this link: the
+                            // peer proved the device key, so it may carry now.
+                            if let Some(epoch) = conn.transport_epoch(&pid) {
+                                peer_proven.insert(pid.clone(), epoch);
+                            }
+                            if let Some(t) = conn.transport_of(&pid) {
+                                established = true;
+                                last_activity = Instant::now();
+                                offer_unfinished(&outgoing, &t).await?;
+                            }
+                        }
+                        KeyAnswer::Refused(why) => {
+                            let name = known_target.as_ref().map(|(n, _)| n.as_str()).unwrap_or("the receiver");
+                            return Err(SendFailure::denied(format!(
+                                "nothing was sent: '{name}' did not prove the device key it was paired with ({why}). Pair it again"
+                            )));
+                        }
+                        KeyAnswer::Ignored => {}
                     }
                 }
                 Some("file-accept") => {
+                    // Bytes and delivery truth belong to the PROVED target
+                    // only; a rebuilt link must prove again.
+                    let may = {
+                        let (direct, lan) = conn
+                            .link(&pid)
+                            .map(|l| (l.direct, l.lan_binding.is_some()))
+                            .unwrap_or((false, false));
+                        let epoch = conn.transport_epoch(&pid);
+                        let proven = epoch.is_some() && peer_proven.get(&pid).copied() == epoch;
+                        conn.is_active(&pid) && may_carry(use_code, direct, lan, proven)
+                    };
+                    if !may {
+                        continue;
+                    }
+
                     if use_code
                         && !code_answer_admitted("file-accept", conn.holds_code_authority(&pid).await)
                     {
@@ -1084,7 +1236,9 @@ async fn drive_over(
                     let source_failed = source_failed.clone();
                     let log = ports.log.clone();
                     let present = ports.present.clone();
-                    stream_tasks.push(tokio::spawn(async move {
+                    let stream_id = id.clone();
+                    stream_tasks.start(stream_id, |stop| tokio::spawn(async move {
+                        let replaced = stop.clone();
                         match crate::send::stream::stream_one(
                             out,
                             transports,
@@ -1095,9 +1249,12 @@ async fn drive_over(
                             tx2.clone(),
                             log,
                             present,
+                            stop,
                         )
                         .await
                         {
+                            // Replaced by a later accept: the new stream reports.
+                            _ if replaced.load(std::sync::atomic::Ordering::SeqCst) => {}
                             Ok(()) => {
                                 let _ = tx2.send(Ev::TransferDone(id));
                             }
@@ -1116,6 +1273,21 @@ async fn drive_over(
                     }));
                 }
                 Some("file-decline") => {
+                    // Bytes and delivery truth belong to the PROVED target
+                    // only; a rebuilt link must prove again.
+                    let may = {
+                        let (direct, lan) = conn
+                            .link(&pid)
+                            .map(|l| (l.direct, l.lan_binding.is_some()))
+                            .unwrap_or((false, false));
+                        let epoch = conn.transport_epoch(&pid);
+                        let proven = epoch.is_some() && peer_proven.get(&pid).copied() == epoch;
+                        conn.is_active(&pid) && may_carry(use_code, direct, lan, proven)
+                    };
+                    if !may {
+                        continue;
+                    }
+
                     let holds = !use_code || conn.holds_code_authority(&pid).await;
                     let id = v["id"].as_str().unwrap_or_default();
                     let why = v["error"].as_str().filter(|e| !e.trim().is_empty());
@@ -1133,6 +1305,21 @@ async fn drive_over(
                     }
                 }
                 Some("delivery-ack") => {
+                    // Bytes and delivery truth belong to the PROVED target
+                    // only; a rebuilt link must prove again.
+                    let may = {
+                        let (direct, lan) = conn
+                            .link(&pid)
+                            .map(|l| (l.direct, l.lan_binding.is_some()))
+                            .unwrap_or((false, false));
+                        let epoch = conn.transport_epoch(&pid);
+                        let proven = epoch.is_some() && peer_proven.get(&pid).copied() == epoch;
+                        conn.is_active(&pid) && may_carry(use_code, direct, lan, proven)
+                    };
+                    if !may {
+                        continue;
+                    }
+
                     let holds = !use_code || conn.holds_code_authority(&pid).await;
                     let id = v["id"].as_str().unwrap_or_default();
                     let mut out = outgoing.lock().await;
@@ -1141,6 +1328,61 @@ async fn drive_over(
                     }
                     if let Some(name) = v["stored"].as_str() {
                         stored.insert(id.to_string(), name.to_string());
+                    }
+                }
+                // The peer proves the pairing secret over THIS link's
+                // fingerprints. Only a passing proof makes a channel-bound link
+                // the target; anything else stays a dial hint.
+                Some("pair-proof") => {
+                    let Some((target_name, secret)) = known_target.clone() else { continue };
+                    if !conn.link_matches_device(&pid, &target_name, &secret) {
+                        continue;
+                    }
+                    let Some(l) = conn.link(&pid) else { continue };
+                    if l.direct || l.lan_binding.is_some() {
+                        continue;
+                    }
+                    let peer_uid = l.uid.clone().unwrap_or_default();
+                    // Our own install's proof is not evidence: a self-connect
+                    // never names the target.
+                    if peer_uid.is_empty()
+                        || ports.host.is_self_uid(&conn.my_uid, Some(peer_uid.as_str()))
+                    {
+                        continue;
+                    }
+                    // The SAME fingerprint source the prover used.
+                    let fps = match &l.peer {
+                        Some(p) => p.fingerprints().await,
+                        None => None,
+                    };
+                    let Some((my_fp, their_fp)) = fps else { continue };
+                    let Some(offered) = v["mac"].as_str() else { continue };
+                    if !peer_proof_ok(&secret, &peer_uid, &conn.my_uid, &my_fp, &their_fp, offered) {
+                        continue;
+                    }
+                    // A provesKey record (a browser) is proved only by the key
+                    // challenge: its page can read the pair secret.
+                    if !crate::conn::link_proves_recorded_key(
+                        ports.host.as_ref(),
+                        l,
+                        &target_name,
+                        Some((my_fp.as_str(), their_fp.as_str())),
+                    ) {
+                        continue;
+                    }
+                    if use_code && !conn.holds_code_authority(&pid).await {
+                        continue;
+                    }
+                    if let Some(epoch) = conn.transport_epoch(&pid) {
+                        peer_proven.insert(pid.clone(), epoch);
+                    }
+                    if !conn.is_active(&pid) {
+                        conn.active = Some(pid.clone());
+                    }
+                    if let Some(t) = conn.transport_of(&pid) {
+                        established = true;
+                        last_activity = Instant::now();
+                        offer_unfinished(&outgoing, &t).await?;
                     }
                 }
                 Some("pair-proof-ack") => {
@@ -1194,7 +1436,7 @@ async fn drive_over(
     // The success path joins every transfer it started before reporting the
     // summary; an error/cancel path leaves them to `drive`'s teardown, which
     // aborts and joins the same vector.
-    for task in stream_tasks.drain(..) {
+    for task in stream_tasks.drain() {
         let _ = task.await;
     }
     let out = outgoing.lock().await;
@@ -1254,5 +1496,254 @@ mod tests {
         let code = now.checked_sub(Duration::from_secs(1));
         assert!(claim_expired(false, now, claim, code));
         assert!(!claim_expired(false, now, claim, None));
+    }
+}
+
+/// The send side of a device whose key proves itself on every link (a
+/// browser's record, `provesKey`): offers go only to a link that answered our
+/// challenge with that key, bound to the link's DTLS fingerprints (`0x03`),
+/// and only while the link still has those fingerprints (a transport rebuilt
+/// under the same link id proves again). Pure over its inputs except the
+/// challenge nonce.
+pub struct KeyGate {
+    key: [u8; 32],
+    own: [u8; 32],
+    /// Per link: the nonce sent and the fingerprints it was sent on.
+    nonces: HashMap<String, ([u8; 32], (String, String))>,
+    /// The link and fingerprints the key was proven on.
+    proven: Option<(String, (String, String))>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeyAnswer {
+    Proven,
+    Refused(String),
+    Ignored,
+}
+
+impl KeyGate {
+    /// The gate for the device recorded as `name`, when its key must be proven.
+    pub fn for_record(host: &dyn HostServices, name: &str) -> Option<KeyGate> {
+        if !host.device_proves_key(name) {
+            return None;
+        }
+        // Fail closed: a provesKey record without a key, or a sender without
+        // one, gates every link shut.
+        let key = host.device_cert_for(name).map(|c| c.device_pub).unwrap_or([0; 32]);
+        let own = host.device_pubkey_bytes().unwrap_or([0; 32]);
+        Some(KeyGate { key, own, nonces: HashMap::new(), proven: None })
+    }
+
+    /// Proven on `pid`, with the fingerprints it has now (`fps`: ours, theirs).
+    pub fn proven_on(&self, pid: &str, fps: Option<(&str, &str)>) -> bool {
+        match (&self.proven, fps) {
+            (Some((p, (a, b))), Some(cur)) => p == pid && crate::conn::same_fps((a, b), cur),
+            _ => false,
+        }
+    }
+
+    /// The challenge for link `pid` on fingerprints `fps`: once per link and
+    /// fingerprints (a rebuilt transport is challenged again). None while the
+    /// fingerprints are unknown.
+    pub fn challenge(&mut self, pid: &str, fps: Option<(&str, &str)>) -> Option<Value> {
+        let fps = fps?;
+        if self.nonces.get(pid).is_some_and(|(_, (a, b))| crate::conn::same_fps((a, b), fps)) {
+            return None;
+        }
+        let mut nonce = [0u8; 32];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).ok()?;
+        self.nonces.insert(pid.to_string(), (nonce, (fps.0.to_string(), fps.1.to_string())));
+        Some(json!({
+            "type": "identity-nonce-challenge",
+            "nonce": hex::encode(nonce),
+            "receiver_device_pub": hex::encode(self.own),
+            "binding_type": 0x03,
+        }))
+    }
+
+    /// The peer's answer on `pid` (`identity-expose` or `identity-unavailable`),
+    /// with the link's fingerprints now. An answer that cannot be checked yet
+    /// (fingerprints unknown, or not the ones challenged on) is not an answer.
+    pub fn answer(&mut self, pid: &str, v: &Value, fps: Option<(&str, &str)>) -> KeyAnswer {
+        let Some(cur) = fps else { return KeyAnswer::Ignored };
+        let Some((nonce, (a, b))) = self.nonces.get(pid) else { return KeyAnswer::Ignored };
+        if !crate::conn::same_fps((a, b), cur) || v["nonce"].as_str() != Some(hex::encode(nonce).as_str()) {
+            return KeyAnswer::Ignored;
+        }
+        if v["type"].as_str() == Some("identity-unavailable") {
+            return KeyAnswer::Refused("it holds no device key".into());
+        }
+        if v["binding_type"].as_u64() != Some(0x03) {
+            return KeyAnswer::Refused("not a link-bound proof".into());
+        }
+        match crate::recv::identity::check_expose(v, nonce, Some(self.own), Some(cur)) {
+            Ok(cert) if cert.device_pub == self.key => {
+                self.proven = Some((pid.to_string(), (cur.0.to_string(), cur.1.to_string())));
+                KeyAnswer::Proven
+            }
+            Ok(_) => KeyAnswer::Refused("it answered with another key".into()),
+            Err(why) => KeyAnswer::Refused(why.to_string()),
+        }
+    }
+}
+
+/// A send to a browser's record goes only to a link that proved its key: the
+/// pair secret alone (which the page can read) receives nothing.
+#[cfg(test)]
+mod key_gate_tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::path::PathBuf;
+
+    const BROWSER_KEY: &str = include_str!("../../../../proofs/browser_key_vectors.json");
+
+    struct Records {
+        cert: filament_id::DeviceCert,
+        proves_key: bool,
+        own: [u8; 32],
+    }
+
+    impl HostServices for Records {
+        fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
+        fn devices_load(&self) -> Vec<(String, String)> { Vec::new() }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+        fn rejoin_unwarned(&self) -> Duration { crate::host::NoHost.rejoin_unwarned() }
+        fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+        fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
+        fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
+        fn roster_snapshot_json(&self) -> Option<String> { None }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn config_dir(&self) -> PathBuf { PathBuf::new() }
+        fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
+            (name == "browser").then(|| self.cert.clone())
+        }
+        fn device_proves_key(&self, name: &str) -> bool { name == "browser" && self.proves_key }
+        fn device_pubkey_bytes(&self) -> Option<[u8; 32]> { Some(self.own) }
+    }
+
+    fn vector() -> (Value, Ed25519KeyPair, Records) {
+        let d: Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&hex::decode(d["pkcs8"].as_str().unwrap()).unwrap()).unwrap();
+        let cert = filament_id::DeviceCert::from_json(&d["cert"]).unwrap();
+        let own: [u8; 32] = hex::decode(d["receiver_device_pub"].as_str().unwrap()).unwrap().try_into().unwrap();
+        assert_eq!(kp.public_key().as_ref(), &cert.device_pub[..]);
+        (d, kp, Records { cert, proves_key: true, own })
+    }
+
+    fn answer(d: &Value, kp: &Ed25519KeyPair, cert: &filament_id::DeviceCert, ch: &Value, fps: (&str, &str)) -> Value {
+        let nonce: [u8; 32] = hex::decode(ch["nonce"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let own: [u8; 32] = hex::decode(ch["receiver_device_pub"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let msg = crate::recv::identity::link_possession_message(&nonce, fps.0, fps.1, cert, &own);
+        json!({"type": "identity-expose", "v": 2, "binding_type": 3, "nonce": ch["nonce"].clone(),
+               "cert": d["cert"].clone(), "possession_sig": hex::encode(kp.sign(&msg).as_ref())})
+    }
+
+    #[test]
+    fn only_a_link_that_proved_the_recorded_key_is_sent_to() {
+        let (d, kp, host) = vector();
+        let fps = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
+        let mut gate = KeyGate::for_record(&host, "browser").expect("a provesKey record is gated");
+        assert!(!gate.proven_on("l1", Some(fps)), "nothing is proven before a challenge");
+        assert!(gate.challenge("l1", None).is_none(), "no challenge while the fingerprints are unknown");
+        let ch = gate.challenge("l1", Some(fps)).expect("one challenge per link and fingerprints");
+        assert!(gate.challenge("l1", Some((fps.1, fps.0))).is_none());
+        // The pair-secret holder without the key: it can only say it has none.
+        let none = json!({"type": "identity-unavailable", "nonce": ch["nonce"].clone()});
+        assert!(matches!(gate.answer("l1", &none, Some(fps)), KeyAnswer::Refused(_)));
+        assert!(!gate.proven_on("l1", Some(fps)));
+        // Another key, properly bound: refused.
+        let other = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let mut other_cert = host.cert.clone();
+        other_cert.device_pub = other.public_key().as_ref().try_into().unwrap();
+        other_cert.user_pub = other_cert.device_pub;
+        let mut canon = b"filament/identity-device-cert/v1".to_vec();
+        canon.extend_from_slice(&other_cert.device_pub);
+        canon.extend_from_slice(&other_cert.user_pub);
+        canon.extend_from_slice(&other_cert.expires.to_le_bytes());
+        canon.extend_from_slice(&other_cert.issued.to_le_bytes());
+        other_cert.sig = other.sign(&canon).as_ref().try_into().unwrap();
+        let mut wrong = answer(&d, &other, &other_cert, &ch, fps);
+        wrong["cert"] = other_cert.to_json();
+        assert!(matches!(gate.answer("l1", &wrong, Some(fps)), KeyAnswer::Refused(_)));
+        // The recorded key, signed for another link's fingerprints: refused.
+        let elsewhere = answer(&d, &kp, &host.cert, &ch, ("SHA-256 AA:BB", fps.1));
+        assert!(matches!(gate.answer("l1", &elsewhere, Some(fps)), KeyAnswer::Refused(_)));
+        // A stale nonce, or fingerprints not known yet: not an answer at all.
+        let mut stale = answer(&d, &kp, &host.cert, &ch, fps);
+        stale["nonce"] = json!(hex::encode([1u8; 32]));
+        assert_eq!(gate.answer("l1", &stale, Some(fps)), KeyAnswer::Ignored);
+        let ok = answer(&d, &kp, &host.cert, &ch, (fps.1, fps.0));
+        assert_eq!(gate.answer("l1", &ok, None), KeyAnswer::Ignored);
+        // The recorded key, bound to this link: proven, on this link only.
+        assert_eq!(gate.answer("l1", &ok, Some(fps)), KeyAnswer::Proven);
+        assert!(gate.proven_on("l1", Some(fps)) && !gate.proven_on("l2", Some(fps)));
+        // The same link id, its transport rebuilt with other fingerprints:
+        // not proven, and challenged again before anything is offered.
+        let rebuilt = (fps.0, "SHA-256 10:32:54:76:98:BA:DC:FE:00");
+        assert!(!gate.proven_on("l1", Some(rebuilt)), "a proof holds only on the fingerprints it signed");
+        let again = gate.challenge("l1", Some(rebuilt)).expect("the rebuilt transport is challenged again");
+        assert_ne!(again["nonce"], ch["nonce"]);
+        let reproof = answer(&d, &kp, &host.cert, &again, rebuilt);
+        assert_eq!(gate.answer("l1", &reproof, Some(rebuilt)), KeyAnswer::Proven);
+        assert!(gate.proven_on("l1", Some(rebuilt)));
+    }
+
+    #[test]
+    fn a_record_that_does_not_prove_its_key_is_not_gated() {
+        let (_, _, mut host) = vector();
+        host.proves_key = false;
+        assert!(KeyGate::for_record(&host, "browser").is_none());
+    }
+}
+
+#[cfg(test)]
+mod carrier_gate_tests {
+    use super::may_carry;
+
+    /// The field defect this gate closes: a roster entry carrying a device's
+    /// channel hash made the sending side treat that link as the device and
+    /// offer the file before the peer proved anything. Only the proven case
+    /// (or a transport that authenticates by itself) may carry.
+    #[test]
+    fn a_channel_bound_link_carries_nothing_until_the_peer_proves() {
+        // Revert arm: delete the gate and let the ChannelReady arm set active on
+        // `proves` alone; this assertion then fails.
+        assert!(!may_carry(false, false, false, false), "a channel match alone must carry nothing");
+        assert!(may_carry(false, false, false, true), "a passed proof may carry");
+        assert!(may_carry(false, true, false, false), "a direct link is born verified");
+        assert!(may_carry(false, false, true, false), "a LAN link is authenticated by its reservation");
+        assert!(may_carry(true, false, false, false), "a code ceremony authenticates the session");
+    }
+}
+
+#[cfg(test)]
+mod incident_sequence_tests {
+    use super::{peer_proof_ok, proof_for};
+
+    /// The 2026-12-07 sequence: a signalling session carries the device's
+    /// channel hash, so the sending side believes it is the device. It must not
+    /// become the target, and a proof it invents must not pass; only the real
+    /// device's proof, made over this link's fingerprints, may.
+    #[test]
+    fn a_session_that_carries_the_channel_but_not_the_secret_cannot_activate() {
+        let (secret, my_uid, peer_uid) = ("device-pair-secret", "uid-me", "uid-them");
+        let (my_fp, their_fp) = ("FP-AAAA", "FP-BBBB");
+
+        // The real device's proof, over this link.
+        let real = proof_for(secret, peer_uid, peer_uid, my_uid, my_fp, their_fp);
+        assert!(peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &real));
+
+        // An impostor that does not hold the secret cannot produce it.
+        let forged = proof_for("some-other-secret", peer_uid, peer_uid, my_uid, my_fp, their_fp);
+        assert!(!peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &forged));
+
+        // A proof replayed from another link (different fingerprints) fails, so
+        // a recording of the real device's proof is useless here.
+        let elsewhere = proof_for(secret, peer_uid, peer_uid, my_uid, "FP-CCCC", "FP-DDDD");
+        assert!(!peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &elsewhere));
+
+        // A proof made for a different pairing (different prover uid) fails too.
+        let other_uid = proof_for(secret, "uid-someone-else", "uid-someone-else", my_uid, my_fp, their_fp);
+        assert!(!peer_proof_ok(secret, peer_uid, my_uid, my_fp, their_fp, &other_uid));
     }
 }

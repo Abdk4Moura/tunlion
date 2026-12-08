@@ -55,7 +55,7 @@ pub struct L3Status {
     pub reason: Option<String>,
     /// A kernel endpoint can be live (IPv6 + routes) while its native IPv4
     /// address failed to install, and then IPv4 overlay traffic cannot use the
-    /// adapter even though a derived v4 address still prints (incident: dgmfa).
+    /// adapter even though a derived v4 address still prints (incident: a Windows device).
     /// The cause, when that happened; absent when v4 is fine or not applicable.
     #[serde(default, rename = "v4Problem", skip_serializing_if = "Option::is_none")]
     pub v4_problem: Option<String>,
@@ -129,7 +129,7 @@ pub fn advertised_prefixes(setting: Option<&str>) -> Vec<String> {
 pub fn l3_peer_name(verified_name: Option<&str>, key: &[u8; 32]) -> String {
     match verified_name {
         Some(n) => n.to_string(),
-        None => hex::encode(&key[..10]),
+        None => crate::petname::key_name(key),
     }
 }
 
@@ -140,23 +140,17 @@ pub fn fleet_overlay_name(proven_name: Option<&str>) -> Option<String> {
     proven_name.map(sanitize_host)
 }
 
-/// Is `name` a device-key name: 20 to 64 hex characters (a key prefix)?
-pub fn is_key_name(name: &str) -> bool {
-    (20..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// Which verified overlay peer a device-name dial means, from each verified
 /// peer's proved link name (if any) and overlay key: a proved name equal to
 /// `name`, or, for a key name, a key starting with it. A presence name never
 /// matches. `None` when nothing matches or more than one device does.
 pub fn resolve_dial_peer(name: &str, peers: &[(Option<String>, [u8; 32])]) -> Option<[u8; 32]> {
     let want = sanitize_host(name);
-    let key_prefix = is_key_name(name).then(|| name.to_ascii_lowercase());
     let mut hit: Option<[u8; 32]> = None;
     for (proved, key) in peers {
         // DNS names are case-insensitive: `NAS` and `nas` are one name.
         let by_name = proved.as_deref().is_some_and(|n| sanitize_host(n).eq_ignore_ascii_case(&want));
-        let by_key = key_prefix.as_deref().is_some_and(|p| hex::encode(key).starts_with(p));
+        let by_key = crate::petname::key_name_matches(name, key);
         if !(by_name || by_key) {
             continue;
         }
@@ -187,7 +181,7 @@ pub fn sanitize_host(name: &str) -> String {
     s.trim_matches('-').to_string()
 }
 
-/// `Kabir-MacBook.local` -> `kabir-macbook`: the first DNS label, lowercased,
+/// `Robin-MacBook.local` -> `robin-macbook`: the first DNS label, lowercased,
 /// with anything outside [a-z0-9-] turned into `-`, so the name works as a
 /// DNS label. Falls back to "device" when nothing usable is left.
 pub fn short_host_label(host: &str) -> String {
@@ -320,13 +314,9 @@ pub trait MeshTunnel: Send + Sync + 'static {
         who: &str,
         v6: IpAddr,
         v4: Option<Ipv4Addr>,
-        relation: crate::conn::PeerRelation,
         device_key: Option<[u8; 32]>,
         t: Arc<dyn Transport>,
     );
-    /// Correct how a peer stands with us (its fleet admission settled after
-    /// its route was installed).
-    fn set_peer_relation(&self, _pid: &str, _relation: crate::conn::PeerRelation) {}
     /// The inbound gate's drop counters and tracked flows (`status --json`).
     fn access_report(&self) -> serde_json::Value {
         serde_json::Value::Null

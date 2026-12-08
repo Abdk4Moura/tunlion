@@ -1,17 +1,18 @@
 name: publish-registries
 
-# Publish ONE package to crates.io (and, for the CLI, npm) per tag.
+# Publish ONE package to crates.io (and, for the CLI, npm) per tag. The
+# crates.io job is paused (see its comment); only the npm job runs today.
 #
 # Each package has its own tag namespace, and a tag publishes ONLY that package:
-#   cli-v<ver>               -> tunlion        (crates.io) + @abdk4moura/filament-cli (npm)
+#   cli-v<ver>               -> tunlion        (crates.io) + tunlion (npm)
 #   filament-cap-v<ver>      -> filament-cap   (crates.io)
 #   filament-id-v<ver>       -> filament-id    (crates.io)
 #   filament-pair-v<ver>     -> filament-pair  (crates.io)
 #   secret-write-v<ver>      -> secret-write   (crates.io)
-#   authkeys-managed-v<ver>  -> authkeys-managed (crates.io)
 #   tunlion-<x>-v<ver>       -> tunlion-<x>    (crates.io), from crates/filament-<x>
 #
-# The CLI package was renamed from filament-cli to tunlion at 0.9.2, and the
+# The CLI crate was named filament-cli through 0.8.5 and has published only as
+# tunlion since 0.9.2 (npm likewise publishes only tunlion), and the
 # later carves publish as tunlion-* (filament-transport on crates.io belongs to
 # someone else). Their directories and Rust library names keep the filament-*
 # spelling, so the tag prefix names the PACKAGE and `dir` names the directory.
@@ -25,7 +26,7 @@ name: publish-registries
 # Auth: OIDC Trusted Publishing, no long-lived tokens. EACH crate needs its own
 # Trusted Publisher configured on crates.io (crate Settings -> Trusted Publishing)
 # pointing at Abdk4Moura/tunlion + publish-registries.yml (no environment). npm
-# needs a Trusted Publisher for @abdk4moura/filament-cli on npmjs.com, same repo +
+# needs a Trusted Publisher for tunlion on npmjs.com, same repo +
 # workflow. A tag whose crate has no Trusted Publisher configured will fail the
 # publish step with a 403 — configure it, then re-run.
 
@@ -37,7 +38,6 @@ on:
       - "filament-id-v*"
       - "filament-pair-v*"
       - "secret-write-v*"
-      - "authkeys-managed-v*"
       - "tunlion-fleet-v*"
       - "tunlion-overlay-v*"
       - "tunlion-peerloop-v*"
@@ -56,6 +56,15 @@ permissions:
 
 jobs:
   crates-io:
+    # PAUSED. Installs point at the release binaries. The CLI depends on
+    # crates that are not on crates.io (tunlion-access, tunlion-objects,
+    # tunlion-owner-proof, which have no publish tag here), so it cannot be
+    # published as it stands. The release binaries will also carry a patched
+    # webrtc stack pinned through [patch.crates-io] once the relay fix lands,
+    # which a crates.io package cannot carry either (its packaged lock
+    # resolves the upstream webrtc crates). The npm job below does not depend
+    # on this one: the npm package downloads the release binaries.
+    if: false
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -79,7 +88,6 @@ jobs:
             filament-id-v*)      name="filament-id";      dir="crates/filament-id" ;;
             filament-pair-v*)    name="filament-pair";    dir="crates/filament-pair" ;;
             secret-write-v*)     name="secret-write";     dir="crates/secret-write" ;;
-            authkeys-managed-v*) name="authkeys-managed"; dir="crates/authkeys-managed" ;;
             # The later carves, published under tunlion-* from their
             # crates/filament-* directories. Listing them does NOT publish
             # anything: a tag still has to be pushed deliberately.
@@ -173,7 +181,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - name: Use an npm that supports Trusted Publishing (OIDC)
         run: npm install -g npm@latest
-      - name: npm publish filament-cli (Trusted Publishing)
+      - name: npm publish tunlion (Trusted Publishing)
         working-directory: packaging/npm
         run: |
           set -euo pipefail
@@ -184,11 +192,11 @@ jobs:
           # Set the package version to the release version (source keeps 0.0.0).
           npm version "$version" --no-git-tag-version --allow-same-version
           # Trusted Publishing: npm authenticates via the OIDC id-token — no
-          # NPM_TOKEN. Requires a Trusted Publisher for filament-cli configured on
+          # NPM_TOKEN. Requires a Trusted Publisher for tunlion configured on
           # npmjs.com pointing at this repo + workflow. Provenance is automatic.
           out=$(npm publish --access public 2>&1) && { echo "$out"; exit 0; }
           echo "$out"
           if echo "$out" | grep -qiE "cannot publish over|previously published|403 .*You cannot publish over"; then
-            echo "::notice::filament-cli this version already on npm — nothing to do"; exit 0
+            echo "::notice::tunlion this version already on npm — nothing to do"; exit 0
           fi
-          echo "::error::npm publish failed. Is the Trusted Publisher set on npmjs.com (@abdk4moura/filament-cli, Abdk4Moura/tunlion, publish-registries.yml) and the package seeded?"; exit 1
+          echo "::error::npm publish failed. Is the Trusted Publisher set on npmjs.com (tunlion, Abdk4Moura/tunlion, publish-registries.yml) and the package seeded?"; exit 1

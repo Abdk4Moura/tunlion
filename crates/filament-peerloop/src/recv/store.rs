@@ -29,37 +29,30 @@
 //!   explicit [`RootKeyStore`].
 //!
 //! The persistence formats are unchanged: `devices.json` is still a JSON array
-//! of records with the same field names, the capability store is still
-//! `caps.json`, the local certificate is still `identity/device-cert.json`, the
+//! of records with the same field names, the local certificate is still `identity/device-cert.json`, the
 //! provisional records are still `provisional_<name>.json`, and writes still go
 //! through the shared owner-only atomic writer (`secret-write`).
 //!
 //! Deliberately NOT here: certificate verification policy itself (that stays in
-//! `filament-id`), capability evaluation (that stays in `filament-cap`), and the
+//! `filament-id`), access decisions (the access engine's), and the
 //! protocol lifecycle handlers (proof/expose/renew/enrol), which need the
 //! overlay signing key and the process-local enrollment/nonce/burn state. Those
 //! remain on the `RecvIdentity` adapter and are the exact remaining obstacle to
 //! a non-CLI `CoreHost`.
 
 use anyhow::{Context, Result};
-use filament_cap::capability::{
-    apply_header, now_secs as cap_now_secs, self_resource_id, superseded_by_tombstone,
-    update_ratchet, CapHeader, CapOp, PrincipalKind, CAP_TOMBSTONE_TYPE,
-};
+use filament_cap::capability::PrincipalKind;
+#[cfg(test)]
+use filament_cap::capability::now_secs as cap_now_secs;
 use filament_id::{now_secs, DeviceCert, KeyStore, UserKey};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod fleet_grants;
 mod invitations;
 mod records;
 
-pub use fleet_grants::{
-    FLEET_GRANTS_AUTHORED_FILE, FLEET_GRANTS_HELD_FILE, FLEET_GRANTS_STATE_FILE,
-    OWNER_GRANT_POLICY_STORE_KEY,
-};
 pub use invitations::{
     admit_invitation_use, invitation_ledger_at, invitation_withdrawn_at, record_invitation_use_at,
     withdraw_invitation_at, ArmedInvitation, InvitationLedgerEntry, InvitationRefusal,
@@ -69,7 +62,7 @@ pub use records::{
     effective_principal_deadline, ephemeral_record_ended, free_device_name,
     insert_new_peer_record, place_joined_owner, principal_from_records, record_is_ephemeral,
     record_is_revoked, refuse_unowned_rewrite, reinvite_from_record, sanitize_device_name,
-    shell_grant_names_at, sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
+    sibling_record_ended, sweep_lapsed, sweep_stale_provisional,
     upsert_peer_record,
 };
 
@@ -77,10 +70,6 @@ pub use records::{
 pub const DEVICES_FILE: &str = "devices.json";
 /// The cross-process lock sidecar used for `devices.json` writes.
 pub const DEVICES_LOCK_FILE: &str = "devices.json.lock";
-/// The capability store's file name, relative to the root.
-pub const CAP_STORE_FILE: &str = "caps.json";
-/// The cross-process lock sidecar used for the `caps.json` read/modify/write.
-pub const CAP_STORE_LOCK_FILE: &str = "caps.json.lock";
 /// The key-revocation block's file name, relative to the root.
 ///
 /// PROVENANCE IS PART OF THE FORMAT: an entry here means "FORGOTTEN", and
@@ -427,46 +416,10 @@ fn keep_devices_backup(path: &Path, next: &[Value]) {
     }
 }
 
-/// Refuse to overwrite a JSON array that no longer parses, then keep a backup.
-fn before_write_json_array(path: &Path) -> io::Result<()> {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => {
-            if raw.trim().is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{} is empty; refusing to overwrite a truncated store",
-                        path.display()
-                    ),
-                ));
-            }
-            match serde_json::from_str::<Value>(&raw) {
-                Ok(v) if v.is_array() => {}
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{} is not a JSON array", path.display()),
-                    ))
-                }
-                Err(e) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("{} cannot be parsed ({e})", path.display()),
-                    ))
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    keep_backup(path);
-    Ok(())
-}
 
 enum JsonArrayBackup {
     Plain,
     Devices,
-    CheckedPlain,
 }
 
 fn read_json_array_checked(path: &Path, label: &str) -> Result<Vec<Value>> {
@@ -801,9 +754,6 @@ impl DeviceStore {
         self.root.join(DEVICES_LOCK_FILE)
     }
 
-    pub fn cap_store_path(&self) -> PathBuf {
-        self.root.join(CAP_STORE_FILE)
-    }
 
     pub fn local_device_cert_path(&self) -> PathBuf {
         self.root.join(LOCAL_DEVICE_CERT_FILE)
@@ -853,10 +803,6 @@ impl DeviceStore {
             match backup {
                 JsonArrayBackup::Plain => keep_backup(path),
                 JsonArrayBackup::Devices => keep_devices_backup(path, &arr),
-                JsonArrayBackup::CheckedPlain => {
-                    before_write_json_array(path)?;
-                    keep_backup(path);
-                }
             }
             secret_write::SecretFile::write_str(path, &serde_json::to_string_pretty(&arr)?)
                 .with_context(|| format!("atomic write {label}"))?;
@@ -912,36 +858,6 @@ impl DeviceStore {
         )
     }
 
-    /// The capability store, fail-closed: absent is empty, unreadable or
-    /// unparseable is an error. The tolerant [`cap_store`] stays for the
-    /// read-only evaluators, which already treat damage as "no grants".
-    pub fn cap_store_checked(&self) -> Result<Vec<Value>> {
-        read_json_array_checked(&self.cap_store_path(), "caps.json")
-    }
-
-    /// Lock, read, mutate and atomically write `caps.json`. The closure
-    /// returns whether anything changed, so a no-op revoke does not rewrite
-    /// the store. `before_write_json_array` refuses to replace a corrupt or
-    /// truncated file.
-    pub fn with_cap_store_mut<T>(
-        &self,
-        f: impl FnOnce(&mut Vec<Value>) -> Result<(T, bool)>,
-    ) -> Result<T> {
-        self.with_json_array_mut(
-            &self.cap_store_path(),
-            &self.root.join(CAP_STORE_LOCK_FILE),
-            "caps.json",
-            JsonArrayBackup::CheckedPlain,
-            f,
-        )
-    }
-
-    /// The capability store array, already parsed (empty when missing or
-    /// unreadable). The peer loop hands this to `filament-cap`'s pure evaluators.
-    pub fn cap_store(&self) -> Vec<Value> {
-        self.load_cap_store()
-    }
-
     /// The protocol rendezvous derivation shared by pairing and fleet. Pure.
     pub fn channel_of(secret: &str) -> String {
         channel_of(secret)
@@ -949,7 +865,7 @@ impl DeviceStore {
 
     /// The files a `ReadSnapshot` for a decision on the loop covers: the
     /// device records, the key revocations, the roster, this device's
-    /// certificate, the config, the fleet secret and the capability store.
+    /// certificate, the config and the fleet secret.
     pub fn read_snapshot_paths(&self) -> Vec<PathBuf> {
         vec![
             self.devices_path(),
@@ -958,7 +874,6 @@ impl DeviceStore {
             self.local_device_cert_path(),
             self.config_path(),
             self.root.join("fleet.rv"),
-            self.cap_store_path(),
         ]
     }
 
@@ -1023,26 +938,6 @@ impl DeviceStore {
             .collect()
     }
 
-    /// A device record's capability ceiling, with the v1 baseline `["transfer"]`
-    /// when the record predates `caps`. An unknown name is empty. Used by the
-    /// core host for a LAN delegated principal; the CLI host reads the same
-    /// field through `device_caps`.
-    pub fn device_caps(&self, name: &str) -> Vec<String> {
-        let Some(record) = self
-            .devices_records()
-            .into_iter()
-            .find(|d| d["name"].as_str() == Some(name))
-        else {
-            return Vec::new();
-        };
-        match record.get("caps").and_then(|c| c.as_array()) {
-            Some(list) => list
-                .iter()
-                .filter_map(|c| c.as_str().map(str::to_string))
-                .collect(),
-            None => vec!["transfer".to_string()],
-        }
-    }
 
     pub fn device_cert_for(&self, name: &str) -> Option<DeviceCert> {
         self.devices_records()
@@ -1097,13 +992,6 @@ impl DeviceStore {
             .any(|d| d["name"].as_str() == Some(name) && record_is_revoked(d))
     }
 
-    /// Receiver-local denial, independent of invitation and owner grants.
-    pub fn device_capability_denied(&self, name: &str, capability: &str) -> bool {
-        self.devices_records().iter()
-            .find(|record| record["name"].as_str() == Some(name))
-            .and_then(|record| record["deniedCaps"].as_array())
-            .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(capability)))
-    }
 
     /// The key revocations at `revoked-keys.json`, fail-closed: absent is
     /// empty, unreadable or unparseable is an error.
@@ -1591,6 +1479,27 @@ impl DeviceStore {
         .unwrap_or(0)
     }
 
+    /// Mark `name`'s record as a key that proves itself: on every link the
+    /// peer proves possession of it, and the record's certificate never
+    /// stands in for that proof (a browser's device key, whose pair secret is
+    /// readable by the page while the key is not).
+    pub fn devices_mark_proves_key(&self, name: &str) -> Result<()> {
+        self.with_devices_mut(|arr| {
+            if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
+                rec["provesKey"] = json!(true);
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether `name`'s key must be proven on each link (see
+    /// [`devices_mark_proves_key`](Self::devices_mark_proves_key)).
+    pub fn device_proves_key(&self, name: &str) -> bool {
+        self.devices_records()
+            .iter()
+            .any(|d| d["name"].as_str() == Some(name) && d["provesKey"].as_bool() == Some(true))
+    }
+
     /// Mark a record as an ephemeral device (a CI lease, a borrowed box) and
     /// stamp it seen now: it exists while it is present and is removed, not
     /// kept, once its lease or offline budget ends or it departs.
@@ -1640,6 +1549,27 @@ impl DeviceStore {
             return Ok(existing.to_string());
         }
         self.devices_store(name, secret)
+    }
+
+    /// Record `cert` on the remembered device `name`, the record a remember
+    /// ceremony stored with `secret`: the key that ceremony proved. Refused
+    /// when `name` holds another secret (not this ceremony's record) or
+    /// already holds a different key (a remember never re-keys a device).
+    pub fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
+        self.with_devices_mut(|arr| {
+            let Some(existing) = arr.iter().find(|d| d["name"].as_str() == Some(name)) else {
+                anyhow::bail!("no remembered record '{name}'");
+            };
+            if existing["secret"].as_str() != Some(secret) {
+                anyhow::bail!("'{name}' is not the record this remember stored");
+            }
+            let incoming = hex::encode(cert.device_pub);
+            if existing["deviceCert"]["devicePub"].as_str().is_some_and(|k| k != incoming) {
+                anyhow::bail!("'{name}' already holds another device key");
+            }
+            upsert_peer_record(arr, name, None, Some(cert), None, None, None, None);
+            Ok(())
+        })
     }
 
     pub fn devices_store_new(
@@ -1754,29 +1684,6 @@ impl DeviceStore {
         Ok(())
     }
 
-    pub fn mark_bounded_cap_source(
-        &self,
-        name: &str,
-        capability: &str,
-        source: &str,
-    ) -> Result<()> {
-        self.with_devices_mut(|arr| {
-            let Some(device) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) else {
-                anyhow::bail!("unknown device '{name}'")
-            };
-            let obj = device
-                .as_object_mut()
-                .ok_or_else(|| anyhow::anyhow!("invalid device record"))?;
-            let mut sources = obj
-                .get("capSources")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            sources.insert(capability.to_string(), json!(source));
-            obj.insert("capSources".into(), json!(sources));
-            Ok(())
-        })
-    }
 
     /// Mark a device record lapsed immediately (advisory depart, or manual).
     /// The record is KEPT (evidence survives). Returns the device name.
@@ -1813,12 +1720,6 @@ impl DeviceStore {
         .ok()
     }
 
-    /// The name a device was introduced under, used by the capability source
-    /// bookkeeping. Kept as a read helper for callers that already have the
-    /// record.
-    pub fn any_shell_grant(&self) -> bool {
-        !shell_grant_names_at(&self.devices_path()).is_empty()
-    }
 
     /// The persisted principal for a certificate. `own_user_pub` is the owner
     /// key this device trusts, when it has one; the caller supplies it so this
@@ -1973,70 +1874,7 @@ impl DeviceStore {
         self.set_config("name", name)
     }
 
-    /// Verify and store the owner's signed capability header for resource
-    /// `self`. This is a network-origin write, so it is parsed from JSON,
-    /// checked as a genesis header under the owner key named by the verified
-    /// owner certificate, and only then applied through the shared
-    /// `apply_header` chain (which also advances the ratchet).
-    ///
-    /// Returns `false` when a self header is already present: a duplicate from
-    /// a replayed acknowledgement must not fork or rewrite the chain.
-    pub fn store_owner_cap_header(
-        &self,
-        header_json: &Value,
-        owner_pub: &[u8; 32],
-    ) -> Result<bool> {
-        let header =
-            CapHeader::from_json(header_json).ok_or_else(|| anyhow::anyhow!("cap header is malformed"))?;
-        if header.resource != "self" {
-            anyhow::bail!(
-                "cap header resource '{}' is not this device's 'self' resource",
-                header.resource
-            );
-        }
-        if header.owner_pub != *owner_pub {
-            anyhow::bail!("cap header is signed by a different owner than the verified certificate");
-        }
-        create_private_dir_all(&self.root)
-            .with_context(|| format!("create config dir {}", self.root.display()))?;
-        let lock_path = self.root.join("caps.json.lock");
-        let _lock = StoreLock::acquire(&lock_path)
-            .with_context(|| format!("lock {}", lock_path.display()))?;
-        let mut store = self.load_cap_store();
-        let already = store.iter().any(|e| {
-            e.get("type").and_then(|x| x.as_str()) == Some("cap_header")
-                && e["resource"].as_str() == Some("self")
-        });
-        if already {
-            return Ok(false);
-        }
-        if header.resource == "self" {
-            // The legacy fleet header is STORED under the caller-facing alias
-            // `self`, but its signature commits to the self-certifying derived
-            // resource id. Rebuild that signed view before verifying; do not
-            // weaken the check to the stored alias.
-            let mut signed = header.clone();
-            signed.resource = self_resource_id(owner_pub);
-            signed.verify_signed_by(owner_pub)?;
-            store.push(header.to_json());
-            update_ratchet(&mut store, owner_pub, header.issued_at)?;
-        } else {
-            // A real resource header must be a genesis with a self-certifying
-            // id; `apply_header` verifies it before writing.
-            apply_header(&mut store, &header)?;
-        }
-        self.save_cap_store(&store)
-            .map_err(|e| anyhow::anyhow!("owner capability header not stored: {e}"))?;
-        Ok(true)
-    }
 
-    /// The owner-signed `cap_header` for resource "self", if this store has one.
-    pub fn owner_cap_header(&self) -> Option<Value> {
-        self.load_cap_store().into_iter().find(|e| {
-            e.get("type").and_then(|v| v.as_str()) == Some("cap_header")
-                && e["resource"].as_str() == Some("self")
-        })
-    }
 
     /// The fleet rendezvous secret at this instance's `fleet.rv`, if any.
     pub fn fleet_rv(&self) -> Option<String> {
@@ -2135,90 +1973,10 @@ impl DeviceStore {
 
     // ---------------------------------------------------------- capabilities --
 
-    fn load_cap_store(&self) -> Vec<Value> {
-        crate::test_hooks::trace_store_read("load_cap_store");
-        read_store_text(&self.cap_store_path())
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
-    }
 
-    fn save_cap_store(&self, store: &[Value]) -> io::Result<()> {
-        let p = self.cap_store_path();
-        let data = serde_json::to_string_pretty(&json!(store))
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        before_write_json_array(&p)?;
-        secret_write::SecretFile::write_str(&p, &data)
-    }
 
-    /// Every capability OP this device holds that the FLEET owner signed.
-    pub fn owner_signed_cap_ops(&self) -> Vec<Value> {
-        let Some(owner) = self.owner_pub else {
-            return Vec::new();
-        };
-        self.load_cap_store()
-            .into_iter()
-            .filter(|e| {
-                e.get("type").and_then(|v| v.as_str()) != Some(CAP_TOMBSTONE_TYPE)
-                    && CapOp::from_json(e)
-                        .map(|op| op.grantor == owner)
-                        .unwrap_or(false)
-            })
-            .collect()
-    }
 
-    /// Merge fleet policy received from a peer, keeping only what the OWNER
-    /// signed, and of that only REVOCATIONS. Returns how many were newly stored.
-    ///
-    /// Grant and modify ops are dropped. The owner's grant ops are about the
-    /// owner's own resource, whose id is derived from the owner key and so reads
-    /// the same on every fleet device: merging them let a grant made ON the
-    /// owner authorize the same subject on every other device, which is not
-    /// what the owner decided, and it was the capability store's only
-    /// network-origin write. Authority for another fleet device now travels as
-    /// an owner-signed set naming that device (`verify_and_store_fleet_grants`),
-    /// kept OUT of the capability store. A revocation only ever narrows, so it
-    /// is still accepted.
-    pub fn merge_owner_cap_ops(&self, ops: &[Value]) -> usize {
-        self.merge_owner_cap_ops_outcome(ops).unwrap_or(0)
-    }
 
-    /// The diagnosable form of [`DeviceStore::merge_owner_cap_ops`]. A storage
-    /// failure is returned to the adapter, which can log it; the port method
-    /// keeps its `usize` contract and reports "nothing merged" (0) on error.
-    pub fn merge_owner_cap_ops_outcome(&self, ops: &[Value]) -> anyhow::Result<usize> {
-        let Some(owner) = self.owner_pub else {
-            return Ok(0);
-        };
-        let mut store = self.load_cap_store();
-        let now = cap_now_secs();
-        let mut added = 0usize;
-        for v in ops {
-            let Some(op) = CapOp::from_json(v) else {
-                continue;
-            };
-            if op.grantor != owner || op.verify(&owner, now).is_err() {
-                continue;
-            }
-            if op.op != filament_cap::capability::CapOpKind::Revoke {
-                continue;
-            }
-            if superseded_by_tombstone(&store, &op) {
-                continue;
-            }
-            let dup = store.iter().any(|e| e == v);
-            if !dup {
-                store.push(v.clone());
-                added += 1;
-            }
-        }
-        if added > 0 {
-            self.save_cap_store(&store)
-                .map_err(|e| anyhow::anyhow!("fleet policy not stored: {e}"))?;
-        }
-        Ok(added)
-    }
 }
 
 #[cfg(feature = "dispatch")]
@@ -2258,6 +2016,12 @@ mod port_impl {
 
         fn devices_store(&self, name: &str, secret: &str) -> Result<String> {
             DeviceStore::devices_store(self, name, secret)
+        }
+        fn devices_store_remembered(&self, name: &str, secret: &str) -> Result<String> {
+            DeviceStore::devices_store_remembered(self, name, secret)
+        }
+        fn devices_set_remembered_cert(&self, name: &str, secret: &str, cert: &DeviceCert) -> Result<()> {
+            DeviceStore::devices_set_remembered_cert(self, name, secret, cert)
         }
 
         fn devices_store_new(
@@ -2313,22 +2077,8 @@ mod port_impl {
             DeviceStore::promote_provisional_identity(self, name, cert, scope)
         }
 
-        fn mark_bounded_cap_source(
-            &self,
-            name: &str,
-            capability: &str,
-            source: &str,
-        ) -> Result<()> {
-            DeviceStore::mark_bounded_cap_source(self, name, capability, source)
-        }
 
-        fn merge_owner_cap_ops(&self, ops: &[Value]) -> usize {
-            DeviceStore::merge_owner_cap_ops(self, ops)
-        }
 
-        fn owner_signed_cap_ops(&self) -> Vec<Value> {
-            DeviceStore::owner_signed_cap_ops(self)
-        }
 
         fn mark_lapsed_now(&self, device_pub: &[u8; 32]) -> Option<String> {
             DeviceStore::mark_lapsed_now(self, device_pub)
@@ -2342,9 +2092,6 @@ mod port_impl {
             DeviceStore::devices_find_by_device_pub(self, device_pub)
         }
 
-        fn any_shell_grant(&self) -> bool {
-            DeviceStore::any_shell_grant(self)
-        }
     }
 }
 

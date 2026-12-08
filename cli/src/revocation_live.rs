@@ -276,47 +276,7 @@ pub(crate) fn forget_line(
     Ok(result_line("Forgot", &outcome.name, &details))
 }
 
-/// The one line a durable revoke prints (`demote --to cut`). Unlike a forget,
-/// a revoke in place keeps live links up on purpose so the device is told why
-/// it is refused; the count is a fact, not a "closed 0 links" success. Pure.
-pub(crate) fn revoke_line(name: &str, answer: &DaemonAnswer) -> Result<String, String> {
-    let mut details = Vec::new();
-    match answer {
-        DaemonAnswer::Applied { closed, refused } => {
-            if *closed > 0 {
-                details.push(format!("closed {}", links(*closed)));
-            }
-            if *refused > 0 {
-                details.push(format!(
-                    "{} kept for the refusal",
-                    links(*refused)
-                ));
-            }
-        }
-        DaemonAnswer::NoDaemon => {
-            details.push("applies when `tunlion up` next starts".to_string());
-        }
-        DaemonAnswer::Unconfirmed => {
-            return Err(unconfirmed("Revoked", name));
-        }
-    }
-    Ok(result_line("Revoked", name, &details))
-}
 
-/// `revoke <device> <capability>` uses the same success shape as the ladder's
-/// cut off. `shell_key_removed` is the fact the old sentence carried.
-pub(crate) fn capability_revoke_line(
-    name: &str,
-    capability: &str,
-    shell_key_removed: bool,
-) -> String {
-    let mut details = Vec::new();
-    if shell_key_removed {
-        details.push("removed its managed shell key".to_string());
-    }
-    let verb = format!("Revoked {capability} from");
-    result_line(&verb, name, &details)
-}
 
 /// The single red outcome for an unconfirmed daemon, with the command that
 /// applies it now. The caller returns it as an error so the exit stays nonzero
@@ -479,27 +439,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_revoke_line_counts_closed_and_kept_links() {
-        let applied = revoke_line("beta", &DaemonAnswer::Applied { closed: 2, refused: 0 }).unwrap();
-        assert!(applied.contains("Revoked beta") && applied.contains("closed 2 links"), "{applied}");
-
-        // A revoke in place keeps live links up to carry the refusal; that is a
-        // count, never reported as "closed 0 links".
-        let live = revoke_line("beta", &DaemonAnswer::Applied { closed: 0, refused: 2 }).unwrap();
-        assert!(live.contains("2 links kept for the refusal") && !live.contains("closed 0"), "{live}");
-        assert!(!live.contains("offline"), "{live}");
-
-        let none = revoke_line("beta", &DaemonAnswer::NoDaemon).unwrap();
-        assert!(none.contains("applies when `tunlion up` next starts"), "{none}");
-
-        let unconfirmed = revoke_line("beta", &DaemonAnswer::Unconfirmed).unwrap_err();
-        assert!(unconfirmed.starts_with("Revoked beta, but the running service didn't confirm"), "{unconfirmed}");
-        assert!(unconfirmed.contains("tunlion down -y && tunlion up --detach"), "{unconfirmed}");
-
-        let shell = capability_revoke_line("beta", "shell", true);
-        assert!(shell.contains("Revoked shell from beta") && shell.contains("managed shell key"), "{shell}");
-        let mount = capability_revoke_line("beta", "mount", false);
-        assert!(mount.contains("Revoked mount from beta") && !mount.contains("shell key"), "{mount}");
-    }
 }

@@ -16,6 +16,9 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 struct Draft {
     spec: AccessSpec,
     next_id: u64,
+    /// A shell chosen here runs as root (`root_terminal_allowed`), so turning
+    /// it on also sets the signed `shell_as_root` the reviews show.
+    as_root: bool,
 }
 
 impl Draft {
@@ -76,7 +79,11 @@ impl Draft {
         )));
         lines.extend(self.spec.services.iter().map(|service| format!("  \u{2713} Service {}", service_label(&service.target))));
         if self.spec.shell {
-            lines.push("  \u{2713} Shell on this device, as your account".into());
+            lines.push(if self.spec.shell_as_root {
+                "  \u{2713} Shell on this device, as root".into()
+            } else {
+                "  \u{2713} Shell on this device, as your account".into()
+            });
         }
         lines.push("Stops when you close this window. Nothing is remembered afterwards.".into());
         Ok(lines)
@@ -176,7 +183,11 @@ fn offer_lines(snapshot: &AgreementSnapshot, now: u64) -> Vec<String> {
         lines.push(format!("  \u{2713} Reach {} on {host}", service_label(&service.target)));
     }
     if snapshot.spec.shell {
-        lines.push(format!("  \u{2713} Open a shell on {host}, as its owner's account"));
+        lines.push(if snapshot.spec.shell_as_root {
+            format!("  \u{2713} Open a shell on {host}, as root")
+        } else {
+            format!("  \u{2713} Open a shell on {host}, as its owner's account")
+        });
     }
     lines
 }
@@ -319,7 +330,7 @@ fn read_line(prompt: &str, stop: &AtomicBool, keep: bool) -> Result<Option<Strin
 fn edit_live(spec: &AccessSpec, stop: &AtomicBool) -> Result<Option<AccessSpec>> {
     let next_id = spec.folders.iter().map(|folder| &folder.id).chain(spec.services.iter().map(|service| &service.id))
         .filter_map(|id| id.rsplit_once('-')?.1.parse::<u64>().ok()).max().unwrap_or(0).saturating_add(1);
-    let mut draft = Draft { spec: spec.clone(), next_id };
+    let mut draft = Draft { spec: spec.clone(), next_id, as_root: this_host_serves_root_terminal() };
     // The recipient reviews and accepts the new revision, so this screen is the
     // host's only review: no second "apply?" confirmation.
     if compose(&mut draft, "CHANGE WHAT'S SHARED", "Apply changes", stop)? && draft.spec != *spec {
@@ -382,7 +393,10 @@ fn compose(draft: &mut Draft, title: &str, finish: &str, stop: &AtomicBool) -> R
         match row {
             0 => edit_folders(draft, stop)?,
             1 => edit_services(draft, stop)?,
-            2 => draft.spec.shell = !draft.spec.shell,
+            2 => {
+                draft.spec.shell = !draft.spec.shell;
+                draft.spec.shell_as_root = draft.spec.shell && draft.as_root;
+            }
             _ => {
                 if draft.is_empty() {
                     ui::say("  Choose a folder, a service, or the shell first.");
@@ -458,7 +472,7 @@ fn add_service_prompt(draft: &mut Draft, stop: &AtomicBool) -> Result<()> {
 /// Safe adapter until authenticated agreement dispatch and endpoint activation
 /// are available. Do not route a temporary offer through permanent `pair_cmd`.
 pub(crate) fn temporary_access() -> Result<AccessSpec> {
-    let mut draft = Draft::default();
+    let mut draft = Draft { as_root: this_host_serves_root_terminal(), ..Draft::default() };
     let never = AtomicBool::new(false);
     ui::say(&ui::paint(ui::Tone::Dim, "  Choose what to share. Nothing is shared until you create a code."));
     // Unsupported device networking, expiry and background controls are not offered.
@@ -479,9 +493,204 @@ pub(crate) fn temporary_access() -> Result<AccessSpec> {
     bail!("this build cannot share those resources, so no code was created and nothing was shared");
 }
 
+/// Whether a temporary terminal is served as root here: only for an operator
+/// who is root (real and effective) at a terminal, who is shown "as root" in
+/// the review. A root service or script serves no temporary shell. Pure.
+pub(crate) fn root_terminal_allowed(is_root: bool, interactive: bool) -> bool {
+    is_root && interactive
+}
+
+/// `root_terminal_allowed` for this process.
+pub(crate) fn this_host_serves_root_terminal() -> bool {
+    root_terminal_allowed(crate::platform::process_is_root(), crate::interactive_allowed())
+}
+
+/// Settle whose account a temporary shell runs as, before any code exists:
+/// root only for root at a terminal (`root_terminal_allowed`), signed into
+/// the offer as `shell_as_root` so both reviews say "as root"; otherwise this
+/// machine's own non-root account. A process that cannot serve that account
+/// is refused here, not when the guest opens the shell.
+pub(crate) fn settle_shell_account(spec: &mut AccessSpec) -> Result<()> {
+    settle_shell_account_as(spec, this_host_serves_root_terminal())
+}
+
+/// `settle_shell_account` with the terminal gate's answer passed in.
+fn settle_shell_account_as(spec: &mut AccessSpec, root_terminal: bool) -> Result<()> {
+    use filament_peerloop::shell::standard_account::StandardLocalAccount;
+    spec.shell_as_root = spec.shell && root_terminal;
+    if !spec.shell {
+        return Ok(());
+    }
+    let account = if spec.shell_as_root { StandardLocalAccount::resolve_allowing_root() } else { StandardLocalAccount::resolve() };
+    if let Err(error) = account {
+        crate::bail_usage!("{}", shell_account_refusal(&error));
+    }
+    Ok(())
+}
+
+/// Why this process cannot serve a temporary shell, in words that say what to
+/// do. Pure. (A temporary shell runs as the machine's own non-root account,
+/// or as root only for root at a terminal; never another account.)
+pub(crate) fn shell_account_refusal(error: &filament_peerloop::shell::standard_account::ShellAccountError) -> String {
+    use filament_peerloop::shell::standard_account::ShellAccountError;
+    match error {
+        ShellAccountError::PrivilegedService => "this is root without a terminal, and a root service or script hands out no temporary shell. \
+Run `tunlion add` yourself at a terminal (the review then says \"as root\"), or as the machine's own user \
+(for example `sudo -u <user> tunlion add --allow shell --expires 10m`). Nothing was shared.".into(),
+        ShellAccountError::IdentityChanged => "a temporary shell needs this process to run as one account (its real and effective user differ). Nothing was shared.".into(),
+        ShellAccountError::Unsupported => "this build cannot serve a temporary shell on this system. Nothing was shared.".into(),
+        ShellAccountError::Unavailable => "this account has no usable login record (name and home directory), so a temporary shell cannot run as it. Nothing was shared.".into(),
+    }
+}
+
+/// The flag form's time limit when `--expires` is not given: temporary access
+/// ends by itself, and also when the host window closes, whichever is first.
+pub(crate) const FLAG_DEFAULT_SECS: u64 = 3600;
+/// The longest `--expires` the flag form takes: a long temporary shell should
+/// be a decision, not a typo.
+pub(crate) const FLAG_MAX_SECS: u64 = 24 * 3600;
+/// How long a temporary code can be claimed (temporary_session::claim_window_end).
+pub(crate) const CLAIM_WINDOW_SECS: u64 = 600;
+pub(crate) fn claim_window_secs() -> u64 {
+    crate::test_hooks::claim_window_secs().unwrap_or(CLAIM_WINDOW_SECS)
+}
+
+/// `add [<who>] --allow shell [--expires <d>]`: the scope and time limit the
+/// picker's "Temporary access" builds, from flags. Pure: `now` is passed in.
+///
+/// Only the shell can be named here. Folders need paths and ports need
+/// targets, which no flag carries, and files are not part of temporary
+/// access, so those are refused with the way to reach them instead of being
+/// dropped or guessed.
+pub(crate) fn temporary_from_flags(allow: &[String], expires: Option<&str>, now: u64) -> Result<(AccessSpec, Lifetime)> {
+    let mut spec = AccessSpec::default();
+    for cap in allow.iter().map(|cap| cap.trim().to_ascii_lowercase()).filter(|cap| !cap.is_empty()) {
+        match cap.as_str() {
+            "shell" => spec.shell = true,
+            "transfer" | "mount" => crate::bail_usage!(
+                "`--allow {cap}` is not part of temporary access from flags: only `--allow shell` is. To share folders or ports for a while, run `tunlion add` in a terminal and choose Temporary access; to send files, pair with `tunlion add --for person`."
+            ),
+            other => crate::bail_usage!(
+                "unknown --allow value '{}': temporary access from flags allows `shell`", terminal_label(other)
+            ),
+        }
+    }
+    if !spec.shell {
+        crate::bail_usage!("say what to share: `tunlion add --allow shell --expires 10m`");
+    }
+    let secs = match expires {
+        None => FLAG_DEFAULT_SECS,
+        Some(raw) => crate::file_io::parse_mint_ttl(raw).map_err(|_| crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Usage,
+            format!("--expires takes a duration such as 10m or 2h, not '{}'", terminal_label(raw)),
+        ))?,
+    };
+    if secs == 0 {
+        crate::bail_usage!("--expires must be longer than zero, such as 10m");
+    }
+    if secs > FLAG_MAX_SECS {
+        crate::bail_usage!("--expires for temporary access is at most 24h; for longer access, pair with `tunlion add --for person`");
+    }
+    // The limit is bound into the code when it is made, so it counts from
+    // the end of the claim window: whoever redeems the code in time gets at
+    // least `secs`, and access never outlasts claim window + `secs`.
+    Ok((spec, Lifetime::ExpiresAt(now.saturating_add(claim_window_secs()).saturating_add(secs))))
+}
+
+/// The host's review of a flag-made scope, the same lines the picker shows.
+pub(crate) fn flag_review(spec: &AccessSpec, lifetime: Lifetime, guest: Option<&str>) -> Result<Vec<String>> {
+    let mut lines = Draft { spec: spec.clone(), next_id: 0, as_root: spec.shell_as_root }.review_with_lifetime(lifetime)?;
+    if let Some(guest) = guest {
+        lines.insert(0, format!("Temporary access for {}", terminal_label(guest)));
+    }
+    Ok(lines.into_iter().map(|line| terminal_label(&line)).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_terminal_only_for_root_at_a_terminal() {
+        assert!(root_terminal_allowed(true, true));
+        assert!(!root_terminal_allowed(true, false), "a root service or script serves no temporary shell");
+        assert!(!root_terminal_allowed(false, true) && !root_terminal_allowed(false, false));
+        // The review shows the signed field, nothing else.
+        let mut draft = Draft::default();
+        draft.spec.shell = true;
+        draft.as_root = true;
+        assert!(draft.review_at(Lifetime::UntilEnded, 0).unwrap().iter().any(|l| l.contains("Shell on this device, as your account")));
+        draft.spec.shell_as_root = true;
+        assert!(draft.review_at(Lifetime::UntilEnded, 0).unwrap().iter().any(|l| l.contains("Shell on this device, as root")));
+        let flags = flag_review(&draft.spec, Lifetime::UntilEnded, None).unwrap();
+        assert!(flags.iter().any(|l| l.contains("Shell on this device, as root")), "{flags:?}");
+    }
+
+    #[test]
+    fn settle_signs_root_only_for_a_root_terminal() {
+        // No root terminal (a service, a script, any non-TTY host): the spec
+        // never says root, and a root process is refused before any code.
+        let mut spec = AccessSpec { shell: true, shell_as_root: true, ..AccessSpec::default() };
+        let settled = settle_shell_account_as(&mut spec, false);
+        assert!(!spec.shell_as_root, "a host that is not root at a terminal never signs \"as root\"");
+        if crate::platform::process_is_root() {
+            let error = settled.unwrap_err().to_string();
+            assert!(error.contains("root without a terminal") && error.contains("Nothing was shared"), "{error}");
+        }
+        // A root terminal: the spec says root exactly when it has a shell.
+        let mut shell = AccessSpec { shell: true, ..AccessSpec::default() };
+        let _ = settle_shell_account_as(&mut shell, true);
+        assert!(shell.shell_as_root);
+        let mut none = AccessSpec { shell: false, shell_as_root: true, ..AccessSpec::default() };
+        settle_shell_account_as(&mut none, true).unwrap();
+        assert!(!none.shell_as_root, "no shell, no root");
+    }
+
+    #[test]
+    fn a_shell_that_cannot_be_served_says_why_before_any_code() {
+        use filament_peerloop::shell::standard_account::ShellAccountError;
+        let root = shell_account_refusal(&ShellAccountError::PrivilegedService);
+        assert!(root.contains("root without a terminal") && root.contains("at a terminal") && root.contains("sudo -u") && root.contains("Nothing was shared"), "{root}");
+        for e in [ShellAccountError::IdentityChanged, ShellAccountError::Unsupported, ShellAccountError::Unavailable] {
+            let m = shell_account_refusal(&e);
+            assert!(m.contains("Nothing was shared") && !m.contains("access: Unavailable"), "{m}");
+        }
+    }
+
+    #[test]
+    fn flag_form_builds_a_shell_scope_that_always_ends() {
+        let allow = |caps: &[&str]| caps.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let (spec, lifetime) = temporary_from_flags(&allow(&["shell"]), Some("10m"), 1_000).unwrap();
+        assert!(spec.shell && spec.folders.is_empty() && spec.services.is_empty());
+        assert_eq!(lifetime, Lifetime::ExpiresAt(1_000 + 600 + 600));
+        // No --expires: one hour after the claim window, never until-ended.
+        assert_eq!(temporary_from_flags(&allow(&["shell"]), None, 1_000).unwrap().1, Lifetime::ExpiresAt(1_000 + 600 + 3_600));
+        // At most 24 hours.
+        assert!(temporary_from_flags(&allow(&["shell"]), Some("24h"), 1_000).is_ok());
+        let error = temporary_from_flags(&allow(&["shell"]), Some("25h"), 1_000).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&error), crate::exit_codes::ExitKind::Usage, "{error}");
+        // Both bounds: a guest who redeems at minute 0 or at minute 9.9 still
+        // gets at least the 10 minutes asked for, and access ends at
+        // mint + claim window + ttl, never later.
+        let Lifetime::ExpiresAt(end) = lifetime else { unreachable!() };
+        let claim_end = crate::temporary_session::claim_window_end(1_000, lifetime);
+        assert_eq!(claim_end, 1_000 + 600);
+        for redeem in [1_000, 1_000 + 594] {
+            assert!(redeem < claim_end, "redeemable at {redeem}");
+            assert!(end - redeem >= 600, "at least the asked time from {redeem}");
+            assert_eq!(end, 1_000 + 600 + 600);
+        }
+        for refused in [&["transfer", "shell"][..], &["mount"], &["transfer"], &["route"], &[""]] {
+            let error = temporary_from_flags(&allow(refused), Some("10m"), 1_000).unwrap_err();
+            assert_eq!(crate::exit_codes::classify(&error), crate::exit_codes::ExitKind::Usage, "{refused:?}: {error}");
+        }
+        for bad in ["0", "0m", "ten", "10y", ""] {
+            assert!(temporary_from_flags(&allow(&["shell"]), Some(bad), 1_000).is_err(), "{bad}");
+        }
+        let review = flag_review(&spec, lifetime, Some("guest\x1b[2J")).unwrap();
+        assert!(review[0].starts_with("Temporary access for guest") && !review[0].contains('\x1b'), "{review:?}");
+        assert!(review.iter().any(|line| line.contains("Shell on this device")));
+    }
 
     #[test]
     fn service_input_requires_an_exact_endpoint() {
@@ -600,6 +809,19 @@ mod tests {
         for jargon in ["revision", "peer", "0909", "foreground", "endpoint", "reattach"] {
             assert!(!all.contains(jargon), "offer leaks {jargon}: {all}");
         }
+    }
+
+    #[test]
+    fn the_cli_guest_is_told_a_root_shell_is_root() {
+        let spec = AccessSpec { shell: true, shell_as_root: true, ..AccessSpec::default() };
+        let snapshot = AgreementSnapshot {
+            id: "a".into(), revision: 1, peer: [7; 32], host_peer: [9; 32], name: "alex-laptop".into(),
+            relationship: filament_peerloop::access::Relationship::Temporary, spec,
+            lifetime: Lifetime::UntilEnded, claim_expires_at: 0, state: AgreementState::Offered, accepted_revision: None,
+        };
+        let lines = offer_lines(&snapshot, 0);
+        assert!(lines.iter().any(|line| line == "  \u{2713} Open a shell on their device, as root"), "{lines:?}");
+        assert!(!lines.iter().any(|line| line.contains("owner's account")), "{lines:?}");
     }
 
     #[test]

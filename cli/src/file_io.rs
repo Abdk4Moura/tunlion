@@ -174,18 +174,6 @@ pub(crate) fn read_owner_only_fd(_fd: i32) -> Result<String> {
     )
 }
 
-pub(crate) fn parse_duration_secs(input: &str) -> Result<u64> {
-    // One parser for every duration flag: the same forms everywhere, and a
-    // mistyped one is answered with the forms that work (it said only
-    // "invalid duration '1hr'").
-    match crate::ask_window::duration_secs(input) {
-        Some(s) => Ok(s),
-        None if input.trim().trim_end_matches(|c: char| c.is_ascii_alphabetic()) == "0" => {
-            bail!("duration must be greater than zero (for example 30m, 1h, 2d or 2w)")
-        }
-        None => bail!("invalid duration '{}': use a number and a unit, for example 30s, 30m, 1h, 2d or 2w", input.trim()),
-    }
-}
 
 /// CLI handler for `tunlion ephemeral`
 pub(crate) fn parse_mint_ttl(raw: &str) -> Result<u64> {

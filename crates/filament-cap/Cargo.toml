@@ -1,29 +1,10 @@
-# filament-cap — capability primitives + pure evaluation, carved out of the CLI.
-#
-# This is a PARTIAL carve by design. The reusable, host-independent pieces live
-# here: the two owner-signed objects (CapOp / CapHeader), the tag bindings, the
-# single pure authorization fn (`evaluate`), the monotonic store-mutation logic
-# (apply_header / apply_cap_op / update_ratchet), the restrictive composers
-# (cap_authorize_proven / _expired / cap_trust_floor), preview / self-lockout,
-# the crypto primitives (sign_cap_op / sign_cap_header / hash_header /
-# make_resource_id / make_tag_target), and the ephemeral auth-key layer
-# (AuthKey / EnrollmentPayload / Reuse + the burn / nonce / armed statics).
-#
-# The ORCHESTRATION stays in the CLI, because it is bound to the host: store
-# file I/O (load_cap_store / save_cap_store over platform::SecretFile), the env
-# mode flag (cap_authoritative), the process-static observability counters that
-# `cap-status` reads (cap_shadow_counts / cap_action_counts), and the two glue
-# gates cap_authorize (loads the store) + cap_gate_effective (mutates the
-# counters). Those call INTO this crate; this crate never calls back, so there
-# is no cycle.
-#
-# NO filament-id dependency: DeviceCert is read only by CLI-side glue
-# (devices_with_shell_revoked, build_enrollment_response), both of which stay in
-# the CLI. This crate is pure w.r.t. identity.
+# filament-cap: what is left of the retired capability layer: the invitation
+# (legacy auth key) layer and the link identity facts. Access decisions live in
+# tunlion-access; nothing here decides access.
 [package]
 name = "filament-cap"
 version = "0.2.1"
-authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
+authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"

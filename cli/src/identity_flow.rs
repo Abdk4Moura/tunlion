@@ -18,7 +18,6 @@ use crate::conn::Conn;
 use crate::default_drop_dir;
 use crate::display_name;
 use crate::enrollment::enroll_cmd;
-use crate::fleet_support::ensure_self_genesis_header;
 use crate::fmt_short_duration;
 use crate::format_approval_expiry;
 use crate::identity;
@@ -171,6 +170,14 @@ pub(crate) fn has_identity() -> bool {
         .flatten()
         .is_some()
         || local_device_cert_path().exists()
+}
+
+/// An identity, or a current membership in an access mesh (a device that
+/// joined with an auth key has neither an owner key nor a certificate, and is
+/// a member all the same). What the read-only verbs (`status`, `devices`) ask
+/// before answering "no identity". Reads only.
+pub(crate) fn has_identity_or_membership() -> bool {
+    has_identity() || crate::auth_keys::self_membership().is_some()
 }
 
 /// The read-only answer on a device with no identity: say so, mint nothing,
@@ -547,7 +554,6 @@ pub(crate) async fn init_experience(
     config_set("dir", &inbox.display().to_string())?;
     crate::platform::create_inbox_dir(&inbox)?;
     certify_local_device(&user_key, &device_name)?;
-    ensure_self_genesis_header(&crate::settings::config_dir(), &user_key);
     // The identity is saved: say so now, and say it is DONE. Everything after
     // this line is optional, and a first-time user dropped into a password
     // prompt with no word that setup had finished could not tell which part of
@@ -640,11 +646,8 @@ pub(crate) async fn init_experience(
             caps,
             None,
             relay,
-            false,
             None,
             None,
-            None,
-            false,
             false,
         )
         .await
@@ -752,7 +755,7 @@ pub(crate) fn l3_grant_answer_is_yes(answer: &str) -> bool {
 
 /// What `tunlion reset` destroys, in the words the join refusals use. Kept
 /// next to them so the two refusals cannot drift apart.
-const RESET_DESTROYS: &str = "it permanently deletes this device's identity key, its paired devices, grants and managed ssh keys, and nothing else";
+const RESET_DESTROYS: &str = "it permanently deletes this device's identity key, its paired devices, grants and ssh host-key pins, and nothing else";
 
 /// `join` on a device that already owns an identity. It used to stop at "join
 /// starts from a clean Tunlion identity", which names no way to get one.
@@ -1173,6 +1176,9 @@ mod first_run_tests {
             if argv.len() < 2 {
                 continue;
             }
+            // Runs as printed: nothing tunlion knows is left to type in.
+            let fill = crate::tests::must_fill_in(&cmd);
+            assert!(fill.is_empty(), "hint `{cmd}` needs {fill:?} typed in");
             crate::Cli::try_parse_from(&argv)
                 .unwrap_or_else(|e| panic!("hint `{cmd}` does not parse: {e}"));
             n += 1;
@@ -1235,9 +1241,9 @@ mod first_run_tests {
     fn the_no_identity_answer_names_two_commands_that_parse() {
         assert!(NO_IDENTITY_MSG.starts_with("no identity yet"));
         // The paired-only hint never sends a paired device to `init`.
-        let hint = paired_only_hint("pop-os");
+        let hint = paired_only_hint("studio");
         assert!(!hint.contains("init"), "{hint}");
-        assert!(hint.contains("tunlion add pop-os") && hint.contains("tunlion join <code>"), "{hint}");
+        assert!(hint.contains("tunlion add studio") && hint.contains("tunlion join <code>"), "{hint}");
         assert_eq!(assert_commands_parse(NO_IDENTITY_MSG), 2);
     }
 

@@ -202,6 +202,8 @@ impl RecvLoop<'_> {
             },
             fleet: FleetLinks {
                 ref mut brokered_pids,
+                ref mut fleet_verified,
+                ref mut fleet_standing,
                 ..
             },
             reads: StoreReads {
@@ -218,6 +220,9 @@ impl RecvLoop<'_> {
             crate::conn::DirectAdoption::Adopted { tkey, .. } => tkey,
             _ => return Ok(Step::NextPass),
         };
+        // The adoption started the link's identity over: its fleet standing
+        // ends too, and only a fresh hello on this transport earns it back.
+        crate::recv::fleet::end_standing_on_adoption(fleet_verified, fleet_standing, &pid);
         // A direct link to a REMEMBERED device was authenticated by its
         // pair secret (the QUIC keying-material MAC), the proof a
         // WebRTC link gets from `pair-proof`. Only the pair-proof path
@@ -262,10 +267,6 @@ impl RecvLoop<'_> {
                 return Ok(Step::NextPass);
             }
         }
-        let cap_authoritative = match &view {
-            Some(v) => v.cap_authoritative,
-            None => host.cap_authoritative(),
-        };
         let (idev_known, proven) = conn
             .link(&pid)
             .map(|l| {
@@ -290,11 +291,7 @@ impl RecvLoop<'_> {
             yes,
             daemon,
         ).await;
-        let needs_challenge = if cap_authoritative {
-            (idev_known && !proven) || (!idev_known && consent_identity)
-        } else {
-            consent_identity && !idev_known
-        };
+        let needs_challenge = (idev_known && !proven) || (!idev_known && consent_identity);
         if needs_challenge {
             // Shared issue-and-hold (hold-then-await; see the helper). This
             // registers the pending_proven hold BEFORE sending, identically to
@@ -309,31 +306,32 @@ impl RecvLoop<'_> {
                     &mut *identity_nonces,
                 )
                 .await;
-            if cap_authoritative {
-                log.say(&format!(
-                    "  identity challenge sent to {pid}, holding until Proven or timeout"
-                ));
-                // DirectReady-specific release policy: HOLD ChannelReady (do not
-                // emit it here) and RE-EMIT it when the 3s hold expires, so a
-                // direct link's gates never observe Inferred at all.
-                let hold_t = t.clone();
-                let hold_tx = tx.clone();
-                let hold_pending = st.pending_proven.clone();
-                let hold_pid = pid.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(PROVEN_CHALLENGE_DEADLINE).await;
-                    if hold_pending.lock().unwrap().contains_key(&hold_pid) {
-                        hold_pending.lock().unwrap().remove(&hold_pid);
-                        let _ = hold_tx.send(Ev::sourced_channel_ready(hold_pid, hold_t));
-                    }
-                });
-            } else {
-                // #161 shadow mode: the typed-code path already rearmed
-                // ChannelReady at PAKE confirm. Issue the challenge for
-                // identity but do NOT hold the channel; the file-offer
-                // hold re-injects the first offer until identity settles.
+            // An identity port that registered no hold (it has no way to
+            // challenge) must not swallow the link's ChannelReady: the
+            // re-emit below only releases a hold that exists, so with none
+            // the link would never become ready. Emit it now.
+            if !proven_hold_registered(&st.pending_proven, &pid) {
                 let _ = tx.send(Ev::sourced_channel_ready(pid, t));
+                return Ok(Step::Proceed);
             }
+            log.debug(&format!(
+                "  identity challenge sent to {pid}, holding until Proven or timeout"
+            ));
+            // DirectReady-specific release policy: HOLD ChannelReady (do not
+            // emit it here) and RE-EMIT it when the 3s hold expires, so a
+            // direct link's gates never observe Inferred at all.
+            st.ready_withheld.lock().unwrap_or_else(|e| e.into_inner()).insert(pid.clone());
+            let hold_t = t.clone();
+            let hold_tx = tx.clone();
+            let hold_pending = st.pending_proven.clone();
+            let hold_withheld = st.ready_withheld.clone();
+            let hold_pid = pid.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(PROVEN_CHALLENGE_DEADLINE).await;
+                if release_withheld_at_deadline(&hold_pending, &hold_withheld, &hold_pid) {
+                    let _ = hold_tx.send(Ev::sourced_channel_ready(hold_pid, hold_t));
+                }
+            });
         } else {
             // Keep the transport's own source on the re-emit. An
             // unsourced ChannelReady hides which transport it belongs

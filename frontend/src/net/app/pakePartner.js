@@ -14,6 +14,16 @@
 //   haveK   our ceremony already derived K (then it is committed)
 // Returns 'ours' (feed it), 'switch' (rebind to `from`, send our element
 // again) or 'ignore'.
+/// A peer on another tunlion version challenged this browser. Nothing is ever
+/// sent back on any link. Only the partner of this browser's code ceremony
+/// (the one it is running, or the one it just finished) is stopped and named:
+/// that flow cannot complete. Any other peer (a room bystander, a remembered
+/// device) is left alone, so it can neither end the ceremony nor claim a
+/// version it does not have. Pure: 'stop' | 'ignore'.
+export function versionMismatchAction({ peerId, ceremonyPeer, finishedPeer }) {
+  return peerId && (peerId === ceremonyPeer || peerId === finishedPeer) ? 'stop' : 'ignore'
+}
+
 export function pakePartnerFor({ bound, from, isMsg, np, ourNp, haveK }) {
   if (np != null && ourNp != null && np !== ourNp) return 'ignore'
   if (!bound || bound === from) return 'ours'

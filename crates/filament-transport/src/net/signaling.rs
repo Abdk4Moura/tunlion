@@ -276,7 +276,7 @@ pub async fn heartbeat(sio: &Client, payload: Value, tx: mpsc::UnboundedSender<E
 /// member, but that single push is lossy: if it dies in a half-open socket the
 /// subscriber waits for a peer that, from its view, never appeared, and stalls
 /// in "presence" forever (the dominant `tunlion ssh` establishment failure,
-/// reproduced as ~40% of pop-os->do-vm attempts). The `up` acceptor never hit
+/// reproduced as ~40% of studio->dvps attempts). The `up` acceptor never hit
 /// this because its `sync` tick re-subscribes on a cadence AND reconciles the
 /// digest roster; the one-shot L2 initiator (`bring_up_to_known`) did neither.
 ///
@@ -519,8 +519,8 @@ mod tests {
         let ack = json!({
             "ok": true, "n": 1,
             "peers": [
-                {"id": "sidA", "name": "dovm", "uid": "cli-r-1", "channel": "ch"},
-                {"id": "sidB", "name": "dovm2", "uid": "cli-r-2", "channel": "ch"}
+                {"id": "sidA", "name": "dvps", "uid": "cli-r-1", "channel": "ch"},
+                {"id": "sidB", "name": "dvps2", "uid": "cli-r-2", "channel": "ch"}
             ]
         });
         let out = roster_from_ack(&[ack]);

@@ -8,9 +8,13 @@
 //!
 //! Access control is the overlay's inbound gate (`filament_peerloop::l3::gate`,
 //! deciding with `tunlion-access`): an exposed port is a published service,
-//! granted to the peers `--peer` names (every peer when it names none). The gate
-//! checks each packet's source against the sending peer's own overlay address,
-//! so the allowlist holds at the packet layer, in kernel and userspace mode.
+//! granted to the peers `--peer` names (every member when it names none),
+//! signed into the access store by this device (by `setup` for a port exposed
+//! before it). The listener relays to a target off the overlay, so the gate
+//! asks the port as a localhost port: the share's grant or a shell, never the
+//! LAN rule (design rule 6). The gate checks each packet's source against the
+//! sending peer's own overlay address, so the allowlist holds at the packet
+//! layer, in kernel and userspace mode.
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -159,6 +163,22 @@ pub async fn expose_cmd(
     let peers = (!peers.is_empty()).then_some(peers);
 
     let binding = Binding { port, target: target.clone(), peers: peers.clone() };
+    // With an access store the port is a share: this device publishes it and
+    // grants connect to exactly the peers named (every member when none),
+    // before any listener exists. A name with no known key refuses the whole
+    // command rather than widening or silently narrowing the share.
+    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
+        let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
+        crate::owner_proof::share_port_in_store(
+            &mut ps,
+            id.public_key_bytes(),
+            |m| id.sign(m).to_vec(),
+            port,
+            &grantees,
+        )?;
+        drop(ps);
+        let _ = crate::ctl::try_access_sync().await;
+    }
     let mut cfg = load();
     cfg.retain(|b| b.port != port);
     cfg.push(binding.clone());
@@ -282,6 +302,11 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
         return Ok(());
     }
     save(&cfg)?;
+    if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
+        crate::owner_proof::unshare_port_in_store(&mut ps, id.public_key_bytes(), |m| id.sign(m).to_vec(), port)?;
+        drop(ps);
+        let _ = crate::ctl::try_access_sync().await;
+    }
     ui::say(&format!("  {} stopped exposing :{port}", ui::paint(ui::Tone::Ok, ui::glyph_ok())));
     notify_daemon().await;
     Ok(())
@@ -424,6 +449,14 @@ mod imp {
         pub async fn reconcile(self: &Arc<Self>) -> usize {
             let want: HashMap<u16, Binding> = load().into_iter().map(|b| (b.port, b)).collect();
             let mut active = self.active.lock().await;
+            // Every exposed port relays to a target off the overlay, so the
+            // gate asks it as a localhost port (a share or shell), never by the
+            // LAN rule. Record a port before its listener binds; clear it only
+            // after its listener is gone.
+            let relayed = |active: &HashMap<u16, (Binding, JoinHandle<()>)>| {
+                want.keys().chain(active.keys()).copied().collect::<Vec<u16>>()
+            };
+            filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
             // Drop listeners that are gone or whose binding changed. AWAIT the task
             // after abort so the listening socket is fully closed before we might
             // rebind the same overlay addr:port below (abort alone is async, so an
@@ -442,7 +475,7 @@ mod imp {
             // Bind the ports that are new or changed (unchanged ones are still in
             // `active` and were skipped above).
             let mut errors: HashMap<u16, String> = HashMap::new();
-            for (port, b) in want {
+            for (port, b) in want.clone() {
                 if active.contains_key(&port) {
                     continue;
                 }
@@ -460,6 +493,7 @@ mod imp {
                     }
                 }
             }
+            filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
             let mut ports: Vec<u16> = active.keys().copied().collect();
             ports.sort_unstable();
             let bindings: HashMap<u16, Binding> =
@@ -704,11 +738,11 @@ mod tests {
 
     #[test]
     fn binding_roundtrips_json() {
-        let b = Binding { port: 8080, target: "127.0.0.1:8080".into(), peers: Some(vec!["dovm".into()]) };
+        let b = Binding { port: 8080, target: "127.0.0.1:8080".into(), peers: Some(vec!["dvps".into()]) };
         let s = serde_json::to_string(&b).unwrap();
         let back: Binding = serde_json::from_str(&s).unwrap();
         assert_eq!(back.port, 8080);
         assert_eq!(back.target, "127.0.0.1:8080");
-        assert_eq!(back.peers.as_deref(), Some(&["dovm".to_string()][..]));
+        assert_eq!(back.peers.as_deref(), Some(&["dvps".to_string()][..]));
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stage everything `tauri build` needs:
-# - the UI pages, from frontend/dist-tray and desktop/ui, into desktop/dist;
+# - the Send page, from desktop/ui, into desktop/dist;
 # - the sidecars under src-tauri/binaries, named for the target triple: the
 #   CLI, the tray and the popover (Slint), which ships beside the tray in
 #   every package.
@@ -18,17 +18,10 @@ triple=${2:-$(rustc -vV | sed -n 's/^host: //p')}
 ext=""
 case "$triple" in *windows*) ext=".exe" ;; esac
 
-# The pages: the tray body (built by frontend/vite.tray.config.js) and the
-# app's own small windows.
+# The one page: Send (desktop/ui).
 dist="$here/dist"
 rm -rf "$dist"
 mkdir -p "$dist"
-if [ -d "$here/../frontend/dist-tray" ]; then
-  cp -R "$here/../frontend/dist-tray/." "$dist/"
-else
-  echo "stage.sh: frontend/dist-tray is missing; build it with: (cd frontend && npx vite build -c vite.tray.config.js)" >&2
-  exit 1
-fi
 cp "$here"/ui/* "$dist/"
 
 # The tray and the popover, then the sidecars.
@@ -61,6 +54,17 @@ case "$triple" in
     cp "$tray_bin" "$helper/Contents/MacOS/tunlion-tray"
     cp "$popover_bin" "$helper/Contents/MacOS/tunlion-popover"
     cp "$here/src-tauri/icons/icon.icns" "$helper/Contents/Resources/icon.icns"
+    # The Touch ID owner key's helper rides beside the CLI sidecar. The CLI runs
+    # it from its own directory only; Homebrew installs the same file there.
+    # The release builds it before the CLI so the CLI pins the same bytes; a
+    # local stage.sh with no pinned helper builds it here (an unpinned CLI then
+    # has no Touch ID).
+    if [ -n "${TUNLION_TOUCHID_HELPER:-}" ]; then
+      cp "$TUNLION_TOUCHID_HELPER" "$bins/tunlion-touchid-$triple"
+    else
+      bash "$here/../cli/macos/touchid/build.sh" helper "$triple" "$bins/tunlion-touchid-$triple"
+    fi
+    chmod +x "$bins/tunlion-touchid-$triple"
     chmod +x "$helper/Contents/MacOS/tunlion-tray" "$helper/Contents/MacOS/tunlion-popover"
     codesign --force --sign - --options runtime --identifier com.autumated.tunlion.popover "$helper/Contents/MacOS/tunlion-popover"
     codesign --force --sign - --options runtime --identifier com.autumated.tunlion.tray "$helper"

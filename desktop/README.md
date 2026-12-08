@@ -5,11 +5,9 @@ A tray icon and one window for tunlion. It runs on Linux, Windows and macOS.
 What it claims, and no more:
 - **Idle:** the tray costs a few MB. It is a native icon and menu with no
   webview at all: 2 MB private on Windows, 3 MB PSS on Linux.
-- **Opening the dashboard:** by default it opens in your own browser, so the
-  app adds only its small local page server.
-- **The dashboard in the app's own window** (one checkbox away) is a system
-  webview. With that window open, the app is in Electron's league on private
-  memory, not below it. The measured numbers are under "Weight" below.
+- **The popover and the window** are native (Slint, software rendering, no
+  webview). Only Send is a small webview, while it is open. The measured
+  numbers are under "Weight" below.
 
 ## How it is put together
 
@@ -19,9 +17,9 @@ CLI that ships inside the app.
 | Process | What it is | When it runs |
 |---|---|---|
 | `tunlion-tray` | The tray icon, the native menu, daemon start and stop, polling | Always, from login. It links no webview, and on Linux no GUI toolkit either: ksni speaks StatusNotifierItem over D-Bus |
-| `tunlion-popover` | The popover, drawn natively with Slint (software renderer, no webview), next to the tray in every package | Only while the popover is open. It exits when it closes |
-| `tunlion-desktop` | Tauri v2: one webview at a time | Only while a window is open (dashboard, Send, Make a code). It exits when the window closes |
-| `tunlion` | The CLI, bundled as a sidecar and built from the same commit | `tunlion up` is the daemon. `tunlion dashboard --json` is the local page, started when a window opens and killed when it closes |
+| `tunlion-popover` | The popover, and with `--window` the app window, drawn natively with Slint (software renderer, no webview), next to the tray in every package | Only while the popover or the window is open. It exits when it closes |
+| `tunlion-desktop` | Tauri v2: the Send window; also the launcher and the updater | Only while Send is open. It exits when the window closes |
+| `tunlion` | The CLI, bundled as a sidecar and built from the same commit | `tunlion up` is the daemon. Everything else is a short-lived command |
 
 Why two processes:
 - Tauri's own tray lives in the Tauri process. On Linux that process
@@ -33,13 +31,14 @@ Why two processes:
 - To the person it is still one app, with one installer, one login item and
   one menu.
 
-The app talks to tunlion only through the CLI and its local API:
-- it runs `status --json`, `requests --json`, `devices --json`, `id --json`,
-  `up`, `down`, `send --json` and `dashboard --json`;
-- it speaks HTTP to the dashboard page on 127.0.0.1.
+The app talks to tunlion only by running the CLI: `status --json`,
+`requests --json`, `devices --json`, `id --json`, `set --json`, `up`,
+`down`, `send --json`, and the native window's commands (`requests
+approve|deny`, `set`, `grant`, `revoke`, `add --via code --json`, `join`,
+`devices rename`).
 
 It links no tunlion crate. The one shared source file is
-`cli/src/api_types.rs`, the API's wire types, which `desktop/common` includes
+`cli/src/api_types.rs`, the JSON lines' wire types, which `desktop/common` includes
 by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
 
 ### The daemon
@@ -62,7 +61,7 @@ by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
   tunlion.
 - An attached daemon may be a newer build than the app's own `tunlion`
   (another install on PATH, updated separately). Then the app runs its
-  commands (`requests`, `devices`, Accept, Decline, the dashboard) through
+  commands (`requests`, `devices`, Accept, Decline, the window's) through
   the daemon's own binary, so it never shows an older view than the daemon
   has (#899). That binary is used only when the OS names it for the pid
   `status --json` reports, the process runs as you, the file and its
@@ -77,27 +76,14 @@ by `#[path]`. `scripts/check-deps.py` enforces that boundary in CI.
   beside it and never changes its flags. The menu says in one line what to
   change: restart the service, or update the tunlion it runs.
 
-### The window and its secret
+### Send
 
-`tunlion dashboard --json` prints one line with a one-time secret in the URL
-fragment. The app reads that line only from the child's stdout pipe. The
-secret never appears in argv, env, a log, a window title or an error message.
-
-| Window | How it uses the secret | IPC |
-|---|---|---|
-| Send, Make a code (and the webview popover fallback) | Bundled pages. The app trades the secret for the session cookie and keeps it in Rust. Page API calls come over Tauri IPC through an injected transport (`window.__TUNLION_TRANSPORT__`) and go to the dashboard child with the listener's own Host and Origin, so the dashboard's Host/Origin gate is unchanged | Granted, and only to these windows' labels (`capabilities/local.json`) |
-| Dashboard window | Loads `http://127.0.0.1:<port>/#k=<secret>` itself and trades the secret once, as a browser would | None. Navigation is pinned to that origin |
-
-Every window gets a fresh dashboard child, started on the main thread, and
-the child ends with the window:
-- A window closes the polite way. Quit and updates ask it to exit (they
-  never kill it first), so Drop cancels a pending code and stops the child.
-- A child also dies with its owner:
-  - PR_SET_PDEATHSIG on Linux;
-  - a kill-on-close Job Object on Windows;
-  - its stdin is a pipe the owner holds, so `dashboard --json` exiting on
-    stdin EOF (the coming CLI change) covers every OS.
-- Only one webview exists at a time.
+Send is the one webview left: a small bundled page (desktop/ui) in the
+`tunlion-desktop` process, which runs `tunlion send PATH --to DEVICE
+--json` itself. The page has Tauri IPC for its five commands only
+(`capabilities/local.json`), and no network. Quit and updates ask the
+process to exit (they never kill it first), so a send in progress ends
+cleanly.
 
 ### The popover
 
@@ -111,7 +97,7 @@ notifications do.
   with the one a notification was clicked for marked in the accent and
   scrolled into view.
 - **Each ask:** a length select, Decline, then Accept, so the first button
-  grants nothing, and Details, which opens the dashboard's Asks screen.
+  grants nothing, and Details, which opens the window on that ask.
   - The length starts at the shared rule (`length::accept_window` in
     desktop/common, the same function the menu and the notifications use):
     what was asked when it is a plain length of at most 30 days, else 1
@@ -143,13 +129,15 @@ notifications do.
   - The app's state dir is owner-only (0700, its files 0600).
 - **The footer:** Send a file…, Make a code… and Open tunlion. The popover
   asks the tray to open them (a request file holding only a screen name),
-  so the tray's rules apply: browser mode, one webview at a time.
+  so the tray's rules apply: one window. Make a code opens the window on
+  its Make a code sheet: a code being made ends when its window closes,
+  and a popover closes as soon as it loses focus.
 - **Closing:** Escape, a click elsewhere (focus loss), or opening a window.
   A popover the OS never focused stops floating on top after 3 seconds and
   closes after a minute unless it was used. One that cannot be shown exits
-  non-zero, and the tray opens the webview popover instead.
+  non-zero, and the tray logs why.
 - **Look:** light or dark with the OS, tunlion's tokens and components from
-  `desktop/ui-slint` (shared with the native window to come). On macOS
+  `desktop/ui-slint` (shared with the native window). On macOS
   AppKit cuts the corners and draws the shadow; Windows 11 rounds it; Linux
   is square.
 - **Where it opens:** under the menu bar icon, or above a bottom taskbar,
@@ -157,52 +145,88 @@ notifications do.
   again as it grows. Under Wayland, or with no icon position, it is a
   normal framed window.
 - **Screen readers:** the asks are list items ("jane asks for shell on
-  dovm, asked 1m ago, from the notification"), the length is a combobox
+  dvps, asked 1m ago, from the notification"), the length is a combobox
   with its value, and the buttons say whose ask they answer ("Decline
   jane's ask for shell", "Accept jane for 1 hour").
-- **The webview popover, for one release:** `TUNLION_POPOVER=webview` in the
-  tray's environment opens the old webview popover instead. The tray also
-  falls back to it when `tunlion-popover` is missing. It is removed in the
-  release after this one.
 - **No tray icon** (GNOME without the AppIndicator extension): the
-  launcher's tray view is the app's main window there, so it stays the
-  webview one.
+  launcher opens the window.
 
-### Open the dashboard in my browser
+### The window (native)
 
-With this setting on, "Open tunlion" (and every screen link) opens the
-127.0.0.1 page in the default browser instead of a webview:
-- **How the one-time link reaches the browser** mirrors the CLI's
-  `tunlion dashboard`. The tray reads the link only from the dashboard
-  child's stdout, and never logs it. Then, per OS (pinned by a unit test):
-  - **macOS and Windows:** the link goes into a small redirect page. The page
-    is owner-only: 0600 in a 0700 dir under `~/Library/Caches` on macOS, and
-    under `%LOCALAPPDATA%` with an ACL for the user alone on Windows. Only
-    the FILE PATH is handed to the opener (`open`, or ShellExecute), so the
-    link is never in an argv. The file is deleted once the browser has read
-    it, after 30 s at most, and on Quit.
-  - **Linux:** the 127.0.0.1 URL goes straight to `xdg-open`.
-    - The link is in that short-lived argv, but the dashboard listener
-      refuses connections from any other uid, so no other user can redeem
-      it.
-    - This also works for Snap and Flatpak browsers (Ubuntu's default
-      Firefox), which cannot read a file in the runtime or cache dir.
-    - If the peer-uid check cannot work on this system (`/proc/net/tcp`
-      unreadable), the app does not hand the link out at all. It shows the
-      dashboard in its own window instead.
-  - The browser trades the secret once, as the window would.
-- **What it covers:** the dashboard window only. Send and Make a code stay
-  small webviews, because they are short-lived parts of the app rather than
-  pages. The popover is native (see above).
-- **When the child ends:** the app cannot see the tab close, so the child
-  ends on the next open, on Quit, or after 30 minutes.
-- **Default:** ON on Linux, Windows and macOS. The window is one checkbox
-  away.
-  - Browser mode adds the tray plus the dashboard child.
-  - The same dashboard in a system webview window costs a lot more (see
-    "Weight").
-  - The browser's own tab is not counted, because most people already run
-    one.
+`tunlion-popover --window` is the app's window, drawn natively with Slint:
+this device's control panel, and the owner's actions on other devices
+(the owner's decision, 2026-12-04; `tunlion dashboard` is retired).
+"Open tunlion", notification clicks and the popover's Details open it, on
+the screen they name. Headless machines are managed from here or the CLI;
+tunlion.autumated.com is the browser client. The design is
+desktop-window-design.md with the owner's settled answers.
+
+- **One binary.** A mode of `tunlion-popover`, so the app ships one copy of
+  Slint, one entry in every package and one signature.
+- **Data.** Only the CLI's `--json`, through the binary the tray chose
+  (#899): `set name`, `devices`, `devices NAME` (#964's view, where the CLI
+  has it), `requests` (with #964's signed requests), `status`, `set`,
+  `owner list`, `pending list`, `keys`, `reach`. No daemon API, no second
+  reader of tunlion's files, no signing of its own.
+- **Device-first.** The sidebar is the device list: Requests and Activity,
+  then this device pinned first, your devices, people, then Fleet (only on
+  a device that holds a live owner key) and Settings. Alphabetical; rows
+  never reorder on a poll. Status is words beside a dot ("online · via
+  relay", "offline · seen 3d ago"), never a button.
+- **A device's page** leads with its verbs: Open a shell (the system
+  terminal running `tl shell NAME`; the window never hosts a shell), Send
+  files, Open folders (`tl mount`, then the folder in Finder or Explorer).
+  When no terminal starts, the window says "No terminal found; pick one in
+  Settings", with Open Settings. Then the plain lines
+  ("studio can use this Mac for: files, folders"; the other direction only
+  where `devices NAME --json` says it), a reachability sentence with Check
+  now (`reach --json`), recent activity, and Details folded away. A `⋯`
+  menu copies the CLI command for each verb, and has Rename (`devices
+  rename`, this device's name for it) and Copy details.
+- **Make a code** (This Mac's Connect another device…, the popover's and
+  the menu's Make a code): pick a device of yours or a person and a name,
+  and Show code runs `tunlion add --for device|person --name NAME --via
+  code --json`. The CLI mints the words; its first line,
+  `{"event":"code","code":"..."}`, is drawn large, with Copy code and Copy
+  link, while the window waits for the result line, whose `outcome`
+  (member, external, paired, browser, unconfirmed) is all the window says about
+  what the pairing became. Cancel code, Escape or closing the window ends
+  the command (SIGTERM on Unix, the kill on Windows) and says "Code
+  cancelled". However the window ends, even killed, the code goes with
+  it: the window holds the command's stdin as a pipe, and the CLI ends
+  when that pipe closes (the server frees the nameplate at its timeout). Let someone in's Show code
+  opens it for a person only, and says that the access and length picked
+  are not applied (temporary-access codes are not made from the window).
+- **I have a code** runs `tunlion join -y --json -- CODE`, for a pairing
+  code only (not a file path or a `tljoin1-` mesh code).
+- **Fleet** is read-only: owner keys, what waits for your OK, join keys.
+- **Requests** use the popover's ask card: a sentence ("studio asks to
+  open folders"), Decline, then Accept, whose button names the length.
+  Picking a length writes nothing; Return never presses Accept. "No end"
+  is two steps in place (the window only). An ask for another device names
+  the owner proof (Touch ID), which the window cannot give yet, so it says
+  so. Ending soon names only what ends, with Let it end and Extend.
+- **Settings** are six curated rows (name, where received files go,
+  accept files without asking, unpack archives, start at login,
+  connection), then Advanced: every key of
+  `tunlion set`, in the generic editor. "Accept files without asking"
+  (`auto-accept`) arrives with send-as-request; until then its row says so.
+- **Weight.** Pages are built only when shown. Polling is every 5 s while
+  focused, every 30 s when not, and stops while minimized; the one
+  animation (the waiting pulse) stops when unfocused. A read thread that
+  dies is reported and polling goes on.
+- **First run and first close** (Q6): the tray opens the popover once,
+  under its icon, with where tunlion lives; the window opens instead where
+  there is no tray. The first time the window closes, one note says tunlion
+  keeps running in the menu bar.
+- **Renders:** `tunlion-popover --window --png out.png --theme dark --state
+  A/relay` draws one of the design mockup's states from
+  `popover/fixtures/window.json`; `--window --states` lists them. States
+  whose command has not landed (send-as-request, Touch ID, codes made in
+  the window) need `--preview`, and their files say so.
+  Renders are the `renders` cargo feature (the headless renderer, the
+  fixtures, `--png` and `--states`); release builds leave it out, and
+  the tests and CI build with it.
 
 ### The menu
 
@@ -211,10 +235,11 @@ The menu is native, polled every 5 s while the app runs:
 - `tunlion on <name> · N of M online`;
 - "Waiting on you", with Accept for a day, Decline and Details for each ask;
 - Devices and Ending soon submenus;
-- Send a file… and Make a code to share…, which open small windows;
+- Send a file…, which opens a small window, and Make a code to share…,
+  which opens the window on its Make a code sheet;
 - Open tunlion, Start at login (on from the first launch, one opt-out),
-  Open the dashboard in my browser, Check for updates (not on .deb or
-  .rpm), and Add tunlion to the command line;
+  Check for updates (not on .deb or .rpm), and Add tunlion to the command
+  line;
 - Quit.
 
 Send runs `tunlion send PATH --to DEVICE --json`. It shows NDJSON progress
@@ -233,11 +258,11 @@ Reduce Motion, Windows animations off).
 
 Every new ask gets a notification, with or without a tray icon, once per ask.
 Several at once give one: "3 devices ask for access". One ask says who, what
-and how long ("pop-os asks for shell", "For 1 hour on this Mac"), and has two
+and how long ("studio asks for shell", "For 1 hour on this Mac"), and has two
 buttons, Decline first and Accept second, so the first button grants nothing.
 Clicking the body opens the tray popover under the icon, on that ask: Decline,
 Accept and a length (1 hour, today, 7 days, 30 days; it starts at what was
-asked, else 1 hour). "No end" is only ever confirmed in the dashboard.
+asked, else 1 hour). "No end" is only ever confirmed in the window.
 Notifications are banners by default. To keep the buttons on screen until
 answered, pick Alerts in System Settings > Notifications > tunlion.
 
@@ -246,12 +271,12 @@ answered, pick Alerts in System Settings > Notifications > tunlion.
   that named no time, gets 1 hour, and the button says "Accept for 1 hour".
 - **Only a pending ask:** the asks are read again at the press. If that ask
   is gone or changed, nothing happens, and the notification says so.
-- **Afterwards:** a short line replaces it ("pop-os has shell until 15:30")
+- **Afterwards:** a short line replaces it ("studio has shell until 15:30")
   and goes away by itself.
-- **Answered elsewhere:** an ask answered from the menu, the dashboard or
+- **Answered elsewhere:** an ask answered from the menu, the window or
   the CLI takes its notification down.
-- **No secrets:** no notification holds the dashboard link or its key. The
-  body passes only the ask's id to the popover.
+- **No secrets:** no notification holds a link or a key. The body passes
+  only the ask's id to the popover.
 
 Per platform (`tray/src/notifier/`):
 - **macOS:** UNUserNotificationCenter, from the tray helper app. Permission
@@ -276,12 +301,10 @@ Per platform (`tray/src/notifier/`):
 The notifier is made at the first ask, so an idle tray with no asks loads
 none of it.
 
-The first time the dashboard window closes while tunlion keeps running, a
-desktop notification (not a dialog) says: "tunlion is still running. Find it
-in the menu bar / notification area / top bar. Quit from there." Only where
-no notification service exists does the same text appear in a dialog.
-Without a tray host, the window shows a one-line hint about the AppIndicator
-extension inside the window.
+The first time the window closes while tunlion keeps running in the menu
+bar, it stays open once with one note: "tunlion is still running in the
+menu bar / notification area / top bar. Quit from there." Where there is
+no tray, the window is the app, and closes.
 
 ### Updates
 
@@ -323,8 +346,8 @@ one before the app can show them.
     replaced on the first start after an upgrade.
   - CI checks the item on the runner's real menu bar
     (`scripts/macos-tray-check.sh`): created once, and no scene errors.
-- **Linux**: an indicator menu with text items and submenus only. Send and
-  Make a code open a small window.
+- **Linux**: an indicator menu with text items and submenus only. Send
+  opens a small window; Make a code opens the app window's sheet.
   - **No tray host:** where no StatusNotifierWatcher is on the session bus
     (vanilla GNOME without the AppIndicator extension), the app opens its
     window at launch and shows a one-line hint about the extension once. It
@@ -334,7 +357,7 @@ one before the app can show them.
 
 ### Made with Slint
 
-The popover is built with [Slint](https://slint.dev), used under the Slint
+The popover and the native window are built with [Slint](https://slint.dev), used under the Slint
 Royalty-free Desktop, Mobile, and Web Applications License 2.0. tunlion's
 own source stays MIT. Its attribution is the badge in "Install" below, which
 is also on every release's download page. See `THIRD_PARTY.md`.
@@ -363,7 +386,7 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
 
-The popover is made with [Slint](https://slint.dev) (Royalty-free 2.0
+The popover and the native window are made with [Slint](https://slint.dev) (Royalty-free 2.0
 licence); the rest of the app is MIT. Details in `desktop/THIRD_PARTY.md`.
 
 ## Build
@@ -372,8 +395,7 @@ Heavy builds never run on the production VPS. Use a lease or CI.
 
 ```sh
 cargo build --release --locked -p tunlion                     # repo root: the bundled CLI
-(cd frontend && npm ci && npx vite build -c vite.tray.config.js)
-bash desktop/scripts/stage.sh target/release/tunlion          # pages + sidecars
+bash desktop/scripts/stage.sh target/release/tunlion          # the Send page + sidecars
 bash desktop/scripts/build-tools.sh                           # pinned bundler tools for this OS, sha256 checked
 (cd desktop/src-tauri && bash ../scripts/tauri-build.sh npx @tauri-apps/cli@2.13.0 build)  # fails if it downloads
 python3 desktop/scripts/check-deps.py
@@ -384,15 +406,16 @@ Slint included, is pinned by `desktop/Cargo.lock` (Slint itself at an exact
 `=1.19.1`), and CI builds them offline after `cargo fetch --locked`. On
 Linux the popover needs the fontconfig headers (`libfontconfig1-dev`) to
 build, and `libxkbcommon-x11` to run (the .deb and .rpm depend on it; every
-X11 desktop has it). If the popover cannot start, the tray opens the webview
-popover instead.
+X11 desktop has it). If the popover cannot start, the tray logs why.
 
 The popover on its own, for development:
 
 ```sh
 cd desktop
 cargo run -p tunlion-popover -- --ask 3 --at 900,40              # a live popover on this machine's asks
-cargo run -p tunlion-popover -- --png out.png --theme dark       # a headless render of fixture asks
+cargo run -p tunlion-popover --features renders -- --png out.png --theme dark   # a headless render of fixture asks
+cargo run -p tunlion-popover -- --window                         # the app window, on this machine's tunlion
+cargo run -p tunlion-popover --features renders -- --window --png out.png --state B/notif   # a headless render
 python3 scripts/popover_bench.py --direct target/release/tunlion-popover --idle-tray target/release/tunlion-tray --label dev
 ```
 
@@ -404,8 +427,8 @@ it closed.
 The CI workflows:
 - `desktop-weight.yml` builds all three OSes on each PR. It measures:
   - installer size and installed size;
-  - memory idle, with the webview popover and the window open, after
-    close, and in browser mode;
+  - memory idle, with the popover, the window and Send open, and after
+    close;
   - the Slint popover open (`open_popover`), with
     `scripts/popover_bench.py` beside an idle tray over 20 opens. It fails
     over `open_popover_private_mb`, or when the idle tray goes over the
@@ -427,15 +450,13 @@ The CI workflows:
   - **What is judged:** PRIVATE memory: PSS on Linux, USS on Windows,
     physical footprint on macOS. RSS is reported but not gated, because it
     counts every shared page once per process.
-  - **Hard gate:** the default states (idle, closed, and browser mode) must
-    stay under 15 MB on every OS.
-  - **Ratchet:** the opt-in webview states (popover open and window open)
-    must not grow more than 10% over the values recorded per OS. Run-to-run
-    noise has stayed under 3%. When a change makes a number smaller, lower
-    its ratchet.
-  - **Electron:** measured beside it, as a hello-world and loading the same
-    dashboard page. The window-open number is reported against the
-    same-page Electron.
+  - **Hard gate:** the default states (idle and closed) must stay under
+    15 MB on every OS.
+  - **Ratchet:** popover open and window open (`open_tray`, `open_window`,
+    now the native ones) must not grow more than 10% over the values
+    recorded per OS. Run-to-run noise has stayed under 3%. When a change
+    makes a number smaller, lower its ratchet.
+  - **Electron:** a hello-world is measured beside it.
 - `desktop-release.yml` runs on `desktop-v*` tags: it builds, signs the update
   artifacts, publishes the release, and refreshes `latest.json` on the
   `desktop-updater` release.
@@ -451,39 +472,57 @@ signing.
 - **"Extend 7 days" and "Let it end":** the Ending soon submenu opens the
   device's screen, because the CLI has no extend verb the tray can call.
 - **Requests this device sent** have no store, as noted above.
+- **Lost or stolen, and Remove** (`tunlion freeze`, `tunlion remove`) need
+  owner proof the window cannot give yet. They are hidden from the device
+  menu as an interim gap, and are a **launch item**: they come back at
+  launch as one-touch actions on the device's card, once Touch ID (#1037)
+  and the requests work land. Until then, run them in a terminal.
+- **Make a code, cancelled or its window gone:** the command ends and the
+  code is dead, but the server holds its nameplate until its timeout
+  (SIGTERM and a closed pipe alike release nothing server-side).
+- **Change groups and Fleet's Manage and Review** are not in the window
+  (no CLI verb changes a device's groups); the CLI does the rest.
 
 ## Weight
 
-Measured in CI at 055ffb2da on GitHub runners (ubuntu-22.04, windows-latest,
-macos-latest arm64), in MB.
-- **Private memory**, which the gates judge: PSS on Linux, USS on Windows,
-  and the physical footprint from `vmmap` on macOS.
-- **RSS** is shown too, but it counts every shared page once per process.
-- Each row is the app plus its webview plus the dashboard child. The daemon
-  is reported apart.
+**Now: the native popover and window.** Measured in CI on GitHub runners
+(ubuntu-22.04, windows-latest, macos-latest arm64) for #919 with the
+dashboard retired (#1055, b56c2b1da), against main (b6b1aeb89, when the
+popover and window were still the webview). Private memory in MB: PSS on
+Linux, USS on Windows, the `vmmap` physical footprint on macOS. Each row is
+the app's processes; the daemon is reported apart.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Idle (tray only) | 2.4 (main 2.3) | 2.1 (2.3) | 9.7 (9.7) |
+| Popover open | 15.2 (main, webview: 189.4) | 7.8 (128.5) | 26.7 (59.2) |
+| Window open | 17.1 (main, webview: 197.0) | 12.4 (143.4) | 35.6 (73.2) |
+| Send open (the one webview left) | 174.6 | 130.1 | 80.4 |
+| Closed again | 2.4 | 2.2 | 9.6 |
+| Installed MB | 50.5 (main 46.5) | 50.5 (47.2) | 37.6 (34.7) |
+| Installer MB | deb/rpm 23.1 (21.83), AppImage 95.78 (94.75) | 14.69 (13.93) | 18.38 (17.33) |
+| tunlion-popover binary MB | 15.44 (11.36) | 10.85 (7.58) | 10.05 (7.06) |
+
+- The window and the popover are about a tenth of the webview they
+  replaced on Linux and Windows, and about half on macOS.
+- The sizes grew with the native window in tunlion-popover, and are over
+  `weight-budget.json`'s size limits; that budget is the owner's to set.
+- Linux ran under Xvfb with no GPU. macOS RSS counts the shared AppKit and
+  dyld cache in every process, so private memory is the number to read.
+
+**History: the retired webview** (CI at 055ffb2da, MB). Each row was the
+app plus its webview plus the dashboard child; none of these states exist
+now.
 
 | | Linux RSS | Linux PSS | Windows RSS | Windows USS | macOS RSS | macOS footprint |
 |---|---|---|---|---|---|---|
 | Idle (tray only) | 3.9 | 2.1 | 11.1 | 2.2 | 65.5 | 10.3 |
-| Popover open | 356 | 195 | 325 | 131 | 276 | 65.3 |
+| Webview popover open | 356 | 195 | 325 | 131 | 276 | 65.3 |
 | Dashboard window open | 375 | 201 | 387 | 141 | 296 | 79.3 |
 | Browser mode open | 15.9 | 8.2 | 26.1 | 4.2 | 73.7 | 13.8 |
 | Electron, same dashboard page | 541 | 241 | 308 | 90 | 359 | 116 |
 | Electron, hello-world | 496 | 215 | 263 | 80 | 318 | 90 |
 | Daemon (apart) | 22.1 | 19.8 | 23.8 | 12.4 | 20.7 | 5.8 |
-
-What the table says:
-- **Idle and browser mode,** the defaults, are a few MB of private memory on
-  every OS.
-- **With the app's own window open:**
-  - On Linux and macOS the app is below Electron showing the same page.
-  - On Windows it is above it: WebView2 runs seven processes to Electron's
-    four.
-  - Hence the default: the dashboard opens in your browser.
-- **Notes on the measurement:**
-  - Linux ran under Xvfb with no GPU.
-  - macOS RSS counts the shared AppKit and dyld cache in every process,
-    which is why its idle RSS is 65 MB while its footprint is 10 MB.
 
 **WebView2 arguments (measured, none kept).** Can extra WebView2 browser
 arguments bring the Windows window close to Electron's same-page 90 MB?
@@ -501,16 +540,14 @@ dashboard window and the popover:
   screenshots.
 - **Best result:** `--in-process-gpu` saves about 1.7 MB and one process.
   That still leaves it about 44 MB above same-page Electron.
-- **Verdict: keep none.**
-  - The Windows ratchet stays where it is.
-  - The Windows default stays browser mode, which adds about 4 MB.
+- **Verdict: keep none.** (Moot now: the window is native.)
 
 **The Slint popover** (private memory, MB; the popover process alone, with
 three asks; the tray beside it idles unchanged):
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Popover open | 12.1 to 12.3 (lease, Xvfb); 13.5 to 13.7 (pop-os, GNOME X11) | 5.8 to 6.5 (CI, trial) | 25.4 to 28.3 (M-series Mac, trial) |
+| Popover open | 12.1 to 12.3 (lease, Xvfb); 13.5 to 13.7 (studio, GNOME X11) | 5.8 to 6.5 (CI, trial) | 25.4 to 28.3 (M-series Mac, trial) |
 | Webview popover open, for comparison | 195 | 131 | 65.3 |
 | Idle tray before / after 1 / after 20 opens | 2.24 / 2.25 / 2.25 (lease) | 2.1 / 2.1 / 2.1 (trial) | unchanged (trial) |
 | First frame, cold / warm median | 30 / 30 ms (lease) | 112 / 60 ms (trial) | 146 to 790 / 143 to 177 ms (trial) |
@@ -518,7 +555,7 @@ three asks; the tray beside it idles unchanged):
 
 CI measures it on every PR (`open_popover`, in the job summary).
 
-**Sizes:**
+**Sizes then** (055ffb2da; today's are in the table at the top):
 - Installers: deb and rpm 14.8 MB, AppImage 88 MB, Windows NSIS 9.9 MB,
   macOS dmg 12.2 MB.
 - Installed: 32.7 MB on Linux, 36.7 MB on Windows, 25.7 MB on macOS.

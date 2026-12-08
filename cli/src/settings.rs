@@ -123,7 +123,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOrPeer,
             env: None,
             daemon: true,
-            help: "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dovm",
+            help: "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dvps",
         },
         Setting {
             key: "shell-program",
@@ -244,17 +244,6 @@ pub fn registry() -> &'static [Setting] {
             help: "Unpack received .tar/.tar.gz archives into the drop dir (off by default)",
         },
         Setting {
-            key: "shell",
-            aliases: &[],
-            store: "shell",
-            kind: Kind::Bool,
-            default: "off",
-            scope: ScopeKind::GlobalOrPeer,
-            env: None,
-            daemon: true,
-            help: "Accept seamless `tunlion shell` from paired devices (per-peer with --peer)",
-        },
-        Setting {
             key: "shell-user",
             aliases: &[],
             store: "shell-user",
@@ -264,17 +253,6 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "Drop the ssh/web-shell PTY to this non-root account (runuser)",
-        },
-        Setting {
-            key: "sshd-overlay",
-            aliases: &[],
-            store: "sshd-overlay",
-            kind: Kind::Bool,
-            default: "off",
-            scope: ScopeKind::GlobalOnly,
-            env: None,
-            daemon: true,
-            help: "Add L3 overlay addresses to sshd ListenAddress for L3 mounts",
         },
         Setting {
             key: "tun-addr",
@@ -372,24 +350,6 @@ pub fn registry() -> &'static [Setting] {
             daemon: false,
             help: "Default verbosity level: quiet (errors only), info (progress + results), debug (-v equivalent, route/tunnel), trace (-vv equivalent, ICE/per-frame). CLI flags override.",
         },
-        // Per-device cap on what the OWNER may grant here from elsewhere
-        // (`tunlion grant <sibling> <cap> --on <this device>`). Local only: it is
-        // read from this file at every use, and no message from any peer, the
-        // owner included, writes it. Default `files`: a stolen owner key can then
-        // grant file transfer and mount, which it could already reach by
-        // enrolling a device of its own, and shell only where this device's own
-        // owner chose `all`.
-        Setting {
-            key: filament_cap::fleet_grants::OwnerGrantPolicy::SETTING,
-            aliases: &["owner-grants"],
-            store: filament_peerloop::recv::store::OWNER_GRANT_POLICY_STORE_KEY,
-            kind: Kind::Enum(filament_cap::fleet_grants::OwnerGrantPolicy::VALUES),
-            default: "files",
-            scope: ScopeKind::GlobalOnly,
-            env: None,
-            daemon: true,
-            help: "What your owner device may grant on THIS device with `tunlion grant ... --on`: off (nothing; your other devices can only send files to the inbox), files (transfer and mount, the default), all (also shell). Set here only; never changed over the network.",
-        },
         // Local discovery (docs/protocol/local-discovery.md). `lan` is a
         // member of the transport set the carriers design names; `auto` is
         // every transport. Only `lan` membership is acted on today, so a pinned
@@ -428,17 +388,6 @@ pub fn registry() -> &'static [Setting] {
             env: Some("TUNLION_GATE_SETTLE_MS"),
             daemon: false,
             help: "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",
-        },
-        Setting {
-            key: "ssh.cert_ttl",
-            aliases: &[],
-            store: "ssh_cert_ttl",
-            kind: Kind::Str,
-            default: "1h",
-            scope: ScopeKind::GlobalOnly,
-            env: Some("TUNLION_SSH_CERT_TTL"),
-            daemon: false,
-            help: "SSH certificate lifetime for `shell --ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
         },
     ];
     R
@@ -522,7 +471,7 @@ fn global_put(store: &str, value: &str) -> Result<()> {
     // not have it: this used a FIXED temp name (`config.tmp`, no pid) and never
     // fsynced, where SecretFile::write_raw suffixes the pid, fsyncs the file and
     // then the parent directory. The fixed name is what made
-    // `ssh_cert_ttl_resolves_then_clamps` fail on Windows and only on Windows,
+    // the (since removed) ssh.cert_ttl test fail on Windows and only on Windows,
     // at its SECOND `set` -- the first rename has no destination to replace, the
     // second does, and on Windows a rename onto an existing path fails outright
     // if anything still holds a handle to it (#349). Same write, one
@@ -718,21 +667,6 @@ pub(crate) fn get_str_at(root: &Path, key: &str, peer: Option<&str>) -> Option<S
     }
 }
 
-/// Devices that have a per-peer override of `key` set to a truthy/eq value.
-/// For Bool keys, `want` is "on"; used to fold per-peer shell into shell-only.
-pub fn peers_with(key: &str, want: &str) -> Vec<String> {
-    let Some(s) = find(key) else { return Vec::new() };
-    let mut out = Vec::new();
-    for (dev, kv) in peer_load() {
-        if let Some(v) = kv.get(s.store).and_then(|v| v.as_str()) {
-            if v == want {
-                out.push(dev);
-            }
-        }
-    }
-    out.sort();
-    out
-}
 
 fn truthy(v: &str) -> bool {
     matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")
@@ -829,7 +763,7 @@ pub(crate) fn validate_transports(raw: &str) -> Result<String> {
 
 /// The text settings whose readers only understand one shape. Each check is
 /// the reader's own grammar, so `set` refuses what the reader would silently
-/// replace with its default (or, for ssh.cert_ttl, refuse at signing time).
+/// replace with its default.
 fn check_text(key: &str, raw: &str) -> Result<()> {
     match key {
         "server" if !(raw.starts_with("http://") || raw.starts_with("https://")) => {
@@ -837,10 +771,6 @@ fn check_text(key: &str, raw: &str) -> Result<()> {
         }
         "warm-max" | "gate.settle_ms" if !raw.parse::<u64>().is_ok_and(|n| n > 0) => {
             bail!("'{key}' expects a whole number above 0")
-        }
-        "ssh.cert_ttl" => {
-            filament_peerloop::ssh_ca::parse_ttl_secs(raw)
-                .map_err(|_| anyhow::anyhow!("'ssh.cert_ttl' expects seconds or a duration like 30m, 1h, 1d"))?;
         }
         // The words ui.rs reads; anything else silently meant `info`.
         "verbosity" if !VERBOSITY_WORDS.contains(&raw.to_ascii_lowercase().as_str()) => {
@@ -1123,7 +1053,7 @@ pub async fn run_set(
     }
     if reset || unset_key {
         let Some(k) = key else {
-            bail!("name the setting to reset: tunlion set <key> --unset   reset all: tunlion set --reset");
+            bail!("name the setting to reset: tunlion set <setting> --unset   reset all: tunlion set --reset");
         };
         if value.is_some() {
             bail!("--unset/--reset take a key, not a value: tunlion set {k} --unset");
@@ -1163,7 +1093,7 @@ pub async fn run_set(
             let peer = match peers {
                 [] => None,
                 [one] => Some(one.as_str()),
-                _ => bail!("read one device's value at a time: tunlion set {} --peer <device>", s.key),
+                _ => bail!("read one device's value at a time: tunlion set {} --peer {}", s.key, crate::refusal::word(&peers[0])),
             };
             if crate::set_menu::opens_menu(peer.is_none(), json_out, crate::set_menu::Terminal::now()) {
                 Box::pin(crate::set_menu::edit_one(s, dry_run)).await
@@ -1354,6 +1284,57 @@ fn peer_overrides(peers: &serde_json::Map<String, Value>) -> Vec<(String, &'stat
     out
 }
 
+/// The control a setting takes, for a UI that edits it (the app's settings
+/// screen): `bool`, `enum` (its values in `choices`), `path`, `list` or
+/// `text`. A key with fixed values is `enum` whatever its stored kind
+/// (`verbosity`), as the terminal menu offers them.
+fn kind_word(s: &Setting) -> &'static str {
+    if crate::set_menu::choices(s).is_some() {
+        return "enum";
+    }
+    match s.kind {
+        Kind::Bool => "bool",
+        Kind::Enum(_) => "enum",
+        Kind::Path => "path",
+        Kind::List => "list",
+        Kind::Str => "text",
+    }
+}
+
+/// `set --json`: one row per key (global), then one per per-device value.
+/// A global row also says how to edit the key: `kind`, `choices`,
+/// `per_device` (whether `--peer` applies), the terminal menu's `group`, and
+/// for `prefer` its `strength`.
+fn readout_json(peers: &serde_json::Map<String, Value>) -> Value {
+    let mut rows: Vec<Value> = Vec::new();
+    for s in registry() {
+        let (v, o) = resolve(s, None);
+        let mut row = json!({
+            "key": s.key, "value": v, "scope": "global",
+            "origin": o.label(), "default": effective_default(s), "daemon": s.daemon, "help": s.help,
+            "kind": kind_word(s),
+            "choices": crate::set_menu::choices(s).unwrap_or_default(),
+            "per_device": s.scope == ScopeKind::GlobalOrPeer,
+            "group": crate::set_menu::group_of(s.key),
+        });
+        if s.key == "prefer" {
+            row["strength"] = json!(prefer_strength(None));
+        }
+        rows.push(row);
+    }
+    for (dev, s, val) in peer_overrides(peers) {
+        let mut row = json!({
+            "key": s.key, "value": val, "scope": format!("peer:{dev}"),
+            "origin": format!("peer:{dev}"), "default": effective_default(s), "daemon": s.daemon,
+        });
+        if s.key == "prefer" {
+            row["strength"] = json!(prefer_strength(Some(&dev)));
+        }
+        rows.push(row);
+    }
+    json!(rows)
+}
+
 /// No-args readout. TTY: aligned colored table. Pipe: tab-separated rows.
 /// `--json`: complete structured array (global rows + per-peer overrides).
 /// Per-peer values are shown decoded (the same view `resolve` gives), not as
@@ -1362,21 +1343,7 @@ fn readout(json_out: bool) -> Result<()> {
     let peers = peer_load();
 
     if json_out {
-        let mut rows: Vec<Value> = Vec::new();
-        for s in registry() {
-            let (v, o) = resolve(s, None);
-            rows.push(json!({
-                "key": s.key, "value": v, "scope": "global",
-                "origin": o.label(), "default": effective_default(s), "daemon": s.daemon, "help": s.help,
-            }));
-        }
-        for (dev, s, val) in peer_overrides(&peers) {
-            rows.push(json!({
-                "key": s.key, "value": val, "scope": format!("peer:{dev}"),
-                "origin": format!("peer:{dev}"), "default": effective_default(s), "daemon": s.daemon,
-            }));
-        }
-        println!("{}", serde_json::to_string_pretty(&json!(rows))?);
+        println!("{}", serde_json::to_string_pretty(&readout_json(&peers))?);
         return Ok(());
     }
 
@@ -1461,7 +1428,7 @@ fn readout(json_out: bool) -> Result<()> {
     println!();
     println!(
         "{}",
-        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <key>   change: tunlion set <key> <value> [--peer <peer>]   reset: tunlion set <key> --unset   reset all: tunlion set --reset")
+        ui::paint_when(color, ui::Tone::Dim, "edit: tunlion set <setting>   change: tunlion set <setting> <value>   another device's: add --peer and its name   reset: tunlion set <setting> --unset   reset all: tunlion set --reset")
     );
     Ok(())
 }
@@ -1598,28 +1565,6 @@ mod tests {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     }
 
-    #[test]
-    fn fleet_owner_grants_is_a_local_enum_that_the_store_reads_from_the_same_line() {
-        let s = find("fleet.owner_grants").expect("registered");
-        assert!(find("owner-grants").is_some_and(|a| a.key == s.key));
-        assert!(s.scope == ScopeKind::GlobalOnly, "one value per device, never per peer");
-        assert!(s.env.is_none(), "no ambient override");
-        assert_eq!(s.default, filament_cap::fleet_grants::OwnerGrantPolicy::default().as_str());
-        assert_eq!(s.store, filament_peerloop::recv::store::OWNER_GRANT_POLICY_STORE_KEY);
-        assert!(canonicalize(s, "ALL").is_ok_and(|v| v == "all"));
-        assert!(canonicalize(s, "shell").is_err());
-        with_tmp_cfg(|| {
-            let store = crate::devices_store::store();
-            assert_eq!(store.owner_grant_policy().as_str(), "files");
-            for v in ["off", "all", "files"] {
-                set("fleet.owner_grants", v, None).unwrap();
-                assert_eq!(store.owner_grant_policy().as_str(), v, "the store reads what set wrote");
-            }
-            set("fleet.owner_grants", "all", None).unwrap();
-            unset("fleet.owner_grants", None).unwrap();
-            assert_eq!(store.owner_grant_policy().as_str(), "files");
-        });
-    }
 
     #[test]
     fn find_resolves_aliases_and_did_you_mean() {
@@ -1647,9 +1592,9 @@ mod tests {
     #[test]
     fn repeated_set_is_visible_to_the_next_read() {
         with_tmp_cfg(|| {
-            let s = find("ssh.cert_ttl").expect("registered");
-            for want in ["30m", "2h", "45m", "1h", "90m"] {
-                set("ssh.cert_ttl", want, None).unwrap();
+            let s = find("gate.settle_ms").expect("registered");
+            for want in ["1500", "2500", "1800", "2000", "900"] {
+                set("gate.settle_ms", want, None).unwrap();
                 let (got, _) = resolve(s, None);
                 assert_eq!(
                     got, want,
@@ -1657,24 +1602,6 @@ mod tests {
                      wrote {want}, read back {got}"
                 );
             }
-        });
-    }
-
-    #[test]
-    fn ssh_cert_ttl_resolves_then_clamps() {
-        // Registry level: the key exists with a 1h default; the clamp lives
-        // in ssh_ca::parse_ttl_secs (unit-covered there). This pins the
-        // handoff: what resolve() yields must parse, and 48h must clamp.
-        with_tmp_cfg(|| {
-            let s = find("ssh.cert_ttl").expect("registered");
-            assert_eq!(resolve(s, None).0, "1h");
-            set("ssh.cert_ttl", "48h", None).unwrap();
-            let (raw, _) = resolve(s, None);
-            assert_eq!(raw, "48h");
-            assert_eq!(crate::ssh_ca::parse_ttl_secs(&raw).unwrap(), 86_400);
-            set("ssh.cert_ttl", "30m", None).unwrap();
-            let (raw, _) = resolve(s, None);
-            assert_eq!(crate::ssh_ca::parse_ttl_secs(&raw).unwrap(), 1800);
         });
     }
 
@@ -1688,12 +1615,12 @@ mod tests {
     #[test]
     fn precedence_env_over_peer_over_global_over_default() {
         with_tmp_cfg(|| {
-            let s = find("shell").unwrap();
+            let s = find("auto-extract").unwrap();
             // default
             assert!(matches!(resolve(s, None).1, Origin::Default));
             assert_eq!(resolve(s, None).0, "off");
             // global wins over default
-            global_put("shell", "on").unwrap();
+            global_put("auto-extract", "on").unwrap();
             assert!(matches!(resolve(s, None).1, Origin::Global));
             assert_eq!(resolve(s, None).0, "on");
         });
@@ -1710,7 +1637,6 @@ mod tests {
             assert!(get_bool("auto-extract", Some("laptop")));
             assert!(!get_bool("auto-extract", Some("phone"))); // falls to global off
             assert!(!get_bool("auto-extract", None));
-            assert_eq!(peers_with("auto-extract", "on"), vec!["laptop".to_string()]);
         });
     }
 
@@ -1950,8 +1876,50 @@ mod tests {
         assert!(parse(&["set", "--unset"]).is_err(), "--unset needs a key");
         assert!(parse(&["set", "relay", "always", "--unset"]).is_err());
         assert!(parse(&["set", "prefer", "wl1", "--hard"]).is_ok());
+        // The app window's argv: the value after `--`, so one that starts
+        // with a dash is a value, not a flag.
+        assert!(parse(&["set", "shell-program", "--", "-l bash"]).is_ok());
+        assert!(parse(&["set", "shell-program", "-l bash"]).is_err(), "without `--` it reads as a flag");
+        assert!(parse(&["set", "prefer", "--hard", "--", "eth0"]).is_ok());
+        assert!(parse(&["set", "relay", "--peer", "studio", "--", "always"]).is_ok());
         let cli = parse(&["set", "--reset", "--yes", "--json"]).unwrap();
         assert!(cli.yes && cli.json, "set no longer shadows the global --yes/--json");
+    }
+
+    /// `set --json` carries what the app's settings screen needs to edit every
+    /// key without a copy of this registry: its kind, its values, whether
+    /// `--peer` applies, its menu group, and prefer's strength.
+    #[test]
+    fn the_json_readout_says_how_to_edit_every_key() {
+        with_tmp_cfg(|| {
+            set_with("prefer", "eth0", None, true).unwrap();
+            let mut peers = serde_json::Map::new();
+            peers.insert("studio".into(), json!({"relay": "never"}));
+            let rows = readout_json(&peers);
+            let rows = rows.as_array().unwrap();
+            let global: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "global").collect();
+            assert_eq!(global.len(), registry().len(), "one global row per key");
+            for (s, r) in registry().iter().zip(&global) {
+                assert_eq!(r["key"], s.key);
+                let kind = r["kind"].as_str().unwrap();
+                assert!(["bool", "enum", "path", "list", "text"].contains(&kind), "{}: {kind}", s.key);
+                assert_eq!(kind == "enum", !r["choices"].as_array().unwrap().is_empty(), "{}", s.key);
+                assert_eq!(r["per_device"], s.scope == ScopeKind::GlobalOrPeer, "{}", s.key);
+                assert_eq!(r["group"], crate::set_menu::group_of(s.key), "{}", s.key);
+            }
+            let by = |k: &str| global.iter().find(|r| r["key"] == k).unwrap();
+            assert_eq!(by("auto-extract")["kind"], "bool");
+            assert_eq!(by("relay")["choices"], json!(["auto", "always", "never"]));
+            assert_eq!(by("verbosity")["kind"], "enum", "the menu's fixed words");
+            assert_eq!(by("drop-dir")["kind"], "path");
+            assert_eq!(by("prefer")["strength"], "hard");
+            assert!(by("relay").get("strength").is_none());
+            let peer: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "peer:studio").collect();
+            assert_eq!(peer.len(), 1);
+            assert_eq!(peer[0]["key"], "relay");
+            assert_eq!(peer[0]["value"], "never");
+            assert_eq!(peer[0]["origin"], "peer:studio");
+        });
     }
 }
 

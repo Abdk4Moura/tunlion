@@ -6,7 +6,7 @@ Into the REPO (then commit; what a PR carries):
     python3 -I fuzz/chaos/absorb.py chaos-results/<job>/out   (or chaos-results/<job>)
 
 Into the SHARED STORE (run-on-lease.sh does this after every fetched job;
-default ~/chaos-store, i.e. /root/chaos-store on do-vm, or CHAOS_STORE):
+default ~/chaos-store, i.e. /root/chaos-store on dvps, or CHAOS_STORE):
 
     python3 -I fuzz/chaos/absorb.py --store [DIR] chaos-results/<job> [...]
     python3 -I fuzz/chaos/absorb.py --store [DIR] --scan /root/Projects/*/chaos-results ...

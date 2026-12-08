@@ -41,80 +41,80 @@ const stored = () => JSON.parse(localStorage.getItem(KEY) || '[]')
 const names = (l) => l.map((d) => d.name)
 const secrets = (l) => l.map((d) => d.secret).sort()
 
-// 1. The collision that deleted a device: renaming "Abdul's iPad" to
-//    "Kabir Laptop" when "Kabir Laptop" is a DIFFERENT device. Refused with a
+// 1. The collision that deleted a device: renaming "Alice's iPad" to
+//    "Robin Laptop" when "Robin Laptop" is a DIFFERENT device. Refused with a
 //    clear message; both records and both secrets survive.
 localStorage.clear()
-devicesStore('Kabir Laptop', laptopS)
-devicesStore("Abdul's iPad", ipadS)
+devicesStore('Robin Laptop', laptopS)
+devicesStore("Alice's iPad", ipadS)
 const ipad = devicesLoad().find((d) => d.secret === ipadS)
-const r = devicesRenameResult(ipad.id, 'Kabir Laptop')
+const r = devicesRenameResult(ipad.id, 'Robin Laptop')
 eq('rename onto a taken name is refused', !!r.error, true)
-eq('the refusal names the other device', /already called "Kabir Laptop"/.test(r.error || ''), true)
+eq('the refusal names the other device', /already called "Robin Laptop"/.test(r.error || ''), true)
 eq('refused rename keeps both devices', secrets(devicesLoad()), [ipadS, laptopS].sort())
-eq('refused rename keeps both labels', names(devicesLoad()).sort(), ["Abdul's iPad", 'Kabir Laptop'])
-eq('a case-only clash is a clash too', !!devicesRenameError(devicesLoad(), ipad.id, '  kabir LAPTOP '), true)
-eq('devicesRename (list form) refuses as well', secrets(devicesRename(ipad.id, 'Kabir Laptop')), [ipadS, laptopS].sort())
-eq('renaming a device to its own name is fine', devicesRenameResult(ipad.id, "Abdul's iPad").error, null)
+eq('refused rename keeps both labels', names(devicesLoad()).sort(), ["Alice's iPad", 'Robin Laptop'])
+eq('a case-only clash is a clash too', !!devicesRenameError(devicesLoad(), ipad.id, '  robin LAPTOP '), true)
+eq('devicesRename (list form) refuses as well', secrets(devicesRename(ipad.id, 'Robin Laptop')), [ipadS, laptopS].sort())
+eq('renaming a device to its own name is fine', devicesRenameResult(ipad.id, "Alice's iPad").error, null)
 const ok2 = devicesRenameResult(ipad.id, 'iPad')
 eq('a free name renames', [ok2.error, ok2.device.name], [null, 'iPad'])
 eq('rename kept the secret and id', [findDevice(devicesLoad(), ipad.id).secret, findDevice(devicesLoad(), 'iPad').id], [ipadS, ipad.id])
-eq('rename by unique name still works', devicesRenameResult('iPad', "Abdul's iPad").error, null)
+eq('rename by unique name still works', devicesRenameResult('iPad', "Alice's iPad").error, null)
 eq('blank rename refused', !!devicesRenameResult(ipad.id, '   ').error, true)
 
-// 2. A NEW pairing suggesting a taken name ("Kabir Laptop") is a different
-//    device: it is stored as "Kabir Laptop 2"; the old record stays.
+// 2. A NEW pairing suggesting a taken name ("Robin Laptop") is a different
+//    device: it is stored as "Robin Laptop 2"; the old record stays.
 localStorage.clear()
-devicesStore('Kabir Laptop', laptopS)
-const two = devicesStoreV2('Kabir Laptop', third, ['transfer'])
+devicesStore('Robin Laptop', laptopS)
+const two = devicesStoreV2('Robin Laptop', third, ['transfer'])
 eq('new pairing under a taken name keeps the old device', secrets(two), [laptopS, third].sort())
-eq('new pairing is made unique', two.find((d) => d.secret === third).name, 'Kabir Laptop 2')
-eq('old device keeps its name', two.find((d) => d.secret === laptopS).name, 'Kabir Laptop')
-const three = devicesStore('kabir laptop', fourth)
-eq('a third clash counts on', three.find((d) => d.secret === fourth).name, 'kabir laptop 3')
-eq('uniqueName ignores the ids it is told to', uniqueName(devicesLoad(), 'Kabir Laptop', [devicesLoad().find((d) => d.secret === laptopS).id]), 'Kabir Laptop')
+eq('new pairing is made unique', two.find((d) => d.secret === third).name, 'Robin Laptop 2')
+eq('old device keeps its name', two.find((d) => d.secret === laptopS).name, 'Robin Laptop')
+const three = devicesStore('robin laptop', fourth)
+eq('a third clash counts on', three.find((d) => d.secret === fourth).name, 'robin laptop 3')
+eq('uniqueName ignores the ids it is told to', uniqueName(devicesLoad(), 'Robin Laptop', [devicesLoad().find((d) => d.secret === laptopS).id]), 'Robin Laptop')
 
 // 3. #578's goal: a re-pair of the SAME device must not leave a dead
 //    duplicate. Provably the same: the caller saw the peer prove the old
 //    secret on the link the new pairing ran on (replaces), or the record
 //    carries the same peer uid.
 localStorage.clear()
-devicesStore('dovm', older)
+devicesStore('dvps', older)
 const oldId = devicesLoad()[0].id
-const rep = devicesStoreV2('dovm', newer, ['transfer', 'shell'], { replaces: [oldId] })
+const rep = devicesStoreV2('dvps', newer, ['transfer', 'shell'], { replaces: [oldId] })
 eq('proven re-pair replaces the old record', secrets(rep), [newer])
-eq('proven re-pair keeps the name', rep[0].name, 'dovm')
+eq('proven re-pair keeps the name', rep[0].name, 'dvps')
 localStorage.clear()
-devicesStore('dovm', older, { peerUid: 'u-cli-1' })
-const byUid = devicesStore('dovm', newer, { peerUid: 'u-cli-1' })
+devicesStore('dvps', older, { peerUid: 'u-cli-1' })
+const byUid = devicesStore('dvps', newer, { peerUid: 'u-cli-1' })
 eq('same peer uid replaces', secrets(byUid), [newer])
 eq('the record carries the peer uid', byUid[0].peerUid, 'u-cli-1')
 localStorage.clear()
-devicesStore('dovm', older, { peerUid: 'u-cli-1' })
-const otherUid = devicesStore('dovm', newer, { peerUid: 'u-cli-2' })
+devicesStore('dvps', older, { peerUid: 'u-cli-1' })
+const otherUid = devicesStore('dvps', newer, { peerUid: 'u-cli-2' })
 eq('an unproven re-pair keeps both, visibly', secrets(otherUid), [older, newer].sort())
-eq('...under distinct names', names(otherUid).sort(), ['dovm', 'dovm 2'])
-const relabel = devicesStore('dovm-renamed', newer)
+eq('...under distinct names', names(otherUid).sort(), ['dvps', 'dvps 2'])
+const relabel = devicesStore('dvps-renamed', newer)
 eq('same secret updates, never appends', relabel.filter((d) => d.secret === newer).length, 1)
-eq('same secret takes the new label', relabel.find((d) => d.secret === newer).name, 'dovm-renamed')
+eq('same secret takes the new label', relabel.find((d) => d.secret === newer).name, 'dvps-renamed')
 eq('same secret keeps its id', relabel.find((d) => d.secret === newer).id, otherUid.find((d) => d.secret === newer).id)
 
 // 4. Loading old storage: different secrets under one name are two devices
 //    (the newest keeps the name); same-secret copies collapse to the newest.
 localStorage.clear()
 localStorage.setItem(KEY, JSON.stringify([
-  { name: 'dovm', secret: older, addedAt: 100 },
+  { name: 'dvps', secret: older, addedAt: 100 },
   { name: 'pixel', secret: third, addedAt: 150 },
-  { name: 'dovm', secret: newer, addedAt: 200, caps: ['transfer', 'shell'] },
-  { name: 'dovm', secret: 'not-a-secret', addedAt: 999 },
+  { name: 'dvps', secret: newer, addedAt: 200, caps: ['transfer', 'shell'] },
+  { name: 'dvps', secret: 'not-a-secret', addedAt: 999 },
   { name: 'pixel-old-label', secret: third, addedAt: 120 },
 ]))
 const loaded = devicesLoad()
 eq('no different-secret record is dropped on load', secrets(loaded), [older, newer, third].sort())
-eq('newest of a name clash keeps the name', loaded.find((d) => d.secret === newer).name, 'dovm')
-eq('older clashing record is relabeled, not deleted', loaded.find((d) => d.secret === older).name, 'dovm 2')
+eq('newest of a name clash keeps the name', loaded.find((d) => d.secret === newer).name, 'dvps')
+eq('older clashing record is relabeled, not deleted', loaded.find((d) => d.secret === older).name, 'dvps 2')
 eq('same-secret copies collapse to the newest', [loaded.filter((d) => d.secret === third).length, loaded.find((d) => d.secret === third).name], [1, 'pixel'])
-eq('order is preserved', names(loaded), ['dovm 2', 'pixel', 'dovm'])
+eq('order is preserved', names(loaded), ['dvps 2', 'pixel', 'dvps'])
 eq('invalid records are dropped', loaded.some((d) => d.secret === 'not-a-secret'), false)
 eq('load wrote the migration back', stored().map((d) => d.name), names(loaded))
 eq('every record has a unique id', new Set(loaded.map((d) => d.id)).size, loaded.length)
@@ -125,8 +125,8 @@ eq('two tabs migrating the same storage agree on ids', devicesDedupe(JSON.parse(
 
 // 5. Forget removes exactly the chosen record (by id, or by unique name).
 localStorage.clear()
-devicesStore('Kabir Laptop', laptopS)
-devicesStore('Kabir Laptop', third) // -> "Kabir Laptop 2"
+devicesStore('Robin Laptop', laptopS)
+devicesStore('Robin Laptop', third) // -> "Robin Laptop 2"
 const second = devicesLoad().find((d) => d.secret === third)
 eq('forget by id removes only that device', secrets(devicesForget(second.id)), [laptopS])
 devicesStore('pixel', newer)

@@ -43,7 +43,7 @@ ARCH=$(uname -m)
 case "$OS" in
   Linux)  case "$ARCH" in
             x86_64|amd64) TARGET="x86_64-unknown-linux-musl" ;;
-            *) die "no prebuilt binary for Linux/$ARCH yet; build from source: cargo install --locked tunlion" ;;
+            *) die "no prebuilt binary for Linux/$ARCH yet; see https://github.com/Abdk4Moura/tunlion/releases" ;;
           esac ;;
   Darwin) case "$ARCH" in
             arm64)  TARGET="aarch64-apple-darwin" ;;
@@ -107,6 +107,12 @@ tar -xzf "$TMP/$ASSET" -C "$TMP"
 [ -f "$TMP/tunlion" ] || die "archive $ASSET did not contain tunlion"
 install -m 755 "$TMP/tunlion" "$INSTALL_DIR/tunlion"
 say "installed $INSTALL_DIR/tunlion ($("$INSTALL_DIR/tunlion" --version 2>/dev/null || echo "$TAG"))"
+# The macOS Touch ID owner key's helper runs from beside the CLI. Absent on
+# other platforms, so nothing is installed there.
+if [ -f "$TMP/tunlion-touchid" ]; then
+  install -m 755 "$TMP/tunlion-touchid" "$INSTALL_DIR/tunlion-touchid"
+  say "installed $INSTALL_DIR/tunlion-touchid (Touch ID owner key)"
+fi
 install_tl_alias
 
 # Install receipt: tells `tunlion update` that this copy came from this script

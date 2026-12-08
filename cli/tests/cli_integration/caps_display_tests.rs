@@ -28,8 +28,10 @@ fn devices_shows_granted_label() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("This is a local index; each device's own capability list is authoritative.")
-            || stdout.contains("No devices yet."),
+        // Positive first: the devices screen was printed (a list or the
+        // empty state), so an empty or failed run cannot pass.
+        (stdout.contains("No devices yet.") || stdout.contains("FLEET") || stdout.contains("PAIRED") || stdout.contains("NEEDS REVIEW"))
+            && !stdout.contains("local index") && !stdout.contains('\u{25cf}') && !stdout.contains('\u{25d0}'),
         "Expected the devices state output, got: {}",
         stdout
     );

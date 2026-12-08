@@ -504,25 +504,25 @@ fn install_source_classify_brew() {
 
 #[test]
 fn install_source_classify_winget() {
-    let p = Path::new("C:\\Users\\kabir\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Abdk4Moura.Tunlion_tunlion\\tunlion.exe");
+    let p = Path::new("C:\\Users\\robin\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Abdk4Moura.Tunlion_tunlion\\tunlion.exe");
     assert_eq!(InstallSource::classify(p), InstallSource::Winget);
 }
 
 #[test]
 fn install_source_classify_scoop() {
-    let p = Path::new("C:\\Users\\kabir\\scoop\\apps\\tunlion\\0.4.1\\tunlion.exe");
+    let p = Path::new("C:\\Users\\robin\\scoop\\apps\\tunlion\\0.4.1\\tunlion.exe");
     assert_eq!(InstallSource::classify(p), InstallSource::Scoop);
 }
 
 #[test]
 fn install_source_classify_cargo() {
-    let p = Path::new("/home/kabir/.cargo/bin/tunlion");
+    let p = Path::new("/home/robin/.cargo/bin/tunlion");
     assert_eq!(InstallSource::classify(p), InstallSource::Cargo);
 }
 
 #[test]
 fn install_source_classify_self_installed() {
-    let p = Path::new("/home/kabir/.local/bin/tunlion");
+    let p = Path::new("/home/robin/.local/bin/tunlion");
     assert_eq!(InstallSource::classify(p), InstallSource::SelfInstalled);
 }
 
@@ -530,7 +530,12 @@ fn install_source_classify_self_installed() {
 fn install_source_upgrade_hints() {
     assert_eq!(InstallSource::Homebrew.upgrade_hint(), "brew upgrade tunlion");
     assert_eq!(InstallSource::Winget.upgrade_hint(), "winget upgrade Abdk4Moura.Tunlion");
-    assert_eq!(InstallSource::Cargo.upgrade_hint(), "cargo install --locked tunlion");
+    let cargo_hint = if cfg!(windows) {
+        "cargo uninstall tunlion; irm https://tunlion.autumated.com/install.ps1 | iex"
+    } else {
+        "cargo uninstall tunlion && curl -fsSL https://tunlion.autumated.com/install | sh"
+    };
+    assert_eq!(InstallSource::Cargo.upgrade_hint(), cargo_hint);
     assert_eq!(InstallSource::SelfInstalled.upgrade_hint(), "");
 }
 

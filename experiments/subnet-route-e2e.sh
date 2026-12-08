@@ -6,7 +6,7 @@
 # the internet, installs in a real kernel routing table, and carries real
 # traffic into a LAN the receiver has no other path to.
 #
-#   do-vm  [ns srr] RECEIVER  ==internet==  interserver [ns srp] ROUTER
+#   dvps   [ns srr] RECEIVER  ==internet==  PEER [ns srp] ROUTER
 #          owner, issues the grant                      joined device
 #          pings 10.66.0.5                              advertises 10.66.0.0/24
 #                                                       [ns srlan] 10.66.0.5
@@ -36,7 +36,7 @@ set -uo pipefail
 # number after it a measurement of something else.
 BIN=${TUNLION_BIN:-/tmp/sr-bin/tunlion}
 WANT_SHA=${WANT_SHA:-}
-PEER=${PEER:-interserver-0x0}
+PEER=${PEER:?set PEER to the remote device name}
 LOCAL_BIN=${LOCAL_BIN:-$HOME/.local/bin/tunlion}   # drives the remote PTY
 W=/tmp/sr-e2e; PREFIX=10.66.0.0/24; LANHOST=10.66.0.5; MYNAME=sr-owner
 RBIN=/tmp/sr-peer-bin/tunlion; RDIR=/tmp/sr-peer

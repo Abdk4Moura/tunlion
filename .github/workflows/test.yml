@@ -139,14 +139,6 @@ jobs:
             exit 1
           fi
           echo "OK: skills/tunlion/SKILL.md is in the package"
-          # `tunlion dashboard` embeds its built page with include_bytes!.
-          for f in dashboard-dist/dashboard.html dashboard-dist/dashboard.js dashboard-dist/dashboard.css; do
-            if ! grep -qx "$f" "$RUNNER_TEMP/package-list.txt"; then
-              echo "::error::cargo package for tunlion does not include $f"
-              exit 1
-            fi
-          done
-          echo "OK: the dashboard bundle is in the package"
       # The real-kernel subnet-forwarding rig. It needs root and rewrites the
       # firewall, so it is `#[ignore]` in the plain run above and, until this
       # step existed, ran nowhere: it returned early without
@@ -267,7 +259,7 @@ jobs:
           # `rest` takes everything else, so no crate can fall between them.
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
-                   filament-transfer filament-transport authkeys-managed tunlion-core tunlion-lan tunlion-access tunlion-objects \
+                   filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
                    tunlion-owner-proof; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
@@ -393,7 +385,7 @@ jobs:
           # `rest` takes everything else, so no crate can fall between them.
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
-                   filament-transfer filament-transport authkeys-managed tunlion-core tunlion-lan tunlion-access tunlion-objects \
+                   filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
                    tunlion-owner-proof; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
@@ -851,6 +843,38 @@ jobs:
           path: |
             target/${{ matrix.target }}/release/tunlion
             target/${{ matrix.target }}/release/tunlion.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      # The manual-dispatch build again, plus the Touch ID helper, ad-hoc signed
+      # and archived for a person to try on a Mac. This is not a release path:
+      # it runs only on an explicit dispatch, and the artifact expires.
+      - name: Package a Touch ID test build (macOS arm64)
+        if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'workflow_dispatch' && matrix.target == 'aarch64-apple-darwin' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Build the helper first, then the CLI with its digest pinned, so the
+          # two files in the archive are the pair a release ships.
+          bash cli/macos/touchid/build.sh helper aarch64-apple-darwin "target/${{ matrix.target }}/release/tunlion-touchid"
+          export TUNLION_TOUCHID_HELPER="$PWD/target/${{ matrix.target }}/release/tunlion-touchid"
+          # No sccache: the pin is an environment value the cached compile did
+          # not see, so this build must not reuse its output.
+          (cd cli && RUSTC_WRAPPER= cargo build --profile "$BUILD_PROFILE" --target "${{ matrix.target }}")
+          codesign --force --sign - "target/${{ matrix.target }}/release/tunlion"
+          codesign --force --sign - "target/${{ matrix.target }}/release/tunlion-touchid"
+          codesign --verify --strict "target/${{ matrix.target }}/release/tunlion"
+          codesign --verify --strict "target/${{ matrix.target }}/release/tunlion-touchid"
+          tar -C "target/${{ matrix.target }}/release" -czf "tunlion-aarch64-apple-darwin-touchid.tar.gz" tunlion tunlion-touchid
+          shasum -a 256 "tunlion-aarch64-apple-darwin-touchid.tar.gz" > "tunlion-aarch64-apple-darwin-touchid.tar.gz.sha256"
+      - name: Publish the Touch ID test build
+        if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'workflow_dispatch' && matrix.target == 'aarch64-apple-darwin' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-aarch64-apple-darwin-touchid
+          path: |
+            tunlion-aarch64-apple-darwin-touchid.tar.gz
+            tunlion-aarch64-apple-darwin-touchid.tar.gz.sha256
           if-no-files-found: error
           retention-days: 7
 

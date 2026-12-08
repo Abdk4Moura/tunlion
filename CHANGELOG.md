@@ -13,6 +13,40 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- `tunlion dashboard` is gone. The desktop app's native window is this
+  device's control panel, tunlion.autumated.com is the browser client, and a
+  headless machine is managed from the owner's window or the CLI.
+  `tunlion add --for device|person --via code --json` runs with no
+  terminal (a program shows the code): it prints the code as one event
+  line, `{"event":"code","code":"..."}`, then a result line whose
+  `outcome` says what the pairing became (`member`, `external`, `paired`,
+  `browser`, `unconfirmed`). When its stdin is a pipe and the pipe closes,
+  the command ends and the code is dead; the server frees its nameplate at
+  the timeout. Temporary access (`add --allow`) keeps its terminal.
+- On macOS, `tunlion owner add-passkey` with no key creates an owner key in
+  the Secure Enclave and adds it as a rank-2 passkey held on that Mac; the
+  recovery phrase approves the addition once. After that, owner actions on
+  that Mac ask `Confirm with Touch ID? [Y/n]` before the owner-device key and
+  the phrase. The key is device-bound, so it is not a recovery method: keep
+  the phrase. A missing helper, a helper that is not the one this build
+  shipped, a cancelled prompt or a signature that does not verify falls back
+  to the same prompts as before.
+
+- tunlion no longer touches the system ssh setup on any device. It never
+  writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`
+  block, no `TrustedUserCAKeys` or principals lines), never adds a line to
+  any `authorized_keys`, and never reloads or restarts sshd. `grant <device>
+  shell`, `up --shell`, `revoke`, `devices forget` and `reset` no longer
+  install or strip ssh keys. `tunlion shell --ssh`, `mount` and `backup` now
+  run your own ssh client with your own keys, agent and `~/.ssh/config`;
+  tunlion only fetches the device's host keys over its own authenticated link
+  and pins them in its own known_hosts. If your key is not authorized on the
+  device, they say so and point at `tunlion shell <device>` or the browser
+  shell, which need no ssh setup. tunlion no longer issues ssh certificates,
+  and the `ssh.cert_ttl` and `sshd-overlay` settings and the `sshd-ca` row
+  of `tunlion doctor` are gone. Lines an earlier build wrote are left in
+  place for now.
+
 - `tunlion forward` is a status view, not a log. At a terminal it draws a
   small panel that updates in place: whether the far side is reachable
   (green), being tried (amber, with the attempt and the wait) or refusing
@@ -25,7 +59,7 @@ release build failed and nothing was published under it.
   takes the panel down and `fg` puts it back, and a forward started with
   `&` or sent to the background with `bg` prints plain lines and leaves your
   prompt alone. It checks the far port once when a link comes up, so
-  "nothing is listening on dovm port 13389" shows before any client
+  "nothing is listening on dvps port 13389" shows before any client
   connects; it never probes on a timer, so a service that takes one
   connection (`nc -l`, a debugger waiting for its client) keeps it. Piped
   or under `-q`, it prints plain lines as before, but a refused port is
@@ -34,7 +68,7 @@ release build failed and nothing was published under it.
   that gets through says so, and the forward prints its counts when it
   stops. With a local daemon but no link to the peer yet, it says it is
   listening rather than ready. The ready line names each address once:
-  "Open localhost:13389 on this Mac to reach dovm's port 13389." The
+  "Open localhost:13389 on this Mac to reach dvps's port 13389." The
   internal `l2: link reader exited ...` line no longer appears in a
   forward's output (it shows with `-v`); the daemon log keeps it.
 

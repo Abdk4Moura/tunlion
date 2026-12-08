@@ -370,14 +370,14 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     let mut held: Vec<(Value, RouteFacts)> = Vec::new();
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
-            let name = link.verified_name.as_deref()?;
+            let key = crate::access_gate::peer_device_key(link);
+            let name = listed_link_name(link.verified_name.as_deref(), link.trusted, key.as_ref())?;
             let transport = link.transport.as_ref()?;
             // `devices` renders "online" from this list, so a link is listed
             // only while its peer is demonstrably there (peer_present): a relay
             // link to a stopped or wiped peer stays `is_alive()` and kept being
             // shown "online, last seen just now".
-            if !link.trusted
-                || !peer_present(
+            if !peer_present(
                     transport.is_alive(),
                     link.direct,
                     transport.heard_ms(),
@@ -387,12 +387,14 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 return None;
             }
             Some(json!({
-                "name": name,
+                "name": &name,
                 "warm": true,
                 "direct": link.direct,
                 "remote_addr": transport.remote_addr().map(|a| a.to_string()),
                 "rtt_ms": transport.rtt_ms(),
-                "verified": name,
+                "verified": &name,
+                // The device key the link authenticated (64 hex), or null.
+                "key": key.map(hex::encode),
                 "path": Value::Null,
                 "pid": pid,
                 // Overwritten by the read below; kept if that read fails.
@@ -421,6 +423,18 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     });
 }
 
+/// The name `list-warm` lists a link under: the petname a trusted link
+/// proved; else, for a link that proved no name, the key name of the device
+/// key it authenticated (a key-joined device met on an access channel). A
+/// link with neither is not listed. Pure.
+pub fn listed_link_name(verified: Option<&str>, trusted: bool, key: Option<&[u8; 32]>) -> Option<String> {
+    match (verified, key) {
+        (Some(n), _) if trusted => Some(n.to_string()),
+        (None, Some(k)) => Some(crate::petname::key_name(k)),
+        _ => None,
+    }
+}
+
 /// Deferred ssh-bootstrap replies, keyed by the peer's link pid. A `Bootstrap`
 /// request can't be answered inline: the daemon sends `shell-bootstrap` over the
 /// warm link and the peer's `shell-bootstrap-ack` arrives LATER via this same
@@ -437,10 +451,12 @@ pub type PendingBootstraps = HashMap<String, Vec<(tokio::net::UnixStream, filame
 pub fn log_warm_miss(conn: &Conn, peer: &str) {
     for (p, l) in conn.links.iter() {
         conn.log.debug(&format!(
-            "warm-miss '{peer}': pid={p} name={:?} verified={:?} trusted={} has_transport={} alive={} direct={}",
+            "warm-miss '{peer}': pid={p} name={:?} verified={:?} key={:?} trusted={} daemon={} has_transport={} alive={} direct={}",
             l.name,
             l.verified_name,
+            crate::access_gate::peer_device_key(l).map(|k| crate::petname::key_name(&k)),
             l.trusted,
+            l.peer_daemon,
             l.transport.is_some(),
             l.transport.as_ref().map(|t| t.is_alive()).unwrap_or(false),
             l.direct,
@@ -448,8 +464,8 @@ pub fn log_warm_miss(conn: &Conn, peer: &str) {
     }
 }
 
-/// Warm-reuse the ssh `shell-bootstrap`: install the client's managed `pubkey` on
-/// `peer` over the daemon's EXISTING link instead of a fresh cold establish, the
+/// Warm-reuse the ssh `shell-bootstrap`: fetch `peer`'s ssh host keys over the
+/// daemon's EXISTING link instead of a fresh cold establish, the
 /// big win for `tunlion shell --ssh` (pty already rode the warm link; the bootstrap was
 /// the last cold-establish left). Sends `shell-bootstrap` and STASHES the reply
 /// socket; the ack/deny handler completes it. A miss falls the client back to the
@@ -460,12 +476,8 @@ pub async fn handle_warm_bootstrap(
     pending: &mut PendingBootstraps,
     req: control::Req,
 ) {
-    let (peer, pubkey, ssh_port) = match &req.kind {
-        control::ReqKind::Bootstrap {
-            peer,
-            pubkey,
-            ssh_port,
-        } => (peer.clone(), pubkey.clone(), *ssh_port),
+    let (peer, ssh_port) = match &req.kind {
+        control::ReqKind::Bootstrap { peer, ssh_port } => (peer.clone(), *ssh_port),
         _ => return,
     };
     let Some((pid, t)) = warm_link_for(conn, &peer) else {
@@ -474,7 +486,7 @@ pub async fn handle_warm_bootstrap(
         return;
     };
     if t.send_control(
-        &json!({ "type": "shell-bootstrap", "v": 1, "pubkey": pubkey, "ssh_port": ssh_port }),
+        &json!({ "type": "shell-bootstrap", "v": 1, "ssh_port": ssh_port }),
     )
     .await
     .is_err()
@@ -719,7 +731,7 @@ pub async fn handle_warm_open(
     // the client. Open the stream and wait for the first inbound frame (sshd's
     // banner - the byte we needed anyway, so a healthy link pays ~1 RTT and nothing
     // extra), then accept. A zombie link (alive at the QUIC layer but black-holing
-    // new streams - the popos hang) yields nothing within the window, so we DROP it
+    // new streams - the studio hang) yields nothing within the window, so we DROP it
     // (the loop re-forms a healthy one, keeping warm-reuse fast) and REJECT, which
     // makes the client's `try_open` return None and fall straight through to a fresh
     // establish. Verifying before accepting is what makes the fallback INSTANT: an
@@ -1343,5 +1355,23 @@ mod refused_tests {
         );
         let v = refused_json(&refused, ["phone"].into_iter());
         assert_eq!(v.as_array().unwrap().len(), 1, "a peer linked again is no longer shown refused");
+    }
+}
+
+#[cfg(test)]
+mod listed_name_tests {
+    use super::listed_link_name;
+
+    /// A key-joined device's link proves no name; it is listed under the key
+    /// name of the key it authenticated, never under its presence name.
+    #[test]
+    fn a_link_is_listed_by_its_proved_name_else_its_key_name() {
+        let k = [0xcd; 32];
+        assert_eq!(listed_link_name(Some("studio"), true, Some(&k)).as_deref(), Some("studio"));
+        assert_eq!(listed_link_name(None, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
+        assert_eq!(listed_link_name(None, true, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
+        // An untrusted link with a name and no key, or nothing at all: not listed.
+        assert_eq!(listed_link_name(Some("studio"), false, None), None);
+        assert_eq!(listed_link_name(None, false, None), None);
     }
 }

@@ -57,6 +57,16 @@ pub fn resolve_peer_identity_in(link: &mut Link, view: Option<&crate::conn::Stor
         Some(f) => f.ceiling.clone(),
         None => host.principal_ceiling_for(&name),
     };
+    // A device whose key proves itself on every link (a browser) is never
+    // inferred from its record: holding the pair secret is not holding the
+    // key. Its identity resolves only when it proves the key on this link.
+    let proves_key = match facts {
+        Some(f) => f.proves_key,
+        None => host.device_proves_key(&name),
+    };
+    if proves_key {
+        return;
+    }
     let stored = match facts {
         Some(f) => f.cert.clone(),
         None => host.device_cert_for(&name),
@@ -97,22 +107,86 @@ pub fn resolve_peer_identity_in(link: &mut Link, view: Option<&crate::conn::Stor
     );
     link.identity_cert_expires = Some(deadline);
     // A delegated principal runs on three clocks: cert expiry, an absolute stop
-    // time, and an offline budget. `principal_deadline` composes them, and
-    // `cap_gate_effective` composes `identity_cert_expires` into the outcome,
-    // but that composer is a no-op while the capability engine is in SHADOW
-    // mode, where the effective decision is the legacy one. The ceiling is the
-    // only thing enforcing a delegated principal in shadow, so a passed deadline
-    // has to empty the ceiling here (#272).
+    // time, and an offline budget. `principal_deadline` composes them, and a
+    // passed deadline empties the ceiling here (#272).
     link.principal_kind = principal_after_liveness(principal.kind, deadline > now);
+}
+
+/// The device key the paired record `name` holds: its stored certificate's
+/// key, valid or not, read as [`resolve_peer_identity_in`] reads it (the
+/// event's store view when it holds that name, else the host). None when the
+/// record holds no certificate.
+pub fn record_device_key(
+    link: &Link,
+    name: &str,
+    view: Option<&crate::conn::StoreView>,
+) -> Option<[u8; 32]> {
+    match view.and_then(|v| v.identity.as_ref()).and_then(|m| m.get(name)) {
+        Some(f) => f.cert.as_ref().map(|c| c.device_pub),
+        None => link.host.device_cert_for(name).map(|c| c.device_pub),
+    }
+}
+
+/// Name `link` as the paired record `name`, whose pair secret this link just
+/// proved. A device key the link already carries stays only when it is the
+/// key that record holds (or the link is a fleet-admitted sibling, which is
+/// the key it was admitted on): any other key, or any key on a record that
+/// holds none, is dropped with everything derived from it, so resolution
+/// reads the record. A matching key keeps its binding.
+pub fn name_paired_link(link: &mut Link, name: &str, view: Option<&crate::conn::StoreView>) {
+    link.verified_name = Some(name.to_string());
+    let Some(carried) = link.identity_device_pub else {
+        return;
+    };
+    if matches!(link.principal_kind, PrincipalKind::FleetSibling)
+        || record_device_key(link, name, view) == Some(carried)
+    {
+        return;
+    }
+    link.identity_device_pub = None;
+    link.identity_user_pub = None;
+    link.identity_binding = BindingStrength::None;
+    link.identity_state = IdentityState::Pending;
+    link.identity_cert_expires = None;
+    link.principal_kind = PrincipalKind::OwnerDevice;
+}
+
+/// The pair proof for the record `name` (secret `secret`) verified on
+/// `link`: mark it pair-trusted, name it (see [`name_paired_link`]) and
+/// resolve its identity from the record. What `on_pair_proof` does with a
+/// verified proof.
+pub fn admit_pair_proof(
+    link: &mut Link,
+    name: &str,
+    secret: &str,
+    view: Option<&crate::conn::StoreView>,
+) {
+    link.trusted = true;
+    name_paired_link(link, name, view);
+    link.expected_secret = Some((name.to_string(), secret.to_string()));
+    resolve_peer_identity_in(link, view);
+}
+
+/// The binding a gate may decide on for `link`. A possession proof binds a
+/// key to a link, but on a link that is neither named by a record nor
+/// fleet-admitted the proof alone does not stand for a device of this owner:
+/// it is reported as Inferred, so it never feeds the same-owner defaults. The
+/// key still binds revocation and cuts. Pure.
+pub fn gate_binding(link: &Link) -> BindingStrength {
+    let authenticated = link.verified_name.is_some()
+        || matches!(link.principal_kind, PrincipalKind::FleetSibling);
+    match link.identity_binding {
+        BindingStrength::Proven if !authenticated => BindingStrength::Inferred,
+        b => b,
+    }
 }
 
 /// The principal a link must carry once liveness is known. `alive` is whether
 /// the peer's certificate verifies AND its composed deadline is still ahead.
 ///
-/// A delegated principal that is not alive collapses to an EMPTY ceiling, which
-/// denies every action, because an empty `auth_key_caps` matches no action in
-/// `cap_gate_effective`. An owner device passes through unchanged: owner cert
-/// semantics are a separate question and this is not the place to answer it.
+/// A delegated principal that is not alive collapses to an EMPTY ceiling. An
+/// owner device passes through unchanged: owner cert semantics are a separate
+/// question and this is not the place to answer it.
 ///
 /// Pure on purpose. The bug this closes (#272) lived in the one branch that had
 /// no test, so the branch is now reachable without a `Link` or a config dir.
@@ -262,16 +336,99 @@ mod proof_principal_tests {
 ///
 /// This is what "fail closed" has to mean on the resolver's early-return paths.
 /// A bare `return` was not it (#272): a `Link` is constructed with
-/// `PrincipalKind::OwnerDevice`, and `auth_key_caps()` returns None for an
-/// owner device, so the ceiling check in `cap_gate_effective` is skipped
-/// entirely. Leaving the principal untouched therefore left an expired guest
-/// owner-equivalent, and the same guest was refused MORE while its certificate
-/// was still valid. Measured: a transfer-only guest whose cert had expired
-/// opened a TCP connection to an arbitrary port on the owner's loopback, which
-/// it could not do three minutes earlier.
+/// `PrincipalKind::OwnerDevice`, so leaving the principal untouched left an
+/// expired guest looking like an owner device.
 fn pin_delegated_denied(link: &mut Link, ceiling: Option<Vec<String>>) {
     if let Some(caps) = ceiling {
         link.principal_kind =
             principal_after_liveness(PrincipalKind::Delegated { caps }, false);
+    }
+}
+
+/// A browser's record holds its key, but the link proves it: the pair secret
+/// (which the page can read) never stands in for the key (which it cannot).
+#[cfg(test)]
+mod proves_key_tests {
+    use super::*;
+    use crate::shell_gate::link_fixture::{link, NAME};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const BROWSER_KEY: &str = include_str!("../../../proofs/browser_key_vectors.json");
+
+    struct Records {
+        cert: filament_id::DeviceCert,
+        proves_key: bool,
+    }
+
+    impl HostServices for Records {
+        fn settings_get_str(&self, key: &str) -> Option<String> { crate::host::NoHost.settings_get_str(key) }
+        fn devices_load(&self) -> Vec<(String, String)> { vec![(NAME.into(), "00".repeat(32))] }
+        fn is_self_uid(&self, a: &str, b: Option<&str>) -> bool { crate::host::NoHost.is_self_uid(a, b) }
+        fn rejoin_unwarned(&self) -> Duration { crate::host::NoHost.rejoin_unwarned() }
+        fn relay_banner(&self) -> String { crate::host::NoHost.relay_banner() }
+        fn relay_forbidden(&self) -> bool { crate::host::NoHost.relay_forbidden() }
+        fn channel_of(&self, secret: &str) -> String { crate::host::NoHost.channel_of(secret) }
+        fn roster_snapshot_json(&self) -> Option<String> { None }
+        fn fleet_rv_present(&self) -> bool { false }
+        fn config_dir(&self) -> PathBuf { PathBuf::new() }
+        fn now_secs(&self) -> u64 { crate::access_store::now_utc_secs() }
+        fn device_cert_for(&self, name: &str) -> Option<filament_id::DeviceCert> {
+            (name == NAME).then(|| self.cert.clone())
+        }
+        fn device_proves_key(&self, name: &str) -> bool {
+            name == NAME && self.proves_key
+        }
+    }
+
+    fn resolved(proves_key: bool) -> Link {
+        let d: serde_json::Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let cert = filament_id::DeviceCert::from_json(&d["cert"]).unwrap();
+        let host: Arc<dyn HostServices> = Arc::new(Records { cert, proves_key });
+        let mut l = link(host, None, None);
+        l.trusted = true; // the pair proof verified `NAME`
+        l.identity_binding = BindingStrength::Inferred;
+        l.identity_state = IdentityState::Pending;
+        resolve_peer_identity(&mut l);
+        l
+    }
+
+    #[test]
+    fn only_a_link_that_proved_the_recorded_key_carries_what_is_meant_for_it() {
+        let d: serde_json::Value = serde_json::from_str(BROWSER_KEY).unwrap();
+        let cert = filament_id::DeviceCert::from_json(&d["cert"]).unwrap();
+        let (a, b) = (d["fp_daemon"].as_str().unwrap(), d["fp_browser"].as_str().unwrap());
+        let browser = Records { cert: cert.clone(), proves_key: true };
+        let host: Arc<dyn HostServices> = Arc::new(Records { cert: cert.clone(), proves_key: true });
+        let mut l = link(host, Some(cert.device_pub), None);
+        l.identity_binding = BindingStrength::Proven;
+        l.identity_proven_fps = Some((a.to_string(), b.to_string()));
+        let ok = |l: &Link, cur| crate::conn::link_proves_recorded_key(&browser, l, NAME, cur);
+        assert!(ok(&l, Some((b, a))), "proved, the recorded key, on this link (either order)");
+        assert!(!ok(&l, Some((a, "SHA-256 00:11"))), "the same link id, a rebuilt transport: prove again");
+        assert!(!ok(&l, None), "fingerprints unknown");
+        l.identity_binding = BindingStrength::Inferred;
+        assert!(!ok(&l, Some((a, b))), "the pair secret alone");
+        l.identity_binding = BindingStrength::Proven;
+        l.identity_device_pub = Some([7; 32]);
+        assert!(!ok(&l, Some((a, b))), "another key");
+        let native = Records { cert, proves_key: false };
+        assert!(crate::conn::link_proves_recorded_key(&native, &l, NAME, None), "a native record is not gated");
+        // The warm send asks the same question, and says why it refuses.
+        l.identity_device_pub = Some(browser.cert.device_pub);
+        assert_eq!(crate::l2::warm_send::key_refusal(&browser, &l, NAME, Some((a, b))), None);
+        l.identity_binding = BindingStrength::Inferred;
+        assert!(crate::l2::warm_send::key_refusal(&browser, &l, NAME, Some((a, b))).is_some());
+    }
+
+    #[test]
+    fn a_key_that_proves_itself_is_never_inferred_from_its_record() {
+        let native = resolved(false);
+        assert!(native.identity_device_pub.is_some(), "a native record's key is inferred, as before");
+        assert!(crate::access_gate::peer_device_key(&native).is_some());
+        let browser = resolved(true);
+        assert_eq!(browser.identity_device_pub, None, "the pair secret alone names no key");
+        assert_eq!(crate::access_gate::peer_device_key(&browser), None, "no key: the engine refuses");
     }
 }

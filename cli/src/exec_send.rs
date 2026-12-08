@@ -214,9 +214,9 @@ const EXEC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(12)
 pub(crate) fn ends_soon_line(peer: &str, ends: u64, now: u64) -> String {
     let mins = ends.saturating_sub(now).div_ceil(60).max(1);
     format!(
-        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: tunlion exec {} --request -- <command>",
+        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
         filament_peerloop::consent::clock_text(ends, now),
-        crate::refusal::word(peer)
+        crate::access_ask::ask_cmd(peer)
     )
 }
 
@@ -359,6 +359,7 @@ async fn exec_once(
         },
         (_sig, code) = interrupted.as_mut() => return Ok(code),
     };
+    let link_fps = guard.proof_fps(&t).await;
     guard.forget();
     let mux = l2::Mux::new(t.clone(), crate::host_impl::cli_host());
     let sid = mux.alloc_sid();
@@ -433,12 +434,17 @@ async fn exec_once(
                     // comment states which key is which, and why the path can
                     // only ever sign as itself.
                     if v.get("type").and_then(|t| t.as_str()) == Some("identity-nonce-challenge") {
-                        respond_to_identity_challenge(identity, &t, &v).await;
+                        respond_to_identity_challenge(identity, &t, &v, link_fps.clone()).await;
                     }
                     if v.get("type").and_then(|t| t.as_str()) == Some("exec-open-ack")
                         && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)
                     {
                         break Ok(v);
+                    }
+                    // Cut there (frozen, removed) before the open was answered:
+                    // a refusal with the peer's reason, not a link that died.
+                    if v.get("type").and_then(|t| t.as_str()) == Some("link-revoked") {
+                        break Err(revoked_mid_session(peer, &v));
                     }
                     if v.get("type").and_then(|t| t.as_str()) == Some("l2-close")
                         && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)
@@ -627,7 +633,7 @@ async fn exec_once(
                         if v.get("type").and_then(|t| t.as_str())
                             == Some("identity-nonce-challenge")
                         {
-                            respond_to_identity_challenge(identity, &t, &v).await;
+                            respond_to_identity_challenge(identity, &t, &v, link_fps.clone()).await;
                         }
                         if v.get("type").and_then(|t| t.as_str()) == Some("exec-close")
                             && v.get("sid").and_then(|s| s.as_u64()) == Some(sid as u64)

@@ -165,7 +165,7 @@ HTMLHEAD
 
   entry "e2e · web-shell" \
     "Web-shell — real PTY, end to end" \
-    "Pair an <code>up --shell</code> peer, open its terminal, type a command, and watch the output stream back over the data channel — all through the real UI." \
+    "Pair a peer that grants you shell, open its terminal, type a command, and watch the output stream back over the data channel — all through the real UI." \
     "reel-webshell.mp4"
 
   entry "e2e · sheet (mobile)" \
@@ -195,7 +195,7 @@ HTMLHEAD
 
   entry "web-shell" \
     "Web-shell over the data channel" \
-    "Pair an <code>up --shell</code> peer, open its terminal, type a command, and watch the output stream straight back through the WebRTC data channel — a real PTY, no SSH server on the box." \
+    "Pair a peer that grants you shell, open its terminal, type a command, and watch the output stream straight back through the WebRTC data channel — a real PTY, no SSH server on the box." \
     "reel1-webshell.mp4"
 
   entry "native" \

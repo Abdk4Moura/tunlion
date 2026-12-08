@@ -37,6 +37,11 @@ use filament_transport::clock::Instant;
 
 use crate::retry::Resend;
 
+/// What a person sees when the other side reports that the code did not match
+/// (its confirmation check failed). Unauthenticated: it only ends a ceremony
+/// that has not settled, which dropping frames could do anyway.
+pub(crate) const PEER_REFUSED: &str = "the other device could not confirm the code: wrong code, or the connection is being tampered with";
+
 /// Why a pairing with a build that predates the ML-KEM exchange is refused.
 const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
 key exchange; update both devices, then pair again";
@@ -70,6 +75,16 @@ impl TemporaryBinding {
             .map_err(|_| crate::access::AccessError::InvalidSpec)?;
         Ok(ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().try_into().expect("SHA256 length"))
     }
+}
+
+/// See [`Ceremony::temporary_session_value`]. `secret` is the 64-hex pinned
+/// secret; anything else is refused. Pure.
+pub fn temporary_session_value(secret: &str) -> Result<[u8; 32], crate::access::AccessError> {
+    let raw = hex::decode(secret).ok().filter(|raw| raw.len() == 32).ok_or(crate::access::AccessError::NotAccepted)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"tunlion/temporary-session/v1\0");
+    ctx.update(&raw);
+    Ok(ctx.finish().as_ref().try_into().expect("SHA256 length"))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,7 +190,17 @@ pub enum Inbound {
 /// so both `pair` and the transfer path drive it identically.
 pub struct Ceremony {
     confirmed_fingerprints: Option<(String, String)>,
+    /// The fingerprint pairs of the links this ceremony has run on, newest
+    /// last (at most 4). A confirmation made for an earlier one comes from a
+    /// peer that holds K after the link was replaced: a stale copy, never a
+    /// wrong code (the browser's rule, pakePairing.js `_madeForStaleLink`).
+    links_seen: Vec<(String, String)>,
+    stale_confirms: u32,
     temporary: Option<(TemporaryBinding, TemporaryRole)>,
+    /// A temporary host's record of the claimer's SPAKE2 element: the first
+    /// one seen, ordinary or with the purpose. Every later copy must be the
+    /// same element, so one code buys one password guess.
+    claimer_element: Option<Vec<u8>>,
     /// The agreed capability set (relayed in the confirm payload) and its
     /// canonical form (fed to the MAC).
     caps: Vec<String>,
@@ -192,6 +217,8 @@ pub struct Ceremony {
     secret: Option<String>,
     /// Abort reason if the ceremony was refused (wrong code / tampering / etc.).
     aborted: Option<String>,
+    /// The refusal to tell the peer, once, after our confirmation check failed.
+    refusal_out: Option<Value>,
     sent_msg: bool,
     sent_confirm: bool,
     /// Re-sends whichever of our element / confirmation is current until the
@@ -290,13 +317,17 @@ impl Ceremony {
         let session = Session::start(password.as_bytes(), nameplate.as_bytes());
         Ceremony {
             confirmed_fingerprints: None,
+            links_seen: Vec::new(),
+            stale_confirms: 0,
             temporary: None,
+            claimer_element: None,
             caps,
             caps_canon,
             scope,
             session,
             secret: None,
             aborted: None,
+            refusal_out: None,
             sent_msg: false,
             sent_confirm: false,
             resend: Resend::default(),
@@ -402,17 +433,26 @@ impl Ceremony {
         }
     }
 
+    /// The per-session value a possession proof is bound to:
+    /// SHA-256("tunlion/temporary-session/v1\0" || pinned secret). The pinned
+    /// secret is HKDF(K), exists only after mutual confirmation, and is the
+    /// value both the CLI and the browser's PAKE session expose, so one
+    /// definition serves both ends (pinned by proofs/temporary_access_vectors.json).
+    fn temporary_session_value(&self) -> Result<[u8; 32], crate::access::AccessError> {
+        let secret = self.secret.as_deref().ok_or(crate::access::AccessError::NotAccepted)?;
+        temporary_session_value(secret)
+    }
+
     /// Sign only after mutual PAKE confirmation. This challenge binds possession
     /// to this PAKE session, purpose, role and both device keys; it reveals no K.
     pub fn temporary_possession_message(&self, sender: [u8;32], receiver: [u8;32]) -> Result<Vec<u8>, crate::access::AccessError> {
         let Some((binding, role)) = &self.temporary else { return Err(crate::access::AccessError::Unsupported); };
         if self.secret.is_none() || self.aborted.is_some() { return Err(crate::access::AccessError::NotAccepted); }
         if sender == receiver { return Err(crate::access::AccessError::InvalidProof); }
-        let k = self.session.key().ok_or(crate::access::AccessError::NotAccepted)?;
-        let session = ring::digest::digest(&ring::digest::SHA256, k);
+        let session = self.temporary_session_value()?;
         let host = match role { TemporaryRole::Host => sender, TemporaryRole::Recipient => receiver };
         if binding.host_peer != host { return Err(crate::access::AccessError::WrongPeer); }
-        serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session.as_ref(), role.wire(), sender, receiver))
+        serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session, role.wire(), sender, receiver))
             .map_err(|_| crate::access::AccessError::InvalidSpec)
     }
 
@@ -423,8 +463,8 @@ impl Ceremony {
         if local == peer { return Err(crate::access::AccessError::InvalidProof); }
         let host = match role { TemporaryRole::Host => local, TemporaryRole::Recipient => peer };
         if binding.host_peer != host { return Err(crate::access::AccessError::WrongPeer); }
-        let session = ring::digest::digest(&ring::digest::SHA256, self.session.key().ok_or(crate::access::AccessError::NotAccepted)?);
-        let bytes = serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session.as_ref(), role.opposite().wire(), peer, local))
+        let session = self.temporary_session_value()?;
+        let bytes = serde_json::to_vec(&("tunlion/temporary-possession/v1", binding, session, role.opposite().wire(), peer, local))
             .map_err(|_| crate::access::AccessError::InvalidSpec)?;
         filament_id::verify_possession_sig(&peer, &bytes, &signature).map_err(|_| crate::access::AccessError::InvalidProof)?;
         Ok(crate::access::ProvenPeer::from_temporary_proof(peer, binding.offer_digest))
@@ -472,6 +512,7 @@ impl Ceremony {
         self.secret = None;
         self.confirmed_fingerprints = None;
         self.aborted = None;
+        self.claimer_element = None;
         self.sent_msg = false;
         self.sent_confirm = false;
         self.resend = Resend::default();
@@ -529,6 +570,13 @@ impl Ceremony {
         self.aborted.as_ref()
     }
 
+    /// The refusal frame to send the peer, once, after our confirmation check
+    /// failed: so the other side ends with "wrong code" instead of waiting
+    /// out its deadline. Callers send it before acting on the abort.
+    pub fn take_refusal(&mut self) -> Option<Value> {
+        self.refusal_out.take()
+    }
+
     /// The opaque `signal` payload carrying our SPAKE2 element: the first time
     /// it is asked for, then again on the [`Resend`] backoff until our
     /// confirmation supersedes it (that carries the element too). The caller
@@ -559,6 +607,7 @@ impl Ceremony {
     }
 
     pub(crate) fn take_confirm_payload_at(&mut self, my_fp: &str, their_fp: &str, now: Instant) -> Option<Value> {
+        self.note_link(my_fp, their_fp);
         self.session.key()?;
         // A refused ceremony sends nothing more. The decapsulating side gets
         // its key only from the peer's confirmation, so a refusal can come
@@ -657,6 +706,37 @@ impl Ceremony {
     /// fingerprints). On a verified confirm the secret is derived.
     pub fn on_signal(&mut self, data: &Value, fps: Option<(&str, &str)>) -> Inbound {
         if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm")) {
+            // A claimer that opens before hearing the host (a browser does, so
+            // a file sender that waits for it can answer) sends an ordinary
+            // element first. The host neither consumes it nor fails on it: the
+            // claimer re-sends the SAME element with this purpose once it
+            // hears ours. Nothing is derived from an ordinary element, so
+            // there is still no fallback to a standing pairing.
+            //
+            // One code, one guess: only the first PURPOSEFUL element (in a
+            // pake-msg, or carried by a pake-confirm) is absorbed, because
+            // `absorb_element` takes the SPAKE2 state; later elements are
+            // no-ops, a failed confirmation aborts and the host loop exits,
+            // burning the code. On top of that, the first element seen on a
+            // claim is pinned and any different one ends the claim.
+            if self.temporary.as_ref().is_some_and(|(_, role)| *role == TemporaryRole::Host) {
+                if let Some(element) = data["msg"].as_str().and_then(b64_decode) {
+                    match &self.claimer_element {
+                        Some(seen) if *seen != element => {
+                            self.aborted = Some("a second key-exchange element on one code".into());
+                            self.secret = None;
+                            return Inbound::Abort("a second key-exchange element on one code; temporary access refused".into());
+                        }
+                        Some(_) => {}
+                        None => self.claimer_element = Some(element),
+                    }
+                }
+                if data["type"].as_str() == Some("pake-msg") && !self.has_k()
+                    && data.get("purpose").is_none() && data.get("access_binding").is_none()
+                {
+                    return Inbound::Consumed;
+                }
+            }
             let matches = match &self.temporary {
                 None => data.get("purpose").is_none() && data.get("access_binding").is_none(),
                 Some((binding, role)) => data["purpose"].as_str() == Some("temporary-access-v1")
@@ -691,9 +771,14 @@ impl Ceremony {
         }
         // No compatibility: a payload of any other version is a build without
         // the ML-KEM exchange, and pairing with it is refused.
-        if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm"))
+        if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm") | Some("pake-refused"))
             && data["v"].as_u64() != Some(PAKE_VERSION)
         {
+            // A settled ceremony keeps its outcome: a stray old frame after
+            // confirmation changes nothing.
+            if self.secret.is_some() {
+                return Inbound::Consumed;
+            }
             self.aborted = Some(OLD_PEER.to_string());
             return Inbound::Abort(OLD_PEER.to_string());
         }
@@ -705,6 +790,18 @@ impl Ceremony {
                 Ok(()) => Inbound::Consumed,
                 Err(abort) => abort,
             },
+            // The peer's confirmation check failed. Ends only a ceremony that
+            // has not settled (a confirmed one keeps its outcome).
+            Some("pake-refused") => {
+                // Only a peer that took part (it holds our element, we hold
+                // its K) can have checked a confirmation: before K, or after
+                // we settled, the frame changes nothing.
+                if self.secret.is_some() || !self.has_k() {
+                    return Inbound::Consumed;
+                }
+                self.aborted = Some(PEER_REFUSED.to_string());
+                Inbound::Abort(PEER_REFUSED.to_string())
+            }
             Some("pake-confirm") => {
                 // Our copy of the peer's element was lost: its confirmation
                 // carries the same element, so derive K from that first.
@@ -734,6 +831,7 @@ impl Ceremony {
                 let Some((my_fp, their_fp)) = fps else {
                     return Inbound::Consumed;
                 };
+                self.note_link(my_fp, their_fp);
                 // We MAC against OUR fixed caps + scope, so a server that rewrites the
                 // relayed `caps` or `scope` field cannot make the MAC verify. Scope
                 // byte is read from the authenticated token, not a local guess.
@@ -768,8 +866,14 @@ impl Ceremony {
                     self.secret = Some(filament_pair::secret_from_k(&k));
                     self.confirmed_fingerprints = Some((my_fp.to_string(), their_fp.to_string()));
                     Inbound::Consumed
+                } else if self.made_for_earlier_link(&k, my_fp, their_fp, &recv_mac) {
+                    // Made for a link that has since been replaced: the peer
+                    // holds K and re-sends for the current link. Ignore it.
+                    self.stale_confirms += 1;
+                    Inbound::Consumed
                 } else {
                     self.aborted = Some("key confirmation failed".to_string());
+                    self.refusal_out = Some(json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": self.nameplate }));
                     Inbound::Abort(
                         "key confirmation failed: wrong code, or the connection is being tampered with (a server cannot forge this)".to_string(),
                     )
@@ -777,6 +881,30 @@ impl Ceremony {
             }
             _ => Inbound::Ignored,
         }
+    }
+
+    /// Remember the link this ceremony is running on (see `links_seen`).
+    fn note_link(&mut self, mine: &str, theirs: &str) {
+        if self.links_seen.last().is_some_and(|(m, t)| m == mine && t == theirs) {
+            return;
+        }
+        self.links_seen.retain(|(m, t)| !(m == mine && t == theirs));
+        self.links_seen.push((mine.to_string(), theirs.to_string()));
+        if self.links_seen.len() > 4 {
+            self.links_seen.remove(0);
+        }
+    }
+
+    /// Does `mac` verify for a link this ceremony ran on before the current one?
+    fn made_for_earlier_link(&self, k: &[u8], current_mine: &str, current_theirs: &str, mac: &[u8]) -> bool {
+        self.links_seen.iter()
+            .filter(|(m, t)| !(m == current_mine && t == current_theirs))
+            .any(|(mine, theirs)| filament_pair::verify_peer_confirm(k, mine, theirs, &self.confirm_canon(mine, theirs), self.scope, mac))
+    }
+
+    /// Times a confirmation made for a replaced link was ignored.
+    pub fn stale_confirms(&self) -> u32 {
+        self.stale_confirms
     }
 
     /// Consume the peer's element (`data["msg"]`) and, when this side
@@ -846,13 +974,136 @@ mod tests {
         (a,b)
     }
 
+    /// proofs/temporary_access_vectors.json, made by an independent Python
+    /// implementation and replayed by the web app: every byte a guest (CLI or
+    /// browser) must reproduce to redeem a temporary-access code.
+    #[cfg(feature = "dispatch")]
+    #[test]
+    fn temporary_access_vectors_match_the_independent_implementation() {
+        use crate::access::{AccessError, AgreementSnapshot, AuthenticatedReview, Lifetime};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let v: Value = serde_json::from_str(include_str!("../../../../proofs/temporary_access_vectors.json")).unwrap();
+        let hexv = |field: &str| hex::decode(v[field].as_str().unwrap()).unwrap();
+        let arr32 = |field: &str| -> [u8; 32] { hexv(field).try_into().unwrap() };
+        let arr64 = |field: &str| -> [u8; 64] { hexv(field).try_into().unwrap() };
+        let host = Ed25519KeyPair::from_seed_unchecked(&arr32("host_seed")).unwrap();
+        let guest = Ed25519KeyPair::from_seed_unchecked(&arr32("guest_seed")).unwrap();
+        let (hp, gp): ([u8; 32], [u8; 32]) = (host.public_key().as_ref().try_into().unwrap(), guest.public_key().as_ref().try_into().unwrap());
+        assert_eq!((hp, gp), (arr32("host_pub"), arr32("guest_pub")));
+        // The binding, its JSON and the digest over the offer.
+        let binding: TemporaryBinding = serde_json::from_value(v["binding"].clone()).unwrap();
+        assert_eq!(serde_json::to_string(&binding).unwrap(), v["binding_json"].as_str().unwrap());
+        let spec: crate::access::AccessSpec = serde_json::from_value(v["spec"].clone()).unwrap();
+        let lifetime: Lifetime = serde_json::from_value(v["lifetime"].clone()).unwrap();
+        let claim = v["claim_expires_at"].as_u64().unwrap();
+        assert_eq!(binding.digest_for(&spec, lifetime, claim).unwrap().to_vec(), hexv("offer_digest"));
+        assert_eq!(binding.host_peer, hp);
+        // The PAKE caps and the role-bound confirmation canon.
+        let (host_fp, guest_fp) = (v["host_fp"].as_str().unwrap(), v["guest_fp"].as_str().unwrap());
+        let mut c = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Recipient);
+        assert_eq!(c.caps_canon(), v["caps"].as_str().unwrap());
+        assert_eq!(c.confirm_canon(guest_fp, host_fp), v["confirm_canon"].as_str().unwrap());
+        let h = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
+        assert_eq!(h.confirm_canon(host_fp, guest_fp), v["confirm_canon"].as_str().unwrap());
+        // The session value and both possession messages.
+        assert_eq!(temporary_session_value(v["secret"].as_str().unwrap()).unwrap().to_vec(), hexv("session_value"));
+        c.secret = Some(v["secret"].as_str().unwrap().to_string());
+        assert_eq!(c.temporary_possession_message(gp, hp).unwrap(), hexv("guest_possession"));
+        let mut h = h;
+        h.secret = Some(v["secret"].as_str().unwrap().to_string());
+        assert_eq!(h.temporary_possession_message(hp, gp).unwrap(), hexv("host_possession"));
+        assert_eq!(guest.sign(&hexv("guest_possession")).as_ref(), hexv("guest_possession_sig"));
+        assert!(h.authenticate_temporary_peer(hp, gp, arr64("guest_possession_sig")).is_ok());
+        assert!(c.authenticate_temporary_peer(gp, hp, arr64("host_possession_sig")).is_ok());
+        // Denied arm: a proof made over another session's secret is refused,
+        // and a ceremony holding that other secret refuses this session's proof.
+        assert_eq!(h.authenticate_temporary_peer(hp, gp, arr64("other_session_possession_sig")).err(), Some(AccessError::InvalidProof));
+        let mut other = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
+        other.secret = Some(v["other_secret"].as_str().unwrap().to_string());
+        assert_eq!(other.authenticate_temporary_peer(hp, gp, arr64("guest_possession_sig")).err(), Some(AccessError::InvalidProof));
+        assert!(other.authenticate_temporary_peer(hp, gp, arr64("other_session_possession_sig")).is_ok());
+        // The host-signed review and the guest's acceptance.
+        let snapshot: AgreementSnapshot = serde_json::from_value(v["snapshot"].clone()).unwrap();
+        let mut review_bytes = b"tunlion/access-review/v1\0".to_vec();
+        review_bytes.extend(serde_json::to_vec(&snapshot).unwrap());
+        assert_eq!(review_bytes, hexv("review"));
+        let now = v["now"].as_u64().unwrap();
+        let review = AuthenticatedReview::verify(&binding, snapshot.clone(), arr64("review_sig"), gp, now).unwrap();
+        assert_eq!(review.acceptance_message().unwrap(), hexv("acceptance"));
+        assert_eq!(guest.sign(&hexv("acceptance")).as_ref(), hexv("acceptance_sig"));
+        // The review is refused once the time limit has passed.
+        assert!(AuthenticatedReview::verify(&binding, snapshot.clone(), arr64("review_sig"), gp, now + 600).is_err());
+        // Whether the shell is root's is signed: the same offer saying "as
+        // root" matches neither the code nor the host's signature.
+        let mut root = snapshot.clone();
+        root.spec.shell_as_root = true;
+        assert_eq!(AuthenticatedReview::verify(&binding, root.clone(), arr64("review_sig"), gp, now).err(), Some(AccessError::InvalidProof));
+        // A revision that adds root: the host signs it, and the guest's
+        // review shows it; the same signature over the revision without root
+        // (or root flipped on afterwards) is refused.
+        root.revision = 2;
+        let mut signed = b"tunlion/access-review/v1\0".to_vec();
+        signed.extend(serde_json::to_vec(&root).unwrap());
+        let root_sig: [u8; 64] = host.sign(&signed).as_ref().try_into().unwrap();
+        let mut stripped = root.clone();
+        stripped.spec.shell_as_root = false;
+        assert_eq!(review.review_revision(stripped, root_sig, now).err(), Some(AccessError::InvalidProof));
+        let revised = review.review_revision(root, root_sig, now).unwrap();
+        assert!(revised.snapshot().spec.shell_as_root, "a signed revision that adds root reaches the guest's review");
+    }
+
     #[test]
     fn temporary_purpose_cannot_downgrade_or_swap_binding_or_roles() {
         let binding = TemporaryBinding::new([1;32], &crate::access::AccessSpec::default(), crate::access::Lifetime::UntilEnded, 100).unwrap();
         let mut temp = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
         let mut legacy = Ceremony::new("pw", "1234", pair_v2_caps(), 1);
         assert!(matches!(legacy.on_signal(&temp.msg_payload(), None), Inbound::Abort(_)));
-        assert!(matches!(temp.on_signal(&legacy.msg_payload(), None), Inbound::Abort(_)));
+        // The host derives nothing from an ordinary element and keeps waiting
+        // for the same element with its purpose; any ordinary confirmation is
+        // refused. A recipient never accepts an ordinary host element.
+        assert!(matches!(temp.on_signal(&legacy.msg_payload(), None), Inbound::Consumed));
+        assert!(!temp.has_k() && temp.secret().is_none() && temp.aborted.is_none());
+        // `legacy_k` encapsulates, so it can confirm from the host's element alone.
+        let (mut legacy_k, mut temp_k) = enc_first(
+            || Ceremony::new("pw", "1234", pair_v2_caps(), 1),
+            || Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host),
+        );
+        let mut plain_host = temp_k.msg_payload();
+        for key in ["purpose", "access_binding", "access_role"] { plain_host.as_object_mut().unwrap().remove(key); }
+        assert!(matches!(legacy_k.on_signal(&plain_host, None), Inbound::Consumed));
+        let legacy_confirm = legacy_k.take_confirm_payload("b", "a").unwrap();
+        assert!(matches!(temp_k.on_signal(&legacy_confirm, Some(("a", "b"))), Inbound::Abort(_)));
+        let mut recipient_only = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Recipient);
+        assert!(matches!(recipient_only.on_signal(&legacy.msg_payload(), None), Inbound::Abort(_)));
+        // A claimer that opened with an ordinary element, then re-sent the SAME
+        // element with the purpose: one SPAKE2 session, and it completes.
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        let mut guest = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Recipient);
+        let mut plain = guest.msg_payload();
+        for key in ["purpose", "access_binding", "access_role"] { plain.as_object_mut().unwrap().remove(key); }
+        assert!(matches!(host.on_signal(&plain, None), Inbound::Consumed));
+        assert!(!host.has_k());
+        assert!(matches!(guest.on_signal(&host.msg_payload(), None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
+        confirm_pair(&mut host, ("host-fp", "guest-fp"), &mut guest, ("guest-fp", "host-fp"));
+        assert!(host.secret().is_some() && host.secret() == guest.secret());
+        // One code, one guess: after an ordinary element, a DIFFERENT element
+        // with the purpose is refused; so is a second, different purposeful
+        // element. A copy of the same element is a re-send, never a guess.
+        let other_guest = || Ceremony::new_temporary("wrong guess", "1234", binding.clone(), TemporaryRole::Recipient);
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        assert!(matches!(host.on_signal(&plain, None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&other_guest().msg_payload(), None), Inbound::Abort(_)));
+        assert!(!host.has_k() && host.secret().is_none());
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&other_guest().msg_payload(), None), Inbound::Abort(_)));
+        let mut host = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
+        let mut second_plain = other_guest().msg_payload();
+        for key in ["purpose", "access_binding", "access_role"] { second_plain.as_object_mut().unwrap().remove(key); }
+        assert!(matches!(host.on_signal(&plain, None), Inbound::Consumed));
+        assert!(matches!(host.on_signal(&second_plain, None), Inbound::Abort(_)));
         let mut other = binding.clone(); other.revision += 1;
         let mut host = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
         let recipient = Ceremony::new_temporary("pw", "1234", other, TemporaryRole::Recipient);
@@ -961,6 +1212,52 @@ mod tests {
         assert_eq!(a.secret(), b.secret(), "both sides agree the SAME secret");
         assert_eq!(a.secret().unwrap().len(), 64);
         assert!(a.aborted().is_none() && b.aborted().is_none());
+    }
+
+    /// A wrong code: the decapsulating side's check fails first and it never
+    /// confirms. It hands back one refusal frame, and the encapsulating side
+    /// ends on it with the wrong-code sentence instead of waiting out its
+    /// deadline. Both password orders.
+    #[test]
+    fn a_wrong_code_reaches_the_encapsulating_side_as_a_refusal() {
+        for (pa, pb) in [("brave-otter", "tidy-walrus"), ("tidy-walrus", "brave-otter")] {
+            let (mut a, mut b) = run_pair(pa, pb, "314");
+            assert!(b.aborted().is_some(), "the decapsulating side refused");
+            assert!(a.aborted().is_none(), "the encapsulating side is still waiting");
+            let refusal = b.take_refusal().expect("a refusal for the peer");
+            assert_eq!(refusal["type"], "pake-refused");
+            assert!(b.take_refusal().is_none(), "sent once");
+            match a.on_signal(&refusal, None) {
+                Inbound::Abort(why) => assert_eq!(why, PEER_REFUSED),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+            assert!(a.secret().is_none() && b.secret().is_none());
+        }
+    }
+
+    /// A settled ceremony keeps its outcome: neither a refusal nor a stray
+    /// old-version frame after confirmation aborts it.
+    #[test]
+    fn a_settled_ceremony_ignores_a_late_refusal_or_old_frame() {
+        let (mut a, mut b) = run_pair("brave-otter", "brave-otter", "314");
+        assert!(a.secret().is_some() && b.secret().is_some());
+        assert!(b.take_refusal().is_none(), "an honest run refuses nothing");
+        let late = json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": "314" });
+        assert!(matches!(a.on_signal(&late, None), Inbound::Consumed));
+        let old = json!({ "type": "pake-confirm", "v": 2, "np": "314", "mac": "x" });
+        assert!(matches!(a.on_signal(&old, None), Inbound::Consumed));
+        assert!(a.aborted().is_none() && a.secret().is_some());
+    }
+
+    /// A refusal before this side holds K can come from anyone (no peer could
+    /// have checked a confirmation yet): it changes nothing.
+    #[test]
+    fn a_refusal_before_k_changes_nothing() {
+        let scope = filament_id::IntroScope::Device.to_byte();
+        let (mut a, _b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
+        let early = json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": "314" });
+        assert!(matches!(a.on_signal(&early, None), Inbound::Consumed));
+        assert!(a.aborted().is_none() && !a.has_k());
     }
 
     #[test]
@@ -1276,6 +1573,67 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
+
+    /// A link replaced mid-ceremony (a stuck-attempt rebuild on a relayed
+    /// path): the peer's confirmation made for the OLD link arrives after
+    /// this side moved to the new one. It is a stale copy from a peer that
+    /// holds K, never a wrong code: ignored, and the copy for the new link
+    /// confirms. A MAC that verifies for no link of ours still refuses. Both
+    /// KEM roles: the decapsulating side gets its key from the stale copy's
+    /// ciphertext and still tells it from a wrong code.
+    #[test]
+    fn a_confirmation_for_a_replaced_link_is_ignored_not_a_wrong_code() {
+        const A_OLD: (&str, &str) = ("SHA-256 A0", "SHA-256 B0");
+        const B_OLD: (&str, &str) = ("SHA-256 B0", "SHA-256 A0");
+        // `a` encapsulates: it receives `b`'s confirmation for the old link.
+        let (mut a, mut b) = honest();
+        let a_msg = a.take_msg_payload().unwrap();
+        let b_msg = b.take_msg_payload().unwrap();
+        b.on_signal(&a_msg, None);
+        a.on_signal(&b_msg, None);
+        // Both confirm on the first link, then the link is rebuilt.
+        let a_old_conf = a.take_confirm_payload(A_OLD.0, A_OLD.1).unwrap();
+        assert!(matches!(b.on_signal(&a_old_conf, Some(B_OLD)), Inbound::Consumed));
+        let b_old_conf = b.take_confirm_payload(B_OLD.0, B_OLD.1).unwrap();
+        // A now runs on the new link; B's copy for the old one arrives.
+        assert!(matches!(a.on_signal(&b_old_conf, Some(A_FPS)), Inbound::Consumed));
+        assert!(a.secret().is_none() && a.aborted().is_none(), "a stale copy is not a wrong code");
+        assert_eq!(a.stale_confirms(), 1);
+        // B re-sends for the new link: confirmed.
+        let b_new_conf = b.confirm_payload(B_FPS.0, B_FPS.1).unwrap();
+        assert!(matches!(a.on_signal(&b_new_conf, Some(A_FPS)), Inbound::Consumed));
+        assert!(a.secret().is_some());
+
+        // `b` decapsulates: it ran on the old link before it had its key, and
+        // `a`'s confirmation for that link (with the ciphertext) arrives on the new one.
+        let (mut a, mut b) = honest();
+        let a_msg = a.take_msg_payload().unwrap();
+        let b_msg = b.take_msg_payload().unwrap();
+        b.on_signal(&a_msg, None);
+        a.on_signal(&b_msg, None);
+        assert!(b.take_confirm_payload(B_OLD.0, B_OLD.1).is_none(), "no key before the ciphertext");
+        let a_old_conf = a.take_confirm_payload(A_OLD.0, A_OLD.1).unwrap();
+        assert!(matches!(b.on_signal(&a_old_conf, Some(B_FPS)), Inbound::Consumed));
+        assert!(b.k().is_some(), "the stale copy's ciphertext still gives the key");
+        assert!(b.secret().is_none() && b.aborted().is_none(), "a stale copy is not a wrong code");
+        assert_eq!(b.stale_confirms(), 1);
+        let a_new_conf = a.confirm_payload(A_FPS.0, A_FPS.1).unwrap();
+        assert!(matches!(b.on_signal(&a_new_conf, Some(B_FPS)), Inbound::Consumed));
+        assert!(b.secret().is_some());
+        assert_eq!(a.k(), b.k());
+
+        // Control: a MAC made for a link this side never ran on still refuses.
+        let (mut c, mut d) = honest();
+        let c_msg = c.take_msg_payload().unwrap();
+        let d_msg = d.take_msg_payload().unwrap();
+        d.on_signal(&c_msg, None);
+        c.on_signal(&d_msg, None);
+        let c_conf = c.take_confirm_payload(A_FPS.0, A_FPS.1).unwrap();
+        assert!(matches!(d.on_signal(&c_conf, Some(B_FPS)), Inbound::Consumed));
+        let d_other = d.confirm_payload("SHA-256 B9", "SHA-256 A9").unwrap();
+        assert!(matches!(c.on_signal(&d_other, Some(A_FPS)), Inbound::Abort(_)));
+        assert!(c.secret().is_none() && c.aborted().is_some());
     }
 
     /// `a` encapsulates, `b` decapsulates (see `enc_dec`).

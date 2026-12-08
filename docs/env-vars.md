@@ -89,15 +89,13 @@ that document spells out the carve-out from the file-transfer hard rule
 that `TUNLION_L2` does *not* also imply a direct default for plain
 `tunlion send`.
 
-The seamless `tunlion ssh` flow bootstraps over the trusted channel first
-(pin host keys, install the managed pubkey under `# BEGIN/END
-tunlion-managed <device>` in the acceptor's `authorized_keys`) and then
-hands off to the user's real `ssh` binary, pointed exclusively at
-tunlion-managed material under `$TUNLION_CONFIG_DIR/ssh/`. The acceptor
-returns the login it installed the key into, the initiator pins its real
-host public keys, and the ssh process itself never sees a key prompt or a
-host-key prompt. The full design is in
-[`design-seamless-ssh.md`](design-seamless-ssh.md).
+The `tunlion shell --ssh` flow bootstraps over the trusted channel first
+(the acceptor reports its host public keys and serving login; nothing is
+written on it) and then hands off to the user's own `ssh` binary, with the
+user's own keys, agent and `~/.ssh/config`. The initiator pins the host keys
+in `$TUNLION_CONFIG_DIR/ssh/known_hosts`, so there is no host-key prompt.
+tunlion never writes to `authorized_keys`, `sshd_config` or anything under
+`/etc/ssh`, so the user's key must already be authorized on the device.
 
 ## Warm-link reuse
 
@@ -207,7 +205,7 @@ them. They are still listed in the test-only section.
 | `TUNLION_COLOR` | `never` (unset → auto: TTY + not `NO_COLOR` + not `TERM=dumb`) | Force-disable color output when set to `never`. Otherwise the color decision follows the standard `NO_COLOR` + `TERM` checks. |
 | `TUNLION_LOG` | `critical` / `info` / `debug` / `trace` (`info`) | Global verbosity ceiling. Overrides `-v` / `-q` when set; otherwise the flags decide (`-q` is `critical`, `-v` is `debug`, `-vv` is `trace`). `-v` increments the level; `TUNLION_LOG=trace` is `vv`. The value-prop lines (route label, relay banner) always print. |
 | `TUNLION_SSH_PORT` | Integer (22) | Override the port the `tunlion ssh` ProxyCommand dials on the peer. Mirrors `TUNLION_L2_DIALHOST` for the host side. Use this when the peer's sshd is on a non-standard port. |
-| `TUNLION_SSH_USER` | String (the acceptor's reported login, else `$USER`, else `root`) | Login account for the ssh destination. The acceptor's report (the bootstrap-ack `user` field) is authoritative over a local `$USER` guess, which is usually wrong cross-machine (`agboola@laptop` vs `root@server`). Set this env only when you want to override that decision. |
+| `TUNLION_SSH_USER` | String (the acceptor's reported login, else `$USER`, else `root`) | Login account for the ssh destination. The acceptor's report (the bootstrap-ack `user` field) is authoritative over a local `$USER` guess, which is usually wrong cross-machine (`someone@laptop` vs `root@server`). Set this env only when you want to override that decision. |
 | `TUNLION_SSH_HOSTKEY` | Path to a pubkey file (prod: `/etc/ssh/ssh_host_*.pub`) | Path to a file holding the acceptor's host public keys, one per line. Production reads the standard `/etc/ssh` directory; the gates point this at a throwaway sshd's pubfile so they never touch the system sshd. |
 | `TUNLION_NO_WARM_REUSE` | `1` (unset → enabled) | Force every `tunlion ssh` / `netcat` / `forward` back onto a fresh establish instead of riding the `up` daemon's warm link. Per-process; useful for isolating "is this issue the warm path or the underlying transport?". |
 | `TUNLION_BUILD_INFO` | Build-stamp string (set by `build.rs`) | The version string baked into the binary at build time and printed by `tunlion --version`. Not set by users. |

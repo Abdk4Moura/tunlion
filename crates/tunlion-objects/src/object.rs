@@ -28,10 +28,13 @@ pub enum CredKind {
 }
 
 impl CredKind {
-    /// Passkeys and the phrase are rank 2, owner-device keys rank 1 (section 4).
+    /// The rank is the kind's (section 4): the recovery phrase is rank 3,
+    /// passkeys (the primary-device key among them) rank 2, owner-device keys
+    /// rank 1.
     pub fn rank(self) -> u8 {
         match self {
-            CredKind::Passkey | CredKind::Phrase => 2,
+            CredKind::Phrase => 3,
+            CredKind::Passkey => 2,
             CredKind::Device => 1,
         }
     }
@@ -49,7 +52,10 @@ pub struct Credential {
     pub kind: CredKind,
     pub key: PublicKey,
     pub label: String,
-    /// The device holding an owner-device key; present exactly for `Device`.
+    /// The device holding the key: always present for an owner-device key,
+    /// optional for a passkey (the device whose secure hardware holds it, as
+    /// for a primary-device key), never for the phrase. It decides liveness
+    /// only (a cut of that device ends the key), never rank.
     pub held_on: Option<DeviceKey>,
 }
 
@@ -140,6 +146,11 @@ pub struct Grant {
     pub verb: GrantVerb,
     pub target: Target,
     pub until: Option<Time>,
+    /// The hash of the `Pair` this grant was made under. It belongs to that
+    /// introduction: it ends with it, and a later pair never revives it.
+    /// A `Grant` object and an answer's scope (the grant it makes) carry it;
+    /// a request's proposal never does.
+    pub intro: Option<Hash>,
 }
 
 /// One item of a batch: an owner-proof object and the device that queued it.
@@ -158,7 +169,12 @@ pub enum Object {
     /// published, never authority. The newest `at` holds.
     MeshName { name: String, at: Time },
     CredAdd { cred: Credential },
-    CredRm { key: PublicKey },
+    /// Removes credential `key`. `keep` names keys `key` added that keep
+    /// counting; nothing else `key` declared counts. On the wire `keep` is
+    /// absent when empty (so a removal keeping nothing encodes as before),
+    /// else distinct keys in canonical order, never `key`, at most
+    /// [`MAX_KEEP`].
+    CredRm { key: PublicKey, keep: Vec<PublicKey> },
     Enrol { device: DeviceKey, until: Option<Time> },
     Remove { device: DeviceKey },
     Freeze { device: DeviceKey },
@@ -173,10 +189,12 @@ pub enum Object {
     /// The signer publishes a service.
     Publish { service: String, port: u16 },
     Grant(Grant),
-    /// Names the grant it revokes by hash.
+    /// Names the grant, or the allowance (an `Exception`), it revokes by hash.
     Revoke { grant: Hash },
     Never { device: DeviceKey, verb: Verb },
-    Exception { device: DeviceKey, subject: DeviceKey, verb: Verb, until: Time },
+    /// An allowance: opens `verb` on `device` to `subject` (section 10).
+    /// `until: None` stands until it is revoked.
+    Exception { device: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<Time> },
     AuthKey {
         key_id: KeyId,
         /// The Ed25519 public key derived from the key's secret ([`crate::authkey_seed`]).
@@ -305,7 +323,7 @@ impl Object {
             Object::Genesis { cred } | Object::CredAdd { cred } => m.put("cred", cred_value(cred)),
             Object::Mesh { window, until } => m.put("window", uint(*window)).opt("until", until.map(uint)),
             Object::MeshName { name, at } => m.put("name", text(name)).put("at", uint(*at)),
-            Object::CredRm { key } => m.put("key", key.value()),
+            Object::CredRm { key, keep } => m.put("key", key.value()).opt("keep", keep_value(keep)),
             Object::Enrol { device, until } => m.put("device", bytes(device)).opt("until", until.map(uint)),
             Object::Remove { device } | Object::Freeze { device } => m.put("device", bytes(device)),
             Object::Unfreeze { freeze } => m.put("freeze", bytes(freeze)),
@@ -328,7 +346,7 @@ impl Object {
                 .put("device", bytes(device))
                 .put("subject", bytes(subject))
                 .put("verb", text(verb.name()))
-                .put("until", uint(*until)),
+                .opt("until", until.map(uint)),
             Object::AuthKey { key_id, public, groups, uses, expires, ephemeral } => m
                 .put("key_id", bytes(key_id))
                 .put("public", bytes(public))
@@ -354,7 +372,7 @@ impl Object {
                 ),
             ),
             Object::Request { grant, at, note } => {
-                m.put("grant", grant_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
+                m.put("grant", terms_value(grant)).put("at", uint(*at)).opt("note", note.as_deref().map(text))
             }
             Object::Answer { request, scope } => {
                 m.put("request", bytes(request)).opt("scope", scope.as_ref().map(grant_value))
@@ -374,7 +392,7 @@ impl Object {
     pub fn from_body(kind: Kind, v: &Value) -> Result<Object, Refusal> {
         if kind == Kind::Grant {
             // A grant's body is the grant map itself.
-            return grant(v).map(Object::Grant);
+            return grant_with(v, true).map(Object::Grant);
         }
         let mut f = Fields::new(v)?;
         let o = match kind {
@@ -382,7 +400,14 @@ impl Object {
             Kind::CredAdd => Object::CredAdd { cred: credential(f.req("cred")?)? },
             Kind::Mesh => Object::Mesh { window: get_uint(f.req("window")?)?, until: f.opt("until", get_uint)? },
             Kind::MeshName => Object::MeshName { name: get_text(f.req("name")?)?, at: get_uint(f.req("at")?)? },
-            Kind::CredRm => Object::CredRm { key: PublicKey::from_value(f.req("key")?)? },
+            Kind::CredRm => {
+                let key = PublicKey::from_value(f.req("key")?)?;
+                let keep = f.opt("keep", keep_list)?.unwrap_or_default();
+                if keep.contains(&key) {
+                    return Err(Refusal::Malformed);
+                }
+                Object::CredRm { key, keep }
+            }
             Kind::Enrol => Object::Enrol { device: arr(f.req("device")?)?, until: f.opt("until", get_uint)? },
             Kind::Remove => Object::Remove { device: arr(f.req("device")?)? },
             Kind::Freeze => Object::Freeze { device: arr(f.req("device")?)? },
@@ -417,7 +442,7 @@ impl Object {
                 device: arr(f.req("device")?)?,
                 subject: arr(f.req("subject")?)?,
                 verb: verb(f.req("verb")?)?,
-                until: get_uint(f.req("until")?)?,
+                until: f.opt("until", get_uint)?,
             },
             Kind::AuthKey => Object::AuthKey {
                 key_id: arr(f.req("key_id")?)?,
@@ -445,7 +470,10 @@ impl Object {
                 at: get_uint(f.req("at")?)?,
                 note: f.opt("note", get_text)?,
             },
-            Kind::Answer => Object::Answer { request: arr(f.req("request")?)?, scope: f.opt("scope", grant)? },
+            Kind::Answer => Object::Answer {
+                request: arr(f.req("request")?)?,
+                scope: f.opt("scope", |v| grant_with(v, true))?,
+            },
             Kind::History => Object::History {
                 seq: get_uint(f.req("seq")?)?,
                 at: get_uint(f.req("at")?)?,
@@ -497,6 +525,11 @@ fn cred_value(c: &Credential) -> Value {
     Value::Map(m.0)
 }
 
+/// A request's proposal: the terms, never an `intro`.
+fn terms_value(g: &Grant) -> Value {
+    grant_value(&Grant { intro: None, ..g.clone() })
+}
+
 fn grant_value(g: &Grant) -> Value {
     let from = match &g.from {
         Grantee::Device(d) => vec![text("device"), bytes(d)],
@@ -526,7 +559,8 @@ fn grant_value(g: &Grant) -> Value {
     m.put("from", Value::Array(from))
         .put("verb", Value::Array(verb))
         .put("target", Value::Array(target))
-        .opt("until", g.until.map(uint));
+        .opt("until", g.until.map(uint))
+        .opt("intro", g.intro.as_ref().map(|h| bytes(h)));
     Value::Map(m.0)
 }
 
@@ -604,10 +638,44 @@ fn credential(v: &Value) -> Result<Credential, Refusal> {
         held_on: f.opt("held_on", arr)?,
     };
     f.done()?;
-    if c.held_on.is_some() != (kind == CredKind::Device) {
+    let held_ok = match kind {
+        CredKind::Device => c.held_on.is_some(),
+        CredKind::Phrase => c.held_on.is_none(),
+        CredKind::Passkey => true,
+    };
+    if !held_ok {
         return Err(Refusal::Malformed);
     }
     Ok(c)
+}
+
+/// The most keys one removal keeps.
+pub const MAX_KEEP: usize = 256;
+
+/// A removal's `keep`, canonical: absent when empty, else sorted by encoding
+/// with duplicates dropped.
+fn keep_value(keep: &[PublicKey]) -> Option<Value> {
+    let mut vs: Vec<(Vec<u8>, Value)> = keep.iter().map(|k| (crate::cbor::encode(&k.value()), k.value())).collect();
+    vs.sort_by(|a, b| a.0.cmp(&b.0));
+    vs.dedup_by(|a, b| a.0 == b.0);
+    (!vs.is_empty()).then(|| Value::Array(vs.into_iter().map(|(_, v)| v).collect()))
+}
+
+/// A removal's `keep` as sent: non-empty, at most [`MAX_KEEP`], distinct
+/// keys in canonical order.
+fn keep_list(v: &Value) -> Result<Vec<PublicKey>, Refusal> {
+    let Value::Array(xs) = v else { return Err(Refusal::Malformed) };
+    if xs.len() > MAX_KEEP {
+        return Err(Refusal::Malformed);
+    }
+    if xs.is_empty() {
+        return Err(Refusal::NonCanonical);
+    }
+    let enc: Vec<Vec<u8>> = xs.iter().map(crate::cbor::encode).collect();
+    if enc.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Refusal::NonCanonical);
+    }
+    xs.iter().map(PublicKey::from_value).collect()
 }
 
 /// A set of group names: sorted by encoded bytes (the CBOR order), no duplicates.
@@ -621,7 +689,12 @@ fn groups(v: &Value) -> Result<Vec<String>, Refusal> {
     Ok(gs)
 }
 
+/// A request's proposal: terms only, never an `intro`.
 fn grant(v: &Value) -> Result<Grant, Refusal> {
+    grant_with(v, false)
+}
+
+fn grant_with(v: &Value, with_intro: bool) -> Result<Grant, Refusal> {
     let mut f = Fields::new(v)?;
     let from = match f.req("from")? {
         Value::Array(xs) => match xs.as_slice() {
@@ -661,7 +734,9 @@ fn grant(v: &Value) -> Result<Grant, Refusal> {
         },
         _ => return Err(Refusal::Malformed),
     };
-    let g = Grant { from, verb, target, until: f.opt("until", get_uint)? };
+    let until = f.opt("until", get_uint)?;
+    let intro = if with_intro { f.opt("intro", arr)? } else { None };
+    let g = Grant { from, verb, target, until, intro };
     f.done()?;
     Ok(g)
 }

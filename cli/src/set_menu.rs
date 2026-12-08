@@ -27,7 +27,7 @@ pub(crate) const GROUPS: &[(&str, &[&str])] = &[
     ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only"]),
     (
         "Shell",
-        &["shell", "shell-user", "shell-program", "sshd-overlay", "ssh.cert_ttl", "gate.settle_ms", "fleet.owner_grants"],
+        &["shell-user", "shell-program", "gate.settle_ms"],
     ),
     ("Connections", &["relay", "server", "prefer", "avoid", "only", "auto-warm", "warm-max", "warm-peers"]),
     (
@@ -776,12 +776,12 @@ mod tests {
         let relay = settings::find("relay").unwrap();
         assert!(!actions(relay, "auto", &Origin::Default, None, true).contains(&Action::Reset), "nothing stored, nothing to reset");
         assert!(!actions(relay, "auto", &Origin::Default, None, false).contains(&Action::Devices), "no devices to choose");
-        let on_device = actions(relay, "never", &Origin::Peer("dovm".into()), Some("dovm"), true);
+        let on_device = actions(relay, "never", &Origin::Peer("dvps".into()), Some("dvps"), true);
         assert!(on_device.contains(&Action::Reset));
         assert!(!on_device.contains(&Action::Devices), "a device's screen does not nest devices");
-        assert!(!actions(relay, "auto", &Origin::Global, Some("dovm"), true).contains(&Action::Reset), "inherited, not its own");
+        assert!(!actions(relay, "auto", &Origin::Global, Some("dvps"), true).contains(&Action::Reset), "inherited, not its own");
         assert_eq!(
-            action_label(&Action::Reset, relay, "never", Some("dovm"), "auto"),
+            action_label(&Action::Reset, relay, "never", Some("dvps"), "auto"),
             "Use the value for all devices \u{b7} auto"
         );
         let global_only = settings::find("wireguard").unwrap();
@@ -878,9 +878,9 @@ mod tests {
             assert_eq!(judge_line(addr, ok, "x").0, Tone::Ok, "{ok}");
         }
         assert_eq!(judge_line(addr, "10.9.0.1", "auto").0, Tone::Warn);
-        let ttl = settings::find("ssh.cert_ttl").unwrap();
-        assert_eq!(judge_line(ttl, "30m", "1h").0, Tone::Ok);
-        assert_eq!(judge_line(ttl, "soon", "1h").0, Tone::Warn);
+        let settle = settings::find("gate.settle_ms").unwrap();
+        assert_eq!(judge_line(settle, "1500", "2000").0, Tone::Ok);
+        assert_eq!(judge_line(settle, "soon", "2000").0, Tone::Warn);
     }
 
     #[test]

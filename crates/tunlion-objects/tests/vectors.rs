@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 36);
+    assert_eq!(objs.len(), 41);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -87,7 +87,7 @@ fn objects_built_here_match_the_reference_bytes() {
     let d = doc();
     let by_name = |n: &str| objects(&d).into_iter().find(|o| o.0 == n).unwrap().1;
     let now = d["now"].as_u64().unwrap();
-    let (phrase, mac, pop, dovm, ci1, ana) = (key(1).1, key(10).1, key(11).1, key(12).1, key(14).1, key(20).1);
+    let (phrase, mac, pop, dvps, ci1, ana) = (key(1).1, key(10).1, key(11).1, key(12).1, key(14).1, key(20).1);
 
     let genesis = Object::Genesis {
         cred: Credential {
@@ -102,6 +102,7 @@ fn objects_built_here_match_the_reference_bytes() {
     assert_eq!(sign(Object::MeshName { name: "home".into(), at: now }, 1).encode(), by_name("meshname"));
 
     let route = Object::Grant(Grant {
+        intro: None,
         from: Grantee::Device(mac),
         verb: GrantVerb::Route(Prefix::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 0)), 24).unwrap()),
         target: Target::Device(pop),
@@ -135,6 +136,7 @@ fn objects_built_here_match_the_reference_bytes() {
             BatchItem {
                 queued_by: pop,
                 object: Object::Grant(Grant {
+                    intro: None,
                     from: Grantee::Group("laptops".into()),
                     verb: GrantVerb::Use(Verb::Files),
                     target: Target::Device(pop),
@@ -146,6 +148,7 @@ fn objects_built_here_match_the_reference_bytes() {
     assert_eq!(sign(batch, 1).encode(), by_name("batch"));
 
     let jellyfin = |until| Grant {
+        intro: None,
         from: Grantee::Device(ana),
         verb: GrantVerb::Connect,
         target: Target::Service(pop, "jellyfin".into()),
@@ -154,11 +157,20 @@ fn objects_built_here_match_the_reference_bytes() {
     let request =
         sign(Object::Request { grant: jellyfin(now + 4 * 86_400), at: now, note: Some("for movie night".into()) }, 20);
     assert_eq!(request.encode(), by_name("request"));
-    let answer = Object::Answer { request: request.hash(), scope: Some(jellyfin(now + 2 * 86_400)) };
+    let pair = sign(Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dvps) }, 11);
+    assert_eq!(pair.encode(), by_name("pair-introduced"));
+    // The answer's scope is the grant it makes, under ana's pair.
+    let scope = Grant { intro: Some(pair.hash()), ..jellyfin(now + 2 * 86_400) };
+    let answer = Object::Answer { request: request.hash(), scope: Some(scope) };
     assert_eq!(sign(answer, 11).encode(), by_name("answer-allow"));
-
-    let pair = Object::Pair { subject: ana, until: Some(now + 86_400), introduced_by: Some(dovm) };
-    assert_eq!(sign(pair, 11).encode(), by_name("pair-introduced"));
+    let under = Object::Grant(Grant {
+        intro: Some(pair.hash()),
+        from: Grantee::Device(ana),
+        verb: GrantVerb::Use(Verb::Files),
+        target: Target::Device(pop),
+        until: Some(now + 86_400),
+    });
+    assert_eq!(sign(under, 11).encode(), by_name("grant-under-pair"));
 
     let h0 = Object::History {
         seq: 0,
@@ -169,6 +181,13 @@ fn objects_built_here_match_the_reference_bytes() {
         prev: chain::ZERO,
     };
     assert_eq!(sign(h0, 11).encode(), by_name("history-0"));
+
+    // A removal keeping nothing encodes as before keep existed; one that
+    // keeps keys sends them in canonical order, whatever order it was given.
+    let okmac = PublicKey::ed25519(key(3).1);
+    assert_eq!(sign(Object::CredRm { key: okmac.clone(), keep: vec![] }, 1).encode(), by_name("cred-rm"));
+    let keep = vec![PublicKey::ed25519(x1), PublicKey::ed25519(ana), PublicKey::ed25519(x1)];
+    assert_eq!(sign(Object::CredRm { key: okmac, keep }, 1).encode(), by_name("cred-rm-keep"));
 }
 
 #[test]
@@ -178,8 +197,8 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 36);
-    assert_eq!(st.of_kind(Kind::Grant).count(), 6);
+    assert_eq!(st.len(), 41);
+    assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
 
@@ -199,14 +218,14 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 20);
+    assert_eq!(refusals.len(), 28);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 36);
+    assert_eq!(st.len(), 41);
 }
 
 #[test]
@@ -232,4 +251,59 @@ fn fingerprint_and_buckets_match() {
     let got: Vec<String> = gossip::buckets(&sorted).iter().map(hex::encode).collect();
     let want: Vec<&str> = d["buckets"].as_array().unwrap().iter().map(|b| b.as_str().unwrap()).collect();
     assert_eq!(got, want);
+}
+
+/// A batch item is named by the hash it would have signed on its own by the
+/// batch's signer, the name a revoke or an unfreeze gives it; the store finds
+/// it by that name, signed by the batch signer.
+#[test]
+fn batch_items_are_found_by_their_names() {
+    let d = doc();
+    let st = full_store(&d);
+    let names = d["item_names"].as_array().unwrap();
+    assert!(!names.is_empty());
+    for n in names {
+        let batch = objects(&d).into_iter().find(|(name, ..)| name == n["batch"].as_str().unwrap()).unwrap();
+        let bs = st.get(&unhex(&batch.2)).unwrap();
+        let Object::Batch { items } = &bs.object else { panic!("not a batch") };
+        let item = &items[n["index"].as_u64().unwrap() as usize].object;
+        let name: Hash = unhex(n["name"].as_str().unwrap());
+        assert_eq!(Signed::item_name(item, &bs.signer), name);
+        assert_eq!(item.kind().name(), n["kind"].as_str().unwrap());
+        assert_eq!(st.named(&name), Some((item, &bs.signer)));
+        // the item is not an object of its own
+        assert!(st.get(&name).is_none());
+        // a revoke or an unfreeze item names another batch item, which the
+        // store finds by that name with the kind it should have
+        let named = match item {
+            Object::Revoke { grant } => Some((grant, Kind::Grant)),
+            Object::Unfreeze { freeze } => Some((freeze, Kind::Freeze)),
+            _ => None,
+        };
+        if let Some((target, kind)) = named {
+            let (o, _) = st.named(target).expect("the named item is held");
+            assert_eq!(o.kind(), kind);
+            assert!(st.get(target).is_none(), "it names an item, not an object");
+        }
+    }
+    let kinds: Vec<&str> = names.iter().map(|n| n["kind"].as_str().unwrap()).collect();
+    for k in ["revoke", "unfreeze"] {
+        assert!(kinds.contains(&k), "an item-name row for {k}");
+    }
+    // the same object in two batches by the same signer has one name
+    let mut seen = std::collections::BTreeMap::new();
+    let mut shared = 0;
+    for n in names {
+        let batch = n["batch"].as_str().unwrap();
+        if let Some(b) = seen.insert(n["name"].as_str().unwrap(), batch) {
+            assert_ne!(b, batch);
+            shared += 1;
+        }
+    }
+    assert_eq!(shared, 1, "one object carried by two batches");
+    // a held object is named by its own hash
+    let (_, _, h) = objects(&d).remove(0);
+    let s = st.get(&unhex(&h)).unwrap();
+    assert_eq!(st.named(&unhex(&h)), Some((&s.object, &s.signer)));
+    assert_eq!(st.named(&[7; 32]), None);
 }

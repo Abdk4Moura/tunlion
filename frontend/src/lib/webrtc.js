@@ -13,11 +13,13 @@
 import { log } from './log.js'
 import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
+import { respondToChallenge } from './deviceKey.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
 // CTRL is the message registry (re-exported as MSG; it additionally carries the
 // caps/pty-*/l2-close strings that some inline literals below still use).
+import { decideRemotePc } from '../net/app/recovery.js'
 import {
   MSG as CTRL,
   frame as wireFrame,
@@ -41,6 +43,8 @@ import {
   deliveryAckMsg,
   decideOnOffer,
   decideAfterVerify,
+  placeChunk,
+  decideOnEnd,
   decideAckFallback,
   sendsToResume,
 } from '../net/protocol/transfer.js'
@@ -371,7 +375,7 @@ export class PeerLink {
    * @param {(status:string)=>void} o.onStatus    'connecting'|'ready'|'failed'
    * @param {(t:object)=>void}      o.onTransfer  transfer state changed
    */
-  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, loadKex, onStatus, onRefused, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onClose }) {
+  constructor({ id, name, iceServers, relayOnly, chunkSize, polite, myUid, peerUid, stores, sendSignal, loadKex, onStatus, onRefused, onTransfer, onRoute, onChannelOpen, onStuck, onStall, watchdogMs, onPairKeep, onPairKeepAck, onPairProof, onPairProofAck, onPeerStateDiverged, onPtyData, onPtyClose, onPtyReady, onCaps, onVersion, onClose, onRotated }) {
     this.id = id
     this.myUid = myUid
     this.name = name
@@ -396,7 +400,11 @@ export class PeerLink {
     this.onPtyClose = onPtyClose || (() => {}) // shell exited / stream closed
     this.onPtyReady = onPtyReady || (() => {}) // pty-open-ack arrived
     this.onCaps = onCaps || (() => {}) // peer announced capabilities (e.g. shell)
+    // The peer runs another tunlion version ('older' | 'newer'): its identity
+    // challenge asked for a proof this page does not make. Nothing was sent.
+    this.onVersion = onVersion || (() => {})
     this.onClose = onClose || (() => {}) // closed: gets this link's identities (or null)
+    this.onRotated = onRotated || (() => {}) // the peer answered from a rebuilt peer connection
     // The link key exchange refused this link: gets the sentence to show.
     this.onRefused = onRefused || (() => {})
     // Loads the link key exchange's wasm bindings (pairing.js channelKexApi).
@@ -406,6 +414,12 @@ export class PeerLink {
     this._kex = null
     this._refusal = null
     this.peerShell = false // does the peer offer a web-shell? (set by a 'caps' msg)
+    // Temporary access (net/app/temporaryAccess.js TemporaryGuest), set once a
+    // temporary code's PAKE confirmed. The host's session accepts only its
+    // own vocabulary, so this link then sends nothing else: no state, away or
+    // pty-close frames, and the shell opens through the agreement.
+    this.temporary = null
+    this.temporaryMode = false // set as soon as the code turns out to be temporary
     this._ptySid = null
     this._ptySession = null // stable PTY session id, reused across reconnects (#4)
     this.route = null // 'local' | 'direct' | 'relayed'
@@ -422,6 +436,11 @@ export class PeerLink {
     this._makingOffer = false
     this._ignoreOffer = false
     this._signalQ = Promise.resolve() // per-peer FIFO: an offer lands before its candidates
+    // This peer connection's tag on every description and candidate, and the
+    // remote's (see decideRemotePc): a peer that rebuilt its connection is
+    // told apart from one renegotiating the same one.
+    this.pcTag = 1 + Math.floor(Math.random() * 2 ** 52)
+    this._remotePc = null
     this._pendingCandidates = [] // candidates that arrived before the remote description
 
     this.transfers = new Map() // id -> transfer state (mirrored to the UI)
@@ -508,7 +527,7 @@ export class PeerLink {
     this.pc.onicecandidate = (e) => {
       if (e.candidate) {
         rlog.trace('ice candidate', this.id.slice(-6), e.candidate.candidate)
-        this.sendSignal({ type: 'candidate', uid: this.myUid, candidate: e.candidate })
+        this.sendSignal({ type: 'candidate', uid: this.myUid, pc: this.pcTag, candidate: e.candidate })
       }
     }
     // All (re)negotiation funnels through here, we never hand-roll offers.
@@ -519,7 +538,7 @@ export class PeerLink {
         this._makingOffer = true
         const offer = await this.pc.createOffer()
         await this.pc.setLocalDescription(offer)
-        this.sendSignal({ type: 'description', uid: this.myUid, description: this.pc.localDescription })
+        this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       } catch (err) {
         rlog.error('negotiation failed', this.id.slice(-6), err)
       } finally {
@@ -612,12 +631,25 @@ export class PeerLink {
         description.type === 'offer' && (this._makingOffer || this.pc.signalingState !== 'stable')
       this._ignoreOffer = !this.polite && collision
       if (this._ignoreOffer) return // impolite peer keeps its own offer
+      const origin = decideRemotePc({
+        recorded: this._remotePc,
+        incoming: data.pc,
+        type: description.type,
+        signalingState: this.pc.signalingState,
+      })
+      if (origin.action === 'rotated') {
+        rlog.info('peer answered from a rebuilt connection, rebuilding this link', this.id.slice(-6))
+        linkdiag.record('action', { what: 'rebuild', reason: 'remote-pc-rotated' }, this._diagMeta())
+        this.onRotated()
+        return
+      }
       await this.pc.setRemoteDescription(description) // polite peer rolls back implicitly on a glare
+      if (origin.action === 'record') this._remotePc = data.pc
       await this._flushCandidates()
       if (description.type === 'offer') {
         const answer = await this.pc.createAnswer() // explicit, for older Safari
         await this.pc.setLocalDescription(answer)
-        this.sendSignal({ type: 'description', uid: this.myUid, description: this.pc.localDescription })
+        this.sendSignal({ type: 'description', uid: this.myUid, pc: this.pcTag, description: this.pc.localDescription })
       }
     } else if (data.type === 'candidate') {
       // Hold candidates until there's a remote description to attach them to.
@@ -846,7 +878,7 @@ export class PeerLink {
     // null for a runt.
     const f = wireParseFrame(data)
     if (!f) return
-    const { sid, payload } = f
+    const { sid, offset, payload } = f
     // web-shell: PTY bytes for the open terminal stream (empty frame = closed).
     if (sid === this._ptySid) {
       if (isCloseFrame(payload)) { linkdiag.record('pty', { what: 'remote-close', session: this._ptySession }, this._diagMeta()); this.onPtyClose(); this._ptySid = null }
@@ -856,19 +888,46 @@ export class PeerLink {
     const id = this._incomingBySid.get(sid)
     const entry = id && this.stores.partials.get(id)
     if (!entry) return
-    entry.buffers.push(payload)
-    entry.received += payload.byteLength
     this._bytesMoved += payload.byteLength // P0: inbound file bytes = data path alive (PTY excluded, handled above)
+    // Place by offset (placeChunk): after a resume on the same link the old
+    // stream's in-flight bytes and the new stream overlap.
+    const place = placeChunk({ received: entry.received, offset, length: payload.byteLength })
+    if (place.action === 'drop') {
+      entry.overlap = (entry.overlap || 0) + payload.byteLength
+      return
+    }
+    if (place.action === 'gap') {
+      // Bytes before this one are missing: ask once per gap for the rest.
+      if (entry.gapAt !== entry.received) {
+        entry.gapAt = entry.received
+        entry.awaitingRestream = true
+        rlog.debug('chunk past a gap, re-requesting from', id, entry.received, offset)
+        this._control(acceptMsg(id, entry.received))
+      }
+      return
+    }
+    if (place.skip) entry.overlap = (entry.overlap || 0) + place.skip
+    const fresh = place.skip ? payload.subarray(place.skip) : payload
+    entry.buffers.push(fresh)
+    entry.received += fresh.byteLength
+    entry.gapAt = null
+    entry.awaitingRestream = false
     this._update(this.transfers.get(id), { progress: entry.size ? entry.received / entry.size : 0 })
   }
 
   // C21: declared absences make waits informed: the peer holds the line for
   // the announced ttl instead of failing on the picker-induced disconnect.
   sendBrb(ttl = 120) {
+    if (this.temporaryMode) return
     this._control({ type: CTRL.BRB, ttl })
   }
   sendBack() {
+    if (this.temporaryMode) return
     this._control({ type: CTRL.BACK })
+  }
+  /// Send one temporary-access control on this link.
+  sendAccess(obj) {
+    this._control(obj)
   }
 
   // C20: prove to the peer that we hold a secret they remembered. The mac is
@@ -891,6 +950,11 @@ export class PeerLink {
   /// them: each DTLS fingerprint (a=fingerprint: value, trimmed, uppercased)
   /// followed by the link key exchange's binding. Null until the channel is
   /// keyed, so nothing proves or confirms on a link without the exchange.
+  /// A description carrying more than one distinct fingerprint names no single
+  /// certificate (a browser may accept any of them), so it binds nothing:
+  /// null, and every proof bound to the link is refused. The device's end,
+  /// which takes exactly one fingerprint and checks the DTLS certificate
+  /// against it, anchors the binding.
   fingerprints() {
     const fps = this._keys && this._dtlsFingerprints()
     return fps ? { mine: this._keys.linkIdentity(fps.mine), theirs: this._keys.linkIdentity(fps.theirs) } : null
@@ -898,8 +962,10 @@ export class PeerLink {
 
   _dtlsFingerprints() {
     const grab = (desc) => {
-      const line = (desc?.sdp || '').split(/\r?\n/).find((l) => l.startsWith('a=fingerprint:'))
-      return line ? line.slice('a=fingerprint:'.length).trim().toUpperCase() : null
+      const fps = new Set((desc?.sdp || '').split(/\r?\n/)
+        .filter((l) => l.startsWith('a=fingerprint:'))
+        .map((l) => l.slice('a=fingerprint:'.length).trim().toUpperCase()))
+      return fps.size === 1 ? [...fps][0] : null
     }
     const mine = grab(this.pc.localDescription)
     const theirs = grab(this.pc.remoteDescription)
@@ -927,6 +993,18 @@ export class PeerLink {
     // stable session id (the persistence path); the ack ('pty-attach') tells us
     // which it was. Tagged shell:true since a PTY now exists on this link.
     linkdiag.record('pty', { what: 'open', session: this._ptySession }, this._diagMeta())
+    if (this.temporary) {
+      // The accepted agreement is the only way in; no resume, no asking.
+      const frame = this.temporary.ptyOpen(this._ptySid, cols, rows)
+      if (!frame) {
+        const sid = this._ptySid
+        this._ptySid = null
+        queueMicrotask(() => this.onPtyClose({ err: 'this temporary access has no shell, or it has ended', code: null, as: null, request: null }))
+        return sid
+      }
+      this._control(frame)
+      return this._ptySid
+    }
     this._control(ptyOpenMsg(this._ptySid, cols, rows, this._ptySession, resumeFrom, ask))
     return this._ptySid
   }
@@ -956,20 +1034,29 @@ export class PeerLink {
   closePty() {
     if (this._ptySid == null && this._ptySession == null) return
     linkdiag.record('pty', { what: 'close', session: this._ptySession }, this._diagMeta())
-    if (this._ptySession) this._control({ type: 'pty-close', session: this._ptySession })
+    if (this._ptySession && !this.temporaryMode) this._control({ type: 'pty-close', session: this._ptySession })
     if (this._ptySid != null) this._control({ type: 'l2-close', sid: this._ptySid })
     this._ptySid = null
     this._ptySession = null
   }
 
   _onControl(msg) {
+    if (this.temporary && typeof msg?.type === 'string' && msg.type.startsWith('access-')) {
+      this.temporary.onControl(msg)
+      return
+    }
     switch (msg.type) {
       case 'identity-nonce-challenge':
-        // A code ceremony asks the sender to prove a device certificate. The
-        // browser holds no certificate, so answer explicitly. The CLI can then
-        // classify this peer as an anonymous code transfer instead of leaving
-        // identity Pending until the code's hold expires.
-        this._control({ type: 'identity-unavailable', nonce: msg.nonce })
+        // The device asks this browser to prove its device key on THIS link:
+        // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
+        // that holds no key answers so explicitly, and the device treats it
+        // as an anonymous code transfer peer instead of waiting for a proof.
+        // Another version: nothing is sent, and the hook decides whether
+        // this link is the code partner to stop (deviceKey respondToChallenge).
+        respondToChallenge(msg, this.fingerprints(), {
+          send: (frame) => this._control(frame),
+          onVersion: (which) => this.onVersion(which),
+        })
         return
       case 'caps':
         this.peerShell = !!msg.shell
@@ -1045,6 +1132,22 @@ export class PeerLink {
         const id = this._incomingBySid.get(msg.sid)
         const entry = id && this.stores.partials.get(id)
         if (!entry) return
+        // A file-end is a verdict only when the bytes say so (decideOnEnd): a
+        // stale one from a re-requested stream is ignored, and a short one asks
+        // for the rest without spending a verify attempt.
+        const end = decideOnEnd({
+          received: entry.received,
+          size: entry.size,
+          awaitingRestream: !!entry.awaitingRestream,
+          lastShortEnd: entry.lastShortEnd ?? null,
+        })
+        if (end.action === 'ignore') return
+        if (end.action === 'rerequest') {
+          entry.lastShortEnd = entry.received
+          entry.awaitingRestream = true
+          this._control(acceptMsg(id, end.offset))
+          return
+        }
         // P4: whole-file verify happens here. If the offer carried `full`,
         // recompute sha256 over the received bytes and only finalize + ack on a
         // match; on a mismatch keep the partial and re-request, bounded by
@@ -1160,6 +1263,7 @@ export class PeerLink {
       // INTACT: finalize, then tell the sender it landed whole (delivery-ack).
       finalize(blob)
       rlog.info('whole-file sha256 matched, finalizing + acking', id)
+      if (entry.overlap) rlog.info(`placed by offset: ${entry.overlap} overlapping bytes dropped`, id)
       this._control(deliveryAckMsg(id, sid))
       return
     }
@@ -1182,7 +1286,11 @@ export class PeerLink {
     if (decision.reset) {
       entry.buffers = []
       entry.received = 0
+      entry.lastShortEnd = null
     }
+    // Until a byte of the re-requested stream arrives, a file-end belongs to
+    // the old one (decideOnEnd).
+    entry.awaitingRestream = true
     const offset = decision.offset
     // Keep the stream routable so resumed chunks land in the same partial, and
     // ask the sender to (re)stream from offset.
@@ -1388,6 +1496,7 @@ export class PeerLink {
   }
 
   _sendState() {
+    if (this.temporaryMode) return
     const transfers = {}
     for (const t of this.transfers.values()) {
       if (t.direction !== 'receive') continue

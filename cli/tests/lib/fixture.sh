@@ -128,6 +128,9 @@ start_backend() {
 }
 
 # $1 = config dir. Create an owner identity named alpha there.
+# shellcheck source=access.sh
+. "$(dirname "${BASH_SOURCE[0]}")/access.sh"
+
 init_owner() {
   mkdir -p "$1"
   env TUNLION_CONFIG_DIR="$1" "$BIN" init --name alpha --recovery-file "$1/rec.txt" --yes >/dev/null 2>&1 \
@@ -168,6 +171,15 @@ enroll_delegate() {
     *)    fixture_die "setup: 'join --name $name' WEDGED after 45s (fs_state=$state). A hang is a failure, not a slow pass; see lib/fixture.sh fs_bounded." ;;
   esac
   printf '%s\n' "$out" > "$WORK/$name-join.log"
+  # Joining names the device; what it may do here is a grant on the acceptor.
+  local verbs=() prev=""
+  for a in "$@"; do
+    case "$prev" in --allow) IFS=, read -r -a verbs <<<"$a" ;; esac
+    case "$a" in --allow=*) IFS=, read -r -a verbs <<<"${a#--allow=}" ;; esac
+    prev=$a
+  done
+  access_allow "$DA" "$ddir" "${verbs[@]}" >"$WORK/$name-access.log" 2>&1 \
+    || fixture_die "setup: access for $name failed: $(tail -3 "$WORK/$name-access.log" | tr '\n' ' ')"
   sleep 2
 }
 

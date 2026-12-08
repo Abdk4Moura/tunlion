@@ -207,6 +207,12 @@ if (Symbol.dispose) ChannelOfferer.prototype[Symbol.dispose] = ChannelOfferer.pr
  * the secret scalar and the decapsulation key.
  */
 export class PakeSession {
+    static __wrap(ptr) {
+        const obj = Object.create(PakeSession.prototype);
+        obj.__wbg_ptr = ptr;
+        PakeSessionFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -264,6 +270,51 @@ export class PakeSession {
         } finally {
             wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
+    }
+    /**
+     * Vector seam: [`PakeSession::finish_js`] with fixed encapsulation coins.
+     * @param {Uint8Array} peer_msg
+     * @param {Uint8Array} peer_ek
+     * @param {Uint8Array} coins
+     * @returns {string}
+     */
+    finishWithCoins(peer_msg, peer_ek, coins) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passArray8ToWasm0(peer_msg, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passArray8ToWasm0(peer_ek, wasm.__wbindgen_malloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passArray8ToWasm0(coins, wasm.__wbindgen_malloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.pakesession_finishWithCoins(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Vector seam: a session whose randomness comes from a 32-byte seed.
+     * @param {Uint8Array} password
+     * @param {Uint8Array} nameplate
+     * @param {Uint8Array} seed
+     * @returns {PakeSession}
+     */
+    static fromSeed(password, nameplate, seed) {
+        const ptr0 = passArray8ToWasm0(password, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(nameplate, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passArray8ToWasm0(seed, wasm.__wbindgen_malloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.pakesession_fromSeed(ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return PakeSession.__wrap(ret[0]);
     }
     /**
      * Whether the peer's element was consumed.

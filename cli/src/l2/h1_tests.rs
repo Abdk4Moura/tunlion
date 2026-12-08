@@ -515,7 +515,6 @@ async fn session_survives_detach_and_reattaches_with_replay() {
         vec!["/bin/cat".to_string()],
         guard,
         None,
-        false,
         None,
         None,
     )
@@ -601,7 +600,6 @@ async fn natural_session_exit_runs_the_installed_end_cleanup_once() {
         ],
         guard,
         None,
-        false,
         None,
         None,
     )
@@ -656,7 +654,6 @@ async fn reattach_with_resume_from_replays_only_what_was_missed() {
         vec!["/bin/cat".to_string()],
         guard,
         None,
-        false,
         None,
         None,
     )
@@ -729,7 +726,7 @@ async fn reattach_preserves_terminal_mode_bytes_without_injecting_resets() {
             sessions.clone(), id.clone(), ta.clone(), sid_a, 80, 24,
             "xterm-256color",
             argv,
-            PtyGuard::try_acquire().expect("slot"), None, false, None,
+            PtyGuard::try_acquire().expect("slot"), None, None,
             None,
         ).await.expect("spawn");
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -843,7 +840,7 @@ fn port_in_use_msg_saturates_at_u16_max() {
     );
 }
 
-// ---- warm-reuse zombie self-heal (the popos pty/ssh hang) ----------------
+// ---- warm-reuse zombie self-heal (the homebox pty/ssh hang) ----------------
 
 /// THE proof for "tunlion definitively works no matter what": warm-reuse over
 /// a ZOMBIE held link (alive at QUIC, black-holing new streams: NOTHING ever
@@ -1018,7 +1015,6 @@ async fn cat_session_for(
         vec!["/bin/cat".to_string()],
         guard,
         idev,
-        false,
         None,
         None,
     )
@@ -1222,7 +1218,6 @@ async fn the_session_ticker_ends_a_device_cut_in_the_access_store() {
                 vec!["/bin/cat".to_string()],
                 guard,
                 Some(dk),
-                false,
                 None,
                 Some(store),
             )

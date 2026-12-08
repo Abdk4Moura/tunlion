@@ -524,7 +524,7 @@ pub(crate) fn withdrawn_lines(o: &crate::armed::Outstanding, joined: &[String]) 
             "  already joined with it, and NOT affected: {names}"
         ));
         let first = crate::refusal::word(&joined[0]);
-        lines.push(format!("  to cut one off as well:  tunlion demote {first} --to cut"));
+        lines.push(format!("  to cut one off as well:  tunlion devices forget {first}"));
     }
     lines
 }
@@ -552,7 +552,8 @@ pub(crate) fn withdraw_cmd(caps: &UiCapability, selector: &str) -> Result<()> {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::Usage,
                 format!(
-                    "name the invitation to withdraw: `tunlion add --withdraw <name>`. Outstanding: {}",
+                    "name the invitation to withdraw, for example `tunlion add --withdraw {}`. Outstanding: {}",
+                    crate::refusal::word(&all[0].name.clone().unwrap_or_else(|| all[0].id().to_string())),
                     names()
                 ),
             ));
@@ -585,7 +586,7 @@ pub(crate) fn withdraw_cmd(caps: &UiCapability, selector: &str) -> Result<()> {
             return Err(crate::exit_codes::err(
                 crate::exit_codes::ExitKind::UnknownDevice,
                 format!(
-                    "no outstanding invitation named '{selector}' ({known}). A used-up or expired one cannot be claimed anyway; to cut off a device that joined, `tunlion demote <device> --to cut`."
+                    "no outstanding invitation named '{selector}' ({known}). A used-up or expired one cannot be claimed anyway; to cut off a device that joined, forget it by the name `tunlion devices` lists."
                 ),
             ));
         }
@@ -690,6 +691,94 @@ pub(crate) fn parse_reuse(raw: &str) -> Result<crate::ephemeral::Reuse> {
 /// ordinary pair, which is a one-time ceremony with no artifact to count, so
 /// the flag is refused rather than ignored. Pure, and pinned by a test to
 /// exit 2.
+/// Which `add` flags were given, for [`is_temporary_flag_form`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AddFlags {
+    pub allow: bool,
+    pub for_: bool,
+    pub name: bool,
+    pub word: bool,
+    pub reuse: bool,
+    pub out: bool,
+    pub via: bool,
+    pub nearby: bool,
+}
+
+/// `add [<who>] --allow <caps> [--expires <d>]` with no other answer is
+/// temporary access: a code whose scope is `--allow`, ending at `--expires`.
+/// `<who>` is only a label here. Any answer about WHO (`--for`, `--name`),
+/// HOW (`--out`, `--via`, `--word`, `--nearby`) or a reuse count means a
+/// pairing or an invitation, as before. Pure.
+pub(crate) fn is_temporary_flag_form(f: AddFlags) -> bool {
+    f.allow && !(f.for_ || f.name || f.word || f.reuse || f.out || f.via || f.nearby)
+}
+
+/// The `add` arguments the plan is decided from.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AddArgs<'a> {
+    pub who: Option<&'a str>,
+    pub for_: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub word: Option<&'a str>,
+    pub allow: &'a [String],
+    pub expires: Option<&'a str>,
+    pub reuse: Option<&'a str>,
+    pub out: bool,
+    pub via: Option<&'a str>,
+    pub nearby: bool,
+}
+
+impl AddArgs<'_> {
+    pub(crate) fn flags(&self) -> AddFlags {
+        AddFlags {
+            allow: !self.allow.is_empty(), for_: self.for_.is_some(), name: self.name.is_some(),
+            word: self.word.is_some(), reuse: self.reuse.is_some(), out: self.out,
+            via: self.via.is_some(), nearby: self.nearby,
+        }
+    }
+}
+
+/// What `add` will do, decided before any prompt, key or code.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AddPlan {
+    /// Temporary access with this scope and time limit.
+    Temporary(filament_peerloop::access::AccessSpec, filament_peerloop::access::Lifetime),
+    /// A pairing or an invitation, decided by the rest of `add`.
+    PairOrInvite,
+}
+
+/// The decision `add` acts on and the doc gate checks, with every refusal
+/// that needs no prompt, key or network: a command that passes here is not
+/// refused as usage later. Pure (`now` is passed in).
+pub(crate) fn add_plan(a: AddArgs<'_>, now: u64) -> Result<AddPlan> {
+    if is_temporary_flag_form(a.flags()) {
+        let (spec, lifetime) = crate::access_ui::temporary_from_flags(a.allow, a.expires, now)?;
+        return Ok(AddPlan::Temporary(spec, lifetime));
+    }
+    if let (Some(w), Some(f)) = (a.who, a.for_) {
+        crate::bail_usage!("you named the invitee twice: `add {w}` and `--for {f}`. Use one.");
+    }
+    if let Some(raw) = a.reuse { parse_reuse(raw)?; }
+    check_reuse_target(a.who.is_some() || a.for_.is_some(), a.reuse.is_some())?;
+    if a.reuse.is_some() && a.word.is_some() {
+        crate::bail_usage!("`--word` makes a spoken pairing code, which is used once; `--reuse` needs a bounded invitation file. Drop --word, or write the invitation with --out <path>.");
+    }
+    if let Some(via) = a.via.filter(|v| !matches!(*v, "code" | "file")) {
+        crate::bail_usage!("--via takes `code` or `file`, not '{via}'");
+    }
+    crate::pair_cmd::code_pair_ttl(a.expires)
+        .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, e.to_string()))?;
+    // A pairing (no WHO, no file) grants only what a pairing can allow.
+    if a.who.is_none() && a.for_.is_none() && !a.out && a.via != Some("file") {
+        for cap in a.allow {
+            if filament_peerloop::access_gate::verb_of_request(cap).is_none() {
+                crate::bail_usage!("unknown --allow value '{cap}': a pairing can allow transfer (files), mount (folders) or shell");
+            }
+        }
+    }
+    Ok(AddPlan::PairOrInvite)
+}
+
 pub(crate) fn check_reuse_target(has_for: bool, has_reuse: bool) -> Result<()> {
     if has_reuse && !has_for {
         return Err(crate::exit_codes::err(
@@ -1121,9 +1210,34 @@ mod withdraw_tests {
         assert!(plain.contains("withdrew the invitation for ci (used 2 times)"), "{plain}");
         assert!(plain.contains("running receiver"), "{plain}");
         assert!(plain.contains("already joined with it, and NOT affected: ci, ci-2"), "{plain}");
-        assert!(plain.contains("tunlion demote ci --to cut"), "{plain}");
+        assert!(plain.contains("tunlion devices forget ci"), "{plain}");
         assert!(!plain.contains('\u{2014}'), "{plain}");
         let none = withdrawn_lines(&ci(), &[]).join("\n");
         assert!(none.contains("nothing that joined with it is on record here"), "{none}");
+    }
+}
+
+#[cfg(test)]
+mod temporary_flag_form_tests {
+    use super::{AddFlags, is_temporary_flag_form};
+
+    #[test]
+    fn only_allow_without_another_answer_is_temporary_access() {
+        let allow = AddFlags { allow: true, ..AddFlags::default() };
+        // `add --allow shell [--expires 10m]` and `add guest --allow shell ...`
+        // (a positional and --expires are not fields: they never change the route).
+        assert!(is_temporary_flag_form(allow));
+        // No --allow: a bare `add`, `add laptop` or `add --expires 1h` keeps its path.
+        assert!(!is_temporary_flag_form(AddFlags::default()));
+        // Every other answer keeps the pairing or invitation path.
+        let others: [fn(&mut AddFlags); 7] = [
+            |f| f.for_ = true, |f| f.name = true, |f| f.word = true, |f| f.reuse = true,
+            |f| f.out = true, |f| f.via = true, |f| f.nearby = true,
+        ];
+        for set in others {
+            let mut flags = allow;
+            set(&mut flags);
+            assert!(!is_temporary_flag_form(flags), "{flags:?}");
+        }
     }
 }

@@ -1,7 +1,7 @@
 [package]
 name = "tunlion"
 version = "0.9.4"
-authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
+authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2024"
 description = "P2P file transfer between terminals and browsers, no upload, no account. The terminal end of tunlion.autumated.com."
 license = "MIT"
@@ -23,9 +23,7 @@ default = [
     "forward-server",
     "exec-server",
     "pty-server",
-    "ssh-sign",
     "ssh-bootstrap",
-    "ssh-server",
     "dispatch",
     "fleet",
 ]
@@ -43,15 +41,9 @@ exec-server = ["filament-peerloop/exec-server", "dispatch"]
 # profiles leave both out and the library answers a well-formed open with a
 # named refusal.
 pty-server = ["filament-peerloop/pty-server", "dispatch"]
-# B-side SSH certificate signing (CA key + ledger). Client `shell --ssh` does
-# not need it; the server half is omitted from reduced profiles.
-ssh-sign = ["filament-peerloop/ssh-sign", "dispatch"]
-# Inbound shell-bootstrap key install (authorized_keys). Off compiles no
-# install path and the peer receives an explicit deny.
+# Inbound shell-bootstrap (report this device's ssh host keys to a peer that
+# runs `shell --ssh`; nothing is written). Off: the peer receives an explicit deny.
 ssh-bootstrap = ["filament-peerloop/ssh-bootstrap", "dispatch"]
-# sshd configuration/CA-trust helpers (host-side /etc/ssh). Never part of a
-# phone profile.
-ssh-server = []
 # Daemon mount control plane (sshfs spawn/store). The wire/admission feature is
 # separate; reduced profiles keep `mount-server` off or omit this.
 mount-daemon = ["filament-peerloop/mount-daemon", "dispatch"]
@@ -90,6 +82,10 @@ mount-windows = ["dep:winfsp", "dep:winfsp-sys"]
 mount-macos = ["dep:fuser"]
 
 
+[build-dependencies]
+# The Touch ID helper's pin (build.rs, src/touchid_digest.rs).
+sha2 = "0.11.0"
+
 [dependencies]
 anyhow = "1.0.102"
 async-trait = "0.1.89"
@@ -117,9 +113,6 @@ filament-pair = { path = "../crates/filament-pair", version = "0.1.3" }
 # Standalone atomic owner-only secret-file writer (chmod 0600 / icacls DACL),
 # re-exported as `crate::platform::SecretFile`.
 secret-write = { path = "../crates/secret-write", version = "0.1.4" }
-# Tunlion-managed authorized_keys block + managed ssh keypair, decoupled from
-# the CLI's config-dir resolution. `crate::sshkeys` is a thin shim over this.
-authkeys-managed = { path = "../crates/authkeys-managed", version = "0.1.3" }
 # Multi-device user identity (user key over device certs, no CA). Aliased as
 # `crate::identity`; key persistence is injected via `platform::PlatformKeyStore`.
 filament-id = { path = "../crates/filament-id", version = "0.1.3" }
@@ -220,10 +213,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_IO",
     "Win32_System_Pipes",
-    # The dashboard's sign-in check: which process owns the client end of a
-    # loopback connection (GetExtendedTcpTable), and whose token it runs on.
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinSock",
 ] }
 
 # The PTY crate pulls in `serial`/`termios`, which do not build for Android. A

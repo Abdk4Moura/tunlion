@@ -45,6 +45,10 @@ pub const AUTHKEY_HELLO_TYPE: &str = "authkey-redeem-hello";
 pub const AUTHKEY_CHALLENGE_TYPE: &str = "authkey-redeem-challenge";
 pub const AUTHKEY_PROOF_TYPE: &str = "authkey-redeem-proof";
 pub const AUTHKEY_ACK_TYPE: &str = "authkey-redeem-ack";
+/// One part of an ack too large for a single control message. A distinct type
+/// keeps an older joiner from applying one part as if it were the whole store:
+/// it ignores an unknown type and waits out its window.
+pub const AUTHKEY_PART_TYPE: &str = "authkey-redeem-part";
 pub const AUTHKEY_DENY_TYPE: &str = "authkey-redeem-deny";
 pub const AUTHKEY_DEPART_TYPE: &str = "authkey-depart";
 
@@ -388,7 +392,7 @@ impl AuthKeySummary {
     }
 }
 
-fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeMap<String, String>) -> Vec<AuthKeySummary> {
+fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64) -> Vec<AuthKeySummary> {
     let mut out = Vec::new();
     for (_, s) in store.of_kind(Kind::AuthKey) {
         let Object::AuthKey { key_id, groups, uses, expires, ephemeral, public } = &s.object else {
@@ -425,7 +429,7 @@ fn summarize_keys(store: &Store, engine: &Engine<'_>, now: u64, held_on: &BTreeM
             expired: *expires <= now,
             signer_live,
             created_by: creator_id.clone(),
-            created_on: held_on.get(&creator_id).cloned(),
+            created_on: engine.holder_of(&creator_id),
         });
     }
     out
@@ -451,7 +455,7 @@ pub fn list_auth_keys(
         now,
     );
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    summarize_keys(store, &engine, now, &b.world.held_on)
+    summarize_keys(store, &engine, now)
 }
 
 /// Channels this device listens on to admit auth-key joiners, or to tell them
@@ -583,7 +587,7 @@ fn key_refusal(
             return Some("this device cannot admit auth keys");
         }
         let kid = key_id_str(key_id);
-        let summary = summarize_keys(store, engine, now, &BTreeMap::new())
+        let summary = summarize_keys(store, engine, now)
             .into_iter()
             .filter(|k| k.key_id == kid)
             .find(|k| k.signer_live);
@@ -855,6 +859,135 @@ pub fn apply_redeem_ack(
     Ok((groups.into_iter().collect(), ephemeral))
 }
 
+/// Room for the part envelope (type, root, part, of, bytes and JSON
+/// punctuation) on top of the base64 payload.
+const ACK_PART_ENVELOPE: usize = 512;
+/// A reassembled ack may not exceed the mesh join bundle cap: the store it
+/// bootstraps cannot be larger than a join bundle. This bounds both the
+/// buffer a joiner will accept and the ack an admitter will split.
+pub const MAX_ACK_BYTES: usize = crate::access_store::MAX_MESH_JOIN_BUNDLE_BYTES;
+/// Upper bound on the part count: the byte cap divided by the smallest part
+/// worth sending (1 KiB), so a false `of` cannot keep the buffer growing.
+pub const MAX_ACK_PARTS: u64 = (MAX_ACK_BYTES / 1024) as u64;
+
+/// Split a redeem ack so every control message fits `transport_max` bytes.
+/// The parts are base64 slices of the ack's serialized JSON, in `part` order;
+/// `of` says how many there are. An ack that fits is returned unchanged, so a
+/// small store still travels as one normal ack. A non-ack message (a deny) is
+/// returned unchanged.
+pub fn split_redeem_ack(reply: &Value, transport_max: usize) -> Vec<Value> {
+    if reply.get("type").and_then(Value::as_str) != Some(AUTHKEY_ACK_TYPE) {
+        return vec![reply.clone()];
+    }
+    let Ok(full) = serde_json::to_vec(reply) else {
+        return vec![reply.clone()];
+    };
+    if full.len() > MAX_ACK_BYTES {
+        return vec![json!({
+            "type": AUTHKEY_DENY_TYPE,
+            "reason": "the mesh's visible store is larger than a new device can be handed; ask an owner to reduce it, or join with an owner-enrolled device",
+        })];
+    }
+    let budget = transport_max.saturating_sub(ACK_PART_ENVELOPE);
+    if budget == 0 || full.len() <= budget {
+        return vec![reply.clone()];
+    }
+    // Base64 inflates by 4/3: slice the raw JSON so the encoded part fits.
+    let slice = budget / 4 * 3;
+    if slice == 0 {
+        return vec![reply.clone()];
+    }
+    let of = ((full.len() + slice - 1) / slice) as u64;
+    if of > MAX_ACK_PARTS {
+        return vec![json!({
+            "type": AUTHKEY_DENY_TYPE,
+            "reason": "this link is too small to hand a new device the mesh's visible store; join over a direct link",
+        })];
+    }
+    full.chunks(slice)
+        .enumerate()
+        .map(|(i, chunk)| {
+            json!({
+                "type": AUTHKEY_PART_TYPE,
+                "root": reply.get("root").cloned().unwrap_or(Value::Null),
+                "part": i as u64,
+                "of": of,
+                "bytes": B64.encode(chunk),
+            })
+        })
+        .collect()
+}
+
+/// Buffer one ack part, refusing a set that is out of range, inconsistent,
+/// duplicated or over the byte cap. Returns false when the caller must drop the
+/// whole buffer: a part that disagrees with the set cannot be trusted, and a
+/// duplicate is never sent by an honest peer.
+pub fn accept_redeem_ack_part(parts: &mut BTreeMap<u64, Value>, v: &Value) -> bool {
+    let Some(of) = v.get("of").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(part) = v.get("part").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(encoded) = v.get("bytes").and_then(Value::as_str) else {
+        return false;
+    };
+    if of == 0 || of > MAX_ACK_PARTS || part >= of {
+        return false;
+    }
+    if parts.contains_key(&part) {
+        return false;
+    }
+    if parts
+        .values()
+        .any(|p| {
+            p.get("of").and_then(Value::as_u64) != Some(of) || p.get("root") != v.get("root")
+        })
+    {
+        return false;
+    }
+    let Ok(decoded) = B64.decode(encoded) else {
+        return false;
+    };
+    let total: usize = parts
+        .values()
+        .filter_map(|p| p.get("bytes").and_then(Value::as_str))
+        .filter_map(|s| B64.decode(s).ok())
+        .map(|b| b.len())
+        .sum();
+    if total.saturating_add(decoded.len()) > MAX_ACK_BYTES {
+        return false;
+    }
+    parts.insert(part, v.clone());
+    true
+}
+
+/// Assemble the parts of one redeem ack, in `part` order. `None` until every
+/// part is present and the set is consistent. The result is the original ack
+/// JSON, byte for byte.
+pub fn assemble_redeem_ack(parts: &BTreeMap<u64, Value>) -> Option<Value> {
+    let first = parts.values().next()?;
+    let of = first.get("of")?.as_u64()?;
+    let root = first.get("root");
+    if of == 0 || of > MAX_ACK_PARTS || parts.len() as u64 != of {
+        return None;
+    }
+    if parts.values().any(|p| {
+        p.get("of").and_then(Value::as_u64) != Some(of) || p.get("root") != root
+    }) {
+        return None;
+    }
+    let mut raw = Vec::new();
+    for i in 0..of {
+        let encoded = parts.get(&i)?.get("bytes")?.as_str()?;
+        raw.extend_from_slice(&B64.decode(encoded).ok()?);
+        if raw.len() > MAX_ACK_BYTES {
+            return None;
+        }
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
 /// Whether `device` is a member through an ephemeral auth key right now.
 fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) -> bool {
     let did = device_id(device);
@@ -938,6 +1071,98 @@ pub fn due_ephemeral_departures(
     })
 }
 
+/// Why a key-joined device's membership ended: a surplus use settled by
+/// recorder time.
+pub const KEY_USED_UP: &str = "this key was used up";
+/// Why a key-joined device's membership ended: it left, its key expired or
+/// was revoked, or its admission lapsed.
+pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its auth key ended";
+
+/// A device that is a member of this mesh through an auth key right now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyMember {
+    pub device: DeviceKey,
+    /// The auth key (16 hex) whose redemption admitted it.
+    pub key_id: String,
+    /// The groups the key named: the only groups it is in (design section 9).
+    pub groups: Vec<String>,
+    /// When its membership ends (engine time; i64::MAX-like for no end).
+    pub until: i64,
+    pub ephemeral: bool,
+}
+
+/// The engine's view of `device` as a key-joined member: live, not cut, not
+/// enrolled with owner proof, admitted by a key. `None` otherwise.
+fn key_member_in(e: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) -> Option<KeyMember> {
+    let did = device_id(device);
+    if e.owner_enrolled(&did) || !e.device_ok(&did) {
+        return None;
+    }
+    let (until, groups) = e.key_join(&did).filter(|(until, _)| *until > now as i64)?;
+    let (key_id, ephemeral) = store.of_kind(Kind::AuthKey).find_map(|(_, s)| match &s.object {
+        Object::AuthKey { key_id, ephemeral, .. } => e
+            .key_admitted(&key_id_str(key_id))
+            .is_some_and(|a| a.iter().any(|(d, _)| *d == did))
+            .then(|| (key_id_str(key_id), *ephemeral)),
+        _ => None,
+    })?;
+    Some(KeyMember { device: *device, key_id, groups: groups.into_iter().collect(), until, ephemeral })
+}
+
+/// Every device that is a member of this mesh through an auth key right now,
+/// in device-key order. What `devices` lists and what a key name addresses.
+pub fn key_members(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<KeyMember> {
+    let redeemed: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Redeem)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, .. } => Some(*device),
+            _ => None,
+        })
+        .collect();
+    with_engine(store, local_device, local_state, clock_now, |e, now| {
+        redeemed.iter().filter_map(|d| key_member_in(e, store, d, now)).collect()
+    })
+}
+
+/// This device as a member of its mesh: `Owner` when enrolled with owner
+/// proof, `Key` when admitted by an auth key, `None` when it is not a member
+/// (no store, removed, frozen, lapsed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelfMembership {
+    Owner { until: i64 },
+    Key(KeyMember),
+}
+
+pub fn self_membership(
+    store: &Store,
+    self_key: &DeviceKey,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Option<SelfMembership> {
+    with_engine(store, Some(self_key), local_state, clock_now, |e, now| {
+        let did = device_id(self_key);
+        if e.owner_enrolled(&did) && e.in_mesh(&did) {
+            return Some(SelfMembership::Owner { until: e.member_until(&did) });
+        }
+        key_member_in(e, store, self_key, now).map(SelfMembership::Key)
+    })
+}
+
+/// Was this device ever a member of a mesh in its own store: enrolled with
+/// owner proof, admitted by an auth key, or departed? True even after that
+/// membership ended; false for a device admitted only by an invitation or a
+/// pairing. Pure.
+pub fn ever_a_member(store: &Store, self_key: &DeviceKey, local_state: &LocalState) -> bool {
+    local_state.departed_at.is_some()
+        || store.of_kind(Kind::Redeem).any(|(_, s)| matches!(&s.object, Object::Redeem { device, .. } if device == self_key))
+        || store.of_kind(Kind::Enrol).any(|(_, s)| matches!(&s.object, Object::Enrol { device, .. } if device == self_key))
+}
+
 /// Connected key-joined peers whose membership has ended: a surplus use
 /// settled by recorder time, an ephemeral departure, or a cut recorder or
 /// key signer. Owner-enrolled devices and devices that never redeemed are
@@ -977,7 +1202,7 @@ pub fn lapsed_key_joined_devices(
             });
             out.push((
                 *dk,
-                if surplus { "this key was used up" } else { "this device's membership through its auth key ended" },
+                if surplus { KEY_USED_UP } else { KEY_MEMBERSHIP_ENDED },
             ));
         }
         out
@@ -1225,6 +1450,38 @@ mod tests {
         });
         assert!(is_self_ephemeral_key_joined(j1s.store(), &j1, j1s.local_state(), 1001));
         assert!(!is_self_ephemeral_key_joined(ps.store(), &adm, ps.local_state(), 1001));
+        // The joined device knows itself as a key member, and the admitting
+        // member lists it (and only it) as one; the admitter is an owner member.
+        let me = KeyMember {
+            device: j1,
+            key_id: key_id_str(&tok.key_id),
+            groups: vec!["ci".to_string()],
+            until: match self_membership(j1s.store(), &j1, j1s.local_state(), 1001) {
+                Some(SelfMembership::Key(k)) => k.until,
+                other => panic!("expected a key membership, got {other:?}"),
+            },
+            ephemeral: true,
+        };
+        assert_eq!(self_membership(j1s.store(), &j1, j1s.local_state(), 1001), Some(SelfMembership::Key(me.clone())));
+        assert!(matches!(self_membership(ps.store(), &adm, ps.local_state(), 1001), Some(SelfMembership::Owner { .. })));
+        assert_eq!(key_members(ps.store(), Some(&adm), ps.local_state(), 1001), vec![me.clone()]);
+        assert_eq!(self_membership(ps.store(), &j2, ps.local_state(), 1001), None, "never joined");
+        // Ever a member: the key-joined device (its redemption), the enrolled
+        // admitter (its enrolment), never a device that holds neither.
+        assert!(ever_a_member(j1s.store(), &j1, j1s.local_state()));
+        assert!(ever_a_member(ps.store(), &adm, ps.local_state()));
+        assert!(!ever_a_member(ps.store(), &j2, ps.local_state()), "never joined");
+        // `down` records the departure in the device's own store: from then on
+        // its own engine holds no membership, though no member's signed
+        // record of the departure has reached it.
+        let mut gone = PersistentAccessStore::open(&d_j1.0).unwrap();
+        gone.update_local_settings(|l| l.departed_at = Some(1002)).unwrap();
+        assert!(self_membership(gone.store(), &j1, gone.local_state(), 1001).is_some(), "before it left");
+        assert_eq!(self_membership(gone.store(), &j1, gone.local_state(), 1003), None, "after it left");
+        assert!(ever_a_member(gone.store(), &j1, gone.local_state()), "a departed device was a member");
+        assert!(!is_self_ephemeral_key_joined(gone.store(), &j1, gone.local_state(), 1003));
+        assert_eq!(PersistentAccessStore::open(&d_j1.0).unwrap().local_state().departed_at, Some(1002), "kept on disk");
+        gone.update_local_settings(|l| l.departed_at = None).unwrap();
 
         // One use: the next device is refused, and the channel closes.
         let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j2_kp, &j2), "p2", 1010);
@@ -1242,6 +1499,116 @@ mod tests {
         assert!(k.answered_at(1000 + EXPIRED_GRACE_SECS - 1));
         let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
         assert_eq!((k.used, k.devices.clone()), (1, vec![device_id(&j1)]));
+    }
+
+    /// The 2026-12-08 canary failure: the ack carries the whole visible
+    /// store, the SCTP data channel caps a message at 64 KiB, and the send
+    /// failed with "outbound packet larger than maximum message size". A real
+    /// admitted ack, padded to that field size, splits into parts that each
+    /// fit, reassembles to the same objects, and still admits the device.
+    /// Revert arm: return the ack unsplit in `split_redeem_ack` and the part
+    /// assertions fail.
+    #[test]
+    fn a_redeem_ack_larger_than_a_data_channel_splits_and_still_admits() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j1_kp, j1) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let (tok, rec) = mesh.key(Some(1), 10_000, true);
+        let d_adm = TempDir::new("adm-chunk");
+        let mut ps = mesh.store(&d_adm.0);
+        ps.insert_signed(&rec).unwrap();
+        let mut state = AdmitterState::default();
+        let (ack, root) =
+            redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "c1", 1000);
+        assert_eq!(ack["type"], AUTHKEY_ACK_TYPE);
+        let base_objects = ack["objects"].as_array().unwrap().clone();
+        let mut big = ack.clone();
+        let mut objects = base_objects.clone();
+        while serde_json::to_vec(&big).unwrap().len() <= 60 * 1024 {
+            objects.extend(base_objects.iter().cloned());
+            big["objects"] = Value::Array(objects.clone());
+        }
+        let parts = split_redeem_ack(&big, 60 * 1024);
+        assert!(
+            parts.len() > 1,
+            "a {} byte ack was not split",
+            serde_json::to_vec(&big).unwrap().len()
+        );
+        for p in &parts {
+            assert_eq!(p["type"], AUTHKEY_PART_TYPE);
+            let n = serde_json::to_vec(p).unwrap().len();
+            assert!(n <= 60 * 1024, "a part is {n} bytes");
+        }
+        let mut map = BTreeMap::new();
+        for p in parts {
+            assert!(accept_redeem_ack_part(&mut map, &p), "a valid part was refused");
+        }
+        let full = assemble_redeem_ack(&map).expect("every part is present");
+        assert_eq!(full["objects"], big["objects"], "the parts lost or reordered objects");
+        let d_j1 = TempDir::new("j1-chunk");
+        let (groups, _) =
+            apply_redeem_ack(&d_j1.0, &j1, &root.unwrap(), &full, 1001).unwrap();
+        assert_eq!(groups, vec!["ci".to_string()]);
+    }
+
+    /// The bounds on a reassembled ack: a false `of`, a duplicate, an
+    /// out-of-range part, a mixed root, a different `of` and a total over the
+    /// join cap are refused before anything is applied. Revert arm: drop the
+    /// checks in `accept_redeem_ack_part` and one of these inserts succeeds.
+    #[test]
+    fn an_inconsistent_or_oversized_ack_part_is_refused() {
+        let part = |i: u64, of: u64, root: &str, bytes: &str| json!({
+            "type": AUTHKEY_PART_TYPE, "root": root, "part": i, "of": of, "bytes": bytes,
+        });
+        let ok = B64.encode(b"{}");
+        let mut map = BTreeMap::new();
+        assert!(accept_redeem_ack_part(&mut map, &part(0, 2, "aa", &ok)));
+        assert!(!accept_redeem_ack_part(&mut map, &part(0, 2, "aa", &ok)), "duplicate accepted");
+        assert!(!accept_redeem_ack_part(&mut map, &part(1, 3, "aa", &ok)), "different of accepted");
+        assert!(!accept_redeem_ack_part(&mut map, &part(1, 2, "bb", &ok)), "different root accepted");
+        assert!(!accept_redeem_ack_part(&mut map, &part(2, 2, "aa", &ok)), "out of range accepted");
+        // A fresh buffer, so the part-cap check is the one that fires.
+        let mut capped = BTreeMap::new();
+        assert!(
+            !accept_redeem_ack_part(&mut capped, &part(0, MAX_ACK_PARTS + 1, "aa", &ok)),
+            "over the part cap accepted"
+        );
+        // A part whose decoded bytes take the total over the join cap.
+        let huge = B64.encode(vec![b'x'; MAX_ACK_BYTES + 1]);
+        let mut big = BTreeMap::new();
+        assert!(
+            !accept_redeem_ack_part(&mut big, &part(0, 2, "aa", &huge)),
+            "a part over the byte cap accepted"
+        );
+        // The assembler refuses a mixed set even if a caller bypassed accept.
+        // The two parts join into one valid ack, so the only reason to refuse
+        // is the root check; without it the parse would succeed.
+        let full = br#"{"type":"authkey-redeem-ack","root":"aa","objects":[]}"#;
+        let (a, b) = full.split_at(full.len() / 2);
+        let mut mixed = BTreeMap::new();
+        mixed.insert(0, part(0, 2, "aa", &B64.encode(a)));
+        mixed.insert(1, part(1, 2, "bb", &B64.encode(b)));
+        assert!(assemble_redeem_ack(&mixed).is_none(), "the assembler accepted a mixed set");
+    }
+
+    /// An ack over the join cap is refused with a reason the joiner can show,
+    /// not split into parts the joiner would reject or a message that fails at
+    /// the transport.
+    #[test]
+    fn an_ack_over_the_join_cap_is_refused_with_a_reason() {
+        let objects: Vec<String> = (0..2000).map(|_| "x".repeat(300)).collect();
+        let ack = json!({
+            "type": AUTHKEY_ACK_TYPE,
+            "root": "00",
+            "groups": [],
+            "ephemeral": false,
+            "objects": objects,
+        });
+        assert!(serde_json::to_vec(&ack).unwrap().len() > MAX_ACK_BYTES);
+        let parts = split_redeem_ack(&ack, 60 * 1024);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], AUTHKEY_DENY_TYPE);
+        assert!(parts[0]["reason"].as_str().is_some_and(|r| r.contains("too large") || r.contains("larger")));
     }
 
     #[test]

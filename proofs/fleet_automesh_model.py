@@ -23,9 +23,13 @@ are consulted, when links are swept), never the engine.
 
 WHAT IS MODELLED
 ----------------
-Credentials, as in access_model.genesis: a passkey `pk1` (rank 2, the
-genesis) and `okmac`, a rank-1 owner-device key added by it and held on
-device 1 (cast name "mac"). Device 0 ("dovm") is where the owner confirms with
+Credentials: a passkey `pk1` (rank 2) as the root, and `okmac`, a rank-1
+owner-device key added by it and held on device 1 (cast name "mac"). The
+product's genesis is always the recovery phrase (rank 3; access_model.genesis);
+this model keeps a rank-2 root because what it checks (delivery, the rank-1
+key's enrolments, and the owner's cuts above rank 1) does not depend on the
+rank above, and access_model's engine takes a genesis of any kind at its
+kind's rank. Device 0 ("dvps") is where the owner confirms with
 the passkey: objects the passkey signs are inserted there first. Both are
 enrolled at setup. Devices 2.. ("pop", "phone") join later.
 
@@ -134,7 +138,7 @@ Tiers on every pull request (`python3 fleet_automesh_model.py`):
   2 Thief N=2 churn: 10,664, 27,032; Spite N=3: 22,088 (one cut, churn),
     14,010 (two cuts). Tiers 0 to 2 and the mutants: about 8 s, 130 MB.
   3 Thief N=3 with the sweep inside the insert (atomic): 75,313 (one cut),
-    164,842 (two cuts), about 12 s and 840 MB; too large for do-vm's limit.
+    164,842 (two cuts), about 12 s and 840 MB; too large for dvps's limit.
 `--full` (nightly, in the proof workflow's scheduled job) adds Degraded N=4
 with a cut (525,684) and Spite N=3 with two cuts and churn (56,040).
 Degraded N=4 with churn, and Thief N=3 with the separate sweep step, each
@@ -177,11 +181,13 @@ import access_model as am  # noqa: E402  (the authority for object semantics)
 
 OWNER = 0                  # the device the passkey confirms on
 OWNER_DEV = 1              # the owner device holding the rank-1 key
-NAMES = ("dovm", "mac", "pop", "phone")
+NAMES = ("dvps", "mac", "pop", "phone")
 INTRUDER = "x1"
 PK, K1, FAKE, T2 = "pk1", "okmac", "okT", "okT2"
 SIGNER_ON = {OWNER: PK, OWNER_DEV: K1}
-CREDS = (("genesis", PK, 2, "OWNER"), ("cred_add", K1, 1, PK), ("mesh", am.FOREVER, PK))
+# A key another key adds declares itself in the same step (access_model's
+# KEYDECL): otherwise it would not count.
+CREDS = (("genesis", PK, 2, "OWNER"), ("cred_add", K1, 1, PK), ("cred_add", K1, 1, K1), ("mesh", am.FOREVER, PK))
 RANK2 = frozenset(o[1] for o in CREDS if o[0] in ("genesis", "cred_add") and o[2] == 2)
 assert am.HELD_ON[K1] == "mac" and NAMES[OWNER_DEV] == "mac"
 assert T2 not in am.HELD_ON and FAKE in am.HELD_ON
@@ -380,7 +386,8 @@ def successors(state, n, max_cut, allow_offline, thief):
         x = total - 1
         if thief is True and devs[x][H] is None:
             for label, objs in (("steal", {enrol(INTRUDER, K1)}),
-                                ("steal-via-added-key", {("cred_add", T2, 1, K1), enrol(INTRUDER, T2)})):
+                                ("steal-via-added-key", {("cred_add", T2, 1, K1), ("cred_add", T2, 1, T2),
+                                                         enrol(INTRUDER, T2)})):
                 d2 = copy()
                 insert(d2, OWNER_DEV, frozenset(objs))
                 d2[x][H] = d2[OWNER_DEV][H]
@@ -571,16 +578,16 @@ def run(label, n, max_cut, allow_offline, thief=False, quiet=False, atomic=False
 def fixed_cases():
     """Pin the engine's answers this model leans on, so a change in
     access_model.py that would hollow out the tiers shows up here first."""
-    base = frozenset({enrol("dovm", PK), enrol("mac", PK)})
+    base = frozenset({enrol("dvps", PK), enrol("mac", PK)})
     pop_by_mac = base | {enrol("pop", K1)}
     cases = [
-        ("setup enrols dovm and mac", engine_enrolled(base), {"dovm", "mac"}),
-        ("the mac's rank-1 key enrols", engine_enrolled(pop_by_mac), {"dovm", "mac", "pop"}),
-        ("a key that is no credential enrols nothing", engine_enrolled(base | {enrol("x1", FAKE)}), {"dovm", "mac"}),
+        ("setup enrols dvps and mac", engine_enrolled(base), {"dvps", "mac"}),
+        ("the mac's rank-1 key enrols", engine_enrolled(pop_by_mac), {"dvps", "mac", "pop"}),
+        ("a key that is no credential enrols nothing", engine_enrolled(base | {enrol("x1", FAKE)}), {"dvps", "mac"}),
         ("freezing the mac cuts what its key enrolled",
-         engine_enrolled(pop_by_mac | {("freeze", "mac", PK)}), {"dovm"}),
+         engine_enrolled(pop_by_mac | {("freeze", "mac", PK)}), {"dvps"}),
         ("removal keep re-signs at rank 2",
-         engine_enrolled(pop_by_mac | {("remove", "mac", PK), enrol("pop", PK)}), {"dovm", "pop"}),
+         engine_enrolled(pop_by_mac | {("remove", "mac", PK), enrol("pop", PK)}), {"dvps", "pop"}),
     ]
     for what, got, want in cases:
         if got != frozenset(want):
@@ -623,7 +630,7 @@ TIERS = {
            ("Spite N=3 cuts=1 churn", 3, 1, True, "spite"), ("Spite N=3 cuts=2", 3, 2, False, "spite")]),
     # The thief's own device beside a third honest device (x1 and pop both
     # enrolled through okmac; pop kept, x1 not) fits only with the atomic sweep:
-    # 75,313 and 164,842 states, up to about 840 MB. Not for do-vm.
+    # 75,313 and 164,842 states, up to about 840 MB. Not for dvps.
     "3": ("Tier 3 Thief N=3: the thief's own device and a third honest device, with the\n"
           "  sweep inside the insert (atomic).",
           [("Thief N=3 cuts=1 atomic", 3, 1, False, True, True),

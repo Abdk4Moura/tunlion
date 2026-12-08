@@ -142,11 +142,6 @@ impl RecvLoop<'_> {
                         &format!("fhello-index pid={pid} {line} dev={}", hex::encode(device_pub)),
                     );
                 }
-                StoreDone::PolicyMerged { pid, new_ops } => {
-                    if new_ops > 0 {
-                        log.debug(&format!("fleet policy from {pid}: {new_ops} new op(s)"));
-                    }
-                }
                 StoreDone::LanLearned { pid, name, paired, learned } => {
                     if !paired {
                         log.debug(&format!("lan: hello from {pid} ignored (identity not proven)"));
@@ -189,7 +184,7 @@ impl RecvLoop<'_> {
                     }
                 }
                 StoreDone::CertAdopted => {}
-                StoreDone::IdentityExposed { pid, nonce, cert, petname, record } => {
+                StoreDone::IdentityExposed { pid, nonce, cert, record, fps } => {
                     exposing.remove(&pid);
                     // The proof answered the challenge held for this link
                     // when it was checked. A challenge re-issued since (a
@@ -201,24 +196,26 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "  identity proof for {pid} not applied: the link or the challenge it answered changed while it was recorded"
                         ));
-                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
-                    } else if crate::recv::identity::admitted_as_another_device(&conn, &pid, &cert) {
-                        log.say(&format!(
-                            "l2: identity-expose dropped for {pid}: the certificate names a different device than the sibling admitted on this link"
-                        ));
-                        crate::recv::identity::say_pin_outcome(&record, &petname, log.as_ref());
+                    } else if let Some(why) =
+                        crate::recv::identity::proves_another_device(&conn, &pid, &cert)
+                    {
+                        log.say(&format!("l2: identity-expose dropped for {pid}: {why}"));
                     } else {
                         crate::recv::identity::apply_identity_proof(
                             &mut *conn,
                             &pid,
                             &cert,
                             &record,
-                            &petname,
                             log.as_ref(),
                         );
+                        if let Some(l) = conn.link_mut(&pid) {
+                            l.identity_proven_fps = fps;
+                        }
                         identity_nonces.remove(&pid);
                         if access_cache.is_peer_cut(&cert.device_pub) {
-                            st.pending_proven.lock().unwrap().remove(&pid);
+                            // Nothing is released for a cut device's link, not
+                            // even at the deadline.
+                            crate::recv::dispatch::drop_cut_hold(&st.pending_proven, &st.ready_withheld, &pid);
                             let _ = retire_cut_devices(
                                 &[cert.device_pub],
                                 conn,
@@ -241,9 +238,12 @@ impl RecvLoop<'_> {
                                 l3.as_ref(),
                             )
                             .await;
-                        } else if let Some((held_t, _deadline)) =
+                        } else if let Some((held_t, _deadline)) = {
+                            // Proven: a withheld ChannelReady is released here,
+                            // not again at the deadline.
+                            st.ready_withheld.lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
                             st.pending_proven.lock().unwrap().remove(&pid)
-                        {
+                        } {
                             // Release held ChannelReady: Proven settled before timeout.
                             let _ = tx.send(Ev::sourced_channel_ready(pid, held_t));
                         }
@@ -265,19 +265,6 @@ impl RecvLoop<'_> {
                         let _ = tx.send(ov.into_event(&p));
                     }
                 }
-                StoreDone::FleetGrantsStored { pid, epoch, outcome } => match outcome {
-                    None => {}
-                    Some(Ok((j, ignored, policy))) => {
-                        log.debug(&format!("fleet-grants: epoch {epoch} from {pid}: {j:?}"));
-                        if j == filament_cap::fleet_grants::GrantSetJudgement::Accept && !ignored.is_empty() {
-                            log.debug(&format!(
-                                "fleet-grants: not applied: {} (fleet.owner_grants={policy})",
-                                ignored.join(", "),
-                            ));
-                        }
-                    }
-                    Some(Err(e)) => log.debug(&format!("fleet-grants: rejected: {e}")),
-                },
                 StoreDone::RosterStored { epoch, result } => match result {
                     Ok(true) => {
                         log.debug(&format!("roster: accepted epoch {epoch} from owner"));
@@ -563,13 +550,7 @@ impl RecvLoop<'_> {
                 StoreDone::DevicesScanned { seq, facts } => {
                     // The devices scan's reads, done off the loop
                     // (devices_scan.rs): apply them as the inline scan did,
-                    // and only for the scan that queued them. The ends it saw
-                    // are logged whichever scan it was: the read already
-                    // moved past them.
-                    let now_s = identity::now_secs();
-                    for (name, cap, at) in &facts.ended {
-                        log.say(&crate::consent::ended_log_line(name, cap, *at, now_s));
-                    }
+                    // and only for the scan that queued them.
                     let Some((forced, mut waiters)) = scan_in_flight.take_for(seq) else {
                         log.debug(&format!("tunlion: dropped devices scan {seq}: not the one in flight"));
                         continue;
@@ -1030,11 +1011,33 @@ impl RecvLoop<'_> {
                 StoreDone::AuthKeyHandled {
                     pid,
                     reply,
+                    transport,
                     gossip_messages,
                     newly_cut_devices,
                     authkey_channels: new_ak,
                 } => {
-                    spawn_send_controls(conn, vec![(pid, reply)]);
+                    // Reply on the transport the request arrived on. A
+                    // reconnect or adoption between the request and this job
+                    // must not lose an admission, and a failed send is said.
+                    match authkey_reply_route(transport) {
+                        AuthKeyReplyRoute::Captured(t) => {
+                            let log = log.clone();
+                            tokio::spawn(async move {
+                                send_authkey_reply(t, &pid, reply, log.as_ref()).await;
+                            });
+                        }
+                        AuthKeyReplyRoute::ByPid => {
+                            // No captured transport (an older event shape):
+                            // use the current link, and still chunk, so the
+                            // fallback cannot send an oversized control.
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let log = log.clone();
+                                tokio::spawn(async move {
+                                    send_authkey_reply(t, &pid, reply, log.as_ref()).await;
+                                });
+                            }
+                        }
+                    }
                     if let Some(ak) = new_ak {
                         let mesh_copy = mesh_root_channel.clone();
                         sync_access_channels(
@@ -1161,6 +1164,70 @@ impl RecvLoop<'_> {
     }
 }
 
+/// The route a finished auth-key reply takes. The transport captured with the
+/// request is the session the challenge went out on, so it wins; only a reply
+/// with none falls back to the pid lookup. Pure, so the choice is tested.
+enum AuthKeyReplyRoute {
+    Captured(Arc<dyn filament_transport::net::Transport>),
+    ByPid,
+}
+
+fn authkey_reply_route(
+    transport: Option<Arc<dyn filament_transport::net::Transport>>,
+) -> AuthKeyReplyRoute {
+    match transport {
+        Some(t) => AuthKeyReplyRoute::Captured(t),
+        None => AuthKeyReplyRoute::ByPid,
+    }
+}
+
+/// Deliver an auth-key reply on the transport the request came in on. The
+/// link list is deliberately not consulted again: a reconnect between the
+/// request and the store job must not lose an admission. A reply larger than
+/// one control message (the whole visible store travels in it) is split into
+/// parts that each fit the transport, because an SCTP data channel caps a
+/// message at 64 KiB. A failure is logged with the part and its size, never
+/// dropped in silence.
+async fn send_authkey_reply(
+    t: Arc<dyn filament_transport::net::Transport>,
+    pid: &str,
+    reply: Value,
+    log: &dyn crate::host::LogSink,
+) -> bool {
+    // The transport's own budget, capped by the direct transport's control
+    // limit: a 1 MiB QUIC payload is still capped at 256 KiB before parsing,
+    // so a part sized by max_payload alone would be rejected there.
+    let max = t
+        .max_payload()
+        .min(filament_transport::control_limits::MAX_CONTROL_BYTES);
+    let parts = crate::authkey_access::split_redeem_ack(&reply, max);
+    let total = parts.len();
+    for (i, part) in parts.iter().enumerate() {
+        let len = part.to_string().len();
+        match tokio::time::timeout(Duration::from_secs(5), t.send_control(part)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                // A lost admission is visible at the default verbosity: it is
+                // the difference between a joiner being admitted and being told
+                // that nobody answered.
+                log.say(&format!(
+                    "auth-key reply to {pid} failed (part {}/{total}, {len} bytes): {e}",
+                    i + 1
+                ));
+                return false;
+            }
+            Err(_) => {
+                log.say(&format!(
+                    "auth-key reply to {pid} timed out (part {}/{total}, {len} bytes)",
+                    i + 1
+                ));
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn spawn_send_controls(conn: &Conn, messages: Vec<(String, Value)>) {
     for (pid, msg) in messages {
         if let Some(t) = conn.transport_of(&pid) {
@@ -1250,7 +1317,26 @@ async fn teardown_doomed_links(
                 Instant::now(),
             );
         }
-        conn.drop_link_after_refusal(pid, frame.clone());
+        // Every live stream on the link ends with the refusal first, so a
+        // mount, forward or sync on the other side is told why instead of
+        // finding its link gone.
+        if let (Some(mux), Some(reason)) = (l2_muxes.get(pid), frame["reason"].as_str()) {
+            for sid in mux.live_sids().await {
+                let close = json!({ "type": "l2-close", "sid": sid, "err": reason });
+                let _ = tokio::time::timeout(Duration::from_secs(2), mux.transport().send_control(&close)).await;
+                mux.drop_stream(sid).await;
+                if frame["type"].as_str() == Some("link-revoked") {
+                    log.say("l2: peer revoked, closing the live stream");
+                } else {
+                    log.say(&format!("l2: access ended, closing the live stream ({reason})"));
+                }
+            }
+        }
+        if conn.drop_link_after_refusal(pid, frame.clone())
+            && frame["type"].as_str() == Some("link-revoked")
+        {
+            conn.cut_senders.push((pid.clone(), label.clone()));
+        }
         #[cfg(feature = "pty-server")]
         crate::recv::servers::shell::retire_link(ports, pid, l2_muxes, pty_bindings).await;
         #[cfg(not(feature = "pty-server"))]
@@ -1315,10 +1401,10 @@ async fn retire_cut_devices(
 ) -> usize {
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
     for (pid, l) in &conn.links {
-        let dk = l.identity_device_pub;
-        #[cfg(feature = "mesh")]
-        let dk = dk.or_else(|| l3_verified.get(pid).copied());
-        if dk.is_some_and(|k| cut_keys.contains(&k)) {
+        // Every key the link names, proved or merely claimed: a teardown
+        // errs toward closing (`access_gate::link_named_keys`).
+        let named: Vec<[u8; 32]> = crate::access_gate::link_named_keys(l).collect();
+        if named.iter().any(|k| cut_keys.contains(k)) {
             let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
             let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
             refusal.annotate(&mut f);
@@ -1329,7 +1415,7 @@ async fn retire_cut_devices(
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;
     teardown_doomed_links(
         &doomed,
-        "frozen or removed in access store",
+        "frozen or removed in access store (device revoked)",
         conn,
         mesh_backoff,
         ports,
@@ -1372,13 +1458,14 @@ async fn evict_lapsed_devices(
 ) -> usize {
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
     for (pid, l) in &conn.links {
-        let dk = l.identity_device_pub;
-        #[cfg(feature = "mesh")]
-        let dk = dk.or_else(|| l3_verified.get(pid).copied());
-        if let Some((_, reason)) = dk.and_then(|k| lapsed.iter().find(|(lk, _)| *lk == k)) {
+        // Every key the link names, proved or merely claimed: a teardown
+        // errs toward closing (`access_gate::link_named_keys`).
+        let named: Vec<[u8; 32]> = crate::access_gate::link_named_keys(l).collect();
+        if let Some((_, reason)) = named.iter().find_map(|k| lapsed.iter().find(|(lk, _)| lk == k)) {
             let f = json!({
                 "type": crate::authkey_access::AUTHKEY_DENY_TYPE,
                 "reason": reason,
+                "code": crate::refusal::Code::MembershipEnded.as_wire(),
             });
             doomed.push((pid.clone(), l.shown().to_string(), f));
         }
@@ -1408,4 +1495,136 @@ async fn evict_lapsed_devices(
         l3,
     )
     .await
+}
+
+#[cfg(test)]
+mod authkey_reply_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct Rec {
+        max: usize,
+        types: Mutex<Vec<String>>,
+        sizes: Mutex<Vec<usize>>,
+    }
+
+    impl Default for Rec {
+        fn default() -> Self {
+            Self { max: 60 * 1024, types: Mutex::new(Vec::new()), sizes: Mutex::new(Vec::new()) }
+        }
+    }
+
+    impl Rec {
+        fn with_max(max: usize) -> Self {
+            Self { max, ..Self::default() }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl filament_transport::net::Transport for Rec {
+        async fn send_control(&self, msg: &Value) -> anyhow::Result<()> {
+            self.types.lock().unwrap().push(msg["type"].as_str().unwrap_or("?").to_string());
+            self.sizes.lock().unwrap().push(msg.to_string().len());
+            Ok(())
+        }
+        async fn send_frame(&self, _sid: u32, _offset: u64, _payload: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn flush(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn max_payload(&self) -> usize {
+            self.max
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The route choice: a captured transport is used, and no captured
+    /// transport is the only case that falls back to the pid lookup. Revert
+    /// arm: return `ByPid` unconditionally (or ignore `transport`), and the
+    /// first assertion fails.
+    #[test]
+    fn a_captured_transport_is_the_reply_route() {
+        let rec = Arc::new(Rec::default());
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        assert!(matches!(
+            authkey_reply_route(Some(t)),
+            AuthKeyReplyRoute::Captured(_)
+        ));
+        assert!(matches!(authkey_reply_route(None), AuthKeyReplyRoute::ByPid));
+    }
+
+    /// The field defect: the reply was resolved by pid when the store job
+    /// finished, so a reconnect or adoption in between silently dropped an
+    /// admission. The reply now rides the transport the request arrived on.
+    #[tokio::test]
+    async fn the_reply_rides_the_transport_the_request_came_on() {
+        let rec = Arc::new(Rec::default());
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        let sent = send_authkey_reply(
+            t,
+            "pid-gone",
+            serde_json::json!({"type": "authkey-redeem-ack"}),
+            &crate::host::NoLog,
+        )
+        .await;
+        assert!(sent);
+        assert_eq!(rec.types.lock().unwrap().as_slice(), ["authkey-redeem-ack"]);
+    }
+
+    /// A store snapshot larger than one data-channel message used to fail with
+    /// "outbound packet larger than maximum message size" and no admission.
+    /// The reply is now split into parts that each fit the transport.
+    #[tokio::test]
+    async fn a_reply_larger_than_one_message_is_sent_in_parts_that_fit() {
+        let rec = Arc::new(Rec::default());
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        let objects: Vec<String> = (0..2000).map(|i| format!("{i:0>200}")).collect();
+        let ack = serde_json::json!({
+            "type": "authkey-redeem-ack",
+            "root": "00",
+            "groups": [],
+            "ephemeral": false,
+            "objects": objects,
+        });
+        assert!(serde_json::to_vec(&ack).unwrap().len() > 60 * 1024);
+        assert!(send_authkey_reply(t, "pid", ack, &crate::host::NoLog).await);
+        let types = rec.types.lock().unwrap().clone();
+        let sizes = rec.sizes.lock().unwrap().clone();
+        assert!(types.len() > 1, "the large ack was not split");
+        assert!(types.iter().all(|t| t == crate::authkey_access::AUTHKEY_PART_TYPE));
+        assert!(
+            sizes.iter().all(|n| *n <= 60 * 1024),
+            "a part exceeded the channel: {sizes:?}"
+        );
+    }
+
+    /// A direct QUIC transport reports a 1 MiB payload, but its control reader
+    /// rejects a message above 256 KiB before parsing. The sender must size
+    /// parts by the smaller of the two, or a large ack is rejected on the path
+    /// the join prefers.
+    #[tokio::test]
+    async fn a_direct_transport_is_capped_at_the_control_limit() {
+        let rec = Arc::new(Rec::with_max(1024 * 1024));
+        let t: Arc<dyn filament_transport::net::Transport> = rec.clone();
+        // Over the 256 KiB direct control limit, under the 512 KiB join cap.
+        let objects: Vec<String> = (0..1500).map(|i| format!("{i:0>200}")).collect();
+        let ack = serde_json::json!({
+            "type": "authkey-redeem-ack",
+            "root": "00",
+            "groups": [],
+            "ephemeral": false,
+            "objects": objects,
+        });
+        assert!(serde_json::to_vec(&ack).unwrap().len() > 256 * 1024);
+        assert!(send_authkey_reply(t, "pid", ack, &crate::host::NoLog).await);
+        let sizes = rec.sizes.lock().unwrap().clone();
+        assert!(sizes.len() > 1, "a 256 KiB-plus ack was not split");
+        assert!(
+            sizes.iter().all(|n| *n <= 256 * 1024),
+            "a part exceeded the direct control limit: {sizes:?}"
+        );
+    }
 }

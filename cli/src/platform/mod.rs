@@ -8,11 +8,14 @@ mod control;
 mod hosts_grant;
 pub(crate) use hosts_grant::remove_old_hosts_grant;
 mod install_source;
+pub(crate) mod names_facts;
 mod locks;
 mod process;
 mod service;
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// The Touch ID helper process; its own arms live here, never in the caller.
+pub(crate) mod touchid;
 #[cfg(test)]
 mod tests;
 pub use control::{
@@ -799,53 +802,6 @@ pub const DETACHED_CHILD_ENV: &str = "TUNLION_DETACHED_CHILD";
 /// resolves where there is no such request to wait for (Windows has no
 /// SIGTERM; a console close arrives as Ctrl-C/Ctrl-Break there). Installing
 /// the handler replaces SIGTERM's default action, so the caller must exit.
-/// Open `url` in the user's browser. False when there is no way to (no
-/// desktop session) or the opener failed; the caller then prints the link.
-pub fn open_in_browser(url: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let r = crate::platform::command("open").arg(url).status();
-    #[cfg(target_os = "windows")]
-    let r = crate::platform::command("rundll32").args(["url.dll,FileProtocolHandler", url]).status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let r = {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            return false;
-        }
-        crate::platform::command("xdg-open")
-            .arg(url)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-    };
-    matches!(r, Ok(s) if s.success())
-}
-
-/// The uid that owns the client end of a loopback TCP connection to us, when
-/// the platform can say (Linux, from /proc/net/tcp). None when it cannot.
-pub fn loopback_peer_uid(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Option<u32> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let hexaddr = |a: std::net::SocketAddr| match a.ip() {
-            std::net::IpAddr::V4(v) => Some(format!("{:08X}:{:04X}", u32::from_le_bytes(v.octets()), a.port())),
-            _ => None,
-        };
-        let (want_local, want_rem) = (hexaddr(peer)?, hexaddr(local)?);
-        let raw = std::fs::read_to_string("/proc/net/tcp").ok()?;
-        for line in raw.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() > 7 && f[1] == want_local && f[2] == want_rem {
-                return f[7].parse().ok();
-            }
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = (peer, local);
-        None
-    }
-}
-
 pub async fn terminate_requested() {
     #[cfg(unix)]
     {
@@ -1259,6 +1215,19 @@ pub fn win_pty_smoke(mode: &str) -> anyhow::Result<()> {
     #[cfg(not(windows))]
     {
         anyhow::bail!("__win-pty-smoke {mode}: the Windows PTY relay exists only on Windows")
+    }
+}
+
+/// This process is root: uid 0 for both the real and the effective user.
+/// Never true off Unix, where a temporary shell is not served.
+pub(crate) fn process_is_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe { libc::getuid() == 0 && libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -1926,11 +1895,57 @@ pub fn network_helper_note() -> Option<String> {
     None
 }
 
-/// After `tunlion update` replaced the binary: the macOS network helper
-/// still runs the previous build. Say how to refresh it.
+/// After `tunlion update` replaced the binary: say how to refresh the macOS
+/// network helper, only when it speaks another protocol than this build.
 pub fn network_helper_after_update() {
     #[cfg(target_os = "macos")]
-    if filament_peerloop::l3::tun::utun_helper::installed() {
-        crate::ui::say("the network helper still runs the previous build; refresh it: tunlion up --install");
+    if let Some(note) = utun_helper::stale_note() {
+        crate::ui::say(&note);
     }
+}
+
+/// Is stdin a pipe? Only then does its end mean that the program reading
+/// our output went away (a script's /dev/null or a terminal never does).
+/// `add --via code --json` withdraws its code when that pipe closes.
+pub(crate) fn stdin_is_pipe() -> bool {
+    #[cfg(unix)]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat on fd 0 into a zeroed stat buffer.
+        unsafe { libc::fstat(0, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO }
+    }
+    #[cfg(windows)]
+    {
+        // The desktop app's job object ends the command with the window on
+        // Windows; the pipe is not watched here.
+        false
+    }
+}
+
+/// After `tunlion update` replaced the binary: install the Touch ID helper the
+/// same macOS tarball carried, beside the new CLI. Nothing elsewhere.
+pub fn install_updated_helper(exe: &std::path::Path, helper: Option<Vec<u8>>) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(helper) = helper else { return };
+        let dest = exe.with_file_name("tunlion-touchid");
+        let staging = dest.with_extension("update-staging");
+        let installed = std::fs::write(&staging, &helper)
+            .and_then(|_| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
+            .and_then(|_| std::fs::rename(&staging, &dest));
+        match installed {
+            Ok(()) => crate::ui::say(&format!("installed the Touch ID helper -> {}", dest.display())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&staging);
+                // The CLI is updated and works; Touch ID falls back to another
+                // owner credential, so this is a note, not a failed update.
+                crate::ui::say(&format!(
+                    "note: the CLI updated, but the Touch ID helper could not be installed ({e}); Touch ID will use another owner credential"
+                ));
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (exe, helper);
 }

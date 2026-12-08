@@ -1064,21 +1064,21 @@ mod tests {
         let t0 = Instant::now();
         let s = |k: u64| t0 + Duration::from_secs(k);
         let mut n = LinkNotes::default();
-        assert!(n.lost("dovm", s(0)).unwrap().contains("dropped"));
-        assert!(n.recovered("dovm", s(2)).unwrap().contains("is back"));
+        assert!(n.lost("dvps", s(0)).unwrap().contains("dropped"));
+        assert!(n.recovered("dvps", s(2)).unwrap().contains("is back"));
         for k in 0..6 {
-            assert_eq!(n.lost("dovm", s(10 + k * 5)), None);
-            assert_eq!(n.recovered("dovm", s(12 + k * 5)), None);
+            assert_eq!(n.lost("dvps", s(10 + k * 5)), None);
+            assert_eq!(n.recovered("dvps", s(12 + k * 5)), None);
         }
-        let line = n.recovered("dovm", s(70)).unwrap();
+        let line = n.recovered("dvps", s(70)).unwrap();
         assert!(line.contains("dropped 6 more times"), "{line}");
-        assert_eq!(n.recovered("dovm", s(71)), None, "said once");
+        assert_eq!(n.recovered("dvps", s(71)), None, "said once");
     }
 
     #[test]
     fn a_quiet_link_says_nothing() {
         let mut n = LinkNotes::default();
-        assert_eq!(n.recovered("dovm", Instant::now()), None);
+        assert_eq!(n.recovered("dvps", Instant::now()), None);
     }
 
     #[test]
@@ -1105,7 +1105,7 @@ mod tests {
         assert_eq!(status_of(&LinkState::Up, &refused).1, "refused");
         // A lost link is amber whatever the port said, and the hint waits.
         assert_eq!(status_of(&LinkState::Trying { attempt: 0, next_in: None }, &refused).0, Tone::Warn);
-        assert_eq!(hint_of("dovm", 1, &LinkState::Trying { attempt: 0, next_in: None }, &refused), None);
+        assert_eq!(hint_of("dvps", 1, &LinkState::Trying { attempt: 0, next_in: None }, &refused), None);
         // Only an answer is green.
         assert_eq!(status_of(&LinkState::Up, &PortState::Answering).1, "reachable");
         assert_eq!(status_of(&LinkState::Up, &PortState::Unknown).1, "reachable");
@@ -1121,7 +1121,7 @@ mod tests {
     #[test]
     fn the_panel_is_label_value_rows_within_the_width() {
         let now = Instant::now();
-        let mut p = Panel::new(13389, "dovm", 13389);
+        let mut p = Panel::new(13389, "dvps", 13389);
         p.keys = true;
         p.link = LinkState::Up;
         p.port = PortState::Answering;
@@ -1140,7 +1140,7 @@ mod tests {
             }
             let all = rows.join("\n");
             assert!(all.contains("reachable") && all.contains("(direct)"), "{all}");
-            assert!(all.contains("localhost:13389") && all.contains("dovm:13389"), "{all}");
+            assert!(all.contains("localhost:13389") && all.contains("dvps:13389"), "{all}");
             assert!(all.contains("12m 04s") && all.contains("2 open") && all.contains("17 total"), "{all}");
             assert!(all.contains("q quit") && all.contains("c copy"), "{all}");
             assert!(!all.contains("Hint"), "no hint while reachable: {all}");
@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn a_refused_panel_names_the_state_and_the_fix_in_words() {
         let now = Instant::now();
-        let mut p = Panel::new(13389, "dovm", 13389);
+        let mut p = Panel::new(13389, "dvps", 13389);
         p.link = LinkState::Up;
         p.port = PortState::Refused(NL.into());
         p.total = 6;
@@ -1159,14 +1159,14 @@ mod tests {
         let look = Look { unicode: false, paint: &plain };
         let all = p.render(now, 80, &look).join("\n");
         assert!(all.contains("Status       refused  nothing listening"), "{all}");
-        assert!(all.contains("Hint") && all.contains("nothing listens on dovm:13389; start it there"), "{all}");
+        assert!(all.contains("Hint") && all.contains("nothing listens on dvps:13389; start it there"), "{all}");
         assert!(all.contains("Link up      -"), "no start time known: {all}");
         assert!(all.contains("0 open - 6 total - 6 refused"), "{all}");
     }
 
     #[test]
     fn trying_shows_the_attempt_and_the_wait() {
-        let mut p = Panel::new(8080, "dovm", 80);
+        let mut p = Panel::new(8080, "dvps", 80);
         p.link = LinkState::Trying { attempt: 3, next_in: Some(4) };
         let look = Look { unicode: true, paint: &plain };
         let all = p.render(Instant::now(), 80, &look).join("\n");
@@ -1226,15 +1226,15 @@ mod tests {
 
     #[test]
     fn the_ready_sentence_names_each_address_once() {
-        let s = ready_sentence(13389, "dovm", 13389, "this Mac");
-        assert_eq!(s, "Open localhost:13389 on this Mac to reach dovm's port 13389.");
+        let s = ready_sentence(13389, "dvps", 13389, "this Mac");
+        assert_eq!(s, "Open localhost:13389 on this Mac to reach dvps's port 13389.");
     }
 
     #[test]
     fn a_forward_without_a_link_does_not_claim_ready() {
-        let l = listening_no_link_line(13389, "dovm", 13389);
+        let l = listening_no_link_line(13389, "dvps", 13389);
         assert!(!l.contains("ready"), "{l}");
-        assert!(l.contains("listening on localhost:13389") && l.contains("no link to dovm yet"), "{l}");
+        assert!(l.contains("listening on localhost:13389") && l.contains("no link to dvps yet"), "{l}");
     }
 
     #[test]
@@ -1352,7 +1352,7 @@ mod tests {
 
     #[test]
     fn refusal_meaning_says_what_to_do() {
-        let m = refusal_meaning("dovm", 13389, NL);
-        assert_eq!(m, "nothing is listening on dovm port 13389. Start the service there, or check the port.");
+        let m = refusal_meaning("dvps", 13389, NL);
+        assert_eq!(m, "nothing is listening on dvps port 13389. Start the service there, or check the port.");
     }
 }

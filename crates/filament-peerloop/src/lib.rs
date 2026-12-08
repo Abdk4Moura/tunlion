@@ -61,6 +61,7 @@ mod adoption;
 pub mod access;
 #[cfg(feature = "dispatch")]
 pub mod access_session;
+pub mod access_gate;
 pub mod access_store;
 pub mod authkey_access;
 pub mod conn;
@@ -86,6 +87,7 @@ pub mod dns;
 pub mod l3;
 pub mod lan_glue;
 pub mod limits;
+pub mod wg_exchange;
 pub mod link_manager;
 pub mod liveness;
 pub mod local;
@@ -95,7 +97,7 @@ pub mod mount;
 pub mod mount_proto;
 #[cfg(feature = "mesh")]
 pub mod mesh;
-mod petname;
+pub mod petname;
 pub mod present;
 pub mod process;
 pub mod recv;
@@ -112,7 +114,6 @@ pub mod shell_gate;
 #[cfg(feature = "sim")]
 pub mod sim;
 pub mod sim_rt;
-pub mod ssh_ca;
 pub mod sync;
 #[cfg_attr(not(feature = "test-hooks"), allow(dead_code))]
 pub(crate) mod test_hooks;

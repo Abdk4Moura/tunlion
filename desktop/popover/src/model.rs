@@ -1,13 +1,14 @@
 //! The popover's rules as data, pure, so they are tested here. They are the
-//! webview popover's (frontend/src/tray/Tray.jsx) and the tray menu's:
+//! tray menu's too:
 //! - Accept grants the length picked. The pick starts at the shared rule's
 //!   length (`length::accept_window`, the same function the menu and the
 //!   notifications call): what the device asked for when that is a plain
-//!   length of at most 30 days, else 1 hour. "No end" is never granted
-//!   here: Details confirms it in the dashboard.
+//!   length of at most 30 days, else 1 hour. "No end" is offered last
+//!   and is two steps in place: only the second press ("Yes, no end")
+//!   grants it (common::answer::plan).
 //! - When the rule has no one-click length (an ask past 30 days), the pick
 //!   starts at 1 hour and the asked length is offered as its own choice,
-//!   marked "(asked)", as the dashboard does.
+//!   marked "(asked)".
 //! - The lengths: that default or asked length first when it is not one of
 //!   the usual four, then 1 hour, Today, 7 days, 30 days.
 //! - A press is handed to the tray (common::answer), which reads the asks
@@ -66,6 +67,22 @@ pub fn merge(rows: &mut Vec<RowState>, fresh: &[Ask]) -> bool {
     changed
 }
 
+/// The rows that have been done for at least `grace` seconds, highest
+/// index first, for a list that stays open for hours (the app window): an
+/// answered ask stays in place, marked, for a moment, then leaves. `since`
+/// holds when each row was first seen done; it forgets rows that are gone.
+/// No I/O.
+pub fn expired(rows: &[RowState], since: &mut std::collections::HashMap<u64, u64>, now: u64, grace: u64) -> Vec<usize> {
+    since.retain(|id, _| rows.iter().any(|r| r.ask.id == *id && r.done.is_some()));
+    let mut out = vec![];
+    for (i, r) in rows.iter().enumerate().rev() {
+        if r.done.is_some() && now.saturating_sub(*since.entry(r.ask.id).or_insert(now)) >= grace {
+            out.push(i);
+        }
+    }
+    out
+}
+
 /// What a row says once its answer came back.
 pub fn done_label(outcome: tunlion_desktop_common::answer::Outcome) -> Option<&'static str> {
     use tunlion_desktop_common::answer::Outcome::*;
@@ -102,7 +119,7 @@ pub fn sub_line(a: &Ask) -> String {
 
 /// What a screen reader says for a row.
 pub fn spoken(a: &Ask, me: &str, focused: bool) -> String {
-    let mut s = format!("{} asks for {} on {me}", a.peer, cap_word(&a.capability));
+    let mut s = format!("{} asks to {} on {}", a.peer, crate::window_model::ask_verb(&a.capability), crate::lower_first(me));
     // Commas, not the visible "·", which some screen readers say as "dot".
     let sub = sub_line(a).replace(" · ", ", ");
     if !sub.is_empty() {
@@ -150,6 +167,25 @@ mod tests {
     }
 
     #[test]
+    fn answered_rows_leave_after_the_grace_and_waiting_rows_never_do() {
+        let mut rows = vec![];
+        merge(&mut rows, &report(vec![ask(1, None), ask(2, None), ask(3, None)]).asks);
+        let mut since = std::collections::HashMap::new();
+        assert!(expired(&rows, &mut since, 100, 60).is_empty(), "none done");
+        rows[0].done = Some("Accepted".into());
+        // Ask 2 is answered elsewhere: gone from the read.
+        merge(&mut rows, &report(vec![ask(1, None), ask(3, None)]).asks);
+        assert_eq!(rows[1].done.as_deref(), Some(DONE_ELSEWHERE));
+        assert!(expired(&rows, &mut since, 100, 60).is_empty(), "first seen done: stays");
+        assert!(expired(&rows, &mut since, 159, 60).is_empty(), "within the grace");
+        assert_eq!(expired(&rows, &mut since, 160, 60), [1, 0], "highest index first");
+        assert_eq!(expired(&rows, &mut since, 10_000, 60), [1, 0], "a waiting row never leaves");
+        rows.truncate(0);
+        assert!(expired(&rows, &mut since, 10_000, 60).is_empty());
+        assert!(since.is_empty(), "forgets rows that are gone");
+    }
+
+    #[test]
     fn the_select_starts_at_the_shared_rule_and_offers_the_usual_four() {
         assert_eq!(values(None), ["1h", "today", "7d", "30d"]);
         assert_eq!(default_pick(None), 0);
@@ -189,7 +225,7 @@ mod tests {
         assert_eq!(cap_word("route:10.0.0.0/8"), "route 10.0.0.0/8");
         assert_eq!(sub_line(&ask(1, Some("never"))), "asked 2m ago · wants no end");
         assert_eq!(sub_line(&ask(1, Some("31535999s"))), "asked 2m ago · wants a length it named");
-        assert_eq!(spoken(&ask(1, Some("3d")), "bench", true), "jane asks for shell on bench, asked 2m ago, wants 3 days, from the notification");
+        assert_eq!(spoken(&ask(1, Some("3d")), "bench", true), "jane asks to open a shell on bench, asked 2m ago, wants 3 days, from the notification");
         assert_eq!(online_line(&report(vec![])), "1 of 2 online");
     }
 

@@ -1,0 +1,1319 @@
+//! Every daemon access decision: shell, exec, folders (mount, and a sync that
+//! may delete), files (file offers, a sync that only writes) and forwards. One question to the engine (`tunlion_access::Engine`) over the
+//! verified objects this device holds (docs/design-access.md sections 3, 17
+//! and 18). Nothing else allows: no capability file, no grant set, no pair
+//! secret, no launch flag and no user id.
+//!
+//! The peer is named only by the device key its link authenticated. A link
+//! that carries a user id but no authenticated device key is asked about as
+//! nobody, and nobody is granted anything.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use tunlion_access::{Ask, Engine, Interfaces, Ports, Prefix, Reason, Service, Verb};
+use tunlion_objects::{DeviceKey, Store};
+
+use crate::access_store::{self, LocalState, PersistentAccessStore, SharedAccessStore};
+use crate::conn::{Conn, Link};
+use crate::host::HostServices;
+
+/// The engine's answer for one ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    pub allowed: bool,
+    pub reason: Reason,
+    /// When an allow by grant or by exception ends (UTC seconds); `None` for
+    /// a refusal, an allow with no end, and an allow that rests on neither.
+    pub until: Option<u64>,
+    /// For a refusal for want of a grant: when the grant that allowed it
+    /// ended (UTC seconds), so the refusal says it ended rather than that
+    /// there never was any. `None` otherwise.
+    pub ended: Option<u64>,
+}
+
+impl Verdict {
+    pub fn refused(reason: Reason) -> Self {
+        Verdict { allowed: false, reason, until: None, ended: None }
+    }
+
+    /// The refusal as one plain sentence for the initiator. Pure.
+    pub fn text(&self, what: &str) -> String {
+        let why = match self.reason {
+            Reason::Grant | Reason::Lan | Reason::Exception => return format!("{what} allowed"),
+            Reason::Freeze => "this device or yours is frozen or removed",
+            Reason::Cascade => "the grant or introduction it rested on has ended",
+            Reason::NoChain => "this device does not know yours",
+            Reason::FailClosed => "this device has not heard from its mesh recently",
+            Reason::Outsider => "outside devices route nothing",
+            Reason::NoGrant => "no grant allows it",
+            Reason::Expose => "that port is not shared",
+            Reason::Never => "switched off on this device",
+            Reason::OwnerShell => "this is an owner device, and it opens a shell only to a device granted one on it",
+        };
+        format!("{what} refused: {why}")
+    }
+}
+
+/// What a daemon path asks, in the engine's words.
+pub fn use_ask(verb: Verb) -> Ask {
+    Ask::Use(verb)
+}
+
+/// A forward to `port` on this device. Pure.
+pub fn connect_ask(port: u16) -> Ask {
+    Ask::Connect(Service::Port(port))
+}
+
+/// This host's own addresses: nothing is ever routed to them (design rule 6),
+/// so a Route ask needs them as an input.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnAddrs {
+    /// Every address on an interface of this host.
+    pub addrs: Vec<IpAddr>,
+    /// The IPv4 subnets they sit on (their broadcasts are never routed).
+    pub subnets: Vec<Prefix>,
+    /// False when this host's addresses could not be enumerated: a Route ask
+    /// is then refused, since it could name one of them.
+    pub known: bool,
+    /// The ports this host's overlay address relays to a local target
+    /// ([`relayed_ports`]).
+    pub relayed: Vec<u16>,
+}
+
+/// The ports this daemon's overlay address relays to a local target (the
+/// `expose` listeners), and a counter that moves whenever they change.
+static RELAYED: std::sync::RwLock<Vec<u16>> = std::sync::RwLock::new(Vec::new());
+static RELAYED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Record the ports the overlay address relays to a local target. A relay
+/// hands its connection to localhost, so a connection to such a port is
+/// asked as a localhost port (rule 6), never by the LAN rule. The caller sets
+/// a port BEFORE its listener binds and clears it only AFTER the listener is
+/// gone, so no connection is ever asked the LAN question for it.
+pub fn set_relayed_ports(mut ports: Vec<u16>) {
+    ports.sort_unstable();
+    ports.dedup();
+    let mut cur = RELAYED.write().unwrap_or_else(|p| p.into_inner());
+    if *cur != ports {
+        *cur = ports;
+        RELAYED_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The ports [`set_relayed_ports`] last recorded.
+pub fn relayed_ports() -> Vec<u16> {
+    RELAYED.read().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Moves whenever [`set_relayed_ports`] changes the set.
+pub fn relayed_generation() -> u64 {
+    RELAYED_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+impl OwnAddrs {
+    /// The live enumeration. Unknown where the platform cannot enumerate.
+    pub fn live() -> OwnAddrs {
+        let ifaces = filament_transport::lan::interfaces();
+        let mut own = OwnAddrs { known: cfg!(unix), relayed: relayed_ports(), ..OwnAddrs::default() };
+        for a in ifaces.iter().flat_map(|i| i.addrs.iter()) {
+            own.addrs.push(a.ip);
+            if a.ip.is_ipv4() {
+                if let Some(n) = Prefix::new(a.ip, a.prefix) {
+                    own.subnets.push(n);
+                }
+            }
+        }
+        own
+    }
+
+    /// Is `ip` (already canonical) one of this host's addresses?
+    pub fn owns(&self, ip: IpAddr) -> bool {
+        self.addrs.iter().any(|a| a.to_canonical() == ip)
+    }
+
+    /// Does a dial to `ip:port` (canonical, one of ours) reach localhost? It
+    /// does for a port our overlay address relays there (`expose`).
+    pub fn relays(&self, ip: IpAddr, port: u16) -> bool {
+        self.relayed.contains(&port) && overlay_prefixes().iter().any(|p| p.contains(ip))
+    }
+}
+
+/// tunlion's overlay ranges, which are never routed.
+fn overlay_prefixes() -> Vec<Prefix> {
+    filament_transport::direct::OVERLAY_PREFIXES.iter().filter_map(|c| c.parse().ok()).collect()
+}
+
+/// The time the engine decides at, or `None` when neither a trusted clock nor
+/// a trusted floor from the store is available. With no time, nothing
+/// time-bound can be judged (every end would look in the future), so every
+/// adapter refuses: [`decide_in`] and the L3 gate's view use this one rule.
+pub fn engine_now(clock_now: u64, store: &Store, self_key: Option<&DeviceKey>, local: &LocalState) -> Option<u64> {
+    let now = access_store::effective_now(clock_now, store, self_key, local);
+    (now != 0).then_some(now)
+}
+
+/// Decide from a verified store snapshot, knowing no address of this host:
+/// a Route ask is refused. Pure: no I/O, no clock read.
+pub fn decide_in(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    peer: &DeviceKey,
+    ask: &Ask,
+    clock_now: u64,
+) -> Verdict {
+    decide_in_at(store, local, self_key, peer, ask, clock_now, &OwnAddrs::default())
+}
+
+/// Decide from a verified store snapshot. Pure: no I/O, no clock read.
+///
+/// This device's own ports are reported as `Any`: whether something listens
+/// is the host network stack's answer when the stream opens. `own` is this
+/// host's addresses, which a Route ask never reaches.
+pub fn decide_in_at(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    peer: &DeviceKey,
+    ask: &Ask,
+    clock_now: u64,
+    own: &OwnAddrs,
+) -> Verdict {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
+        return Verdict::refused(Reason::FailClosed);
+    };
+    if matches!(ask, Ask::Route(_)) && !own.known {
+        return Verdict::refused(Reason::NoGrant);
+    }
+    let me = access_store::device_id(self_key);
+    let listening = BTreeMap::from([(me.clone(), Ports::Any)]);
+    let interfaces =
+        BTreeMap::from([(me.clone(), Interfaces { addrs: own.addrs.clone(), subnets: own.subnets.clone() })]);
+    let b = access_store::bridge_store(
+        store,
+        Some(self_key),
+        local,
+        listening,
+        interfaces,
+        overlay_prefixes(),
+        now,
+    );
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let them = access_store::device_id(peer);
+    let (allowed, reason) = engine.decide(&me, &them, ask);
+    // Only an allow can end, and only a refusal for want of a grant can have
+    // ended: neither query runs for the other answer.
+    let until = allowed
+        .then(|| engine.grant_until(&me, &them, ask))
+        .flatten()
+        .filter(|t| *t != tunlion_access::FOREVER)
+        .map(|t| t.max(0) as u64);
+    let ended = (!allowed && reason == Reason::NoGrant)
+        .then(|| engine.ended_at(&me, &them, ask))
+        .flatten()
+        .map(|t| t.max(0) as u64);
+    Verdict { allowed, reason, until, ended }
+}
+
+/// The device key this link authenticated, or `None`.
+///
+/// Authenticated means the identity resolved, and either the key was proven
+/// by possession on this link, or it was inferred from the local record for
+/// the name the link's pair proof verified (`verified_name`) on a trusted
+/// link. Without such an identity, the key a verified overlay announce proved
+/// on this link (`Link::announced_device_pub`, signed over this link's channel
+/// binding) is the key: that is how a device met on an access channel, never
+/// paired here (a key-joined runner), is known. A user id is never a device
+/// key and never stands in for one: it is not even an input here.
+pub fn peer_device_key(link: &Link) -> Option<DeviceKey> {
+    use filament_cap::capability::BindingStrength;
+    // An identity proof counts only on the link it was made on: one whose
+    // binding is no longer this link's is at most an inference (from the pair
+    // record, on a trusted link). An admission that is not an identity proof
+    // (a verified fleet hello, an enrolment) records no binding; an adoption
+    // onto another transport starts it over.
+    let proven = link.identity_binding == BindingStrength::Proven;
+    let holds = proven && (link.identity_proven_fps.is_none() || crate::conn::proof_holds(link));
+    let identity = authenticated_key(
+        link.identity_state == filament_cap::capability::IdentityState::Resolved,
+        bound(
+            holds,
+            link.identity_binding == BindingStrength::Inferred || (proven && !holds),
+            link.verified_name.is_some(),
+            link.trusted,
+        ),
+        link.identity_device_pub,
+    );
+    let announced = announced_for_name(link.verified_name.as_deref(), link.announced_device_pub);
+    identity_or_announced(identity, link.identity_device_pub, announced)
+}
+
+/// The announced key a decision may fall back on: only on a link that proved
+/// no record name, or whose proved name is that key's own key name. A link
+/// that proved a record's name is decided by the key the record holds and
+/// nothing else, so an announce never stands in for it. Pure.
+pub fn announced_for_name(verified_name: Option<&str>, announced: Option<DeviceKey>) -> Option<DeviceKey> {
+    announced.filter(|a| verified_name.is_none_or(|n| crate::petname::key_name_matches(n, a)))
+}
+
+/// Every device key a link names: its identity key, resolved or not, and the
+/// key its overlay announce proved. For teardown sweeps only (a cut or a
+/// lapsed membership closes a link that names the key in any way); a
+/// decision uses [`peer_device_key`].
+pub fn link_named_keys(link: &Link) -> impl Iterator<Item = DeviceKey> {
+    link.identity_device_pub.into_iter().chain(link.announced_device_pub.filter(|a| link.identity_device_pub != Some(*a)))
+}
+
+/// The rule behind the announce fallback in [`peer_device_key`]: the
+/// authenticated identity when there is one; else the announced key, but only
+/// when the link carries no other device key at all (an unresolved identity
+/// that names a different key is a conflict, and a conflict is no key). Pure.
+pub fn identity_or_announced(
+    identity: Option<DeviceKey>,
+    claimed: Option<DeviceKey>,
+    announced: Option<DeviceKey>,
+) -> Option<DeviceKey> {
+    match (identity, claimed, announced) {
+        (Some(k), _, _) => Some(k),
+        (None, None, a) => a,
+        (None, Some(c), Some(a)) if c == a => Some(a),
+        _ => None,
+    }
+}
+
+/// The binding rule behind [`peer_device_key`]: proven by possession, or
+/// inferred from a pair-proof-verified name on a trusted link. Pure.
+pub fn bound(proven: bool, inferred: bool, verified_name: bool, trusted: bool) -> bool {
+    proven || (inferred && verified_name && trusted)
+}
+
+/// The pure rule behind [`peer_device_key`].
+pub fn authenticated_key(resolved: bool, bound: bool, device: Option<DeviceKey>) -> Option<DeviceKey> {
+    if resolved && bound { device } else { None }
+}
+
+/// May this device route all of `cidr` through `via`, the device that
+/// advertised it? A route grant on `via` from this device must contain it.
+/// Pure over a store snapshot.
+pub fn route_via_in(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    via: &DeviceKey,
+    cidr: &str,
+    clock_now: u64,
+) -> bool {
+    let Ok(norm) = filament_cap::capability::normalize_cidr(cidr) else { return false };
+    let Ok(prefix) = norm.parse::<tunlion_access::Prefix>() else { return false };
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else { return false };
+    let b = access_store::bridge_store(store, Some(self_key), local, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    engine.route_prefix_allowed(&access_store::device_id(via), &access_store::device_id(self_key), prefix)
+}
+
+/// [`route_via_in`] against the store this device holds. No store or no
+/// authenticated key for `via`: not allowed.
+pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option<DeviceKey>, cidr: &str) -> bool {
+    let (Some(via), Some(self_key)) = (via, host.device_pubkey_bytes()) else { return false };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return false;
+    }
+    let now = host.now_secs();
+    cache
+        .with_store(&dir, |ps| Ok(route_via_in(ps.store(), ps.local_state(), &self_key, &via, cidr, now)))
+        .unwrap_or(false)
+}
+
+/// Ask the store this device holds. No store, no device key, a store that
+/// cannot be read, or no trusted time: refused.
+pub fn decide_for(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+    ask: &Ask,
+) -> Verdict {
+    let Some(peer) = peer else { return Verdict::refused(Reason::NoChain) };
+    if locally_refused(host, &peer) {
+        return Verdict::refused(Reason::Freeze);
+    }
+    let Some(self_key) = host.device_pubkey_bytes() else { return Verdict::refused(Reason::NoChain) };
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return Verdict::refused(Reason::NoChain);
+    }
+    let now = host.now_secs();
+    // Only a Route ask needs this host's addresses; enumerate them live.
+    let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
+    cache
+        .with_store(&dir, |ps| Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own)))
+        .unwrap_or(Verdict::refused(Reason::NoChain))
+}
+
+/// The engine verb an approved request names, in the request queue's words
+/// (`transfer`, `mount`, `shell`). Pure.
+pub fn verb_of_request(capability: &str) -> Option<Verb> {
+    match capability {
+        "transfer" | "files" => Some(Verb::Files),
+        "mount" | "folders" => Some(Verb::Folders),
+        "shell" => Some(Verb::Shell),
+        _ => None,
+    }
+}
+
+/// What `subject` holds here for `verb` right now: `None` when nothing allows
+/// it, `Some(None)` when it has no end, `Some(Some(t))` until `t`.
+pub fn held_until(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    subject: DeviceKey,
+    verb: Verb,
+) -> Option<Option<u64>> {
+    let v = decide_for(host, cache, Some(subject), &use_ask(verb));
+    v.allowed.then_some(v.until)
+}
+
+fn object_verb(verb: Verb) -> tunlion_objects::Verb {
+    match verb {
+        Verb::Files => tunlion_objects::Verb::Files,
+        Verb::Folders => tunlion_objects::Verb::Folders,
+        Verb::Shell => tunlion_objects::Verb::Shell,
+    }
+}
+
+/// The grant on `self_key` to `subject` for `verb`, as this device writes it.
+fn here_grant(self_key: DeviceKey, subject: DeviceKey, verb: Verb, until: Option<u64>) -> tunlion_objects::Grant {
+    tunlion_objects::Grant {
+        intro: None,
+        from: tunlion_objects::Grantee::Device(subject),
+        verb: tunlion_objects::GrantVerb::Use(object_verb(verb)),
+        target: tunlion_objects::Target::Device(self_key),
+        until,
+    }
+}
+
+fn sign_device(
+    object: tunlion_objects::Object,
+    self_key: DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Result<[u8; 64], String>,
+) -> Result<tunlion_objects::Signed, String> {
+    let mut err = None;
+    let signed = tunlion_objects::Signed::sign(object, tunlion_objects::PublicKey::ed25519(self_key), |m| match sign(m) {
+        Ok(sig) => sig.to_vec(),
+        Err(e) => {
+            err = Some(e);
+            Vec::new()
+        }
+    });
+    match err {
+        Some(e) => Err(format!("device signing failed: {e}")),
+        None => Ok(signed),
+    }
+}
+
+/// [`held_until`] for a process that is not the daemon: opens the store in
+/// `config_dir` directly.
+pub fn held_until_in_dir(
+    config_dir: &std::path::Path,
+    self_key: DeviceKey,
+    subject: DeviceKey,
+    verb: Verb,
+    clock_now: u64,
+) -> Option<Option<u64>> {
+    if !PersistentAccessStore::has_files(config_dir) {
+        return None;
+    }
+    let ps = PersistentAccessStore::open(config_dir).ok()?;
+    let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
+    v.allowed.then_some(v.until)
+}
+
+/// Does the store in `config_dir` hold any grant of a shell that could name
+/// this device (on it, on a group, or on everything)? Not a decision: a hint
+/// for setting up what a shell needs (the ssh CA trust) before the first one
+/// is asked for. Each open is still decided by the engine.
+pub fn may_serve_shells(config_dir: &std::path::Path, self_key: DeviceKey) -> bool {
+    if !PersistentAccessStore::has_files(config_dir) {
+        return false;
+    }
+    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
+    // An owner grant arrives inside a confirmed batch; look in those too.
+    fn shell_grant_here(o: &tunlion_objects::Object, self_key: &DeviceKey) -> bool {
+        match o {
+            tunlion_objects::Object::Grant(g) => {
+                g.verb == tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell)
+                    && match &g.target {
+                        tunlion_objects::Target::Device(d) => d == self_key,
+                        _ => true,
+                    }
+            }
+            tunlion_objects::Object::Batch { items } => {
+                items.iter().any(|i| shell_grant_here(&i.object, self_key))
+            }
+            _ => false,
+        }
+    }
+    let any = ps.store().iter().any(|(_, s)| shell_grant_here(&s.object, &self_key));
+    any
+}
+
+/// The introduction a grant to `subject` is made under: this device's own
+/// live pair of `subject` that its latest pairing wrote (`local`), else the
+/// live one that ends last (its hash and end, `None` for "until revoked").
+/// `None` when this device holds no live pair of it. Pure over its inputs.
+pub fn live_pair_of(
+    store: &tunlion_objects::Store,
+    local: &LocalState,
+    self_key: DeviceKey,
+    subject: DeviceKey,
+    now: u64,
+) -> Option<(tunlion_objects::Hash, Option<u64>)> {
+    let me = tunlion_objects::PublicKey::ed25519(self_key);
+    let live: Vec<(tunlion_objects::Hash, Option<u64>)> = store
+        .of_kind(tunlion_objects::Kind::Pair)
+        .filter_map(|(h, s)| match &s.object {
+            tunlion_objects::Object::Pair { subject: sub, until, .. }
+                if s.signer == me && *sub == subject && until.map_or(true, |u| u > now) =>
+            {
+                Some((*h, *until))
+            }
+            _ => None,
+        })
+        .collect();
+    let current = local
+        .current_pairs
+        .get(&access_store::device_id(&subject))
+        .and_then(|h| access_store::parse_hash_id(h));
+    if let Some(c) = current {
+        if let Some(found) = live.iter().find(|(h, _)| *h == c) {
+            return Some(*found);
+        }
+    }
+    live.into_iter().max_by_key(|(h, until)| (until.unwrap_or(u64::MAX), *h))
+}
+
+/// Sign, with this device's key, a grant on this device to `subject` for
+/// `verb` until `until`, and record it. Device layer (design section 3, rule
+/// 2): a device grants only on its own side. A grant to a member of the mesh
+/// rests on its enrolment. One to any other device this one paired is made
+/// under that pair (the live one that ends last) and ends no later than it;
+/// one to a device neither paired here nor a member is refused (it would
+/// allow nothing).
+pub fn grant_here_in(
+    ps: &mut PersistentAccessStore,
+    self_key: DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Result<[u8; 64], String>,
+    subject: DeviceKey,
+    verb: Verb,
+    until: Option<u64>,
+    now: u64,
+) -> Result<(), String> {
+    let mut grant = here_grant(self_key, subject, verb, until);
+    // A member of the mesh is reached through its enrolment: its grant rests
+    // on that, whatever pairing it also has. Anyone else, through this
+    // device's live pairing of it, and no longer than that pairing.
+    if !access_store::member_keys(ps.store(), Some(&self_key), ps.local_state(), now).contains(&subject) {
+        let Some((pair, pair_until)) = live_pair_of(ps.store(), ps.local_state(), self_key, subject, now) else {
+            // Neither a member nor paired here (live): a grant would rest on
+            // nothing and allow nothing. Say so instead.
+            return Err("that device is not paired with this one any more and is not a member of its mesh; pair it again first (`tunlion add`)".into());
+        };
+        grant.intro = Some(pair);
+        grant.until = match (until, pair_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
+    ps.insert_signed(&signed).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// What [`introduce_as`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Introduced {
+    /// A new `Pair` (its hash), with the grants asked for under it.
+    New(tunlion_objects::Hash),
+    /// This device already holds a live pairing of that key: it is kept as it
+    /// is, with its grants, and nothing is written. A remember or a join is not
+    /// pairing again, so it never narrows (or widens) what a pairing allows.
+    Kept(tunlion_objects::Hash),
+}
+
+/// An introduction at an invitation join (both sides) or a remembered code
+/// transfer (both sides): [`introduce_in`] on the store in `config_dir`,
+/// signed with this device's key `key` (which must already exist: a missing
+/// key is never created here), unless the key is already paired here
+/// ([`Introduced::Kept`]).
+pub fn introduce_as(
+    config_dir: &std::path::Path,
+    key: &crate::recv::store::OverlayKey,
+    subject: DeviceKey,
+    until: u64,
+    verbs: &[Verb],
+) -> Result<Introduced, String> {
+    if !key.path().exists() {
+        return Err("this device has no device key yet".into());
+    }
+    let kp = key.keypair().map_err(|e| e.to_string())?;
+    let me: DeviceKey = ring::signature::KeyPair::public_key(&kp).as_ref().try_into().map_err(|_| "bad key".to_string())?;
+    let mut ps = PersistentAccessStore::open(config_dir).map_err(|e| e.to_string())?;
+    let now = access_store::now_utc_secs();
+    if let Some((pair, _)) = live_pair_of(ps.store(), ps.local_state(), me, subject, now) {
+        return Ok(Introduced::Kept(pair));
+    }
+    let sign = |m: &[u8]| -> Result<[u8; 64], String> {
+        kp.sign(m).as_ref().try_into().map_err(|_| "bad signature length".to_string())
+    };
+    introduce_in(&mut ps, me, &sign, subject, until, verbs).map(|(pair, _)| Introduced::New(pair))
+}
+
+/// Introduce `subject` to this device (a pairing by code): sign a `Pair`
+/// until `until` and, made under it, a grant on this device for each of
+/// `verbs`, ending with it. A new introduction starts with only these: a
+/// grant made under an earlier pair of the same key is not carried over (the
+/// engine never counts it under this one), and is revoked here even while that
+/// earlier pair is live. Returns the pair's hash and
+/// each grant's, so they can be named (a revoke names a grant's hash).
+pub fn introduce_in(
+    ps: &mut PersistentAccessStore,
+    self_key: DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Result<[u8; 64], String>,
+    subject: DeviceKey,
+    until: u64,
+    verbs: &[Verb],
+) -> Result<(tunlion_objects::Hash, Vec<(Verb, tunlion_objects::Hash)>), String> {
+    if subject == self_key {
+        return Err("a device does not pair itself".into());
+    }
+    let pair = sign_device(
+        tunlion_objects::Object::Pair { subject, until: Some(until), introduced_by: None },
+        self_key,
+        sign,
+    )?;
+    let hash = pair.hash();
+    // What an earlier pairing of the same key granted ends now: a new
+    // introduction starts with only what it grants, even while the earlier
+    // one is live (fail closed).
+    let me = tunlion_objects::PublicKey::ed25519(self_key);
+    let earlier: std::collections::BTreeSet<tunlion_objects::Hash> = ps
+        .store()
+        .of_kind(tunlion_objects::Kind::Pair)
+        .filter(|(h, s)| {
+            **h != hash
+                && s.signer == me
+                && matches!(&s.object, tunlion_objects::Object::Pair { subject: sub, .. } if *sub == subject)
+        })
+        .map(|(h, _)| *h)
+        .collect();
+    let superseded: Vec<tunlion_objects::Hash> = ps
+        .store()
+        .of_kind(tunlion_objects::Kind::Grant)
+        .filter(|(_, s)| {
+            s.signer == me
+                && matches!(&s.object, tunlion_objects::Object::Grant(g) if g.intro.is_some_and(|i| earlier.contains(&i)))
+        })
+        .map(|(h, _)| *h)
+        .collect();
+    ps.insert_signed(&pair).map_err(|e| e.to_string())?;
+    // An approval for this key is made under this pairing from now on.
+    let (sub_id, pair_id) = (access_store::device_id(&subject), access_store::hash_id(&hash));
+    ps.update_local_settings(|l| {
+        l.current_pairs.insert(sub_id, pair_id);
+    })
+    .map_err(|e| e.to_string())?;
+    for grant in superseded {
+        let revoke = sign_device(tunlion_objects::Object::Revoke { grant }, self_key, sign)?;
+        ps.insert_signed(&revoke).map_err(|e| e.to_string())?;
+    }
+    let mut grants = Vec::with_capacity(verbs.len());
+    for verb in verbs {
+        let mut grant = here_grant(self_key, subject, *verb, Some(until));
+        grant.intro = Some(hash);
+        let signed = sign_device(tunlion_objects::Object::Grant(grant), self_key, sign)?;
+        ps.insert_signed(&signed).map_err(|e| e.to_string())?;
+        grants.push((*verb, signed.hash()));
+    }
+    Ok((hash, grants))
+}
+
+/// Revoke every grant this device signed on itself to `subject` for `verb`.
+/// Returns how many were revoked. Grants signed with owner proof are not this
+/// device's to revoke here; its never switch is the local "no".
+pub fn revoke_here_in(
+    ps: &mut PersistentAccessStore,
+    self_key: DeviceKey,
+    sign: &dyn Fn(&[u8]) -> Result<[u8; 64], String>,
+    subject: DeviceKey,
+    verb: Verb,
+) -> Result<usize, String> {
+    let me = tunlion_objects::PublicKey::ed25519(self_key);
+    let want = here_grant(self_key, subject, verb, None);
+    let targets: Vec<tunlion_objects::Hash> = ps
+        .store()
+        .iter()
+        .filter_map(|(h, s)| match &s.object {
+            tunlion_objects::Object::Grant(g)
+                if s.signer == me && g.from == want.from && g.verb == want.verb && g.target == want.target =>
+            {
+                Some(*h)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut revoked = 0;
+    for grant in targets {
+        let signed = sign_device(tunlion_objects::Object::Revoke { grant }, self_key, sign)?;
+        if let tunlion_objects::Inserted::New(_) = ps.insert_signed(&signed).map_err(|e| e.to_string())? {
+            revoked += 1;
+        }
+    }
+    Ok(revoked)
+}
+
+/// [`grant_here_in`] against the store this daemon holds.
+pub fn grant_here(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    subject: DeviceKey,
+    verb: Verb,
+    until: Option<u64>,
+) -> Result<(), String> {
+    let self_key = host.device_pubkey_bytes().ok_or("this device has no device key")?;
+    let dir = host.config_dir();
+    if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
+        return Err("this device holds no access store (run `tunlion setup`, or join a mesh)".into());
+    }
+    let sign = |m: &[u8]| host.device_sign_bytes(m);
+    let now = host.now_secs();
+    cache
+        .with_store(&dir, |ps| grant_here_in(ps, self_key, &sign, subject, verb, until, now).map_err(anyhow::Error::msg))
+        .map_err(|e| e.to_string())
+}
+
+/// The decision for the peer on link `pid`.
+pub fn decide_link(conn: &Conn, pid: &str, ask: &Ask) -> Verdict {
+    let peer = conn.authenticated_device_key(pid);
+    decide_for(conn.host.as_ref(), conn.access_cache(), peer, ask)
+}
+
+/// This device's own local refusals that are not signed objects: a key it
+/// forgot or revoked in place (`devices forget`, the key block). They only
+/// refuse; they never allow. Checked before the engine.
+fn locally_refused(host: &dyn HostServices, peer: &DeviceKey) -> bool {
+    host.cert_revoked_for(Some(peer))
+}
+
+/// A mesh whose store lives on disk in a fresh config directory, for tests
+/// that drive the daemon's real decision path.
+#[cfg(test)]
+pub(crate) mod test_store {
+    use super::*;
+    use std::path::PathBuf;
+    use tunlion_objects::{owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Object, Signed, Target};
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+
+    pub(crate) struct TestMesh {
+        pub(crate) phrase: RecoveryPhrase,
+        pub(crate) dir: PathBuf,
+        /// This device.
+        pub(crate) me: DeviceKey,
+    }
+
+    impl TestMesh {
+        /// `me` and every one of `members` enrolled with owner proof, and this
+        /// device heard from its mesh just now.
+        pub(crate) fn new(me: DeviceKey, members: &[DeviceKey]) -> TestMesh {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("tunlion-test-mesh-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let m = TestMesh { phrase: RecoveryPhrase::generate().unwrap(), dir, me };
+            PersistentAccessStore::open(&m.dir)
+                .unwrap()
+                .set_root(owner_fingerprint(&m.phrase.signing_key().public_key()))
+                .unwrap();
+            let cred = Credential {
+                kind: CredKind::Phrase,
+                key: m.phrase.signing_key().public_key(),
+                label: "paper".into(),
+                held_on: None,
+            };
+            m.owner(Object::Genesis { cred });
+            m.owner(Object::Mesh { window: 24 * 3600, until: None });
+            m.owner(Object::Enrol { device: me, until: None });
+            for d in members {
+                m.owner(Object::Enrol { device: *d, until: None });
+            }
+            PersistentAccessStore::open(&m.dir)
+                .unwrap()
+                .update_local_settings(|l| l.last_heard = access_store::now_utc_secs())
+                .unwrap();
+            m
+        }
+
+        /// Sign `o` with the phrase and record it; returns its hash.
+        pub(crate) fn owner(&self, o: Object) -> tunlion_objects::Hash {
+            let sk = self.phrase.signing_key();
+            let signed = Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec());
+            PersistentAccessStore::open(&self.dir).unwrap().insert_signed(&signed).unwrap();
+            signed.hash()
+        }
+
+        /// An owner-signed grant on this device to `subject` for `verb`.
+        pub(crate) fn grant(&self, subject: DeviceKey, verb: tunlion_objects::Verb) -> tunlion_objects::Hash {
+            self.owner(Object::Grant(Grant {
+                intro: None,
+                from: Grantee::Device(subject),
+                verb: GrantVerb::Use(verb),
+                target: Target::Device(self.me),
+                until: None,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tunlion_objects::{
+        owner_fingerprint, CredKind, Credential, Grant, GrantVerb, Grantee, Object, PublicKey, Signed, Target,
+        Verb as ObjVerb,
+    };
+    use tunlion_owner_proof::phrase::RecoveryPhrase;
+    use tunlion_owner_proof::OwnerVerifier;
+
+    /// A link met on an access channel (no pair, no certificate) is known by
+    /// the key its overlay announce proved; an identity, when there is one,
+    /// wins, and a link whose unresolved identity names another key has none.
+    #[test]
+    fn an_announced_key_stands_in_only_for_a_missing_identity() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert_eq!(identity_or_announced(None, None, Some(a)), Some(a));
+        assert_eq!(identity_or_announced(Some(b), Some(b), Some(a)), Some(b));
+        assert_eq!(identity_or_announced(None, Some(b), Some(a)), None);
+        assert_eq!(identity_or_announced(None, Some(a), Some(a)), Some(a));
+        assert_eq!(identity_or_announced(None, None, None), None);
+    }
+
+    /// A teardown sweep sees every key a link names; a decision only the one
+    /// it authenticated. A conflict is no key for a decision, and both keys
+    /// for a sweep.
+    #[test]
+    fn a_sweep_sees_every_key_a_link_names_and_a_decision_only_the_proved_one() {
+        use crate::shell_gate::link_fixture::link;
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let mut l = link(host, Some(a), None);
+        l.identity_state = filament_cap::capability::IdentityState::Pending;
+        l.identity_binding = filament_cap::capability::BindingStrength::None;
+        l.verified_name = None;
+        l.announced_device_pub = Some(b);
+        assert_eq!(peer_device_key(&l), None, "an unresolved identity naming another key: no key");
+        assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![a, b]);
+        l.identity_device_pub = None;
+        assert_eq!(peer_device_key(&l), Some(b));
+        assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![b]);
+        l.identity_device_pub = Some(b);
+        assert_eq!(link_named_keys(&l).collect::<Vec<_>>(), vec![b], "one key named twice is one key");
+    }
+
+    /// A link that proved a record's name is decided by that record's key: an
+    /// announce on it never stands in, while a link that proved no name, or
+    /// the announced key's own key name, falls back on the announce.
+    #[test]
+    fn an_announce_never_stands_in_on_a_link_that_proved_a_record_name() {
+        let b = [2u8; 32];
+        let kn = crate::petname::key_name(&b);
+        assert_eq!(announced_for_name(None, Some(b)), Some(b));
+        assert_eq!(announced_for_name(Some(&kn), Some(b)), Some(b));
+        assert_eq!(announced_for_name(Some(&hex::encode(b)), Some(b)), Some(b));
+        assert_eq!(announced_for_name(Some("laptop"), Some(b)), None);
+        assert_eq!(announced_for_name(Some(&crate::petname::key_name(&[1u8; 32])), Some(b)), None);
+        use crate::shell_gate::link_fixture::link;
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let mut l = link(host, None, None);
+        l.identity_state = filament_cap::capability::IdentityState::Pending;
+        l.identity_binding = filament_cap::capability::BindingStrength::None;
+        l.announced_device_pub = Some(b);
+        l.verified_name = Some("laptop".into());
+        assert_eq!(peer_device_key(&l), None, "a record-named link with no identity has no key");
+        l.verified_name = None;
+        assert_eq!(peer_device_key(&l), Some(b));
+    }
+
+    struct Mesh {
+        phrase: RecoveryPhrase,
+        store: Store,
+        me: DeviceKey,
+        peer: DeviceKey,
+    }
+
+    fn key() -> DeviceKey {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        kp.public_key().as_ref().try_into().unwrap()
+    }
+
+    impl Mesh {
+        fn new() -> Self {
+            let phrase = RecoveryPhrase::generate().unwrap();
+            let root = owner_fingerprint(&phrase.signing_key().public_key());
+            let mut m = Mesh { store: Store::new(root), phrase, me: key(), peer: key() };
+            let cred = Credential {
+                kind: CredKind::Phrase,
+                key: m.phrase.signing_key().public_key(),
+                label: "paper".into(),
+                held_on: None,
+            };
+            m.owner(Object::Genesis { cred });
+            m.owner(Object::Mesh { window: 24 * 3600, until: None });
+            m.owner(Object::Enrol { device: m.me, until: None });
+            m.owner(Object::Enrol { device: m.peer, until: None });
+            m
+        }
+        fn owner(&mut self, o: Object) {
+            let sk = self.phrase.signing_key();
+            let raw = Signed::sign(o, sk.public_key(), |b| sk.sign(b).to_vec()).encode();
+            self.store.insert(&raw, &OwnerVerifier::tunlion()).unwrap();
+        }
+        fn grant(&mut self, verb: GrantVerb) {
+            self.owner(Object::Grant(Grant {
+                intro: None,
+                from: Grantee::Device(self.peer),
+                verb,
+                target: Target::Device(self.me),
+                until: None,
+            }));
+        }
+        fn ask(&self, ask: &Ask) -> Verdict {
+            let local = LocalState { last_heard: now(), ..LocalState::default() };
+            decide_in(&self.store, &local, &self.me, &self.peer, ask, now())
+        }
+    }
+
+    fn now() -> u64 {
+        access_store::now_utc_secs()
+    }
+
+    #[test]
+    fn a_held_grant_allows_only_its_verb() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Grant, until: None, ended: None });
+        assert!(!m.ask(&use_ask(Verb::Folders)).allowed);
+        assert!(!m.ask(&use_ask(Verb::Files)).allowed);
+    }
+
+    #[test]
+    fn no_grant_refuses_every_daemon_verb() {
+        let m = Mesh::new();
+        for v in [Verb::Shell, Verb::Folders, Verb::Files] {
+            assert_eq!(m.ask(&use_ask(v)), Verdict::refused(Reason::NoGrant), "{v:?}");
+        }
+        // Inside the mesh a forward reaches a listening port (LAN rule)
+        // unless this device is explicit-only, which owner devices default to.
+        assert!(m.ask(&connect_ask(22)).allowed);
+        // ...but never a port on localhost (rule 6): that needs a published
+        // service and a grant.
+        assert_eq!(m.ask(&Ask::Connect(Service::Loopback(22))), Verdict::refused(Reason::Expose));
+    }
+
+    #[test]
+    fn a_freeze_refuses_even_with_a_grant() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        m.grant(GrantVerb::Use(ObjVerb::Files));
+        let peer = m.peer;
+        m.owner(Object::Freeze { device: peer });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict::refused(Reason::Freeze));
+        assert_eq!(m.ask(&use_ask(Verb::Files)), Verdict::refused(Reason::Freeze));
+        assert_eq!(m.ask(&connect_ask(22)), Verdict::refused(Reason::Freeze));
+    }
+
+    #[test]
+    fn a_bounded_grant_reports_its_end() {
+        let mut m = Mesh::new();
+        let end = now() + 3600;
+        let (peer, me) = (m.peer, m.me);
+        m.owner(Object::Grant(Grant {
+            intro: None,
+            from: Grantee::Device(peer),
+            verb: GrantVerb::Use(ObjVerb::Shell),
+            target: Target::Device(me),
+            until: Some(end),
+        }));
+        let v = m.ask(&use_ask(Verb::Shell));
+        assert!(v.allowed);
+        assert_eq!(v.until, Some(end));
+    }
+
+    #[test]
+    fn a_route_is_installed_only_inside_a_route_grant() {
+        let mut m = Mesh::new();
+        let (me, peer) = (m.me, m.peer);
+        let local = LocalState { last_heard: now(), ..LocalState::default() };
+        // `me` installs routes `peer` advertises.
+        assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "no grant, no route");
+        m.owner(Object::Grant(Grant {
+            intro: None,
+            from: Grantee::Device(me),
+            verb: GrantVerb::Route(tunlion_objects::Prefix::new("10.0.0.0".parse().unwrap(), 8).unwrap()),
+            target: Target::Device(peer),
+            until: None,
+        }));
+        assert!(route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()));
+        assert!(route_via_in(&m.store, &local, &me, &peer, " 10.66.0.9/24", now()), "host bits are masked");
+        assert!(!route_via_in(&m.store, &local, &me, &peer, "0.0.0.0/0", now()), "never wider than the grant");
+        assert!(!route_via_in(&m.store, &local, &me, &peer, "192.168.1.0/24", now()));
+        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.66.0.0/24", now()), "one direction per grant");
+        m.owner(Object::Freeze { device: peer });
+        assert!(!route_via_in(&m.store, &local, &me, &peer, "10.66.0.0/24", now()), "a frozen router carries nothing");
+    }
+
+    #[test]
+    fn a_local_never_switch_wins_over_a_grant() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let local = LocalState { last_heard: now(), never: ["shell".to_string()].into(), ..LocalState::default() };
+        let v = decide_in(&m.store, &local, &m.me, &m.peer, &use_ask(Verb::Shell), now());
+        assert_eq!(v, Verdict::refused(Reason::Never));
+    }
+
+    #[test]
+    fn a_user_id_alone_is_never_authority() {
+        // Whatever user id a link carries, without an authenticated device key
+        // there is nobody to ask about.
+        assert_eq!(authenticated_key(true, true, None), None);
+        assert_eq!(authenticated_key(false, true, Some([7; 32])), None);
+        assert_eq!(authenticated_key(true, false, Some([7; 32])), None);
+        assert_eq!(authenticated_key(true, true, Some([7; 32])), Some([7; 32]));
+        let host = crate::host::NoHost;
+        let cache = SharedAccessStore::new();
+        for v in [Verb::Shell, Verb::Folders, Verb::Files] {
+            assert_eq!(decide_for(&host, &cache, None, &use_ask(v)), Verdict::refused(Reason::NoChain));
+        }
+        // A key that the store does not know is refused too, even with a grant
+        // to someone else.
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let local = LocalState { last_heard: now(), ..LocalState::default() };
+        let stranger = key();
+        assert!(!decide_in(&m.store, &local, &m.me, &stranger, &use_ask(Verb::Shell), now()).allowed);
+    }
+
+    #[test]
+    fn with_no_trusted_time_nothing_is_allowed() {
+        // No RTC (clock 0) and nothing in the store to floor it: a bounded
+        // grant would look live forever, so the decision fails closed.
+        let mut m = Mesh::new();
+        let (peer, me) = (m.peer, m.me);
+        m.owner(Object::Grant(Grant {
+            intro: None,
+            from: Grantee::Device(peer),
+            verb: GrantVerb::Use(ObjVerb::Shell),
+            target: Target::Device(me),
+            until: Some(now() + 3600),
+        }));
+        let local = LocalState::default();
+        assert_eq!(engine_now(0, &m.store, Some(&me), &local), None);
+        assert_eq!(
+            decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), 0),
+            Verdict::refused(Reason::FailClosed)
+        );
+        assert!(!route_via_in(&m.store, &local, &peer, &me, "10.0.0.0/8", 0));
+        // The same ask with a trusted clock is allowed.
+        assert!(decide_in(&m.store, &local, &me, &peer, &use_ask(Verb::Shell), now()).allowed);
+    }
+
+    #[test]
+    fn an_exception_reports_its_end() {
+        // A passkey exception allows through a never switch, for an hour; a
+        // time-bound credential must not outlive it.
+        let mut m = Mesh::new();
+        let (peer, me) = (m.peer, m.me);
+        let end = now() + 3600;
+        m.owner(Object::Never { device: me, verb: ObjVerb::Shell });
+        m.owner(Object::Exception { device: me, subject: peer, verb: ObjVerb::Shell, until: Some(end) });
+        assert_eq!(m.ask(&use_ask(Verb::Shell)), Verdict { allowed: true, reason: Reason::Exception, until: Some(end), ended: None });
+    }
+
+    #[test]
+    fn a_forward_to_this_host_is_never_a_route() {
+        // A route grant for everything, v4 and v6, and this host explicit-only:
+        // a forward to the unspecified address, a v4-mapped loopback or this
+        // host's own LAN address is a connect here (refused: nothing is
+        // exposed), never a route.
+        let mut m = Mesh::new();
+        let (peer, me) = (m.peer, m.me);
+        for (a, l) in [("0.0.0.0", 0), ("::", 0)] {
+            m.owner(Object::Grant(Grant {
+                intro: None,
+                from: Grantee::Device(peer),
+                verb: GrantVerb::Route(tunlion_objects::Prefix::new(a.parse().unwrap(), l).unwrap()),
+                target: Target::Device(me),
+                until: None,
+            }));
+        }
+        let own = OwnAddrs {
+            addrs: vec!["192.168.1.9".parse().unwrap()],
+            subnets: vec!["192.168.1.0/24".parse().unwrap()],
+            known: true,
+            relayed: Vec::new(),
+        };
+        let local = LocalState { last_heard: now(), explicit_only: Some(true), ..LocalState::default() };
+        let decide = |host: &str| {
+            let ask = crate::l2::forward::forward_ask(host, 22, &own).unwrap();
+            (ask.clone(), decide_in_at(&m.store, &local, &me, &peer, &ask, now(), &own))
+        };
+        for host in ["0.0.0.0", "::", "::ffff:127.0.0.1", "127.0.0.1"] {
+            let (ask, v) = decide(host);
+            assert_eq!(ask, Ask::Connect(Service::Loopback(22)), "{host}");
+            assert_eq!(v, Verdict::refused(Reason::Expose), "{host}");
+        }
+        let (ask, v) = decide("192.168.1.9");
+        assert_eq!(ask, connect_ask(22));
+        assert_eq!(v, Verdict::refused(Reason::Expose));
+        // The grant itself works for what it names.
+        let (ask, v) = decide("8.8.8.8");
+        assert_eq!(ask, Ask::Route("8.8.8.8".parse().unwrap()));
+        assert!(v.allowed && v.reason == Reason::Grant);
+        // Asked as a Route directly, this host's addresses, the unspecified
+        // addresses, the overlay and subnet broadcasts are still never routed.
+        for a in ["0.0.0.0", "::", "192.168.1.9", "192.168.1.255", "198.18.0.5"] {
+            let v = decide_in_at(&m.store, &local, &me, &peer, &Ask::Route(a.parse().unwrap()), now(), &own);
+            assert!(!v.allowed, "{a}");
+        }
+        // With this host's addresses unknown, a Route ask is refused.
+        let v = decide_in(&m.store, &local, &me, &peer, &Ask::Route("8.8.8.8".parse().unwrap()), now());
+        assert!(!v.allowed);
+    }
+
+    #[test]
+    fn a_key_is_bound_by_possession_or_a_verified_name_on_a_trusted_link() {
+        // (proven, inferred, verified_name, trusted)
+        assert!(bound(true, false, false, false), "possession proves it");
+        assert!(bound(false, true, true, true), "the verified name's record on a trusted link");
+        assert!(!bound(false, true, false, true), "trusted alone does not bind an inferred key");
+        assert!(!bound(false, true, true, false), "an untrusted link does not bind it");
+        assert!(!bound(false, false, true, true), "no binding at all");
+    }
+
+    #[test]
+    fn no_store_refuses() {
+        // A host with no access store (NoHost has no config dir) refuses a
+        // well-formed key.
+        let host = crate::host::NoHost;
+        let cache = SharedAccessStore::new();
+        assert!(!decide_for(&host, &cache, Some([1; 32]), &use_ask(Verb::Files)).allowed);
+    }
+}
+
+#[cfg(test)]
+mod may_serve_shells_tests {
+    use super::test_store::TestMesh;
+    use super::may_serve_shells;
+    use tunlion_objects::{BatchItem, Grant, GrantVerb, Grantee, Object, Target, Verb};
+
+    const ME: [u8; 32] = [0x31; 32];
+    const PEER: [u8; 32] = [0x32; 32];
+
+    fn shell_grant() -> Object {
+        Object::Grant(Grant {
+            intro: None,
+            from: Grantee::Device(PEER),
+            verb: GrantVerb::Use(Verb::Shell),
+            target: Target::Device(ME),
+            until: None,
+        })
+    }
+
+    /// `pending confirm` records owner grants inside a batch; a shell grant
+    /// there arms the ssh CA at `up` like a standalone one.
+    #[test]
+    fn a_shell_grant_inside_a_confirmed_batch_counts() {
+        let mesh = TestMesh::new(ME, &[PEER]);
+        assert!(!may_serve_shells(&mesh.dir, ME), "no shell grant yet");
+        mesh.owner(Object::Batch { items: vec![BatchItem { queued_by: ME, object: shell_grant() }] });
+        assert!(may_serve_shells(&mesh.dir, ME));
+        assert!(!may_serve_shells(&mesh.dir, PEER), "a grant on ME names no other device");
+    }
+
+    #[test]
+    fn a_standalone_shell_grant_counts() {
+        let mesh = TestMesh::new(ME, &[PEER]);
+        mesh.owner(shell_grant());
+        assert!(may_serve_shells(&mesh.dir, ME));
+    }
+}
+
+/// A device paired by code (a browser, or any outsider): the `Pair` and the
+/// grants made under it decide, and a grant belongs to the introduction it
+/// was made under.
+#[cfg(test)]
+mod introduction_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tunlion_objects::{Grant, GrantVerb, Grantee, Object, Target, Verb as ObjVerb};
+
+    struct Device {
+        dir: std::path::PathBuf,
+        kp: Ed25519KeyPair,
+        me: DeviceKey,
+    }
+
+    fn keypair() -> (Ed25519KeyPair, DeviceKey) {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk = kp.public_key().as_ref().try_into().unwrap();
+        (kp, pk)
+    }
+
+    impl Device {
+        /// A device in no mesh, with no access store yet.
+        fn new() -> Device {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("tunlion-intro-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (kp, me) = keypair();
+            Device { dir, kp, me }
+        }
+        fn sign(&self) -> impl Fn(&[u8]) -> Result<[u8; 64], String> + '_ {
+            |m: &[u8]| Ok(self.kp.sign(m).as_ref().try_into().unwrap())
+        }
+        fn store(&self) -> PersistentAccessStore {
+            PersistentAccessStore::open(&self.dir).unwrap()
+        }
+        fn introduce(&self, subject: DeviceKey, until: u64, verbs: &[Verb]) -> tunlion_objects::Hash {
+            introduce_in(&mut self.store(), self.me, &self.sign(), subject, until, verbs).unwrap().0
+        }
+        /// A grant this device signs by hand (an older build, or a bug), made
+        /// under `intro` with its own `until`.
+        fn grant_under(&self, subject: DeviceKey, verb: ObjVerb, intro: Option<tunlion_objects::Hash>, until: Option<u64>) {
+            let g = Object::Grant(Grant {
+                from: Grantee::Device(subject),
+                verb: GrantVerb::Use(verb),
+                target: Target::Device(self.me),
+                until,
+                intro,
+            });
+            let signed = sign_device(g, self.me, &self.sign()).unwrap();
+            self.store().insert_signed(&signed).unwrap();
+        }
+        fn ask(&self, subject: &DeviceKey, verb: Verb, at: u64) -> Verdict {
+            let ps = self.store();
+            decide_in(ps.store(), ps.local_state(), &self.me, subject, &use_ask(verb), at)
+        }
+    }
+
+    fn now() -> u64 {
+        access_store::now_utc_secs()
+    }
+
+    #[test]
+    fn a_pairing_by_code_allows_what_it_granted_until_the_pair_ends() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 3600, &[Verb::Files, Verb::Shell]);
+        let shell = d.ask(&browser, Verb::Shell, t);
+        assert!(shell.allowed, "{shell:?}");
+        assert_eq!(shell.until, Some(t + 3600), "the grant ends with its pair");
+        assert!(d.ask(&browser, Verb::Files, t).allowed);
+        assert_eq!(d.ask(&browser, Verb::Folders, t).reason, Reason::NoGrant, "only what was granted");
+        let after = d.ask(&browser, Verb::Shell, t + 3601);
+        assert!(!after.allowed, "the pair ended: {after:?}");
+    }
+
+    #[test]
+    fn a_new_introduction_starts_with_nothing_and_revives_no_older_grant() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        let first = d.introduce(browser, t + 3600, &[Verb::Files]);
+        // A shell grant made under the first pair that outlives it.
+        d.grant_under(browser, ObjVerb::Shell, Some(first), None);
+        assert!(d.ask(&browser, Verb::Shell, t).allowed);
+        // The same key paired again, for files only, after the first pair ended.
+        let later = t + 4000;
+        d.introduce(browser, later + 3600, &[Verb::Files]);
+        assert!(d.ask(&browser, Verb::Files, later).allowed, "the new pair's own grant");
+        let shell = d.ask(&browser, Verb::Shell, later);
+        assert!(!shell.allowed, "the old shell grant came back with the new pair: {shell:?}");
+        // A grant made under no pair is not made under the new one either.
+        d.grant_under(browser, ObjVerb::Folders, None, None);
+        assert!(!d.ask(&browser, Verb::Folders, later).allowed, "an outsider's grant under no introduction");
+    }
+
+    #[test]
+    fn pairing_a_live_key_again_keeps_only_the_new_grants() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 3600, &[Verb::Files, Verb::Shell]);
+        assert!(d.ask(&browser, Verb::Shell, t).allowed);
+        // Paired again an hour early, for files only, while the first lives.
+        d.introduce(browser, t + 7200, &[Verb::Files]);
+        let shell = d.ask(&browser, Verb::Shell, t);
+        assert!(!shell.allowed, "the earlier pairing's shell outlived the new pairing: {shell:?}");
+        let files = d.ask(&browser, Verb::Files, t);
+        assert!(files.allowed && files.until == Some(t + 7200), "the new pairing's own grant: {files:?}");
+    }
+
+    #[test]
+    fn an_approval_after_pairing_again_rests_on_the_new_pairing() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 30 * 86_400, &[Verb::Shell]);
+        d.introduce(browser, t + 3600, &[Verb::Files]);
+        grant_here_in(&mut d.store(), d.me, &d.sign(), browser, Verb::Folders, None, t).unwrap();
+        let v = d.ask(&browser, Verb::Folders, t);
+        assert!(v.allowed, "{v:?}");
+        assert_eq!(v.until, Some(t + 3600), "not the older, longer pairing: {v:?}");
+    }
+
+    #[test]
+    fn a_grant_to_an_outsider_with_no_live_pair_is_refused() {
+        let d = Device::new();
+        let (_, stranger) = keypair();
+        let t = now();
+        let err = grant_here_in(&mut d.store(), d.me, &d.sign(), stranger, Verb::Shell, None, t).unwrap_err();
+        assert!(err.contains("pair"), "{err}");
+        assert!(!d.ask(&stranger, Verb::Shell, t).allowed);
+    }
+
+    #[test]
+    fn a_new_key_starts_with_nothing() {
+        // Site data cleared: the browser makes a new key and pairs again.
+        let d = Device::new();
+        let (_, old) = keypair();
+        let (_, new) = keypair();
+        let t = now();
+        d.introduce(old, t + 3600, &[Verb::Files, Verb::Shell]);
+        assert_eq!(d.ask(&new, Verb::Shell, t).reason, Reason::NoChain, "never introduced");
+        d.introduce(new, t + 3600, &[]);
+        assert_eq!(d.ask(&new, Verb::Shell, t).reason, Reason::NoGrant, "a pair with no grant grants nothing");
+        assert!(d.ask(&old, Verb::Shell, t).allowed, "the old key's own pair is its own");
+    }
+
+    #[test]
+    fn a_grant_to_a_paired_device_is_made_under_its_pair() {
+        let d = Device::new();
+        let (_, browser) = keypair();
+        let t = now();
+        d.introduce(browser, t + 3600, &[]);
+        grant_here_in(&mut d.store(), d.me, &d.sign(), browser, Verb::Folders, None, t).unwrap();
+        let v = d.ask(&browser, Verb::Folders, t);
+        assert!(v.allowed, "{v:?}");
+        assert_eq!(v.until, Some(t + 3600), "an approval never outlives the pair it was made under");
+        assert!(!d.ask(&browser, Verb::Folders, t + 3601).allowed);
+        assert!(introduce_in(&mut d.store(), d.me, &d.sign(), d.me, t + 1, &[Verb::Shell]).is_err(), "no self pair");
+    }
+}

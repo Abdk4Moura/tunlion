@@ -12,16 +12,18 @@
 #   4 capability/SSRF     non-loopback dial refused; non-trusted refused
 #   5 teardown            kill one side; the other's stream aborts (no hang)
 #
-# Topology: side B runs `tunlion up` (the ACCEPTOR — dials localhost targets,
-# gated on the proof-verified `trusted` flag + localhost-only). Side A runs the
-# initiator subcommands (netcat/forward/ssh). The two share a reciprocal pair
-# secret so B marks A trusted (the capability placeholder).
+# Topology: side B runs `tunlion up` (the ACCEPTOR: dials localhost targets
+# that the access engine allows A to connect to). Side A runs the initiator
+# subcommands (netcat/forward/ssh). A and B are paired with a code; A's shell
+# and connect grants are in B's access store.
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="$CLI_DIR/target/release/tunlion"
 PORT=8097
 SERVER="http://127.0.0.1:$PORT"
@@ -53,12 +55,11 @@ for _ in $(seq 1 30); do curl -fsS "$SERVER/api/health" >/dev/null 2>&1 && break
 curl -fsS "$SERVER/api/health" >/dev/null || { echo "no backend at $SERVER"; cat "$WORK/backend.log"; exit 2; }
 [ -x "$BIN" ] || { echo "build first: (cd $CLI_DIR && cargo build --release)"; exit 2; }
 
-# --- two mutually-trusted devices: reciprocal pair secret (what `pair` mints) ---
+# --- two paired devices; boxa's shell and port access on boxb are owner
+# grants in boxb's access store ---
 DA="$WORK/A"; DB="$WORK/B"; mkdir -p "$DA" "$DB"
-SECRET=$(head -c32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-# A knows B; B knows A — same secret => same presence channel; proof verifies.
-printf '[{"name":"boxb","secret":"%s"}]\n' "$SECRET" > "$DA/devices.json"
-printf '[{"name":"boxa","secret":"%s"}]\n' "$SECRET" > "$DB/devices.json"
+access_pair "$DA" boxa "$DB" boxb || { echo "setup: pairing boxa and boxb failed"; exit 2; }
+access_allow "$DB" "$DA" shell connect >"$WORK/grant.log" 2>&1 || { echo "setup: grants on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 
 # Start the acceptor (side B) ONCE; reused across gates. TUNLION_L2=1 opts in.
 B_DROP="$WORK/Bdrop"; mkdir -p "$B_DROP"

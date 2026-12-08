@@ -1,8 +1,9 @@
 //! How long an Accept grants: the one rule the tray menu, the ask
-//! notifications and the popover share. Pure.
+//! notifications, the popover and the window share. Pure, but for
+//! `today_minutes`, which reads the local clock's time zone.
 //!
-//! The rule itself is the CLI's, `api_types::accept_window` (#887), which
-//! the dashboard uses too; this module is the desktop app's one door to it.
+//! The rule itself is the CLI's, `api_types::accept_window` (#887); this
+//! module is the desktop app's one door to it.
 
 /// The longest one click grants (menu, notification, the popover's
 /// preselected length): 30 days.
@@ -23,7 +24,7 @@ pub fn window_secs(w: &str) -> Option<u64> {
     })
 }
 
-/// The dashboard's check for a `--for` value (`api_types::valid_duration`).
+/// The CLI's check for a `--for` value (`api_types::valid_duration`).
 pub fn valid_duration(w: &str) -> bool {
     crate::api_types::valid_duration(w)
 }
@@ -54,7 +55,7 @@ pub fn window_words(w: &str) -> String {
 }
 
 /// The longest asked length the select offers as "(asked)": a year, the
-/// dashboard's own limit.
+/// CLI's own limit for an ask.
 const MAX_ASKED_SECS: u64 = 365 * 86400;
 
 /// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given.
@@ -100,6 +101,28 @@ pub fn default_pick(wants: Option<&str>) -> usize {
     lengths(wants).iter().position(|(v, _)| *v == start).unwrap_or(0)
 }
 
+/// "Today" for a press at Unix time `at`: minutes to the local midnight
+/// after the press.
+pub fn today_minutes(at: u64) -> u64 {
+    use chrono::TimeZone;
+    let press = chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now);
+    minutes_until_midnight(&press)
+}
+
+/// Minutes from `now` to the next local midnight, for "Today": a real
+/// local midnight (a day with a clock change is 23 or 25 hours), at least
+/// 1 minute and at most 25 hours. Pure.
+pub fn minutes_until_midnight<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> u64 {
+    let tz = now.timezone();
+    let end = now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|m| {
+        // Where midnight itself is skipped by a clock change, the first
+        // moment of the day.
+        tz.from_local_datetime(&m).earliest().or_else(|| tz.from_local_datetime(&(m + chrono::TimeDelta::hours(1))).earliest())
+    });
+    let secs = end.map(|e| (e.timestamp() - now.timestamp()).max(0) as u64).unwrap_or(0);
+    secs.div_ceil(60).clamp(1, 25 * 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +147,19 @@ mod tests {
         }
         assert_eq!(window_secs("2w"), Some(14 * 86400));
         assert!(valid_duration("99999m") && !valid_duration("100000m"));
+    }
+
+    #[test]
+    fn today_runs_to_the_real_local_midnight() {
+        use chrono::{FixedOffset, TimeZone};
+        let tz = FixedOffset::east_opt(3600).unwrap();
+        let at = |h, m, s| tz.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap();
+        assert_eq!(super::minutes_until_midnight(&at(23, 58, 30)), 2);
+        assert_eq!(super::minutes_until_midnight(&at(23, 59, 59)), 1);
+        assert_eq!(super::minutes_until_midnight(&at(12, 0, 0)), 720);
+        assert_eq!(super::minutes_until_midnight(&at(0, 0, 0)), 1440);
+        // Local time works the same way, whatever its offset today.
+        let m = super::minutes_until_midnight(&chrono::Local::now());
+        assert!((1..=25 * 60).contains(&m), "{m}");
     }
 }

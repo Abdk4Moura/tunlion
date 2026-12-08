@@ -97,7 +97,20 @@ fn sanitize_device_name_strips_escape_junk() {
     let dirty = "\u{1b}[?1;2c\u{1b}[?1;2c\u{1b}[>0;276;0cpixel";
     assert_eq!(sanitize_device_name(dirty), "pixel");
     assert_eq!(sanitize_device_name("  lap\u{7}top \n"), "laptop");
-    assert_eq!(sanitize_device_name("agboola@pop-os"), "agboola@pop-os");
+    assert_eq!(sanitize_device_name("someone@studio"), "someone@studio");
+}
+
+/// A record never goes by a device key name: a proposed name of 20 to 64 hex
+/// characters is stored with `-device` appended, so `exec <key name>` can only
+/// mean the device holding that key. Shorter hex is an ordinary name.
+#[test]
+fn a_key_name_shaped_device_name_is_never_stored_as_is() {
+    let key_name = "04531072c5bb18c0a89e";
+    assert_eq!(sanitize_device_name(key_name), "04531072c5bb18c0a89e-device");
+    assert_eq!(sanitize_device_name(&"ab".repeat(32)), format!("{}-device", "ab".repeat(32)));
+    assert_eq!(sanitize_device_name(" \u{1b}[0m04531072C5BB18C0A89E "), "04531072C5BB18C0A89E-device");
+    assert_eq!(sanitize_device_name("04531072c5bb18c0a89"), "04531072c5bb18c0a89", "19 hex is not a key name");
+    assert!(!crate::petname::is_key_name(&sanitize_device_name(key_name)));
 }
 
 #[cfg(test)]
@@ -426,33 +439,6 @@ mod store_guards {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn cap_store_keeps_a_backup_and_refuses_to_write_over_damage() {
-        let root = unique("caps");
-        std::fs::create_dir_all(&root).unwrap();
-        let store = DeviceStore::open(&root);
-        let p = store.cap_store_path();
-        std::fs::write(&p, br#"[{"a":1}]"#).unwrap();
-        store.save_cap_store(&[json!({"b": 2})]).unwrap();
-        assert!(std::fs::read_to_string(&p).unwrap().contains("\"b\""));
-        assert!(std::fs::read_to_string(backup_path(&p))
-            .unwrap()
-            .contains("\"a\""));
-
-        let garbage = b"{garbage";
-        std::fs::write(&p, garbage).unwrap();
-        assert!(store.save_cap_store(&[json!({"c": 3})]).is_err());
-        assert_eq!(std::fs::read(&p).unwrap(), garbage);
-
-        // A failed backup is best effort and never blocks the write it protects.
-        std::fs::write(&p, br#"[{"ok":true}]"#).unwrap();
-        let bak = backup_path(&p);
-        let _ = std::fs::remove_file(&bak);
-        std::fs::create_dir(&bak).unwrap();
-        assert!(store.save_cap_store(&[json!({"d": 4})]).is_ok());
-        assert!(std::fs::read_to_string(&p).unwrap().contains("\"d\""));
-        let _ = std::fs::remove_dir_all(&root);
-    }
 
     #[test]
     fn armed_state_needs_a_key_id_and_does_not_cross_instances() {
@@ -1722,379 +1708,6 @@ mod sibling_roster_revocation {
 }
 
 #[cfg(test)]
-mod fleet_grant_set_security {
-    //! Owner-signed fleet grant sets, end to end through the store: an owner
-    //! mints, a joined device judges and holds, the gate asks. Each test is one
-    //! attack or failure the design must survive.
-    use super::super::*;
-    use filament_cap::fleet_grants::{GrantSetJudgement, GrantSetRefusal};
-    use filament_id::{DeviceCert, FleetGrant, FleetGrantSet, UserKey};
-    use serde_json::json;
-
-    fn unique(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "fil-fg-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    const ME: [u8; 32] = [0x21; 32];
-    const BRAVO: [u8; 32] = [0x22; 32];
-
-    /// A joined device certified by `owner`, plus the owner's own store with
-    /// both devices on record.
-    fn fleet(tag: &str) -> (UserKey, DeviceStore, DeviceStore, PathBuf, PathBuf) {
-        let owner = UserKey::from_seed(&[0x41; 32]).unwrap();
-        let now = now_secs();
-        let oroot = unique(&format!("{tag}-owner"));
-        let ostore = DeviceStore::open(&oroot);
-        let me_cert = DeviceCert::certify(&owner, ME, now, 3600).unwrap();
-        let b_cert = DeviceCert::certify(&owner, BRAVO, now, 3600).unwrap();
-        std::fs::write(
-            ostore.devices_path(),
-            serde_json::to_string(&json!([
-                {"name": "charlie", "secret": "aa".repeat(32), "deviceCert": me_cert.to_json()},
-                {"name": "bravo", "secret": "bb".repeat(32), "deviceCert": b_cert.to_json()},
-            ]))
-            .unwrap(),
-        )
-        .unwrap();
-        let jroot = unique(&format!("{tag}-joined"));
-        let jstore = DeviceStore::open(&jroot);
-        jstore
-            .write_local_device_cert_record(&json!({"name": "charlie", "cert": me_cert.to_json()}))
-            .unwrap();
-        (owner, ostore, jstore, oroot, jroot)
-    }
-
-    fn cleanup(a: PathBuf, b: PathBuf) {
-        let _ = std::fs::remove_dir_all(a);
-        let _ = std::fs::remove_dir_all(b);
-    }
-
-    #[test]
-    fn an_owner_grant_reaches_its_target_and_grants_only_what_it_says() {
-        let (owner, ostore, jstore, a, b) = fleet("happy");
-        let now = now_secs();
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        let j = jstore
-            .verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now)
-            .unwrap();
-        assert_eq!(j, GrantSetJudgement::Accept);
-        assert!(jstore.fleet_grant_held(&BRAVO, "shell", now));
-        assert!(!jstore.fleet_grant_held(&BRAVO, "mount", now), "no cap it does not list");
-        assert!(!jstore.fleet_grant_held(&[0x99; 32], "shell", now), "no third party");
-        assert!(!jstore.load_cap_store().iter().any(|_| true), "never written into the cap store");
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn a_compromised_sibling_cannot_author_a_set() {
-        let (owner, _ostore, jstore, a, b) = fleet("forge");
-        let now = now_secs();
-        let sibling = UserKey::from_seed(&[0x42; 32]).unwrap();
-        let set = FleetGrantSet {
-            owner_pub: owner.public_key_bytes(), // claims to be the owner's
-            target_pub: ME,
-            epoch: 1,
-            valid_until: now + 600,
-            grants: vec![FleetGrant { subject_pub: BRAVO, cap: "shell".into(), expires: 0 }],
-        };
-        let mut blob = set.to_json();
-        blob["sig"] = json!(hex::encode(set.sign(sibling.keypair()).unwrap()));
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Refuse(GrantSetRefusal::BadSignature)
-        );
-        // Honestly signed with its own key instead: another owner, refused.
-        let mut honest = set.clone();
-        honest.owner_pub = sibling.public_key_bytes();
-        let mut blob = honest.to_json();
-        blob["sig"] = json!(hex::encode(honest.sign(sibling.keypair()).unwrap()));
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Refuse(GrantSetRefusal::OtherOwner)
-        );
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now));
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn a_set_relayed_from_another_device_or_another_fleet_is_refused() {
-        let (owner, ostore, jstore, a, b) = fleet("relay");
-        let now = now_secs();
-        // A genuine owner set about BRAVO, relayed to charlie by bravo.
-        ostore.fleet_grant_add(&BRAVO, &ME, "shell", 0).unwrap();
-        let for_bravo = ostore.mint_fleet_grant_set(&owner, &BRAVO, now, 600).unwrap();
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&for_bravo, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Refuse(GrantSetRefusal::OtherTarget)
-        );
-        // A genuine set from ANOTHER owner, about a device with our key bytes.
-        let other = UserKey::from_seed(&[0x43; 32]).unwrap();
-        let (_o2, o2store, _j2, a2, b2) = fleet("relay-other");
-        o2store.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let foreign = o2store.mint_fleet_grant_set(&other, &ME, now, 600).unwrap();
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&foreign, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Refuse(GrantSetRefusal::OtherOwner)
-        );
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now));
-        cleanup(a, b);
-        cleanup(a2, b2);
-    }
-
-    #[test]
-    fn replay_is_a_no_op_and_an_older_set_cannot_win_back_a_revoked_grant() {
-        let (owner, ostore, jstore, a, b) = fleet("replay");
-        let now = now_secs();
-        let op = owner.public_key_bytes();
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let granted = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert_eq!(jstore.verify_and_store_fleet_grants(&granted, &op, &ME, now).unwrap(), GrantSetJudgement::Accept);
-        assert_eq!(jstore.verify_and_store_fleet_grants(&granted, &op, &ME, now).unwrap(), GrantSetJudgement::Stale);
-        // The owner withdraws it: a newer epoch without the grant.
-        assert!(ostore.fleet_grant_remove(&ME, &BRAVO, "shell").unwrap());
-        let withdrawn = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert!(withdrawn["epoch"].as_u64() > granted["epoch"].as_u64());
-        assert_eq!(jstore.verify_and_store_fleet_grants(&withdrawn, &op, &ME, now).unwrap(), GrantSetJudgement::Accept);
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now));
-        // A sibling replays the OLD set that still granted it: refused as stale.
-        assert_eq!(jstore.verify_and_store_fleet_grants(&granted, &op, &ME, now).unwrap(), GrantSetJudgement::Stale);
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now));
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn a_held_owner_grant_reports_its_end_once_passed() {
-        let (owner, ostore, jstore, a, b) = fleet("ended-at");
-        let now = now_secs();
-        let op = owner.public_key_bytes();
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", now + 30).unwrap();
-        ostore.fleet_grant_add(&ME, &BRAVO, "mount", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert_eq!(jstore.verify_and_store_fleet_grants(&blob, &op, &ME, now).unwrap(), GrantSetJudgement::Accept);
-        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now), None, "still in force");
-        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now + 30), Some(now + 30));
-        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "mount", now + 3600), None, "no end, never ended");
-        assert_eq!(jstore.fleet_grant_ended_at(&[0x99; 32], "shell", now + 30), None, "not held for that subject");
-        // The owner's next set, minted after the end, no longer carries it:
-        // the end is still known.
-        let later = ostore.mint_fleet_grant_set(&owner, &ME, now + 40, 600).unwrap();
-        assert_eq!(jstore.verify_and_store_fleet_grants(&later, &op, &ME, now + 40).unwrap(), GrantSetJudgement::Accept);
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now + 40));
-        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now + 40), Some(now + 30), "the end survives the set that dropped it");
-        // Granted again: no longer reported as ended.
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let again = ostore.mint_fleet_grant_set(&owner, &ME, now + 50, 600).unwrap();
-        assert_eq!(jstore.verify_and_store_fleet_grants(&again, &op, &ME, now + 50).unwrap(), GrantSetJudgement::Accept);
-        assert_eq!(jstore.fleet_grant_ended_at(&BRAVO, "shell", now + 60), None);
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn an_expired_set_is_never_applied_and_a_held_one_lapses() {
-        let (owner, ostore, jstore, a, b) = fleet("expiry");
-        let now = now_secs();
-        let op = owner.public_key_bytes();
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 60).unwrap();
-        let until = blob["valid_until"].as_u64().unwrap();
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &op, &ME, until).unwrap(),
-            GrantSetJudgement::Refuse(GrantSetRefusal::Expired)
-        );
-        assert_eq!(jstore.verify_and_store_fleet_grants(&blob, &op, &ME, now).unwrap(), GrantSetJudgement::Accept);
-        assert!(jstore.fleet_grant_held(&BRAVO, "shell", until - 1));
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", until), "owner offline past validity: lapsed");
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn a_revoked_subject_is_left_out_of_the_next_set() {
-        let (owner, ostore, jstore, a, b) = fleet("revoked");
-        let now = now_secs();
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        ostore
-            .with_devices_mut(|arr| {
-                for d in arr.iter_mut() {
-                    if d["name"] == "bravo" {
-                        d["certRevoked"] = json!(true);
-                    }
-                }
-                Ok(())
-            })
-            .unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert!(blob["grants"].as_array().unwrap().is_empty());
-        jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap();
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now));
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn a_tampered_held_file_grants_nothing() {
-        let (owner, ostore, jstore, a, b) = fleet("tamper");
-        let now = now_secs();
-        ostore.fleet_grant_add(&ME, &BRAVO, "transfer", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap();
-        let p = jstore.root().join(FLEET_GRANTS_HELD_FILE);
-        let raw = std::fs::read_to_string(&p).unwrap().replace("\"transfer\"", "\"shell\"");
-        std::fs::write(&p, raw).unwrap();
-        assert!(!jstore.fleet_grant_held(&BRAVO, "shell", now));
-        assert!(!jstore.fleet_grant_held(&BRAVO, "transfer", now));
-        cleanup(a, b);
-    }
-
-    fn set_policy(store: &DeviceStore, v: &str) {
-        std::fs::write(store.root().join("config"), format!("name charlie\n{OWNER_GRANT_POLICY_STORE_KEY} {v}\n")).unwrap();
-    }
-
-    #[test]
-    fn under_the_default_files_policy_an_owner_shell_grant_is_held_but_not_applied() {
-        use filament_cap::fleet_grants::OwnerGrantPolicy;
-        let (owner, ostore, jstore, a, b) = fleet("pol-files");
-        let now = now_secs();
-        assert_eq!(jstore.owner_grant_policy(), OwnerGrantPolicy::Files, "no config: the default");
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        ostore.fleet_grant_add(&ME, &BRAVO, "mount", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Accept
-        );
-        assert!(jstore.fleet_grant_held(&BRAVO, "shell", now), "the signed set is kept whole");
-        assert!(!jstore.fleet_grant_applies(&BRAVO, "shell", now), "files: shell never applies");
-        assert!(jstore.fleet_grant_applies(&BRAVO, "mount", now), "files: mount applies");
-        assert_eq!(
-            jstore.fleet_grant_caps_split(&BRAVO, now),
-            (vec!["mount".to_string()], vec!["shell".to_string()])
-        );
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn an_incoming_set_cannot_set_or_widen_the_local_owner_grant_policy() {
-        use filament_cap::fleet_grants::OwnerGrantPolicy;
-        let (owner, ostore, jstore, a, b) = fleet("pol-net");
-        let now = now_secs();
-        set_policy(&jstore, "files");
-        let cfg = jstore.root().join("config");
-        let before = std::fs::read(&cfg).unwrap();
-        // A genuine owner-signed set carrying shell, with every spelling of the
-        // setting a hostile or confused owner could add riding along. The
-        // signature covers the set's own fields only; nothing else is read.
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let mut blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        blob["fleet.owner_grants"] = json!("all");
-        blob[OWNER_GRANT_POLICY_STORE_KEY] = json!("all");
-        blob["settings"] = json!({"fleet.owner_grants": "all", "fleet_owner_grants": "all"});
-        blob["policy"] = json!("all");
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Accept
-        );
-        assert_eq!(std::fs::read(&cfg).unwrap(), before, "config untouched");
-        assert_eq!(jstore.owner_grant_policy(), OwnerGrantPolicy::Files);
-        assert!(!jstore.fleet_grant_applies(&BRAVO, "shell", now), "a set carrying shell is not applied under files");
-        // The other network paths that write local state: the fleet-policy
-        // relay (revocations only) and a roster. Neither touches the setting.
-        assert_eq!(jstore.merge_owner_cap_ops(&[json!({"fleet.owner_grants": "all"})]), 0);
-        assert_eq!(std::fs::read(&cfg).unwrap(), before);
-        // And where the device never set it, receiving sets does not create it.
-        let (owner2, ostore2, jstore2, a2, b2) = fleet("pol-net-none");
-        ostore2.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        let mut blob2 = ostore2.mint_fleet_grant_set(&owner2, &ME, now, 600).unwrap();
-        blob2["fleet.owner_grants"] = json!("all");
-        jstore2.verify_and_store_fleet_grants(&blob2, &owner2.public_key_bytes(), &ME, now).unwrap();
-        assert!(!jstore2.root().join("config").exists());
-        assert_eq!(jstore2.owner_grant_policy(), OwnerGrantPolicy::Files);
-        assert!(!jstore2.fleet_grant_applies(&BRAVO, "shell", now));
-        cleanup(a, b);
-        cleanup(a2, b2);
-    }
-
-    #[test]
-    fn under_off_every_owner_set_is_refused_and_nothing_is_kept() {
-        let (owner, ostore, jstore, a, b) = fleet("pol-off");
-        let now = now_secs();
-        set_policy(&jstore, "off");
-        ostore.fleet_grant_add(&ME, &BRAVO, "transfer", 0).unwrap();
-        ostore.fleet_grant_add(&ME, &BRAVO, "mount", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Refuse(GrantSetRefusal::OwnerGrantsOff)
-        );
-        assert!(!jstore.root().join(FLEET_GRANTS_HELD_FILE).exists());
-        for c in ["transfer", "mount", "shell"] {
-            assert!(!jstore.fleet_grant_applies(&BRAVO, c, now), "{c}");
-        }
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn narrowing_the_policy_applies_at_once_to_a_set_already_held() {
-        let (owner, ostore, jstore, a, b) = fleet("pol-narrow");
-        let now = now_secs();
-        set_policy(&jstore, "all");
-        ostore.fleet_grant_add(&ME, &BRAVO, "shell", 0).unwrap();
-        ostore.fleet_grant_add(&ME, &BRAVO, "mount", 0).unwrap();
-        let blob = ostore.mint_fleet_grant_set(&owner, &ME, now, 600).unwrap();
-        assert_eq!(
-            jstore.verify_and_store_fleet_grants(&blob, &owner.public_key_bytes(), &ME, now).unwrap(),
-            GrantSetJudgement::Accept
-        );
-        assert!(jstore.fleet_grant_applies(&BRAVO, "shell", now), "all: shell applies");
-        // No new set arrives; only the local setting changes.
-        set_policy(&jstore, "files");
-        assert!(!jstore.fleet_grant_applies(&BRAVO, "shell", now), "files: shell stops at once");
-        assert!(jstore.fleet_grant_applies(&BRAVO, "mount", now));
-        set_policy(&jstore, "off");
-        assert!(!jstore.fleet_grant_applies(&BRAVO, "mount", now), "off: the held set grants nothing");
-        assert!(!jstore.fleet_grant_applies(&BRAVO, "shell", now));
-        // An unreadable value is the narrowest, not the widest.
-        set_policy(&jstore, "everything");
-        assert!(!jstore.fleet_grant_applies(&BRAVO, "mount", now));
-        cleanup(a, b);
-    }
-
-    #[test]
-    fn the_network_relay_merges_revocations_only_never_grants() {
-        // The old `fleet-policy` relay was the capability store's one network
-        // write. A grant op signed by the owner must no longer enter it.
-        let owner = UserKey::from_seed(&[0x44; 32]).unwrap();
-        let root = unique("relay-merge");
-        let store = DeviceStore::open(&root).with_owner_pub(Some(owner.public_key_bytes()));
-        let mut op = filament_cap::capability::CapOp {
-            op: filament_cap::capability::CapOpKind::Grant,
-            grantor: owner.public_key_bytes(),
-            target_kind: 0x01,
-            target: BRAVO,
-            resource: "self".into(),
-            permissions: vec!["shell".into()],
-            expires: now_secs() + 3600,
-            issued_at: now_secs(),
-            version: 1,
-            sig: [0u8; 64],
-        };
-        op.sig = filament_cap::capability::sign_cap_op(&op, owner.keypair());
-        assert_eq!(store.merge_owner_cap_ops(&[op.to_json()]), 0);
-        assert!(store.load_cap_store().is_empty());
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
-
-#[cfg(test)]
 mod ephemeral_records {
     //! An ephemeral device (runner invitation) exists while it is present: the
     //! owner removes its record, rather than keeping it as evidence, once its
@@ -2280,16 +1893,8 @@ mod forget_admission_precedence {
             revoked,
             "the record is still present and the block folds in, so the open is still denied"
         );
-        let r = Refusal::from_shell_gate(forgotten, revoked, false, None, Some("guest".into()));
-        assert_eq!(
-            r.code,
-            Code::Unrecognized,
-            "the block is a forget, even mid-write: {}",
-            r.reason
-        );
-        assert!(r.reason.contains("not recognized"), "{}", r.reason);
 
-        // Ordinary revoke / demote --to cut: the record stays, marked
+        // A device revoked in place: the record stays, marked
         // certRevoked, and no block is written. That is still a revocation.
         std::fs::remove_file(store.key_revocations_path()).unwrap();
         std::fs::write(
@@ -2309,9 +1914,6 @@ mod forget_admission_precedence {
         let revoked = store.device_cert_revoked(&key);
         assert!(!forgotten, "no block was written");
         assert!(revoked, "the kept record is marked revoked");
-        let r = Refusal::from_shell_gate(forgotten, revoked, false, None, Some("guest".into()));
-        assert_eq!(r.code, Code::CertRevoked);
-        assert_eq!(r.reason, "device revoked");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -2445,55 +2047,7 @@ mod invitation_store_tests {
         );
     }
 
-    #[test]
-    fn a_legacy_self_header_is_verified_over_its_signed_resource_id() {
-        let root = TestRoot::new();
-        let store = DeviceStore::open(root.0.clone());
-        let seed = [4u8; 32];
-        let owner = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        use ring::signature::KeyPair;
-        let owner_pub: [u8; 32] = owner.public_key().as_ref().try_into().unwrap();
-        let nonce = [9u8; 32];
-        let mut header = filament_cap::capability::CapHeader {
-            resource: filament_cap::capability::self_resource_id(&owner_pub),
-            epoch: 0,
-            owner_pub,
-            nonce,
-            floors: Vec::new(),
-            issued_at: 10,
-            prev_owner_pub: None,
-            prev_header_hash: None,
-            sig: [0u8; 64],
-        };
-        header.sig = filament_cap::capability::sign_cap_header(&header, &owner);
-        let mut stored = header.to_json();
-        stored["resource"] = json!("self");
-        assert!(store.store_owner_cap_header(&stored, &owner_pub).unwrap());
-        assert!(!store.store_owner_cap_header(&stored, &owner_pub).unwrap());
-        assert!(store.owner_cap_header().is_some());
-        let _ = std::fs::remove_dir_all(&root.0);
-    }
 
-    #[test]
-    fn an_invalid_owner_header_never_reaches_the_store() {
-        let root = TestRoot::new();
-        let store = DeviceStore::open(root.0.clone());
-        let owner = [7u8; 32];
-        let header = json!({
-            "type": "cap_header",
-            "resource": "self",
-            "epoch": 0,
-            "owner_pub": hex::encode(owner),
-            "nonce": hex::encode([1u8; 32]),
-            "floors": [],
-            "issued_at": 10,
-            "prev_owner_pub": null,
-            "prev_header_hash": null,
-            "sig": hex::encode([0u8; 64]),
-        });
-        assert!(store.store_owner_cap_header(&header, &owner).is_err());
-        assert!(!store.cap_store_path().exists());
-    }
 }
 
 /// A decision made under a `ReadSnapshot` reads the store as it was when the

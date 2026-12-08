@@ -27,12 +27,10 @@ FORBIDDEN_PEERLOOP_FEATURES = {
     "forward-server",
     "exec-server",
     "pty-server",
-    "ssh-sign",
     "ssh-bootstrap",
 }
 FORBIDDEN_REDUCED_PACKAGES = {"tunlion-overlay", "tunlion-fleet", "tunlion"}
-# `authkeys-managed` is now optional behind `ssh-bootstrap`, which the reduced
-# Core does not enable. The reduced graph has nothing inert to allow here.
+# The reduced graph has nothing inert to allow here.
 INERT_REDUCED_PACKAGES = set()
 
 

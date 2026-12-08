@@ -1,12 +1,12 @@
 # secret-write — the safe restricted-file writer, carved out of the CLI's
 # platform module. Atomic write (temp + fsync + rename) with owner-only
 # permissions: chmod 0600 on unix, an icacls per-user DACL on Windows. No app
-# coupling: pure std + Command, so the other trust crates (authkeys-managed,
-# filament-id) and the CLI all share one byte-identical secret writer.
+# coupling: pure std + Command, so the other trust crates (filament-id) and the
+# CLI all share one byte-identical secret writer.
 [package]
 name = "secret-write"
 version = "0.1.4"
-authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
+authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"

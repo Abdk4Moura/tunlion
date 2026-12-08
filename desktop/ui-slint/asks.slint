@@ -1,0 +1,447 @@
+// An ask, answered in place. The tray popover and the app window show the
+// same card (design section 4, "one mental model"):
+// - who asks for what, as a sentence ("studio asks to open folders"), and a
+//   line under it (where, who, when);
+// - Decline, then Accept, whose button names the length ("Accept for 1
+//   hour"), with the length's chevron beside it;
+// - "No end" is two steps in place: "Accept with no end", then "Yes, no end";
+// - a person asking for a shell gets one inline warning line, no modal;
+// - an ask for another device names the owner proof ("Confirm with Touch
+//   ID"), never a plain Accept;
+// - a file offer has no length: it covers that transfer only.
+// Return never presses Accept (Button's rule); Space presses the focused
+// button.
+import { Theme, Space, Radius, TypeSize, Control } from "tokens.slint";
+import { Button, ButtonKind, Choice, Icon, Icons, Mark, SelectList, StatusDot, Words } from "components.slint";
+
+export struct AskRow {
+    id: int,
+    peer: string,
+    // "files", "shell", "folders": the capability in the words people use.
+    what: string,
+    // "studio asks to open folders", "media-pc wants to send you 2 files".
+    title: string,
+    // "on this Mac · your device · asked 2m ago".
+    sub: string,
+    // One inline warning ("A shell lets jane do anything you can on this
+    // Mac."), or none.
+    warn: string,
+    // A quiet line under the title: the files offered, or who else can
+    // answer an ask for another device.
+    note: string,
+    // 0: this device answers, with a length. 1: a file offer (no length).
+    // 2: an ask for another device: the owner answers, with proof.
+    kind: int,
+    // The owner proof can run here (kind 2); else its button waits, and
+    // `owner-why` says why.
+    owner-ready: bool,
+    owner-why: string,
+    // "noend": the second step of Accept with no end. "touch": the owner
+    // proof is under way.
+    step: string,
+    focused: bool,
+    lengths: [Choice],
+    picked: int,
+    // This row's answer is under way.
+    busy: bool,
+    // Some answer is under way: every row waits.
+    locked: bool,
+    // Answered while it was open ("Accepted for 1 hour", "Declined", "No
+    // longer waiting"): the row stays in its place, without controls.
+    done: string,
+    // What a screen reader says for the row.
+    spoken: string,
+}
+
+// Accept and its length: one button that names the length, and a chevron
+// that opens the lengths.
+component SplitAccept inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> spoken;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <bool> has-lengths: true;
+    in property <string> length-spoken;
+    in-out property <bool> choosing;
+    callback clicked;
+    spacing: 0px;
+    horizontal-stretch: 0;
+    alignment: start;
+    Button {
+        text: root.text;
+        spoken: root.spoken;
+        icon: root.icon;
+        kind: root.primary ? ButtonKind.primary : ButtonKind.secondary;
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+    if root.has-lengths: Rectangle {
+        // When the lengths close (a choice, Escape), the keyboard comes
+        // back to the chevron, not nowhere.
+        property <bool> open: root.choosing;
+        changed open => {
+            if (!self.open) {
+                cfs.focus();
+            }
+        }
+        width: 28px;
+        height: Control.height;
+        border-radius: Radius.control;
+        border-width: 1px;
+        border-color: root.choosing ? Theme.ink : root.primary ? Theme.ink : Theme.rule;
+        background: root.primary ? Theme.ink : (cta.has-hover ? Theme.soft : Theme.surf);
+        opacity: root.enabled ? 1 : 0.5;
+        accessible-role: button;
+        accessible-label: root.length-spoken;
+        accessible-enabled: root.enabled;
+        accessible-expanded: root.choosing;
+        accessible-action-default => {
+            if (root.enabled) {
+                root.choosing = !root.choosing;
+            }
+        }
+        Icon {
+            x: (parent.width - 10px) / 2;
+            y: (parent.height - 10px) / 2;
+            size: 10px;
+            commands: Icons.chev-down;
+            tone: root.primary ? Theme.inv : Theme.sub;
+        }
+        cta := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: pointer;
+            clicked => {
+                cfs.focus();
+                root.choosing = !root.choosing;
+            }
+        }
+        cfs := FocusScope {
+            focus-on-click: false;
+            enabled: root.enabled;
+            key-pressed(e) => {
+                if (e.text == " " || e.text == "\n") {
+                    root.choosing = !root.choosing;
+                    return accept;
+                }
+                if (e.text == Key.Escape && root.choosing) {
+                    root.choosing = false;
+                    return accept;
+                }
+                reject
+            }
+        }
+        if cfs.has-focus: Rectangle {
+            x: -3px;
+            y: -3px;
+            width: parent.width + 6px;
+            height: parent.height + 6px;
+            border-radius: Radius.control + 3px;
+            border-width: Control.ring;
+            border-color: Theme.ink;
+        }
+    }
+}
+
+export component AskCard inherits Rectangle {
+    in property <AskRow> ask;
+    // The popover links to the window's page for the asker; the window shows
+    // its own Details unless the ask is pinned on that page.
+    in property <bool> show-details: true;
+    // The window: a file offer also offers "Always accept from X…".
+    in property <bool> wide: false;
+    callback pick(int);
+    callback accept-ask();
+    // "Yes, no end": the second, explicit press of Accept with no end. The
+    // only way a card grants no end (common::answer::plan).
+    callback accept-no-end();
+    callback decline-ask();
+    callback details();
+    // "Always accept from X…": Settings, with the choice open.
+    callback always();
+    // Cancel the owner proof under way.
+    callback cancel();
+    property <bool> choosing;
+    // The second step of Accept with no end, in place.
+    property <bool> no-end-step: ask.step == "noend";
+    property <bool> no-end: ask.picked >= 0 && ask.picked < ask.lengths.length && ask.lengths[ask.picked].value == "never";
+    property <string> length-label: ask.picked >= 0 && ask.picked < ask.lengths.length ? ask.lengths[ask.picked].label : "";
+    property <bool> live: ask.done == "" && ask.step != "touch";
+    border-radius: Radius.control;
+    border-width: ask.focused && ask.done == "" ? 1px : 0px;
+    // The one accent: the ask the notification was clicked for.
+    border-color: Theme.acc;
+    accessible-role: list-item;
+    accessible-label: ask.spoken;
+    accessible-item-selectable: false;
+    VerticalLayout {
+        padding-left: ask.focused ? Space.s8 : 0px;
+        padding-right: ask.focused ? Space.s8 : 0px;
+        padding-top: Space.s8;
+        padding-bottom: 10px;
+        spacing: Space.s8;
+        HorizontalLayout {
+            spacing: Space.s8;
+            VerticalLayout {
+                spacing: Space.s2;
+                horizontal-stretch: 1;
+                accessible-role: none;
+                Text {
+                    text: root.ask.title;
+                    font-size: TypeSize.body;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.ask.sub;
+                    font-size: TypeSize.small;
+                    color: Theme.sub;
+                    overflow: elide;
+                }
+            }
+            if root.live && root.show-details: VerticalLayout {
+                alignment: start;
+                Button {
+                    kind: ButtonKind.quiet;
+                    height: 20px;
+                    text: "Details";
+                    spoken: "Details for " + root.ask.peer + "'s ask, in the window";
+                    clicked => {
+                        root.details();
+                    }
+                }
+            }
+        }
+        // The note and the warning stay once the ask is answered, so the
+        // row keeps its height and nothing below moves under the pointer;
+        // answered, they are muted and silent, not read again beside the
+        // outcome.
+        if root.ask.note != "" && root.ask.done == "": Text {
+            text: root.ask.note;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+        }
+        if root.ask.note != "" && root.ask.done != "": Text {
+            text: root.ask.note;
+            accessible-role: none;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+        }
+        if root.ask.warn != "" && !root.no-end-step && root.ask.done == "": HorizontalLayout {
+            spacing: Space.s4 + 2px;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.warn;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: 13px;
+                    commands: Icons.warn;
+                    tone: Theme.warn;
+                }
+            }
+            Text {
+                text: root.ask.warn;
+                font-size: TypeSize.small;
+                color: Theme.warn;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+        if root.ask.warn != "" && !root.no-end-step && root.ask.done != "": HorizontalLayout {
+            spacing: Space.s4 + 2px;
+            accessible-role: none;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: 13px;
+                    commands: Icons.warn;
+                    tone: Theme.sub;
+                }
+            }
+            Text {
+                text: root.ask.warn;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                accessible-role: none;
+            }
+        }
+        // The owner proof under way: the row waits, with the pulse.
+        if root.ask.done == "" && root.ask.step == "touch": HorizontalLayout {
+            spacing: Space.s8;
+            VerticalLayout {
+                alignment: center;
+                Mark {
+                    size: 16px;
+                    pulse: true;
+                }
+            }
+            Text {
+                text: Words.proof + "…";
+                font-size: TypeSize.body;
+                color: Theme.ink;
+                vertical-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Cancel";
+                clicked => {
+                    root.cancel();
+                }
+            }
+        }
+        // The second step of Accept with no end.
+        if root.live && root.no-end-step: VerticalLayout {
+            spacing: Space.s8;
+            HorizontalLayout {
+                spacing: Space.s8;
+                Button {
+                    text: "Cancel";
+                    spoken: "Cancel, keep " + root.ask.peer + "'s ask waiting";
+                    enabled: !root.ask.locked;
+                    clicked => {
+                        root.no-end-step = false;
+                    }
+                }
+                Button {
+                    text: "Yes, no end";
+                    spoken: "Yes, " + root.ask.peer + " keeps " + root.ask.what + " with no end";
+                    kind: ButtonKind.primary;
+                    enabled: !root.ask.locked;
+                    clicked => {
+                        root.accept-no-end();
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+            Text {
+                text: root.ask.peer + " keeps this until you end it.";
+                font-size: TypeSize.small;
+                color: Theme.sub;
+            }
+        }
+        // Decline before Accept: the first button grants nothing. While an
+        // answer is under way, every row's controls wait, dimmed.
+        if root.live && !root.no-end-step: HorizontalLayout {
+            spacing: Space.s8;
+            Button {
+                text: "Decline";
+                spoken: "Decline " + root.ask.peer + "'s ask for " + root.ask.what;
+                enabled: !root.ask.locked;
+                clicked => {
+                    root.decline-ask();
+                }
+            }
+            if root.ask.kind == 1: Button {
+                text: "Accept";
+                spoken: "Accept " + root.ask.what + " from " + root.ask.peer;
+                kind: root.ask.focused ? ButtonKind.primary : ButtonKind.secondary;
+                enabled: !root.ask.locked;
+                clicked => {
+                    root.accept-ask();
+                }
+            }
+            if root.ask.kind == 0: SplitAccept {
+                text: root.no-end ? "Accept with no end" : "Accept for " + root.length-label;
+                spoken: root.no-end ? "Accept " + root.ask.peer + " for " + root.ask.what + " with no end" : "Accept " + root.ask.peer + " for " + root.ask.what + " for " + root.length-label;
+                primary: root.ask.focused;
+                enabled: !root.ask.locked;
+                length-spoken: "Change how long " + root.ask.peer + " gets " + root.ask.what + ", now " + root.length-label;
+                choosing <=> root.choosing;
+                clicked => {
+                    if (root.no-end) {
+                        root.no-end-step = true;
+                    } else {
+                        root.accept-ask();
+                    }
+                }
+            }
+            if root.ask.kind == 2: SplitAccept {
+                text: "Confirm with " + Words.proof;
+                spoken: root.ask.owner-ready ? "Confirm with " + Words.proof + ": " + root.ask.peer + " gets " + root.ask.what + " for " + root.length-label : "Confirm with " + Words.proof + ", not available yet: " + root.ask.owner-why;
+                primary: root.ask.focused;
+                enabled: !root.ask.locked && root.ask.owner-ready;
+                // One length offered: nothing to choose, no chevron.
+                has-lengths: root.ask.lengths.length > 1;
+                length-spoken: "Change how long " + root.ask.peer + " gets " + root.ask.what + ", now " + root.length-label;
+                choosing <=> root.choosing;
+                clicked => {
+                    root.accept-ask();
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+            if root.ask.kind == 1 && root.wide: VerticalLayout {
+                alignment: center;
+                Button {
+                    kind: ButtonKind.quiet;
+                    height: 20px;
+                    text: "Always accept from " + root.ask.peer + "…";
+                    clicked => {
+                        root.always();
+                    }
+                }
+            }
+        }
+        if root.ask.kind == 2 && !root.ask.owner-ready && root.live: Text {
+            text: root.ask.owner-why;
+            font-size: TypeSize.small;
+            color: Theme.sub;
+            wrap: word-wrap;
+        }
+        // Answered: the row keeps its height, so nothing below it moves
+        // under the pointer.
+        if root.ask.done != "": HorizontalLayout {
+            height: 32px;
+            spacing: Space.s8;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.ask.done;
+            if root.ask.done != "Declined" && root.ask.done != "No longer waiting": VerticalLayout {
+                alignment: center;
+                StatusDot { }
+            }
+            Text {
+                text: root.ask.done;
+                font-size: TypeSize.body;
+                font-weight: 600;
+                color: Theme.sub;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                accessible-role: none;
+            }
+        }
+        if root.choosing && root.live: SelectList {
+            take-focus: true;
+            choices: root.ask.lengths;
+            picked: root.ask.picked;
+            spoken: "Lengths";
+            dismissed => {
+                root.choosing = false;
+            }
+            chosen(i) => {
+                root.pick(i);
+                root.choosing = false;
+            }
+        }
+    }
+    // The rule under an unmarked ask.
+    if !ask.focused || ask.done != "": Rectangle {
+        y: parent.height - 1px;
+        height: 1px;
+        background: Theme.rule;
+        accessible-role: none;
+    }
+}

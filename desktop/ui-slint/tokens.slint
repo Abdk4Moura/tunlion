@@ -1,6 +1,6 @@
-// tunlion's design tokens for native (Slint) surfaces: the popover now, the
-// app window later. The colours are the browser UI's (frontend/src/ui/
-// theme.js), so a native surface and the dashboard read as one app.
+// tunlion's design tokens for native (Slint) surfaces: the popover and the
+// app window. The colours are the browser UI's (frontend/src/ui/
+// theme.js), so a native surface and the browser client read as one app.
 //
 // The rules the tokens encode:
 // - spacing is a 4 pt scale; a new number gets a named token here first;
@@ -58,13 +58,14 @@ export global Radius {
     out property <length> panel: 10px;
 }
 
-// The six type sizes, largest first.
+// The type sizes, largest first: six for text, and one for a code read
+// out loud.
 export global TypeSize {
     // A window's page title.
     out property <length> display: 22px;
     // A section title in a window.
     out property <length> title: 18px;
-    // A surface's own heading (the popover's "tunlion on dovm").
+    // A surface's own heading (the popover's "tunlion on dvps").
     out property <length> heading: 14px;
     // Body text, buttons, fields.
     out property <length> body: 13px;
@@ -72,6 +73,8 @@ export global TypeSize {
     out property <length> small: 12px;
     // Section labels (upper case), badges.
     out property <length> label: 11px;
+    // A pairing code, read out across a room (the one size above display).
+    out property <length> code: 32px;
 }
 
 // Control sizes shared by every component.
@@ -83,4 +86,7 @@ export global Control {
     // The focus ring: its width and its gap outside the control.
     out property <length> ring: 2px;
     out property <length> ring-gap: 1px;
+    // An on/off switch.
+    out property <length> switch-width: 30px;
+    out property <length> switch-height: 18px;
 }

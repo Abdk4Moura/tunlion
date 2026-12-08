@@ -3,20 +3,21 @@
 #
 #   TUNLION_BIN=/path/to/tunlion ./forward-refusal-gates.sh
 #
-# This gate exists because there was none. Every other gate in this directory is
-# a same-host fixture, and a same-host fixture cannot produce the state that
-# broke: a peer whose L2 acceptor is OFF. #268 was found by hand across two
-# machines over a WAN, and nothing in CI would have caught it or would catch its
-# return. The acceptor here runs with L2 genuinely disabled, in its own config
-# dir, which reproduces that state on one host.
+# This gate exists because there was none: #268 was found by hand across two
+# machines. A peer that refuses every tunnel is reproduced on one host by a
+# daemon whose access engine refuses the port: charlie has alpha enrolled but
+# shares nothing, so a forward to its localhost is "not shared" there. bravo
+# has alpha enrolled and shares the ports below (expose, which publishes them
+# and grants members connect), so a forward to them is allowed. A forward
+# targets the peer's localhost, which rule 6 keeps out of LAN-like reach.
 #
 # Gates:
-#   A  a forward to an acceptor with L2 OFF fails FAST, at startup: it asks the
-#      peer once before claiming "ready" and exits nonzero on its refusal   (#268)
-#   B  and the user is told the peer refused, with the reason              (#232)
+#   A  a forward to a peer that refuses the port fails FAST, at startup: it asks
+#      the peer once before claiming "ready" and exits nonzero on its refusal (#268)
+#   B  and the user is told the peer refused, with the engine's reason      (#232)
 #   C  it never claims "ready" or that the peer forwarded anything         (#232)
-#   D  with L2 ON and a live target, the same forward still works          (control)
-#   E  with L2 ON and NOTHING on the remote port, the forward stays up,
+#   D  to a peer that allows it, with a live target, the forward works      (control)
+#   E  to that peer with NOTHING on the remote port, the forward stays up,
 #      explains the refusal ONCE on its own stderr, and counts every failed
 #      connection (and only connections, never its probes) in its exit line
 #   F  with a local daemon that has NO link to the (offline) peer, the forward
@@ -71,6 +72,26 @@ BDIR="$WORK/bravo"
 # not enrol bravo at all.
 start_acceptor "$DA"
 enroll_delegate bravo --allow transfer,mount
+enroll_delegate charlie --allow transfer
+# Each peer's own access store enrols alpha; bravo is not explicit-only (it
+# serves listening ports to its members), charlie is.
+# bravo shares the two ports the forwards below reach on its localhost
+# (expose before setup: the access store publishes them and grants members
+# connect). Rule 6 excludes localhost from LAN-like reach, so an unshared
+# localhost port is refused even to a member.
+for p in 39777 39998; do
+  # Saved even with no daemon to bind it yet (expose then exits nonzero, by
+  # design); the store's setup reads the saved binding.
+  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" expose "$p" >/dev/null 2>&1
+  grep -q "\"port\": *$p\b\|\"port\":$p\b" "$WORK/bravo/expose.json" 2>/dev/null \
+    || fixture_die "setup: bravo did not save the share of $p"
+done
+for d in bravo:off charlie:on; do
+  env TUNLION_CONFIG_DIR="$WORK/${d%%:*}" "$BIN" set explicit-only "${d##*:}" >/dev/null 2>&1 \
+    || fixture_die "setup: set explicit-only on ${d%%:*} failed"
+  access_allow "$WORK/${d%%:*}" "$DA" >"$WORK/${d%%:*}-access.log" 2>&1 \
+    || fixture_die "setup: ${d%%:*} could not enrol alpha: $(tail -3 "$WORK/${d%%:*}-access.log")"
+done
 
 # ...and then stop it, deliberately. With a local daemon up, `forward` takes the
 # WARM path (ctl::try_open bridges through the daemon) instead of the cold one,
@@ -91,8 +112,10 @@ if ! env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q bravo; th
   exit 2
 fi
 
-# $1 = "on"|"off" (L2 on the acceptor), starts bravo's daemon in its own dir
+# $1 = "on" (bravo, which allows the forward) | "off" (charlie, which refuses
+# the port): starts that peer's daemon in its own dir and points FWD_PEER at it.
 ACCEPTOR_PID=""
+FWD_PEER=bravo
 start_acceptor_l2() {
   # Kill the PREVIOUS acceptor by pid. `pkill -f TUNLION_CONFIG_DIR=...` matched
   # nothing: `env VAR=v prog` execs prog, so the assignment is in the
@@ -105,15 +128,11 @@ start_acceptor_l2() {
     kill -9 "$ACCEPTOR_PID" 2>/dev/null
   fi
   env TUNLION_CONFIG_DIR="$BDIR" "$BIN" down >/dev/null 2>&1
+  env TUNLION_CONFIG_DIR="$WORK/charlie" "$BIN" down >/dev/null 2>&1
   sleep 2
-  if [ "$1" = on ]; then
-    env TUNLION_CONFIG_DIR="$BDIR" TUNLION_L2=1 "$BIN" --server "$SERVER" up --dir "$WORK/bdrop" \
-      >"$WORK/up-$1.log" 2>&1 &
-  else
-    # No TUNLION_L2, no --shell: l2_enabled is false. This is the #268 state.
-    env TUNLION_CONFIG_DIR="$BDIR" "$BIN" --server "$SERVER" up --dir "$WORK/bdrop" \
-      >"$WORK/up-$1.log" 2>&1 &
-  fi
+  if [ "$1" = on ]; then FWD_PEER=bravo; else FWD_PEER=charlie; fi
+  env TUNLION_CONFIG_DIR="$WORK/$FWD_PEER" "$BIN" --server "$SERVER" up --dir "$WORK/$FWD_PEER-drop" \
+    >"$WORK/up-$1.log" 2>&1 &
   ACCEPTOR_PID=$!
   FIX_PIDS+=($ACCEPTOR_PID)
   sleep 6
@@ -134,7 +153,7 @@ run_forward() {
   # whole suite instead of reporting that the forward never came up.
   FORWARD_UP=0; FORWARD_EXITED=0; FWD_RC=""; FWD_SECS=""; CURL_RC=""; ELAPSED=""
   local s0; s0=$(date +%s)
-  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward "bravo:$rport" --lport "$lport" \
+  env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" forward "$FWD_PEER:$rport" --lport "$lport" \
     >"$WORK/fwd-$lport.log" 2>&1 &
   local fpid=$!
   echo $fpid >"$WORK/fwd.pid"
@@ -177,7 +196,7 @@ run_forward() {
 }
 
 # ------------------------------------------------------------ gates A, B, C
-say "forward-refusal gates A/B/C: acceptor with L2 OFF"
+say "forward-refusal gates A/B/C: a peer whose engine refuses the port"
 start_acceptor_l2 off
 run_forward 39801 39999
 fwd=$(tr -d '\r' <"$WORK/fwd-39801.log" | sed 's/\x1b\[[0-9;]*[A-Za-z]//g')
@@ -196,7 +215,7 @@ else
 fi
 
 if printf '%s\n' "$fwd" | grep -qi 'refused the connection' \
-   && printf '%s\n' "$fwd" | grep -qi 'tunnelling is off'; then
+   && printf '%s\n' "$fwd" | grep -qi 'not shared'; then
   ok "gateB: the refusal reached the user with its reason"
 else
   bad "gateB: the peer refused and the forward never said why (#232)"
@@ -221,7 +240,7 @@ else
 fi
 
 # ---------------------------------------------------------------- gate D
-say "forward-refusal gate D: acceptor with L2 ON and a live target (control)"
+say "forward-refusal gate D: a peer that allows the forward, with a live target (control)"
 start_acceptor_l2 on
 # A real target on the acceptor side, so a working forward has something to serve.
 ( cd "$WORK" && $PYV -m http.server 39777 >/dev/null 2>&1 & echo $! >"$WORK/http.pid" )

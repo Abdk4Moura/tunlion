@@ -127,12 +127,10 @@ internal fun removalNotice(receipt: CoreRemovalReceipt): CoreRemovalNotice {
                 val horizon = receipt.refusedUntil?.let { " until ${instantText(it)}" }.orEmpty()
                 lines += "A key block now refuses the old device key$horizon."
             }
-            if (receipt.grantsRevoked > 0) lines += "${receipt.grantsRevoked} owner-signed grant(s) were revoked."
         }
         CoreRemovalMode.CUT_OFF -> {
             lines += "The device record was kept on this phone and marked revoked."
             if (receipt.keyBlockWritten) lines += "A key block was also written."
-            if (receipt.grantsRevoked > 0) lines += "${receipt.grantsRevoked} grant(s) were revoked."
         }
         CoreRemovalMode.RESTORE -> {
             if (receipt.keyBlocksLifted.isEmpty()) {

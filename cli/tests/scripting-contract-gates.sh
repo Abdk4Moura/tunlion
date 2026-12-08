@@ -30,13 +30,23 @@
 #   K3   a corrupt devices.json: `devices`, `devices --json` and `send --to`
 #        exit 2 naming the file, and nothing writes over it. It listed no
 #        devices with exit 0 and `send --to` said "no such device" (3).
-#   K5   an EMPTY devices.json or revoked-keys.json, or a corrupt caps.json:
+#   K5   an EMPTY devices.json or revoked-keys.json:
 #        exit 2 (corrupt_state) naming the file, which stays as it was. An
 #        empty devices.json listed "No devices yet." with exit 0 and an
 #        empty revoked-keys.json silently dropped every revocation.
 #   K4   `send --code --json`: the code arrives on stdout as an event line
 #        first, then progress events, then the result object. It was on
 #        stderr only.
+#   K6   `add --for person --via code --json` with no terminal: the code is
+#        the first stdout line, joining with it pairs, and the result line
+#        says `"outcome":"paired"`. It refused for want of a terminal.
+#   K6b  the same with `--for device` on an owner: `"outcome":"member"`.
+#   K6c  the same joined by a device with its own identity: never
+#        `member` (`external`): nothing was certified.
+#   K7   its stdin is a pipe that closes (the program showing the code went
+#        away): add ends within seconds with one failure object.
+#   K8   `add --allow shell --expires 10m --json` with no terminal is still
+#        refused (exit 2): only `--for` codes are for a program.
 #
 # J5 mounts a small tmpfs, so it needs passwordless sudo (GitHub's ubuntu
 # runners have it). Without it the script REFUSES (exit 2) rather than report
@@ -46,6 +56,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/lib/backend.sh"
+# shellcheck source=cli/tests/lib/access.sh
+source "$HERE/lib/access.sh"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
 case "$BIN" in /*) ;; *) BIN="$(pwd)/$BIN" ;; esac
 PORT=8147
@@ -99,6 +111,9 @@ kill "$ADAEMON" 2>/dev/null; sleep 2
 if ! TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null | grep -q boxb; then
   echo "setup: boxb did not join"; tail -5 "$WORK/add.log" "$WORK/join.log"; exit 2
 fi
+# boxa sends to boxb's daemon on an owner grant of files in boxb's access store.
+access_allow "$DB" "$DA" files >"$WORK/grant.log" 2>&1 \
+  || { echo "setup: files grant on boxb failed"; cat "$WORK/grant.log"; exit 2; }
 DROP="$WORK/B-drop"; mkdir -p "$DROP"
 start_b() {
   env TUNLION_CONFIG_DIR="$DB" "$BIN" --server "$SERVER" up --dir "$1" >>"$WORK/B-up.log" 2>&1 &
@@ -348,10 +363,9 @@ printf '{garbage\n' >"$DK3/devices.json"
 env TUNLION_CONFIG_DIR="$DK3" timeout 20 "$BIN" devices >"$WORK/k3-dev.out" 2>"$WORK/k3-dev.err"; r1=$?
 env TUNLION_CONFIG_DIR="$DK3" timeout 20 "$BIN" devices --json >"$WORK/k3-json.out" 2>"$WORK/k3-json.err"; r2=$?
 env TUNLION_CONFIG_DIR="$DK3" timeout 30 "$BIN" --server "$SERVER" send "$WORK/small.bin" --to boxb >"$WORK/k3-send.out" 2>&1; r3=$?
-env TUNLION_CONFIG_DIR="$DK3" timeout 20 "$BIN" grant boxb shell -y >"$WORK/k3-grant.out" 2>&1; r4=$?
-echo "## devices rc=$r1 devices --json rc=$r2 send rc=$r3 grant rc=$r4"
+echo "## devices rc=$r1 devices --json rc=$r2 send rc=$r3"
 cat "$WORK/k3-dev.err" "$WORK/k3-json.out"
-if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] && [ "$r4" != 0 ] \
+if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] \
    && grep -q "devices.json" "$WORK/k3-dev.err" && grep -q "devices.json" "$WORK/k3-send.out" \
    && [ "$(cat "$DK3/devices.json")" = "{garbage" ] \
    && "$PYV" - "$WORK/k3-json.out" <<'PY'
@@ -365,11 +379,11 @@ PY
 then
   ok "K3: corrupt devices.json: devices, devices --json and send exit 2 naming it; nothing overwrote it"
 else
-  bad "K3: corrupt devices.json (devices=$r1 json=$r2 send=$r3 grant=$r4)"
-  cat "$WORK/k3-send.out" "$WORK/k3-grant.out"
+  bad "K3: corrupt devices.json (devices=$r1 json=$r2 send=$r3)"
+  cat "$WORK/k3-send.out"
 fi
 
-say "K5: an EMPTY devices.json / revoked-keys.json, or a corrupt caps.json, is refused by name and left alone"
+say "K5: an EMPTY devices.json / revoked-keys.json is refused by name and left alone"
 DK5="$WORK/cfg-K5"; cp -a "$DA" "$DK5"
 : >"$DK5/devices.json"
 env TUNLION_CONFIG_DIR="$DK5" timeout 20 "$BIN" devices >"$WORK/k5-dev.out" 2>"$WORK/k5-dev.err"; r1=$?
@@ -378,17 +392,13 @@ env TUNLION_CONFIG_DIR="$DK5" timeout 30 "$BIN" --server "$SERVER" send "$WORK/s
 DK5R="$WORK/cfg-K5R"; cp -a "$DA" "$DK5R"
 : >"$DK5R/revoked-keys.json"
 env TUNLION_CONFIG_DIR="$DK5R" timeout 20 "$BIN" devices >"$WORK/k5-rev.out" 2>"$WORK/k5-rev.err"; r4=$?
-DK5C="$WORK/cfg-K5C"; cp -a "$DA" "$DK5C"
-printf '[{' >"$DK5C/caps.json"
-env TUNLION_CONFIG_DIR="$DK5C" timeout 20 "$BIN" devices >"$WORK/k5-caps.out" 2>"$WORK/k5-caps.err"; r5=$?
-echo "## empty devices.json: devices=$r1 json=$r2 send=$r3; empty revoked-keys.json: devices=$r4; corrupt caps.json: devices=$r5"
-cat "$WORK/k5-dev.err" "$WORK/k5-json.out" "$WORK/k5-rev.err" "$WORK/k5-caps.err"
-if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] && [ "$r4" = 2 ] && [ "$r5" = 2 ] \
+echo "## empty devices.json: devices=$r1 json=$r2 send=$r3; empty revoked-keys.json: devices=$r4"
+cat "$WORK/k5-dev.err" "$WORK/k5-json.out" "$WORK/k5-rev.err"
+if [ "$r1" = 2 ] && [ "$r2" = 2 ] && [ "$r3" = 2 ] && [ "$r4" = 2 ] \
    && grep -q "devices.json" "$WORK/k5-dev.err" && grep -q "devices.json" "$WORK/k5-send.out" \
-   && grep -q "revoked-keys.json" "$WORK/k5-rev.err" && grep -q "caps.json" "$WORK/k5-caps.err" \
+   && grep -q "revoked-keys.json" "$WORK/k5-rev.err" \
    && [ -e "$DK5/devices.json" ] && [ ! -s "$DK5/devices.json" ] \
    && [ -e "$DK5R/revoked-keys.json" ] && [ ! -s "$DK5R/revoked-keys.json" ] \
-   && [ "$(cat "$DK5C/caps.json")" = "[{" ] \
    && ! grep -qi "no devices yet" "$WORK/k5-dev.out" \
    && "$PYV" - "$WORK/k5-json.out" <<'PY'
 import json, sys
@@ -399,10 +409,10 @@ assert d["ok"] is False and d["error"]["code"] == "corrupt_state" and d["error"]
 assert "devices.json" in d["error"]["message"], d
 PY
 then
-  ok "K5: empty devices.json, empty revoked-keys.json and corrupt caps.json exit 2 (corrupt_state) naming the file; none was written over"
+  ok "K5: empty devices.json and empty revoked-keys.json exit 2 (corrupt_state) naming the file; none was written over"
 else
-  bad "K5: empty/truncated state file (devices=$r1 json=$r2 send=$r3 revoked=$r4 caps=$r5)"
-  cat "$WORK/k5-dev.out" "$WORK/k5-send.out" "$WORK/k5-rev.out" "$WORK/k5-caps.out"
+  bad "K5: empty/truncated state file (devices=$r1 json=$r2 send=$r3 revoked=$r4)"
+  cat "$WORK/k5-dev.out" "$WORK/k5-send.out" "$WORK/k5-rev.out"
 fi
 
 say "K4: send --json with a code prints the code on stdout before it ends"
@@ -443,6 +453,133 @@ then
 else
   bad "K4: code send --json (rc=$rc code='$CODE')"
   tail -5 "$WORK/k4.err"; tail -5 "$WORK/k4-recv.log"
+fi
+
+say "K6: add --via code --json prints the pairing code on stdout first, and the code works"
+DK6="$WORK/cfg-K6"; mkdir -p "$DK6"
+env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" add --for person --name pal --via code --json \
+  >"$WORK/k6.json" 2>"$WORK/k6.err" &
+K6PID=$!
+CODE6=""
+for _ in $(seq 1 30); do
+  CODE6=$("$PYV" -c 'import json,sys
+l=open(sys.argv[1]).readline()
+d=json.loads(l) if l.strip() else {}
+print(d.get("code","") if d.get("event")=="code" else "")' "$WORK/k6.json" 2>/dev/null)
+  [ -n "$CODE6" ] && break
+  sleep 0.5
+done
+echo "## code from stdout: '$CODE6'"
+[ -n "$CODE6" ] && env TUNLION_CONFIG_DIR="$DK6" timeout 60 "$BIN" --server "$SERVER" join "$CODE6" -y \
+  >"$WORK/k6-join.log" 2>&1
+jrc=$?
+wait "$K6PID"; rc=$?
+echo "## add rc=$rc join rc=$jrc"; cat "$WORK/k6.json"
+if [ -n "$CODE6" ] && [ "$rc" = 0 ] && [ "$jrc" = 0 ] && "$PYV" - "$WORK/k6.json" "$CODE6" <<'PY'
+import json, sys
+docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ev = docs[0]
+assert ev == {"event": "code", "code": sys.argv[2]}, ev
+assert all("event" not in d for d in docs[1:]), docs
+# The result line names what the pairing became: a person is paired.
+assert docs[-1].get("ok") is True and docs[-1].get("outcome") == "paired", docs
+PY
+then
+  ok "K6: add --via code --json: the code event first on stdout; joining with it pairs; the result says paired"
+else
+  bad "K6: add --via code --json (rc=$rc join=$jrc code='$CODE6')"
+  tail -5 "$WORK/k6.err"; tail -5 "$WORK/k6-join.log"
+fi
+
+# One `add --via code --json` run in the background: its code from the first
+# stdout line, then (optionally) a join with it from a fresh config.
+k_add() { # NAME KIND OUT
+  env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" add --for "$2" --name "$1" --via code --json >"$3" 2>"$3.err" &
+  KPID=$!
+  KCODE=""
+  for _ in $(seq 1 30); do
+    KCODE=$("$PYV" -c 'import json,sys
+l=open(sys.argv[1]).readline()
+d=json.loads(l) if l.strip() else {}
+print(d.get("code","") if d.get("event")=="code" else "")' "$3" 2>/dev/null)
+    [ -n "$KCODE" ] && break
+    sleep 0.5
+  done
+}
+
+say "K6b: add --for device --via code --json on an owner device: the joiner becomes one of its devices"
+DK6B="$WORK/cfg-K6b"; mkdir -p "$DK6B"
+k_add laptop6b device "$WORK/k6b.json"
+[ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6B" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6b-join.log" 2>&1
+jrc=$?
+wait "$KPID"; rc=$?
+echo "## add rc=$rc join rc=$jrc"; cat "$WORK/k6b.json"
+if [ -n "$KCODE" ] && [ "$rc" = 0 ] && [ "$jrc" = 0 ] && "$PYV" - "$WORK/k6b.json" <<'PY'
+import json, sys
+docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert docs[0].get("event") == "code", docs
+assert docs[-1].get("ok") is True and docs[-1].get("outcome") == "member", docs
+PY
+then
+  ok "K6b: add --for device --via code --json: certified, and the result says member"
+else
+  bad "K6b: add --for device --via code --json (rc=$rc join=$jrc code='$KCODE')"
+  tail -5 "$WORK/k6b.json.err"; tail -5 "$WORK/k6b-join.log"
+fi
+
+say "K6c: add --for device --via code --json joined by a device with its own identity: external, never member"
+DK6C="$WORK/cfg-K6c"; mkdir -p "$DK6C"
+env TUNLION_CONFIG_DIR="$DK6C" "$BIN" init --name boxc --recovery-file "$DK6C/rec.txt" --yes >/dev/null 2>&1
+k_add laptop6c device "$WORK/k6c.json"
+[ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6C" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6c-join.log" 2>&1
+jrc=$?
+wait "$KPID"; rc=$?
+echo "## add rc=$rc join rc=$jrc"; cat "$WORK/k6c.json"
+if [ -n "$KCODE" ] && "$PYV" - "$WORK/k6c.json" <<'PY'
+import json, sys
+docs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+assert docs[0].get("event") == "code", docs
+last = docs[-1]
+assert last.get("ok") is True and last.get("outcome") == "external", docs
+PY
+then
+  ok "K6c: a joiner of another owner is never reported as member"
+else
+  bad "K6c: add --for device reported a joiner of another owner as member (rc=$rc join=$jrc)"
+  tail -5 "$WORK/k6c.json.err"; tail -5 "$WORK/k6c-join.log"
+fi
+
+say "K7: add --via code --json whose stdin pipe closes withdraws the code (the program showing it went away)"
+K7FIFO="$WORK/k7.fifo"; mkfifo "$K7FIFO"
+env TUNLION_CONFIG_DIR="$DA" timeout 120 "$BIN" --server "$SERVER" add --for person --name pal7 --via code --json <"$K7FIFO" >"$WORK/k7.json" 2>"$WORK/k7.err" &
+K7PID=$!
+exec 7>"$K7FIFO"
+for _ in $(seq 1 30); do grep -q '"event":"code"' "$WORK/k7.json" 2>/dev/null && break; sleep 0.5; done
+shown=$(grep -c '"event":"code"' "$WORK/k7.json" 2>/dev/null)
+exec 7>&-
+t0=$(date +%s)
+wait "$K7PID"; rc=$?
+took=$(( $(date +%s) - t0 ))
+echo "## code shown=$shown rc=$rc after ${took}s"; cat "$WORK/k7.json"
+if [ "$shown" = 1 ] && [ "$rc" != 0 ] && [ "$took" -le 10 ] && grep -q '"ok":false' "$WORK/k7.json"; then
+  ok "K7: closing the pipe ended add in ${took}s with one failure object; the code is withdrawn"
+else
+  bad "K7: add outlived its closed stdin pipe (shown=$shown rc=$rc took=${took}s)"
+  tail -5 "$WORK/k7.err"
+fi
+
+say "K8: temporary access under --json with no terminal is still refused (exit 2): only --for codes are for a program"
+# The documented temporary-access line (README), with --json and no terminal.
+env TUNLION_CONFIG_DIR="$DA" timeout 30 "$BIN" --server "$SERVER" add --allow shell --expires 10m --json </dev/null >"$WORK/k8.json" 2>"$WORK/k8.err"
+rc=$?
+echo "## rc=$rc"; cat "$WORK/k8.json"; tail -3 "$WORK/k8.err"
+# Refused for want of a person, not for its arguments: no code, and not a
+# usage complaint about the values.
+if [ "$rc" = 2 ] && ! grep -q '"event":"code"' "$WORK/k8.json" && ! grep -q "unknown --allow" "$WORK/k8.json" "$WORK/k8.err"; then
+  ok "K8: add --allow shell --expires 10m --json without a terminal: exit 2, no code"
+else
+  bad "K8: temporary access under --json with no terminal (rc=$rc)"
+  tail -5 "$WORK/k8.err"
 fi
 
 # ========================================================================= sum =

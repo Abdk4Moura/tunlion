@@ -63,7 +63,7 @@ function xtermTheme(T, accent) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 // The scripted "alive" session: types commands, prints output, loops gently.
-async function runSession(term, T, accent, alive, host = 'do-vm') {
+async function runSession(term, T, accent, alive, host = 'dvps') {
   const prompt = `${BOLD}${fg(accent)}root@${host}${RST}${fg(T.dim)}:${RST}${fg(T.recv)}~${RST}${fg(T.sub)}$ ${RST}`
   const type = async (s, base = 42) => {
     for (const ch of s) {
@@ -85,7 +85,7 @@ async function runSession(term, T, accent, alive, host = 'do-vm') {
     { cmd: 'uptime', out: [` 14:22:07 up 6 days,  2:14,  1 user,  load average: ${fg(T.ok)}0.04${RST}, 0.08, 0.02`] },
     { cmd: 'tunlion devices', out: [
       `  pixel-6a   ${fg(T.dim)}(channel 14c4ee23)${RST}`,
-      `  popos      ${fg(T.dim)}(channel aab6b53d)${RST}  ${fg(accent)}[transfer, shell]${RST}`,
+      `  studio     ${fg(T.dim)}(channel aab6b53d)${RST}  ${fg(accent)}[transfer, shell]${RST}`,
     ] },
     { cmd: 'echo "hello from the browser"', out: ['hello from the browser'] },
   ]
@@ -103,7 +103,7 @@ async function runSession(term, T, accent, alive, host = 'do-vm') {
 }
 
 // ---- the xterm instance (one per style mount; theme updates live) ----
-function XTermView({ T, accent, font, fontSize = 13.5, host = 'do-vm' }) {
+function XTermView({ T, accent, font, fontSize = 13.5, host = 'dvps' }) {
   const hostRef = useRef(null)
   const termRef = useRef(null)
   const fitRef = useRef(null)
@@ -162,8 +162,8 @@ function RouteChip({ T, accent }) {
 // devices show a "shell" button. Clicking it opens a scoped `terminal · <device>`
 // tab beside transfers (riding the already-trusted connection). Default = clean.
 const DEVICES = [
-  { name: 'do-vm', online: true, shell: true },
-  { name: 'popos', online: true, shell: true },
+  { name: 'dvps', online: true, shell: true },
+  { name: 'studio', online: true, shell: true },
   { name: 'pixel-6a', online: false, shell: false },
 ]
 
@@ -242,7 +242,7 @@ function NativePane({ T, accent, font }) {
             </div>
           ))}
           <div style={{ marginTop: 'auto', fontSize: 10.5, color: T.faint, lineHeight: 1.5 }}>
-            devices running <span style={{ color: T.dim }}>tunlion up --shell</span> show a terminal.
+            devices that grant this one shell show a terminal.
           </div>
         </div>
         {/* right: transfers + on-demand terminal tabs */}
@@ -311,7 +311,7 @@ function GlassWindow({ T, accent, font }) {
             <span style={{ width: 11, height: 11, borderRadius: 11, background: '#28C840' }} />
           </span>
           <span style={{ marginLeft: 8, fontFamily: font, fontSize: 12.5, color: T.text, display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <Dot c={accent} glow />do-vm
+            <Dot c={accent} glow />dvps
           </span>
           <span style={{ marginLeft: 'auto' }}><RouteChip T={T} accent={accent} /></span>
         </div>
@@ -329,7 +329,7 @@ function FullBleed({ T, accent, font }) {
   return (
     <div style={{ position: 'absolute', inset: 0, background: T.bg, color: T.text, fontFamily: font, display: 'flex', flexDirection: 'column' }}>
       <div style={{ height: 40, display: 'flex', alignItems: 'center', gap: 12, padding: '0 16px', borderBottom: `1px solid ${T.line}` }}>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}><Dot c={accent} glow />do-vm</span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}><Dot c={accent} glow />dvps</span>
         <RouteChip T={T} accent={accent} />
         <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 16, color: T.dim, fontSize: 14 }}>
           <span style={{ cursor: 'default' }}>⤢</span><span style={{ cursor: 'default' }}>✕</span>

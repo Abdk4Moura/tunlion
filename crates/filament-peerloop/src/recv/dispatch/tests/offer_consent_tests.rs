@@ -4,12 +4,12 @@ use super::offer_has_consent;
 /// its help says a code never asks. The code's own sender is accepted.
 #[test]
 fn a_code_is_consent_and_nothing_else_is() {
-    assert!(offer_has_consent(false, false, false, false, false, true));
+    assert!(offer_has_consent(false, false, false, false, true));
     // A room offer from an unproven stranger still asks.
-    assert!(!offer_has_consent(false, false, false, false, false, false));
-    // The daemon never treats a code as consent: it holds no code.
-    assert!(!offer_has_consent(true, false, false, false, false, true));
-    assert!(offer_has_consent(true, false, false, true, false, false));
+    assert!(!offer_has_consent(false, false, false, false, false));
+    // A daemon has no person to consent: only the access engine admits an
+    // offer there, whatever the frame or the link claims.
+    assert!(!offer_has_consent(true, true, true, true, true));
 }
 
 #[test]

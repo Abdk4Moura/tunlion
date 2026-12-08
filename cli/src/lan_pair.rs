@@ -30,6 +30,7 @@ use crate::ui;
 const FRAME_TYPES: &[&str] = &[
     "pake-msg",
     "pake-confirm",
+    "pake-refused",
     "identity-expose",
     "identity-expose-ack",
     "pair-name",
@@ -84,6 +85,7 @@ fn ceremony_frame_kind(v: &Value, confirmed: bool) -> Result<&'static str> {
     Ok(match kind {
         "pake-msg" => "pake-msg",
         "pake-confirm" => "pake-confirm",
+        "pake-refused" => "pake-refused",
         "pair-name" => "pair-name",
         "lan-hello" => "lan-hello",
         "identity-expose" => "identity-expose",
@@ -149,7 +151,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                 if let Some(cert) = my_cert.as_ref() {
                     let sign = |m: &[u8]| crate::overlay::overlay_sign_possession(m).ok();
                     if let Some(payload) = crate::pair_cmd::build_identity_expose(
-                        cer.k().map(|k| k.as_slice()).unwrap_or(&[]),
+                        cer.k().map(|k| k.as_slice()).expect("a confirmed ceremony holds its session key"),
                         &my_fp,
                         &their_fp,
                         cer.caps_canon(),
@@ -175,9 +177,15 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
         let frame = pair_read(&mut link.recv).await.context("pairing frame")?;
         let kind = ceremony_frame_kind(&frame, cer.secret().is_some())?;
         match kind {
-            "pake-msg" | "pake-confirm" => match cer.on_signal(&frame, Some(fps)) {
+            "pake-msg" | "pake-confirm" | "pake-refused" => match cer.on_signal(&frame, Some(fps)) {
                 PakeInbound::Consumed => {}
-                PakeInbound::Abort(why) => bail!("pairing REFUSED: {why}"),
+                PakeInbound::Abort(why) => {
+                    // Tell the other side the code did not match.
+                    if let Some(refusal) = cer.take_refusal() {
+                        let _ = pair_write(&mut link.send, &refusal).await;
+                    }
+                    bail!("pairing REFUSED: {why}")
+                }
                 PakeInbound::Ignored => bail!("pairing REFUSED: unexpected non-PAKE frame"),
                 PakeInbound::Reply(reply) => pair_write(&mut link.send, &reply).await?,
             },
@@ -411,7 +419,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
     if let Some(cert) = outcome.cert.as_ref() {
         cert.verify(now).map_err(|e| anyhow!("the peer certificate does not verify: {e}"))?;
         if crate::fleet_support::device_key_revoked(&cert.device_pub, now) || crate::device_view::device_cert_revoked(&cert.device_pub) {
-            bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in: tunlion promote {requested}");
+            bail!("{requested} paired, but its certified key is refused here (forgotten or revoked). To let it back in, on your owner device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
         }
     }
     let records: Vec<Value> = match std::fs::read_to_string(crate::devices_path()) {
@@ -420,7 +428,7 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
         Err(e) => return Err(anyhow!("cannot read devices.json: {e}")),
     };
     if records.iter().any(|d| d["name"].as_str() == Some(&requested)) && crate::device_view::device_record_revoked(&requested) {
-        bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in: tunlion promote {requested}");
+        bail!("{requested} paired, but it is REVOKED on this device, so it stays refused. To let it back in, on your owner device: tunlion devices forget {w} -y, then enrol it again with tunlion add --for {w}", w = crate::refusal::word(&requested));
     }
     if outcome.cert.is_none() {
         identity::check_fail_closed(&records, &requested, None)?;
@@ -454,6 +462,17 @@ pub fn persist_plain(outcome: &Outcome) -> Result<String> {
                 // the missing required metadata honestly.
                 return Err(anyhow!("stored the pairing but could not stage its provisional identity: {e}; the durable record was kept, no success is claimed"));
             }
+            // The introduction, in the access store, as a pairing over the
+            // server records it: a `Pair` for the peer's key and the default
+            // grant (files) made under it, ending together (24 h).
+            let until = crate::pair_cmd::introduce_paired(&cert.device_pub, &crate::pair_cmd::default_device_ceiling(), false, None)
+                .map_err(|e| anyhow!("stored the pairing but could not record its introduction in the access store: {e:#}; the device record was kept, and this device grants it nothing until it is paired again"))?;
+            ui::say(&format!(
+                "  {} {final_name} may {} on this device until {}",
+                ui::paint(ui::Tone::Ok, ui::glyph_ok()),
+                crate::pair_cmd::plain_caps(&crate::pair_cmd::default_device_ceiling()),
+                filament_peerloop::consent::clock_text(until, filament_peerloop::access_store::now_utc_secs())
+            ));
             ui::say(&format!(
                 "  {} {} paired and saved on this device",
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),

@@ -393,6 +393,67 @@ mod lan_resolution_tests {
     }
 }
 
+/// Whether the identity proof `link` holds still binds the transport it rides
+/// now: a proof made on a direct link's exporter holds only on that exporter,
+/// and one made on DTLS fingerprints only while the link is still that WebRTC
+/// channel (no channel binding). Sync, for [`crate::access_gate::peer_device_key`].
+pub fn proof_holds(link: &Link) -> bool {
+    let Some((proven, _)) = &link.identity_proven_fps else {
+        return false;
+    };
+    let now = link.transport.as_ref().and_then(|t| t.channel_binding()).map(|b| exporter_fps(&b));
+    if proven.starts_with("EXPORTER ") {
+        now.as_deref() == Some(proven.as_str())
+    } else {
+        now.is_none()
+    }
+}
+
+/// What a link-bound identity proof (`0x03`) signs for `link`: its transport's
+/// own channel binding when it has one (a direct link's TLS exporter, which a
+/// relay terminating either leg cannot reproduce), else the DTLS fingerprints
+/// of its WebRTC peer. Both ends read the same value off the same transport.
+pub async fn proof_fps(link: &Link) -> Option<(String, String)> {
+    transport_proof_fps(link.transport.as_ref(), link.peer.as_deref()).await
+}
+
+/// [`proof_fps`] of a transport `t` and the WebRTC peer `peer` that carries it
+/// (when it is a WebRTC link): `t`'s channel binding when it has one, else the
+/// peer's DTLS fingerprints. The binding is first hashed under its own label,
+/// so the value an identity proof signs is never the one another use of the
+/// same exporter signs.
+pub async fn transport_proof_fps(
+    t: Option<&Arc<dyn Transport>>,
+    peer: Option<&filament_transport::net::Peer>,
+) -> Option<(String, String)> {
+    if let Some(binding) = t.and_then(|t| t.channel_binding()) {
+        let b = exporter_fps(&binding);
+        return Some((b.clone(), b));
+    }
+    match peer {
+        Some(p) => p.fingerprints().await,
+        None => None,
+    }
+}
+
+/// The identity-proof form of a channel binding: SHA-256 of
+/// `tunlion-identity-link-v1\0` and the binding, as `EXPORTER <HEX>`.
+pub fn exporter_fps(binding: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"tunlion-identity-link-v1\0");
+    h.update(binding);
+    format!("EXPORTER {}", hex::encode_upper(h.finalize()))
+}
+
+static NEXT_TRANSPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A process-unique transport id for a new or replaced transport. Monotonic and
+/// never reused, unlike an allocator address.
+pub fn next_transport_id() -> u64 {
+    NEXT_TRANSPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Link {
     /// WebRTC peer connection. `None` for a rung-1 direct link (no ICE/DTLS
     /// negotiation, it rides authenticated QUIC), so every WebRTC-only call
@@ -424,7 +485,7 @@ pub struct Link {
     /// only; never the fleet shared RV). A live binding makes the link the pair
     /// at adoption (`adopt_direct`).
     pub lan_binding: Option<LanBinding>,
-    /// The devices.json PETNAME this link proved as (the cap-store key). Set on a
+    /// The devices.json PETNAME this link proved as. Set on a
     /// verified `pair-proof` (WebRTC) or at birth for a direct link (already
     /// identity-bound). `None` until proven. Capability lookups (e.g. the `shell`
     /// gate) MUST key on this, NOT on `name` (a presence display string that may
@@ -456,6 +517,21 @@ pub struct Link {
     pub peer_daemon: bool,
     /// Identity cert device_pub (set when identity-expose is verified).
     pub identity_device_pub: Option<[u8; 32]>,
+    /// The device key this link proved by a verified overlay announce: the
+    /// announce is signed by the overlay key (which is the device key) over
+    /// this link's channel binding. Set only where the announce verified
+    /// (`l3_verified`), so a link on an access channel that never paired
+    /// still has a key the access engine can decide on. Never a name.
+    pub announced_device_pub: Option<[u8; 32]>,
+    /// A monotonic identity for this link's transport, assigned when the link
+    /// is created and again whenever a DIFFERENT transport is attached. Never
+    /// reused, so a proof can never carry over to a later transport.
+    pub transport_id: u64,
+    /// On which transport epoch this link already answered a verified prover
+    /// with our own proof. One answer per EPOCH: a rebuilt transport is asked
+    /// again, and a second answer on the same one would start a proof exchange
+    /// between two honest peers.
+    pub pair_proof_answered_epoch: Option<(u32, u64)>,
     /// Identity cert user_pub (set when identity-expose is verified).
     pub identity_user_pub: Option<[u8; 32]>,
     /// Binding strength of the identity fields (set alongside them).
@@ -467,6 +543,10 @@ pub struct Link {
     pub identity_state: IdentityState,
     /// Identity cert expiry (unix seconds). None = no cert resolved.
     pub identity_cert_expires: Option<u64>,
+    /// The DTLS fingerprints (ours, theirs) the identity was proven on by a
+    /// link-bound (`0x03`) proof. A proof holds only while the link's
+    /// current fingerprints are these: a rebuilt transport proves again.
+    pub identity_proven_fps: Option<(String, String)>,
     /// Principal kind: OwnerDevice or Delegated { caps }. A Delegated
     /// principal CANNOT exist without its ceiling — the compiler enforces it.
     pub principal_kind: PrincipalKind,
@@ -479,8 +559,8 @@ pub struct Link {
 impl Link {
     /// The name to SHOW for this peer. A known device proves into its local
     /// petname (`verified_name`); show that, so one device reads consistently as
-    /// (e.g.) `dovm` everywhere instead of flipping between the petname and the
-    /// peer's broadcast display name (`name`, e.g. `Abdul's server`). The
+    /// (e.g.) `dvps` everywhere instead of flipping between the petname and the
+    /// peer's broadcast display name (`name`, e.g. `Alice's server`). The
     /// broadcast name is the fallback only for an unverified / unknown peer.
     pub fn shown(&self) -> &str {
         self.verified_name.as_deref().unwrap_or(&self.name)
@@ -548,12 +628,10 @@ impl Link {
     /// delegated principal with an empty ceiling and expiry zero.
     /// Admit a same-owner FLEET device: identity proven, no ceiling, not owner.
     ///
-    /// Deliberately NOT `admit_delegated`. That pins an auth-key ceiling, and the
-    /// ceiling check is unconditional and purely restrictive, so the empty
-    /// ceiling a sibling starts with denied everything before the fleet policy
-    /// was consulted. `trusted` stays false here for the same reason it does
-    /// there: binding=Proven is what authorizes, and `trusted` leaks into the
-    /// legacy_ok gates.
+    /// Deliberately NOT `admit_delegated`, which records an invitation
+    /// ceiling. `trusted` stays false: it is the pair-proof flag, and a fleet
+    /// link holds no pair secret. What the device may do is the access
+    /// engine's decision over its proven key.
     pub fn admit_fleet(&mut self, owner_pub: [u8; 32], device_pub: [u8; 32], expires: u64) {
         self.identity_user_pub = Some(owner_pub);
         self.identity_device_pub = Some(device_pub);
@@ -584,17 +662,14 @@ impl Link {
         matches!(&self.principal_kind, PrincipalKind::FleetSibling) && !self.trusted
     }
 
-    /// How this peer stands with us, for the overlay's inbound gate: a fleet
-    /// device enrolled with owner proof, a device that joined with an
-    /// invitation, or a peer we paired.
-    pub fn l3_relation(&self) -> PeerRelation {
-        if self.fleet_proven() {
-            PeerRelation::Member
-        } else if matches!(&self.principal_kind, PrincipalKind::Delegated { .. }) {
-            PeerRelation::KeyJoined
-        } else {
-            PeerRelation::Paired
-        }
+    /// Admitted as a same-owner sibling by a verified fleet-hello
+    /// (`admit_fleet`), with or without a record name yet. An identity proof
+    /// alone never makes a link admitted: it keeps an admitted sibling one,
+    /// and never makes one ([`crate::identity::principal_after_proof`]).
+    pub fn fleet_admitted(&self) -> bool {
+        matches!(&self.principal_kind, PrincipalKind::FleetSibling)
+            && self.identity_binding == BindingStrength::Proven
+            && self.identity_device_pub.is_some()
     }
 
     pub fn fleet_proven(&self) -> bool {
@@ -616,33 +691,17 @@ impl Link {
         caps: Vec<String>,
     ) {
         // A delegated principal acts UNDER the owner's user identity (the auth
-        // key issuer), so it presents user_pub = owner_pub. evaluate()'s owner
-        // shortcut then authorizes, but ONLY after the auth-key caps ceiling
-        // (checked first) has passed — so a transfer-only key gets transfer and
-        // is denied shell/mount. This is the delegation grant.
+        // key issuer), so it presents user_pub = owner_pub. Its proven device
+        // key is what the access engine decides on.
         self.identity_user_pub = Some(owner_pub);
         self.identity_device_pub = Some(device_pub);
         self.identity_binding = BindingStrength::Proven;
         self.identity_state = IdentityState::Resolved;
         self.identity_cert_expires = Some(expires);
         self.principal_kind = PrincipalKind::Delegated { caps };
-        // NOTE: deliberately do NOT set self.trusted. binding=Proven satisfies
-        // cap_trust_floor under authoritative mode, and the auth-key caps ceiling
-        // (auth_key_caps ∩ owner_effective) bounds the principal. Setting trusted
-        // would leak into legacy_ok for gates that read it directly (e.g. mount),
-        // handing an ephemeral borrower an unbounded, un-ceilinged grant.
+        // NOTE: deliberately do NOT set self.trusted: it is the pair-proof
+        // flag, and this link holds no pair secret.
     }
-}
-
-/// How a peer stands with this device, for the overlay's inbound gate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerRelation {
-    /// A fleet device enrolled with owner proof.
-    Member,
-    /// A device that joined the fleet with an invitation (an auth key).
-    KeyJoined,
-    /// Paired with this device, not in its fleet.
-    Paired,
 }
 
 /// The CLI half of the petname rule: the two fields `filament_peerloop`'s
@@ -881,6 +940,15 @@ pub struct Conn {
     /// reconnect paths are untouched. Defaults false, so the send-side and
     /// connecting-phase `on_stuck` callers are unaffected.
     pub recv_done: bool,
+    /// Links this receive cut because the access store freezes or removes
+    /// their device, as (pid, display name). A one-shot receive reads them as
+    /// refusals: its sender is gone and was told why, so nothing will come.
+    pub cut_senders: Vec<(String, String)>,
+    /// Links whose identity proof is of another tunlion version, as (pid,
+    /// the line saying which side to update). A one-shot receive ends with
+    /// it as a refusal instead of waiting for a proof that cannot come.
+    /// (pid, the name the link is shown under, the line).
+    pub version_refusals: Vec<(String, String, &'static str)>,
     /// rung-1 (TUNLION_DIRECT): in-flight direct-QUIC attempts, keyed by peer
     /// sid. While an attempt is pending we do NOT establish WebRTC for that peer
     /// (sequential, per the design review, avoids two transports racing to
@@ -898,11 +966,11 @@ pub struct Conn {
     /// Is the rung-1 direct-QUIC path allowed for THIS session? Normally this is
     /// just `direct::direct_enabled()` (the TUNLION_DIRECT/TUNLION_L2 env gate),
     /// but ANY long-lived acceptor must ALSO take it even when those env vars are
-    /// unset: the L2/ssh ACCEPTOR (`up --shell`) AND the plain `up` daemon. An
+    /// unset: the `up` daemon, which is the L2/ssh acceptor. An
     /// acceptor that doesn't silently drops the initiator's `transport-offer` AND
     /// builds its own WebRTC peer dialing back, colliding with the initiator's
-    /// offer (GLARE), which for `up --shell` stalls at "stuck while connecting" and
-    /// for a plain `up` (two mutually-known daemons) loops the supersede churn and
+    /// offer (GLARE), which for a shell stalls at "stuck while connecting" and
+    /// for two mutually-known daemons loops the supersede churn and
     /// never settles to one link. Answering the direct dial instead is sequential,
     /// authenticated, and rides the reachable host candidate (e.g. the Tailscale
     /// link), so it neither glares nor depends on cross-NAT ICE. Set via
@@ -974,8 +1042,6 @@ pub struct StoreView {
     pub devices: Vec<(String, String)>,
     pub revoked_records: HashSet<String>,
     pub fleet_rv_present: bool,
-    /// Whether the capability engine is authoritative (a config read).
-    pub cap_authoritative: bool,
     /// What identity resolution reads, per paired device name, when the read
     /// was made for an event that adopts a link (`read_with_identity`).
     pub identity: Option<HashMap<String, IdentityFacts>>,
@@ -991,6 +1057,8 @@ pub struct StoreView {
 #[derive(Debug, Clone)]
 pub struct IdentityFacts {
     pub cert: Option<filament_id::DeviceCert>,
+    /// The record's key is proven on each link, never inferred from it.
+    pub proves_key: bool,
     pub ceiling: Option<Vec<String>>,
     pub principal: Option<crate::host::PersistedPrincipal>,
 }
@@ -1004,7 +1072,6 @@ impl StoreView {
             devices,
             revoked_records,
             fleet_rv_present: host.fleet_rv_present(),
-            cap_authoritative: host.cap_authoritative(),
             identity: None,
             files: None,
         }
@@ -1020,7 +1087,8 @@ impl StoreView {
             .map(|(name, _)| {
                 let cert = host.device_cert_for(name);
                 let principal = cert.as_ref().map(|c| host.persisted_principal_for_cert(c));
-                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal })
+                let proves_key = host.device_proves_key(name);
+                (name.clone(), IdentityFacts { cert, ceiling: host.principal_ceiling_for(name), principal, proves_key })
             })
             .collect();
         view.identity = Some(identity);
@@ -1093,6 +1161,76 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
 }
 
 impl Conn {
+    /// May this link carry a SEND to its target yet? Only a transport that
+    /// authenticated itself, or a link that proved the device key:
+    ///
+    /// - a code ceremony authenticated the session;
+    /// - a direct link is keyed by the pair secret (its QUIC handshake proved
+    ///   possession);
+    /// - a LAN link carries its authenticated device reservation;
+    /// - anything else must reach an authenticated device key, which means the
+    ///   peer proved the pairing secret over THIS link and passed the identity
+    ///   possession challenge, or its overlay announce proved its key.
+    ///
+    /// A roster channel hash only says which link might be the device. It is a
+    /// dial hint and never authority, so the matches on `expected_secret` that
+    /// select a target do not satisfy this. Callers ask at the POINT OF USE,
+    /// immediately before writing an offer or any file metadata.
+    pub fn link_may_carry(
+        &self,
+        pid: &str,
+        use_code: bool,
+        target: Option<&(String, String)>,
+    ) -> bool {
+        if use_code {
+            return true;
+        }
+        let Some(l) = self.links.get(pid) else { return false };
+        if l.direct || l.lan_binding.is_some() {
+            return true;
+        }
+        // A proved link may carry only as the TARGET: it must carry the
+        // target's pair secret (the channel match that selected it), and the
+        // peer must have proved possession over this link. A proved key alone
+        // is never enough, so a refactor cannot widen this by accident.
+        let Some((name, secret)) = target else { return false };
+        // A record whose pair secret its own page can read (a browser,
+        // `provesKey`) is proved only by the key-possession gate; a pair-secret
+        // proof says nothing about the device there.
+        if self.host.device_proves_key(name.as_str()) {
+            return false;
+        }
+        if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
+            return false;
+        }
+        let proven = crate::access_gate::peer_device_key(l);
+        // When the store holds the target's key, the proved key must BE that
+        // key. Hosts that expose no certificate fall back to "an authenticated
+        // key over the target's secret", which is the binding the proof made.
+        match self.host.device_cert_for(name.as_str()) {
+            Some(cert) => proven == Some(cert.device_pub),
+            None => proven.is_some(),
+        }
+    }
+
+    /// An identity for the exact transport a proof was verified on. A rebuilt,
+    /// replaced or re-adopted transport has a different epoch, so a proof can
+    /// never carry over to it. `(generation, monotonic transport id)`.
+    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, u64)> {
+        let l = self.links.get(pid)?;
+        Some((l.generation, l.transport_id))
+    }
+
+    /// A verified overlay announce on `pid` proved `key` (the overlay key is
+    /// the device key). Recorded on the link so the access engine can decide
+    /// on it and a warm request can be placed by it; a link that already
+    /// authenticated another key keeps it (`access_gate::identity_or_announced`).
+    pub fn note_announced_key(&mut self, pid: &str, key: [u8; 32]) {
+        if let Some(l) = self.links.get_mut(pid) {
+            l.announced_device_pub = Some(key);
+        }
+    }
+
     /// A peer's `caps` arrived on `pid`: note whether the far end said it is
     /// the device's daemon (`"daemon": true`). Sticky: a pid is one process,
     /// so a later `caps` without it (an older build) does not unsay it.
@@ -1103,6 +1241,36 @@ impl Conn {
             }
         }
     }
+}
+
+/// Whether `link` may carry what is meant for the device recorded as `name`:
+/// always, unless that record's key proves itself (`provesKey`, a browser),
+/// in which case only a link that proved exactly that key by possession, on
+/// the DTLS fingerprints it has now (`current`: ours, theirs).
+pub fn link_proves_recorded_key(
+    host: &dyn HostServices,
+    link: &Link,
+    name: &str,
+    current: Option<(&str, &str)>,
+) -> bool {
+    if !host.device_proves_key(name) {
+        return true;
+    }
+    let Some(key) = host.device_cert_for(name).map(|c| c.device_pub) else { return false };
+    let same_link = match (&link.identity_proven_fps, current) {
+        (Some((a, b)), Some((c, d))) => same_fps((a, b), (c, d)),
+        _ => false,
+    };
+    link.identity_binding == BindingStrength::Proven && link.identity_device_pub == Some(key) && same_link
+}
+
+/// Two fingerprint pairs name the same link (either order, any case).
+pub fn same_fps(x: (&str, &str), y: (&str, &str)) -> bool {
+    let norm = |(a, b): (&str, &str)| {
+        let (a, b) = (a.trim().to_ascii_uppercase(), b.trim().to_ascii_uppercase());
+        if a <= b { (a, b) } else { (b, a) }
+    };
+    norm(x) == norm(y)
 }
 
 /// [`warm_link_for`] against a snapshot of the device store: `devices` as
@@ -1152,9 +1320,8 @@ fn with_link_observations<R>(
 ) -> R {
     // Eligibility is "do I know WHO this link reaches", because the caller is
     // asking to route a request AT that peer. `l.trusted` is a narrower thing:
-    // the legacy blanket-trust flag, which a fleet link deliberately never sets
-    // (its identity comes from a verified certificate, and `admit_delegated`
-    // avoids `trusted` precisely so it cannot leak into the legacy_ok gates).
+    // the pair-proof flag, which a fleet link never sets (its identity comes
+    // from a verified certificate).
     // Testing only `trusted` made every fleet sibling ineligible for the warm
     // path, so `shell`/`open` fell through to a cold dial for a peer we hold no
     // secret for and reported it as unreachable while a healthy link sat right
@@ -1194,6 +1361,7 @@ fn with_link_observations<R>(
             idle_ms: l.transport.as_ref().map_or(u64::MAX, |t| t.idle_ms()),
             age_ms: l.established_at.map(|t| t.elapsed().as_millis() as u64),
             peer_daemon: l.peer_daemon,
+            device_key: crate::access_gate::peer_device_key(l),
         })
         .collect();
     f(&links)
@@ -1249,6 +1417,8 @@ impl Conn {
             digest: DigestTracker::default(),
             sources: SourceRouting::default(),
             recv_done: false,
+            cut_senders: Vec::new(),
+            version_refusals: Vec::new(),
             direct_pending: SimHashMap::default(),
             refused: SimHashMap::default(),
             direct: DirectRaceState::default(),
@@ -1308,6 +1478,14 @@ impl Conn {
 
     pub fn link(&self, pid: &str) -> Option<&Link> {
         self.links.get(pid)
+    }
+
+    /// [`proof_fps`] of link `pid`.
+    pub async fn proof_fps(&self, pid: &str) -> Option<(String, String)> {
+        match self.links.get(pid) {
+            Some(l) => proof_fps(l).await,
+            None => None,
+        }
     }
 
     /// A NAME for this peer to show a person, never its signaling id: the
@@ -1500,6 +1678,10 @@ impl Conn {
         claim_active: bool,
     ) -> bool {
         if let Some(l) = self.link_mut(pid) {
+            let same = l.transport.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t));
+            if !same {
+                l.transport_id = next_transport_id();
+            }
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
         }
@@ -1644,6 +1826,50 @@ impl Conn {
         }
     }
 
+    /// Whether a `known-peer` roster push for this pid can change nothing.
+    /// The server re-pushes the roster on every (re)subscribe and sync tick,
+    /// so a push for a link that is already live, bound to the same secret,
+    /// and past any slot decision is a duplicate: `maybe_adopt` only repeats
+    /// what the link's ChannelReady did, and `start_direct` has nothing to dial
+    /// (its flap-cooldown commit is deferred to the next real dial, the moment
+    /// it matters). A reconnect removes the link first, so a real re-dial is
+    /// never skipped.
+    pub fn roster_push_changes_nothing(
+        &self,
+        pid: &str,
+        name: &str,
+        secret: &str,
+        uid: Option<&str>,
+    ) -> bool {
+        let Some(l) = self.links.get(pid) else { return false };
+        if l.expected_secret.as_ref() != Some(&(name.to_string(), secret.to_string())) {
+            return false;
+        }
+        if !l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead()) {
+            return false;
+        }
+        // A stale link of the same install would be superseded: real work.
+        if uid.is_some()
+            && self
+                .links
+                .iter()
+                .any(|(sid, other)| {
+                    sid != pid && other.uid.as_deref().is_some() && other.uid.as_deref() == uid
+                })
+        {
+            return false;
+        }
+        // Claiming a staged binding is real work.
+        if self.builds.pending_bindings.contains_key(pid) {
+            return false;
+        }
+        // The one remaining side effect is claiming a free or deferred slot.
+        match self.active.as_deref() {
+            None => false,
+            Some(a) => !self.digest.deferred_left.contains_key(a),
+        }
+    }
+
     /// Track a roster entry and (re)connect to it. `want_active` marks it as
     /// the intended transfer target if it passes the target filters and no
     /// target exists yet. Returns true if this peer is (now) the active one.
@@ -1708,6 +1934,10 @@ impl Conn {
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
+            // The routing slot follows the same device across its reconnect (a
+            // transfer must not lose its target), but the proof does NOT: every
+            // offer and accept is gated on the replacement transport's own
+            // epoch, so an unproven replacement carries nothing.
             if was_active {
                 self.note_active(&peer_id);
             }
@@ -1756,7 +1986,30 @@ impl Conn {
         if want_active && !binding_allows {
             self.log.debug("tunlion: ADOPT refused: peer is not the authenticated code sender");
         }
+        // A send target must be a link that can actually carry the send: a
+        // roster channel hash can make a link look like the device, so claiming
+        // the slot on adoption is what let an unproven session take the target
+        // before the point-of-use gate ever ran. A code-receive session
+        // authenticated by its ceremony may claim; every other link must
+        // authenticate itself or prove.
+        // Adoption claims a self-authenticating transport (or a code session),
+        // or an ALREADY PROVEN link: the target is the binding the link itself
+        // was built with, so a proved link may claim while an unproven channel
+        // match may not. With no link yet the claim is target SELECTION for the
+        // asynchronous build (room adoption); every offer and accept is still
+        // proof-gated when that link installs.
+        let link_target = self.links.get(&peer_id).and_then(|l| l.expected_secret.clone());
+        let may_carry_now = if self.links.contains_key(&peer_id) {
+            self.link_may_carry(
+                &peer_id,
+                self.active_binding.is_some(),
+                link_target.as_ref(),
+            )
+        } else {
+            true
+        };
         if want_active
+            && may_carry_now
             && binding_allows
             && (self.active.is_none() || active_deferred)
             && self.targetable(&name, peer_uid.as_deref())
@@ -3210,7 +3463,7 @@ mod relay_privacy_tests {
                 false, // not relay mode
                 None,
                 false,
-                true, // direct requested, as `up --shell` does
+                true, // direct requested, as the `up` daemon does
                 Arc::new(crate::host::NoLog),
                 Arc::new(crate::host::NoHost),
             );

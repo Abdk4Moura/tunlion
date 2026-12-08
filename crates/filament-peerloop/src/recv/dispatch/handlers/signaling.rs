@@ -651,9 +651,15 @@ impl RecvLoop<'_> {
             // rung-1: known device = both CLIs; try direct QUIC first.
             let (n, sec) = (n.clone(), sec.clone());
             conn.file_roster_entry(&v);
-            conn.start_direct(&pid, &n, &sec).await;
-            let r = conn.maybe_adopt(&v, true).await;
-            peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
+            // The server re-pushes the roster on every (re)subscribe and sync
+            // tick. For a link that is already live, bound to this secret, and
+            // past any slot decision, that push changes nothing: adopting it
+            // again was 4 to 14 duplicate ADOPT records per push for one peer.
+            if !conn.roster_push_changes_nothing(&pid, &n, &sec, v["uid"].as_str()) {
+                conn.start_direct(&pid, &n, &sec).await;
+                let r = conn.maybe_adopt(&v, true).await;
+                peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
+            }
             if let Some(l) = conn.link_mut(&pid) {
                 l.expected_secret = Some((n.clone(), sec.clone()));
             }
@@ -857,6 +863,7 @@ impl RecvLoop<'_> {
             fleet: FleetLinks {
                 ref mut fleet_pending,
                 ref mut fleet_arm_at,
+                ref mut fleet_arm_owed,
                 ..
             },
             revoke: Revocation {
@@ -980,6 +987,12 @@ impl RecvLoop<'_> {
                         log.debug(&format!(
                             "fleet: re-arm for {from} skipped, armed recently"
                         ));
+                        // Owed, not dropped: the offer is buffered below and
+                        // nothing else would arm for it once the cooldown
+                        // ends (link_manager_model R3).
+                        if !conn.direct_pending.contains_key(&from) {
+                            fleet_arm_owed.insert(from.clone(), OwedArm::Pair { name: name.clone(), secret: secret.clone() });
+                        }
                     }
                 }
                 // A one-shot dialer on our FLEET channel (`tunlion
@@ -1092,6 +1105,11 @@ impl RecvLoop<'_> {
                                 log.debug(&format!(
                                     "fleet: arm for {from} skipped, armed recently"
                                 ));
+                                if !conn.direct_pending.contains_key(&from) {
+                                    fleet_arm_owed
+                                        .entry(from.clone())
+                                        .or_insert_with(|| OwedArm::Fleet { rv: rv.clone() });
+                                }
                             }
                         }
                     }
@@ -1133,7 +1151,7 @@ impl RecvLoop<'_> {
         if recv_code_path
             && matches!(
                 data["type"].as_str(),
-                Some("pake-msg") | Some("pake-confirm")
+                Some("pake-msg") | Some("pake-confirm") | Some("pake-refused")
             )
         {
             // Already authenticated a sender? Ignore stray PAKE traffic
@@ -1224,6 +1242,11 @@ impl RecvLoop<'_> {
                         peer_handoff = cer.peer_supports_handoff();
                     }
                     PakeInbound::Abort(why) => {
+                        // Tell the other side the code did not match, so it ends with
+                        // that instead of waiting out its deadline.
+                        if let Some(refusal) = cer.take_refusal() {
+                            sio.emit("signal", json!({ "to": from, "data": refusal })).await.ok();
+                        }
                         is_abort = true;
                         abort_why = why;
                     }

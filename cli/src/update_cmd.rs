@@ -172,18 +172,28 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     }
     ui::say("checksum ok");
 
-    // Unpack the single binary.
+    // Unpack the binary, and on macOS the Touch ID helper the archive also
+    // carries, so `tunlion update` keeps Touch ID working instead of leaving
+    // the old helper (or none) beside a new CLI.
+    let mut new_helper: Option<Vec<u8>> = None;
     let new_bin: Vec<u8> = if asset.ends_with(".tar.gz") {
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&bytes[..]));
         let mut ar = tar::Archive::new(gz);
         let mut out = None;
         for entry in ar.entries()? {
             let mut e = entry?;
-            if e.path()?.file_name().map(|n| n == inner).unwrap_or(false) {
+            let name = e.path()?.file_name().and_then(|n| n.to_str()).map(str::to_string);
+            let is_bin = name.as_deref() == Some(inner);
+            let is_helper = name.as_deref() == Some("tunlion-touchid");
+            if is_bin {
                 let mut v = Vec::new();
                 e.read_to_end(&mut v)?;
                 out = Some(v);
-                break;
+            }
+            if is_helper {
+                let mut v = Vec::new();
+                e.read_to_end(&mut v)?;
+                new_helper = Some(v);
             }
         }
         out.ok_or_else(|| anyhow!("{inner} not found in archive"))?
@@ -245,6 +255,7 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
     }
     println!("updated to {latest_ver} -> {}", me.display());
+    crate::platform::install_updated_helper(&me, new_helper);
     crate::platform::network_helper_after_update();
     #[cfg(target_os = "linux")]
     if had_cap {
@@ -343,7 +354,7 @@ fn supervisor_of(pid: u32) -> Supervisor {
 }
 
 /// The flags a daemon was started with, from its full argv (`tunlion up
-/// --shell-only=dgmfa --i-know` gives `--shell-only=dgmfa --i-know`). None
+/// --shell-user=robin` gives `--shell-user=robin`). None
 /// when the argv is not an `up` (its first word after the program is not
 /// `up`). `--detach` is dropped: the restart adds it.
 pub(crate) fn up_flags_from_argv(argv: &[String]) -> Option<Vec<String>> {
@@ -405,7 +416,7 @@ fn restart_commands(old: Option<&OldDaemon>) -> String {
             out.push_str("\n    ");
             out.push_str(&up);
             if flags.is_none() {
-                out.push_str("\n  (add the `up` flags it was started with, such as --shell-only)");
+                out.push_str("\n  (add the `up` flags it was started with, such as --userspace)");
             }
         }
     }
@@ -548,13 +559,13 @@ mod tests {
 
     #[test]
     fn an_unsupervised_daemon_gets_down_then_up_with_its_own_flags() {
-        let d = daemon(Supervisor::None, Some(&["--shell-only=dgmfa", "--i-know"]));
+        let d = daemon(Supervisor::None, Some(&["--shell-user=robin"]));
         let a = restart_advice(Some(&d), false, "0.9.2").expect("a running daemon gets advice");
         assert!(a.contains("pid 4242"), "{a}");
         assert!(a.contains("previous binary"), "{a}");
         assert!(a.contains("0.9.2"), "{a}");
         assert!(a.contains("\n    tunlion down --yes\n"), "{a}");
-        assert!(a.ends_with("\n    tunlion up --detach --shell-only=dgmfa --i-know"), "{a}");
+        assert!(a.ends_with("\n    tunlion up --detach --shell-user=robin"), "{a}");
         assert!(!a.contains("systemctl"), "an unsupervised daemon has no unit: {a}");
         assert_lines_parse(&a);
     }
@@ -602,8 +613,8 @@ mod tests {
     fn up_flags_come_from_the_daemon_argv() {
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            up_flags_from_argv(&argv(&["/root/.local/bin/tunlion", "up", "--shell-only=dgmfa", "--i-know"])),
-            Some(argv(&["--shell-only=dgmfa", "--i-know"]))
+            up_flags_from_argv(&argv(&["/root/.local/bin/tunlion", "up", "--shell-user=robin"])),
+            Some(argv(&["--shell-user=robin"]))
         );
         assert_eq!(
             up_flags_from_argv(&argv(&["tunlion", "up", "--detach", "--userspace"])),

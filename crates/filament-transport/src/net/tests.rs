@@ -527,6 +527,81 @@ fn c3_defers_once_for_ice_to_pc_handoff_only() {
     ));
 }
 
+/// The end that offered first answers a later renegotiation (the peer's ICE
+/// restart) with the DTLS role it already holds. Two in-process webrtc-rs
+/// peer connections, no network needed for the SDP.
+#[tokio::test]
+async fn the_first_offerer_answers_a_restart_with_its_dtls_role() {
+    async fn pc(polite: bool) -> Arc<RTCPeerConnection> {
+        let mut se = SettingEngine::default();
+        se.set_answering_dtls_role(answering_dtls_role(polite)).unwrap();
+        let api = APIBuilder::new().with_setting_engine(se).build();
+        Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+    }
+    let setup = |sdp: &str| sdp.lines().find(|l| l.starts_with("a=setup:")).unwrap_or("").to_string();
+    let first = pc(false).await; // impolite: offers first
+    let peer = pc(true).await;
+    first.create_data_channel("t", None).await.unwrap();
+    let offer = first.create_offer(None).await.unwrap();
+    assert_eq!(setup(&offer.sdp), "a=setup:actpass");
+    first.set_local_description(offer.clone()).await.unwrap();
+    peer.set_remote_description(offer).await.unwrap();
+    let answer = peer.create_answer(None).await.unwrap();
+    assert_eq!(setup(&answer.sdp), "a=setup:active", "the peer becomes the DTLS client");
+    peer.set_local_description(answer.clone()).await.unwrap();
+    first.set_remote_description(answer).await.unwrap();
+
+    // The peer renegotiates (as an ICE restart does); the first offerer answers.
+    let restart = peer.create_offer(None).await.unwrap();
+    peer.set_local_description(restart.clone()).await.unwrap();
+    first.set_remote_description(restart).await.unwrap();
+    let reanswer = first.create_answer(None).await.unwrap();
+    assert_eq!(setup(&reanswer.sdp), "a=setup:passive", "still the DTLS server");
+    let _ = first.close().await;
+    let _ = peer.close().await;
+}
+
+/// A restart offer that lands while we still gather is held, not refused:
+/// webrtc-ice rejects a restart mid-gathering and the offerer never hears back.
+#[test]
+fn a_renegotiation_offer_waits_for_local_gathering() {
+    use RTCIceGatheringState::*;
+    assert!(hold_offer_for_gathering(RTCSdpType::Offer, true, Gathering));
+    assert!(!hold_offer_for_gathering(RTCSdpType::Offer, true, Complete));
+    assert!(!hold_offer_for_gathering(RTCSdpType::Offer, false, Gathering), "the first offer never waits");
+    assert!(!hold_offer_for_gathering(RTCSdpType::Answer, true, Gathering));
+}
+
+/// C3 judges establishment only: a PC that connected once and is
+/// re-converging through an ICE restart at the deadline is not stuck. Driven
+/// through the peer connection's real state callback, which feeds the latch.
+#[tokio::test]
+async fn c3_never_drops_an_established_link_mid_restart() {
+    use RTCPeerConnectionState::*;
+    let drive = |states: &[RTCPeerConnectionState]| {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Ev>();
+        let latch = Arc::new(EstablishLatch::default());
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut on_state = pc_state_handler("p".into(), SourceId::next(), tx.into(), closed, latch.clone());
+        for s in states {
+            let _ = on_state(*s);
+        }
+        let mut reported = 0;
+        while rx.try_recv().is_ok() {
+            reported += 1;
+        }
+        assert_eq!(reported, states.len(), "every state change reaches the consumer");
+        latch
+    };
+    let never = drive(&[New, Connecting]);
+    assert!(never.stuck(Connecting), "never connected: stuck at the deadline");
+    assert!(!never.stuck(Connected));
+
+    let restarted = drive(&[New, Connecting, Connected, Connecting]);
+    assert!(!restarted.stuck(Connecting), "connected once, re-converging: not stuck");
+    assert!(!restarted.stuck(Disconnected));
+}
+
 /// The establish timer keeps a connection whose ICE has heard the far end
 /// and abandons one that has not.
 #[test]
@@ -553,21 +628,21 @@ fn ice_progressing_is_checking_or_connected_only() {
 #[test]
 fn reflexive_local_candidate_resolves_by_its_base() {
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "10.0.0.4"),
+        local_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "10.0.0.4"),
         "10.0.0.4"
     );
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Prflx, "74.152.64.39", "10.0.0.4"),
+        local_iface_addr(RTCIceCandidateType::Prflx, "203.0.113.39", "10.0.0.4"),
         "10.0.0.4"
     );
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "0.0.0.0"),
-        "74.152.64.39",
+        local_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "0.0.0.0"),
+        "203.0.113.39",
         "an unspecified base is not an interface"
     );
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", ""),
-        "74.152.64.39"
+        local_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", ""),
+        "203.0.113.39"
     );
     assert_eq!(
         local_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "1.2.3.4"),
@@ -588,12 +663,12 @@ fn the_carrying_interface_is_the_routed_one() {
         "a bridge-bound host candidate is carried by the routed interface"
     );
     assert_eq!(
-        carrying_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "172.17.0.1", Some(eth0)),
+        carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "172.17.0.1", Some(eth0)),
         "10.1.0.4"
     );
     // No routed source: the candidate's own interface address stands in.
     assert_eq!(carrying_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "", None), "10.0.0.4");
-    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "10.0.0.4", None), "10.0.0.4");
+    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "10.0.0.4", None), "10.0.0.4");
     // The lookup itself, against loopback (no network needed).
     assert_eq!(routed_source("127.0.0.1", 9), Some("127.0.0.1".parse().unwrap()));
     assert_eq!(routed_source("host.local", 9), None);

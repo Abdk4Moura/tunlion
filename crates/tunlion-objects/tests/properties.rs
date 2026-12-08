@@ -88,9 +88,9 @@ fn signers_by_kind() {
     assert!(st.insert(&okmac.raw(r1), &Ed25519).is_ok());
     let r2 = Object::CredAdd { cred: cred(CredKind::Passkey, Key::new(5).pk(), None) };
     assert_eq!(st.insert(&okmac.raw(r2.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
-    let rm = Object::CredRm { key: Key::new(4).pk() };
+    let rm = Object::CredRm { key: Key::new(4).pk(), keep: vec![] };
     assert_eq!(st.insert(&okmac.raw(rm.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
-    let exc = Object::Exception { device: [6; 32], subject: [7; 32], verb: Verb::Shell, until: 9 };
+    let exc = Object::Exception { device: [6; 32], subject: [7; 32], verb: Verb::Shell, until: Some(9) };
     assert_eq!(st.insert(&okmac.raw(exc.clone()), &Ed25519), Err(Refusal::SignerNotAllowed));
     for o in [r2, rm, exc] {
         assert!(st.insert(&phrase.raw(o), &Ed25519).is_ok());
@@ -138,7 +138,7 @@ fn a_second_signature_scheme_plugs_in() {
     assert_eq!(st.insert(&freeze.encode(), &Ed25519), Err(Refusal::Signature));
     assert!(matches!(st.insert(&freeze.encode(), &WithStandIn), Ok(Inserted::New(_))));
     // a passkey is rank 2: it may remove a credential
-    let rm = Signed::sign(Object::CredRm { key: Key::new(3).pk() }, passkey.clone(), stand_in_sig);
+    let rm = Signed::sign(Object::CredRm { key: Key::new(3).pk(), keep: vec![] }, passkey.clone(), stand_in_sig);
     assert!(st.insert(&rm.encode(), &WithStandIn).is_ok());
     // a P-256 key is never a device key
     let publish = Signed::sign(Object::Publish { service: "web".into(), port: 80 }, passkey, stand_in_sig);
@@ -241,11 +241,25 @@ fn a_fork_in_the_store_is_a_rewrite() {
     for s in &signed_chain(&pop, &["a", "x", "y"])[1..] {
         st.insert(&s.encode(), &Ed25519).unwrap();
     }
-    assert_eq!(chain::check(&held, &st.history(&pop.public)), ChainCheck::Rewritten { seq: 2 });
+    // two entries at seq 1: the fork reports the sequence number they share,
+    // not the position where the walk stopped
+    assert_eq!(chain::check(&held, &st.history(&pop.public)), ChainCheck::Rewritten { seq: 1 });
     // a broken link (an entry naming the wrong prev) is caught as well
     let mut broken = links(&honest);
     broken[1].prev = [1; 32];
     assert_eq!(chain::check(&held, &broken), ChainCheck::Rewritten { seq: 1 });
+}
+
+#[test]
+fn a_fork_behind_a_gap_is_still_a_rewrite() {
+    // Two entries at seq 2 with seq 1 withheld: the prefix walk stops at the
+    // gap before it compares them, so the duplicate scan must run first.
+    let pop = Key::new(11);
+    let honest = links(&signed_chain(&pop, &["a", "b", "c"]));
+    let forged = links(&signed_chain(&pop, &["a", "x", "y"]));
+    let held = Head { len: 1, hash: honest[0].hash };
+    let store = vec![honest[0], honest[2], forged[2]]; // seq 0, 2, 2
+    assert_eq!(chain::check(&held, &store), ChainCheck::Rewritten { seq: 2 });
 }
 
 #[test]

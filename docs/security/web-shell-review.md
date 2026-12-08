@@ -185,10 +185,9 @@ spawns the shell directly (l2.rs:271–285). A shell grant is therefore
 that account, including reading its Tunlion configuration. If `tunlion up`
 runs as root, root additionally gives the shell machine-wide reach.
 
-The gate is enforced before daemon startup by `require_shell_owner_ack` in
-`cli/src/main.rs` (introduced with `--i-know`): any shell-enabled policy without
-`--shell-user` refuses unless the operator explicitly passes `--i-know`. The
-runtime banner repeats the same truth. `--shell-user` bounds file access only
+Who gets a shell is the access engine's decision (`Use(Shell)`); the runtime
+banner says the shell is owner-equivalent when the store holds a shell grant
+naming this device. `--shell-user` bounds file access only
 when the selected account cannot read `TUNLION_CONFIG_DIR`; the PTY still runs
 as that real account and is not a bounded capability. This gate closes the
 accepted-risk posture, but it does not make shell safe or equivalent to a
@@ -271,14 +270,13 @@ and `global_pty_cap_is_enforced` cover the caps.
 
 ### Medium
 
-**M-1 — Owner-equivalent shell authority.** `main.rs:shell_argv`,
-`l2.rs:serve_pty`. **STATUS: GATED, not bounded.** The gate is
-`require_shell_owner_ack` in `cli/src/main.rs`, and
-`shell_owner_gate_refuses_real_spawn` in `cli/tests/capability_harness.rs` proves
-that refusal happens before signaling. `up --shell-user <name>`
+**M-1, Owner-equivalent shell authority.** `shell_support.rs:shell_argv`,
+`l2.rs:serve_pty`. **STATUS: decided by the access engine.** There is no
+startup acknowledgement any more: a device opens a shell only when the access
+engine allows it `Use(Shell)` (docs/design-access.md), and `up` warns when its
+store holds a shell grant naming this device. `up --shell-user <name>`
 drops the web-shell/ssh PTY to a named account via `runuser -l <user>`. Without
-that flag, `require_shell_owner_ack` refuses any shell-enabled startup unless
-the operator passes `--i-know`. This applies at **any uid** because the PTY runs
+that flag the PTY is owner-equivalent. This applies at **any uid** because the PTY runs
 as a real account and can act as that account, including reading its Tunlion
 configuration. When the daemon is root, the shell additionally has machine-wide
 reach. With `--shell-user`, file access is bounded only when the selected account
@@ -354,7 +352,7 @@ documented and acknowledged — the trust gate and channel bindings themselves
 are sound.**
 
 **UPDATE (hardening pass applied):** H-1 and M-3 are FIXED with regression tests;
-M-1 is GATED (`--i-know` acknowledgement plus `--shell-user` privilege-drop)
+M-1 is decided by the access engine (plus the `--shell-user` privilege-drop)
 while shell remains owner-equivalent; M-2 is
 DOCUMENTED as intentional (code comment + banner + this doc). `cargo test
 --release` green. The Low findings (L-1..L-4) and M-4 are unchanged.
