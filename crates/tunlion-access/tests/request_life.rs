@@ -116,8 +116,8 @@ fn pending_until_answered_and_expired_after_its_ttl() {
     let r = req("r1", Verb::Files, T);
     let rs = [r.clone()];
     assert_eq!(state(&r, &rs, &[], T + 10), RequestState::Pending);
-    assert_eq!(state(&r, &rs, &[], T + 24 * H - 1), RequestState::Pending);
-    assert_eq!(state(&r, &rs, &[], T + 24 * H), RequestState::Expired);
+    assert_eq!(state(&r, &rs, &[], T + 24 * H + SKEW - 1), RequestState::Pending);
+    assert_eq!(state(&r, &rs, &[], T + 24 * H + SKEW), RequestState::Expired);
 }
 
 /// A store loaded long after the answers (a new device, a bulk sync, a
@@ -183,21 +183,62 @@ fn a_decline_beats_an_accept_and_the_earliest_end_wins() {
 }
 
 #[test]
-fn a_newer_request_supersedes_only_an_unanswered_one() {
+fn a_newer_request_supersedes_an_answered_one_too() {
     let r1 = req("r1", Verb::Files, T);
     let r2 = req("r2", Verb::Files, T + 100);
     let rs = [r1.clone(), r2.clone()];
     assert_eq!(both_orders(&r1, &rs, &[], T + 300), RequestState::Superseded { by: "r2".into() });
     assert_eq!(both_orders(&r2, &rs, &[], T + 300), RequestState::Pending);
-    // An answered request keeps its grant when the asker asks again.
+    // REQ-STALE: an accept on a superseded request counts for nothing, so the
+    // request is superseded, not accepted.
     let a = accept("a1", "r1", AnswerFrom::Target, T + H);
-    assert_eq!(both_orders(&r1, &rs, &[a], T + 300), accepted("a1", T + H));
+    assert_eq!(both_orders(&r1, &rs, &[a], T + 300), RequestState::Superseded { by: "r2".into() });
     // The same `at`: the greater id is the newer.
     let r3 = req("r3", Verb::Files, T);
     assert_eq!(both_orders(&r1, &[r1.clone(), r3], &[], T + 1), RequestState::Superseded { by: "r3".into() });
-    // Another verb is another thing.
+    // Another verb is another thing: the accept counts, and nothing supersedes.
     let shell = req("r4", Verb::Shell, T + 100);
+    assert_eq!(
+        both_orders(&r1, &[r1.clone(), shell.clone()], &[accept("a1", "r1", AnswerFrom::Target, T + H)], T + 300),
+        accepted("a1", T + H)
+    );
     assert_eq!(both_orders(&r1, &[r1.clone(), shell], &[], T + 300), RequestState::Pending);
+}
+
+/// REQ-EXPIRY with the clock slack: a request only expires after
+/// `expires_at + SKEW`, and an accepted one never expires.
+#[test]
+fn expired_only_after_the_skew() {
+    let r = req("r1", Verb::Files, T);
+    let rs = [r.clone()];
+    assert_eq!(state(&r, &rs, &[], T + 24 * H + SKEW - 1), RequestState::Pending);
+    assert_eq!(state(&r, &rs, &[], T + 24 * H + SKEW), RequestState::Expired);
+    // Time only closes a request nobody answered: an accept keeps its grant
+    // however late the store is read.
+    let a = accept("a1", "r1", AnswerFrom::Target, T + H);
+    assert_eq!(both_orders(&r, &rs, &[a], T + 200 * D), accepted("a1", T + H));
+}
+
+/// One ask for files and a shell is two requests with one signed `at`; they
+/// share the shortest TTL (REQ-TTL) whichever arrives first, and a lone
+/// sibling is its own single-verb ask.
+#[test]
+fn a_two_verb_ask_shares_one_ttl_in_either_arrival_order() {
+    let f = req("f", Verb::Files, T);
+    let s = req("s", Verb::Shell, T);
+    assert_eq!(expires_at(&f, &[f.clone()]), T + 24 * H);
+    assert_eq!(expires_at(&f, &[f.clone(), s.clone()]), T + H);
+    assert_eq!(expires_at(&f, &[s.clone(), f.clone()]), T + H);
+    assert_eq!(card_max_end(&f, &[f.clone()]), T + 24 * H + 30 * D + SKEW);
+    assert_eq!(card_max_end(&f, &[s.clone(), f.clone()]), T + H + 30 * D + SKEW);
+    // An end only a 24 h ask could sign no longer fits once the shell sibling
+    // is held.
+    let end = scope(Verb::Files, Some(T + 24 * H + 30 * D));
+    assert!(scope_fits(&f, &[f.clone()], &end));
+    assert!(!scope_fits(&f, &[s.clone(), f.clone()], &end));
+    // A shell at another `at` is another ask and shortens nothing.
+    let later = req("s2", Verb::Shell, T + 1);
+    assert_eq!(expires_at(&f, &[f.clone(), later]), T + 24 * H);
 }
 
 #[test]

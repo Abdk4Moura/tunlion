@@ -420,16 +420,20 @@ pub fn answer_from(engine: &Engine, req: &HeldRequest, signer: &Signer) -> Answe
 /// [`scope_fits`] count for nothing. The first rule that applies decides:
 ///
 /// 1. a withdraw (the asker's answer with scope `None`): `Withdrawn`;
-/// 2. a decline from the target or its owner: `Declined` (the smallest id);
-/// 3. accepts from the target or its owner: `Accepted` by the one with the
+/// 2. a decline from the target or its owner: `Declined` (the smallest id).
+///    A withdraw or a decline beats any accept held on the same request
+///    (REQ-PRECEDENCE): its grant counts for nothing;
+/// 3. accepts from the target or its owner that fit the card, while no newer
+///    request supersedes this one (REQ-STALE): `Accepted` by the one with the
 ///    earliest end, then the smallest id;
 /// 4. a newer request for the same thing (a later `at`, or the same `at`
-///    and a greater id): `Superseded`;
-/// 5. `now >= expires_at`: `Expired`;
+///    and a greater id): `Superseded` (the newest is the one named);
+/// 5. `now >= expires_at + SKEW`: `Expired`;
 /// 6. else `Pending`.
 ///
 /// Time never turns an accepted request back: an old store keeps every
-/// grant it holds.
+/// grant it holds. It only closes a request nobody answered, and only once
+/// the clock slack [`SKEW`] has passed.
 pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer], now: Time) -> RequestState {
     let ours: Vec<&HeldAnswer> = answers.iter().filter(|a| a.request == req.id).collect();
     // 1. A withdraw beats every answer on every side.
@@ -445,35 +449,38 @@ pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer]
     {
         return RequestState::Declined { answer: answer.to_string() };
     }
-    // 3. Accepts from the target or its owner that fit the card: the one with
-    // the earliest end, then the smallest id.
-    let mut accepted: Vec<(Time, &str)> = ours
-        .iter()
-        .filter_map(|a| match (a.from, &a.scope) {
-            (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
-                if scope_fits(req, requests, scope) =>
-            {
-                scope.until.map(|until| (until, a.id.as_str()))
-            }
-            _ => None,
-        })
-        .collect();
-    accepted.sort();
-    if let Some((until, answer)) = accepted.first() {
-        return RequestState::Accepted { answer: (*answer).to_string(), until: *until };
-    }
-    // 4. A newer request for the same thing, while this one is unanswered:
-    // the newest is the one named.
-    if let Some(by) = requests
+    // 4's request, needed before the accept rule: a superseded request never
+    // accepts (REQ-STALE), so its accepts are not part of 3.
+    let newer = requests
         .iter()
         .filter(|s| s.id != req.id && req.same_thing(s))
         .filter(|s| s.at > req.at || (s.at == req.at && s.id > req.id))
-        .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)))
-    {
+        .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    // 3. Accepts from the target or its owner that fit the card: the one with
+    // the earliest end, then the smallest id.
+    if newer.is_none() {
+        let mut accepted: Vec<(Time, &str)> = ours
+            .iter()
+            .filter_map(|a| match (a.from, &a.scope) {
+                (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
+                    if scope_fits(req, requests, scope) =>
+                {
+                    scope.until.map(|until| (until, a.id.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        accepted.sort();
+        if let Some((until, answer)) = accepted.first() {
+            return RequestState::Accepted { answer: (*answer).to_string(), until: *until };
+        }
+    }
+    // 4. A newer request for the same thing: the newest is the one named.
+    if let Some(by) = newer {
         return RequestState::Superseded { by: by.id.clone() };
     }
-    // 5. Time only closes a request nobody answered.
-    if now >= expires_at(req, requests) {
+    // 5. Time only closes a request nobody answered, after the clock slack.
+    if now >= expires_at(req, requests).saturating_add(SKEW) {
         return RequestState::Expired;
     }
     // 6.

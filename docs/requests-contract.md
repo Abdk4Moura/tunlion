@@ -65,30 +65,36 @@ rule that applies decides:
    grant made on that request counts for nothing (it is the asker's own
    access; a withdraw never takes anything from anyone else);
 2. a decline from the target or its owner: `declined` (two declines: the
-   smaller id);
-3. accepts from the target or its owner: `accepted` by the one with the
-   earliest end, then the smaller id; `granted_until` is that end;
+   smaller id), and any grant made on that request counts for nothing. A
+   withdraw or a decline beats an accept however the two were held
+   (REQ-PRECEDENCE, below);
+3. accepts from the target or its owner that fit the card, while no newer
+   request supersedes this one: `accepted` by the one with the earliest end,
+   then the smaller id; `granted_until` is that end. An accept on a
+   superseded request counts for nothing (REQ-STALE);
 4. a newer request for the same thing (same asker, target and verb; a later
    signed `at`, or the same `at` and a greater id): `superseded`;
-5. `now >= expires_at` (signed `at` + the ask's TTL): `expired`;
+5. `now >= expires_at + SKEW` (signed `at` + the ask's TTL + the clock
+   slack): `expired`;
 6. otherwise `pending`.
 
-**Expiry never removes a grant.** Time only closes a request nobody answered;
-an accepted request stays accepted however old the store or late the sync, and
-its grant ends at its own signed end. The TTL bounds when an answer may still
-be made, and three things hold it, all from signed times with `SKEW` (15
-minutes) of slack: no client shows or signs an answer to a request past
-`expires_at + SKEW`; the engine counts an accept only when its end is after
-`at - SKEW` and no later than `card_max_end` (`expires_at` + the card's longest
-length + `SKEW`); and a late answer gives nothing its signer could not grant
-directly, since only the target or its owner answers. The exact card (the
-length picked, today to local midnight) is held by the client test in M3.
+**Expiry never removes a grant.** Time only closes a request nobody answered,
+and only once the clock slack `SKEW` has passed; an accepted request stays
+accepted however old the store or late the sync, and its grant ends at its own
+signed end. The TTL bounds when an answer may still be made, and three things
+hold it, all from signed times with `SKEW` (15 minutes) of slack: no client
+shows or signs an answer to a request past `expires_at + SKEW`; the engine
+counts an accept only when its end is after `at - SKEW` and no later than
+`card_max_end` (`expires_at` + the card's longest length + `SKEW`), which is
+what an honest card pressed at `expires_at + SKEW` could still give; and a late
+answer gives nothing its signer could not grant directly, since only the
+target or its owner answers. The exact card (the length picked, today to local
+midnight) is held by the client test in M3.
 
-This departs from the model in two order cases, both toward the asker: an accept
-and a withdraw both held mean `withdrawn` (the model keeps a grant accepted
-first), and an accept and a decline both held mean `declined` (the model keeps
-the first). An accept on a superseded request still counts (the answerer
-signed exactly that card). The orchestrator may want M1 to state these.
+The withdraw/decline precedence is stricter than the model's first-wins
+sequences, so it is stated there as `REQ-PRECEDENCE` with a mutant for each
+side (`accept-beats-withdraw`, `accept-beats-decline`). The model's
+`REQ-STALE` and its expiry bound are kept, not widened.
 
 **What each side shows.** The asker shows `accepted` only as "accepted, waiting
 for {target}" until the target lets the action through (the retried action is
@@ -167,7 +173,8 @@ it). Where each comes from:
 
 Listed: every request whose target is this device, or one of this mesh's
 owner-enrolled devices (its owner answers from anywhere), while `pending`; and
-every request this device asked (`mine`) until `expires_at`, in any status.
+every request this device asked (`mine`) until `expires_at + SKEW`, in any
+status, and for as long as it is `accepted`.
 Every field reads as its default when absent, so a line from an older CLI still
 reads. The golden is `api_types_tests::access_request`.
 
@@ -200,7 +207,7 @@ is edited by two of them.
 
 | piece | owns (edits) | fills in | done when |
 |---|---|---|---|
-| M2 | `crates/tunlion-access/src/requests.rs`; `crates/tunlion-access/tests/request_route.rs`, `request_life.rs`; `crates/filament-peerloop/src/access_store.rs`; `proofs/README.md` (the line saying the Rust replay exists) | `route`, `one_touch_order`, `scope_fits`, `answer_from`, `state`; `owner_primary`, `request_rows` and every `RequestRow` field; an `Answer` becomes a grant (in `convert_object` and the `grant_rows` names) only while `state` is `Accepted` by it; a decline or withdraw is visible to the outsider whose request it names (`object_visible_to_outsider`) | `cargo test -p tunlion-access --test request_route --test request_life` passes with every `#[ignore = "enabled by M2"]` removed (all 8,064 vector rows, the extra rows, the life rows, `an_old_store_keeps_every_grant` among them); new bridge tests in access_store.rs: `an_answer_grants_only_when_its_request_is_accepted`, `a_withdraw_is_the_askers_own_decline`, `a_decline_reaches_the_asker`, `an_old_store_keeps_every_grant_in_the_engine` (a store of requests answered 30 days ago, loaded now: `decide` still allows each live grant), `request_rows_carry_the_route_inputs`; a revert arm: put back today's ungated `Answer` to grant conversion and see `a_withdraw_is_the_askers_own_decline` fail |
+| M2 | `crates/tunlion-access/src/requests.rs`; `crates/tunlion-access/tests/request_route.rs`, `request_life.rs`; `crates/filament-peerloop/src/access_store.rs`; `proofs/README.md` (the line saying the Rust replay exists); `proofs/access_model.py` for `REQ-PRECEDENCE` and its mutants | `route`, `one_touch_order`, `scope_fits`, `answer_from`, `state`; `owner_primary`, `request_rows` and every `RequestRow` field; an `Answer` becomes a grant (in `convert_object` and the `grant_rows` names) only while `state` is `Accepted` by it; a decline or withdraw is visible to the outsider whose request it names (`object_visible_to_outsider`) | `cargo test -p tunlion-access --test request_route --test request_life` passes with every `#[ignore = "enabled by M2"]` removed (all 8,064 vector rows, the extra rows, the life rows, `an_old_store_keeps_every_grant`, `a_newer_request_supersedes_an_answered_one_too`, `expired_only_after_the_skew`, `a_two_verb_ask_shares_one_ttl_in_either_arrival_order` among them); new bridge tests in access_store.rs: `an_answer_grants_only_when_its_request_is_accepted`, `a_withdraw_is_the_askers_own_decline`, `a_decline_reaches_the_asker`, `an_old_store_keeps_every_grant_in_the_engine` (a store of requests answered 30 days ago, loaded now: `decide` still allows each live grant), `request_rows_carry_the_route_inputs`, `a_two_verb_ask_shares_one_ttl_whichever_arrives_first`; the model's fast and full tiers green with `accept-beats-withdraw` and `accept-beats-decline` caught; a revert arm per rule (the bridge gate is the named one: put back today's ungated `Answer` to grant conversion and see `a_withdraw_is_the_askers_own_decline` fail) |
 | M3 | `cli/src/access_ask.rs`, `refusal.rs`, `requests_report.rs`, `fleet_ui/requests.rs`, `ask_window.rs`, `status_cmd.rs` (the `requests` arm), `cli_def.rs`, `main.rs` (one `mod` line), `tests.rs` (the hint checker), `owner_proof.rs` (if signing needs it), `api_types.rs` and `api_types_tests.rs`; new `cli/src/request_flow.rs` | `request_flow`: `at_hand_here() -> Vec<AtHand>` (a live owner key held here; a passkey only where the CLI can use one without a typed secret), `card_answer(row, pick, now, today_end) -> Object` (the exact `Answer` a card signs), the offer at each refusal site of #1051 (one touch: the card, then primary key, else passkey, else the phrase prompt; else the `Request`s of the ask and one waiting line; Esc signs the withdraw; on `accepted`, "waiting for {target}" until the retried action passes); `requests_report::access_requests(...)` building section 4 from `request_rows` with the names rule; `requests approve|deny <id>` with the ids rule (`cli_def` `id: u64` becomes `String`) | `request_flow::tests::the_signed_answer_equals_the_card` (every length `card_lengths` offers, `today` included: the signed scope is the card's capability, target and end); `requests_report::tests::signed_requests_carry_the_spec_fields` (`wants` from `until - at`, `accept`, `expires_at` 1 h for an ask with a shell, the listing rule, `a device` for an unnamed device and never a hex key); `cli_def` ids test (`12345` is a consent id, `0123abcd` and a full hash are signed ids); the hint checker (`tests::hint_problems`) over every new line; `api_types_tests` green; a real tmux run on a lease of the three routes plus Esc |
 | M5 | `desktop/common/src/answer.rs`, `length.rs`; `desktop/popover/src/window_model.rs`, `window.rs`, `lib.rs`, `model.rs`; `desktop/ui-slint/asks.slint` (and `components.slint` if needed); `desktop/tray/src/app.rs`, `model.rs`, `notice.rs`; `desktop/popover/fixtures/window.json`; `desktop/popover/tests/*`; `desktop/scripts/uia-dump.ps1` | `window_model::signed_requests` reads `AccessRequest`; `signed_answer_args` for `target_is_here`, a non-empty `proofs`, and the asker's withdraw; kind 2 live where `proofs` is not empty, not preview only; `proofs` and `proof_unavailable` for Touch ID, Windows Hello and the passkey; the asker's waiting line (`mine`); `AnswerRequest.request` and `plan` (section 4) | `answer::tests::a_signed_request_is_answered_only_while_pending`; `window_model::tests::signed_requests_read_the_contract_shape` (the fixture in the new shape); popover_states and window_asks states for kind 2 and the waiting line, light and dark; the desktop tests, the popover e2e and the Windows UIA step green |
 | M5b | after M5 merges: `desktop/popover/src/window.rs` (the "Lost or stolen" action only); new `desktop/popover/src/freeze_card.rs`; `cli/src/freeze_cmd.rs` if the CLI needs a change | the freeze card (who, which device, until: now) and its one touch, through the existing `tunlion freeze <device> -y` | `freeze_card::tests::the_freeze_signed_is_the_card_shown`; a popover_states render of the card, light and dark |
@@ -223,8 +230,9 @@ Shared hooks:
   grant (a format change). This contract keeps the model's one TTL by grouping
   the requests of one ask instead.
 - **`as_root`** (in the UX spec) is carried by no signed object; it stays false.
-- **The order cases** in section 2 (withdraw and decline win when both are
-  held) are stricter than the model's sequences; M1 may state them.
+- **The order cases** in section 2 are the model's `REQ-PRECEDENCE` now
+  (`accept-beats-withdraw` and `accept-beats-decline` are mutants), so the
+  engine and the model state the same rule.
 - **An earlier, unmerged request branch** (`posture-groups`) has its own
   `tunlion_access::requests` and a `tunlion ask` verb. This contract does not
   build on it; whichever lands second merges into this module.

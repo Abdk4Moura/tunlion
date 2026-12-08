@@ -7976,4 +7976,98 @@ mod tests {
         let primary_rows = request_rows(ps.store(), &primary, ps.local_state(), now);
         assert!(primary_rows.iter().find(|r| r.hash == mine_hash).unwrap().owner_key_here);
     }
+
+    /// One ask for files and a shell is two signed requests with one `at`
+    /// (M3 files them together). They share the ask's shortest TTL whichever
+    /// arrives first, and a lone sibling is its own single-verb ask until the
+    /// other is held.
+    #[test]
+    fn a_two_verb_ask_shares_one_ttl_whichever_arrives_first() {
+        let dir = TempDir::new("two-verb-ttl");
+        let (asker_kp, asker) = gen_ed25519();
+        let (_, target) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target, other]);
+        let at = now_utc_secs();
+        let expires = |ps: &PersistentAccessStore, h: Hash| {
+            request_rows(ps.store(), &target, ps.local_state(), at)
+                .into_iter()
+                .find(|r| r.hash == h)
+                .unwrap()
+                .expires_at
+        };
+
+        // Files first: the lone sibling is its own 24 h ask until the shell
+        // arrives, then both share the ask's 1 h.
+        let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let shell = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at));
+        let (files_hash, shell_hash) = (files.hash(), shell.hash());
+        ps.insert_signed(&files).unwrap();
+        assert_eq!(expires(&ps, files_hash), at + 24 * 3600);
+        ps.insert_signed(&shell).unwrap();
+        assert_eq!(expires(&ps, files_hash), at + 3600);
+        assert_eq!(expires(&ps, shell_hash), at + 3600);
+
+        // The other order: the shell is held first (1 h on its own), then the
+        // files arrives and groups with it.
+        let at2 = at + 100;
+        let shell2 = sign_ed(&asker_kp, request(asker, other, Verb::Shell, at2));
+        let files2 = sign_ed(&asker_kp, request(asker, other, Verb::Files, at2));
+        let (shell2_hash, files2_hash) = (shell2.hash(), files2.hash());
+        ps.insert_signed(&shell2).unwrap();
+        assert_eq!(expires(&ps, shell2_hash), at2 + 3600);
+        ps.insert_signed(&files2).unwrap();
+        assert_eq!(expires(&ps, shell2_hash), at2 + 3600);
+        assert_eq!(expires(&ps, files2_hash), at2 + 3600);
+
+        // A shell at another `at` is another ask and shortens nothing.
+        let at3 = at + 200;
+        let files3 = sign_ed(&asker_kp, request(asker, target, Verb::Files, at3));
+        let shell3 = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at3 + 1));
+        let files3_hash = files3.hash();
+        ps.insert_signed(&files3).unwrap();
+        ps.insert_signed(&shell3).unwrap();
+        assert_eq!(expires(&ps, files3_hash), at3 + 24 * 3600);
+    }
+
+    /// The asker's waiting line reads the row's `mine`, `expires_at` and
+    /// state: it lists the request until `expires_at + SKEW`, and for as long
+    /// as it is accepted.
+    #[test]
+    fn the_askers_row_is_pending_to_the_skew_and_accepted_after() {
+        let dir = TempDir::new("mine-skew");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let skew = tunlion_access::requests::SKEW as u64;
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps.insert_signed(&req).unwrap();
+        let row_at = |ps: &PersistentAccessStore, now: u64| {
+            request_rows(ps.store(), &asker, ps.local_state(), now)
+                .into_iter()
+                .find(|r| r.hash == req_hash)
+                .expect("the asker's row")
+        };
+        let before = row_at(&ps, at + 24 * 3600 + skew - 1);
+        assert!(before.mine);
+        assert_eq!(before.state, RequestState::Pending);
+        assert_eq!(before.expires_at, at + 24 * 3600);
+        let after = row_at(&ps, at + 24 * 3600 + skew);
+        assert_eq!(after.state, RequestState::Expired);
+
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 12 * 3600)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let accepted = row_at(&ps, at + 200 * 86400);
+        assert!(accepted.mine);
+        assert_eq!(
+            accepted.state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 12 * 3600) as i64 }
+        );
+    }
 }
