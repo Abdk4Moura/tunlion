@@ -1815,7 +1815,7 @@ pub(crate) async fn async_main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Shell { peer, ssh, request, for_, args } => {
+        Cmd::Shell { peer, ssh, for_, args } => {
             let opened_flow = ui_caps.interactive && (peer.is_none() || interactive_requested());
             let peer = match peer {
                 Some(peer) => peer,
@@ -1875,15 +1875,12 @@ pub(crate) async fn async_main() -> Result<()> {
                 }
             }
             if ssh {
-                if request {
-                    crate::bail_usage!("--request asks over the native terminal; drop --ssh: tunlion shell {} --request", crate::refusal::word(&peer));
-                }
                 l2::ssh_cmd(&server, &peer, &args, relay).await
             } else {
                 let ctx = crate::access_ask::AskCtx {
                     peer: peer.clone(),
                     verb: "shell",
-                    request: request_window(request, for_.as_deref())?,
+                    asked: asked_window(for_.as_deref())?,
                     interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 };
                 let (server, peer) = (server.as_str(), peer.as_str());
@@ -1896,7 +1893,6 @@ pub(crate) async fn async_main() -> Result<()> {
             tty,
             cwd,
             env,
-            request,
             for_,
             argv,
         } => {
@@ -1943,7 +1939,7 @@ pub(crate) async fn async_main() -> Result<()> {
             let ctx = crate::access_ask::AskCtx {
                 peer: peer.clone(),
                 verb: "exec",
-                request: request_window(request, for_.as_deref())?,
+                asked: asked_window(for_.as_deref())?,
                 interactive: ui_caps.interactive && std::io::IsTerminal::is_terminal(&std::io::stderr()),
             };
             let opts = crate::exec_send::ExecOpts {
@@ -2277,13 +2273,12 @@ fn add_code_needs_people(named: Option<&str>) -> anyhow::Error {
 
 
 
-/// The window `--request [--for W]` asks for (1h by default), or None.
-fn request_window(request: bool, for_: Option<&str>) -> Result<Option<filament_peerloop::consent::Ask>> {
-    if !request {
-        return Ok(None);
-    }
+/// The length `--for` names for a request, if any. None: the card preselects
+/// one hour (the UX spec's "the asked length is the existing --for value when
+/// given, else none"). A pipe files it with no named end.
+fn asked_window(for_: Option<&str>) -> Result<Option<filament_peerloop::consent::Ask>> {
     match for_ {
-        None => Ok(Some(filament_peerloop::consent::Ask::For(3600))),
+        None => Ok(None),
         Some(w) => crate::ask_window::parse_window(w, crate::capability::now_secs(), true)
             .map(Some)
             .map_err(|e| crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, format!("--for: {e}"))),

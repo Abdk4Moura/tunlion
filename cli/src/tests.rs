@@ -873,7 +873,7 @@ fn device_names_resolve_forgivingly_against_the_real_store() {
         .unwrap(),
     )
     .unwrap();
-    let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), ssh: false, request: false, for_: None, args: vec![] }) {
+    let shell = |p: &str| match canonicalize_cmd(Cmd::Shell { peer: Some(p.into()), ssh: false, for_: None, args: vec![] }) {
         Ok(Cmd::Shell { peer, .. }) => Ok(peer.unwrap()),
         Ok(_) => unreachable!(),
         Err(e) => Err(e),

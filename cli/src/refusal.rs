@@ -93,7 +93,7 @@ pub(crate) fn shell_remedy_command(peer: &str) -> String {
     if f.in_mesh {
         owner_grant_shell_text(peer, &f)
     } else {
-        format!("tunlion shell {} --request", word(peer))
+        format!("tunlion shell {}", word(peer))
     }
 }
 
@@ -303,7 +303,7 @@ pub(crate) fn remedy_for(
         // or pairing again with shell allowed.
         Code::ShellOff | Code::NotGranted => (
             format!(
-                "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {} --request), or its owner runs on '{peer}': {}  (or pairs this device again there with `tunlion add --for person --allow transfer,shell`)",
+                "this device holds no shell grant on '{peer}'. Ask for one (tunlion shell {}), or its owner runs on '{peer}': {}  (or pairs this device again there with `tunlion add --for person --allow transfer,shell`)",
                 word(peer),
                 grant_there_cmd(me)
             ),
@@ -433,9 +433,9 @@ pub(crate) fn ended_text(verb: &str, peer: &str, action: &str, at: u64, now: u64
     let when = filament_peerloop::consent::clock_text(at, now);
     let head = format!("'{peer}' refused {verb}: your {action} access on '{peer}' ended at {when}");
     let ask = if action == "shell" && verb == "exec" {
-        format!("run the same exec again with --request after the device name, or:\n    {}", crate::access_ask::ask_cmd(peer))
+        format!("run the same exec again, or:\n    {}", crate::access_ask::ask_cmd(peer))
     } else if action == "shell" {
-        crate::access_ask::ask_cmd(peer)
+        format!("run the same command again:\n    {}", crate::access_ask::ask_cmd(peer))
     } else {
         format!("ask its owner to grant {action} again, on '{peer}'")
     };
@@ -597,7 +597,7 @@ mod tests {
         // p1-a is not in this (empty) mesh: only paired, so the remedy is the
         // ask its owner approves, or pairing again, never an owner-proof grant
         // that would rest on no introduction there.
-        assert!(msg.contains("tunlion shell p1-a --request"), "{msg}");
+        assert!(msg.contains("tunlion shell p1-a"), "{msg}");
         assert!(msg.contains("tunlion add --for person --allow transfer,shell"), "{msg}");
         // The grant that does work: run on p1-a itself, naming this device as
         // p1-a files it. shell-gates gateA1b runs the printed line as typed on
@@ -618,7 +618,7 @@ mod tests {
         let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
         let lapse = explain("exec", "work-macbook-pro", &reason, Some(Code::NotGranted), Some("dvps"));
         assert!(lapse.starts_with("'work-macbook-pro' refused exec: your shell access on 'work-macbook-pro' ended at "), "{lapse}");
-        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell work-macbook-pro --request"), "{lapse}");
+        assert!(lapse.contains("nothing was revoked") && lapse.contains("tunlion shell work-macbook-pro"), "{lapse}");
         assert!(!lapse.contains("froze"), "{lapse}");
         assert_eq!(
             ended_text("exec", "mac", "shell", now - 300, now).lines().next().unwrap(),
@@ -636,7 +636,7 @@ mod tests {
         assert!(!never.contains("ended at") && !never.contains("froze"), "{never}");
         // The heads-up a command prints before an end.
         let note = crate::exec_send::ends_soon_line("mac", now + 8 * 60, now);
-        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: the same exec with --request after the device name, or tunlion shell mac --request");
+        assert_eq!(note, "note: your shell access on 'mac' ends in 8 min, at 10:08 UTC. After that, ask again: the same exec again, or tunlion shell mac");
     }
 
 
@@ -660,7 +660,7 @@ mod tests {
             // or (a port) its owner sharing it; no owner-proof grant.
             assert!(!msg.contains(" --on "), "no owner-proof grant for a device outside the mesh: {msg}");
             if code == Code::ShellOff {
-                assert!(msg.contains("tunlion shell beta --request"), "{msg}");
+                assert!(msg.contains("tunlion shell beta"), "{msg}");
             } else {
                 assert!(msg.contains("share that port"), "{msg}");
             }

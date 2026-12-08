@@ -99,9 +99,9 @@ assert_refused() { # assert_refused TAG MARK
   if [ "$(fs_rc)" != 0 ] && [ "$secs" -le "$REFUSE_SECS" ] && ! grep -q "can't reach" "$out"; then
     ok "gate$1-1: refused in ${secs}s, not reported as unreachable"
   else bad "gate$1-1: rc=$(fs_rc) after ${secs}s: $(tail -4 "$out" | tr '\n' ' ')"; fi
-  if grep -q "shell refused: no grant allows it" "$out" && grep -q -- "--request" "$out"; then
+  if grep -q "shell refused: no grant allows it" "$out" && grep -q "tunlion shell" "$out"; then
     ok "gate$1-2: names the missing grant and the command that asks for it"
-  else bad "gate$1-2: no missing-grant reason or '--request' hint: $(tail -4 "$out" | tr '\n' ' ')"; fi
+  else bad "gate$1-2: no missing-grant reason or ask command: $(tail -4 "$out" | tr '\n' ' ')"; fi
 }
 
 say "B: brokered dial (bravo's daemon answers its control socket)"

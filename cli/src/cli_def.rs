@@ -1085,13 +1085,10 @@ pub(crate) enum Cmd {
         /// PATH stays the daemon's search path unless overridden here.
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
-        /// If refused, ask the device's owner for shell access and wait up to
-        /// 2 minutes for the answer (a terminal offers this as a menu)
-        #[arg(long)]
-        request: bool,
-        /// With --request: how long to ask for. 30m, 3h, 2d, 2w, never, or
-        /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
-        #[arg(long = "for", value_name = "WINDOW", requires = "request")]
+        /// If refused, ask for this long: 30m, 3h, 2d, 2w, never, or
+        /// "until 2026-12-15" / "until fri 18:00" (UTC). The card preselects
+        /// 1 hour when it is not given
+        #[arg(long = "for", value_name = "WINDOW")]
         for_: Option<String>,
         /// The command and its arguments, passed exactly (trailing)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1143,13 +1140,10 @@ pub(crate) enum Cmd {
         /// Use your own ssh client (ProxyCommand over tunlion) instead of the native PTY
         #[arg(long, hide = true)]
         ssh: bool,
-        /// If refused, ask the device's owner for shell access and wait up to
-        /// 2 minutes for the answer (a terminal offers this as a menu)
-        #[arg(long)]
-        request: bool,
-        /// With --request: how long to ask for. 30m, 3h, 2d, 2w, never, or
-        /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
-        #[arg(long = "for", value_name = "WINDOW", requires = "request")]
+        /// If refused, ask for this long: 30m, 3h, 2d, 2w, never, or
+        /// "until 2026-12-15" / "until fri 18:00" (UTC). The card preselects
+        /// 1 hour when it is not given
+        #[arg(long = "for", value_name = "WINDOW")]
         for_: Option<String>,
         /// Extra args passed through to ssh (only with --ssh)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]

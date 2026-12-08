@@ -782,6 +782,13 @@ pub(crate) fn offline_line(holder_device: &str) -> String {
     format!("{holder_device} is offline. It sees this request when it is back.")
 }
 
+/// When no background service runs here, the signed request and its answer
+/// cannot travel to the target: say so plainly and name the command that
+/// starts one (C4; no secret, nothing to copy but a command that works).
+pub(crate) fn no_service_line(target: &str) -> String {
+    format!("This needs a running background service to reach {target}. Start it:  tunlion up --detach")
+}
+
 /// The asker's line once the request is accepted but the target has not let
 /// the action through yet (contract section 2): the retried action is the
 /// proof that the target holds the answer.
@@ -1003,12 +1010,56 @@ pub(crate) fn device_hex(key: &DeviceKey) -> String {
     device_id(key)
 }
 
+/// The machine prefix on a multi-verb ask's notes: `ask:<verb>[,<verb>...]`,
+/// then a single space and the asker's own note when there is one. The
+/// contract's Batch is owner-signed and cannot be device-signed, so the
+/// sibling requests of one ask are grouped by their shared signed `at` and
+/// this note (M2's TTL rule reads it). Pure.
+pub(crate) const ASK_NOTE_PREFIX: &str = "ask:";
+
+/// The note one Request of an ask carries (contract: one ask, one TTL). A
+/// ask with one verb carries only the asker's own note; an ask with several
+/// carries the machine prefix on every request, then ` human` when there is
+/// a human note. Pure.
+pub(crate) fn ask_note(verbs: &[VerbTag], human: Option<&str>) -> Option<String> {
+    let human = human.map(str::trim).filter(|h| !h.is_empty());
+    if verbs.len() < 2 {
+        return human.map(str::to_string);
+    }
+    let list: Vec<&str> = verbs.iter().map(|v| v.wire()).collect();
+    let prefix = format!("{ASK_NOTE_PREFIX}{}", list.join(","));
+    Some(match human {
+        Some(h) => format!("{prefix} {h}"),
+        None => prefix,
+    })
+}
+
+/// The note as a person reads it: the machine prefix removed, the asker's own
+/// words verbatim after it. A note without a well-formed prefix is returned
+/// unchanged (a malformed prefix is never a reason to fail). Pure.
+pub(crate) fn human_note(note: Option<&str>) -> Option<String> {
+    let text = note?;
+    let Some(rest) = text.strip_prefix(ASK_NOTE_PREFIX) else {
+        return Some(text.to_string());
+    };
+    let (list, human) = match rest.split_once(' ') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (rest, None),
+    };
+    let known = ["shell", "folders", "files"];
+    let verbs: Vec<&str> = list.split(',').collect();
+    if list.is_empty() || !verbs.iter().all(|v| known.contains(v)) {
+        return Some(text.to_string());
+    }
+    human.map(str::trim).filter(|h| !h.is_empty()).map(str::to_string)
+}
+
 /// One ask's signed `Request`s: one per verb (a `Request`'s grant carries one
 /// verb), all with the same asker, target and signed `at`, so the model groups
-/// them as one ask with one TTL (contract section 1). The objects crate's
-/// `Batch` is owner-signed, so a device cannot sign one; they are instead
-/// written together in one store append ([`record_all`]), which keeps them
-/// arriving together.
+/// them as one ask with one TTL (contract section 1). They are written
+/// together in one store append ([`record_all`]), and a multi-verb ask puts
+/// [`ask_note`]'s prefix on every request, so M2 can group them and every
+/// display can strip it.
 pub(crate) fn ask_objects(
     asker: &DeviceKey,
     target: &DeviceKey,
@@ -1017,6 +1068,7 @@ pub(crate) fn ask_objects(
     at: u64,
     note: Option<String>,
 ) -> Vec<Object> {
+    let note = ask_note(verbs, note.as_deref());
     verbs
         .iter()
         .map(|v| request_object(asker, target, *v, until, at, note.clone()))
@@ -2066,6 +2118,43 @@ mod tests {
             verbs,
             [GrantVerb::Use(ObjectVerb::Files), GrantVerb::Use(ObjectVerb::Shell)]
         );
+        // The machine prefix is on BOTH requests (M2's TTL rule reads it).
+        for o in &objects {
+            let Object::Request { note, .. } = o else { panic!() };
+            assert_eq!(note.as_deref(), Some("ask:files,shell"), "{note:?}");
+        }
+        // The same ask with a human note: one space, then the asker's words.
+        let with = ask_objects(&asker, &target, &[VerbTag::Files, VerbTag::Shell], None, NOW, Some("check the logs".into()));
+        for o in &with {
+            let Object::Request { note, .. } = o else { panic!() };
+            assert_eq!(note.as_deref(), Some("ask:files,shell check the logs"));
+        }
+        // One verb carries the human note alone, never a prefix.
+        let one = ask_objects(&asker, &target, &[VerbTag::Shell], None, NOW, Some("check the logs".into()));
+        let Object::Request { note, .. } = &one[0] else { panic!() };
+        assert_eq!(note.as_deref(), Some("check the logs"));
+        let bare = ask_objects(&asker, &target, &[VerbTag::Shell], None, NOW, None);
+        let Object::Request { note, .. } = &bare[0] else { panic!() };
+        assert!(note.is_none());
+    }
+
+    /// The user-facing note: the machine prefix stripped, the asker's words
+    /// kept, and a malformed prefix treated as no prefix (never an error).
+    #[test]
+    fn the_machine_note_prefix_is_stripped_for_people() {
+        assert_eq!(human_note(Some("ask:files,shell")).as_deref(), None);
+        assert_eq!(
+            human_note(Some("ask:files,shell check the logs")).as_deref(),
+            Some("check the logs")
+        );
+        assert_eq!(human_note(Some("check the logs")).as_deref(), Some("check the logs"));
+        assert_eq!(human_note(None), None);
+        // Malformed: no strip, the note survives as written.
+        for bad in ["ask:", "ask:shells", "ask:shell,", "ASK:files,shell x"] {
+            assert_eq!(human_note(Some(bad)).as_deref(), Some(bad), "{bad}");
+        }
+        assert_eq!(human_note(Some("ask:shell")).as_deref(), None);
+        assert_eq!(human_note(Some("ask:shell do it")).as_deref(), Some("do it"));
     }
 
     /// P6: the offer names devices, never ids.

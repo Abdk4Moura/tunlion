@@ -15,7 +15,9 @@
 //!
 //! In a pipe or under `--json` nothing waits: the request is filed (or, for a
 //! one touch, routed again without this device's credential), said once, and
-//! the command exits 4 (3.5, C8). The strings, the card, the length chooser and
+//! the command exits 4 (3.5, C8). A device with no running background service
+//! cannot gossip the request to its target, so it says that plainly and names
+//! the command that starts one (C4). The strings, the card, the length chooser and
 //! the signed objects live in [`crate::request_flow`]; this file is the wiring.
 //!
 //! The request and its answer are the existing signed objects: no new verb,
@@ -120,19 +122,20 @@ pub(crate) struct AskCtx {
     pub peer: String,
     /// `exec` or `shell`.
     pub verb: &'static str,
-    /// `--request` (with its `--for`): file without drawing the card.
-    pub request: Option<Ask>,
+    /// The length `--for` named, if any: what the request asks for (the card
+    /// preselects one hour when it is None).
+    pub asked: Option<Ask>,
     /// A person is at a terminal to answer the card.
     pub interactive: bool,
 }
 
 /// The command that asks `peer`'s owner for shell access, which `exec` rides
-/// too. Kept for the prose fallback (a peer whose device key is unknown here,
-/// where no signed request can be filed) and for an ended grant's sentence.
+/// too: running the command files the ask and offers the card (a pipe files
+/// it and exits 4). Kept for an ended grant's sentence and the prose fallback.
 /// It never carries the refused command's own words (a script reading both
 /// streams for its output must not find them in the refusal). Pure.
 pub(crate) fn ask_cmd(peer: &str) -> String {
-    format!("tunlion shell {} --request", crate::refusal::word(peer))
+    format!("tunlion shell {}", crate::refusal::word(peer))
 }
 
 /// The prose fallback when no signed request can be filed: how to ask, and
@@ -149,11 +152,11 @@ pub(crate) fn not_asked_text(r: &Refused, verb: &str) -> String {
         format!("\n  Or its owner runs on '{}': {}", r.peer, crate::refusal::grant_there_cmd(&r.me))
     };
     let ask = if verb == "exec" {
-        format!("run the same exec again with --request after the device name, or:\n    {}", ask_cmd(&r.peer))
+        format!("run the same exec again, or:\n    {}", ask_cmd(&r.peer))
     } else {
-        format!("run:\n    {}", ask_cmd(&r.peer))
+        format!("run the same command again:\n    {}", ask_cmd(&r.peer))
     };
-    format!("{}\n  No shell access on '{peer}'. To ask its owner for it, {ask}{grant}", r.head, peer = r.peer)
+    format!("{}\n  No shell access on '{peer}'. {ask}{grant}", r.head, peer = r.peer)
 }
 
 /// What the owner runs to answer request `id`. Kept for the prose fallback on
@@ -273,7 +276,7 @@ fn one_touch_facts(ctx: &AskCtx, target: &str, proof: Proof) -> Facts {
         target_is_here: false,
         verb: verb_tag(ctx.verb),
         as_root: false,
-        wants: ctx.request.as_ref().and_then(|a| match a {
+        wants: ctx.asked.as_ref().and_then(|a| match a {
             Ask::For(s) => Some(crate::ask_window::short(Ask::For(*s))),
             Ask::NoEnd => Some("never".to_string()),
         }),
@@ -352,11 +355,23 @@ where
         return Err(exit_codes::reported(ExitKind::Denied));
     }
 
-    // The one touch, unless a pipe has nobody to touch, or `--request` was
-    // given: then the model routes again without this device's credential.
+    // The signed request and its answer travel by gossip through this
+    // device's background service. With none running, nothing can reach the
+    // target: say so in prose and name the command that starts one (C4).
+    if crate::daemon_alive().is_none() {
+        let line = flow::no_service_line(&peer);
+        if exit_codes::json_mode() {
+            ui::json_out(&exit_codes::json_error(ExitKind::Denied, &line, None));
+        } else {
+            ui::say(&line);
+        }
+        return Err(exit_codes::reported(ExitKind::Denied));
+    }
+    // A pipe has nobody to touch, so the model routes again without this
+    // device's credential and the request is filed.
     let mut route = route;
     if let Route::OneTouch(_) = &route {
-        if !tty || ctx.request.is_some() {
+        if !tty {
             route = route_here(ctx, &[], &peer_key, owner)?;
         }
     }
@@ -503,7 +518,7 @@ async fn filed(
 ) -> Result<()> {
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let now = crate::capability::now_secs();
-    let until = asked_until(ctx.request.as_ref(), now);
+    let until = asked_until(ctx.asked.as_ref(), now);
     let lead = flow::lead_line(verb, peer, false);
     let hash = file_ask(&me, peer_key, verb, until, now)?;
     let expires = now.saturating_add(match verb {
@@ -604,8 +619,8 @@ mod tests {
     #[test]
     fn the_ask_command_names_a_device_and_parses() {
         use clap::Parser;
-        assert_eq!(ask_cmd("mac"), "tunlion shell mac --request");
-        assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac' --request");
+        assert_eq!(ask_cmd("mac"), "tunlion shell mac");
+        assert_eq!(ask_cmd("my mac"), "tunlion shell 'my mac'");
         let cmd = ask_cmd("mac");
         let argv: Vec<&str> = cmd.split_whitespace().collect();
         assert!(crate::Cli::try_parse_from(&argv).is_ok());
@@ -616,7 +631,7 @@ mod tests {
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
         let r = e.downcast::<Refused>().expect("serving off is askable");
         let t = not_asked_text(&r, "exec");
-        assert!(t.contains("tunlion shell mac --request") && t.contains("same exec again with --request"), "{t}");
+        assert!(t.contains("tunlion shell mac") && t.contains("same exec again"), "{t}");
         assert!(!t.contains('<'), "nothing to fill in: {t}");
         assert!(!t.contains("EXEC-MARK") && !t.contains("echo"), "{t}");
         let reason = format!(
@@ -630,7 +645,7 @@ mod tests {
         let r = refused_from_reason("exec", "mac", &reason).downcast::<Refused>().unwrap();
         assert_eq!(r.request.as_ref().map(|a| a.id), Some(7));
         let t = not_asked_text(&r, "shell");
-        assert!(t.contains("tunlion requests approve 7") && !t.contains("--request"), "{t}");
+        assert!(t.contains("tunlion requests approve 7") && !t.contains("tunlion shell"), "{t}");
         assert!(!r.head.contains("[request"), "the suffix is not shown: {}", r.head);
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::CEILING_REASON);
         assert!(e.downcast_ref::<Refused>().is_none());

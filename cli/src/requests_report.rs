@@ -322,7 +322,9 @@ pub(crate) fn access_request(
             holder_owner_name: None,
             holds_until: row.holds_until,
             mine: row.mine,
-            note: row.note.clone(),
+            // The machine prefix of a multi-verb ask is transport, not the
+            // asker's words: a person sees the human note only.
+            note: request_flow::human_note(row.note.as_deref()),
             proof_unavailable: None,
             proofs,
             request_id: request_flow::hash_hex(&row.hash),
