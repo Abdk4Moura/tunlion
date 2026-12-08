@@ -54,7 +54,7 @@ fn main() {
     };
     let _ = std::fs::remove_file(common::state_file(common::QUIT_REQUEST));
     // Requests left by a popover of an earlier run are never acted on.
-    for f in [common::OPEN_VIEW_REQUEST, common::answer::OLD_FILES[0], common::answer::OLD_FILES[1]] {
+    for f in [common::OPEN_VIEW_REQUEST, common::START_REQUEST, common::TRAY_SET_REQUEST, common::answer::OLD_FILES[0], common::answer::OLD_FILES[1]] {
         let _ = std::fs::remove_file(common::state_file(f));
     }
     app::log(&format!("tray {} starting; cli {}", env!("CARGO_PKG_VERSION"), common::cli_exe().display()));

@@ -144,6 +144,8 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         peer_daemon: false,
         identity_device_pub: None,
         announced_device_pub: None,
+        transport_id: crate::conn::next_transport_id(),
+        pair_proof_answered_epoch: None,
         identity_user_pub: None,
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,
@@ -9083,4 +9085,140 @@ async fn the_cli_offerer_answers_a_browser_renegotiation_as_dtls_server() {
     let setup = reanswer.sdp.lines().find(|l| l.starts_with("a=setup:")).unwrap_or("").to_string();
     assert_eq!(setup, "a=setup:passive", "the first offerer must keep its DTLS server role");
     let _ = browser.close().await;
+}
+
+/// The 2026-12-07 bypass, adoption half: a roster entry carrying a device's
+/// channel hash is a dial hint only. It may not take the send target slot on
+/// adoption, and it may carry nothing until the link proves the device key.
+/// Revert arm: remove the `may_carry_now` condition in `maybe_adopt`; the first
+/// assertion then fails, because the unproven link takes the slot.
+#[tokio::test]
+async fn an_unproven_channel_bound_link_never_takes_the_send_slot_on_adoption() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let t: Arc<dyn Transport> = Rec::new("impostor", &log);
+    let pid = "sid-impostor";
+    let info = json!({ "id": pid, "name": "target", "uid": "uid-target" });
+    // It looks like the target by the roster channel alone: a relay link with
+    // the pair secret attached but no identity proof.
+    let mut l = relay_link(pid, "target", "target", t);
+    l.uid = Some("uid-target".into());
+    l.expected_secret = Some(("target".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+
+    let target = ("target".to_string(), "pair-secret".to_string());
+    assert!(
+        !conn.link_may_carry(pid, false, Some(&target)),
+        "a channel-matched relay link may not carry"
+    );
+    assert!(
+        !conn.maybe_adopt(&info, true).await.expect("adopt"),
+        "an unproven channel-bound link took the send slot on adoption"
+    );
+    assert!(conn.active.is_none(), "the slot was claimed with no proof");
+
+    // It proves the device key over this link; only then may it carry.
+    {
+        let l = conn.link_mut(pid).expect("the fixture link");
+        l.identity_state = filament_cap::capability::IdentityState::Resolved;
+        l.identity_binding = filament_cap::capability::BindingStrength::Proven;
+        l.identity_device_pub = Some([7u8; 32]);
+        l.identity_proven_fps = None;
+        l.verified_name = Some("target".into());
+    }
+    assert!(conn.link_may_carry(pid, false, Some(&target)), "a proved target link may carry");
+    assert!(
+        conn.maybe_adopt(&info, true).await.expect("adopt"),
+        "a proved link still could not take the slot"
+    );
+    assert_eq!(conn.active.as_deref(), Some(pid));
+}
+
+/// The 2026-12-07 bypass, reconnect half: the routing slot follows the same
+/// install across a reconnect, but the PROOF does not. The replacement link
+/// may not carry a send until it proves on its own transport.
+#[tokio::test]
+async fn a_same_uid_reconnect_inherits_the_slot_but_not_the_proof() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let old_transport: Arc<dyn Transport> = Rec::new("old", &log);
+    let old_pid = "sid-old";
+    let mut old = relay_link(old_pid, "target", "target", old_transport.clone());
+    old.uid = Some("uid-target".into());
+    conn.links.insert(old_pid.into(), old);
+    conn.active = Some(old_pid.into());
+
+    // The old link dies and the same install returns on a new sid.
+    old_transport.force_close();
+    let info = json!({ "id": "sid-new", "name": "target", "uid": "uid-target" });
+    let active = conn.maybe_adopt(&info, true).await.expect("adopt");
+    assert!(active, "the routing slot must follow the same install");
+    assert_eq!(conn.active.as_deref(), Some("sid-new"));
+    let target = ("target".to_string(), "pair-secret".to_string());
+    assert!(
+        !conn.link_may_carry("sid-new", false, Some(&target)),
+        "the replacement link may carry only after it proves on its own transport"
+    );
+}
+
+/// A roster push for a link that is already live, bound to the same secret and
+/// past any slot decision changes nothing, so the known-device handler skips
+/// the adoption instead of logging one more ADOPT. Revert arm: make
+/// `roster_push_changes_nothing` return false; the first assertion fails.
+#[tokio::test]
+async fn a_duplicate_roster_push_changes_nothing() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-live";
+    let t: Arc<dyn Transport> = Rec::new("live", &log);
+    let mut l = relay_link(pid, "boxb", "boxb", t.clone());
+    l.uid = Some("uid-b".into());
+    l.expected_secret = Some(("boxb".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+    conn.active = Some(pid.into());
+    assert!(conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // A different secret is a real rebind, and a dead transport is a real
+    // re-dial.
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "other", Some("uid-b")));
+    t.force_close();
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+}
+
+/// The pushes that still do something are not skipped: claiming a free slot,
+/// claiming a deferred one, and superseding a stale link of the same install.
+#[tokio::test]
+async fn a_roster_push_with_real_work_is_not_skipped() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-live";
+    let t: Arc<dyn Transport> = Rec::new("live", &log);
+    let mut l = relay_link(pid, "boxb", "boxb", t);
+    l.uid = Some("uid-b".into());
+    l.expected_secret = Some(("boxb".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+
+    // A free slot: this push may claim it.
+    conn.active = None;
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // A settled slot held by another peer: nothing to claim.
+    let t2: Arc<dyn Transport> = Rec::new("other", &log);
+    let mut other = relay_link("sid-other", "boxd", "boxd", t2);
+    other.uid = Some("uid-d".into());
+    conn.links.insert("sid-other".into(), other);
+    conn.active = Some("sid-other".into());
+    assert!(conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // That slot is deferred: this push may claim it.
+    conn.digest.deferred_left.insert("sid-other".into(), json!({}));
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // A stale link of the same install is superseded: real work.
+    conn.digest.deferred_left.clear();
+    let t3: Arc<dyn Transport> = Rec::new("sibling", &log);
+    let mut sibling = relay_link("sid-old", "boxb", "boxb", t3);
+    sibling.uid = Some("uid-b".into());
+    conn.links.insert("sid-old".into(), sibling);
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
 }

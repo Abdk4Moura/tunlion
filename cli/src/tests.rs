@@ -5507,6 +5507,35 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     }
 }
 
+/// `devices --json` names the held link's route as lan, direct or relay, from
+/// the daemon's own link list; the human row still calls out only lan.
+#[test]
+fn devices_json_route_names_lan_direct_and_relay() {
+    let links = json!({"links": [
+        {"name": "nas", "warm": true, "direct": true, "route": "lan"},
+        {"name": "Studio", "warm": true, "direct": true, "route": "direct-quic"},
+        {"name": "far", "warm": true, "direct": true, "route": "holepunched"},
+        {"name": "phone", "warm": true, "direct": false, "route": "relay"},
+        {"name": "cold", "warm": false, "direct": true, "route": "direct-quic"},
+        {"name": "webrtc", "warm": true, "direct": false, "route": "direct over eth0"},
+        {"name": "odd", "warm": true, "direct": false, "route": "something-new"},
+        {"name": "unlabelled", "warm": true, "direct": false},
+    ]});
+    let v = Some(&links);
+    assert_eq!(warm_route_kind(v, "nas"), Some("lan"));
+    assert_eq!(warm_route_kind(v, "studio"), Some("direct"));
+    assert_eq!(warm_route_kind(v, "far"), Some("direct"));
+    assert_eq!(warm_route_kind(v, "phone"), Some("relay"));
+    assert_eq!(warm_route_kind(v, "webrtc"), Some("direct"), "a direct ICE pair is direct, whatever `direct` says");
+    assert_eq!(warm_route_kind(v, "odd"), None, "an unknown label says nothing");
+    assert_eq!(warm_route_kind(v, "unlabelled"), None, "no label is not relay");
+    assert_eq!(warm_route_kind(v, "cold"), None, "not held");
+    assert_eq!(warm_route_kind(v, "absent"), None);
+    assert_eq!(warm_route_kind(None, "nas"), None);
+    assert_eq!(warm_device_route(v, "nas").as_deref(), Some("lan"));
+    assert_eq!(warm_device_route(v, "studio"), None, "the human row is unchanged");
+}
+
 /// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
 /// `negotiated_group`) puts an `expect` on the key exchange group inside
 /// `handshake_data()`. On an ESTABLISHED connection the group is always
@@ -5643,4 +5672,24 @@ fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
     // The first-run offer reaches serving through up_cmd.
     let flow = cut(include_str!("identity_flow.rs"));
     assert!(flow.contains("up_cmd("), "the offer serves through up_cmd");
+}
+
+/// Owner rule: a hint is prose, never a copy-paste command. The two key-file
+/// errors once printed `tunlion owner remove` with a credential name; the
+/// existing scans passed because the source command's `{}` is an argument clap
+/// accepts as a name, and the render-time name is not what the source scan
+/// sees. Name the removal in prose instead, and fail if a future edit puts a
+/// command back into these two errors.
+#[test]
+fn key_file_errors_are_prose_not_copy_paste_commands() {
+    let src = include_str!("owner_proof.rs");
+    let mut bad = Vec::new();
+    for (n, line) in src.lines().enumerate() {
+        let key_file_error = line.contains("holds the key of live owner credential")
+            || line.contains("a Touch ID key is already stored here");
+        if key_file_error && line.contains("tunlion owner remove") {
+            bad.push(format!("src/owner_proof.rs:{}: {}", n + 1, line.trim()));
+        }
+    }
+    assert!(bad.is_empty(), "a key-file error prints a copy-paste command:\n{}", bad.join("\n"));
 }

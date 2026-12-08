@@ -236,6 +236,30 @@ key of their own and remove the phrase, and so take the fleet. With the phrase
 at rank 3, all such a thief signs lapses when the owner freezes the Mac with
 the phrase, and the phrase and the other passkeys cannot be touched.
 
+**The primary-device key on macOS.** The Mac's key is a P-256 key in the
+Secure Enclave, created and used by a small helper installed beside the CLI. It
+is a passkey like any other: rank 2, held on that Mac, no protocol change.
+`tunlion owner add-passkey` with no key on macOS creates it (one phrase entry,
+because adding a credential is a credential add) and records the key's own
+declaration with one touch. After that, every routine owner action on that Mac
+asks "Confirm with Touch ID? [Y/n]" before the owner-device key and the phrase.
+
+The assertion is WebAuthn-shaped, so every device verifies it with the same
+verifier as a real passkey. Three honest notes:
+
+- `clientDataJSON` names `https://tunlion.autumated.com` although no browser
+  ran. The origin check stops phishing of browser credentials; this key is
+  usable only by code on this Mac holding the sealed file, so the bytes are a
+  convention, not an attestation.
+- The user-presence and user-verification flags in `authenticatorData` are set
+  by our code, not by an authenticator. The guarantee is the Secure Enclave
+  access policy fixed at creation: Touch ID, with the login password as the
+  system's fallback.
+- The key is device-bound and never synced, so it is not a recovery method:
+  losing the Mac loses it. The phrase stays. A key whose credential is not
+  live, a missing helper, a refused prompt or a signature that does not verify
+  all fall through to the existing prompts; nothing weaker is accepted.
+
 **The phrase is the ultimate authority; the primary-device key and passkeys
 do the routine work.** They can make any routine decision on behalf of any of
 your devices. Changes collect in a **pending queue** that one confirmation

@@ -1,6 +1,7 @@
-//! Headless renders: the popover drawn by Slint's software renderer into a
-//! buffer and written as a PNG, with no window and no display. Used for
-//! review in light and dark, and for the checks in desktop-weight.yml.
+//! Headless renders: the popover or the app window drawn by Slint's
+//! software renderer into a buffer and written as a PNG, with no window and
+//! no display. Used for review in light and dark, and for the checks in
+//! desktop-weight.yml.
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -25,14 +26,26 @@ pub fn install() -> Rc<MinimalSoftwareWindow> {
     window
 }
 
-/// Render `ui` at `scale` into `out` (PNG, RGBA, the rounded corners clear).
+/// Render the popover at `scale` into `out` (PNG, RGBA, the rounded
+/// corners clear), as tall as its content.
 pub fn render_png(window: &MinimalSoftwareWindow, ui: &crate::Popover, scale: f32, out: &std::path::Path) -> Result<(u32, u32), String> {
     window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });
     ui.show().map_err(|e| e.to_string())?;
     let h_logical = ui.get_content_height().clamp(crate::MIN_H, crate::MAX_H);
-    let (w, h) = ((crate::WIDTH * scale).round() as u32, (h_logical * scale).round() as u32);
+    draw(window, crate::WIDTH, h_logical, scale, out)
+}
+
+/// Render the app window at its logical size `w` x `h` and `scale`.
+pub fn render_window_png(window: &MinimalSoftwareWindow, ui: &crate::AppWindow, w: f32, h: f32, scale: f32, out: &std::path::Path) -> Result<(u32, u32), String> {
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: scale });
+    ui.show().map_err(|e| e.to_string())?;
+    draw(window, w, h, scale, out)
+}
+
+fn draw(window: &MinimalSoftwareWindow, w_logical: f32, h_logical: f32, scale: f32, out: &std::path::Path) -> Result<(u32, u32), String> {
+    let (w, h) = ((w_logical * scale).round() as u32, (h_logical * scale).round() as u32);
     window.set_size(slint::PhysicalSize::new(w, h));
-    window.dispatch_event(slint::platform::WindowEvent::Resized { size: slint::LogicalSize::new(crate::WIDTH, h_logical) });
+    window.dispatch_event(slint::platform::WindowEvent::Resized { size: slint::LogicalSize::new(w_logical, h_logical) });
     slint::platform::update_timers_and_animations();
     let mut buf = vec![PremultipliedRgbaColor::default(); (w * h) as usize];
     window.request_redraw();

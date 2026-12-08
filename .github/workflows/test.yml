@@ -854,6 +854,32 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # The manual-dispatch build again, plus the Touch ID helper, ad-hoc signed
+      # and archived for a person to try on a Mac. This is not a release path:
+      # it runs only on an explicit dispatch, and the artifact expires.
+      - name: Package a Touch ID test build (macOS arm64)
+        if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'workflow_dispatch' && matrix.target == 'aarch64-apple-darwin' }}
+        shell: bash
+        run: |
+          swiftc -O -target arm64-apple-macos11 -o "target/${{ matrix.target }}/release/tunlion-touchid" cli/macos/touchid/main.swift
+          chmod +x "target/${{ matrix.target }}/release/tunlion-touchid"
+          codesign --force --sign - "target/${{ matrix.target }}/release/tunlion"
+          codesign --force --sign - "target/${{ matrix.target }}/release/tunlion-touchid"
+          codesign --verify --strict "target/${{ matrix.target }}/release/tunlion"
+          codesign --verify --strict "target/${{ matrix.target }}/release/tunlion-touchid"
+          tar -C "target/${{ matrix.target }}/release" -czf "tunlion-aarch64-apple-darwin-touchid.tar.gz" tunlion tunlion-touchid
+          shasum -a 256 "tunlion-aarch64-apple-darwin-touchid.tar.gz" > "tunlion-aarch64-apple-darwin-touchid.tar.gz.sha256"
+      - name: Publish the Touch ID test build
+        if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'workflow_dispatch' && matrix.target == 'aarch64-apple-darwin' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-aarch64-apple-darwin-touchid
+          path: |
+            tunlion-aarch64-apple-darwin-touchid.tar.gz
+            tunlion-aarch64-apple-darwin-touchid.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   # Keep the PR build fast. sccache's Actions cache is scoped by ref: a PR run
   # reads entries written on main but its own writes stay in the PR's scope.
   # Main builds `release` only, so without this job every PR would start the

@@ -157,8 +157,9 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                 // within PRESENCE_FRESH_SECS
                 // (device_view::presence).
                 "online": online.get(n).copied().flatten(),
-                // `lan` when the held link met by local discovery.
-                "route": crate::warm_device_route(warm.as_ref(), n),
+                // The held link's route: `lan`, `direct` or `relay`
+                // (null with no held link).
+                "route": crate::warm_route_kind(warm.as_ref(), n),
                 // The human row's word for the same
                 // value, not a second opinion.
                 "status": match online.get(n).copied().flatten() {

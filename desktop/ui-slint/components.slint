@@ -1,5 +1,5 @@
 // tunlion's reusable native components, built on tokens.slint. The popover
-// uses them now; the app window will use the same ones.
+// and the app window use the same ones.
 //
 // Every component:
 // - says what it is to a screen reader (role, label, value, state);
@@ -42,6 +42,9 @@ component FocusRing inherits Rectangle {
 // The mark: an arch with the accent door.
 export component Mark inherits Rectangle {
     in property <length> size: 20px;
+    // Waiting: the door pulses (the only animation), unless Motion.still.
+    in property <bool> pulse: false;
+    property <bool> moving: pulse && !Motion.still;
     width: size;
     height: size;
     accessible-role: none;
@@ -61,7 +64,87 @@ export component Mark inherits Rectangle {
         width: root.size * 18 / 80;
         height: root.size * 38 / 80;
         background: Theme.acc;
+        opacity: root.moving ? 0.25 + 0.75 * abs(sin(animation-tick() / 1600ms * 360deg)) : 1;
     }
+}
+
+// The end of something, in the accent: "until 18:00" (tabular figures).
+export component Chip inherits Rectangle {
+    in property <string> text;
+    height: 17px;
+    width: t.preferred-width + 2 * Space.s4 + 2px;
+    border-radius: Radius.badge;
+    border-width: 1px;
+    border-color: Theme.acc;
+    accessible-role: AccessibleRole.text;
+    accessible-label: text;
+    t := Text {
+        text: root.text;
+        font-size: TypeSize.label;
+        font-weight: 600;
+        color: Theme.acc;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// A stroked icon on a 16 x 16 grid: SVG path commands, drawn as a vector
+// (never a font glyph), in the colour given.
+export component Icon inherits Rectangle {
+    in property <string> commands;
+    in property <length> size: 14px;
+    in property <color> tone: Theme.ink;
+    // Filled shapes (the overflow dots) rather than strokes.
+    in property <bool> filled;
+    width: size;
+    height: size;
+    accessible-role: none;
+    Path {
+        width: root.size;
+        height: root.size;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: root.commands;
+        stroke: root.filled ? transparent : root.tone;
+        stroke-width: 1.5px;
+        fill: root.filled ? root.tone : transparent;
+    }
+}
+
+// The icons, as path commands.
+export global Icons {
+    out property <string> shell: "M 3 4.5 L 6.5 8 L 3 11.5 M 8.5 12 L 13 12";
+    out property <string> send: "M 8 13 L 8 3 M 4 7 L 8 3 L 12 7";
+    out property <string> folder: "M 2 4 L 6 4 L 7.5 5.5 L 14 5.5 L 14 12.5 L 2 12.5 Z";
+    out property <string> search: "M 7 11.5 A 4.5 4.5 0 1 0 7 2.5 A 4.5 4.5 0 0 0 7 11.5 Z M 10.3 10.3 L 14 14";
+    out property <string> chev-right: "M 6 4 L 10 8 L 6 12";
+    out property <string> chev-down: "M 4 6 L 8 10 L 12 6";
+    out property <string> person: "M 8 7.5 A 2.5 2.5 0 1 0 8 2.5 A 2.5 2.5 0 0 0 8 7.5 Z M 3 13.5 C 3.8 11.1 5.8 10 8 10 C 10.2 10 12.2 11.1 13 13.5";
+    out property <string> warn: "M 8 2.5 L 14 13 L 2 13 Z M 8 6.8 L 8 9.8 M 8 11.3 L 8 11.5";
+    out property <string> copy: "M 5.5 5.5 L 12.5 5.5 L 12.5 12.5 L 5.5 12.5 Z M 3.5 10.5 L 3.5 3.5 L 10.5 3.5";
+    out property <string> touch: "M 4 10 L 4 7.5 A 4 4 0 0 1 12 7.5 L 12 9 M 6 12 L 6 7.5 A 2 2 0 0 1 10 7.5 L 10 12 M 8 7.5 L 8 12.5";
+    out property <string> add: "M 6.5 7.5 A 2.3 2.3 0 1 0 6.5 2.9 A 2.3 2.3 0 0 0 6.5 7.5 Z M 2 13.5 C 2.6 11.3 4.4 10.2 6.5 10.2 C 8.6 10.2 10.4 11.3 11 13.5 M 12.5 5 L 12.5 9 M 10.5 7 L 14.5 7";
+    out property <string> code: "M 2.5 5.5 L 13.5 5.5 L 13.5 10.5 L 2.5 10.5 Z M 5 8 L 5.1 8 M 8 8 L 8.1 8 M 11 8 L 11.1 8";
+    out property <string> play: "M 5 3.5 L 12 8 L 5 12.5 Z";
+    // Filled: draw it with Icon's `filled`.
+    out property <string> dots: "M 2.2 8 A 1.3 1.3 0 1 0 4.8 8 A 1.3 1.3 0 1 0 2.2 8 Z M 6.7 8 A 1.3 1.3 0 1 0 9.3 8 A 1.3 1.3 0 1 0 6.7 8 Z M 11.2 8 A 1.3 1.3 0 1 0 13.8 8 A 1.3 1.3 0 1 0 11.2 8 Z";
+}
+
+// Words that differ by OS: the owner proof this device offers ("Touch ID"
+// on a Mac; elsewhere the owner's passkey).
+export global Words {
+    in property <string> proof: "Touch ID";
+    // The monospace family for commands and codes (`tl shell studio`): a
+    // family name this OS ships (window_model::mono_family). Slint takes a
+    // name, not the generic "monospace".
+    in property <string> mono: "Menlo";
+}
+
+// Motion: the one animation (the waiting pulse) stops while the window is
+// not focused, and with reduced motion (the OS's, or a headless render).
+export global Motion {
+    in property <bool> still: false;
 }
 
 export component Button inherits Rectangle {
@@ -71,11 +154,17 @@ export component Button inherits Rectangle {
     in property <string> spoken;
     in property <ButtonKind> kind: ButtonKind.secondary;
     in property <bool> enabled: true;
+    // A leading icon (Icons), or none.
+    in property <string> icon;
+    // The dialog's default button: the only kind Return presses. Space
+    // presses any focused button; Return never presses one that grants or
+    // destroys (Accept, End access), which is never a default.
+    in property <bool> is-default: false;
     callback clicked;
     property <bool> primary: kind == ButtonKind.primary;
     property <bool> quiet: kind == ButtonKind.quiet;
     height: Control.height;
-    min-width: label.preferred-width + (quiet ? 0px : 2 * Space.s12);
+    min-width: label.preferred-width + (icon != "" ? 14px + Space.s4 + 2px : 0px) + (quiet ? 0px : 2 * Space.s12);
     preferred-width: self.min-width;
     horizontal-stretch: 0;
     border-radius: Radius.control;
@@ -91,14 +180,28 @@ export component Button inherits Rectangle {
             clicked();
         }
     }
-    label := Text {
-        text: root.text;
-        font-size: root.quiet ? TypeSize.small : TypeSize.body;
-        font-weight: root.primary ? 600 : 500;
-        color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        accessible-role: none;
+    HorizontalLayout {
+        padding-left: root.quiet ? 0px : Space.s12;
+        padding-right: root.quiet ? 0px : Space.s12;
+        spacing: Space.s4 + 2px;
+        alignment: center;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon {
+                commands: root.icon;
+                filled: root.icon == Icons.dots;
+                tone: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+            }
+        }
+        label := Text {
+            text: root.text;
+            font-size: root.quiet ? TypeSize.small : TypeSize.body;
+            font-weight: root.primary ? 600 : 500;
+            color: root.primary ? Theme.inv : root.quiet && !ta.has-hover ? Theme.sub : Theme.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
     }
     ta := TouchArea {
         enabled: root.enabled;
@@ -114,7 +217,7 @@ export component Button inherits Rectangle {
         focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
-            if (e.text == " " || e.text == "\n") {
+            if (e.text == " " || (e.text == "\n" && root.is-default)) {
                 root.clicked();
                 return accept;
             }
@@ -186,7 +289,9 @@ export component Row inherits Rectangle {
 // native popover cannot draw outside its own window.
 export component SelectField inherits Rectangle {
     in property <[Choice]> choices;
+    // -1 (or out of range): none of the choices; `raw-value` is shown instead.
     in property <int> picked;
+    in property <string> raw-value;
     in property <bool> enabled: true;
     // What a screen reader says ("How long jane gets shell").
     in property <string> spoken;
@@ -201,7 +306,8 @@ export component SelectField inherits Rectangle {
     opacity: enabled ? 1 : 0.5;
     accessible-role: combobox;
     accessible-label: spoken;
-    accessible-value: choices[picked].label;
+    property <string> label: picked >= 0 && picked < choices.length ? choices[picked].label : raw-value;
+    accessible-value: label;
     accessible-expanded: open;
     accessible-enabled: enabled;
     accessible-action-default => {
@@ -223,7 +329,7 @@ export component SelectField inherits Rectangle {
         padding-left: 10px;
         padding-right: Space.s8;
         Text {
-            text: root.choices[root.picked].label;
+            text: root.label;
             font-size: TypeSize.body;
             font-weight: 500;
             color: Theme.ink;
@@ -350,12 +456,16 @@ export component SelectList inherits Rectangle {
 }
 
 // A state, not an action: a small square dot ("applied", "online").
+// Outlined, it is a state that is off ("offline"): a ring in the tone.
 export component StatusDot inherits Rectangle {
     in property <color> tone: Theme.ok;
+    in property <bool> outline: false;
     width: 8px;
     height: 8px;
     border-radius: Radius.badge;
-    background: tone;
+    border-width: outline ? 1.5px : 0px;
+    border-color: tone;
+    background: outline ? transparent : tone;
     accessible-role: none;
 }
 
@@ -398,5 +508,189 @@ export component SectionLabel inherits HorizontalLayout {
         letter-spacing: 0.4px;
         color: Theme.sub;
         accessible-role: none;
+    }
+}
+
+// An on/off switch for a setting that applies at once. Its label is the
+// row's; `spoken` says what it switches.
+export component Toggle inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> spoken;
+    callback toggled(bool);
+    width: Control.switch-width;
+    height: Control.switch-height;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: checked ? Theme.ink : Theme.rule;
+    background: checked ? Theme.ink : (ta.has-hover ? Theme.soft : Theme.surf);
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: switch;
+    accessible-label: spoken;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-enabled: enabled;
+    accessible-action-default => {
+        if (enabled) {
+            toggled(!checked);
+        }
+    }
+    knob := Rectangle {
+        x: root.checked ? root.width - self.width - 3px : 3px;
+        y: 3px;
+        width: root.height - 6px;
+        height: root.height - 6px;
+        border-radius: self.height / 2;
+        background: root.checked ? Theme.inv : Theme.sub;
+        accessible-role: none;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.toggled(!root.checked);
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.toggled(!root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        radius: root.height / 2;
+        around-width: root.width;
+        around-height: root.height;
+    }
+}
+
+// A one-line text field. Enter calls `accepted`.
+export component TextField inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder;
+    in property <bool> enabled: true;
+    in property <string> spoken;
+    callback accepted(string);
+    callback edited(string);
+    height: Control.height;
+    min-width: 120px;
+    horizontal-stretch: 1;
+    border-radius: Radius.control;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.ink : Theme.rule;
+    background: Theme.surf;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: text-input;
+    accessible-label: spoken;
+    accessible-value: text;
+    accessible-placeholder-text: placeholder;
+    accessible-enabled: enabled;
+    if root.text == "" && !input.has-focus: Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder;
+        font-size: TypeSize.body;
+        color: Theme.sub;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text <=> root.text;
+        enabled: root.enabled;
+        single-line: true;
+        font-size: TypeSize.body;
+        color: Theme.ink;
+        selection-background-color: Theme.soft;
+        selection-foreground-color: Theme.ink;
+        vertical-alignment: center;
+        accessible-role: none;
+        accepted => {
+            root.accepted(self.text);
+        }
+        edited => {
+            root.edited(self.text);
+        }
+    }
+}
+
+// A place in the window's sidebar: its name, and a count when something
+// there waits on the person (in the accent: the one thing that needs them).
+export component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected;
+    // A count waits on the person (asks), so it is in the accent.
+    in property <int> count: 0;
+    // Its key ("⌘,"), quiet, on the right.
+    in property <string> hint;
+    callback clicked;
+    height: Control.item-height;
+    border-radius: Radius.control;
+    background: selected ? Theme.soft : (ta.has-hover ? Theme.soft.transparentize(40%) : transparent);
+    accessible-role: tab;
+    accessible-label: count > 0 ? text + ", " + count : text;
+    accessible-item-selected: selected;
+    accessible-action-default => {
+        clicked();
+    }
+    HorizontalLayout {
+        padding-left: Space.s8;
+        padding-right: Space.s8;
+        spacing: Space.s8;
+        Text {
+            text: root.text;
+            font-size: TypeSize.body;
+            font-weight: root.selected ? 600 : 400;
+            color: root.selected ? Theme.ink : Theme.sub;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: none;
+        }
+        if root.count > 0: Text {
+            text: root.count;
+            font-size: TypeSize.small;
+            font-weight: 600;
+            color: Theme.acc;
+            vertical-alignment: center;
+            accessible-role: none;
+        }        if root.hint != "": Text {
+            text: root.hint;
+            font-size: TypeSize.label;
+            color: Theme.sub;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            fs.focus();
+            root.clicked();
+        }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    if fs.has-focus: FocusRing {
+        around-width: root.width;
+        around-height: root.height;
     }
 }

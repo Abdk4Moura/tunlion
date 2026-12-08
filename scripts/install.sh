@@ -107,6 +107,12 @@ tar -xzf "$TMP/$ASSET" -C "$TMP"
 [ -f "$TMP/tunlion" ] || die "archive $ASSET did not contain tunlion"
 install -m 755 "$TMP/tunlion" "$INSTALL_DIR/tunlion"
 say "installed $INSTALL_DIR/tunlion ($("$INSTALL_DIR/tunlion" --version 2>/dev/null || echo "$TAG"))"
+# The macOS Touch ID owner key's helper runs from beside the CLI. Absent on
+# other platforms, so nothing is installed there.
+if [ -f "$TMP/tunlion-touchid" ]; then
+  install -m 755 "$TMP/tunlion-touchid" "$INSTALL_DIR/tunlion-touchid"
+  say "installed $INSTALL_DIR/tunlion-touchid (Touch ID owner key)"
+fi
 install_tl_alias
 
 # Install receipt: tells `tunlion update` that this copy came from this script

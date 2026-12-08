@@ -163,7 +163,7 @@ pub(crate) async fn key_create_cmd(
         expires: expires_at,
         ephemeral,
     };
-    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, &verifier)?;
+    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     // A running daemon starts listening for joiners of this key now.
@@ -255,7 +255,7 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
         return crate::owner_proof::print_or_json_challenge(&object, Some(&ps), &auth, &verifier, json_output, None, None);
     }
     // Revoking only narrows, so any owner proof may sign it.
-    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, true, &verifier)?;
+    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, true, true, &verifier)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     let _ = crate::ctl::try_access_sync().await;

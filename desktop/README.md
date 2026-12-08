@@ -19,7 +19,7 @@ CLI that ships inside the app.
 | Process | What it is | When it runs |
 |---|---|---|
 | `tunlion-tray` | The tray icon, the native menu, daemon start and stop, polling | Always, from login. It links no webview, and on Linux no GUI toolkit either: ksni speaks StatusNotifierItem over D-Bus |
-| `tunlion-popover` | The popover, drawn natively with Slint (software renderer, no webview), next to the tray in every package | Only while the popover is open. It exits when it closes |
+| `tunlion-popover` | The popover, and with `--window` the app window, drawn natively with Slint (software renderer, no webview), next to the tray in every package | Only while the popover or the window is open. It exits when it closes |
 | `tunlion-desktop` | Tauri v2: one webview at a time | Only while a window is open (dashboard, Send, Make a code). It exits when the window closes |
 | `tunlion` | The CLI, bundled as a sidecar and built from the same commit | `tunlion up` is the daemon. `tunlion dashboard --json` is the local page, started when a window opens and killed when it closes |
 
@@ -35,7 +35,8 @@ Why two processes:
 
 The app talks to tunlion only through the CLI and its local API:
 - it runs `status --json`, `requests --json`, `devices --json`, `id --json`,
-  `up`, `down`, `send --json` and `dashboard --json`;
+  `set --json`, `up`, `down`, `send --json` and `dashboard --json`, and the
+  native window's changes (`requests approve|deny`, `set`);
 - it speaks HTTP to the dashboard page on 127.0.0.1.
 
 It links no tunlion crate. The one shared source file is
@@ -149,7 +150,7 @@ notifications do.
   closes after a minute unless it was used. One that cannot be shown exits
   non-zero, and the tray opens the webview popover instead.
 - **Look:** light or dark with the OS, tunlion's tokens and components from
-  `desktop/ui-slint` (shared with the native window to come). On macOS
+  `desktop/ui-slint` (shared with the native window). On macOS
   AppKit cuts the corners and draws the shadow; Windows 11 rounds it; Linux
   is square.
 - **Where it opens:** under the menu bar icon, or above a bottom taskbar,
@@ -157,7 +158,7 @@ notifications do.
   again as it grows. Under Wayland, or with no icon position, it is a
   normal framed window.
 - **Screen readers:** the asks are list items ("jane asks for shell on
-  dovm, asked 1m ago, from the notification"), the length is a combobox
+  dvps, asked 1m ago, from the notification"), the length is a combobox
   with its value, and the buttons say whose ask they answer ("Decline
   jane's ask for shell", "Accept jane for 1 hour").
 - **The webview popover, for one release:** `TUNLION_POPOVER=webview` in the
@@ -168,7 +169,65 @@ notifications do.
   launcher's tray view is the app's main window there, so it stays the
   webview one.
 
-### Open the dashboard in my browser
+### The window (native)
+
+`tunlion-popover --window` is the app's window, drawn natively with Slint.
+Where it can run it takes the place of the web dashboard (the owner's
+decision, 2026-12-04): "Open tunlion", notification clicks and the
+popover's Details open it, on the screen they name. The browser stays for
+headless machines and for the screens the window does not have, which open
+there (codes, Rename, Lost or stolen, Fleet's Manage). The design is
+desktop-window-design.md with the owner's settled answers.
+
+- **One binary.** A mode of `tunlion-popover`, so the app ships one copy of
+  Slint, one entry in every package and one signature.
+- **Data.** Only the CLI's `--json`, through the binary the tray chose
+  (#899): `set name`, `devices`, `devices NAME` (#964's view, where the CLI
+  has it), `requests` (with #964's signed requests), `status`, `set`,
+  `owner list`, `pending list`, `keys`, `reach`. No daemon API, no second
+  reader of tunlion's files, no signing of its own.
+- **Device-first.** The sidebar is the device list: Requests and Activity,
+  then this device pinned first, your devices, people, then Fleet (only on
+  a device that holds a live owner key) and Settings. Alphabetical; rows
+  never reorder on a poll. Status is words beside a dot ("online · via
+  relay", "offline · seen 3d ago"), never a button.
+- **A device's page** leads with its verbs: Open a shell (the system
+  terminal running `tl shell NAME`; the window never hosts a shell; the
+  browser's web shell when no terminal starts), Send files, Open folders
+  (`tl mount`, then the folder in Finder or Explorer). Then the plain lines
+  ("studio can use this Mac for: files, folders"; the other direction only
+  where `devices NAME --json` says it), a reachability sentence with Check
+  now (`reach --json`), recent activity, and Details folded away. A `⋯`
+  menu copies the CLI command for each verb.
+- **Requests** use the popover's ask card: a sentence ("studio asks to
+  open folders"), Decline, then Accept, whose button names the length.
+  Picking a length writes nothing; Return never presses Accept. "No end"
+  is two steps in place (the window only). An ask for another device names
+  the owner proof (Touch ID), which the window cannot give yet, so it says
+  so. Ending soon names only what ends, with Let it end and Extend.
+- **Settings** are seven curated rows (name, where received files go,
+  accept files without asking, unpack archives, start at login, open in the
+  browser or this window, connection), then Advanced: every key of
+  `tunlion set`, in the generic editor. "Accept files without asking"
+  (`auto-accept`) arrives with send-as-request; until then its row says so.
+- **Weight.** Pages are built only when shown. Polling is every 5 s while
+  focused, every 30 s when not, and stops while minimized; the one
+  animation (the waiting pulse) stops when unfocused. A read thread that
+  dies is reported and polling goes on.
+- **First run and first close** (Q6): the tray opens the popover once,
+  under its icon, with where tunlion lives; the window opens instead where
+  there is no tray. The first time the window closes, one note says tunlion
+  keeps running in the menu bar.
+- **Renders:** `tunlion-popover --window --png out.png --theme dark --state
+  A/relay` draws one of the design mockup's states from
+  `popover/fixtures/window.json`; `--window --states` lists them. States
+  whose command has not landed (send-as-request, Touch ID, codes made in
+  the window) need `--preview`, and their files say so.
+  Renders are the `renders` cargo feature (the headless renderer, the
+  fixtures, `--png` and `--states`); release builds leave it out, and
+  the tests and CI build with it.
+
+### Open tunlion in the browser
 
 With this setting on, "Open tunlion" (and every screen link) opens the
 127.0.0.1 page in the default browser instead of a webview:
@@ -196,8 +255,8 @@ With this setting on, "Open tunlion" (and every screen link) opens the
   pages. The popover is native (see above).
 - **When the child ends:** the app cannot see the tab close, so the child
   ends on the next open, on Quit, or after 30 minutes.
-- **Default:** ON on Linux, Windows and macOS. The window is one checkbox
-  away.
+- **Default:** OFF: the native window is the default where it runs. The
+  browser is one setting away (Settings, "Open tunlion in").
   - Browser mode adds the tray plus the dashboard child.
   - The same dashboard in a system webview window costs a lot more (see
     "Weight").
@@ -213,7 +272,7 @@ The menu is native, polled every 5 s while the app runs:
 - Devices and Ending soon submenus;
 - Send a file… and Make a code to share…, which open small windows;
 - Open tunlion, Start at login (on from the first launch, one opt-out),
-  Open the dashboard in my browser, Check for updates (not on .deb or
+  Open tunlion in the browser, Check for updates (not on .deb or
   .rpm), and Add tunlion to the command line;
 - Quit.
 
@@ -233,7 +292,7 @@ Reduce Motion, Windows animations off).
 
 Every new ask gets a notification, with or without a tray icon, once per ask.
 Several at once give one: "3 devices ask for access". One ask says who, what
-and how long ("pop-os asks for shell", "For 1 hour on this Mac"), and has two
+and how long ("studio asks for shell", "For 1 hour on this Mac"), and has two
 buttons, Decline first and Accept second, so the first button grants nothing.
 Clicking the body opens the tray popover under the icon, on that ask: Decline,
 Accept and a length (1 hour, today, 7 days, 30 days; it starts at what was
@@ -246,7 +305,7 @@ answered, pick Alerts in System Settings > Notifications > tunlion.
   that named no time, gets 1 hour, and the button says "Accept for 1 hour".
 - **Only a pending ask:** the asks are read again at the press. If that ask
   is gone or changed, nothing happens, and the notification says so.
-- **Afterwards:** a short line replaces it ("pop-os has shell until 15:30")
+- **Afterwards:** a short line replaces it ("studio has shell until 15:30")
   and goes away by itself.
 - **Answered elsewhere:** an ask answered from the menu, the dashboard or
   the CLI takes its notification down.
@@ -334,7 +393,7 @@ one before the app can show them.
 
 ### Made with Slint
 
-The popover is built with [Slint](https://slint.dev), used under the Slint
+The popover and the native window are built with [Slint](https://slint.dev), used under the Slint
 Royalty-free Desktop, Mobile, and Web Applications License 2.0. tunlion's
 own source stays MIT. Its attribution is the badge in "Install" below, which
 is also on every release's download page. See `THIRD_PARTY.md`.
@@ -363,7 +422,7 @@ is also on every release's download page. See `THIRD_PARTY.md`.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
 
-The popover is made with [Slint](https://slint.dev) (Royalty-free 2.0
+The popover and the native window are made with [Slint](https://slint.dev) (Royalty-free 2.0
 licence); the rest of the app is MIT. Details in `desktop/THIRD_PARTY.md`.
 
 ## Build
@@ -392,7 +451,9 @@ The popover on its own, for development:
 ```sh
 cd desktop
 cargo run -p tunlion-popover -- --ask 3 --at 900,40              # a live popover on this machine's asks
-cargo run -p tunlion-popover -- --png out.png --theme dark       # a headless render of fixture asks
+cargo run -p tunlion-popover --features renders -- --png out.png --theme dark   # a headless render of fixture asks
+cargo run -p tunlion-popover -- --window                         # the app window, on this machine's tunlion
+cargo run -p tunlion-popover --features renders -- --window --png out.png --state B/notif   # a headless render
 python3 scripts/popover_bench.py --direct target/release/tunlion-popover --idle-tray target/release/tunlion-tray --label dev
 ```
 
@@ -510,7 +571,7 @@ three asks; the tray beside it idles unchanged):
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
-| Popover open | 12.1 to 12.3 (lease, Xvfb); 13.5 to 13.7 (pop-os, GNOME X11) | 5.8 to 6.5 (CI, trial) | 25.4 to 28.3 (M-series Mac, trial) |
+| Popover open | 12.1 to 12.3 (lease, Xvfb); 13.5 to 13.7 (studio, GNOME X11) | 5.8 to 6.5 (CI, trial) | 25.4 to 28.3 (M-series Mac, trial) |
 | Webview popover open, for comparison | 195 | 131 | 65.3 |
 | Idle tray before / after 1 / after 20 opens | 2.24 / 2.25 / 2.25 (lease) | 2.1 / 2.1 / 2.1 (trial) | unchanged (trial) |
 | First frame, cold / warm median | 30 / 30 ms (lease) | 112 / 60 ms (trial) | 146 to 790 / 143 to 177 ms (trial) |

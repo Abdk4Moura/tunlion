@@ -3,164 +3,27 @@
 // clicked one marked, a length select, Decline then Accept, Details, the
 // confirmation line, and a footer that opens the app's windows. Its tokens
 // and components are desktop/ui-slint's (`@tunlion`).
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, SelectField, SelectList, SectionLabel, StatusDot } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, Motion, Words, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
 
 // Rust reaches the theme (headless renders force light or dark) through
 // this file.
-export { Theme, Choice }
+export { Theme, Choice, AskRow, Motion, Words }
 
-export struct AskRow {
-    id: int,
-    peer: string,
-    // "files", "shell", "folders": the capability in the words people use.
-    what: string,
-    // "asked 2m ago", or "asked 2m ago · wants no end".
+// One end under Ending soon: "sam can use this Mac for: files", "until
+// 15:30 · ending soon", and once answered what became of it.
+export struct EndRow {
+    key: int,
+    title: string,
     sub: string,
-    focused: bool,
-    lengths: [Choice],
-    picked: int,
-    // This row's answer is with the tray.
-    busy: bool,
-    // Some answer is with the tray: every row waits.
-    locked: bool,
-    // Answered while the popover was open ("Accepted", "Declined", "No
-    // longer waiting"): the row stays in its place, without controls.
     done: string,
-    // What a screen reader says for the row.
-    spoken: string,
-}
-
-component AskCard inherits Rectangle {
-    in property <AskRow> ask;
-    in property <string> me;
-    callback pick(int);
-    callback accept-ask();
-    callback decline-ask();
-    callback details();
-    property <bool> choosing;
-    border-radius: Radius.control;
-    border-width: ask.focused && ask.done == "" ? 1px : 0px;
-    // The one accent: the ask the notification was clicked for.
-    border-color: Theme.acc;
-    accessible-role: list-item;
-    accessible-label: ask.spoken;
-    accessible-item-selectable: false;
-    VerticalLayout {
-        padding-left: ask.focused ? Space.s8 : 0px;
-        padding-right: ask.focused ? Space.s8 : 0px;
-        padding-top: Space.s8;
-        padding-bottom: 10px;
-        spacing: Space.s8;
-        // Who asks for what, with Details on the right of that line, so the
-        // controls row fits wide fonts (DejaVu Sans on Linux).
-        HorizontalLayout {
-            spacing: Space.s8;
-            VerticalLayout {
-                spacing: Space.s2;
-                horizontal-stretch: 1;
-                accessible-role: none;
-                Text {
-                    text: root.ask.peer + " asks for " + root.ask.what;
-                    font-size: TypeSize.body;
-                    font-weight: 600;
-                    color: Theme.ink;
-                    overflow: elide;
-                }
-                Text {
-                    text: "on " + root.me + (root.ask.sub != "" ? " · " + root.ask.sub : "");
-                    font-size: TypeSize.small;
-                    color: Theme.sub;
-                    overflow: elide;
-                }
-            }
-            if root.ask.done == "": VerticalLayout {
-                alignment: start;
-                Button {
-                    kind: ButtonKind.quiet;
-                    height: 20px;
-                    text: "Details";
-                    spoken: "Details, in the dashboard";
-                    clicked => {
-                        root.details();
-                    }
-                }
-            }
-        }
-        // Decline before Accept: the first button grants nothing. While an
-        // answer is with the tray, every row's controls wait, dimmed.
-        if root.ask.done == "": HorizontalLayout {
-            spacing: Space.s8;
-            SelectField {
-                choices: root.ask.lengths;
-                picked: root.ask.picked;
-                enabled: !root.ask.locked;
-                spoken: "How long " + root.ask.peer + " gets " + root.ask.what;
-                open <=> root.choosing;
-                pick(i) => {
-                    root.pick(i);
-                }
-            }
-            Button {
-                text: "Decline";
-                spoken: "Decline " + root.ask.peer + "'s ask for " + root.ask.what;
-                enabled: !root.ask.locked;
-                clicked => {
-                    root.decline-ask();
-                }
-            }
-            Button {
-                text: "Accept";
-                spoken: "Accept " + root.ask.peer + " for " + root.ask.lengths[root.ask.picked].label;
-                kind: ButtonKind.primary;
-                enabled: !root.ask.locked;
-                clicked => {
-                    root.accept-ask();
-                }
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-                accessible-role: none;
-            }
-        }
-        // Answered: the row keeps its height, so nothing below it moves
-        // under the pointer.
-        if root.ask.done != "": Rectangle {
-            height: 32px;
-            accessible-role: AccessibleRole.text;
-            accessible-label: root.ask.done;
-            Text {
-                x: 0px;
-                text: root.ask.done;
-                font-size: TypeSize.body;
-                font-weight: 600;
-                color: Theme.sub;
-                vertical-alignment: center;
-                accessible-role: none;
-            }
-        }
-        if root.choosing && root.ask.done == "": SelectList {
-            choices: root.ask.lengths;
-            picked: root.ask.picked;
-            spoken: "Lengths";
-            chosen(i) => {
-                root.pick(i);
-                root.choosing = false;
-            }
-        }
-    }
-    // The rule under an unmarked ask.
-    if !ask.focused || ask.done != "": Rectangle {
-        y: parent.height - 1px;
-        height: 1px;
-        background: Theme.rule;
-        accessible-role: none;
-    }
 }
 
 export component Popover inherits Window {
     in property <string> me: "this device";
     in property <string> online: "";
     in property <[AskRow]> asks;
+    // What ends soon here (`requests --json`'s ending_soon).
+    in property <[EndRow]> ending;
     // How many of them still wait (answered rows stay in place).
     in property <int> waiting;
     // "loading" or "ok": what the body shows.
@@ -183,14 +46,26 @@ export component Popover inherits Window {
     in property <bool> demoted: false;
     // The scroll position that brings the clicked ask into view.
     in property <length> focus-y: 0px;
+    // The first run after install (the owner's Q6): where tunlion lives.
+    in-out property <bool> first;
+    // Receive now (expect mode, `tl receive`): 0 not available yet, 1
+    // available, 2 receiving until `receive-until`.
+    in property <int> receive;
+    in property <string> receive-until;
     out property <length> content-height: body.preferred-height;
 
     // By ask id, never by row index.
     callback pick(int, int);
     callback accept-ask(int);
+    // "Yes, no end": the second, explicit press of Accept with no end.
+    callback accept-no-end(int);
     callback decline-ask(int);
+    // Ending soon, by its key: no more reminders; an hour more, through the tray.
+    callback let-end(int);
+    callback extend-ending(int);
     // `window ROUTE`, `send` or `code`: the tray opens it.
     callback open-view(string);
+    callback receive-now();
     callback dismiss();
 
     title: "tunlion";
@@ -228,28 +103,22 @@ export component Popover inherits Window {
                         Mark {
                             y: (parent.height - 20px) / 2;
                         }
+                        // Two lines, as the mockup: the name never truncates
+                        // behind "tunlion".
                         VerticalLayout {
                             spacing: 1px;
-                            HorizontalLayout {
-                                spacing: Space.s4;
-                                Text {
-                                    text: "tunlion";
-                                    font-size: TypeSize.heading;
-                                    font-weight: 700;
-                                    color: Theme.ink;
-                                }
-                                Text {
-                                    text: "on " + root.me;
-                                    font-size: TypeSize.heading;
-                                    color: Theme.sub;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
+                            horizontal-stretch: 1;
+                            Text {
+                                text: "tunlion";
+                                font-size: TypeSize.heading;
+                                font-weight: 700;
+                                color: Theme.ink;
                             }
                             Text {
-                                text: "From the command line";
-                                font-size: TypeSize.small;
+                                text: "on " + root.me;
+                                font-size: TypeSize.heading;
                                 color: Theme.sub;
+                                wrap: word-wrap;
                             }
                         }
                         Text {
@@ -258,6 +127,54 @@ export component Popover inherits Window {
                             color: Theme.sub;
                             vertical-alignment: center;
                             horizontal-alignment: right;
+                        }
+                    }
+                    if root.first: VerticalLayout {
+                        padding-top: 14px;
+                        padding-bottom: Space.s4;
+                        spacing: Space.s4;
+                        HorizontalLayout {
+                            spacing: Space.s4;
+                            Text {
+                                text: "tunlion is on.";
+                                font-weight: 600;
+                                color: Theme.ink;
+                            }
+                            Text {
+                                text: "It runs on " + root.me + ".";
+                                color: Theme.ink;
+                                overflow: elide;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        Text {
+                            text: "It lives here in the menu bar. Asks from your devices show here and as a notification.";
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            padding-top: 6px;
+                            spacing: Space.s8;
+                            Button {
+                                text: "Open window";
+                                kind: ButtonKind.primary;
+                                clicked => {
+                                    root.first = false;
+                                    root.open-view("window");
+                                }
+                            }
+                            Button {
+                                text: "Done";
+                                is-default: true;
+                                clicked => {
+                                    root.first = false;
+                                    root.dismiss();
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
                     if root.phase == "loading": Text {
@@ -273,7 +190,7 @@ export component Popover inherits Window {
                         color: Theme.sub;
                         wrap: word-wrap;
                     }
-                    if root.phase == "ok" && root.asks.length == 0 && root.note == "": VerticalLayout {
+                    if root.phase == "ok" && !root.first && root.asks.length == 0 && root.ending.length == 0 && root.note == "": VerticalLayout {
                         padding-top: Space.s16;
                         padding-bottom: Space.s4;
                         spacing: Space.s4;
@@ -298,30 +215,86 @@ export component Popover inherits Window {
                             accessible-label: "Waiting on you, " + root.waiting;
                             for a[i] in root.asks: AskCard {
                                 ask: a;
-                                me: root.me;
                                 pick(k) => {
                                     root.pick(a.id, k);
                                 }
                                 accept-ask => {
                                     root.accept-ask(a.id);
                                 }
+                                accept-no-end => {
+                                    root.accept-no-end(a.id);
+                                }
                                 decline-ask => {
                                     root.decline-ask(a.id);
                                 }
                                 details => {
-                                    root.open-view("window asks");
+                                    root.open-view("window ask=" + a.id);
                                 }
                             }
                         }
-                        Rectangle {
-                            height: Space.s8;
-                            accessible-role: none;
+                    }
+                    // Ending soon: Let it end, or an hour more.
+                    if root.ending.length > 0: VerticalLayout {
+                        padding-top: root.asks.length > 0 ? Space.s16 : 0px;
+                        SectionLabel {
+                            text: "ENDING SOON";
+                            spoken: "Ending soon";
                         }
-                        Text {
-                            text: "Accept allows the length picked. No end is set in Details.";
-                            font-size: TypeSize.small;
-                            color: Theme.sub;
-                            wrap: word-wrap;
+                        for e in root.ending: VerticalLayout {
+                            padding-top: Space.s8;
+                            padding-bottom: 10px;
+                            spacing: Space.s8;
+                            accessible-role: list-item;
+                            accessible-label: e.title + ", " + e.sub;
+                            VerticalLayout {
+                                spacing: Space.s2;
+                                Text {
+                                    text: e.title;
+                                    font-weight: 600;
+                                    color: Theme.ink;
+                                    wrap: word-wrap;
+                                    accessible-role: none;
+                                }
+                                Text {
+                                    text: e.sub;
+                                    font-size: TypeSize.small;
+                                    color: Theme.sub;
+                                    accessible-role: none;
+                                }
+                            }
+                            if e.done == "": HorizontalLayout {
+                                spacing: Space.s8;
+                                Button {
+                                    text: "Let it end";
+                                    spoken: "Let it end: no more reminders for " + e.title;
+                                    clicked => {
+                                        root.let-end(e.key);
+                                    }
+                                }
+                                Button {
+                                    text: "Extend 1 hour";
+                                    spoken: "Extend 1 hour: " + e.title;
+                                    clicked => {
+                                        root.extend-ending(e.key);
+                                    }
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    accessible-role: none;
+                                }
+                            }
+                            if e.done != "": Text {
+                                text: e.done;
+                                font-size: TypeSize.small;
+                                font-weight: 600;
+                                color: Theme.sub;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 1px;
+                                background: Theme.rule;
+                                accessible-role: none;
+                            }
                         }
                     }
                     // The confirmation line.
@@ -354,10 +327,20 @@ export component Popover inherits Window {
                         HorizontalLayout {
                             spacing: Space.s8;
                             Button {
-                                text: "Send a file…";
+                                text: "Send…";
                                 horizontal-stretch: 1;
                                 clicked => {
                                     root.open-view("send");
+                                }
+                            }
+                            // Hidden until Receive now (expect mode) lands: no
+                            // control that cannot act.
+                            if root.receive != 0: Button {
+                                text: root.receive == 2 ? "Receiving" : "Receive now";
+                                spoken: root.receive == 2 ? "Receiving, until " + root.receive-until : "Receive now: for 10 minutes your devices' files land without asking";
+                                horizontal-stretch: 1;
+                                clicked => {
+                                    root.receive-now();
                                 }
                             }
                             Button {
@@ -365,6 +348,31 @@ export component Popover inherits Window {
                                 horizontal-stretch: 1;
                                 clicked => {
                                     root.open-view("code");
+                                }
+                            }
+                        }
+                        if root.receive == 2: HorizontalLayout {
+                            spacing: Space.s8;
+                            VerticalLayout {
+                                alignment: center;
+                                Mark {
+                                    size: 16px;
+                                    pulse: true;
+                                }
+                            }
+                            Text {
+                                text: "Ready to receive until " + root.receive-until + ". Your devices' files land without asking.";
+                                font-size: TypeSize.small;
+                                color: Theme.ink;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            Button {
+                                kind: ButtonKind.quiet;
+                                height: 20px;
+                                text: "Stop";
+                                clicked => {
+                                    root.receive-now();
                                 }
                             }
                         }

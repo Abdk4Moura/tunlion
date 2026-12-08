@@ -47,6 +47,9 @@ pub enum Cmd {
     /// That answer was run on a worker: report it to the popover that
     /// asked, or as a notification when it is gone.
     PopoverDone { launch: u64, result: tunlion_desktop_common::answer::AnswerResult },
+    /// The popover started as `launch` asked, on its stdout, to extend an
+    /// end under its Ending soon by an hour.
+    PopoverExtend { launch: u64, req: tunlion_desktop_common::answer::ExtendRequest },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +106,7 @@ pub struct Ctx<'a> {
     pub autostart: Option<bool>,
     pub path: &'a PathState,
     pub starting: bool,
-    /// "Open the dashboard in my browser".
+    /// "Open tunlion in the browser".
     pub browser: bool,
     /// The app updates itself here (not a .deb or .rpm).
     pub updates: bool,
@@ -217,7 +220,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
             }
             m.push(Item::Sep);
         }
-        // A heads-up before access here ends on schedule: "dovm's shell ends
+        // A heads-up before access here ends on schedule: "dvps's shell ends
         // in 10 min · Extend". Extend moves that end an hour past where it
         // is now; an invitation's deadline (no capability) opens the device.
         let heads: Vec<&tunlion_desktop_common::api_types::EndingSoon> =
@@ -268,7 +271,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
         m.push(Item::Check { label: "Start at login".into(), checked: on, cmd: Cmd::ToggleAutostart });
     }
     {
-        m.push(Item::Check { label: "Open the dashboard in my browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
+        m.push(Item::Check { label: "Open tunlion in the browser".into(), checked: c.browser, cmd: Cmd::ToggleBrowser });
     }
     if c.updates {
         m.push(Item::Action { label: "Check for updates".into(), cmd: Cmd::CheckUpdate });
@@ -463,8 +466,8 @@ mod tests {
     #[test]
     fn an_end_in_ten_minutes_gets_a_heads_up_with_extend() {
         let now = 1_800_000_000;
-        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dovm".into() };
-        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "pop-os".into() };
+        let soon = EndingSoon { cap: Some("shell".into()), caps: vec!["shell".into()], ends: now + 600, name: "dvps".into() };
+        let later = EndingSoon { cap: Some("mount".into()), caps: vec![], ends: now + 3 * 3600, name: "studio".into() };
         let snap = Snapshot {
             status: Some(up()),
             requests: Some(RequestsReport {
@@ -480,19 +483,22 @@ mod tests {
         };
         let m = build(&Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, browser: false, updates: false, notifications_off: false });
         let l = labels(&m);
-        assert!(l.contains(&"dovm's shell ends in 10 min · Extend 1 hour".to_string()), "{l:?}");
-        assert!(!l.iter().any(|x| x.starts_with("pop-os's")), "{l:?}");
+        assert!(l.contains(&"dvps's shell ends in 10 min · Extend 1 hour".to_string()), "{l:?}");
+        assert!(!l.iter().any(|x| x.starts_with("studio's")), "{l:?}");
         assert_eq!(
             heads_up_item(now, &soon),
             Item::Action {
-                label: "dovm's shell ends in 10 min · Extend 1 hour".into(),
-                cmd: Cmd::Extend { device: "dovm".into(), capability: "shell".into(), window: "70m".into() }
+                label: "dvps's shell ends in 10 min · Extend 1 hour".into(),
+                cmd: Cmd::Extend { device: "dvps".into(), capability: "shell".into(), window: "70m".into() }
             }
         );
         let all = EndingSoon { cap: None, ..soon };
-        let bad = crate::notice::extend_result("dovm", "shell", false);
-        assert!(bad.title.contains("Could not extend dovm's shell") && bad.body.contains("Nothing changed"));
-        assert!(crate::notice::extend_result("dovm", "shell", true).title.contains("extended by 1 hour"));
+        use tunlion_desktop_common::grants::Outcome;
+        let bad = crate::notice::extend_result("dvps", "shell", &Outcome::Refused("no grant to extend here".into()));
+        assert!(bad.title.contains("Could not extend dvps's shell") && bad.body == "no grant to extend here", "the CLI's own words");
+        assert!(crate::notice::extend_result("dvps", "shell", &Outcome::Signed).title.contains("extended by 1 hour"));
+        let q = crate::notice::extend_result("dvps", "shell", &Outcome::Queued);
+        assert!(q.title.contains("waits for you") && q.body.contains("Waiting for your primary device to confirm"), "queued is never reported as done");
         assert!(matches!(heads_up_item(now, &all), Item::Action { cmd: Cmd::Open(_), .. }));
     }
 

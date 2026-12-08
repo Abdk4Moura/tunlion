@@ -6,7 +6,8 @@
 # - installed size;
 # - RSS, idle and with a window open;
 # - the Slint popover open (open_popover), with the shared popover harness
-#   (desktop/scripts/popover_bench.py), beside an idle tray.
+#   (desktop/scripts/popover_bench.py), beside an idle tray;
+# - the native window open, with the same harness (reported, not gated).
 # It fails when a number goes over desktop/weight-budget.json. It also records
 # an Electron hello-world on the same runner, for comparison. The numbers are
 # uploaded as an artifact and shown in the job summary.
@@ -55,7 +56,7 @@ jobs:
         run: python3 desktop/scripts/check-deps.py
       - name: Unit tests (common, tray model and icon, popover rules and placement)
         working-directory: desktop
-        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray -p tunlion-popover
+        run: cargo test --locked -p tunlion-desktop-common -p tunlion-tray -p tunlion-popover --features tunlion-popover/renders
       # Headless renders of the popover (no display), light and dark, from a
       # fixture: checked here, uploaded for review.
       - name: Popover renders, light and dark
@@ -64,17 +65,49 @@ jobs:
           set -euo pipefail
           mkdir -p ../popover-renders
           bin=target/debug/tunlion-popover
-          cargo build --locked -p tunlion-popover
+          cargo build --locked -p tunlion-popover --features renders
           $bin --png ../popover-renders/light.png --theme light
           $bin --png ../popover-renders/dark.png --theme dark
           $bin --png ../popover-renders/applied-dark.png --theme dark --status ok
           $bin --png ../popover-renders/gone-light.png --theme light --status gone --focus 6
           python3 scripts/check-renders.py ../popover-renders
+      # The native window in every state of the design's mockup
+      # (window-mock/index.html), light and dark, from its fixture; the
+      # popover beside it in the B states. A state whose command has not
+      # landed renders with --preview and its file name says so.
+      - name: Window renders, light and dark
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          mkdir -p ../window-renders
+          bin=target/debug/tunlion-popover
+          $bin --window --states | while read -r st kind; do
+            name="${st//\//-}"
+            flag=""
+            if [ "$kind" = preview ]; then flag=--preview; name="$name-preview"; fi
+            case "$st" in C/sheet|C/shell|C/code|C/long|C/remote|C/rwait|C/rcode) name="sheet-$name" ;; esac
+            for t in light dark; do
+              TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
+              case "$st" in B/*)
+                pflag=""
+                case "$st" in B/files|B/other|B/touch) pflag=--preview ;; esac
+                TZ=UTC $bin --png "../popover-renders/pop-${st#B/}-$t.png" --theme "$t" --state "$st" $pflag ;;
+              esac
+            done
+          done
+          for t in light dark; do
+            $bin --png "../popover-renders/pop-first-$t.png" --theme "$t" --state B/first
+            $bin --png "../popover-renders/pop-expect-preview-$t.png" --theme "$t" --state B/expect --preview
+          done
+          python3 scripts/check-renders.py --window ../window-renders
+          python3 scripts/check-renders.py ../popover-renders
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: popover-renders
-          path: popover-renders/*.png
+          path: |
+            popover-renders/*.png
+            window-renders/*.png
 
   weight:
     needs: boundary
@@ -246,6 +279,17 @@ jobs:
           else
             $run
           fi
+      # The native window (`tunlion-popover --window`) open, weighed the same
+      # way: reported beside the webview dashboard window, not gated yet.
+      - name: Native window open (report)
+        shell: bash
+        run: |
+          run="python3 desktop/scripts/popover_bench.py --window --direct ${{ steps.lay.outputs.popover }} --label window-${{ runner.os }} --cycles 3 --settle 3 --out window-${{ runner.os }}.json"
+          if [ "${{ runner.os }}" = Linux ]; then
+            xvfb-run -a -s "-screen 0 1920x1080x24" dbus-run-session -- $run
+          else
+            $run
+          fi
       # The installed popover, driven with the mouse and keys on Xvfb:
       # Accept and Decline run the CLI's commands after a fresh read, a
       # picked length is granted, a gone ask is not acted on, Details asks
@@ -291,6 +335,7 @@ jobs:
           name: popover-${{ runner.os }}
           path: |
             popover-${{ runner.os }}.json
+            window-${{ runner.os }}.json
             uia-popover.txt
           if-no-files-found: ignore
       # macOS: the tray's menu-bar item is created exactly once and the menu
@@ -323,7 +368,7 @@ jobs:
               e = r.get("electron", {})
               print(f"### {r['os']} {r['machine']}")
               print("| | RSS MB | PSS MB | private MB (USS / footprint) |\n|---|---|---|---|")
-              for k in ("idle", "open_tray", "open_window", "closed", "open_browser", "daemon"):
+              for k in ("first_run", "idle", "open_tray", "open_window", "closed", "open_browser", "daemon"):
                   print(f"| {k} | {r[k]['rss_mb']} | {r[k].get('pss_mb') or ''} | {r[k].get('uss_mb') or ''} |")
               ed = r.get("electron_dashboard", {})
               print(f"| Electron, same dashboard page | {ed.get('rss_mb', ed.get('error', ''))} | {ed.get('pss_mb') or ''} | {ed.get('uss_mb') or ''} |")

@@ -6,6 +6,11 @@ trial and the Rune trial were measured with the same harness.
 
     popover_bench.py --direct BIN --label NAME [--idle-tray TRAY]
         [--cycles 20] [--asks 3] [--budget desktop/weight-budget.json]
+    popover_bench.py --window --direct BIN --label NAME [--cycles 3]
+
+With --window it opens the app window (`BIN --window --me bench`) instead
+of the popover, under the same contract, and reports its weight beside
+RSS; no budget applies to it yet.
 
 The harness starts BIN itself for each open, as the tray does (`BIN --ask
 ID --at X,Y --me NAME`), weighs it once its first frame is on screen, then
@@ -175,6 +180,28 @@ def private_bytes(pid):
         return None
 
 
+def rss_bytes(pid):
+    """Resident memory of one process, in bytes (None if gone). Shared pages
+    count once per process, so it is reported, never judged."""
+    if SYS == "linux":
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) * 1024
+        except OSError:
+            return None
+        return None
+    if SYS == "darwin":
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return int(out) * 1024 if out.isdigit() else None
+    import psutil
+    try:
+        return psutil.Process(pid).memory_info().rss
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return None
+
+
 def mb_once(pids):
     tot = 0
     for p in pids:
@@ -252,6 +279,7 @@ def main():
     ap.add_argument("--size", action="append", default=[], help="a file whose size to report")
     ap.add_argument("--keep-open", type=float, default=0.0, help="leave the first popover open this many seconds (screen reader, scaling checks)")
     ap.add_argument("--asks", type=int, default=3, help="how many fixture asks (0 to 3)")
+    ap.add_argument("--window", action="store_true", help="open the app window (BIN --window) instead of the popover")
     ap.add_argument("--out")
     a = ap.parse_args()
 
@@ -288,7 +316,8 @@ def main():
         for i in range(1, a.cycles + 1):
             e = dict(env)
             e["TUNLION_POPOVER_T0_NS"] = str(time.time_ns())
-            pop = subprocess.Popen([a.direct, "--ask", a.ask, "--at", a.at, "--me", "bench"], env=e,
+            argv = [a.direct, "--window", "--me", "bench"] if a.window else [a.direct, "--ask", a.ask, "--at", a.at, "--me", "bench"]
+            pop = subprocess.Popen(argv, env=e,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             t = wait_timing(timing, i)
             if t is None:
@@ -303,7 +332,8 @@ def main():
                 pp = [pop.pid] + children(pop.pid)
                 pm = mb(pp)
                 tm = mb([tray.pid]) if tray else None
-                opens.append({"cycle": i, "popover_mb": pm, "tray_mb": tm, "total_mb": round(pm + (tm or 0), 2)})
+                rss = round(sum(rss_bytes(p) or 0 for p in pp) / MB, 2)
+                opens.append({"cycle": i, "popover_mb": pm, "rss_mb": rss, "tray_mb": tm, "total_mb": round(pm + (tm or 0), 2)})
             if i == 1 and a.keep_open:
                 time.sleep(a.keep_open)
             terminate(pop)
