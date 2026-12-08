@@ -5644,3 +5644,23 @@ fn a_departed_device_is_refused_in_up_cmd_before_anything_starts() {
     let flow = cut(include_str!("identity_flow.rs"));
     assert!(flow.contains("up_cmd("), "the offer serves through up_cmd");
 }
+
+/// Owner rule: a hint is prose, never a copy-paste command. The two key-file
+/// errors once printed `tunlion owner remove` with a credential name; the
+/// existing scans passed because the source command's `{}` is an argument clap
+/// accepts as a name, and the render-time name is not what the source scan
+/// sees. Name the removal in prose instead, and fail if a future edit puts a
+/// command back into these two errors.
+#[test]
+fn key_file_errors_are_prose_not_copy_paste_commands() {
+    let src = include_str!("owner_proof.rs");
+    let mut bad = Vec::new();
+    for (n, line) in src.lines().enumerate() {
+        let key_file_error = line.contains("holds the key of live owner credential")
+            || line.contains("a Touch ID key is already stored here");
+        if key_file_error && line.contains("tunlion owner remove") {
+            bad.push(format!("src/owner_proof.rs:{}: {}", n + 1, line.trim()));
+        }
+    }
+    assert!(bad.is_empty(), "a key-file error prints a copy-paste command:\n{}", bad.join("\n"));
+}

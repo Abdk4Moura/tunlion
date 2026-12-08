@@ -1242,11 +1242,10 @@ fn add_local_owner_device_key(
             let path = owner_device_key_path(config_dir);
             let msg = if kept.live {
                 format!(
-                    "the key file {} holds the key of live owner credential '{}' ({}); remove that credential first with `tunlion owner remove {}`",
+                    "the key file {} holds the key of live owner credential '{}' ({}); remove that credential first",
                     path.display(),
                     kept.label,
-                    &hex[..16],
-                    cred_word(&creds, &hex, &kept.label)
+                    &hex[..16]
                 )
             } else {
                 format!(
@@ -3026,10 +3025,9 @@ async fn add_touchid_key_cmd(
             let sealed = crate::touchid::paths(config_dir).sealed;
             let msg = if kept.live {
                 format!(
-                    "a Touch ID key is already stored here ({}), and it is live as '{}'; remove that credential first with `tunlion owner remove {}`",
+                    "a Touch ID key is already stored here ({}), and it is live as '{}'; remove that owner key first",
                     &key_hex[..16],
-                    kept.label,
-                    cred_word(&creds, &key_hex, &kept.label)
+                    kept.label
                 )
             } else {
                 format!(
