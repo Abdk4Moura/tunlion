@@ -725,7 +725,14 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, key: i32, accept: bool) {
         k.stop();
         note(&format!("answer {}: {:?}", result.id, result.outcome));
         let Some(ui) = w.upgrade() else { return };
-        let done = model::done_line(result.outcome, &req2.pick);
+        // A file offer (the consent store's own ask) grants that transfer, not
+        // a length: its done line is the settled "Accepted" (spec 4.9).
+        let offer = req2.request.is_none() && req2.capability == "transfer";
+        let done = if offer && matches!(result.outcome, common::answer::Outcome::Applied) {
+            Some("Accepted".to_string())
+        } else {
+            model::done_line(result.outcome, &req2.pick)
+        };
         {
             let mut s = st.borrow_mut();
             s.in_flight = None;

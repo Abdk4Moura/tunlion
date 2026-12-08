@@ -1292,6 +1292,9 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
     c.say(3, if accept { format!("Accepting {peer}…") } else { format!("Declining {peer}…") });
     let generation = c.st.borrow_mut().begin();
     let c2 = c.clone();
+    // A file offer (the consent store's own ask) grants that transfer, not a
+    // length: its done line is the settled "Accepted" (spec 4.9).
+    let offer = req.as_ref().is_some_and(|r| r.request.is_none() && r.capability == "transfer");
     crate::off_thread(
         move || {
             use common::answer::{Outcome, outcome, plan};
@@ -1329,7 +1332,13 @@ fn answer(c: &Ctx, key: i32, accept: bool) {
                 return;
             };
             if ok {
-                let done = if !accept { ux::Done::Declined.line() } else { ux::Done::Accepted { len: label.clone() }.line() };
+                let done = if !accept {
+                    ux::Done::Declined.line()
+                } else if offer {
+                    "Accepted".to_string()
+                } else {
+                    ux::Done::Accepted { len: label.clone() }.line()
+                };
                 let mut s = c2.st.borrow_mut();
                 let now = s.now;
                 if let Some(r) = s.rows.iter_mut().find(|r| r.ask.id as i32 == key) {
