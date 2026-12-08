@@ -450,7 +450,7 @@ impl EnrollmentService {
                     format!(", until it leaves or in {}", short_secs(access_end.saturating_sub(now_secs())))
                 };
                 self.log.say(&format!(
-                    "  {} {kind} {stored_name} enrolled (caps: {}{until})",
+                    "  {} {kind} {stored_name} joined (caps: {}{until})",
                     self.log.paint(Tone::Ok, self.log.glyph_ok()),
                     capability_summary(&ak.caps)
                 ));

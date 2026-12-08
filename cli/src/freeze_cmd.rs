@@ -155,8 +155,8 @@ fn revoke_note(keys: &[String]) -> String {
 pub(crate) enum EnrolFrom {
     /// Named at `tunlion enrol`: its key is compared with the one it shows.
     Named,
-    /// It joined with the owner's own invitation just now (`add --for
-    /// device`), which already proved its key.
+    /// It joined just now as the owner's own device (`add --for device`, by
+    /// code or invitation), which already proved its key.
     Invited,
 }
 
@@ -166,7 +166,7 @@ pub(crate) fn enrol_screen(name: &str, id: &str, from: EnrolFrom) {
     ui::say(&format!("Enrol this device into your mesh?\n  {name}  {id}"));
     ui::say(match from {
         EnrolFrom::Named => "  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.",
-        EnrolFrom::Invited => "  It joined with your invitation. Your owner proof makes it one of your devices.",
+        EnrolFrom::Invited => "  It joined just now. Your owner proof makes it a member of your mesh.",
     });
 }
 
