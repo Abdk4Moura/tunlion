@@ -54,6 +54,13 @@ case "$triple" in
     cp "$tray_bin" "$helper/Contents/MacOS/tunlion-tray"
     cp "$popover_bin" "$helper/Contents/MacOS/tunlion-popover"
     cp "$here/src-tauri/icons/icon.icns" "$helper/Contents/Resources/icon.icns"
+    # The Touch ID owner key's helper rides beside the CLI sidecar. The CLI runs
+    # it from its own directory only; Homebrew installs the same file there.
+    arch=${triple%%-*}
+    [ "$arch" = aarch64 ] && arch=arm64
+    swiftc -O -target "$arch-apple-macos11" -o "$bins/tunlion-touchid-$triple" \
+      "$here/../cli/macos/touchid/main.swift"
+    chmod +x "$bins/tunlion-touchid-$triple"
     chmod +x "$helper/Contents/MacOS/tunlion-tray" "$helper/Contents/MacOS/tunlion-popover"
     codesign --force --sign - --options runtime --identifier com.autumated.tunlion.popover "$helper/Contents/MacOS/tunlion-popover"
     codesign --force --sign - --options runtime --identifier com.autumated.tunlion.tray "$helper"

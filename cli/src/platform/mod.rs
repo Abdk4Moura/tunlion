@@ -14,6 +14,8 @@ mod process;
 mod service;
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// The Touch ID helper process; its own arms live here, never in the caller.
+pub(crate) mod touchid;
 #[cfg(test)]
 mod tests;
 pub use control::{
@@ -1918,4 +1920,32 @@ pub(crate) fn stdin_is_pipe() -> bool {
         // Windows; the pipe is not watched here.
         false
     }
+}
+
+/// After `tunlion update` replaced the binary: install the Touch ID helper the
+/// same macOS tarball carried, beside the new CLI. Nothing elsewhere.
+pub fn install_updated_helper(exe: &std::path::Path, helper: Option<Vec<u8>>) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(helper) = helper else { return };
+        let dest = exe.with_file_name("tunlion-touchid");
+        let staging = dest.with_extension("update-staging");
+        let installed = std::fs::write(&staging, &helper)
+            .and_then(|_| std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)))
+            .and_then(|_| std::fs::rename(&staging, &dest));
+        match installed {
+            Ok(()) => crate::ui::say(&format!("installed the Touch ID helper -> {}", dest.display())),
+            Err(e) => {
+                let _ = std::fs::remove_file(&staging);
+                // The CLI is updated and works; Touch ID falls back to another
+                // owner credential, so this is a note, not a failed update.
+                crate::ui::say(&format!(
+                    "note: the CLI updated, but the Touch ID helper could not be installed ({e}); Touch ID will use another owner credential"
+                ));
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (exe, helper);
 }
