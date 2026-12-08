@@ -1,7 +1,8 @@
 # Android: the reduced Android CLI, the shared core library the app loads, its
 # Kotlin bindings, the native app, and the emulator acceptance runs for each
 # (docs/android-app-spec.md). Not a required check, so a trigger path filter is
-# fine: a browser-only change never starts this workflow.
+# fine: a browser-only change never starts this workflow, and on pull requests
+# a CLI-only change does not either (see the pull_request paths).
 #
 # BUILD ONCE. This file used to be two workflows (android.yml and
 # android-app.yml) that each built the per-ABI core, the Kotlin bindings and the
@@ -26,12 +27,26 @@ name: Android
 
 on:
   workflow_dispatch: {}
+  # Pull requests run this only for Android's own paths, the Core FFI crate
+  # and the crates it depends on directly (crates/tunlion-core/Cargo.toml), and
+  # the workspace manifests. Other CLI and crate changes are caught by the push
+  # run on main below, which keeps the full path list.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "android/**"
-      - "cli/**"
-      - "crates/**"
+      - "crates/tunlion-core/**"
+      - "crates/filament-id/**"
+      - "crates/filament-pair/**"
+      - "crates/filament-peerloop/**"
+      - "crates/secret-write/**"
+      - "crates/filament-cap/**"
+      - "crates/filament-transport/**"
+      - "crates/filament-signal/**"
+      # tunlion-peerloop compiles this CLI file in (include_str).
+      - "cli/src/cli_def.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "lab/android/**"
       - "lab/android-core-smoke/**"
       - "scripts/check_core_tooling_graph.py"
