@@ -1225,6 +1225,18 @@ pub(crate) async fn send_cmd(
                         _ => {
                             fleet_sess.forget(&p);
                             fleet_epoch.remove(&p);
+                            // Greet again on the current transport: dropping the
+                            // stale proof must not leave the peer unproven.
+                            if let Some(t) = conn.transport_of(&p) {
+                                if let fleet_session::Action::Send(msg) = fleet_sess.greet(
+                                    &p,
+                                    t.channel_binding(),
+                                    link_nonce,
+                                    |cb| fleet::make_hello(cb, &display_name()),
+                                ) {
+                                    let _ = t.send_control(&msg).await;
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2770,7 +2782,6 @@ pub(crate) async fn send_cmd(
                         may_offer_on(
                             conn.link_may_carry(&pid, use_code, known_target.as_ref()),
                             proven_here,
-                            false,
                         )
                     };
                     if !may {
@@ -3188,7 +3199,20 @@ pub(crate) async fn send_cmd(
                     }
                     // Transfer divergence: I believe it complete; the peer
                     // holds fewer bytes, the END/tail was lost. Re-offer.
-                    if let Some(obj) = v["transfers"].as_object() {
+                    let trusted = conn.is_active(&pid)
+                        && if fleet_target {
+                            fleet_proven_now(
+                                fleet_target,
+                                &fleet_sess,
+                                &fleet_epoch,
+                                &pid,
+                                conn.transport_epoch(&pid),
+                            )
+                        } else {
+                            proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                        };
+                    if let (true, Some(obj)) = (trusted, v["transfers"].as_object()) {
                         let mut out = outgoing.lock().await;
                         for o in out.iter_mut() {
                             if let Some(b) = obj.get(&o.id).and_then(|x| x.as_u64()) {
@@ -3323,7 +3347,11 @@ pub(crate) async fn send_cmd(
                 }
                 // The receiver forgot or revoked this device while the send ran
                 // and is closing the link: a refusal (exit 4), not a lost peer.
-                Some("link-revoked") if conn.is_active(&pid) => {
+                Some("link-revoked")
+                    if conn.is_active(&pid)
+                        && (proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())) =>
+                {
                     ui::clear_sticky();
                     let n = known_target
                         .as_ref()
@@ -3339,6 +3367,22 @@ pub(crate) async fn send_cmd(
                 // no memory of us, stop acting like a known device.
                 Some("pair-proof-ack") => {
                     if v["ok"].as_bool() == Some(false) {
+                        let trusted = conn.is_active(&pid)
+                            && if fleet_target {
+                                fleet_proven_now(
+                                    fleet_target,
+                                    &fleet_sess,
+                                    &fleet_epoch,
+                                    &pid,
+                                    conn.transport_epoch(&pid),
+                                )
+                            } else {
+                                proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                    || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                            };
+                        if !trusted {
+                            continue;
+                        }
                         // Our target refused the identity proof: it holds no
                         // record of this device. Nothing it would answer to an
                         // offer can be a yes, so end here with the reason (exit
@@ -3566,6 +3610,22 @@ pub(crate) async fn send_cmd(
                 // The receiver parked the offer for a person's yes/no; silence
                 // from here on is someone deciding, so the no-answer clock stops.
                 Some("file-pending") => {
+                    if !(conn.is_active(&pid)
+                        && if fleet_target {
+                            fleet_proven_now(
+                                fleet_target,
+                                &fleet_sess,
+                                &fleet_epoch,
+                                &pid,
+                                conn.transport_epoch(&pid),
+                            )
+                        } else {
+                            proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                        })
+                    {
+                        continue;
+                    }
                     // Acted on only from the code's confirmed link.
                     if use_code
                         && !code_answer_admitted(
@@ -3658,13 +3718,25 @@ pub(crate) async fn send_cmd(
                         .find(|o| o.id == id)
                         .map(|o| (o.sid, o.name.clone()))
                         .unwrap_or_default();
-                    if let Some(t) = conn.transport() {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            t.send_control(&crate::send_source::cancel_msg(&id, sid, &offered, &why)),
-                        )
-                        .await;
-                        let _ = tokio::time::timeout(Duration::from_secs(2), t.flush()).await;
+                    // A cancel names the file, so it goes only to a link that
+                    // proved it is the target.
+                    let cancel_ok = conn.active.as_ref().is_some_and(|p| {
+                        proven_on(&proven_send, p, conn.transport_epoch(p))
+                            || conn.link_may_carry(p, use_code, known_target.as_ref())
+                    });
+                    if cancel_ok {
+                        if let Some(t) = conn.transport() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                t.send_control(&crate::send_source::cancel_msg(&id, sid, &offered, &why)),
+                            )
+                            .await;
+                            let _ = tokio::time::timeout(Duration::from_secs(2), t.flush()).await;
+                        }
+                    } else {
+                        ui::debug(
+                            "source unreadable: the active link has not proved it is the target; not naming the file",
+                        );
                     }
                     ui::clear_sticky();
                     let _ = tokio::time::timeout(Duration::from_secs(2), sio.disconnect()).await;
@@ -4202,8 +4274,8 @@ const WARM_FLUSH_BOUND: Duration = Duration::from_secs(5);
 /// pair-proof or a key-possession answer received on THIS link; `fleet_proven`
 /// is a verified fleet hello. A roster channel hash is a dial hint and appears
 /// nowhere in this input.
-pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool, fleet_proven: bool) -> bool {
-    link_may_carry || proven || fleet_proven
+pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool) -> bool {
+    link_may_carry || proven
 }
 
 /// Is this pid a fleet sibling that proved on THIS exact transport? The shared
@@ -4562,12 +4634,11 @@ mod offer_gate_tests {
 
     #[test]
     fn nothing_is_offered_on_a_channel_match_that_never_proved() {
-        assert!(!may_offer_on(false, false, false), "a channel match alone must offer nothing");
-        assert!(may_offer_on(false, true, false), "a passing pair-proof may offer");
-        assert!(may_offer_on(true, false, false), "a direct or LAN link authenticates itself");
-        assert!(may_offer_on(false, false, true), "a verified fleet hello may offer");
+        assert!(!may_offer_on(false, false), "a channel match alone must offer nothing");
+        assert!(may_offer_on(false, true), "a passing pair-proof may offer");
+        assert!(may_offer_on(true, false), "a direct or LAN link authenticates itself");
         // A direct link and a proof together are still fine.
-        assert!(may_offer_on(true, true, false));
+        assert!(may_offer_on(true, true));
     }
 }
 

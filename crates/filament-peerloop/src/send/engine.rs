@@ -1365,6 +1365,9 @@ async fn drive_over(
                     ) {
                         continue;
                     }
+                    if use_code && !conn.holds_code_authority(&pid).await {
+                        continue;
+                    }
                     if let Some(epoch) = conn.transport_epoch(&pid) {
                         peer_proven.insert(pid.clone(), epoch);
                     }

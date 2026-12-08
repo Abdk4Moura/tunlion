@@ -1198,8 +1198,17 @@ impl Conn {
         if self.host.device_proves_key(name.as_str()) {
             return false;
         }
-        self.link_matches_device(pid, name.as_str(), secret.as_str())
-            && crate::access_gate::peer_device_key(l).is_some()
+        if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
+            return false;
+        }
+        let proven = crate::access_gate::peer_device_key(l);
+        // When the store holds the target's key, the proved key must BE that
+        // key. Hosts that expose no certificate fall back to "an authenticated
+        // key over the target's secret", which is the binding the proof made.
+        match self.host.device_cert_for(name.as_str()) {
+            Some(cert) => proven == Some(cert.device_pub),
+            None => proven.is_some(),
+        }
     }
 
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
