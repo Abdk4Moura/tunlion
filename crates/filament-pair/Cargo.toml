@@ -20,6 +20,8 @@ keywords = ["pake", "spake2", "pairing", "cryptography", "key-exchange"]
 categories = ["cryptography", "authentication"]
 
 [dependencies]
+# Wipes key material on every path, including drops and early returns.
+zeroize = "1.8"
 # Versions copied verbatim from cli/Cargo.toml so the derived K / MAC / secret
 # stay byte-identical across the CLI and browser.
 spake2 = "=0.4.0"

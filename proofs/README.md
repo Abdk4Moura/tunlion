@@ -515,3 +515,25 @@ and one session per join code.
 ```
 python3 join_sas_model.py --self-test   # milliseconds
 ```
+
+## Companion: the pairing key schedule model
+
+`pairing_key_schedule_model.py` explores the pairing key schedule (SPAKE2
+combined with ML-KEM-768, `crates/filament-pair`) exhaustively: a passive
+attacker with a discrete-log oracle used on a recording, and every classical
+active strategy over the five messages. Properties P1 to P4 and the four
+mutants are in its docstring.
+
+What it does not cover, stated plainly:
+- The KEM roles are fixed (the decapsulating side always sends the
+  encapsulation key). An attacker steering the roles through element order,
+  an encapsulating side absorbing a ciphertext, and a decapsulating side
+  confirming before it verifies are not explored (issue #1011).
+- An ACTIVE attacker with a discrete-log oracle during a live pairing. SPAKE2
+  gives no protection against that, so neither does this schedule. One
+  consequence: such an attacker who took part in a pairing that therefore
+  failed, and gets the oracle later, can test guesses at that run's code
+  offline. No session key or stored secret is lost.
+- The crypto is symbolic: ML-KEM, SPAKE2, HKDF and the MAC are ideal
+  functions, so this says nothing about their implementations.
+

@@ -89,6 +89,8 @@ debug-logs = []
 sim = ["mesh", "fleet", "filament-transport/sim", "filament-signal/sim", "tokio/test-util"]
 
 [dependencies]
+# Wipes key material on every path, including drops and early returns.
+zeroize = "1.8"
 # Versions copied verbatim from cli/Cargo.toml, so the dependency graph and
 # behaviour match the CLI build these modules came from.
 anyhow = "1.0.102"

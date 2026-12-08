@@ -27,6 +27,7 @@
 //! crypto.getRandomValues on wasm).
 
 use hkdf::Hkdf;
+use zeroize::{Zeroize, Zeroizing};
 use hmac::{Hmac, Mac};
 use rand_core::{CryptoRng, RngCore};
 use sha2_pake::Sha256;
@@ -107,29 +108,17 @@ pub struct Session {
     ek: Vec<u8>,
     dk: Box<[u8; KEM_DK_LEN]>,
     role: Option<KemRole>,
-    k_spake: Option<Vec<u8>>,
+    k_spake: Option<Zeroizing<Vec<u8>>>,
     peer_msg: Option<Vec<u8>>,
     /// The ciphertext: the one we sent (encapsulator) or received (decapsulator).
     ct: Option<Vec<u8>>,
-    key: Option<Vec<u8>>,
+    key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        wipe(&mut self.dk[..]);
-        if let Some(k) = self.k_spake.as_mut() {
-            wipe(k);
-        }
-        if let Some(k) = self.key.as_mut() {
-            wipe(k);
-        }
-    }
-}
-
-fn wipe(b: &mut [u8]) {
-    for x in b.iter_mut() {
-        // Volatile so the store is not optimised away.
-        unsafe { std::ptr::write_volatile(x, 0) };
+        // The SPAKE2 key and the session key are Zeroizing and wipe themselves.
+        self.dk[..].zeroize();
     }
 }
 
@@ -149,7 +138,7 @@ impl Session {
         let mut seed = [0u8; 64];
         rng.fill_bytes(&mut seed);
         let pair = libcrux_ml_kem::mlkem768::portable::generate_key_pair(seed);
-        wipe(&mut seed);
+        seed.zeroize();
         let (dk, ek) = pair.into_parts();
         let dk: [u8; KEM_DK_LEN] = dk.into();
         let (spake, msg) = Spake2::<Ed25519Group>::start_symmetric_with_rng(
@@ -189,7 +178,7 @@ impl Session {
         let mut coins = [0u8; 32];
         OsRngCompat.fill_bytes(&mut coins);
         let out = self.finish_with_coins(peer_msg, peer_ek, coins);
-        wipe(&mut coins);
+        coins.zeroize();
         out
     }
 
@@ -209,18 +198,18 @@ impl Session {
                     return Err(PairError::Malformed);
                 }
                 let (ct, ss) = libcrux_ml_kem::mlkem768::portable::encapsulate(&ek, coins);
-                wipe(&mut coins);
-                Some((ek.as_slice().to_vec(), ct.as_slice().to_vec(), ss))
+                coins.zeroize();
+                // Zeroizing: wiped on every path, also when SPAKE2 refuses below.
+                Some((ek.as_slice().to_vec(), ct.as_slice().to_vec(), Zeroizing::new(ss)))
             }
         };
         let spake = self.spake.take().expect("checked above");
         let k = spake.finish(peer_msg).map_err(|_| PairError::Malformed)?;
         self.role = Some(role);
         self.peer_msg = Some(peer_msg.to_vec());
-        self.k_spake = Some(k);
-        if let Some((ek, ct, mut ss)) = encapsulated {
-            self.key = Some(self.derive(&ek, &ct, &ss));
-            wipe(&mut ss);
+        self.k_spake = Some(Zeroizing::new(k));
+        if let Some((ek, ct, ss)) = encapsulated {
+            self.key = Some(self.derive(&ek, &ct, &ss[..]));
             self.ct = Some(ct);
         }
         Ok(())
@@ -254,23 +243,22 @@ impl Session {
         }
         let parsed = libcrux_ml_kem::mlkem768::MlKem768Ciphertext::try_from(ct).map_err(|_| PairError::Malformed)?;
         let dk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(&*self.dk);
-        let mut ss = libcrux_ml_kem::mlkem768::portable::decapsulate(&dk, &parsed);
+        let ss = Zeroizing::new(libcrux_ml_kem::mlkem768::portable::decapsulate(&dk, &parsed));
         let mut dk: [u8; KEM_DK_LEN] = dk.into();
-        wipe(&mut dk);
+        dk.zeroize();
         let ek = self.ek.clone();
-        self.key = Some(self.derive(&ek, ct, &ss));
-        wipe(&mut ss);
-        wipe(&mut self.dk[..]);
+        self.key = Some(self.derive(&ek, ct, &ss[..]));
+        self.dk[..].zeroize();
         self.ct = Some(ct.to_vec());
         Ok(())
     }
 
     /// The session key, once both the SPAKE2 and the KEM halves are in.
     pub fn key(&self) -> Option<&Vec<u8>> {
-        self.key.as_ref()
+        self.key.as_deref()
     }
 
-    fn derive(&self, ek: &[u8], ct: &[u8], ss: &[u8]) -> Vec<u8> {
+    fn derive(&self, ek: &[u8], ct: &[u8], ss: &[u8]) -> Zeroizing<Vec<u8>> {
         session_key(
             self.k_spake.as_deref().expect("SPAKE2 finished"),
             ss,
@@ -291,7 +279,7 @@ impl Session {
 /// The link key exchange (channel key schedule in a later change) uses
 /// big-endian prefixes; the two transcripts start with different labels, so
 /// they never collide.
-pub fn session_key(k_spake: &[u8], ss: &[u8], msg_a: &[u8], msg_b: &[u8], ek: &[u8], ct: &[u8]) -> Vec<u8> {
+pub fn session_key(k_spake: &[u8], ss: &[u8], msg_a: &[u8], msg_b: &[u8], ek: &[u8], ct: &[u8]) -> Zeroizing<Vec<u8>> {
     use sha2_pake::Digest;
     let (lo, hi) = if msg_a < msg_b { (msg_a, msg_b) } else { (msg_b, msg_a) };
     let mut t = Sha256::new();
@@ -300,12 +288,14 @@ pub fn session_key(k_spake: &[u8], ss: &[u8], msg_a: &[u8], msg_b: &[u8], ek: &[
         t.update(field);
     }
     let salt = t.finalize();
-    let mut ikm = Vec::with_capacity(k_spake.len() + ss.len());
+    let mut ikm = Zeroizing::new(Vec::with_capacity(k_spake.len() + ss.len()));
     ikm.extend_from_slice(k_spake);
     ikm.extend_from_slice(ss);
-    let hk = Hkdf::<Sha256>::new(Some(&salt), &ikm);
-    wipe(&mut ikm);
-    let mut out = vec![0u8; 32];
+    // The PRK is taken out and wiped; `from_prk` keeps only HMAC state.
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(&salt), &ikm);
+    let prk = Zeroizing::new(<[u8; 32]>::from(prk));
+    let hk = Hkdf::<Sha256>::from_prk(&prk[..]).expect("a SHA-256 PRK is 32 bytes");
+    let mut out = Zeroizing::new(vec![0u8; 32]);
     hk.expand(SESSION_LABEL, &mut out).expect("32 bytes is a valid HKDF length");
     out
 }
@@ -410,10 +400,10 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// devices.json `{name, secret}` store, `channel_of`, and `proof_for`.
 pub fn secret_from_k(k: &[u8]) -> String {
     let hk = Hkdf::<Sha256>::new(None, k);
-    let mut out = [0u8; 32];
-    hk.expand(SECRET_INFO, &mut out)
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(SECRET_INFO, &mut out[..])
         .expect("32 bytes is a valid HKDF length");
-    hex::encode(out)
+    hex::encode(&out[..])
 }
 
 /// Normalize a spoken code the SAME way on every client (mirrors the backend
