@@ -651,9 +651,19 @@ impl RecvLoop<'_> {
             // rung-1: known device = both CLIs; try direct QUIC first.
             let (n, sec) = (n.clone(), sec.clone());
             conn.file_roster_entry(&v);
-            conn.start_direct(&pid, &n, &sec).await;
-            let r = conn.maybe_adopt(&v, true).await;
-            peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
+            // The server re-pushes the roster on every (re)subscribe and sync
+            // tick. For a link that is already live, bound to this secret, and
+            // past any slot decision, that push changes nothing: adopting it
+            // again was 4 to 14 duplicate ADOPT records per push for one peer.
+            if conn.roster_push_changes_nothing(&pid, &n, &sec, v["uid"].as_str()) {
+                log.trace(&format!(
+                    "known device '{n}' re-announced (live link, nothing to adopt)"
+                ));
+            } else {
+                conn.start_direct(&pid, &n, &sec).await;
+                let r = conn.maybe_adopt(&v, true).await;
+                peer_step(daemon, &pid, "known-device adoption", r, log.as_ref())?;
+            }
             if let Some(l) = conn.link_mut(&pid) {
                 l.expected_secret = Some((n.clone(), sec.clone()));
             }

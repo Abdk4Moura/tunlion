@@ -9084,3 +9084,65 @@ async fn the_cli_offerer_answers_a_browser_renegotiation_as_dtls_server() {
     assert_eq!(setup, "a=setup:passive", "the first offerer must keep its DTLS server role");
     let _ = browser.close().await;
 }
+
+/// A roster push for a link that is already live, bound to the same secret and
+/// past any slot decision changes nothing, so the known-device handler skips
+/// the adoption instead of logging one more ADOPT. Revert arm: make
+/// `roster_push_changes_nothing` return false; the first assertion fails.
+#[tokio::test]
+async fn a_duplicate_roster_push_changes_nothing() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-live";
+    let t: Arc<dyn Transport> = Rec::new("live", &log);
+    let mut l = relay_link(pid, "boxb", "boxb", t.clone());
+    l.uid = Some("uid-b".into());
+    l.expected_secret = Some(("boxb".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+    conn.active = Some(pid.into());
+    assert!(conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // A different secret is a real rebind, and a dead transport is a real
+    // re-dial.
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "other", Some("uid-b")));
+    t.force_close();
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+}
+
+/// The pushes that still do something are not skipped: claiming a free slot,
+/// claiming a deferred one, and superseding a stale link of the same install.
+#[tokio::test]
+async fn a_roster_push_with_real_work_is_not_skipped() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pid = "sid-live";
+    let t: Arc<dyn Transport> = Rec::new("live", &log);
+    let mut l = relay_link(pid, "boxb", "boxb", t);
+    l.uid = Some("uid-b".into());
+    l.expected_secret = Some(("boxb".into(), "pair-secret".into()));
+    conn.links.insert(pid.into(), l);
+
+    // A free slot: this push may claim it.
+    conn.active = None;
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // A settled slot held by another peer: nothing to claim.
+    let t2: Arc<dyn Transport> = Rec::new("other", &log);
+    let mut other = relay_link("sid-other", "boxd", "boxd", t2);
+    other.uid = Some("uid-d".into());
+    conn.links.insert("sid-other".into(), other);
+    conn.active = Some("sid-other".into());
+    assert!(conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // That slot is deferred: this push may claim it.
+    conn.digest.deferred_left.insert("sid-other".into(), json!({}));
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+
+    // A stale link of the same install is superseded: real work.
+    conn.digest.deferred_left.clear();
+    let t3: Arc<dyn Transport> = Rec::new("sibling", &log);
+    let mut sibling = relay_link("sid-old", "boxb", "boxb", t3);
+    sibling.uid = Some("uid-b".into());
+    conn.links.insert("sid-old".into(), sibling);
+    assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
+}
