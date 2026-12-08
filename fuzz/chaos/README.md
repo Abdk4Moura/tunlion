@@ -15,7 +15,7 @@ Many agents fuzz at once, from many worktrees. Check what is known first:
    e.g. `--known "O11 lan-dial"` or `--known chaos-results/<job>`.
 2. Open PRs: `gh pr list --search "chaos in:title,body"`, and the `owner` of
    any open ledger entry: someone may be on it already.
-3. Run through `run-on-lease.sh` so the job reads the shared store (on do-vm,
+3. Run through `run-on-lease.sh` so the job reads the shared store (on dvps,
    `/root/chaos-store`) and is absorbed into it: your explore skips what
    another agent already covered, and every finding comes back tagged NEW,
    KNOWN-OPEN (with the PR or the agent), KNOWN-FLAKY, BY-DESIGN or
@@ -127,7 +127,7 @@ findings but not its schedules: they were kept against its own empty coverage.
 ## Retention: what a job brings back
 
 A job used to bring back every world's last run whole, transfer payloads
-included (one explore job was 520 MB, and do-vm's disk filled twice). Now,
+included (one explore job was 520 MB, and dvps's disk filled twice). Now,
 applied on the worker before anything is shipped:
 
 - Transfer payloads (each device's `files/` and `drop/`) are never kept.
@@ -274,7 +274,7 @@ The delegates grant each other shell at setup, so an exec goes to the owner
 - `"hold_s": N`: the command sleeps N seconds before it answers, so its own
   link to `dst` stays up the whole time, proven as `src` beside `src`'s daemon
   link (a `tunlion shell` left open). Its deadline is the exec bound plus N.
-  `corpus/send-beside-held-client-link.json` is the 2026-11-29 dovm -> pop-os
+  `corpus/send-beside-held-client-link.json` is the 2026-11-29 dvps -> studio
   case: the owner's warm send rode the client's link, not the daemon's.
 
     {"at": 35.0, "op": "exec", "src": "bravo", "dst": "charlie", "oneshot": true}

@@ -6,7 +6,7 @@
 [package]
 name = "tunlion-access"
 version = "0.1.0"
-authors = ["Abdk4Moura <pro.kaiserlautern@gmail.com>"]
+authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/Abdk4Moura/tunlion"

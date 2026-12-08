@@ -597,21 +597,21 @@ fn ice_progressing_is_checking_or_connected_only() {
 #[test]
 fn reflexive_local_candidate_resolves_by_its_base() {
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "10.0.0.4"),
+        local_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "10.0.0.4"),
         "10.0.0.4"
     );
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Prflx, "74.152.64.39", "10.0.0.4"),
+        local_iface_addr(RTCIceCandidateType::Prflx, "203.0.113.39", "10.0.0.4"),
         "10.0.0.4"
     );
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "0.0.0.0"),
-        "74.152.64.39",
+        local_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "0.0.0.0"),
+        "203.0.113.39",
         "an unspecified base is not an interface"
     );
     assert_eq!(
-        local_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", ""),
-        "74.152.64.39"
+        local_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", ""),
+        "203.0.113.39"
     );
     assert_eq!(
         local_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "1.2.3.4"),
@@ -632,12 +632,12 @@ fn the_carrying_interface_is_the_routed_one() {
         "a bridge-bound host candidate is carried by the routed interface"
     );
     assert_eq!(
-        carrying_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "172.17.0.1", Some(eth0)),
+        carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "172.17.0.1", Some(eth0)),
         "10.1.0.4"
     );
     // No routed source: the candidate's own interface address stands in.
     assert_eq!(carrying_iface_addr(RTCIceCandidateType::Host, "10.0.0.4", "", None), "10.0.0.4");
-    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Srflx, "74.152.64.39", "10.0.0.4", None), "10.0.0.4");
+    assert_eq!(carrying_iface_addr(RTCIceCandidateType::Srflx, "203.0.113.39", "10.0.0.4", None), "10.0.0.4");
     // The lookup itself, against loopback (no network needed).
     assert_eq!(routed_source("127.0.0.1", 9), Some("127.0.0.1".parse().unwrap()));
     assert_eq!(routed_source("host.local", 9), None);

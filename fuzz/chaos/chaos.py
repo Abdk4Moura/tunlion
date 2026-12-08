@@ -2602,7 +2602,7 @@ def _save_finding(out: Path, verdict: dict, w: World, repro: str) -> Path:
 #
 # What a job brings back. (2026-11-29: one explore job was 520 MB, almost all
 # of it the transfer payloads of every world's last run, kept even when the
-# run passed; do-vm's disk filled twice.) The rules:
+# run passed; dvps's disk filled twice.) The rules:
 #   - transfer payloads (each device's files/ and drop/) are NEVER kept: a
 #     manifest (path, size, sha256) replaces them. Every integrity oracle
 #     judged the bytes when its op ran, and the op record carries
@@ -3391,7 +3391,7 @@ def selftest_ledger() -> None:
         ({"oracle": "O14-failed-unfaulted", "what": "exec (one-shot, 40 MiB) bravo->alpha failed (rc 1) with no fault "
           "active or healed within 30s: Error: link to 'alpha' died during exec (the warm link died)"},
          {"oracle": "O14-failed-unfaulted", "what": "exec (one-shot, 8 MiB) charlie->alpha failed (rc 1) with no fault "
-          "active or healed within 30s: Error: link to 'ci-worker-dovm-9' died during exec (the warm link died)"}),
+          "active or healed within 30s: Error: link to 'ci-worker-dvps-9' died during exec (the warm link died)"}),
         ({"oracle": "O16-signaling-unheard", "what": "alpha reports signaling connected but its server connection "
           "(10.92.1.1:60126) has had data unacknowledged for at least 25 s after heal (retransmit backoff 8, 2919 bytes"},
          {"oracle": "O16-signaling-unheard", "what": "bravo reports signaling connected but its server connection "
