@@ -547,7 +547,7 @@ mod tests {
             "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\n    Sending files still works:  tunlion send <file> --to desk"
         );
         assert!(!text.contains("primary"), "{text}");
-        assert!(crate::Cli::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
         let wire = filament_peerloop::refusal::Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown),
             "shell",
