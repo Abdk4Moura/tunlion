@@ -198,3 +198,32 @@ fn a_recording_of_the_exchange_does_not_open_the_link() {
         assert!(opener.open(&sealed).is_err(), "a recording opened the link with a guessed secret of {} bytes", ss.len());
     }
 }
+
+/// Every input of the link key schedule changes the keys: the ML-KEM secret,
+/// the encapsulation key, the ciphertext and each DTLS fingerprint, and the
+/// two directions differ. The binding covers the transcript, never the secret.
+/// A key schedule that dropped or ignored an input fails here.
+#[test]
+fn every_input_of_the_link_key_schedule_changes_the_keys() {
+    fn probe(k: Keys) -> ([u8; 32], Vec<u8>) {
+        let b = k.binding();
+        let (mut s, _) = k.split();
+        (b, s.seal(Kind::Control, b"probe"))
+    }
+    let flip = |v: &[u8]| { let mut v = v.to_vec(); v[0] ^= 1; v };
+    let (ss, ek, ct) = ([7u8; 32], vec![1u8; KEM_KEY_LEN], vec![2u8; KEM_CIPHERTEXT_LEN]);
+    let (bind, sealed) = probe(derive(&ss, &ek, &ct, FP_O, FP_A, true));
+    let variants = [
+        ("the ML-KEM secret", derive(&flip(&ss), &ek, &ct, FP_O, FP_A, true), false),
+        ("the encapsulation key", derive(&ss, &flip(&ek), &ct, FP_O, FP_A, true), true),
+        ("the ciphertext", derive(&ss, &ek, &flip(&ct), FP_O, FP_A, true), true),
+        ("the offerer's fingerprint", derive(&ss, &ek, &ct, FP_A, FP_A, true), true),
+        ("the answerer's fingerprint", derive(&ss, &ek, &ct, FP_O, FP_O, true), true),
+        ("the direction", derive(&ss, &ek, &ct, FP_O, FP_A, false), false),
+    ];
+    for (what, k, in_binding) in variants {
+        let (b, s) = probe(k);
+        assert_ne!(s, sealed, "{what} does not change the keys");
+        assert_eq!(b != bind, in_binding, "{what}: the binding covers the transcript only");
+    }
+}

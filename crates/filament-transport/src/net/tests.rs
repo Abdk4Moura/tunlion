@@ -926,3 +926,13 @@ fn a_sealed_message_of_the_largest_size_fits_one_data_channel_message() {
     let sealed = sealer.seal(Kind::Frame, &frame);
     assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed frame of {} bytes", sealed.len());
 }
+
+/// A control message larger than a peer accepts is refused at the sender with
+/// a sentence that says why; the largest accepted one is not.
+#[test]
+fn an_oversized_control_message_is_refused_before_it_is_sealed() {
+    let max = crate::control_limits::MAX_CONTROL_BYTES;
+    assert!(control_fits(max).is_ok());
+    let err = control_fits(max + 1).unwrap_err().to_string();
+    assert!(err.contains("larger than") && err.contains("split it"), "{err}");
+}

@@ -967,6 +967,21 @@ impl WriteGate {
     }
 }
 
+/// Refuse a control message no peer would accept, before it is sealed: a
+/// receiver drops one larger than `MAX_CONTROL_BYTES` unread. Smaller ones are
+/// sent; the data channel itself refuses one above the size the peer
+/// advertised, with its own error. A sender of a larger reply splits it
+/// (`authkey_access::split_redeem_ack`).
+fn control_fits(len: usize) -> Result<()> {
+    if len > crate::control_limits::MAX_CONTROL_BYTES {
+        bail!(
+            "control message of {len} bytes is larger than the {} bytes a peer accepts; split it",
+            crate::control_limits::MAX_CONTROL_BYTES
+        );
+    }
+    Ok(())
+}
+
 /// Write one already sealed message to the channel.
 async fn write_raw(raw: &RawDataChannel, message: Bytes) -> Result<()> {
     raw.write_data_channel(&message, false).await?;
@@ -1106,6 +1121,7 @@ impl Transport for DataChannelTransport {
             return Err(anyhow!("channel closed"));
         }
         let data = msg.to_string();
+        control_fits(data.len())?;
         // The gate is INSIDE `bounded`: a wait for another writer is covered by
         // the same no-acknowledgement deadline as the write itself, so a wedged
         // producer cannot park this control forever.
@@ -2574,6 +2590,11 @@ pub struct PathInfo {
 
 /// How `doctor` names a WebRTC link's key exchange: the channel's ML-KEM-768
 /// exchange over its DTLS. A channel exists only once that exchange keyed it.
+/// "hybrid" here means two layers, both needed to read a recording: the link
+/// keys come from the ML-KEM secret and the transcript (bound to both DTLS
+/// fingerprints) and seal inside DTLS, whose own secret is not a KDF input.
+/// It is a fixed label, not read from the link, because a WebRTC link has no
+/// other way to be keyed: an unkeyed channel never becomes a transport.
 pub const WEBRTC_KEY_EXCHANGE: &str = "ML-KEM-768 + DTLS (hybrid)";
 
 impl PathInfo {
