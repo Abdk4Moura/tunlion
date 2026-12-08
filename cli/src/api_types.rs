@@ -108,8 +108,108 @@ pub fn length_secs(d: &str) -> Option<u64> {
     n.checked_mul(mul).filter(|s| *s > 0)
 }
 
+/// `1h` -> `1 hour`, `3d` -> `3 days`; anything else as given. Pure.
+pub fn dur_words(w: &str) -> String {
+    if !valid_duration(w) {
+        return w.to_string();
+    }
+    let (n, unit) = w.split_at(w.len() - 1);
+    let word = match unit {
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        _ => "week",
+    };
+    format!("{n} {word}{}", if n == "1" { "" } else { "s" })
+}
+
+/// The card's usual lengths, in order (owner decision A): 1 hour, today,
+/// 7 days, 30 days.
+pub const CARD_USUAL: [(&str, &str); 4] = [("1h", "1 hour"), ("today", "Today"), ("7d", "7 days"), ("30d", "30 days")];
+
+/// Every length a card offers for an ask that wants `wants`, as (value,
+/// label) pairs, and so the only lengths any answer may grant: the usual
+/// four, with the one-click length ([`accept_window`]) first when it is not
+/// one of them, else the asked length "(asked)" when it is a plain length
+/// of at most a year ([`valid_length`]). Never "no end". The one rule for
+/// the CLI card, the window and the popover (the desktop's
+/// `length::lengths`). Pure.
+pub fn card_lengths(wants: Option<&str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = CARD_USUAL.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect();
+    let first = match accept_window(wants) {
+        Some(w) => Some((w.clone(), dur_words(&w))),
+        None => wants.filter(|w| valid_length(w)).map(|w| (w.to_string(), format!("{} (asked)", dur_words(w)))),
+    };
+    if let Some(f) = first.filter(|(v, _)| !out.iter().any(|(u, _)| u == v)) {
+        out.insert(0, f);
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // `tunlion requests --json`
+
+/// One signed request (a `Request` object, answered by a signed `Answer`),
+/// as `requests --json` lists it in `access_requests`: every request this
+/// device can answer while it is open, and every request this device asked
+/// until it expires, whatever its state (the asker's waiting line reads its
+/// state here). One shape for the CLI card, the window and the popover; the
+/// rules behind each field are docs/requests-contract.md. Every field reads
+/// as its default when absent, so a reader takes a line from an older CLI.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessRequest {
+    /// The length one click grants (`accept_window(wants)`), a `--for`
+    /// value; null when the person must pick (the asked length is not plain
+    /// or is longer than 30 days). The same rule as [`Ask::accept`].
+    pub accept: Option<String>,
+    /// This device is the target: it answers with its own device key.
+    pub answer_here: bool,
+    /// Who asks: the asking device's name as this device files it.
+    pub asker: String,
+    /// When it stops being answerable, Unix seconds: made + 24 h, or + 1 h
+    /// for a shell ask.
+    pub expires: u64,
+    /// The request's hash, hex: what `requests approve` and `requests deny`
+    /// take, and what an answer names.
+    pub id: String,
+    /// When it was made (its signed `at`, never later than first held),
+    /// Unix seconds.
+    pub made: u64,
+    /// This device asked it: the asker's side (the waiting line; Esc, or
+    /// `requests deny` here, withdraws it).
+    pub mine: bool,
+    /// The asker's note, one short line; null when none.
+    pub note: Option<String>,
+    /// A live owner key of the target's owner is held on this device: it can
+    /// answer as the owner with one touch (the owner's own devices only).
+    pub owner_here: bool,
+    /// Where the card is (`requests::route` with nothing at hand: the one
+    /// touch, if any, already happened on the asker's device).
+    pub route: RouteTo,
+    /// `open`, `accepted`, `declined`, `withdrawn`, `expired` or `stale`.
+    pub state: String,
+    /// Which device it is about, by name.
+    pub target: String,
+    /// The end it asked for, Unix seconds; null for an ask with no end.
+    pub until: Option<u64>,
+    /// What: `files`, `folders` or `shell` (the wire word; the card words it).
+    pub verb: String,
+    /// The asked length as a `--for` word (`3d`, `never`): the `wants` that
+    /// `accept_window` and the desktop's `length::lengths` take.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wants: Option<String>,
+}
+
+/// Where a signed request's card is: `requests::Route` on the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteTo {
+    /// The device that has the card, by name; null when refused.
+    pub device: Option<String>,
+    /// `one_touch`, `target_person`, `primary` or `refused` (lockdown).
+    pub to: String,
+}
 
 /// How many of your own devices this one knows (active, not cut off or
 /// ended, and not a temporary box such as a CI lease), and how many are
@@ -154,6 +254,9 @@ impl EndingSoon {
 /// every platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestsReport {
+    /// Signed requests ([`AccessRequest`]); absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_requests: Vec<AccessRequest>,
     pub api_version: u32,
     /// Asks waiting on you, newest last (as `tunlion requests` lists them).
     pub asks: Vec<Ask>,

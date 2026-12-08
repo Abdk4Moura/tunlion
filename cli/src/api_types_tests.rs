@@ -39,6 +39,7 @@ fn pin<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(v
 fn requests_report() {
     pin(
         &RequestsReport {
+            access_requests: vec![],
             api_version: API_VERSION,
             asks: vec![Ask { accept: Some("1h".into()), ago: "2m ago".into(), capability: "shell".into(), id: 4, peer: "jane-phone".into(), wants: None }],
             devices: DeviceCounts { online: Some(1), total: 3 },
@@ -49,6 +50,56 @@ fn requests_report() {
         r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
     );
     pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
+}
+
+/// The signed request's wire shape (docs/requests-contract.md): what the CLI
+/// card, the window and the popover all read. A shell ask made at `made`
+/// expires an hour later.
+#[test]
+fn access_request() {
+    let made = 1796398500;
+    let r = AccessRequest {
+        accept: Some("1h".into()),
+        answer_here: false,
+        asker: "dvps".into(),
+        expires: made + 3600,
+        id: "e91c0f53a2b4".into(),
+        made,
+        mine: false,
+        note: Some("deploy".into()),
+        owner_here: true,
+        route: RouteTo { device: Some("studio".into()), to: "target_person".into() },
+        state: "open".into(),
+        target: "studio".into(),
+        until: Some(made + 3600),
+        verb: "shell".into(),
+        wants: Some("1h".into()),
+    };
+    pin(
+        &r,
+        r#"{"accept":"1h","answer_here":false,"asker":"dvps","expires":1796402100,"id":"e91c0f53a2b4","made":1796398500,"mine":false,"note":"deploy","owner_here":true,"route":{"device":"studio","to":"target_person"},"state":"open","target":"studio","until":1796402100,"verb":"shell","wants":"1h"}"#,
+    );
+    pin(
+        &RouteTo { device: None, to: "refused".into() },
+        r#"{"device":null,"to":"refused"}"#,
+    );
+    // In the report, first (the keys are alphabetical); absent when empty.
+    let rep = RequestsReport {
+        access_requests: vec![r],
+        api_version: API_VERSION,
+        asks: vec![],
+        devices: DeviceCounts { online: None, total: 0 },
+        ending_soon: vec![],
+        ok: true,
+        verb: "requests".into(),
+    };
+    let line = to_string(&rep).unwrap();
+    assert!(line.starts_with(r#"{"access_requests":[{"accept":"1h","#), "{line}");
+    assert_eq!(from_str::<RequestsReport>(&line).unwrap(), rep);
+    // A line from an older CLI (no signed requests, or fewer fields) reads.
+    let old: RequestsReport = from_str(r#"{"access_requests":[{"id":"e91c0f53a2b4","asker":"dvps","verb":"open a shell","target":"studio","until":null,"note":null,"answer_here":false}],"api_version":1,"asks":[],"devices":{"online":null,"total":0},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
+    assert_eq!(old.access_requests[0].route, RouteTo::default());
+    assert_eq!(old.access_requests[0].state, "");
 }
 
 #[test]
@@ -113,4 +164,43 @@ fn an_end_names_its_capability_and_says_when_to_warn() {
     assert!(e.heads_up(10_000 - HEADS_UP_SECS));
     assert!(!e.heads_up(10_000 - HEADS_UP_SECS - 1));
     assert!(!e.heads_up(10_000), "an end that has passed is not a heads-up");
+}
+
+/// The card's lengths are the model's (`REQ_CARD_LENGTHS` in
+/// proofs/access_model.py), row for row: one function for the CLI card, the
+/// window and the popover.
+#[test]
+fn card_lengths_are_the_models() {
+    let usual = ["1h", "today", "7d", "30d"];
+    let rows: [(Option<&str>, Option<&str>); 22] = [
+        (None, None),
+        (Some(""), None),
+        (Some(" 1h "), None),
+        (Some("1h"), None),
+        (Some("today"), None),
+        (Some("7d"), None),
+        (Some("30d"), None),
+        (Some("2h"), Some("2h")),
+        (Some("6h"), Some("6h")),
+        (Some("1d"), Some("1d")),
+        (Some("3d"), Some("3d")),
+        (Some("5w"), Some("5w")),
+        (Some("31d"), Some("31d")),
+        (Some("45d"), Some("45d")),
+        (Some("720h"), Some("720h")),
+        (Some("never"), None),
+        (Some("90s"), None),
+        (Some("0h"), None),
+        (Some("01h"), None),
+        (Some("1y"), None),
+        (Some("100000m"), None),
+        (Some("99999w"), None),
+    ];
+    for (wants, first) in rows {
+        let want: Vec<&str> = first.into_iter().chain(usual).collect();
+        let got: Vec<String> = card_lengths(wants).into_iter().map(|(v, _)| v).collect();
+        assert_eq!(got, want, "{wants:?}");
+    }
+    assert_eq!(card_lengths(Some("45d"))[0].1, "45 days (asked)");
+    assert_eq!(card_lengths(Some("3d"))[0].1, "3 days");
 }

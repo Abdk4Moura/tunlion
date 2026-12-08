@@ -934,6 +934,30 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
         .collect()
 }
 
+/// One held signed request and its state on this device: the bridge half of
+/// the one request model (docs/requests-contract.md).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestRow {
+    /// The request's hash: its id everywhere.
+    pub hash: Hash,
+    pub asker: DeviceKey,
+    pub target: DeviceKey,
+    pub note: Option<String>,
+    /// The request as the engine reads it, with the time this device first
+    /// held it.
+    pub held: tunlion_access::requests::HeldRequest,
+    /// `tunlion_access::requests::state` over every held request and answer.
+    pub state: tunlion_access::requests::RequestState,
+}
+
+/// Every held `Request` with its state at `clock_now`, oldest first. M2 fills
+/// it in: the first-held times live in this device's own state, an answer
+/// signer is resolved with `requests::answer_from`, and an `Answer` makes a
+/// grant only when its request's state is `Accepted` by that answer.
+pub fn request_rows(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Vec<RequestRow> {
+    todo!("M2: docs/requests-contract.md, the bridge")
+}
+
 /// One thing a device added: an object signed by an owner credential held on
 /// it, or an item of a batch such a credential signed.
 #[derive(Clone, Debug, PartialEq, Eq)]

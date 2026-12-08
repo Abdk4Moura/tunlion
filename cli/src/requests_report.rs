@@ -130,6 +130,7 @@ pub(crate) fn report(
     ending_soon.sort_by_key(|e| e.ends);
 
     api::RequestsReport {
+        access_requests: vec![],
         api_version: api::API_VERSION,
         asks,
         devices: api::DeviceCounts { online, total: counted.len() as u32 },

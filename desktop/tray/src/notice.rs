@@ -270,7 +270,7 @@ mod tests {
     }
 
     fn report(asks: Vec<Ask>) -> RequestsReport {
-        RequestsReport { api_version: 1, asks, devices: DeviceCounts { online: Some(1), total: 1 }, ending_soon: vec![], ok: true, verb: "requests".into() }
+        RequestsReport { access_requests: vec![], api_version: 1, asks, devices: DeviceCounts { online: Some(1), total: 1 }, ending_soon: vec![], ok: true, verb: "requests".into() }
     }
 
     #[test]
