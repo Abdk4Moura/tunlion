@@ -14,6 +14,8 @@ mod process;
 mod service;
 #[cfg(target_os = "macos")]
 mod utun_helper;
+/// The Touch ID helper process; its own arms live here, never in the caller.
+pub(crate) mod touchid;
 #[cfg(test)]
 mod tests;
 pub use control::{

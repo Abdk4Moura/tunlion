@@ -30,8 +30,6 @@ use tunlion_owner_proof::webauthn::TUNLION_RP_ID;
 use crate::owner_proof::WebAuthnAssertionInput;
 use crate::platform::SecretFile;
 
-/// The helper beside the tunlion binary.
-pub(crate) const HELPER_NAME: &str = "tunlion-touchid";
 /// The Secure Enclave's sealed key, in the access directory.
 pub(crate) const KEY_FILE: &str = "touchid-key.bin";
 /// Its SEC1 compressed public key, 66 hex characters, in the access directory.
@@ -127,7 +125,7 @@ pub(crate) fn signed_object_with(
 
 /// Whether the helper is installed beside this binary.
 pub(crate) fn available() -> bool {
-    platform::available()
+    crate::platform::touchid::available()
 }
 
 /// Create a key here: the helper writes the sealed key (0600) and returns its
@@ -135,7 +133,7 @@ pub(crate) fn available() -> bool {
 /// no usable key: the sealed file is removed when the public key cannot be
 /// recorded.
 pub(crate) fn create_key(config_dir: &Path) -> Result<[u8; 33]> {
-    let public = platform::create_key(config_dir)?;
+    let public = crate::platform::touchid::create_key(&paths(config_dir).sealed)?;
     let written = SecretFile::write_str(&paths(config_dir).public, &format!("{}\n", hex::encode(public)));
     if let Err(e) = written {
         let _ = std::fs::remove_file(paths(config_dir).sealed);
@@ -147,108 +145,10 @@ pub(crate) fn create_key(config_dir: &Path) -> Result<[u8; 33]> {
 /// Sign `object` with the key stored here, after self-verifying the assertion.
 pub(crate) fn sign_object(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
-    signed_object_with(&public, object, verifier, &mut |message| platform::sign_message(config_dir, message))
-}
-
-#[cfg(target_os = "macos")]
-mod platform {
-    use std::ffi::OsString;
-    use std::process::Command;
-
-    use anyhow::{Context, Result, bail};
-    use serde_json::Value;
-
-    use super::{HELPER_NAME, paths};
-
-    /// The helper beside the running binary, never from `PATH`.
-    fn helper_path() -> Option<std::path::PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        let helper = exe.parent()?.join(HELPER_NAME);
-        helper.is_file().then_some(helper)
-    }
-
-    pub(super) fn available() -> bool {
-        helper_path().is_some()
-    }
-
-    /// Run the helper and read its one JSON object. Nothing is trusted from
-    /// stderr; it only becomes the error text when stdout is not JSON.
-    fn run(args: &[OsString]) -> Result<Value> {
-        let helper = helper_path()
-            .ok_or_else(|| anyhow::anyhow!("the Touch ID helper ({HELPER_NAME}) is not installed beside tunlion"))?;
-        let out = Command::new(&helper)
-            .args(args)
-            .output()
-            .with_context(|| format!("run {}", helper.display()))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let value: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
-            serde_json::json!({
-                "ok": false,
-                "message": String::from_utf8_lossy(&out.stderr).trim(),
-            })
-        });
-        if value.get("ok").and_then(Value::as_bool) == Some(true) {
-            return Ok(value);
-        }
-        let message = value
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("the Touch ID helper failed");
-        bail!("{message}");
-    }
-
-    pub(super) fn create_key(config_dir: &std::path::Path) -> Result<[u8; 33]> {
-        let p = paths(config_dir);
-        let value = run(&[OsString::from("create"), p.sealed.into_os_string()])?;
-        let hex_key = value
-            .get("public_key")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("the Touch ID helper printed no public key"))?;
-        let key: [u8; 33] = hex::decode(hex_key)
-            .ok()
-            .and_then(|raw| raw.try_into().ok())
-            .ok_or_else(|| anyhow::anyhow!("the Touch ID helper printed a malformed public key"))?;
-        tunlion_owner_proof::webauthn::public_key(&key)
-            .map_err(|_| anyhow::anyhow!("the Touch ID helper printed a key that is not P-256"))?;
-        Ok(key)
-    }
-
-    pub(super) fn sign_message(config_dir: &std::path::Path, message: &[u8]) -> Result<Vec<u8>> {
-        let p = paths(config_dir);
-        let value = run(&[
-            OsString::from("sign"),
-            p.sealed.into_os_string(),
-            OsString::from(hex::encode(message)),
-        ])?;
-        let hex_sig = value
-            .get("signature")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("the Touch ID helper printed no signature"))?;
-        let signature = hex::decode(hex_sig).context("the Touch ID helper printed a malformed signature")?;
-        if signature.is_empty() {
-            bail!("cancelled, nothing signed");
-        }
-        Ok(signature)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod platform {
-    use std::path::Path;
-
-    use anyhow::{Result, bail};
-
-    pub(super) fn available() -> bool {
-        false
-    }
-
-    pub(super) fn create_key(_config_dir: &Path) -> Result<[u8; 33]> {
-        bail!("a Touch ID owner key is available on macOS only")
-    }
-
-    pub(super) fn sign_message(_config_dir: &Path, _message: &[u8]) -> Result<Vec<u8>> {
-        bail!("a Touch ID owner key is available on macOS only")
-    }
+    let sealed = paths(config_dir).sealed;
+    signed_object_with(&public, object, verifier, &mut |message| {
+        crate::platform::touchid::sign_message(&sealed, message)
+    })
 }
 
 #[cfg(test)]
