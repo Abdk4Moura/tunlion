@@ -655,9 +655,7 @@ mod tests {
         let mut host=Ceremony::new_temporary("session fixture words","1234",binding.clone(),TemporaryRole::Host);
         let mut recipient=Ceremony::new_temporary("session fixture words","1234",binding.clone(),TemporaryRole::Recipient);
         let hm=host.msg_payload();let rm=recipient.msg_payload();host.on_signal(&rm,None);recipient.on_signal(&hm,None);
-        let hc=host.take_confirm_payload("host-fp","recipient-fp").unwrap();let rc=recipient.take_confirm_payload("recipient-fp","host-fp").unwrap();
-        assert!(matches!(host.on_signal(&rc,Some(("host-fp","recipient-fp"))),Inbound::Consumed));
-        assert!(matches!(recipient.on_signal(&hc,Some(("recipient-fp","host-fp"))),Inbound::Consumed));
+        crate::send::ceremony::confirm_pair(&mut host,("host-fp","recipient-fp"),&mut recipient,("recipient-fp","host-fp"));
         assert!(host.confirmed_temporary_transport("host-fp","recipient-fp"));assert!(!host.confirmed_temporary_transport("recipient-fp","host-fp"));
         let (htx,hrx)=access_channel();let(rtx,rrx)=access_channel();
         // Test-only construction inside this module; production has only the

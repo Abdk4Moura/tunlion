@@ -4,7 +4,7 @@
 // is a stand-in with the same shape as the WASM one (K depends on the password
 // and both elements; each side's MAC binds its own fingerprint), so these pin
 // the ceremony's state machine, not the cryptography (the Rust tests do that).
-import { PakeCeremony, resendDelay } from '../pakePairing.js'
+import { PakeCeremony, resendDelay, PEER_REFUSED } from '../pakePairing.js'
 
 let ok = true
 const check = (label, cond, detail = '') => {
@@ -16,33 +16,48 @@ const enc = (s) => new TextEncoder().encode(s)
 const dec = (u8) => new TextDecoder().decode(u8)
 
 let nextId = 0
-function fakeSession(password) {
-  const mine = `el-${++nextId}`
-  const s = { finishes: 0, k: null }
+// Same shape as the WASM session: SPAKE2 K from the password and both
+// elements, then an ML-KEM stand-in where the lower element decapsulates and
+// the higher one encapsulates (its ciphertext rides on its confirmation). The
+// session key needs both halves.
+function fakeSession(password, el) {
+  const mine = el || `el-${String(++nextId).padStart(6, '0')}`
+  const s = { finishes: 0, k: null, key: null, ct: null }
   s.message = () => enc(mine)
-  s.finish = (peer) => {
+  s.kemKey = () => enc(`ek-${mine}`)
+  s.finish = (peer, ek) => {
     s.finishes += 1
-    if (s.k) return false // a real session is consumed by its first finish
-    s.k = `${password}|${[mine, dec(peer)].sort().join('|')}`
-    return true
+    if (s.k) return 'ok' // a real session is consumed by its first finish
+    const theirs = dec(peer)
+    const encapsulate = mine > theirs
+    if (encapsulate && !ek.length) return 'wait'
+    s.k = `${password}|${[mine, theirs].sort().join('|')}`
+    if (encapsulate) {
+      s.ct = `ct-for-${dec(ek)}`
+      s.key = `${s.k}|${s.ct}`
+    }
+    return 'ok'
   }
-  s.ourConfirm = (myFp) => (s.k ? enc(`${s.k}|${myFp}`) : undefined)
-  s.verifyPeerConfirm = (_myFp, theirFp, _caps, mac) => !!s.k && dec(mac) === `${s.k}|${theirFp}`
-  s.secret = () => (s.k ? `secret:${s.k}` : undefined)
+  s.ciphertext = () => (s.ct ? enc(s.ct) : undefined)
+  s.absorbCiphertext = (ct) => { if (!s.key) s.key = `${s.k}|${dec(ct)}`; return true }
+  s.hasKey = () => !!s.key
+  s.ourConfirm = (myFp) => (s.key ? enc(`${s.key}|${myFp}`) : undefined)
+  s.verifyPeerConfirm = (_myFp, theirFp, _caps, mac) => !!s.key && dec(mac) === `${s.key}|${theirFp}`
+  s.secret = () => (s.key ? `secret:${s.key}` : undefined)
   return s
 }
 
 // Two ceremonies joined by a relay that can drop or duplicate each message.
 // `fate(from, payload, n)` is 'drop' | 'dup' | 'ok' for the n-th copy of that
 // message kind from that side.
-function rig({ pwA = 'brave-otter', pwB = 'brave-otter', fate = () => 'ok' } = {}) {
+function rig({ pwA = 'brave-otter', pwB = 'brave-otter', fate = () => 'ok', aEncapsulates = false } = {}) {
   let t = 0
   const now = () => t
   const queue = []
   const sent = { a: [], b: [] }
   const counts = {}
   const mk = (name, pw, myFp, theirFp) => {
-    const session = fakeSession(pw)
+    const session = fakeSession(pw, (name === 'a') === aEncapsulates ? `el-2-${name}` : `el-1-${name}`)
     const c = new PakeCeremony({
       nameplate: '314', caps: ['transfer'], capsCanon: 'transfer', session, now,
       getFingerprints: () => ({ mine: myFp, theirs: theirFp }),
@@ -136,12 +151,37 @@ check('backoff: 250 then 500, 1000, capped at 2000',
   r.run(3000)
   check('wrong code: nobody confirms', !r.a.secret && !r.b.secret)
   check('wrong code: refused', !!r.a.aborted || !!r.b.aborted)
+  // Both sides end refused: the one whose check failed tells the other, which
+  // ends with the wrong-code sentence instead of waiting out its deadline.
+  check('wrong code: both sides end refused', !!r.a.aborted && !!r.b.aborted, `${r.a.aborted} / ${r.b.aborted}`)
+  check('wrong code: one side ends on the peer\'s refusal', r.a.aborted === PEER_REFUSED || r.b.aborted === PEER_REFUSED)
   check('wrong code: one SPAKE2 finish per side', r.a.fake.finishes <= 1 && r.b.fake.finishes <= 1)
-  const els = new Set([...r.sent.a.map((p) => p.msg)])
+  const els = new Set([...r.sent.a.filter((p) => p.type !== 'pake-refused').map((p) => p.msg)])
   check('every copy carries the same element', els.size === 1)
   const after = r.sent.a.length + r.sent.b.length
   for (const c of [r.a, r.b]) for (let i = 0; i < 50; i++) c.tick()
   check('a refused or confirmed ceremony stops re-sending', r.sent.a.length + r.sent.b.length === after)
+}
+
+// --- either side may be the encapsulating one -----------------------------------
+for (const aEncapsulates of [false, true]) {
+  const r = rig({ aEncapsulates, fate: (_from, _p, n) => (n === 1 ? 'drop' : 'ok') })
+  r.run(3000)
+  check(`roles (a encapsulates=${aEncapsulates}): both confirm, same secret`, !!r.a.secret && r.a.secret === r.b.secret)
+  const enc = aEncapsulates ? r.sent.a : r.sent.b
+  const decs = aEncapsulates ? r.sent.b : r.sent.a
+  check(`roles (a encapsulates=${aEncapsulates}): only the encapsulating side sends a ciphertext`,
+    enc.some((p) => p.type === 'pake-confirm' && p.ct) && !decs.some((p) => p.ct))
+  check(`roles (a encapsulates=${aEncapsulates}): every element carries a key`,
+    [...r.sent.a, ...r.sent.b].filter((p) => p.type === 'pake-msg').every((p) => p.ek))
+}
+
+// --- a peer without the KEM exchange is refused ------------------------------
+{
+  const r = rig()
+  r.a.sendOurMessage()
+  r.b.onSignal({ type: 'pake-msg', v: 2, msg: btoa('el-old'), np: '314' })
+  check('an older peer (v2) is refused with the update sentence', /update both devices/.test(r.b.aborted || ''), r.b.aborted)
 }
 
 // --- the link is replaced mid-ceremony (a same-room rejoin) ---------------------
@@ -156,7 +196,7 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
   const closed = { a: [], b: [] }
   const mk = (name, pw) => {
     const c = new PakeCeremony({
-      nameplate: '314', caps: ['transfer'], capsCanon: 'transfer', session: fakeSession(pw), now,
+      nameplate: '314', caps: ['transfer'], capsCanon: 'transfer', session: fakeSession(pw, name === 'a' ? 'el-2' : 'el-1'), now,
       getFingerprints: () => fps[name],
       getStaleFingerprints: () => (rememberOld ? closed[name] : []),
       sendSignal: (payload) => queue.push([name, payload]),
@@ -171,7 +211,8 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
       ;(from === 'a' ? b : a).onSignal(structuredClone(payload))
     }
   }
-  // B's element (old link) reaches A; A derives K and confirms for the OLD link.
+  // B's element (old link) reaches A; A (the encapsulating side, so it can
+  // confirm first) derives the key and confirms for the OLD link.
   b.sendOurMessage()
   deliver(1)
   a.sendOurMessage()
@@ -204,6 +245,24 @@ function relinkRig({ pwB = 'brave-otter', rememberOld = true } = {}) {
   // A wrong code across the same relink is still refused.
   const wrong = relinkRig({ pwB: 'brave-ottar' })
   check('relink: a wrong code is still refused', !wrong.a.secret && !wrong.b.secret && (!!wrong.a.aborted || !!wrong.b.aborted))
+}
+
+// --- a refusal before K changes nothing (no peer could have checked yet) -----
+{
+  const r = rig({})
+  r.a.onSignal({ type: 'pake-refused', v: 3, np: r.a.nameplate })
+  check('early: a refusal before K is ignored', !r.a.aborted)
+}
+
+// --- a settled ceremony ignores a late refusal ----------------------------------
+{
+  const r = rig({})
+  r.run(3000)
+  const before = r.a.secret
+  check('settled: confirmed first', !!before)
+  r.a.onSignal({ type: 'pake-refused', v: 3, np: r.a.nameplate })
+  r.a.onSignal({ type: 'pake-confirm', v: 2, np: r.a.nameplate, mac: 'x' })
+  check('settled: a late refusal or old frame changes nothing', r.a.secret === before && !r.a.aborted)
 }
 
 if (!ok) { console.log('FAIL'); process.exit(1) }

@@ -10,7 +10,7 @@ import {
   sha256, hex, unhex, bindingFrom, bindingJson, temporaryCaps, confirmCanon, sessionValue,
   possessionMessage, canonicalSnapshot, reviewBytes, acceptanceBytes, offerProblem, TemporaryGuest, terminalMustClose, scopeLines, specNarrows,
 } from '../temporaryAccess.js'
-import { PakeCeremony } from '../pakePairing.js'
+import { PakeCeremony, PAKE_VERSION } from '../pakePairing.js'
 
 const v = JSON.parse(readFileSync(new URL('../../../../../proofs/temporary_access_vectors.json', import.meta.url), 'utf8'))
 let checks = 0
@@ -23,7 +23,7 @@ for (const n of [0, 1, 55, 56, 63, 64, 65, 119, 120, 1000]) {
 }
 
 // The binding a host payload carries, rebuilt, and everything derived from it.
-const hostMsg = { type: 'pake-msg', v: 2, purpose: 'temporary-access-v1', access_role: 'host', access_binding: v.binding }
+const hostMsg = { type: 'pake-msg', v: PAKE_VERSION, purpose: 'temporary-access-v1', access_role: 'host', access_binding: v.binding }
 const binding = bindingFrom(hostMsg)
 eq(bindingJson(binding), v.binding_json, 'binding json')
 eq(temporaryCaps(binding), v.caps, 'caps')
@@ -175,8 +175,15 @@ const offer = { type: 'access-offer', v: 1, snapshot: v.snapshot, signature: v.r
 // SAME element with it, and binds the role-bearing canon. No way back.
 function fakeSession() {
   const s = { canons: [] }
+  // The v3 session's shape. 'guest-element' sorts above 'host-element', so
+  // this side encapsulates: its key is whole once it has the host's element.
+  let key = false
   s.message = () => new TextEncoder().encode('guest-element')
-  s.finish = () => true
+  s.kemKey = () => new TextEncoder().encode('guest-ek')
+  s.finish = () => { key = true; return 'ok' }
+  s.ciphertext = () => (key ? new TextEncoder().encode('ct') : undefined)
+  s.absorbCiphertext = () => true
+  s.hasKey = () => key
   s.ourConfirm = (_m, _t, canon) => { s.canons.push(canon); return new Uint8Array([1, 2, 3]) }
   s.verifyPeerConfirm = (_m, _t, canon) => { s.canons.push(canon); return true }
   s.secret = () => v.secret
@@ -191,8 +198,8 @@ function ceremony({ claimer = true } = {}) {
   })
   return { c, sent, session }
 }
-const hostElement = { type: 'pake-msg', v: 2, msg: btoa('host-element'), np: '8520', purpose: 'temporary-access-v1', access_role: 'host', access_binding: v.binding }
-const hostConfirm = { type: 'pake-confirm', v: 2, mac: btoa('mac'), msg: btoa('host-element'), np: '8520', purpose: 'temporary-access-v1', access_role: 'host', access_binding: v.binding }
+const hostElement = { type: 'pake-msg', v: PAKE_VERSION, msg: btoa('host-element'), np: '8520', purpose: 'temporary-access-v1', access_role: 'host', access_binding: v.binding }
+const hostConfirm = { type: 'pake-confirm', v: PAKE_VERSION, mac: btoa('mac'), msg: btoa('host-element'), np: '8520', purpose: 'temporary-access-v1', access_role: 'host', access_binding: v.binding }
 {
   const { c, sent, session } = ceremony()
   c.sendOurMessage()
@@ -200,7 +207,7 @@ const hostConfirm = { type: 'pake-confirm', v: 2, mac: btoa('mac'), msg: btoa('h
   c.onSignal(hostElement)
   eq(c.temporary?.binding && bindingJson(c.temporary.binding), v.binding_json, 'switched to temporary')
   eq(c.caps, [v.caps], 'temporary caps')
-  eq(sent[1], { type: 'pake-msg', v: 2, msg: sent[0].msg, np: '8520', purpose: 'temporary-access-v1', access_binding: binding, access_role: 'recipient' }, 'same element re-sent with the purpose')
+  eq(sent[1], { type: 'pake-msg', v: PAKE_VERSION, msg: sent[0].msg, ek: sent[0].ek, np: '8520', purpose: 'temporary-access-v1', access_binding: binding, access_role: 'recipient' }, 'same element re-sent with the purpose')
   const confirm = sent.find((p) => p.type === 'pake-confirm')
   eq(confirm.purpose === 'temporary-access-v1' && confirm.access_role === 'recipient' && confirm.caps[0] === v.caps, true, 'confirmation carries the purpose')
   c.onSignal(hostConfirm)

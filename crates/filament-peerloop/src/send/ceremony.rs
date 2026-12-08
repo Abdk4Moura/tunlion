@@ -31,11 +31,20 @@
 //! payloads this module produces. That keeps it unit-testable end to end (two
 //! in-process ceremonies, no sockets), see the tests at the bottom.
 
-use filament_pair::PakeState;
+use filament_pair::{PairError, Session, WIRE_VERSION as PAKE_VERSION};
 use serde_json::{json, Value};
 use filament_transport::clock::Instant;
 
 use crate::retry::Resend;
+
+/// What a person sees when the other side reports that the code did not match
+/// (its confirmation check failed). Unauthenticated: it only ends a ceremony
+/// that has not settled, which dropping frames could do anyway.
+pub(crate) const PEER_REFUSED: &str = "the other device could not confirm the code: wrong code, or the connection is being tampered with";
+
+/// Why a pairing with a build that predates the ML-KEM exchange is refused.
+const OLD_PEER: &str = "the other device runs a tunlion version without the current pairing \
+key exchange; update both devices, then pair again";
 
 /// Versioned purpose binding carried by the EXISTING PAKE relay frames. A
 /// digest observed before confirmation is untrusted; only successful mutual
@@ -200,17 +209,16 @@ pub struct Ceremony {
     /// the confirmation transcript alongside caps + sorted DTLS fingerprints.
     /// Derived from the authenticated introduction token; no default.
     scope: u8,
-    /// Live SPAKE2 session (consumed by `finish`). `None` after K is derived.
-    state: Option<PakeState>,
-    /// Our outbound 33-byte SPAKE2 element.
-    msg: Vec<u8>,
-    /// Derived shared key K (after finishing on the peer's element). Held until
-    /// confirmation, then HKDF'd to the secret.
-    k: Option<Vec<u8>>,
+    /// The pairing session: SPAKE2 plus the ML-KEM-768 exchange. Holds our
+    /// element and encapsulation key, and the session key once both halves
+    /// are in (held until confirmation, then HKDF'd to the secret).
+    session: Session,
     /// The agreed pinned secret (HKDF(K)); set ONLY after confirmation passes.
     secret: Option<String>,
     /// Abort reason if the ceremony was refused (wrong code / tampering / etc.).
     aborted: Option<String>,
+    /// The refusal to tell the peer, once, after our confirmation check failed.
+    refusal_out: Option<Value>,
     sent_msg: bool,
     sent_confirm: bool,
     /// Re-sends whichever of our element / confirmation is current until the
@@ -306,7 +314,7 @@ impl Ceremony {
     /// explicitly pass the scope it derived from the token.
     pub fn new(password: &str, nameplate: &str, caps: Vec<String>, scope: u8) -> Self {
         let caps_canon = filament_pair::canonical_caps(&caps);
-        let (state, msg) = filament_pair::start(password.as_bytes(), nameplate.as_bytes());
+        let session = Session::start(password.as_bytes(), nameplate.as_bytes());
         Ceremony {
             confirmed_fingerprints: None,
             links_seen: Vec::new(),
@@ -316,11 +324,10 @@ impl Ceremony {
             caps,
             caps_canon,
             scope,
-            state: Some(state),
-            msg,
-            k: None,
+            session,
             secret: None,
             aborted: None,
+            refusal_out: None,
             sent_msg: false,
             sent_confirm: false,
             resend: Resend::default(),
@@ -500,11 +507,8 @@ impl Ceremony {
     /// element goes out. The caller re-emits `pair-create {nameplate}`.
     /// Scope is preserved (same introduction).
     pub fn restart(&mut self, password: &str, nameplate: &str) {
-        let (state, msg) = filament_pair::start(password.as_bytes(), nameplate.as_bytes());
+        self.session = Session::start(password.as_bytes(), nameplate.as_bytes());
         self.nameplate = nameplate.to_string();
-        self.state = Some(state);
-        self.msg = msg;
-        self.k = None;
         self.secret = None;
         self.confirmed_fingerprints = None;
         self.aborted = None;
@@ -518,12 +522,9 @@ impl Ceremony {
     /// changes, which should be rare). Used only in tests for scope-downgrade.
     #[cfg(test)]
     pub fn restart_with_scope(&mut self, password: &str, nameplate: &str, scope: u8) {
-        let (state, msg) = filament_pair::start(password.as_bytes(), nameplate.as_bytes());
+        self.session = Session::start(password.as_bytes(), nameplate.as_bytes());
         self.nameplate = nameplate.to_string();
-        self.state = Some(state);
-        self.msg = msg;
         self.scope = scope;
-        self.k = None;
         self.secret = None;
         self.confirmed_fingerprints = None;
         self.aborted = None;
@@ -541,8 +542,9 @@ impl Ceremony {
     /// creator has spoken (only the creator, who holds the code, can use it).
     pub fn msg_payload(&self) -> Value {
         self.advertise_expose(self.decorate(json!({
-            "type": "pake-msg", "v": 2,
-            "msg": b64_encode(&self.msg),
+            "type": "pake-msg", "v": PAKE_VERSION,
+            "msg": b64_encode(self.session.message()),
+            "ek": b64_encode(self.session.kem_key()),
             "np": self.nameplate,
             "direct": true,
             "handoff": 1,
@@ -554,7 +556,7 @@ impl Ceremony {
     /// before K is derived (after that the ceremony is committed to its peer).
     /// Returns whether the send was re-armed.
     pub fn rearm_msg(&mut self) -> bool {
-        if self.k.is_some() {
+        if self.session.has_k() {
             return false;
         }
         self.sent_msg = false;
@@ -566,6 +568,13 @@ impl Ceremony {
     #[cfg(test)]
     pub fn aborted(&self) -> Option<&String> {
         self.aborted.as_ref()
+    }
+
+    /// The refusal frame to send the peer, once, after our confirmation check
+    /// failed: so the other side ends with "wrong code" instead of waiting
+    /// out its deadline. Callers send it before acting on the abort.
+    pub fn take_refusal(&mut self) -> Option<Value> {
+        self.refusal_out.take()
     }
 
     /// The opaque `signal` payload carrying our SPAKE2 element: the first time
@@ -599,7 +608,13 @@ impl Ceremony {
 
     pub(crate) fn take_confirm_payload_at(&mut self, my_fp: &str, their_fp: &str, now: Instant) -> Option<Value> {
         self.note_link(my_fp, their_fp);
-        self.k.as_ref()?;
+        self.session.key()?;
+        // A refused ceremony sends nothing more. The decapsulating side gets
+        // its key only from the peer's confirmation, so a refusal can come
+        // before its own first confirmation would have gone out.
+        if self.aborted.is_some() {
+            return None;
+        }
         if !self.sent_confirm {
             self.sent_confirm = true;
             self.resend.arm(now);
@@ -620,31 +635,46 @@ impl Ceremony {
     /// element was lost derives K from it instead of refusing a confirmation
     /// that arrived before key exchange.
     fn confirm_payload(&self, my_fp: &str, their_fp: &str) -> Option<Value> {
-        let k = self.k.as_ref()?;
+        let k = self.session.key()?;
         // Scope byte is MANDATORY and is derived from the authenticated
         // introduction token (or the fixed convention for plain pair).
         let canon = self.confirm_canon(my_fp, their_fp);
         let mac = filament_pair::our_confirm(k, my_fp, their_fp, &canon, self.scope);
-        Some(self.advertise_expose(self.decorate(json!({
-            "type": "pake-confirm", "v": 2,
+        let mut payload = json!({
+            "type": "pake-confirm", "v": PAKE_VERSION,
             "mac": b64_encode(&mac),
-            "msg": b64_encode(&self.msg),
+            "msg": b64_encode(self.session.message()),
             "caps": self.caps.clone(),
             "scope": self.scope,
             "np": self.nameplate,
             "direct": true,
             "handoff": 1,
-        }))))
+        });
+        // The encapsulating side's ciphertext rides on its confirmation; the
+        // decapsulating side cannot confirm before it has it.
+        if let Some(ct) = self.session.ciphertext() {
+            payload["ct"] = json!(b64_encode(ct));
+        }
+        Some(self.advertise_expose(self.decorate(payload)))
     }
 
-    /// Whether K has been derived (the peer's element was consumed).
+    /// Whether the peer's element was consumed (SPAKE2 done; this ceremony
+    /// is committed to its peer). The session key may still wait for the
+    /// peer's ciphertext.
     pub fn has_k(&self) -> bool {
-        self.k.is_some()
+        self.session.has_k()
     }
 
-    /// Borrow K if derived (for sealing identity-expose).
+    /// Borrow the session key once both the SPAKE2 and ML-KEM halves are in
+    /// (for sealing identity-expose and enrolment frames).
     pub fn k(&self) -> Option<&Vec<u8>> {
-        self.k.as_ref()
+        self.session.key()
+    }
+
+    /// Our SPAKE2 element: tests pick which side encapsulates from it.
+    #[cfg(test)]
+    pub(crate) fn element(&self) -> &[u8] {
+        self.session.message()
     }
 
     /// Whether the peer can take a direct QUIC connection. False for a
@@ -701,7 +731,7 @@ impl Ceremony {
                         None => self.claimer_element = Some(element),
                     }
                 }
-                if data["type"].as_str() == Some("pake-msg") && self.k.is_none()
+                if data["type"].as_str() == Some("pake-msg") && !self.has_k()
                     && data.get("purpose").is_none() && data.get("access_binding").is_none()
                 {
                     return Inbound::Consumed;
@@ -739,6 +769,19 @@ impl Ceremony {
                 }
             }
         }
+        // No compatibility: a payload of any other version is a build without
+        // the ML-KEM exchange, and pairing with it is refused.
+        if matches!(data["type"].as_str(), Some("pake-msg") | Some("pake-confirm") | Some("pake-refused"))
+            && data["v"].as_u64() != Some(PAKE_VERSION)
+        {
+            // A settled ceremony keeps its outcome: a stray old frame after
+            // confirmation changes nothing.
+            if self.secret.is_some() {
+                return Inbound::Consumed;
+            }
+            self.aborted = Some(OLD_PEER.to_string());
+            return Inbound::Abort(OLD_PEER.to_string());
+        }
         match data["type"].as_str() {
             // A re-sent element after K is a no-op: K comes from the FIRST
             // element only (the SPAKE2 session is consumed), so neither a copy
@@ -747,15 +790,36 @@ impl Ceremony {
                 Ok(()) => Inbound::Consumed,
                 Err(abort) => abort,
             },
+            // The peer's confirmation check failed. Ends only a ceremony that
+            // has not settled (a confirmed one keeps its outcome).
+            Some("pake-refused") => {
+                // Only a peer that took part (it holds our element, we hold
+                // its K) can have checked a confirmation: before K, or after
+                // we settled, the frame changes nothing.
+                if self.secret.is_some() || !self.has_k() {
+                    return Inbound::Consumed;
+                }
+                self.aborted = Some(PEER_REFUSED.to_string());
+                Inbound::Abort(PEER_REFUSED.to_string())
+            }
             Some("pake-confirm") => {
                 // Our copy of the peer's element was lost: its confirmation
                 // carries the same element, so derive K from that first.
-                if self.k.is_none() && data.get("msg").is_some() {
+                if !self.session.has_k() && data.get("msg").is_some() {
                     if let Err(abort) = self.absorb_element(data) {
                         return abort;
                     }
                 }
-                let Some(k) = self.k.clone() else {
+                // The encapsulating side's confirmation carries the ciphertext
+                // (only the first one counts).
+                if let Some(ct) = data["ct"].as_str() {
+                    let ct = b64_decode(ct).unwrap_or_default();
+                    if self.session.has_k() && self.session.absorb_ciphertext(&ct).is_err() {
+                        self.aborted = Some("malformed key-exchange ciphertext".to_string());
+                        return Inbound::Abort("malformed key-exchange ciphertext (abort)".to_string());
+                    }
+                }
+                let Some(k) = self.session.key().map(|k| zeroize::Zeroizing::new(k.clone())) else {
                     return Inbound::Abort(
                         "confirmation arrived before key exchange (abort)".to_string(),
                     );
@@ -809,6 +873,7 @@ impl Ceremony {
                     Inbound::Consumed
                 } else {
                     self.aborted = Some("key confirmation failed".to_string());
+                    self.refusal_out = Some(json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": self.nameplate }));
                     Inbound::Abort(
                         "key confirmation failed: wrong code, or the connection is being tampered with (a server cannot forge this)".to_string(),
                     )
@@ -842,40 +907,69 @@ impl Ceremony {
         self.stale_confirms
     }
 
-    /// Derive K from the peer's element (`data["msg"]`), once. Later copies are
-    /// no-ops: the SPAKE2 session is consumed by the first.
+    /// Consume the peer's element (`data["msg"]`) and, when this side
+    /// encapsulates, its encapsulation key (`data["ek"]`), once. Later copies
+    /// are no-ops: the SPAKE2 session is consumed by the first. A copy without
+    /// the key the encapsulating side needs (a confirmation re-carrying the
+    /// element) consumes nothing and waits for the element's own payload.
     fn absorb_element(&mut self, data: &Value) -> Result<(), Inbound> {
-        if self.k.is_none() {
-            if let Some(state) = self.state.take() {
-                let peer_el = data["msg"].as_str().and_then(b64_decode).unwrap_or_default();
-                match filament_pair::finish(state, &peer_el) {
-                    Some(k) => self.k = Some(k),
-                    None => {
-                        return Err(Inbound::Abort(
-                            "malformed key-exchange message (abort)".to_string(),
-                        ))
-                    }
-                }
-            }
+        if self.session.has_k() {
+            return Ok(());
         }
-        Ok(())
+        let peer_el = data["msg"].as_str().and_then(b64_decode).unwrap_or_default();
+        let peer_ek = data["ek"].as_str().and_then(b64_decode);
+        match self.session.finish(&peer_el, peer_ek.as_deref()) {
+            Ok(()) | Err(PairError::NeedKemKey) => Ok(()),
+            Err(PairError::Malformed) => Err(Inbound::Abort("malformed key-exchange message (abort)".to_string())),
+        }
     }
+}
+
+/// Test seam: run the confirmation exchange between two in-process
+/// ceremonies whatever their KEM roles. The encapsulating side confirms first
+/// (its confirmation brings the ciphertext), then the other answers.
+#[cfg(test)]
+pub(crate) fn confirm_pair(a: &mut Ceremony, a_fps: (&str, &str), b: &mut Ceremony, b_fps: (&str, &str)) {
+    let (first, first_fps, second, second_fps) = if a.k().is_some() { (a, a_fps, b, b_fps) } else { (b, b_fps, a, a_fps) };
+    let c1 = first.take_confirm_payload(first_fps.0, first_fps.1).expect("the encapsulating side confirms");
+    assert!(matches!(second.on_signal(&c1, Some(second_fps)), Inbound::Consumed));
+    let c2 = second.take_confirm_payload(second_fps.0, second_fps.1).expect("the ciphertext gave the other side its key");
+    assert!(matches!(first.on_signal(&c2, Some(first_fps)), Inbound::Consumed));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Two fresh ceremonies, the first on the ENCAPSULATING side (its element
+    /// sorts higher): it can confirm as soon as it has the peer's element and
+    /// key, while the second waits for its ciphertext. Roles come from random
+    /// elements, so draw until they fall this way.
+    fn enc_first(make_a: impl Fn() -> Ceremony, make_b: impl Fn() -> Ceremony) -> (Ceremony, Ceremony) {
+        loop {
+            let (a, b) = (make_a(), make_b());
+            if a.element() > b.element() {
+                return (a, b);
+            }
+        }
+    }
+
+    fn enc_dec(pw_a: &str, pw_b: &str, np: &str, caps: Vec<String>, scope: u8) -> (Ceremony, Ceremony) {
+        enc_first(|| Ceremony::new(pw_a, np, caps.clone(), scope), || Ceremony::new(pw_b, np, caps.clone(), scope))
+    }
+
     fn temporary_pair(binding: TemporaryBinding) -> (Ceremony, Ceremony) {
-        let mut a = Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host);
-        let mut b = Ceremony::new_temporary("correct horse", "1234", binding, TemporaryRole::Recipient);
+        let (mut a, mut b) = enc_first(
+            || Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Host),
+            || Ceremony::new_temporary("correct horse", "1234", binding.clone(), TemporaryRole::Recipient),
+        );
         let am = a.take_msg_payload().unwrap(); let bm = b.take_msg_payload().unwrap();
         assert!(matches!(a.on_signal(&bm, None), Inbound::Consumed));
         assert!(matches!(b.on_signal(&am, None), Inbound::Consumed));
         let ac = a.take_confirm_payload("host-fp", "recipient-fp").unwrap();
+        assert!(matches!(b.on_signal(&ac, Some(("recipient-fp", "host-fp"))), Inbound::Consumed));
         let bc = b.take_confirm_payload("recipient-fp", "host-fp").unwrap();
         assert!(matches!(a.on_signal(&bc, Some(("host-fp", "recipient-fp"))), Inbound::Consumed));
-        assert!(matches!(b.on_signal(&ac, Some(("recipient-fp", "host-fp"))), Inbound::Consumed));
         assert!(a.secret().is_some()); assert_eq!(a.secret(), b.secret());
         (a,b)
     }
@@ -969,8 +1063,11 @@ mod tests {
         // refused. A recipient never accepts an ordinary host element.
         assert!(matches!(temp.on_signal(&legacy.msg_payload(), None), Inbound::Consumed));
         assert!(!temp.has_k() && temp.secret().is_none() && temp.aborted.is_none());
-        let mut legacy_k = Ceremony::new("pw", "1234", pair_v2_caps(), 1);
-        let mut temp_k = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
+        // `legacy_k` encapsulates, so it can confirm from the host's element alone.
+        let (mut legacy_k, mut temp_k) = enc_first(
+            || Ceremony::new("pw", "1234", pair_v2_caps(), 1),
+            || Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host),
+        );
         let mut plain_host = temp_k.msg_payload();
         for key in ["purpose", "access_binding", "access_role"] { plain_host.as_object_mut().unwrap().remove(key); }
         assert!(matches!(legacy_k.on_signal(&plain_host, None), Inbound::Consumed));
@@ -988,10 +1085,7 @@ mod tests {
         assert!(!host.has_k());
         assert!(matches!(guest.on_signal(&host.msg_payload(), None), Inbound::Consumed));
         assert!(matches!(host.on_signal(&guest.msg_payload(), None), Inbound::Consumed));
-        let hc = host.take_confirm_payload("host-fp", "guest-fp").unwrap();
-        let gc = guest.take_confirm_payload("guest-fp", "host-fp").unwrap();
-        assert!(matches!(host.on_signal(&gc, Some(("host-fp", "guest-fp"))), Inbound::Consumed));
-        assert!(matches!(guest.on_signal(&hc, Some(("guest-fp", "host-fp"))), Inbound::Consumed));
+        confirm_pair(&mut host, ("host-fp", "guest-fp"), &mut guest, ("guest-fp", "host-fp"));
         assert!(host.secret().is_some() && host.secret() == guest.secret());
         // One code, one guess: after an ordinary element, a DIFFERENT element
         // with the purpose is refused; so is a second, different purposeful
@@ -1018,8 +1112,11 @@ mod tests {
         let same_role = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
         assert!(matches!(host.on_signal(&same_role.msg_payload(), None), Inbound::Abort(_)));
         // Rewriting the unsigned role marker cannot bypass authenticated role mapping.
-        let mut a = Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host);
-        let mut b = Ceremony::new_temporary("pw", "1234", binding, TemporaryRole::Host);
+        // `b` encapsulates, so it can confirm from `a`'s element alone.
+        let (mut b, mut a) = enc_first(
+            || Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host),
+            || Ceremony::new_temporary("pw", "1234", binding.clone(), TemporaryRole::Host),
+        );
         let mut am = a.msg_payload(); let mut bm = b.msg_payload();
         am["access_role"] = json!("recipient"); bm["access_role"] = json!("recipient");
         a.on_signal(&bm, None); b.on_signal(&am, None);
@@ -1084,8 +1181,7 @@ mod tests {
         // Fixed convention for plain pair: Device-scoped (device-to-device).
         // Both sides derive scope from the authenticated token, so honest ends match.
         let scope = filament_id::IntroScope::Device.to_byte();
-        let mut a = Ceremony::new(pw_a, np, pair_v2_caps(), scope);
-        let mut b = Ceremony::new(pw_b, np, pair_v2_caps(), scope);
+        let (mut a, mut b) = enc_dec(pw_a, pw_b, np, pair_v2_caps(), scope);
         let ((a_mine, a_theirs), (b_mine, b_theirs)) = fps_for(true);
 
         // Exchange elements.
@@ -1095,11 +1191,16 @@ mod tests {
         assert!(matches!(a.on_signal(&b_msg, None), Inbound::Consumed));
         assert!(a.has_k() && b.has_k());
 
-        // Exchange confirms (each binds its OWN fingerprint view).
+        // Exchange confirms (each binds its OWN fingerprint view). The
+        // decapsulating side has no session key until the encapsulating
+        // side's confirmation brings the ciphertext.
+        assert!(b.take_confirm_payload(b_mine, b_theirs).is_none(), "no key before the ciphertext");
         let a_conf = a.take_confirm_payload(a_mine, a_theirs).unwrap();
-        let b_conf = b.take_confirm_payload(b_mine, b_theirs).unwrap();
+        assert!(a_conf["ct"].is_string(), "the encapsulating side's confirmation carries the ciphertext");
         let _ = b.on_signal(&a_conf, Some((b_mine, b_theirs)));
-        let _ = a.on_signal(&b_conf, Some((a_mine, a_theirs)));
+        if let Some(b_conf) = b.take_confirm_payload(b_mine, b_theirs) {
+            let _ = a.on_signal(&b_conf, Some((a_mine, a_theirs)));
+        }
         (a, b)
     }
 
@@ -1111,6 +1212,52 @@ mod tests {
         assert_eq!(a.secret(), b.secret(), "both sides agree the SAME secret");
         assert_eq!(a.secret().unwrap().len(), 64);
         assert!(a.aborted().is_none() && b.aborted().is_none());
+    }
+
+    /// A wrong code: the decapsulating side's check fails first and it never
+    /// confirms. It hands back one refusal frame, and the encapsulating side
+    /// ends on it with the wrong-code sentence instead of waiting out its
+    /// deadline. Both password orders.
+    #[test]
+    fn a_wrong_code_reaches_the_encapsulating_side_as_a_refusal() {
+        for (pa, pb) in [("brave-otter", "tidy-walrus"), ("tidy-walrus", "brave-otter")] {
+            let (mut a, mut b) = run_pair(pa, pb, "314");
+            assert!(b.aborted().is_some(), "the decapsulating side refused");
+            assert!(a.aborted().is_none(), "the encapsulating side is still waiting");
+            let refusal = b.take_refusal().expect("a refusal for the peer");
+            assert_eq!(refusal["type"], "pake-refused");
+            assert!(b.take_refusal().is_none(), "sent once");
+            match a.on_signal(&refusal, None) {
+                Inbound::Abort(why) => assert_eq!(why, PEER_REFUSED),
+                other => panic!("expected the refusal, got {other:?}"),
+            }
+            assert!(a.secret().is_none() && b.secret().is_none());
+        }
+    }
+
+    /// A settled ceremony keeps its outcome: neither a refusal nor a stray
+    /// old-version frame after confirmation aborts it.
+    #[test]
+    fn a_settled_ceremony_ignores_a_late_refusal_or_old_frame() {
+        let (mut a, mut b) = run_pair("brave-otter", "brave-otter", "314");
+        assert!(a.secret().is_some() && b.secret().is_some());
+        assert!(b.take_refusal().is_none(), "an honest run refuses nothing");
+        let late = json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": "314" });
+        assert!(matches!(a.on_signal(&late, None), Inbound::Consumed));
+        let old = json!({ "type": "pake-confirm", "v": 2, "np": "314", "mac": "x" });
+        assert!(matches!(a.on_signal(&old, None), Inbound::Consumed));
+        assert!(a.aborted().is_none() && a.secret().is_some());
+    }
+
+    /// A refusal before this side holds K can come from anyone (no peer could
+    /// have checked a confirmation yet): it changes nothing.
+    #[test]
+    fn a_refusal_before_k_changes_nothing() {
+        let scope = filament_id::IntroScope::Device.to_byte();
+        let (mut a, _b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
+        let early = json!({ "type": "pake-refused", "v": PAKE_VERSION, "np": "314" });
+        assert!(matches!(a.on_signal(&early, None), Inbound::Consumed));
+        assert!(a.aborted().is_none() && !a.has_k());
     }
 
     #[test]
@@ -1128,8 +1275,7 @@ mod tests {
         // fingerprints => confirmation MAC fails => abort, no secret.
         // Scope: fixed convention Device-scoped for plain pair, derived from token.
         let scope = filament_id::IntroScope::Device.to_byte();
-        let mut a = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let mut b = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
+        let (mut a, mut b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
         let a_msg = a.take_msg_payload().unwrap();
         let b_msg = b.take_msg_payload().unwrap();
         b.on_signal(&a_msg, None);
@@ -1145,7 +1291,7 @@ mod tests {
     fn confirm_before_key_exchange_aborts() {
         let scope = filament_id::IntroScope::Device.to_byte();
         let mut a = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let stray = json!({ "type": "pake-confirm", "v": 2, "mac": b64_encode(&[0u8; 32]), "caps": ["transfer"] });
+        let stray = json!({ "type": "pake-confirm", "v": PAKE_VERSION, "mac": b64_encode(&[0u8; 32]), "caps": ["transfer"] });
         let r = a.on_signal(&stray, Some(("SHA-256 AA", "SHA-256 BB")));
         assert!(matches!(r, Inbound::Abort(_)));
     }
@@ -1186,7 +1332,14 @@ mod tests {
         let mut b = Ceremony::new(pw_a, np, caps.clone(), scope);
         // The fake relay C runs its own SPAKE2 with a GUESSED password.
         let relay_pw = "tidy-walrus"; // wrong password
-        let mut relay = Ceremony::new(relay_pw, np, caps, scope);
+        // A must be the encapsulating side against the relay to confirm at all
+        // (otherwise it waits for a ciphertext and never sends a MAC).
+        let mut relay = loop {
+            let relay = Ceremony::new(relay_pw, np, caps.clone(), scope);
+            if relay.element() < a.element() {
+                break relay;
+            }
+        };
 
         // A sends its element; relay receives it for forwarding.
         let a_msg = a.take_msg_payload().unwrap();
@@ -1220,8 +1373,7 @@ mod tests {
     #[test]
     fn gate2b_password_never_in_relayed_payloads() {
         let scope = filament_id::IntroScope::Device.to_byte();
-        let mut a = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let mut b = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
+        let (mut a, mut b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
         let a_msg = a.take_msg_payload().unwrap();
         let b_msg = b.take_msg_payload().unwrap();
         // The password "brave-otter" must not appear in either payload.
@@ -1232,6 +1384,7 @@ mod tests {
         b.on_signal(&a_msg, None);
         a.on_signal(&b_msg, None);
         let a_conf = a.take_confirm_payload("SHA-256 A", "SHA-256 B").unwrap();
+        b.on_signal(&a_conf, Some(("SHA-256 B", "SHA-256 A")));
         let b_conf = b.take_confirm_payload("SHA-256 B", "SHA-256 A").unwrap();
         for payload in &[&a_conf, &b_conf] {
             let s = serde_json::to_string(payload).unwrap();
@@ -1246,8 +1399,13 @@ mod tests {
         let caps = pair_v2_caps();
         let scope_user = filament_id::IntroScope::User.to_byte();
         let scope_device = filament_id::IntroScope::Device.to_byte();
-        let mut a = Ceremony::new(pw, np, caps.clone(), scope_user);
-        let mut b = Ceremony::new(pw, np, caps.clone(), scope_device);
+        let (mut a, mut b) = loop {
+            let a = Ceremony::new(pw, np, caps.clone(), scope_user);
+            let b = Ceremony::new(pw, np, caps.clone(), scope_device);
+            if a.element() > b.element() {
+                break (a, b);
+            }
+        };
         let a_msg = a.take_msg_payload().unwrap();
         let b_msg = b.take_msg_payload().unwrap();
         b.on_signal(&a_msg, None);
@@ -1294,8 +1452,7 @@ mod tests {
     #[test]
     fn payloads_name_their_nameplate() {
         let scope = filament_id::IntroScope::Device.to_byte();
-        let mut a = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let mut b = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
+        let (mut a, mut b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
         let a_msg = a.take_msg_payload().unwrap();
         let b_msg = b.take_msg_payload().unwrap();
         assert_eq!(addressed_to(&a_msg, "314"), Some(true));
@@ -1335,7 +1492,8 @@ mod tests {
     /// frame too, or the peer never races and the promotion is skipped.
     #[test]
     fn the_direct_advertisement_rides_the_confirmation_when_the_element_is_lost() {
-        let (mut a, mut b) = honest();
+        // `b` encapsulates, so it confirms from `a`'s element alone.
+        let (mut b, mut a) = honest();
         let am = a.take_msg_payload().unwrap();
         // `b`'s element never reaches `a`: the relay lost that frame.
         assert!(matches!(b.on_signal(&am, None), Inbound::Consumed));
@@ -1421,45 +1579,67 @@ mod tests {
     /// path): the peer's confirmation made for the OLD link arrives after
     /// this side moved to the new one. It is a stale copy from a peer that
     /// holds K, never a wrong code: ignored, and the copy for the new link
-    /// confirms. A MAC that verifies for no link of ours still refuses.
+    /// confirms. A MAC that verifies for no link of ours still refuses. Both
+    /// KEM roles: the decapsulating side gets its key from the stale copy's
+    /// ciphertext and still tells it from a wrong code.
     #[test]
     fn a_confirmation_for_a_replaced_link_is_ignored_not_a_wrong_code() {
         const A_OLD: (&str, &str) = ("SHA-256 A0", "SHA-256 B0");
         const B_OLD: (&str, &str) = ("SHA-256 B0", "SHA-256 A0");
+        // `a` encapsulates: it receives `b`'s confirmation for the old link.
         let (mut a, mut b) = honest();
         let a_msg = a.take_msg_payload().unwrap();
         let b_msg = b.take_msg_payload().unwrap();
         b.on_signal(&a_msg, None);
         a.on_signal(&b_msg, None);
         // Both confirm on the first link, then the link is rebuilt.
-        let _ = a.take_confirm_payload(A_OLD.0, A_OLD.1).unwrap();
+        let a_old_conf = a.take_confirm_payload(A_OLD.0, A_OLD.1).unwrap();
+        assert!(matches!(b.on_signal(&a_old_conf, Some(B_OLD)), Inbound::Consumed));
         let b_old_conf = b.take_confirm_payload(B_OLD.0, B_OLD.1).unwrap();
         // A now runs on the new link; B's copy for the old one arrives.
         assert!(matches!(a.on_signal(&b_old_conf, Some(A_FPS)), Inbound::Consumed));
         assert!(a.secret().is_none() && a.aborted().is_none(), "a stale copy is not a wrong code");
         assert_eq!(a.stale_confirms(), 1);
         // B re-sends for the new link: confirmed.
-        let b2 = b;
-        let b_new_conf = b2.confirm_payload(B_FPS.0, B_FPS.1).unwrap();
+        let b_new_conf = b.confirm_payload(B_FPS.0, B_FPS.1).unwrap();
         assert!(matches!(a.on_signal(&b_new_conf, Some(A_FPS)), Inbound::Consumed));
         assert!(a.secret().is_some());
+
+        // `b` decapsulates: it ran on the old link before it had its key, and
+        // `a`'s confirmation for that link (with the ciphertext) arrives on the new one.
+        let (mut a, mut b) = honest();
+        let a_msg = a.take_msg_payload().unwrap();
+        let b_msg = b.take_msg_payload().unwrap();
+        b.on_signal(&a_msg, None);
+        a.on_signal(&b_msg, None);
+        assert!(b.take_confirm_payload(B_OLD.0, B_OLD.1).is_none(), "no key before the ciphertext");
+        let a_old_conf = a.take_confirm_payload(A_OLD.0, A_OLD.1).unwrap();
+        assert!(matches!(b.on_signal(&a_old_conf, Some(B_FPS)), Inbound::Consumed));
+        assert!(b.k().is_some(), "the stale copy's ciphertext still gives the key");
+        assert!(b.secret().is_none() && b.aborted().is_none(), "a stale copy is not a wrong code");
+        assert_eq!(b.stale_confirms(), 1);
+        let a_new_conf = a.confirm_payload(A_FPS.0, A_FPS.1).unwrap();
+        assert!(matches!(b.on_signal(&a_new_conf, Some(B_FPS)), Inbound::Consumed));
+        assert!(b.secret().is_some());
+        assert_eq!(a.k(), b.k());
+
         // Control: a MAC made for a link this side never ran on still refuses.
         let (mut c, mut d) = honest();
         let c_msg = c.take_msg_payload().unwrap();
         let d_msg = d.take_msg_payload().unwrap();
         d.on_signal(&c_msg, None);
         c.on_signal(&d_msg, None);
-        let d_other = d.take_confirm_payload("SHA-256 B9", "SHA-256 A9").unwrap();
+        let c_conf = c.take_confirm_payload(A_FPS.0, A_FPS.1).unwrap();
+        assert!(matches!(d.on_signal(&c_conf, Some(B_FPS)), Inbound::Consumed));
+        let d_other = d.confirm_payload("SHA-256 B9", "SHA-256 A9").unwrap();
         assert!(matches!(c.on_signal(&d_other, Some(A_FPS)), Inbound::Abort(_)));
         assert!(c.secret().is_none() && c.aborted().is_some());
     }
 
+    /// `a` encapsulates, `b` decapsulates (see `enc_dec`).
     fn honest() -> (Ceremony, Ceremony) {
         let scope = filament_id::IntroScope::Device.to_byte();
-        (
-            Ceremony::new("brave-otter", "314", pair_v2_caps(), scope),
-            Ceremony::new("brave-otter", "314", pair_v2_caps(), scope),
-        )
+        enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope)
     }
 
     /// The observed hang: each ceremony message went out exactly once, so one
@@ -1529,7 +1709,9 @@ mod tests {
         let secret = b.secret().cloned();
         let a_msg = wire_a.iter().find(|v| v["type"] == "pake-msg").unwrap().clone();
         let a_conf = wire_a.iter().find(|v| v["type"] == "pake-confirm" && v.get("answer").is_none()).unwrap().clone();
-        let b_conf = wire_b.iter().find(|v| v["type"] == "pake-confirm" && v.get("answer").is_none()).unwrap().clone();
+        // `b` decapsulates: with every frame doubled, its first confirmation
+        // can be the answer to `a`'s second copy.
+        let b_conf = wire_b.iter().find(|v| v["type"] == "pake-confirm").unwrap().clone();
         // A re-sent element after K changes nothing.
         assert!(matches!(b.on_signal(&a_msg, Some(B_FPS)), Inbound::Consumed));
         assert_eq!(b.k().cloned(), k);
@@ -1569,11 +1751,18 @@ mod tests {
 
         // Wrong code: the confirmation fails once, the ceremony is refused, and
         // nothing more goes out however long the loop keeps ticking.
-        let mut b = Ceremony::new("brave-ottar", "314", pair_v2_caps(), scope);
+        // `b` encapsulates (its element sorts higher), so `a` has no key and
+        // cannot confirm until `b`'s confirmation brings the ciphertext.
+        let mut b = loop {
+            let b = Ceremony::new("brave-ottar", "314", pair_v2_caps(), scope);
+            if b.element() > a.element() {
+                break b;
+            }
+        };
         let b_msg = b.take_msg_payload_at(t0).unwrap();
         assert!(matches!(a.on_signal(&b_msg, None), Inbound::Consumed));
         assert!(matches!(b.on_signal(&first, None), Inbound::Consumed));
-        assert!(a.take_confirm_payload_at(A_FPS.0, A_FPS.1, ms(6000)).is_some());
+        assert!(a.take_confirm_payload_at(A_FPS.0, A_FPS.1, ms(6000)).is_none());
         let b_conf = b.take_confirm_payload_at(B_FPS.0, B_FPS.1, ms(6000)).unwrap();
         assert!(matches!(a.on_signal(&b_conf, Some(A_FPS)), Inbound::Abort(_)));
         assert!(matches!(a.on_signal(&b_conf, Some(A_FPS)), Inbound::Abort(_)), "a copy cannot rescue it");
@@ -1626,8 +1815,7 @@ mod tests {
     #[test]
     fn the_expose_advertisement_rides_both_payloads_and_0_9_1_sends_none() {
         let scope = filament_id::IntroScope::Device.to_byte();
-        let mut a = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
-        let mut b = Ceremony::new("brave-otter", "314", pair_v2_caps(), scope);
+        let (mut a, mut b) = enc_dec("brave-otter", "brave-otter", "314", pair_v2_caps(), scope);
         a.set_exposes(true);
         let am = a.take_msg_payload().unwrap();
         let bm = b.take_msg_payload().unwrap();
@@ -1651,6 +1839,38 @@ mod tests {
         new_cli.on_signal(&old, None);
         assert!(!new_cli.peer_acks_expose() && !new_cli.peer_will_expose(),
             "`exposes` without `expose_ack` is not the new protocol");
+    }
+
+    /// No compatibility: a payload from a build without the ML-KEM exchange
+    /// (an older version, no encapsulation key) refuses the ceremony with a
+    /// sentence that says what to do.
+    #[test]
+    fn a_peer_without_the_kem_exchange_is_refused() {
+        let (mut a, mut b) = honest();
+        let mut old = b.take_msg_payload().unwrap();
+        old["v"] = json!(2);
+        old.as_object_mut().unwrap().remove("ek");
+        match a.on_signal(&old, None) {
+            Inbound::Abort(why) => assert!(why.contains("update both devices"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(!a.has_k() && a.secret().is_none());
+    }
+
+    /// The ciphertext rides the confirmation and is bound into the session
+    /// key: a relay that flips one byte of it makes confirmation fail.
+    #[test]
+    fn a_tampered_ciphertext_fails_confirmation() {
+        let (mut a, mut b) = honest();
+        let (am, bm) = (a.take_msg_payload().unwrap(), b.take_msg_payload().unwrap());
+        b.on_signal(&am, None);
+        a.on_signal(&bm, None);
+        let mut conf = a.take_confirm_payload(A_FPS.0, A_FPS.1).unwrap();
+        let mut ct = b64_decode(conf["ct"].as_str().unwrap()).unwrap();
+        ct[7] ^= 0x01;
+        conf["ct"] = json!(b64_encode(&ct));
+        assert!(matches!(b.on_signal(&conf, Some(B_FPS)), Inbound::Abort(_)));
+        assert!(b.secret().is_none());
     }
 
     /// The confirmed transport is exactly the fingerprint pair the verified

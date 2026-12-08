@@ -24,6 +24,11 @@
 
 import { bindingFrom, sameBinding, temporaryCaps, confirmCanon, PURPOSE } from './temporaryAccess.js'
 
+// No compatibility: a PAKE frame of any other version is a build without the
+// ML-KEM exchange, and pairing with it is refused.
+export const PAKE_VERSION = 3
+export const OLD_PEER = 'the other device runs a tunlion version without the current pairing key exchange; update both devices, then pair again'
+
 export const RESEND_FIRST_MS = 250
 export const RESEND_CAP_MS = 2000
 
@@ -38,11 +43,18 @@ export function resendDelay(step) {
 ///   once K AND both fingerprints known → send confirm MAC → verify peer's →
 ///   on success: derive the pinned secret (HKDF(K)).
 ///
-/// `session` is the SPAKE2 session (message/finish/ourConfirm/
-/// verifyPeerConfirm/secret). `sendSignal(data)` relays an opaque payload to
+/// `session` is the pairing session, SPAKE2 plus ML-KEM-768 (message/kemKey/
+/// finish/ciphertext/absorbCiphertext/hasKey/ourConfirm/verifyPeerConfirm/
+/// secret). The side whose element sorts lower decapsulates; the other sends
+/// its ciphertext on its confirmation, so the lower side confirms second. `sendSignal(data)` relays an opaque payload to
 /// the peer via the server. `getFingerprints()` returns {mine, theirs} once SDP
 /// is exchanged (or null). `getStaleFingerprints()` returns the {mine, theirs}
 /// of earlier, closed links to the same peer (newest first).
+/// What a person sees when the other side reports that the code did not match
+/// (the CLI's PEER_REFUSED). Unauthenticated: it only ends a ceremony that has
+/// not settled.
+export const PEER_REFUSED = 'the other device could not confirm the code: wrong code, or the connection is being tampered with'
+
 export class PakeCeremony {
   constructor({ nameplate, caps, capsCanon, session, sendSignal, getFingerprints, getStaleFingerprints = () => [], now = () => Date.now(), claimer = false }) {
     this.nameplate = nameplate
@@ -60,10 +72,12 @@ export class PakeCeremony {
     this.now = now
     this.staleConfirms = 0 // peer confirmations made for an earlier link, ignored
     this.msg = session.message()
+    this.ek = session.kemKey()
     this.sentMsg = false
     this.sentConfirm = false
     this.haveK = false
     this.secret = null // set ONLY after confirmation passes
+    this._refused = false // our check of the peer's confirmation failed
     this.aborted = null // abort reason if the pairing was refused
     this._pendingConfirmMac = null // a confirm that arrived before fingerprints
     this._resendAt = null
@@ -118,20 +132,48 @@ export class PakeCeremony {
   /// Handle an inbound opaque signal. Returns true if it was a PAKE message
   /// (and thus consumed); false if it should fall through to WebRTC.
   onSignal(data) {
+    const pake = data?.type === 'pake-msg' || data?.type === 'pake-confirm' || data?.type === 'pake-refused'
+    if (pake && data.v !== PAKE_VERSION) {
+      // A settled ceremony keeps its outcome: a stray old frame changes nothing.
+      if (!this.secret) this.aborted = OLD_PEER
+      return true
+    }
+    // The peer's confirmation check failed: end a ceremony that has not settled.
+    if (data?.type === 'pake-refused') {
+      // Only before we settle, and only from a peer that took part (we hold K).
+      if (!this.secret && this.haveK) this.aborted = PEER_REFUSED
+      return true
+    }
+    // Our check of the peer's confirmation failed, and the peer re-sends it
+    // until it hears why: answer each copy with the refusal again (it carries
+    // nothing), so a lost refusal does not leave the peer waiting. Nothing
+    // else is consumed once aborted.
+    if (this._refused && data?.type === 'pake-confirm') {
+      this.sendSignal(this._refusal())
+      return true
+    }
     if ((data?.type === 'pake-msg' || data?.type === 'pake-confirm') && !this._purposeMatches(data)) return true
     if (data?.type === 'pake-msg') {
-      if (!this.haveK) this._absorb(data.msg)
+      if (!this.haveK) this._absorb(data.msg, data.ek)
       return true
     }
     if (data?.type === 'pake-confirm') {
       // Our copy of the peer's element was lost: its confirmation carries
       // the same element, so derive K from that first.
       if (!this.haveK && data.msg) {
-        this._absorb(data.msg)
+        this._absorb(data.msg, data.ek)
         if (this.aborted) return true
       }
+      // The encapsulating side's confirmation carries the ciphertext (only
+      // the first one counts).
+      if (this.haveK && data.ct && !this.session.hasKey()) {
+        if (!this.session.absorbCiphertext(b64d(data.ct))) {
+          this.aborted = 'malformed key-exchange ciphertext'
+          return true
+        }
+      }
       const mac = b64d(data.mac)
-      if (!this.haveK) {
+      if (!this.session.hasKey()) {
         // Out-of-order: stash until K is derived.
         this._pendingConfirmMac = mac
         return true
@@ -188,18 +230,22 @@ export class PakeCeremony {
     return { ...payload, purpose: PURPOSE, access_binding: this.temporary.binding, access_role: 'recipient' }
   }
 
-  _absorb(msgB64) {
-    if (!this.session.finish(b64d(msgB64))) {
+  _absorb(msgB64, ekB64) {
+    const r = this.session.finish(b64d(msgB64), ekB64 ? b64d(ekB64) : new Uint8Array())
+    if (r === 'malformed') {
       this.aborted = 'malformed key-exchange message'
       return
     }
+    // 'wait': we encapsulate and this copy had no key; the element's own
+    // payload brings it.
+    if (r !== 'ok') return
     this.haveK = true
     this.tryConfirm()
   }
 
   _verify(mac) {
     const fps = this.getFingerprints()
-    if (!fps) {
+    if (!fps || !this.session.hasKey()) {
       // Can't verify without fingerprints; stash and retry on tryConfirm.
       this._pendingConfirmMac = mac
       return
@@ -213,6 +259,9 @@ export class PakeCeremony {
       this.staleConfirms += 1
     } else {
       this.aborted = 'key confirmation failed: wrong code or tampering (a server cannot forge this)'
+      // Tell the other side, so it ends with this instead of waiting out its deadline.
+      this._refused = true
+      this.sendSignal(this._refusal())
     }
   }
 
@@ -244,8 +293,12 @@ export class PakeCeremony {
     this._resendAt = this.now() + RESEND_FIRST_MS
   }
 
+  _refusal() {
+    return { type: 'pake-refused', v: PAKE_VERSION, np: this.nameplate }
+  }
+
   _msgPayload() {
-    return this._decorate({ type: 'pake-msg', v: 2, msg: b64(this.msg), np: this.nameplate })
+    return this._decorate({ type: 'pake-msg', v: PAKE_VERSION, msg: b64(this.msg), ek: b64(this.ek), np: this.nameplate })
   }
 
   // Deterministic in K, the fingerprints and the caps, so every copy is the
@@ -256,7 +309,10 @@ export class PakeCeremony {
     if (!fps) return null
     const mac = this.session.ourConfirm(fps.mine, fps.theirs, this._canon(fps))
     if (!mac) return null
-    return this._decorate({ type: 'pake-confirm', v: 2, mac: b64(mac), msg: b64(this.msg), caps: this.caps, np: this.nameplate })
+    const payload = { type: 'pake-confirm', v: PAKE_VERSION, mac: b64(mac), msg: b64(this.msg), caps: this.caps, np: this.nameplate }
+    const ct = this.session.ciphertext()
+    if (ct) payload.ct = b64(ct)
+    return this._decorate(payload)
   }
 }
 
@@ -264,7 +320,7 @@ function safeBinding(data) {
   try { return bindingFrom(data) } catch { return null }
 }
 
-// Minimal base64 helpers for the opaque 33-byte element / 32-byte MAC payloads.
+// Minimal base64 helpers for the opaque element, key, ciphertext and MAC payloads.
 function b64(bytes) {
   let s = ''
   for (const b of bytes) s += String.fromCharCode(b)

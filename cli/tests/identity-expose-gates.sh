@@ -14,7 +14,9 @@
 #   E2  the claimer's first 3 frames are lost: the certificate still lands
 #   E3  every frame from the claimer is lost: BOTH sides fail, nothing stored,
 #       and each says why (never "connected" without the certificate)
-#   M1  new creator, 0.9.1 claimer: pairs exactly as before, both certificates
+#   M1  new creator, 0.9.1 claimer: refused (no compatibility: 0.9.1 has no
+#       ML-KEM exchange in its pairing). The new side says to update, and
+#       neither side keeps a record of the other. E1 is the control.
 #   M2  0.9.1 creator, new claimer: the same
 #   (M1/M2 need TUNLION_OLD_BIN, the cli-v0.9.1 release binary, sha256-checked
 #   by the caller; skipped, and said so, without it.)
@@ -133,10 +135,10 @@ else
   mkid "$WORK/a4" ana "$BIN"; mkid "$WORK/b4" ben "$OLD"
   pairing m1 "$WORK/a4" "$BIN" "$WORK/b4" "$OLD" - 60
   ca=$(cert_of "$WORK/a4" peer-m1); cb=$(env TUNLION_CONFIG_DIR="$WORK/b4" "$OLD" devices --json 2>/dev/null | python3 -c 'import json,sys; print(next((str(d.get("certExpires")) for d in json.load(sys.stdin)["data"]["devices"] if d["name"]=="peer-m1"), "absent"))')
-  noack=$(grep -c "peer does not acknowledge" "$WORK/m1-a.log")
-  echo "## creator holds $ca, 0.9.1 claimer holds $cb, sent the old way: $noack"
-  if [ "$RC_A" = 0 ] && [ "$RC_B" = 0 ] && [ "$ca" != absent ] && [ "$ca" != None ] && [ "$cb" != absent ] && [ "$cb" != None ] && [ "$noack" = 1 ]; then
-    ok "M1: a 0.9.1 claimer pairs as before, both certificates held"
+  refused=$(grep -c "update both devices" "$WORK/m1-a.log")
+  echo "## new creator rc=$RC_A holds $ca, 0.9.1 claimer rc=$RC_B holds $cb, update sentence: $refused"
+  if [ "$RC_A" != 0 ] && [ "$refused" -ge 1 ] && [ "$ca" = absent ] && [ "$cb" = absent ]; then
+    ok "M1: a 0.9.1 claimer is refused, the new side says to update, nothing kept"
   else
     bad "M1 mixed new/0.9.1"; show m1
   fi
@@ -146,10 +148,10 @@ else
   pairing m2 "$WORK/a5" "$OLD" "$WORK/b5" "$BIN" - 60
   ca=$(env TUNLION_CONFIG_DIR="$WORK/a5" "$OLD" devices --json 2>/dev/null | python3 -c 'import json,sys; print(next((str(d.get("certExpires")) for d in json.load(sys.stdin)["data"]["devices"] if d["name"]=="peer-m2"), "absent"))')
   cb=$(cert_of "$WORK/b5" peer-m2)
-  noack=$(grep -c "peer does not acknowledge" "$WORK/m2-b.log")
-  echo "## 0.9.1 creator holds $ca, claimer holds $cb, sent the old way: $noack"
-  if [ "$RC_A" = 0 ] && [ "$RC_B" = 0 ] && [ "$ca" != absent ] && [ "$ca" != None ] && [ "$cb" != absent ] && [ "$cb" != None ] && [ "$noack" = 1 ]; then
-    ok "M2: a 0.9.1 creator pairs as before, both certificates held"
+  refused=$(grep -c "update both devices" "$WORK/m2-b.log")
+  echo "## 0.9.1 creator rc=$RC_A holds $ca, new claimer rc=$RC_B holds $cb, update sentence: $refused"
+  if [ "$RC_B" != 0 ] && [ "$refused" -ge 1 ] && [ "$ca" = absent ] && [ "$cb" = absent ]; then
+    ok "M2: a 0.9.1 creator is refused, the new side says to update, nothing kept"
   else
     bad "M2 mixed 0.9.1/new"; show m2
   fi

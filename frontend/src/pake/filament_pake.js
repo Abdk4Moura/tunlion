@@ -1,10 +1,16 @@
 /* @ts-self-types="./filament_pake.d.ts" */
 
 /**
- * A live SPAKE2 session for the browser. Owns the secret scalar; consumed
- * by `finish`.
+ * A live pairing session for the browser (SPAKE2 plus ML-KEM-768). Owns
+ * the secret scalar and the decapsulation key.
  */
 export class PakeSession {
+    static __wrap(ptr) {
+        const obj = Object.create(PakeSession.prototype);
+        obj.__wbg_ptr = ptr;
+        PakeSessionFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
         this.__wbg_ptr = 0;
@@ -16,16 +22,123 @@ export class PakeSession {
         wasm.__wbg_pakesession_free(ptr, 0);
     }
     /**
-     * Consume the peer's element; derive K (held internally). Returns true
-     * on success. After this, `confirm_mac`/`secret` are available.
-     * @param {Uint8Array} peer_msg
+     * Decapsulating side: take the peer's ciphertext. false if malformed.
+     * @param {Uint8Array} ct
      * @returns {boolean}
      */
-    finish(peer_msg) {
-        const ptr0 = passArray8ToWasm0(peer_msg, wasm.__wbindgen_malloc);
+    absorbCiphertext(ct) {
+        const ptr0 = passArray8ToWasm0(ct, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        const ret = wasm.pakesession_finish(this.__wbg_ptr, ptr0, len0);
+        const ret = wasm.pakesession_absorbCiphertext(this.__wbg_ptr, ptr0, len0);
         return ret !== 0;
+    }
+    /**
+     * The ciphertext to send with our confirmation (encapsulating side).
+     * @returns {Uint8Array | undefined}
+     */
+    ciphertext() {
+        const ret = wasm.pakesession_ciphertext(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * Consume the peer's element and encapsulation key (empty when the
+     * payload had none). Returns "ok", "wait" (this side encapsulates and
+     * has no key yet; nothing consumed) or "malformed".
+     * @param {Uint8Array} peer_msg
+     * @param {Uint8Array} peer_ek
+     * @returns {string}
+     */
+    finish(peer_msg, peer_ek) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passArray8ToWasm0(peer_msg, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passArray8ToWasm0(peer_ek, wasm.__wbindgen_malloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ret = wasm.pakesession_finish(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+            deferred3_0 = ret[0];
+            deferred3_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+    }
+    /**
+     * Vector seam: [`PakeSession::finish_js`] with fixed encapsulation coins.
+     * @param {Uint8Array} peer_msg
+     * @param {Uint8Array} peer_ek
+     * @param {Uint8Array} coins
+     * @returns {string}
+     */
+    finishWithCoins(peer_msg, peer_ek, coins) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+            const ptr0 = passArray8ToWasm0(peer_msg, wasm.__wbindgen_malloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passArray8ToWasm0(peer_ek, wasm.__wbindgen_malloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passArray8ToWasm0(coins, wasm.__wbindgen_malloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.pakesession_finishWithCoins(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
+            deferred4_0 = ret[0];
+            deferred4_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+    }
+    /**
+     * Vector seam: a session whose randomness comes from a 32-byte seed.
+     * @param {Uint8Array} password
+     * @param {Uint8Array} nameplate
+     * @param {Uint8Array} seed
+     * @returns {PakeSession}
+     */
+    static fromSeed(password, nameplate, seed) {
+        const ptr0 = passArray8ToWasm0(password, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passArray8ToWasm0(nameplate, wasm.__wbindgen_malloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ptr2 = passArray8ToWasm0(seed, wasm.__wbindgen_malloc);
+        const len2 = WASM_VECTOR_LEN;
+        const ret = wasm.pakesession_fromSeed(ptr0, len0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return PakeSession.__wrap(ret[0]);
+    }
+    /**
+     * Whether the peer's element was consumed.
+     * @returns {boolean}
+     */
+    hasK() {
+        const ret = wasm.pakesession_hasK(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Whether the session key exists (both halves in).
+     * @returns {boolean}
+     */
+    hasKey() {
+        const ret = wasm.pakesession_hasKey(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * Our ML-KEM-768 encapsulation key, sent with the element.
+     * @returns {Uint8Array}
+     */
+    kemKey() {
+        const ret = wasm.pakesession_kemKey(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
     }
     /**
      * The 33-byte outbound SPAKE2 element to relay to the peer.
@@ -38,7 +151,7 @@ export class PakeSession {
         return v1;
     }
     /**
-     * Begin symmetric SPAKE2 with OsRng (crypto.getRandomValues).
+     * Begin with the OS CSPRNG (crypto.getRandomValues).
      * @param {Uint8Array} password
      * @param {Uint8Array} nameplate
      */
@@ -53,8 +166,8 @@ export class PakeSession {
         return this;
     }
     /**
-     * §4 confirmation MAC THIS side sends. Handles fingerprint sorting +
-     * symmetric role derivation so the browser can't get it wrong.
+     * The confirmation MAC THIS side sends; None until the session key
+     * exists. Handles fingerprint sorting + symmetric role derivation.
      * @param {string} my_fp
      * @param {string} their_fp
      * @param {string} caps
@@ -76,7 +189,7 @@ export class PakeSession {
         return v4;
     }
     /**
-     * §5.1 derived 64-hex pinned secret. None until `finish` succeeds.
+     * The 64-hex pinned secret, from the session key.
      * @returns {string | undefined}
      */
     secret() {
@@ -89,7 +202,7 @@ export class PakeSession {
         return v1;
     }
     /**
-     * Verify the peer's confirmation MAC under our K. true == confirmed.
+     * Verify the peer's confirmation MAC under the session key.
      * @param {string} my_fp
      * @param {string} their_fp
      * @param {string} caps
@@ -427,6 +540,12 @@ function passStringToWasm0(arg, malloc, realloc) {
 
     WASM_VECTOR_LEN = offset;
     return ptr;
+}
+
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_externrefs.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
 }
 
 let cachedTextDecoder = new TextDecoder('utf-8', { ignoreBOM: true, fatal: true });

@@ -1250,10 +1250,13 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "libcrux-ml-kem",
  "rand_core 0.6.4",
+ "serde_json",
  "sha2 0.10.9",
  "spake2",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]
@@ -4305,6 +4308,7 @@ dependencies = [
  "webrtc",
  "windows-sys 0.59.0",
  "wintun",
+ "zeroize",
 ]
 
 [[package]]

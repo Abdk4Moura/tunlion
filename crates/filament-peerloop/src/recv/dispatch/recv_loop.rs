@@ -88,6 +88,9 @@ pub(super) struct CodeClaim {
     pub(super) recv_pake_budget: Duration,
     pub(super) recv_pake_overall_deadline: Option<Instant>,
     pub(super) recv_pake_heard: bool,
+    /// A candidate refused for running a pairing without the current key
+    /// exchange: if nobody else authenticates, that is the reason to give.
+    pub(super) recv_old_peer: bool,
 }
 
 /// Fleet admission per link: the channel bindings and their epochs, the

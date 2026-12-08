@@ -1842,9 +1842,7 @@ mod tests {
             let mut hostcer=Ceremony::new_temporary("folder fixture words","1234",binding.clone(),TemporaryRole::Host);
             let mut recipientcer=Ceremony::new_temporary("folder fixture words","1234",binding.clone(),TemporaryRole::Recipient);
             let hm=hostcer.msg_payload();let rm=recipientcer.msg_payload();hostcer.on_signal(&rm,None);recipientcer.on_signal(&hm,None);
-            let hc=hostcer.take_confirm_payload("host-fp","recipient-fp").unwrap();let rc=recipientcer.take_confirm_payload("recipient-fp","host-fp").unwrap();
-            assert!(matches!(hostcer.on_signal(&rc,Some(("host-fp","recipient-fp"))),Inbound::Consumed));
-            assert!(matches!(recipientcer.on_signal(&hc,Some(("recipient-fp","host-fp"))),Inbound::Consumed));
+            crate::send::ceremony::confirm_pair(&mut hostcer,("host-fp","recipient-fp"),&mut recipientcer,("recipient-fp","host-fp"));
             let msg=recipientcer.temporary_possession_message(recipientpub,hostpub).unwrap();
             let proven=hostcer.authenticate_temporary_peer(hostpub,recipientpub,recipient.sign(&msg).as_ref().try_into().unwrap()).unwrap();
             let s=e.offer_bound(proven,&binding,"folder-host",scope,Lifetime::UntilEnded,50,10).unwrap();
@@ -2079,10 +2077,7 @@ mod tests {
         let mut b = Ceremony::new_temporary("real test words", "1234", binding.clone(), TemporaryRole::Recipient);
         let am = a.msg_payload(); let bm = b.msg_payload();
         a.on_signal(&bm,None); b.on_signal(&am,None);
-        let ac = a.take_confirm_payload("host-fp","recipient-fp").unwrap();
-        let bc = b.take_confirm_payload("recipient-fp","host-fp").unwrap();
-        assert!(matches!(a.on_signal(&bc,Some(("host-fp","recipient-fp"))),Inbound::Consumed));
-        assert!(matches!(b.on_signal(&ac,Some(("recipient-fp","host-fp"))),Inbound::Consumed));
+        crate::send::ceremony::confirm_pair(&mut a,("host-fp","recipient-fp"),&mut b,("recipient-fp","host-fp"));
         let possession = b.temporary_possession_message(peer(&k).public_key(), host_pub).unwrap();
         let proven = a.authenticate_temporary_peer(host_pub, peer(&k).public_key(), k.sign(&possession).as_ref().try_into().unwrap()).unwrap();
         let s = e.offer_bound(proven, &binding, "echo", scope, Lifetime::UntilEnded, 50, 10).unwrap();
