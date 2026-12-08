@@ -521,7 +521,7 @@ fn every_filter_packet_case_matches_the_model() {
         passes += usize::from(got);
     }
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
-    assert_eq!(cases.len(), 8720, "filter case count changed; regenerate and update");
+    assert_eq!(cases.len(), 13040, "filter case count changed; regenerate and update");
     assert!(passes > 0 && passes < cases.len(), "both verdicts must occur");
     println!("replayed {} filter cases ({passes} pass), {parsed} of them also from raw bytes", cases.len());
 }
