@@ -128,6 +128,292 @@ pub(crate) fn signer(public: &[u8; 33]) -> PublicKey {
     PublicKey { alg: Alg::P256, key: public.to_vec() }
 }
 
+// ------------------------------------------------------------------------
+// The imperative shell: the live line, enrolment, and the signing arm.
+
+use std::path::Path;
+use std::time::Duration;
+
+use filament_peerloop::access_store::{PersistentAccessStore, hash_id, now_utc_secs};
+use serde_json::{Value, json};
+use tunlion_objects::{Credential, Object, Signed};
+use tunlion_owner_proof::OwnerVerifier;
+
+use crate::cli_def::OwnerAuthArgs;
+use crate::exit_codes::{ExitKind, err};
+use crate::platform::fido::{self, Event, Outcome};
+use crate::ui;
+
+/// A touch, or the wait for a key to be plugged in, ends after this long.
+const TOUCH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the live line is for: adding a key, or approving an owner action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Add,
+    Approve,
+}
+
+/// The live line for an event (ergonomics C14: one line, the only place a
+/// key is named). Pure.
+pub(crate) fn live_line(purpose: Purpose, e: &Event) -> Option<&'static str> {
+    Some(match (purpose, e) {
+        (Purpose::Add, Event::WaitingForKey) => "Insert your security key. Esc to go back.",
+        (Purpose::Add, Event::Touch) => "Touch your security key. Esc to go back.",
+        (Purpose::Approve, Event::WaitingForKey) => "Insert and touch your security key to approve. Esc to use another way.",
+        (Purpose::Approve, Event::Touch) => "Touch your security key to approve. Esc to use another way.",
+        _ => return None,
+    })
+}
+
+/// The sentence for a helper's refusal (outcome first, W6). Pure.
+pub(crate) fn refusal_text(purpose: Purpose, reason: &str) -> String {
+    let nothing = match purpose {
+        Purpose::Add => "Nothing was added.",
+        Purpose::Approve => "Nothing was signed.",
+    };
+    let what = match reason {
+        "timeout" => "No touch within 1 minute.",
+        "cancelled" | "declined" => "Cancelled on your security key.",
+        "no_credentials" => "That security key is not one of your owner keys.",
+        "no_room" => "Your security key has no room for another key.",
+        "unsupported" => "This security key is too old to hold an owner key.",
+        "pin_wrong" => "That PIN was not accepted.",
+        "pin_blocked" => "Your security key's PIN is blocked. Its maker's app can reset it, which also erases what it holds.",
+        "pin_not_set" | "pin_change_required" => {
+            return format!(
+                "This security key needs a PIN before it can hold an owner key. Set one with its maker's app, then add it again. {nothing}"
+            );
+        }
+        _ => "The security key did not answer.",
+    };
+    format!("{what} {nothing}")
+}
+
+/// The terminal side of a ceremony: the live line, the PIN prompt, Esc.
+struct Terminal {
+    purpose: Purpose,
+    raw: Option<crate::codeentry::RawGuard>,
+    pins_asked: u32,
+}
+
+impl Terminal {
+    fn new(purpose: Purpose) -> Terminal {
+        Terminal { purpose, raw: crate::codeentry::RawGuard::enable_inline().ok(), pins_asked: 0 }
+    }
+}
+
+impl fido::Screen for Terminal {
+    fn event(&mut self, e: &Event) -> Option<String> {
+        if let Event::PinNeeded { retries } = e {
+            ui::block_end();
+            self.raw = None;
+            if self.pins_asked > 0 {
+                let left = retries.map(|n| format!(" {n} tries left before the key locks.")).unwrap_or_default();
+                ui::say(&format!("  That PIN was not accepted.{left}"));
+            }
+            self.pins_asked += 1;
+            let pin = crate::prompt_secret("  PIN for your security key: ").ok().filter(|p| !p.is_empty());
+            self.raw = crate::codeentry::RawGuard::enable_inline().ok();
+            return pin;
+        }
+        if let Some(line) = live_line(self.purpose, e) {
+            ui::block_show(&[format!("  {line}")]);
+        }
+        None
+    }
+
+    fn key_cancel(&mut self) -> Option<bool> {
+        use crossterm::event::{self, Event as Key, KeyCode, KeyEventKind, KeyModifiers};
+        self.raw.as_ref()?;
+        while event::poll(Duration::ZERO).ok()? {
+            if let Ok(Key::Key(k)) = event::read() {
+                if k.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match k.code {
+                    KeyCode::Esc => return Some(false),
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Some(true),
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn done(&mut self) {
+        ui::block_end();
+        self.raw = None;
+    }
+}
+
+fn b64d(v: &Value, k: &str) -> Result<Vec<u8>> {
+    let s = v.get(k).and_then(Value::as_str).ok_or_else(|| anyhow!("the security key helper returned no {k}"))?;
+    URL_SAFE_NO_PAD.decode(s).map_err(|_| anyhow!("the security key helper returned a malformed {k}"))
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    use ring::rand::SecureRandom as _;
+    let mut out = [0u8; N];
+    ring::rand::SystemRandom::new().fill(&mut out).map_err(|_| anyhow!("no randomness"))?;
+    Ok(out)
+}
+
+/// Whether this device can talk to a security key at all.
+pub(crate) fn available() -> bool {
+    fido::available()
+}
+
+/// `owner add-passkey`, security key: create a discoverable credential on
+/// the key (its PIN required, credProtect 3 so the key refuses to sign
+/// without it), then the recovery phrase approves `CredAdd { held_on: None }`.
+pub(crate) async fn add_cmd(
+    config_dir: &Path,
+    ps: &mut PersistentAccessStore,
+    label: Option<&str>,
+    auth: &OwnerAuthArgs,
+    verifier: &OwnerVerifier,
+    json_output: bool,
+) -> Result<()> {
+    crate::owner_proof::foreign_add_needs_phrase(auth, "security key")?;
+    if auth.phrase_file.is_none() && !crate::policy::interactive_allowed() {
+        crate::bail_usage!("adding a security key needs a person at a terminal: run it in a terminal (tunlion owner add-passkey)");
+    }
+    if !available() {
+        crate::bail_usage!("this device cannot reach a security key: the {} helper is not installed beside tunlion", fido::HELPER_NAME);
+    }
+    let rp_id = verifier.rp.rp_id().to_string();
+    let req = fido::Request {
+        op: "create",
+        rp_id: rp_id.clone(),
+        origin: format!("https://{rp_id}"),
+        challenge: URL_SAFE_NO_PAD.encode(random::<32>()?),
+        transport: "usb",
+        uv: "required",
+        timeout_ms: TOUCH_TIMEOUT.as_millis() as u64,
+        user_id: URL_SAFE_NO_PAD.encode(random::<16>()?),
+    };
+    let created = match fido::run(&req, &mut Terminal::new(Purpose::Add))? {
+        Outcome::Done(v) => v,
+        Outcome::Refused(reason) => return Err(err(ExitKind::Denied, refusal_text(Purpose::Add, &reason))),
+        Outcome::Cancelled { .. } => return Err(err(ExitKind::Denied, "Cancelled. Nothing was added.")),
+    };
+    let auth_data = b64d(&created, "auth_data")?;
+    check_created(&rp_id, &auth_data)?;
+    let xy = |k| -> Result<[u8; 32]> { b64d(&created, k)?.try_into().map_err(|_| anyhow!("the new key has a malformed {k}")) };
+    let public = compressed_from_xy(&xy("x")?, &xy("y")?)?;
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    let creds = crate::owner_proof::collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
+    let label = label.map(str::to_string).unwrap_or_else(|| new_label(Transport::SecurityKey, &creds));
+    let obj = Object::CredAdd {
+        cred: Credential { kind: CredKind::Passkey, key: signer(&public), label: label.clone(), held_on: None },
+    };
+    if !json_output {
+        ui::say("  Your security key is ready. The recovery phrase approves adding it.");
+    }
+    let signed = crate::owner_proof::sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)
+        .and_then(|(signed, _)| crate::owner_proof::require_phrase_signed(ps.store(), &signed).map(|()| signed))
+        .map_err(|e| {
+            err(
+                ExitKind::Denied,
+                format!("Not added: the recovery phrase did not approve it ({e:#}). The key made on your security key stays unused."),
+            )
+        })?;
+    ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    let _ = crate::ctl::try_access_sync().await;
+    if json_output {
+        ui::json_out(&json!({
+            "ok": true,
+            "action": "add-passkey",
+            "object_hash": hash_id(&signed.hash()),
+            "label": label,
+            "public_key": hex::encode(public),
+            "held_on": Value::Null,
+        }));
+    } else {
+        ui::say(&format!(
+            "{}  Added security key '{label}'. Owner actions on any of your devices can now be approved with it.",
+            ui::paint(ui::Tone::Ok, "ok")
+        ));
+    }
+    Ok(())
+}
+
+/// The signing arm: ask the live roaming keys for `object`, starting with
+/// `keys[0]`. A touch on another enrolled key is recognised and that key is
+/// asked once more with its own challenge. `None`: nothing signed (a cancel,
+/// a timeout, a key that is not an owner key), and the caller offers the next
+/// way. Ctrl-C ends the command.
+pub(crate) fn sign_offered(
+    keys: &[&CredentialSummary],
+    object: &Object,
+    verifier: &OwnerVerifier,
+    stored_counter: &dyn Fn(&str) -> u32,
+) -> Result<Option<(Signed, Option<(String, u32)>)>> {
+    let Some(first) = keys.first() else { return Ok(None) };
+    if !available() {
+        return Ok(None);
+    }
+    let rp_id = verifier.rp.rp_id().to_string();
+    let mut target: &CredentialSummary = first;
+    for attempt in 0..2 {
+        let public: [u8; 33] = target.key.key.as_slice().try_into().map_err(|_| anyhow!("a roaming key is not 33 bytes"))?;
+        let signing_bytes = crate::owner_proof::signing_bytes_for(object, &signer(&public));
+        let req = fido::Request {
+            op: "assert",
+            rp_id: rp_id.clone(),
+            origin: format!("https://{rp_id}"),
+            challenge: URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&signing_bytes)),
+            transport: "usb",
+            uv: "required",
+            timeout_ms: TOUCH_TIMEOUT.as_millis() as u64,
+            user_id: String::new(),
+        };
+        let got = match fido::run(&req, &mut Terminal::new(Purpose::Approve))? {
+            Outcome::Done(v) => v,
+            Outcome::Refused(reason) => {
+                ui::say(&format!("  {}", refusal_text(Purpose::Approve, &reason)));
+                return Ok(None);
+            }
+            Outcome::Cancelled { interrupted: true } => {
+                ui::say("  Cancelled. Nothing was signed.");
+                std::process::exit(130);
+            }
+            Outcome::Cancelled { interrupted: false } => {
+                ui::say("  Skipped the security key. Nothing was signed.");
+                return Ok(None);
+            }
+        };
+        let cdj = b64d(&got, "client_data_json")?;
+        let answers = got.get("assertions").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut other = None;
+        for a in &answers {
+            let (ad, sig) = (b64d(a, "auth_data")?, b64d(a, "signature")?);
+            let input = assertion_input(&public, &ad, &cdj, &sig);
+            let key_hex = hex::encode(public);
+            if let Ok((pk, encoded, next)) =
+                crate::owner_proof::verify_and_encode_assertion(verifier, &signing_bytes, &input, stored_counter(&key_hex))
+            {
+                return Ok(Some((Signed { object: object.clone(), signer: pk, sig: encoded }, Some((key_hex, next)))));
+            }
+            if other.is_none() {
+                other = who_signed(keys, &ad, &cdj, &sig).filter(|c| c.key != target.key);
+            }
+        }
+        match other {
+            Some(o) if attempt == 0 => {
+                ui::say(&format!("  That was your key '{}'. Touch it once more to approve with it.", o.label));
+                target = o;
+            }
+            _ => {
+                ui::say(&format!("  {}", refusal_text(Purpose::Approve, "no_credentials")));
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

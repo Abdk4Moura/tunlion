@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# End-to-end on the lease, in a real tmux terminal: a software security key on
+# UHID, the tunlion-fido helper beside a tunlion built from this bundle, and an
+# isolated throwaway store. Captures every state named in the plan.
+set -uo pipefail
+J=$PWD; out=$J/res; mkdir -p $out
+stage() { echo "== $1 $(date -u +%H:%M:%S)" | tee -a $out/stages.log; }
+BASE=$TUNLION_WORKER_ROOT/jobs/rk-base
+source $BASE/env.sh
+{ echo "job $J"; git -C $J rev-parse HEAD 2>/dev/null || echo "archive (see the job name for the commit)"; } > $out/provenance.txt
+
+stage build
+cargo build -p tunlion > $out/build.log 2>&1; echo "exit $?" >> $out/build.log
+BIN=$(python3 - <<'P'
+import json,subprocess
+d=json.loads(subprocess.check_output(["cargo","metadata","--format-version","1","--no-deps"]))
+print(d["target_directory"]+"/debug")
+P
+)
+mkdir -p $J/bin && cp $BIN/tunlion $J/bin/ && cp $BASE/target-helper/release/tunlion-fido $J/bin/
+sha256sum $J/bin/* >> $out/provenance.txt
+[ -x $J/bin/tunlion ] || { stage done; exit 0; }
+
+stage pin-tool
+if [ ! -x $BASE/lwa/target/release/examples/change_pin_hid ]; then
+  (cd $BASE && { [ -d lwa ] || git clone -q https://github.com/Abdk4Moura/libwebauthn.git lwa; } && cd lwa && git checkout -q bc6b797a69d7b16dddc522f05b60defbbe68d5df && CARGO_TARGET_DIR=$PWD/target cargo build --release -p libwebauthn --example change_pin_hid) > $out/pin-tool.log 2>&1
+fi
+PINTOOL=$BASE/lwa/target/release/examples/change_pin_hid
+
+VK=$BASE/target-vk/release/virt-key; VKD=$J/vk
+start_key() {
+  mkdir -p $VKD; sudo -n $VK $VKD >> $out/vk.log 2>&1 &
+  sleep 2
+  for h in /sys/class/hidraw/hidraw*; do grep -q "tunlion virtual security key" $h/device/uevent 2>/dev/null && sudo -n chmod 0666 /dev/$(basename $h); done
+}
+touch_key() { touch $VKD/touch; }
+
+export HOME=$J/home TUNLION_CONFIG_DIR=$J/cfg; mkdir -p $HOME
+T="tmux -L rk"
+pane() { $T capture-pane -p -t rk; }
+waitfor() { for i in $(seq 1 ${2:-60}); do pane | grep -qF -- "$1" && return 0; sleep 1; done; echo "TIMEOUT waiting for: $1" >> $out/stages.log; return 1; }
+cap() { pane > $out/cap-$1.txt; }
+run() { $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }
+
+stage setup
+$J/bin/tunlion setup --posture files --phrase-out $J/phrase.txt > $out/setup.log 2>&1 < /dev/null; echo "exit $?" >> $out/setup.log
+PHRASE=$(grep -oE '([a-z]+ ){11}[a-z]+' $J/phrase.txt | head -1)
+[ -n "$PHRASE" ] || { echo "no phrase" >> $out/stages.log; stage done; exit 0; }
+
+$T new-session -d -s rk -x 110 -y 40 "env HOME=$HOME TUNLION_CONFIG_DIR=$TUNLION_CONFIG_DIR PATH=$J/bin:/usr/bin:/bin bash --norc"
+sleep 1
+start_key
+
+stage e1-no-pin
+run "tunlion owner add-passkey"
+waitfor "Touch your security key" 20 && { cap e1-touch; touch_key; }
+waitfor "Nothing was added" 30; sleep 0.5; cap e1-result
+
+stage set-pin
+echo 123456 | timeout 30 $PINTOOL > $out/pin-tool-run.log 2>&1 &
+sleep 2; touch_key; sleep 2; touch_key; wait
+
+stage e2-enrol
+run "tunlion owner add-passkey"
+waitfor "PIN for your security key" 30 && { cap e2-pin; $T send-keys -t rk "123456" Enter; }
+waitfor "Touch your security key" 30 && { cap e2-touch; touch_key; }
+waitfor "recovery phrase" 30 && { cap e2-phrase; sleep 0.5; $T send-keys -t rk "$PHRASE" Enter; }
+waitfor "Added security key" 30; sleep 0.5; cap e2-result
+
+stage e3-list
+run "tunlion owner list"; sleep 3; cap e3-list
+
+stage e4-sign-no-local-key
+run "tunlion owner add-device --label laptop"
+waitfor "PIN for your security key" 30 && { cap e4-pin; $T send-keys -t rk "123456" Enter; }
+waitfor "Touch your security key to approve" 30 && { cap e4-touch; touch_key; }
+sleep 6; cap e4-result
+
+stage e5-esc
+run "tunlion owner add-device --label second"
+waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
+waitfor "Touch your security key to approve" 30 && { cap e5-touch; $T send-keys -t rk Escape; }
+waitfor "Skipped the security key" 15; sleep 1; cap e5-after-esc
+$T send-keys -t rk Enter; sleep 2; cap e5-default-no
+$T send-keys -t rk C-c; sleep 1; cap e5-end
+
+stage e6-timeout
+run "tunlion owner add-device --label third"
+waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
+waitfor "Touch your security key to approve" 30
+waitfor "Nothing was signed" 90; sleep 1; cap e6-timeout
+$T send-keys -t rk C-c; sleep 1
+
+stage e7-piped
+$J/bin/tunlion owner add-passkey < /dev/null > $out/e7-piped.txt 2>&1; echo "exit $?" >> $out/e7-piped.txt
+
+stage cleanup
+$T kill-server 2>/dev/null; sudo -n pkill -f target-vk/release/virt-key; sleep 1
+rm -rf $J/cfg $J/home $J/phrase.txt $VKD
+stage done
