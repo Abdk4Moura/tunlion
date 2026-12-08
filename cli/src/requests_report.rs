@@ -170,19 +170,26 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
 // ---------------------------------------------------------------------------
 // The signed requests (docs/requests-contract.md section 4)
 
-/// The names and owners this device knows, by device key: what a request's
-/// `asker` and `target` read as (P6: names, never keys).
+/// The names this device knows, by key, and the people it has named: a
+/// linked mesh's petname, by its owner fingerprint. A name is never a key.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Names {
     pub by_key: BTreeMap<[u8; 32], String>,
     pub owner_of: BTreeMap<[u8; 32], [u8; 32]>,
+    pub person_of: BTreeMap<[u8; 32], String>,
 }
 
 impl Names {
-    /// The name for a device key. A key this device cannot name yet reads as
-    /// `a device`, never as hex.
-    pub(crate) fn name(&self, key: &[u8; 32]) -> String {
+    /// A device's name, or `a device` (never hex).
+    pub(crate) fn device(&self, key: &[u8; 32]) -> String {
         self.by_key.get(key).cloned().unwrap_or_else(|| "a device".to_string())
+    }
+
+    /// A person's name (a linked mesh's petname), or `someone`.
+    pub(crate) fn person(&self, owner: Option<[u8; 32]>) -> String {
+        owner
+            .and_then(|o| self.person_of.get(&o).cloned())
+            .unwrap_or_else(|| "someone".to_string())
     }
 
     /// The owner fingerprint of a device, when a certificate here says.
@@ -200,8 +207,8 @@ pub(crate) fn add_here(names: &mut Names, me: &[u8; 32], owner: Option<[u8; 32]>
     }
 }
 
-/// Every device name and owner known here, by key. Reads the same stores
-/// `devices` does; writes nothing.
+/// Every device name, owner and linked person known here, by key. Reads the
+/// same stores `devices` does; writes nothing.
 pub(crate) fn names_here() -> Names {
     let mut names = Names::default();
     for known in crate::device_names::known_devices() {
@@ -214,41 +221,68 @@ pub(crate) fn names_here() -> Names {
     if let Ok(me) = crate::overlay::overlay_pubkey_bytes() {
         add_here(&mut names, &me, request_flow::local_owner());
     }
+    // A linked mesh's petname is the person's name (contract 4): a Link
+    // object names the other mesh by its owner fingerprint.
+    let dir = crate::settings::config_dir();
+    if PersistentAccessStore::has_files(&dir) {
+        if let Ok(ps) = PersistentAccessStore::open(&dir) {
+            let now = crate::capability::now_secs();
+            for (_, signed) in ps.store().iter() {
+                if let tunlion_objects::Object::Link { mesh, petname, until } = &signed.object {
+                    if until.is_none_or(|u| u > now) {
+                        names.person_of.entry(*mesh).or_insert_with(|| petname.clone());
+                    }
+                }
+            }
+        }
+    }
     names
 }
 
 /// One signed request with what the CLI needs to answer it: the wire shape it
-/// reports, its two device keys and its state.
+/// reports, its two device keys and the asker's relation as the card words it.
 #[derive(Clone, Debug)]
 pub(crate) struct SignedRow {
     pub request: api::AccessRequest,
     pub asker_key: [u8; 32],
     pub target_key: [u8; 32],
-    /// Who asks, as the card says it: a device of the owner, or a person.
     pub asker_kind: crate::request_flow::AskKind,
+    /// The row's `owner_key_here`: a live owner key of the target's owner is
+    /// held here, so this device can answer as the owner (the wire's
+    /// `proofs` names only the file key for now, contract section 4).
+    pub answer_as_owner: bool,
 }
 
 /// The contract's listing rule over a named row (4): a request this device or
-/// one of its owner's devices can answer while it is open, and every request
-/// this device asked until it expires, in any state. Pure.
+/// one of its owner's devices can answer while it is pending, and every
+/// request this device asked until it expires, in any status. Pure.
 pub(crate) fn wire_listed(row: &SignedRow, now: u64) -> bool {
-    let answerable = row.request.answer_here || row.request.owner_here;
-    (answerable && row.request.state == "open") || (row.request.mine && now <= row.request.expires)
+    let answerable = row.request.target_is_here || row.answer_as_owner || row.request.holder_is_mine;
+    (answerable && row.request.status == "pending") || (row.request.mine && now <= row.request.expires_at)
 }
 
-/// The cards `tunlion requests` shows: the open requests waiting on this
-/// device (its own person, or the owner). Pure.
+/// The cards `tunlion requests` shows: the pending requests waiting on this
+/// device (its own person, or the owner here). Pure.
 pub(crate) fn live_answerable(row: &SignedRow) -> bool {
-    (row.request.answer_here || row.request.owner_here) && row.request.state == "open"
+    row.request.status == "pending" && (row.request.target_is_here || row.answer_as_owner)
 }
 
-/// One row in the wire shape (4). Pure.
+/// The display words for the asker's relation.
+fn card_kind(kind: tunlion_access::requests::AskerKind) -> crate::request_flow::AskKind {
+    use tunlion_access::requests::AskerKind;
+    match kind {
+        AskerKind::YourDevice => crate::request_flow::AskKind::YourDevice,
+        AskerKind::Person => crate::request_flow::AskKind::Person,
+        AskerKind::Guest => crate::request_flow::AskKind::Guest,
+    }
+}
+
+/// One row in the spec's wire shape (UX spec 1.1, contract 4). Pure. A name
+/// this device does not know is `a device` or `someone`, never a key.
 pub(crate) fn access_request(
     row: &RequestRow,
     names: &Names,
-    local: &[u8; 32],
-    local_owner: Option<[u8; 32]>,
-    owner_cred: bool,
+    owner_key_file_here: bool,
 ) -> SignedRow {
     let asked = row.held.asked().filter(|s| *s > 0).map(|s| s as u64);
     let wants = match row.held.until {
@@ -256,49 +290,58 @@ pub(crate) fn access_request(
         Some(_) => asked.map(request_flow::wire_word),
     };
     let accept = api::accept_window(wants.as_deref());
-    let answer_here = row.target == *local;
-    let target_is_ours = names.owner(&row.target) == local_owner;
-    let owner_here = !answer_here && target_is_ours && owner_cred;
-    let mine = row.asker == *local;
-    let target = names.name(&row.target);
-    let holder = if owner_here { names.name(local) } else { target.clone() };
-    let to = if owner_here { "primary" } else { "target_person" };
-    let asker_kind = if names.owner(&row.asker) == local_owner {
-        crate::request_flow::AskKind::YourDevice
+    let device = names.device(&row.asker);
+    let asker_name = match row.asker_kind {
+        tunlion_access::requests::AskerKind::YourDevice => device.clone(),
+        _ => names.person(names.owner(&row.asker)),
+    };
+    let granted_until = match &row.state {
+        tunlion_access::requests::RequestState::Accepted { until, .. } => u64::try_from(*until).ok(),
+        _ => None,
+    };
+    let proofs = if row.owner_key_here && owner_key_file_here {
+        vec!["owner_key_file".to_string()]
     } else {
-        crate::request_flow::AskKind::Person
+        Vec::new()
     };
     SignedRow {
         request: api::AccessRequest {
             accept,
-            answer_here,
-            asker: names.name(&row.asker),
-            expires: u64::try_from(row.held.expires()).unwrap_or(0),
-            id: request_flow::hash_hex(&row.hash),
-            made: u64::try_from(row.held.made()).unwrap_or(0),
-            mine,
+            answered_on: row.answered_on.map(|k| names.device(&k)),
+            as_root: false,
+            asked_at: u64::try_from(row.held.at).unwrap_or(0),
+            asker_device: device,
+            asker_kind: row.asker_kind.word().to_string(),
+            asker_name,
+            capability: request_flow::VerbTag::of_access(row.held.verb).wire().to_string(),
+            expires_at: row.expires_at,
+            granted_until,
+            holder_device: row.holder.map(|k| names.device(&k)),
+            holder_is_mine: row.holder_is_mine,
+            holder_online: None,
+            holder_owner_name: None,
+            holds_until: row.holds_until,
+            mine: row.mine,
             note: row.note.clone(),
-            owner_here,
-            route: api::RouteTo { device: Some(holder), to: to.to_string() },
-            state: row.state.word().to_string(),
-            target,
-            until: row.held.until.and_then(|u| u64::try_from(u).ok()),
-            verb: match row.held.verb {
-                tunlion_access::Verb::Shell => "shell",
-                tunlion_access::Verb::Folders => "folders",
-                tunlion_access::Verb::Files => "files",
-            }
-            .to_string(),
+            proof_unavailable: None,
+            proofs,
+            request_id: request_flow::hash_hex(&row.hash),
+            route: row.route.word().to_string(),
+            status: row.state.word().to_string(),
+            target: names.device(&row.target),
+            target_headless: None,
+            target_is_here: row.target_is_here,
+            target_lockdown: false,
             wants,
         },
         asker_key: row.asker,
         target_key: row.target,
-        asker_kind,
+        asker_kind: card_kind(row.asker_kind),
+        answer_as_owner: row.owner_key_here,
     }
 }
 
-/// Every signed request this device can see, in the wire order (contract 4):
-/// read through `request_rows` only.
+/// Every signed request this device can see, read through `request_rows` only.
 pub(crate) fn signed_rows_here(now: u64) -> Vec<SignedRow> {
     let dir = crate::settings::config_dir();
     if !PersistentAccessStore::has_files(&dir) {
@@ -308,12 +351,12 @@ pub(crate) fn signed_rows_here(now: u64) -> Vec<SignedRow> {
     let Ok(ps) = PersistentAccessStore::open(&dir) else { return Vec::new() };
     let rows = request_rows(ps.store(), &me, ps.local_state(), now);
     let names = names_here();
-    let creds = request_flow::credentials_here();
-    let owner_cred = !creds.is_empty();
-    let owner = request_flow::local_owner();
-    rows.iter()
-        .map(|r| access_request(r, &names, &me, owner, owner_cred))
-        .collect()
+    // The CLI signs as the owner with the file owner key only (contract 4:
+    // the other proofs are the desktop's).
+    let owner_key_file_here = request_flow::credentials_here()
+        .iter()
+        .any(|c| c.proof == request_flow::Proof::OwnerKeyFile);
+    rows.iter().map(|r| access_request(r, &names, owner_key_file_here)).collect()
 }
 
 #[cfg(test)]
@@ -327,13 +370,12 @@ mod tests {
         crate::PendingRequest { id, peer: peer.into(), capability: cap.into(), timestamp: at, status: status.into(), granted_at: None, wants_secs: None, wants_no_end: None, device: None }
     }
 
-    /// The contract's wire shape for a signed request: `wants` from
-    /// `until - at`, one-click `accept`, a shell request living an hour, and
-    /// the listing rule (4).
+    /// The spec's fields on the wire (UX spec 1.1, contract 4): the spec's
+    /// names and words, the listing rule, and never a key where a name goes.
     #[test]
-    fn signed_requests_carry_route_state_and_lengths() {
+    fn signed_requests_carry_the_spec_fields() {
         use tunlion_access::objects::Verb;
-        use tunlion_access::requests::{HeldRequest, RequestState};
+        use tunlion_access::requests::{AskerKind, HeldRequest, Refusal, RequestState, Route};
         let me: [u8; 32] = [1; 32];
         let peer: [u8; 32] = [2; 32];
         let owner: [u8; 32] = [3; 32];
@@ -350,49 +392,99 @@ mod tests {
                 verb: Verb::Shell,
                 at,
                 until: Some(at + 3 * 86400),
-                held_at: at,
             },
-            state: RequestState::Open,
+            state: RequestState::Pending,
+            expires_at: at as u64 + 3600,
+            asker_kind: AskerKind::Person,
+            owner_primary: Some(me),
+            route: Route::TargetPerson(hex::encode(me)),
+            holder: Some(me),
+            holder_is_mine: true,
+            target_is_here: true,
+            owner_key_here: false,
+            mine: false,
+            holds_until: Some(at as u64 + 600),
+            answered_on: None,
         };
         let mut names = Names::default();
         names.by_key.insert(peer, "jane-phone".into());
         names.by_key.insert(me, "studio".into());
         names.owner_of.insert(peer, owner);
         names.owner_of.insert(me, owner);
-        let r = access_request(&row, &names, &me, Some(owner), false);
-        assert_eq!(r.request.asker, "jane-phone");
+        names.person_of.insert(owner, "jane".into());
+        let r = access_request(&row, &names, false);
+        assert_eq!(r.request.request_id.len(), 64);
+        assert_eq!(r.request.asker_device, "jane-phone");
+        assert_eq!(r.request.asker_name, "jane", "the linked mesh's petname names the person");
+        assert_eq!(r.request.asker_kind, "person");
+        assert_eq!(r.request.capability, "shell");
         assert_eq!(r.request.target, "studio");
-        assert_eq!(r.request.verb, "shell");
+        assert!(r.request.target_is_here);
+        assert_eq!(r.request.route, "target_person");
+        assert_eq!(r.request.holder_device.as_deref(), Some("studio"));
+        assert!(r.request.holder_is_mine);
+        assert_eq!(r.request.status, "pending");
         assert_eq!(r.request.wants.as_deref(), Some("3d"));
         assert_eq!(r.request.accept.as_deref(), Some("3d"));
-        assert_eq!(r.request.made, at as u64);
-        assert_eq!(r.request.expires, (at + 3600) as u64, "a shell ask lives an hour");
-        assert!(r.request.answer_here);
-        assert!(!r.request.mine);
-        assert_eq!(r.request.route.to, "target_person");
-        assert_eq!(r.request.route.device.as_deref(), Some("studio"));
-        assert_eq!(r.request.state, "open");
-        assert_eq!(r.request.until, Some((at + 3 * 86400) as u64));
-        let named = access_request(&row, &names, &me, Some(owner), false);
-        assert!(wire_listed(&named, NOW));
-        assert!(live_answerable(&named));
-        // A request for another device of the same owner is answerable as the
-        // owner (kind 2), and the route names this device as the holder.
-        let mut other = row.clone();
-        other.target = peer;
-        other.asker = me;
-        let r = access_request(&other, &names, &me, Some(owner), true);
-        assert!(r.request.owner_here);
-        assert!(r.request.mine);
-        assert_eq!(r.request.route.to, "primary");
-        // Not mine, not my device: not listed.
+        assert_eq!(r.request.asked_at, at as u64);
+        assert_eq!(r.request.expires_at, at as u64 + 3600, "a shell ask lives an hour");
+        assert_eq!(r.request.granted_until, None);
+        assert_eq!(r.request.holds_until, Some(at as u64 + 600));
+        assert!(r.request.proofs.is_empty());
+        assert!(r.request.holder_online.is_none());
+        assert!(r.request.answered_on.is_none());
+        assert!(!r.request.as_root && !r.request.target_lockdown);
+        assert!(wire_listed(&r, NOW));
+        assert!(live_answerable(&r));
+        // An accepted request keeps its signed end, whatever the clock says.
+        let mut acc = row.clone();
+        acc.state = RequestState::Accepted { answer: "a".into(), until: at + 3600 };
+        let a = access_request(&acc, &names, false);
+        assert_eq!(a.request.status, "accepted");
+        assert_eq!(a.request.granted_until, Some((at + 3600) as u64));
+        assert!(!live_answerable(&a));
+        assert!(!wire_listed(&a, NOW), "answered and not ours: no longer listed");
+        // Our own ask stays listed until it expires, in any status.
+        let mut mine = a.clone();
+        mine.request.mine = true;
+        assert!(wire_listed(&mine, NOW));
+        // The contract's words for a superseded request and a refused route.
+        let mut sup = row.clone();
+        sup.state = RequestState::Superseded { by: "b".into() };
+        assert_eq!(access_request(&sup, &names, false).request.status, "superseded");
+        let mut refused = row.clone();
+        refused.route = Route::Refused(Refusal::Lockdown);
+        refused.holder = None;
+        let rr = access_request(&refused, &names, false);
+        assert_eq!(rr.request.route, "refused_lockdown");
+        assert_eq!(rr.request.holder_device, None);
+        // No name here is a key: a device is `a device`, a person `someone`.
+        let mut unknown = row.clone();
+        unknown.asker = [9; 32];
+        unknown.owner_key_here = true;
+        let u = access_request(&unknown, &Names::default(), true);
+        assert_eq!(u.request.asker_device, "a device");
+        assert_eq!(u.request.asker_name, "someone");
+        assert_eq!(u.request.target, "a device");
+        for field in [&u.request.asker_device, &u.request.asker_name, &u.request.target] {
+            assert_ne!(field.len(), 64, "a 64-hex key where a name goes: {field}");
+        }
+        // Proofs: the file owner key only, and only where it is held.
+        let mut own = row.clone();
+        own.owner_key_here = true;
+        own.target_is_here = false;
+        own.holder = Some(me);
+        assert_eq!(access_request(&own, &names, true).request.proofs, vec!["owner_key_file".to_string()]);
+        assert!(access_request(&own, &names, false).request.proofs.is_empty());
+        // Listing: not here, not the owner's, not ours: not listed.
         let mut far = row.clone();
-        far.target = [9; 32];
+        far.target = [7; 32];
         far.asker = [8; 32];
-        names.by_key.insert([8; 32], "dana".into());
-        let far = access_request(&far, &names, &me, Some(owner), false);
-        assert!(!live_answerable(&far));
-        assert!(!wire_listed(&far, NOW));
+        far.target_is_here = false;
+        far.holder_is_mine = false;
+        let f = access_request(&far, &names, false);
+        assert!(!wire_listed(&f, NOW));
+        assert!(!live_answerable(&f));
     }
 
     #[test]

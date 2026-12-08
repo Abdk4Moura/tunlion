@@ -871,22 +871,28 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         None => requests_list(false).await,
         Some(RequestsAction::List { all }) => requests_list(all).await,
         Some(RequestsAction::Approve { id, allow, duration }) => match id {
-            Some(id) if signed_id(&id) => approve_signed(&id, allow.as_deref(), duration.as_deref()).await,
-            Some(id) => approve_legacy(&id, allow, duration).await,
             None => pick_and_answer(false).await,
+            Some(id) => match crate::cli_def::request_id(&id) {
+                Some(crate::cli_def::RequestId::Signed(prefix)) => {
+                    approve_signed(prefix, allow.as_deref(), duration.as_deref()).await
+                }
+                Some(crate::cli_def::RequestId::Consent(n)) => approve_legacy(n, allow, duration).await,
+                None => crate::bail_usage!(
+                    "'{id}' is neither a request id (1 to 20 digits) nor a signed request's hex id (at least 8 hex digits)"
+                ),
+            },
         },
         Some(RequestsAction::Deny { id }) => match id {
-            Some(id) if signed_id(&id) => deny_signed(&id).await,
-            Some(id) => deny_legacy(&id).await,
             None => pick_and_answer(true).await,
+            Some(id) => match crate::cli_def::request_id(&id) {
+                Some(crate::cli_def::RequestId::Signed(prefix)) => deny_signed(prefix).await,
+                Some(crate::cli_def::RequestId::Consent(n)) => deny_legacy(n).await,
+                None => crate::bail_usage!(
+                    "'{id}' is neither a request id (1 to 20 digits) nor a signed request's hex id (at least 8 hex digits)"
+                ),
+            },
         },
     }
-}
-
-/// Whether a request id is a signed request's (hex, at least 8 digits) rather
-/// than the consent store's decimal number (docs/requests-contract.md 5). Pure.
-fn signed_id(id: &str) -> bool {
-    id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// The plain, non-interactive list (3.5): live rows, the hidden count, the
@@ -905,7 +911,7 @@ async fn requests_list(all: bool) -> Result<()> {
     // elsewhere are not "hidden" here.
     let hidden = rows
         .iter()
-        .filter(|r| (r.request.answer_here || r.request.owner_here) && r.request.state != "open")
+        .filter(|r| (r.request.target_is_here || r.answer_as_owner) && r.request.status != "pending")
         .count();
     let interactive = !all
         && ui::caps().live
@@ -934,9 +940,9 @@ async fn requests_list(all: bool) -> Result<()> {
         if all {
             for r in rows.iter() {
                 let mut row = plain_row(r);
-                if r.request.state != "open" {
+                if r.request.status != "pending" {
                     row.wants = None;
-                    row.ago = format!("{} · {}", row.ago, r.request.state);
+                    row.ago = format!("{} · {}", row.ago, r.request.status);
                 }
                 plain.push(row);
             }
@@ -979,16 +985,16 @@ async fn requests_list(all: bool) -> Result<()> {
 
 /// One row of the plain list, with names only (P6).
 fn plain_row(r: &crate::requests_report::SignedRow) -> crate::request_flow::PlainRow {
-    let verb = crate::request_flow::VerbTag::from_wire(&r.request.verb).unwrap_or(crate::request_flow::VerbTag::Shell);
+    let verb = crate::request_flow::VerbTag::from_wire(&r.request.capability).unwrap_or(crate::request_flow::VerbTag::Shell);
     crate::request_flow::PlainRow {
-        name: r.request.asker.clone(),
+        name: r.request.asker_name.clone(),
         verb,
-        on: if r.request.answer_here {
+        on: if r.request.target_is_here {
             crate::request_flow::here_in_sentence()
         } else {
             r.request.target.clone()
         },
-        ago: crate::request_flow::ago_text(crate::capability::now_secs(), r.request.made),
+        ago: crate::request_flow::ago_text(crate::capability::now_secs(), r.request.asked_at),
         wants: r.request.wants.as_deref().and_then(|w| {
             crate::request_flow::wants_phrase(Some(w)).map(|s| s.trim_start_matches("wants ").to_string())
         }),
@@ -1004,7 +1010,7 @@ async fn requests_screen(live: &[&crate::requests_report::SignedRow], now: u64) 
         return Ok(());
     }
     let mut rows: Vec<crate::requests_report::SignedRow> = live.iter().map(|r| (**r).clone()).collect();
-    rows.sort_by(|a, b| b.request.made.cmp(&a.request.made));
+    rows.sort_by(|a, b| b.request.asked_at.cmp(&a.request.asked_at));
     let today = crate::request_flow::today_end(now);
     let creds = crate::request_flow::credentials_here();
     let mut cards: Vec<crate::request_flow::ScreenCard> = rows
@@ -1014,27 +1020,27 @@ async fn requests_screen(live: &[&crate::requests_report::SignedRow], now: u64) 
     let header = crate::request_flow::list_header(rows.len());
     let mut answer = |ci: usize, accept: bool, pick: &str| -> Result<crate::request_flow::AnswerDone> {
         let row = rows[ci].clone();
-        let verb = crate::request_flow::VerbTag::from_wire(&row.request.verb)
+        let verb = crate::request_flow::VerbTag::from_wire(&row.request.capability)
             .unwrap_or(crate::request_flow::VerbTag::Shell);
         // A second answer, or a request answered, withdrawn or expired
         // meanwhile, is refused: read the state again before signing (2.4).
         let fresh = crate::requests_report::signed_rows_here(now)
             .into_iter()
-            .find(|r| r.request.id == row.request.id);
+            .find(|r| r.request.request_id == row.request.request_id);
         let Some(fresh) = fresh else {
             return Ok(crate::request_flow::AnswerDone::Gone { done: "No longer waiting".into() });
         };
-        if fresh.request.state != "open" {
-            let device = fresh.request.route.device.clone().unwrap_or_default();
+        if fresh.request.status != "pending" {
+            let device = fresh.request.holder_device.clone().unwrap_or_default();
             return Ok(crate::request_flow::AnswerDone::Gone {
-                done: crate::request_flow::done_elsewhere(&fresh.request.state, &device),
+                done: crate::request_flow::done_elsewhere(&fresh.request.status, &device),
             });
         }
-        let hash = match hex::decode(&row.request.id).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
+        let hash = match hex::decode(&row.request.request_id).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) {
             Some(h) => h,
             None => return Ok(crate::request_flow::AnswerDone::Gone { done: "No longer waiting".into() }),
         };
-        let on = if row.request.answer_here {
+        let on = if row.request.target_is_here {
             crate::request_flow::here_in_sentence()
         } else {
             row.request.target.clone()
@@ -1049,7 +1055,7 @@ async fn requests_screen(live: &[&crate::requests_report::SignedRow], now: u64) 
         if accept {
             let end = crate::request_flow::pick_end(pick, now, today);
             let object = crate::request_flow::answer_object(hash, &row.asker_key, &row.target_key, verb, end);
-            let signed = if row.request.answer_here {
+            let signed = if row.request.target_is_here {
                 crate::request_flow::sign_this_device(object)
             } else if let Some(proof) = creds.first() {
                 crate::request_flow::sign_here(proof.proof, object)
@@ -1064,7 +1070,7 @@ async fn requests_screen(live: &[&crate::requests_report::SignedRow], now: u64) 
                     Ok(crate::request_flow::AnswerDone::Signed {
                         done: crate::request_flow::done_accepted(&len),
                         result: Some(crate::request_flow::result_accepted(
-                            &row.request.asker,
+                            &row.request.asker_name,
                             verb,
                             &on,
                             end,
@@ -1079,7 +1085,7 @@ async fn requests_screen(live: &[&crate::requests_report::SignedRow], now: u64) 
             }
         } else {
             let object = crate::request_flow::withdraw_object(hash);
-            let signed = if row.request.answer_here {
+            let signed = if row.request.target_is_here {
                 crate::request_flow::sign_this_device(object)
             } else if let Some(proof) = creds.first() {
                 crate::request_flow::sign_here(proof.proof, object)
@@ -1128,18 +1134,18 @@ fn answer_card(
     now: u64,
     today: u64,
 ) -> crate::request_flow::Card {
-    let verb = crate::request_flow::VerbTag::from_wire(&r.request.verb).unwrap_or(crate::request_flow::VerbTag::Shell);
-    let answer_here = r.request.answer_here;
+    let verb = crate::request_flow::VerbTag::from_wire(&r.request.capability).unwrap_or(crate::request_flow::VerbTag::Shell);
+    let answer_here = r.request.target_is_here;
     let proof = if answer_here { None } else { creds.first().map(|c| c.proof) };
     let facts = crate::request_flow::Facts {
-        asker: r.request.asker.clone(),
+        asker: r.request.asker_name.clone(),
         asker_kind: r.asker_kind,
         target: r.request.target.clone(),
         target_is_here: answer_here,
         verb,
         as_root: false,
         wants: r.request.wants.clone(),
-        made: r.request.made,
+        made: r.request.asked_at,
         note: r.request.note.clone(),
         holds_until: None,
         lockdown: false,
@@ -1172,27 +1178,27 @@ async fn pick_and_answer(decline: bool) -> Result<()> {
         if decline {
             crate::bail_usage!(
                 "a request id is needed: list them with `tunlion requests`, then withdraw the first: tunlion requests deny {id}",
-                id = first.request.id
+                id = first.request.request_id
             );
         } else {
             crate::bail_usage!(
                 "a request id is needed: list them with `tunlion requests`, then answer the first: tunlion requests approve {id}",
-                id = first.request.id
+                id = first.request.request_id
             );
         }
     }
     let labels: Vec<String> = rows
         .iter()
         .map(|r| {
-            let verb = crate::request_flow::VerbTag::from_wire(&r.request.verb)
+            let verb = crate::request_flow::VerbTag::from_wire(&r.request.capability)
                 .unwrap_or(crate::request_flow::VerbTag::Shell);
-            format!("{} asks to {}", r.request.asker, verb.words(false))
+            format!("{} asks to {}", r.request.asker_name, verb.words(false))
         })
         .collect();
     let Some(picked) = crate::codeentry::pick("Answer a request", &labels)? else {
         return Ok(());
     };
-    let id = rows[picked].request.id.clone();
+    let id = rows[picked].request.request_id.clone();
     if decline {
         deny_signed(&id).await
     } else {
@@ -1208,32 +1214,32 @@ async fn approve_signed(id: &str, allow: Option<&str>, duration: Option<&str>) -
     let Some(row) = find_signed(&rows, id) else {
         crate::bail_usage!("no request {id} is waiting; `tunlion requests` lists the open ones");
     };
-    let verb = crate::request_flow::VerbTag::from_wire(&row.request.verb).unwrap_or(crate::request_flow::VerbTag::Shell);
+    let verb = crate::request_flow::VerbTag::from_wire(&row.request.capability).unwrap_or(crate::request_flow::VerbTag::Shell);
     if row.request.mine {
         crate::bail_usage!(
             "request {} is yours; wait for its answer, or withdraw it: tunlion requests deny {}",
-            short_id(&row.request.id),
-            row.request.id
+            short_id(&row.request.request_id),
+            row.request.request_id
         );
     }
-    if row.request.state != "open" {
+    if row.request.status != "pending" {
         return Err(err(ExitKind::Denied, "No longer waiting. Nothing was granted."));
     }
     if let Some(a) = allow {
         if !allow_matches(a, verb) {
             crate::bail_usage!(
                 "request {} asks to {}; --allow must name it",
-                short_id(&row.request.id),
+                short_id(&row.request.request_id),
                 verb.words(false)
             );
         }
     }
     let (_pick, end) = choose_length(row, duration, now)?;
-    let Some(hash) = decode_id(&row.request.id) else {
-        crate::bail_usage!("request {} is not a request id", row.request.id);
+    let Some(hash) = decode_id(&row.request.request_id) else {
+        crate::bail_usage!("request {} is not a request id", row.request.request_id);
     };
     let object = crate::request_flow::answer_object(hash, &row.asker_key, &row.target_key, verb, end);
-    let signed = if row.request.answer_here {
+    let signed = if row.request.target_is_here {
         crate::request_flow::sign_this_device(object)?
     } else if let Some(proof) = crate::request_flow::credentials_here().first().map(|c| c.proof) {
         // The owner's own devices, answered from the primary: the one touch is
@@ -1246,14 +1252,14 @@ async fn approve_signed(id: &str, allow: Option<&str>, duration: Option<&str>) -
         ));
     };
     crate::request_flow::record(&signed)?;
-    let on = if row.request.answer_here {
+    let on = if row.request.target_is_here {
         crate::request_flow::here_in_sentence()
     } else {
         row.request.target.clone()
     };
     ui::say(&format!(
         "  {}",
-        crate::request_flow::result_accepted(&row.request.asker, verb, &on, end, now)
+        crate::request_flow::result_accepted(&row.request.asker_name, verb, &on, end, now)
     ));
     Ok(())
 }
@@ -1266,14 +1272,14 @@ async fn deny_signed(id: &str) -> Result<()> {
     let Some(row) = find_signed(&rows, id) else {
         crate::bail_usage!("no request {id} is waiting; `tunlion requests` lists the open ones");
     };
-    if row.request.state != "open" {
-        return Err(err(ExitKind::Denied, crate::request_flow::result_gone(&row.request.asker)));
+    if row.request.status != "pending" {
+        return Err(err(ExitKind::Denied, crate::request_flow::result_gone(&row.request.asker_name)));
     }
-    let Some(hash) = decode_id(&row.request.id) else {
-        crate::bail_usage!("request {} is not a request id", row.request.id);
+    let Some(hash) = decode_id(&row.request.request_id) else {
+        crate::bail_usage!("request {} is not a request id", row.request.request_id);
     };
     let object = crate::request_flow::withdraw_object(hash);
-    let signed = if row.request.answer_here || row.request.mine {
+    let signed = if row.request.target_is_here || row.request.mine {
         crate::request_flow::sign_this_device(object)?
     } else if let Some(proof) = crate::request_flow::credentials_here().first().map(|c| c.proof) {
         crate::request_flow::sign_here(proof, object)?
@@ -1298,7 +1304,7 @@ fn find_signed<'a>(
     id: &str,
 ) -> Option<&'a crate::requests_report::SignedRow> {
     let want = id.to_ascii_lowercase();
-    rows.iter().find(|r| r.request.id.starts_with(&want))
+    rows.iter().find(|r| r.request.request_id.starts_with(&want))
 }
 
 /// A hash from a request id. Pure.
@@ -1306,10 +1312,18 @@ fn decode_id(id: &str) -> Option<[u8; 32]> {
     hex::decode(id).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
 }
 
-/// The first 8 characters of a request id, for an error that has to name it
-/// (ids are `--json`/verbose material, P6, so this never leads a row).
+/// A request id as a message prints it (contract 4): 12 hex digits, more when
+/// those 12 are all decimal digits, until a letter appears or there are 21, so
+/// a printed id can never be mistaken for a consent ask's number. Ids are
+/// `--json`/verbose material (P6), so this only ever appears inside a command.
 fn short_id(id: &str) -> &str {
-    let end = id.char_indices().nth(8).map(|(i, _)| i).unwrap_or(id.len());
+    let bytes = id.as_bytes();
+    let mut end = bytes.len().min(12);
+    if bytes[..end].iter().all(|b| b.is_ascii_digit()) {
+        while end < bytes.len() && end < 21 && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
     &id[..end]
 }
 
@@ -1364,8 +1378,8 @@ fn choose_length(
     }
     crate::bail_usage!(
         "request {} asks for a length this answer does not grant without one you pick: tunlion requests approve {} --for 1d",
-        short_id(&row.request.id),
-        row.request.id
+        short_id(&row.request.request_id),
+        row.request.request_id
     )
 }
 
@@ -1381,10 +1395,7 @@ fn allow_matches(allow: &str, verb: crate::request_flow::VerbTag) -> bool {
 
 /// `requests approve <decimal>`: the consent store's ask, answered by the
 /// daemon (the path an older tunlion's ask takes).
-async fn approve_legacy(id: &str, allow: Option<String>, duration: Option<String>) -> Result<()> {
-    let id: u64 = id
-        .parse()
-        .map_err(|_| err(ExitKind::Usage, format!("'{id}' is not a request id")))?;
+async fn approve_legacy(id: u64, allow: Option<String>, duration: Option<String>) -> Result<()> {
     let now = crate::capability::now_secs();
     let req = local_request(id);
     let allow = match (allow, req.as_ref()) {
@@ -1477,10 +1488,7 @@ async fn approve_legacy(id: &str, allow: Option<String>, duration: Option<String
 }
 
 /// `requests deny <decimal>`: the old consent store's decline.
-async fn deny_legacy(id: &str) -> Result<()> {
-    let id: u64 = id
-        .parse()
-        .map_err(|_| err(ExitKind::Usage, format!("'{id}' is not a request id")))?;
+async fn deny_legacy(id: u64) -> Result<()> {
     let peer = local_request(id).map(|request| request.peer);
     let reply = crate::ctl::try_deny_request(id).await;
     match reply {

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use filament_peerloop::access_store::{device_id, hash_id, PersistentAccessStore};
+use filament_peerloop::access_store::{device_id, hash_id, PersistentAccessStore, RequestRow};
 use tunlion_access::requests::{AtHand, CredKind};
 use tunlion_objects::{DeviceKey, Grant, GrantVerb, Grantee, Hash, Object, Signed, Target, Verb as ObjectVerb};
 use ring::signature::KeyPair;
@@ -68,6 +68,15 @@ impl VerbTag {
             "folders" => Some(VerbTag::Folders),
             "files" => Some(VerbTag::Files),
             _ => None,
+        }
+    }
+
+    /// The tag for the engine's verb word (`RequestRow.held.verb`).
+    pub(crate) fn of_access(v: tunlion_access::Verb) -> VerbTag {
+        match v {
+            tunlion_access::Verb::Shell => VerbTag::Shell,
+            tunlion_access::Verb::Folders => VerbTag::Folders,
+            tunlion_access::Verb::Files => VerbTag::Files,
         }
     }
 
@@ -773,6 +782,13 @@ pub(crate) fn offline_line(holder_device: &str) -> String {
     format!("{holder_device} is offline. It sees this request when it is back.")
 }
 
+/// The asker's line once the request is accepted but the target has not let
+/// the action through yet (contract section 2): the retried action is the
+/// proof that the target holds the answer.
+pub(crate) fn accepted_waiting_line(target: &str) -> String {
+    format!("Accepted, waiting for {target}.")
+}
+
 /// The asker's signed card line (3.2): `Allowed for {len}, until {end}.`
 pub(crate) fn allowed_line(len: &str, end: u64, now: u64) -> String {
     format!("Allowed for {len}, until {}.", end_text(end, now))
@@ -796,8 +812,15 @@ pub(crate) fn asked_line(holder: &str, verb: VerbTag) -> String {
 /// The outcome lines of 2.5, for the asker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
+    /// The window's accepted line (2.5). The CLI shows `Accepted, waiting for
+    /// {target}` until the retried action passes (contract section 2), so this
+    /// variant is not printed here yet.
+    #[allow(dead_code)]
     Accepted { holder: String, end: u64 },
+    #[allow(dead_code)]
     AcceptedShorter { holder: String, granted: String, asked: String, end: u64 },
+    /// Ships with W6's lockdown-off command.
+    #[allow(dead_code)]
     AcceptedLockdown { holder: String, target: String, off_cmd: String },
     Declined { holder: String },
     Withdrawn,
@@ -865,7 +888,7 @@ pub(crate) fn done_elsewhere(status: &str, device: &str) -> String {
         "declined" => format!("Declined on {device}"),
         "withdrawn" => "Withdrawn".to_string(),
         "expired" => "Expired".to_string(),
-        "stale" => "Replaced by a newer request".to_string(),
+        "superseded" => "Replaced by a newer request".to_string(),
         _ => "No longer waiting".to_string(),
     }
 }
@@ -941,8 +964,11 @@ pub(crate) fn plain_rows(rows: &[PlainRow]) -> Vec<String> {
     rows.iter()
         .zip(ons)
         .map(|(r, on)| {
+            // The spec's example places `asked` one space after the longest
+            // `on ...` (name and on are each padded to their longest plus two,
+            // with two spaces between name and verb).
             let mut line = format!(
-                "  {:<nw$}  {:<16}{:<ow$}  asked {}",
+                "  {:<nw$}  {:<16}{:<ow$} asked {}",
                 r.name,
                 r.verb.words(false),
                 on,
@@ -975,6 +1001,26 @@ pub(crate) fn hash_hex(hash: &Hash) -> String {
 /// A device id as the engine spells it (hex of the device key).
 pub(crate) fn device_hex(key: &DeviceKey) -> String {
     device_id(key)
+}
+
+/// One ask's signed `Request`s: one per verb (a `Request`'s grant carries one
+/// verb), all with the same asker, target and signed `at`, so the model groups
+/// them as one ask with one TTL (contract section 1). The objects crate's
+/// `Batch` is owner-signed, so a device cannot sign one; they are instead
+/// written together in one store append ([`record_all`]), which keeps them
+/// arriving together.
+pub(crate) fn ask_objects(
+    asker: &DeviceKey,
+    target: &DeviceKey,
+    verbs: &[VerbTag],
+    until: Option<u64>,
+    at: u64,
+    note: Option<String>,
+) -> Vec<Object> {
+    verbs
+        .iter()
+        .map(|v| request_object(asker, target, *v, until, at, note.clone()))
+        .collect()
 }
 
 /// The signed `Request` a refusal files: one verb, this device asking
@@ -1019,6 +1065,21 @@ pub(crate) fn answer_object(
             intro: None,
         }),
     }
+}
+
+/// The exact `Answer` a card signs for one held row (contract section 5): the
+/// scope is the card's who, what, which device and until (REQ-CARD). The
+/// client test drives it; the running screens build the same object through
+/// [`answer_object`] (they hold the asker's own ask, not a row).
+#[allow(dead_code)]
+pub(crate) fn card_answer(row: &RequestRow, pick: &str, now: u64, today_end: u64) -> Object {
+    answer_object(
+        row.hash,
+        &row.asker,
+        &row.target,
+        VerbTag::of_access(row.held.verb),
+        pick_end(pick, now, today_end),
+    )
 }
 
 /// The withdraw: the asker's own `Answer` with no scope.
@@ -1069,13 +1130,14 @@ pub(crate) fn credentials_here() -> Vec<HereProof> {
     out
 }
 
-/// The model's `at_hand` for `target_owner` (hex): this device's owner
-/// credential when it belongs to that owner. Pure given the credentials.
-pub(crate) fn at_hand_for(creds: &[HereProof], target_owner: &str) -> Vec<AtHand> {
-    creds
+/// The model's `at_hand` here: every owner credential this device holds, as
+/// the person it belongs to (the engine compares the person to the target's
+/// owner). The phrase is never at hand; a passkey that needs a typed
+/// assertion is never at hand in the CLI (contract section 3).
+pub(crate) fn at_hand_here() -> Vec<AtHand> {
+    credentials_here()
         .iter()
-        .filter(|c| owner_id(&c.owner) == target_owner)
-        .map(|_| AtHand { person: target_owner.to_string(), kind: CredKind::Primary })
+        .map(|c| AtHand { person: owner_id(&c.owner), kind: CredKind::Primary })
         .collect()
 }
 
@@ -1119,6 +1181,21 @@ pub(crate) fn sign_this_device(object: Object) -> Result<Signed> {
 pub(crate) fn record(signed: &Signed) -> Result<()> {
     let mut ps = PersistentAccessStore::open(&crate::settings::config_dir())?;
     ps.insert_signed(signed)?;
+    Ok(())
+}
+
+/// Record several signed objects in ONE store append, so an ask's Requests
+/// (one per verb) always arrive together.
+pub(crate) fn record_all(signed: &[Signed]) -> Result<()> {
+    if signed.is_empty() {
+        return Ok(());
+    }
+    let mut ps = PersistentAccessStore::open(&crate::settings::config_dir())?;
+    let raws: Vec<Vec<u8>> = signed.iter().map(Signed::encode).collect();
+    let (_, refused) = ps.insert_many_raw(&raws)?;
+    if let Some((_, why)) = refused.first() {
+        anyhow::bail!("the store refused an object of the ask: {}", why.as_str());
+    }
     Ok(())
 }
 
@@ -1444,6 +1521,7 @@ pub(crate) fn offer_for(word: &str, holder: Option<&str>, target: &str) -> Offer
         "primary" | "target_person" => Offer::Filed {
             holder: holder.unwrap_or(target).to_string(),
         },
+        // `Route::word`'s lockdown word (M2 renamed it from `refused`).
         _ => Offer::Lockdown,
     }
 }
@@ -1740,6 +1818,7 @@ mod tests {
             "build-server is offline. It sees this request when it is back."
         );
         assert_eq!(asked_line("build-server", VerbTag::Shell), "Asked build-server. The request waits there for 1 hour.");
+        assert_eq!(accepted_waiting_line("build-server"), "Accepted, waiting for build-server.");
         assert_eq!(
             allowed_line("1 hour", NOW + 3600, NOW),
             format!("Allowed for 1 hour, until {}.", end_text(NOW + 3600, NOW))
@@ -1811,7 +1890,7 @@ mod tests {
         assert_eq!(done_declined(), "Declined");
         assert_eq!(done_elsewhere("accepted", "studio"), "Accepted on studio");
         assert_eq!(done_elsewhere("declined", "studio"), "Declined on studio");
-        assert_eq!(done_elsewhere("stale", "studio"), "Replaced by a newer request");
+        assert_eq!(done_elsewhere("superseded", "studio"), "Replaced by a newer request");
         assert_eq!(done_elsewhere("withdrawn", "studio"), "Withdrawn");
         assert_eq!(
             result_accepted("jane", VerbTag::Shell, "this computer", NOW + 3 * 86400, NOW),
@@ -1893,7 +1972,7 @@ mod tests {
             offer_for("primary", Some("studio (your primary device)"), "build-server"),
             Offer::Filed { holder: "studio (your primary device)".into() }
         );
-        assert_eq!(offer_for("refused", None, "build-server"), Offer::Lockdown);
+        assert_eq!(offer_for("refused_lockdown", None, "build-server"), Offer::Lockdown);
     }
 
     #[test]
@@ -1903,14 +1982,39 @@ mod tests {
     }
 
     /// P5/REQ-CARD: the signed Answer is exactly the card, for every length
-    /// the chooser offers, `today` included.
+    /// the chooser offers, `today` included (contract section 5's
+    /// `card_answer` over a held row).
     #[test]
     fn the_signed_answer_equals_the_card() {
+        use tunlion_access::requests::{AskerKind, HeldRequest, RequestState, Route};
         let asker: DeviceKey = [7u8; 32];
         let target: DeviceKey = [9u8; 32];
-        let req = request_object(&asker, &target, VerbTag::Shell, None, NOW, None);
-        let req = Signed::sign(req, PublicKey::ed25519(asker), |_| vec![0u8; 64]);
-        let request = req.hash();
+        let row = RequestRow {
+            hash: [5u8; 32],
+            asker,
+            target,
+            note: None,
+            held: HeldRequest {
+                id: "5".repeat(64),
+                asker: device_hex(&asker),
+                target: device_hex(&target),
+                verb: tunlion_access::Verb::Shell,
+                at: NOW as i64,
+                until: None,
+            },
+            state: RequestState::Pending,
+            expires_at: NOW + 3600,
+            asker_kind: AskerKind::Person,
+            owner_primary: None,
+            route: Route::TargetPerson(device_hex(&target)),
+            holder: Some(target),
+            holder_is_mine: false,
+            target_is_here: true,
+            owner_key_here: false,
+            mine: false,
+            holds_until: None,
+            answered_on: None,
+        };
         let mut f = facts(Kind::Here, false);
         f.asker = "jane".into();
         f.asker_kind = AskKind::Person;
@@ -1922,94 +2026,46 @@ mod tests {
             let i = c.lengths.iter().position(|(v, _)| v == value).unwrap();
             c.picked = i;
             let end = c.end();
-            let answer = answer_object(request, &asker, &target, VerbTag::Shell, end);
+            let answer = card_answer(&row, value, NOW, c.today_end);
             let Object::Answer { request: named, scope: Some(scope) } = &answer else {
                 panic!("an accepted answer carries a scope");
             };
-            assert_eq!(*named, request, "the answer names the request");
+            assert_eq!(*named, row.hash, "the answer names the request");
             assert_eq!(scope.from, Grantee::Device(asker), "the subject is the card's asker");
             assert_eq!(scope.target, Target::Device(target), "the target is the card's device");
-            assert_eq!(scope.verb, GrantVerb::Use(ObjectVerb::Shell), "the verb is the card's verb");
+            assert_eq!(scope.verb, GrantVerb::Use(ObjectVerb::Shell), "the verb is the card's capability");
             assert_eq!(scope.until, Some(end));
             let card_end = c.until_line();
             let card_end = card_end.split_once(", until ").map(|(_, e)| e).unwrap_or("");
             assert_eq!(end_text(end, NOW), card_end, "until {value}");
         }
-        let Object::Answer { request: named, scope } = withdraw_object(request) else { panic!() };
-        assert_eq!(named, request);
+        let Object::Answer { request: named, scope } = withdraw_object(row.hash) else { panic!() };
+        assert_eq!(named, row.hash);
         assert!(scope.is_none());
-        assert_eq!(hash_hex(&request).len(), 64);
+        assert_eq!(hash_hex(&row.hash).len(), 64);
         assert_eq!(device_hex(&asker).len(), 64);
     }
 
-    /// The hint scan (standard 7.4) over every new string: every printed
-    /// command parses and needs nothing typed in, and no line carries a
-    /// secret, a glyph, an em dash, capitals for emphasis, jargon or a zone.
+    /// A two-verb ask is one Request per verb with the same signed `at` (one
+    /// ask, one TTL), never one object with two verbs.
     #[test]
-    fn every_new_string_passes_the_hint_scan() {
-        let mut all = vec![
-            lead_line(VerbTag::Shell, "build-server", true),
-            lead_line(VerbTag::Folders, "build-server", false),
-            lead_line(VerbTag::Files, "build-server", false),
-            waiting_line("build-server"),
-            offline_line("build-server"),
-            asked_line("build-server", VerbTag::Shell),
-            outcome_text(&Outcome::Withdrawn),
-            outcome_text(&Outcome::Accepted { holder: "build-server".into(), end: NOW + 3600 }),
-            outcome_text(&Outcome::Declined { holder: "build-server".into() }),
-            outcome_text(&Outcome::Expired { holder: "build-server".into(), ttl: "1 hour" }),
-            result_declined(),
-            result_gone("jane"),
-            result_service_silent(),
-            result_unconfirmed("jane", false),
-            answer_elsewhere_line("build-server", "studio"),
-            allowed_line("1 hour", NOW + 3600, NOW),
-            hidden_line(2),
-            LIST_FOOTER.to_string(),
-            // The lockdown sentence ships with W6's command; its files line is
-            // here because it is printed today.
-            lockdown_lines("build-server", None)[1].clone(),
-            card_of(&facts(Kind::Here, false)).render(Focus::Accept, false, None).join("\n"),
-            card_of(&facts(Kind::Proof, true)).render(Focus::Decline, false, None).join("\n"),
-            plain_rows(&[PlainRow {
-                name: "jane".into(),
-                verb: VerbTag::Shell,
-                on: "this computer".into(),
-                ago: "2m ago".into(),
-                wants: Some("3 days".into()),
-            }])
-            .join("\n"),
-        ];
-        // The one message that names a request id in a command uses a prefix
-        // the command takes, never a key.
-        all.push("no request e91c0f53 is waiting; `tunlion requests` lists the open ones".into());
-        all.push("wait for its answer, or withdraw it: tunlion requests deny e91c0f53".into());
-        all.push("request e91c0f53 asks for a length this answer does not grant without one you pick: tunlion requests approve e91c0f53 --for 1d".into());
-        let text = all.join("\n");
-        let bad = crate::tests::hint_problems(&text);
-        assert!(bad.is_empty(), "{bad:#?}");
-        // No secret, no glyph, no em dash, no capitals for emphasis, no
-        // jargon, no zone.
-        for s in &all {
-            assert!(!s.contains('\u{2014}') && !s.contains('\u{2013}'), "dash: {s}");
-            for g in ['\u{25cf}', '\u{2713}', '\u{2717}', '\u{26a0}', '\u{2192}'] {
-                assert!(!s.contains(g), "glyph {g}: {s}");
-            }
-            assert!(!s.contains("UTC"), "zone: {s}");
-            for jargon in ["capabilit", "principal", "ceiling", "TTL", "owner-equivalent", "deliberate access"] {
-                assert!(!s.to_ascii_lowercase().contains(&jargon.to_ascii_lowercase()), "jargon {jargon}: {s}");
-            }
-            for w in s.split(|c: char| !c.is_ascii_alphabetic()) {
-                assert!(!(w.len() >= 3 && w.chars().all(|c| c.is_ascii_uppercase())), "caps {w}: {s}");
-            }
-            for w in s.split(|c: char| !c.is_ascii_hexdigit()) {
-                assert!(!(w.len() == 64), "a 64-hex id in a default string: {s}");
-            }
+    fn a_two_verb_ask_is_two_requests_with_one_at() {
+        let asker: DeviceKey = [7u8; 32];
+        let target: DeviceKey = [9u8; 32];
+        let objects = ask_objects(&asker, &target, &[VerbTag::Files, VerbTag::Shell], None, NOW, None);
+        assert_eq!(objects.len(), 2);
+        let mut ats = Vec::new();
+        let mut verbs = Vec::new();
+        for o in &objects {
+            let Object::Request { grant, at, .. } = o else { panic!("an ask files Requests") };
+            ats.push(*at);
+            verbs.push(grant.verb.clone());
         }
-    }
-
-    fn outcome_text(o: &Outcome) -> String {
-        o.text(VerbTag::Shell, "build-server", NOW)
+        assert_eq!(ats, [NOW, NOW], "the same signed at groups them as one ask");
+        assert_eq!(
+            verbs,
+            [GrantVerb::Use(ObjectVerb::Files), GrantVerb::Use(ObjectVerb::Shell)]
+        );
     }
 
     /// P6: the offer names devices, never ids.

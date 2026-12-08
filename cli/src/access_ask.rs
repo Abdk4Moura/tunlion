@@ -211,7 +211,7 @@ fn target_owner(peer: &str) -> Option<[u8; 32]> {
 /// credentials were read from.
 fn route_here(
     ctx: &AskCtx,
-    creds: &[flow::HereProof],
+    at_hand: &[tunlion_access::requests::AtHand],
     peer_key: &DeviceKey,
     owner: Option<[u8; 32]>,
 ) -> Result<Route> {
@@ -219,14 +219,13 @@ fn route_here(
     let target = flow::device_hex(peer_key);
     let asker = flow::device_hex(&me);
     let owner_id = owner.map(|o| flow::owner_id(&o)).unwrap_or_default();
-    let at_hand = flow::at_hand_for(creds, &owner_id);
     let verb = match verb_tag(ctx.verb) {
         flow::VerbTag::Shell => tunlion_access::Verb::Shell,
         flow::VerbTag::Folders => tunlion_access::Verb::Folders,
         flow::VerbTag::Files => tunlion_access::Verb::Files,
     };
     let q = RouteQuery {
-        at_hand: &at_hand,
+        at_hand,
         asker: &asker,
         target: &target,
         target_owner: &owner_id,
@@ -241,12 +240,23 @@ fn route_here(
 /// The holder's name for the waiting line, from the route (2.5). Pure but for
 /// this device's own name.
 fn holder_of(route: &Route, target: &str) -> String {
+    // The route names devices by key (the engine's ids). A waiting line names
+    // people and devices (P6), so map back to the name this device knows; the
+    // target's own name is the fallback and is always known here.
+    let name = |id: &str| -> String {
+        hex::decode(id)
+            .ok()
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            .map(|k| crate::requests_report::names_here().device(&k))
+            .filter(|n| n != "a device")
+            .unwrap_or_else(|| target.to_string())
+    };
     match route {
         Route::OneTouch(_) => target.to_string(),
-        Route::TargetPerson(device) => flow::holder_name(device, false, true, None, target),
+        Route::TargetPerson(device) => flow::holder_name(&name(device), false, true, None, target),
         Route::Primary(device) => {
             let mine = crate::overlay::overlay_pubkey_bytes().is_ok_and(|me| flow::device_hex(&me) == *device);
-            flow::holder_name(device, true, mine, None, target)
+            flow::holder_name(&name(device), true, mine, None, target)
         }
         Route::Refused(_) => target.to_string(),
     }
@@ -278,11 +288,17 @@ fn one_touch_facts(ctx: &AskCtx, target: &str, proof: Proof) -> Facts {
     }
 }
 
-/// File `object` (signed by this device) and return its hash.
-fn file_as_device(object: Object) -> Result<Hash> {
-    let signed = flow::sign_this_device(object)?;
-    flow::record(&signed)?;
-    Ok(signed.hash())
+/// File one ask (one Request per verb, all with the same signed `at`) in one
+/// store append, and return its first request's hash. A refusal today asks
+/// for one verb; the two-verb case is the same builder with a longer slice.
+fn file_ask(asker: &DeviceKey, target: &DeviceKey, verb: flow::VerbTag, until: Option<u64>, at: u64) -> Result<Hash> {
+    let objects = flow::ask_objects(asker, target, &[verb], until, at, None);
+    let signed: Vec<_> = objects
+        .into_iter()
+        .map(flow::sign_this_device)
+        .collect::<Result<Vec<_>>>()?;
+    flow::record_all(&signed)?;
+    Ok(signed[0].hash())
 }
 
 /// The end a request asked for, from `--for`: no flag names no end. Pure.
@@ -316,7 +332,7 @@ where
     };
     let owner = target_owner(&peer);
     let creds = flow::credentials_here();
-    let route = route_here(ctx, &creds, &peer_key, owner)?;
+    let route = route_here(ctx, &flow::at_hand_here(), &peer_key, owner)?;
     let json = exit_codes::json_mode();
     let tty = ctx.interactive && !json && ui::caps().live;
     let verb = verb_tag(ctx.verb);
@@ -489,8 +505,7 @@ async fn filed(
     let now = crate::capability::now_secs();
     let until = asked_until(ctx.request.as_ref(), now);
     let lead = flow::lead_line(verb, peer, false);
-    let request = flow::request_object(&me, peer_key, verb, until, now, None);
-    let hash = file_as_device(request)?;
+    let hash = file_ask(&me, peer_key, verb, until, now)?;
     let expires = now.saturating_add(match verb {
         flow::VerbTag::Shell => 3600,
         _ => 86400,
@@ -527,44 +542,20 @@ async fn filed(
         let rows = request_rows(ps.store(), &me, ps.local_state(), crate::capability::now_secs());
         let row = rows.iter().find(|r| r.hash == hash)?;
         match &row.state {
-            RequestState::Open => None,
+            RequestState::Pending => None,
             RequestState::Accepted { .. } => Some(WaitEnd::Accepted),
             RequestState::Declined { .. } => Some(WaitEnd::Declined),
             RequestState::Withdrawn => Some(WaitEnd::Withdrawn),
             RequestState::Expired => Some(WaitEnd::Expired),
-            RequestState::Stale { .. } => Some(WaitEnd::Superseded),
+            RequestState::Superseded { .. } => Some(WaitEnd::Superseded),
         }
     };
     let end = flow::run_wait(flow::waiting_line(holder), None, &mut poll).await?;
     match end {
+        // Accepted is shown only as this line until the retried action passes
+        // (contract section 2); the caller retries and the action is the proof.
         WaitEnd::Accepted => {
-            let (end, asked) = accepted_end(&dir, &me, &hash);
-            let line = match end {
-                Some(end) => {
-                    let asked_secs = asked.unwrap_or(0);
-                    let granted = end.saturating_sub(crate::capability::now_secs());
-                    let granted_words = if end == flow::today_end(crate::capability::now_secs()) {
-                        "today".to_string()
-                    } else {
-                        flow::duration_words(granted)
-                    };
-                    if asked_secs > 0 && granted < asked_secs {
-                        Outcome::AcceptedShorter {
-                            holder: holder.to_string(),
-                            granted: granted_words,
-                            asked: flow::duration_words(asked_secs),
-                            end,
-                        }
-                    } else {
-                        Outcome::Accepted { holder: holder.to_string(), end }
-                    }
-                }
-                None => Outcome::Accepted {
-                    holder: holder.to_string(),
-                    end: asked.unwrap_or_else(|| crate::capability::now_secs().saturating_add(3600)),
-                },
-            };
-            ui::say(&format!("  {}", line.text(verb, peer, crate::capability::now_secs())));
+            ui::say(&format!("  {}", flow::accepted_waiting_line(peer)));
             Ok(())
         }
         WaitEnd::Declined => {
@@ -604,26 +595,6 @@ fn withdraw(object: Object) -> Result<()> {
     let signed = flow::sign_this_device(object)?;
     flow::record(&signed)?;
     Ok(())
-}
-
-/// The accepted grant's end and the request's asked length, from the store.
-fn accepted_end(dir: &Path, me: &DeviceKey, request: &Hash) -> (Option<u64>, Option<u64>) {
-    let Ok(ps) = PersistentAccessStore::open(dir) else { return (None, None) };
-    let rows = request_rows(ps.store(), me, ps.local_state(), crate::capability::now_secs());
-    let Some(row) = rows.iter().find(|r| r.hash == *request) else { return (None, None) };
-    let asked = u64::try_from(row.held.asked().unwrap_or(0)).ok().filter(|a| *a > 0);
-    let RequestState::Accepted { answer } = &row.state else { return (None, asked) };
-    let Some(bytes) = hex::decode(answer).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) else {
-        return (None, asked);
-    };
-    let end = match ps.store().get(&bytes) {
-        Some(s) => match &s.object {
-            Object::Answer { scope: Some(g), .. } => g.until,
-            _ => None,
-        },
-        None => None,
-    };
-    (end, asked)
 }
 
 #[cfg(test)]

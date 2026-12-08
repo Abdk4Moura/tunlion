@@ -1307,6 +1307,28 @@ pub(crate) enum RequestsAction {
     },
 }
 
+/// What a `requests approve|deny` argument names (docs/requests-contract.md
+/// 4): 1 to 20 decimal digits is the consent store's numeric id; anything
+/// else that is hex of at least 8 digits is a signed request's id prefix.
+/// `None`: neither, a usage error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestId<'a> {
+    Consent(u64),
+    Signed(&'a str),
+}
+
+/// The rule above, pure.
+pub(crate) fn request_id(input: &str) -> Option<RequestId<'_>> {
+    let t = input.trim();
+    if !t.is_empty() && t.len() <= 20 && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse().ok().map(RequestId::Consent);
+    }
+    if t.len() >= 8 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(RequestId::Signed(t));
+    }
+    None
+}
+
 /// Petname management (C12): names are LOCAL aliases for pair secrets, the
 /// secret is the identity, the name is yours to fix when you mislabel one.
 #[derive(Subcommand)]
@@ -1484,6 +1506,30 @@ pub(crate) enum PendingAction {
 #[cfg(test)]
 mod tests {
     use crate::{Cli, EXAMPLES};
+
+    /// The id rule of the requests contract: a consent ask's number or a
+    /// signed request's hex prefix, and nothing else.
+    #[test]
+    fn request_ids_are_consent_or_signed() {
+        use super::{RequestId, request_id};
+        assert_eq!(request_id("7"), Some(RequestId::Consent(7)));
+        assert_eq!(request_id("12345"), Some(RequestId::Consent(12345)));
+        assert_eq!(request_id("12345678901234567890"), Some(RequestId::Consent(12345678901234567890)));
+        // Seven digits are still a consent id (the bound is 20, not 8).
+        assert_eq!(request_id("1234567"), Some(RequestId::Consent(1234567)));
+        // Hex with a letter is a signed request, however short its digits run.
+        assert_eq!(request_id("0123abcd"), Some(RequestId::Signed("0123abcd")));
+        let hash = "e91c0f53a2b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e";
+        assert_eq!(request_id(hash), Some(RequestId::Signed(hash)));
+        // 21 decimal digits overflow a consent id; they are all hex, so a
+        // signed prefix.
+        assert!(matches!(request_id("123456789012345678901"), Some(RequestId::Signed(_))));
+        assert_eq!(request_id("1234abcd "), Some(RequestId::Signed("1234abcd")));
+        assert_eq!(request_id(""), None);
+        assert_eq!(request_id("xyz"), None);
+        assert_eq!(request_id("1234xyz"), None);
+        assert_eq!(request_id("abc"), None, "a signed id needs 8 hex digits");
+    }
 
     #[test]
     fn help_banner_agrees_with_clap_visibility() {
