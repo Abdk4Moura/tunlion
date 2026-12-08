@@ -106,7 +106,8 @@ pub fn mac_eq(a: &str, b: &str) -> bool {
     for i in 0..a.len() {
         diff |= a[i] ^ b[i];
     }
-    diff == 0
+    // Keep the compiler from turning the accumulation back into an early exit.
+    std::hint::black_box(diff) == 0
 }
 
 pub fn proof_for(
