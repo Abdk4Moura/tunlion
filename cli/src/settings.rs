@@ -1881,7 +1881,7 @@ mod tests {
         assert!(parse(&["set", "shell-program", "--", "-l bash"]).is_ok());
         assert!(parse(&["set", "shell-program", "-l bash"]).is_err(), "without `--` it reads as a flag");
         assert!(parse(&["set", "prefer", "--hard", "--", "eth0"]).is_ok());
-        assert!(parse(&["set", "relay", "--peer", "pop-os", "--", "always"]).is_ok());
+        assert!(parse(&["set", "relay", "--peer", "studio", "--", "always"]).is_ok());
         let cli = parse(&["set", "--reset", "--yes", "--json"]).unwrap();
         assert!(cli.yes && cli.json, "set no longer shadows the global --yes/--json");
     }
@@ -1894,7 +1894,7 @@ mod tests {
         with_tmp_cfg(|| {
             set_with("prefer", "eth0", None, true).unwrap();
             let mut peers = serde_json::Map::new();
-            peers.insert("pop-os".into(), json!({"relay": "never"}));
+            peers.insert("studio".into(), json!({"relay": "never"}));
             let rows = readout_json(&peers);
             let rows = rows.as_array().unwrap();
             let global: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "global").collect();
@@ -1914,11 +1914,11 @@ mod tests {
             assert_eq!(by("drop-dir")["kind"], "path");
             assert_eq!(by("prefer")["strength"], "hard");
             assert!(by("relay").get("strength").is_none());
-            let peer: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "peer:pop-os").collect();
+            let peer: Vec<&Value> = rows.iter().filter(|r| r["scope"] == "peer:studio").collect();
             assert_eq!(peer.len(), 1);
             assert_eq!(peer[0]["key"], "relay");
             assert_eq!(peer[0]["value"], "never");
-            assert_eq!(peer[0]["origin"], "peer:pop-os");
+            assert_eq!(peer[0]["origin"], "peer:studio");
         });
     }
 }

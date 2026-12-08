@@ -5513,7 +5513,7 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
 fn devices_json_route_names_lan_direct_and_relay() {
     let links = json!({"links": [
         {"name": "nas", "warm": true, "direct": true, "route": "lan"},
-        {"name": "Pop-OS", "warm": true, "direct": true, "route": "direct-quic"},
+        {"name": "Studio", "warm": true, "direct": true, "route": "direct-quic"},
         {"name": "far", "warm": true, "direct": true, "route": "holepunched"},
         {"name": "phone", "warm": true, "direct": false, "route": "relay"},
         {"name": "cold", "warm": false, "direct": true, "route": "direct-quic"},
@@ -5523,7 +5523,7 @@ fn devices_json_route_names_lan_direct_and_relay() {
     ]});
     let v = Some(&links);
     assert_eq!(warm_route_kind(v, "nas"), Some("lan"));
-    assert_eq!(warm_route_kind(v, "pop-os"), Some("direct"));
+    assert_eq!(warm_route_kind(v, "studio"), Some("direct"));
     assert_eq!(warm_route_kind(v, "far"), Some("direct"));
     assert_eq!(warm_route_kind(v, "phone"), Some("relay"));
     assert_eq!(warm_route_kind(v, "webrtc"), Some("direct"), "a direct ICE pair is direct, whatever `direct` says");
@@ -5533,7 +5533,7 @@ fn devices_json_route_names_lan_direct_and_relay() {
     assert_eq!(warm_route_kind(v, "absent"), None);
     assert_eq!(warm_route_kind(None, "nas"), None);
     assert_eq!(warm_device_route(v, "nas").as_deref(), Some("lan"));
-    assert_eq!(warm_device_route(v, "pop-os"), None, "the human row is unchanged");
+    assert_eq!(warm_device_route(v, "studio"), None, "the human row is unchanged");
 }
 
 /// quinn-proto's `__rustls-post-quantum-test` feature (enabled for
