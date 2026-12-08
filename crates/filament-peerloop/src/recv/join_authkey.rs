@@ -19,8 +19,8 @@ use tunlion_objects::{DeviceKey, Hash};
 use crate::access_store::now_utc_secs;
 use crate::authkey_access::{
     AUTHKEY_ACK_TYPE, AUTHKEY_CHALLENGE_TYPE, AUTHKEY_DENY_TYPE, AUTHKEY_PART_TYPE, AuthKeyToken,
-    apply_redeem_ack, assemble_redeem_ack, authkey_channel, check_challenge, device_proof_bytes,
-    make_hello_msg, make_proof_msg,
+    accept_redeem_ack_part, apply_redeem_ack, assemble_redeem_ack, authkey_channel,
+    check_challenge, device_proof_bytes, make_hello_msg, make_proof_msg,
 };
 use crate::conn::Conn;
 use crate::host::{HostServices, LogSink};
@@ -266,10 +266,13 @@ pub async fn join_with_authkey(
                     if *apid != pid {
                         continue;
                     }
-                    let Some(part) = v.get("part").and_then(|x| x.as_u64()) else {
+                    if !accept_redeem_ack_part(&mut ack_parts, &v) {
+                        log.say(&format!(
+                            "auth key ack part from {pid} rejected; discarding the partial reply"
+                        ));
+                        ack_parts.clear();
                         continue;
-                    };
-                    ack_parts.insert(part, v);
+                    }
                     let Some(full) = assemble_redeem_ack(&ack_parts) else {
                         continue;
                     };
@@ -323,6 +326,14 @@ pub async fn join_with_authkey(
                 }
                 _ => {}
             },
+            Ev::PeerLeft(v) => {
+                // A part buffer is only valid for the link it was answered on.
+                if v["id"].as_str().is_some_and(|p| {
+                    answered.as_ref().is_some_and(|(a, _)| a.as_str() == p)
+                }) {
+                    ack_parts.clear();
+                }
+            }
             Ev::SignalingDown(reason, _) => {
                 bail!("signaling connection lost during auth key join: {reason}");
             }

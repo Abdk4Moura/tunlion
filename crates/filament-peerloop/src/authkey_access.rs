@@ -862,6 +862,13 @@ pub fn apply_redeem_ack(
 /// Room for the part envelope (type, root, part, of, bytes and JSON
 /// punctuation) on top of the base64 payload.
 const ACK_PART_ENVELOPE: usize = 512;
+/// A reassembled ack may not exceed the mesh join bundle cap: the store it
+/// bootstraps cannot be larger than a join bundle. This bounds both the
+/// buffer a joiner will accept and the ack an admitter will split.
+pub const MAX_ACK_BYTES: usize = crate::access_store::MAX_MESH_JOIN_BUNDLE_BYTES;
+/// Upper bound on the part count: the byte cap divided by the smallest part
+/// worth sending (1 KiB), so a false `of` cannot keep the buffer growing.
+pub const MAX_ACK_PARTS: u64 = (MAX_ACK_BYTES / 1024) as u64;
 
 /// Split a redeem ack so every control message fits `transport_max` bytes.
 /// The parts are base64 slices of the ack's serialized JSON, in `part` order;
@@ -875,6 +882,12 @@ pub fn split_redeem_ack(reply: &Value, transport_max: usize) -> Vec<Value> {
     let Ok(full) = serde_json::to_vec(reply) else {
         return vec![reply.clone()];
     };
+    if full.len() > MAX_ACK_BYTES {
+        return vec![json!({
+            "type": AUTHKEY_DENY_TYPE,
+            "reason": "the mesh's visible store is larger than a new device can be handed; ask an owner to reduce it, or join with an owner-enrolled device",
+        })];
+    }
     let budget = transport_max.saturating_sub(ACK_PART_ENVELOPE);
     if budget == 0 || full.len() <= budget {
         return vec![reply.clone()];
@@ -899,17 +912,72 @@ pub fn split_redeem_ack(reply: &Value, transport_max: usize) -> Vec<Value> {
         .collect()
 }
 
+/// Buffer one ack part, refusing a set that is out of range, inconsistent,
+/// duplicated or over the byte cap. Returns false when the caller must drop the
+/// whole buffer: a part that disagrees with the set cannot be trusted, and a
+/// duplicate is never sent by an honest peer.
+pub fn accept_redeem_ack_part(parts: &mut BTreeMap<u64, Value>, v: &Value) -> bool {
+    let Some(of) = v.get("of").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(part) = v.get("part").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(encoded) = v.get("bytes").and_then(Value::as_str) else {
+        return false;
+    };
+    if of == 0 || of > MAX_ACK_PARTS || part >= of {
+        return false;
+    }
+    if parts.contains_key(&part) {
+        return false;
+    }
+    if parts
+        .values()
+        .any(|p| {
+            p.get("of").and_then(Value::as_u64) != Some(of) || p.get("root") != v.get("root")
+        })
+    {
+        return false;
+    }
+    let Ok(decoded) = B64.decode(encoded) else {
+        return false;
+    };
+    let total: usize = parts
+        .values()
+        .filter_map(|p| p.get("bytes").and_then(Value::as_str))
+        .filter_map(|s| B64.decode(s).ok())
+        .map(|b| b.len())
+        .sum();
+    if total.saturating_add(decoded.len()) > MAX_ACK_BYTES {
+        return false;
+    }
+    parts.insert(part, v.clone());
+    true
+}
+
 /// Assemble the parts of one redeem ack, in `part` order. `None` until every
-/// part is present. The result is the original ack JSON, byte for byte.
+/// part is present and the set is consistent. The result is the original ack
+/// JSON, byte for byte.
 pub fn assemble_redeem_ack(parts: &BTreeMap<u64, Value>) -> Option<Value> {
-    let of = parts.values().next()?.get("of")?.as_u64()?;
-    if of == 0 || parts.len() as u64 != of {
+    let first = parts.values().next()?;
+    let of = first.get("of")?.as_u64()?;
+    let root = first.get("root");
+    if of == 0 || of > MAX_ACK_PARTS || parts.len() as u64 != of {
+        return None;
+    }
+    if parts.values().any(|p| {
+        p.get("of").and_then(Value::as_u64) != Some(of) || p.get("root") != root
+    }) {
         return None;
     }
     let mut raw = Vec::new();
     for i in 0..of {
         let encoded = parts.get(&i)?.get("bytes")?.as_str()?;
         raw.extend_from_slice(&B64.decode(encoded).ok()?);
+        if raw.len() > MAX_ACK_BYTES {
+            return None;
+        }
     }
     serde_json::from_slice(&raw).ok()
 }
@@ -1467,7 +1535,7 @@ mod tests {
         }
         let mut map = BTreeMap::new();
         for p in parts {
-            map.insert(p["part"].as_u64().unwrap(), p);
+            assert!(accept_redeem_ack_part(&mut map, &p), "a valid part was refused");
         }
         let full = assemble_redeem_ack(&map).expect("every part is present");
         assert_eq!(full["objects"], big["objects"], "the parts lost or reordered objects");
@@ -1475,6 +1543,60 @@ mod tests {
         let (groups, _) =
             apply_redeem_ack(&d_j1.0, &j1, &root.unwrap(), &full, 1001).unwrap();
         assert_eq!(groups, vec!["ci".to_string()]);
+    }
+
+    /// The bounds on a reassembled ack: a false `of`, a duplicate, an
+    /// out-of-range part, a mixed root, a different `of` and a total over the
+    /// join cap are refused before anything is applied. Revert arm: drop the
+    /// checks in `accept_redeem_ack_part` and one of these inserts succeeds.
+    #[test]
+    fn an_inconsistent_or_oversized_ack_part_is_refused() {
+        let part = |i: u64, of: u64, root: &str, bytes: &str| json!({
+            "type": AUTHKEY_PART_TYPE, "root": root, "part": i, "of": of, "bytes": bytes,
+        });
+        let ok = B64.encode(b"{}");
+        let mut map = BTreeMap::new();
+        assert!(accept_redeem_ack_part(&mut map, &part(0, 2, "aa", &ok)));
+        assert!(!accept_redeem_ack_part(&mut map, &part(0, 2, "aa", &ok)), "duplicate accepted");
+        assert!(!accept_redeem_ack_part(&mut map, &part(1, 3, "aa", &ok)), "different of accepted");
+        assert!(!accept_redeem_ack_part(&mut map, &part(1, 2, "bb", &ok)), "different root accepted");
+        assert!(!accept_redeem_ack_part(&mut map, &part(2, 2, "aa", &ok)), "out of range accepted");
+        assert!(
+            !accept_redeem_ack_part(&mut map, &part(0, MAX_ACK_PARTS + 1, "aa", &ok)),
+            "over the part cap accepted"
+        );
+        // A part whose decoded bytes take the total over the join cap.
+        let huge = B64.encode(vec![b'x'; MAX_ACK_BYTES + 1]);
+        let mut big = BTreeMap::new();
+        assert!(
+            !accept_redeem_ack_part(&mut big, &part(0, 2, "aa", &huge)),
+            "a part over the byte cap accepted"
+        );
+        // The assembler refuses a mixed set even if a caller bypassed accept.
+        let mut mixed = BTreeMap::new();
+        mixed.insert(0, part(0, 2, "aa", &ok));
+        mixed.insert(1, part(1, 2, "bb", &ok));
+        assert!(assemble_redeem_ack(&mixed).is_none(), "the assembler accepted a mixed set");
+    }
+
+    /// An ack over the join cap is refused with a reason the joiner can show,
+    /// not split into parts the joiner would reject or a message that fails at
+    /// the transport.
+    #[test]
+    fn an_ack_over_the_join_cap_is_refused_with_a_reason() {
+        let objects: Vec<String> = (0..2000).map(|_| "x".repeat(300)).collect();
+        let ack = json!({
+            "type": AUTHKEY_ACK_TYPE,
+            "root": "00",
+            "groups": [],
+            "ephemeral": false,
+            "objects": objects,
+        });
+        assert!(serde_json::to_vec(&ack).unwrap().len() > MAX_ACK_BYTES);
+        let parts = split_redeem_ack(&ack, 60 * 1024);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["type"], AUTHKEY_DENY_TYPE);
+        assert!(parts[0]["reason"].as_str().is_some_and(|r| r.contains("too large") || r.contains("larger")));
     }
 
     #[test]
