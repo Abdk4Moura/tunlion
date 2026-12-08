@@ -349,8 +349,8 @@ fn every_decision_row_matches_the_model() {
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
     // Not vacuous: the file is the whole sample, and every reason appears.
-    assert_eq!(rows.len(), 577, "row count changed; regenerate and update");
-    assert_eq!(reasons.len(), 12, "every reason must appear: {reasons:?}");
+    assert_eq!(rows.len(), 582, "row count changed; regenerate and update");
+    assert_eq!(reasons.len(), 13, "every reason must appear: {reasons:?}");
     assert!(ends > 0 && ends < rows.len(), "both an end and none must occur ({ends})");
     assert!(ended_rows > 0, "an ended grant must occur in the vectors");
     println!("replayed {} decision rows ({ends} with an end, {ended_rows} ended): {reasons:?}", rows.len());
@@ -377,7 +377,7 @@ fn every_route_prefix_row_matches_the_model() {
         allowed += usize::from(got);
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
-    assert_eq!(rows.len(), 54, "route-prefix row count changed; regenerate and update");
+    assert_eq!(rows.len(), 55, "route-prefix row count changed; regenerate and update");
     assert!(allowed > 0 && allowed < rows.len(), "both answers must occur ({allowed} of {})", rows.len());
     println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
 }
