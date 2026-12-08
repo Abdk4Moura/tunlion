@@ -908,3 +908,21 @@ fn every_channel_goes_through_admission() {
     assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");
     assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
 }
+
+/// What the link sends after the key fits one data channel message. A
+/// control part is sized by `max_payload()` (an auth-key reply split to fit
+/// it, #1068) and a data frame carries at most `MAX_DC_PAYLOAD` bytes behind
+/// its 12-byte header; sealed, each must stay within the 64 KiB a browser
+/// assumes when the description names no larger size.
+#[test]
+fn a_sealed_message_of_the_largest_size_fits_one_data_channel_message() {
+    const DEFAULT_SCTP_MESSAGE: usize = 65536;
+    let (mut sealer, mut opener) = sealed_pair();
+    let control = vec![b'x'; MAX_DC_PAYLOAD.min(crate::control_limits::MAX_CONTROL_BYTES)];
+    let sealed = sealer.seal(Kind::Control, &control);
+    assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed control part of {} bytes", sealed.len());
+    assert!(opener.open(&sealed).is_ok());
+    let frame = vec![0u8; 4 + 8 + MAX_DC_PAYLOAD];
+    let sealed = sealer.seal(Kind::Frame, &frame);
+    assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed frame of {} bytes", sealed.len());
+}
