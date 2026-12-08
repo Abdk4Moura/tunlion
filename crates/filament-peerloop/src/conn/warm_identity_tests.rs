@@ -9159,6 +9159,7 @@ async fn a_same_uid_reconnect_inherits_the_slot_but_not_the_proof() {
         !conn.link_may_carry("sid-new", false, Some(&target)),
         "the replacement link may carry only after it proves on its own transport"
     );
+}
 
 /// A roster push for a link that is already live, bound to the same secret and
 /// past any slot decision changes nothing, so the known-device handler skips
