@@ -112,6 +112,11 @@ Invariants:
   KEYJOIN     a device in the mesh without an owner-proof enrolment holds a
               redemption that ground truth accepts: signed with the key's secret,
               recorded by an owner-enrolled device that is not cut, in time
+  DEPARTURE   an ephemeral key membership ends at a departure record only for a
+              device that has not heard the member since the record's time; a
+              device that never heard the member honours the record. Cross-member
+              liveness is not gossiped yet, so a member that slept while others
+              kept hearing it cannot be ended by their record
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -157,7 +162,9 @@ Invariants:
               an unfreeze naming an item acts as on the object signed alone
   HISTVIEW    a device counts another's history only as a chain it walked by
               `prev` from the lowest entry it holds, with its held head on it;
-              a fork, a break or a lost head is an alert, and then nothing counts
+              a fork, a break at or below the held head or a lost head is an
+              alert, and then nothing counts. A gap above the held head is
+              incomplete: nothing above it is judged and the head does not move
   FILTER      the inbound filter: a foreign source only as the return of a flow we
               opened through that peer; our addresses only on ports the engine
               allows; never another overlay address; a routed address only under
@@ -2348,16 +2355,16 @@ def batch_check():
 # --- auth keys: redemption, recorders, use counts ---------------------------------------
 
 def departure_check(mutant=None):
-    """One ephemeral membership, one departure, two histories of hearing it."""
+    """One ephemeral membership, one departure, three histories of hearing it."""
     objs, local = genesis()
     key = ("authkey", "k1", ("ci",), 1, 10, True, "pub-k1", "pk1")   # ephemeral
     red = ("redeem", "k1", "x1", 3, 2, "sig:pub-k1", "pop")          # admitted at seq clock 3
     left = ("left", "x1", 5, "pop")                                   # pop signs a departure at 5
-    cases = ((4, False), (7, True))                 # last_heard: after the departure or not
+    # what THIS device heard from the member: before the departure (or never),
+    # the record stands; after it, the record is contradicted and does not count
+    cases = ((0, False), (4, False), (7, True))
     for n, (heard, survives) in enumerate(cases, 1):
-        loc = {d: dict(v) for d, v in local.items()}
-        loc["x1"]["last_heard"] = heard
-        joins = Engine(objs + [key, red, left], loc, 8, seen={"x1": heard}).key_join("x1")
+        joins = Engine(objs + [key, red, left], local, 8, seen={"x1": heard}).key_join("x1")
         live = joins is not None and joins[0] > 8
         if live != survives:
             return n, ("DEPARTURE violated: a departure ended a membership this device "

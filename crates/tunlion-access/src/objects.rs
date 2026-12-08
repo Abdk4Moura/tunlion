@@ -172,6 +172,8 @@ pub enum Object {
     Redeem { key_id: Id, device: Id, nonce: u64, at: Time, signed_by: Option<Id>, recorder: Id },
     KeyRevoke { key_id: Id, at: Time, signer: Signer },
     /// An ephemeral device's departure, signed by the member that saw it go.
+    /// It counts only for a device that has not heard `device` since `at`
+    /// (DEPARTURE); `World::seen` is that evidence, never `Local`.
     Left { device: Id, at: Time, signer: Id },
     /// Items signed together with one confirmation; they count whole or not at
     /// all, and never carry credential changes.
