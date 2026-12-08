@@ -1910,7 +1910,7 @@ mod tests {
             target: "build-server".into(),
             off_cmd: "off".into()
         })
-        .contains("by running there:  off"));
+        .contains("To turn it off, run on build-server:  off"));
     }
 
     /// `{holder}` for every route and ownership row of 2.5.
@@ -1992,7 +1992,7 @@ mod tests {
             },
         ];
         let got = plain_rows(&rows);
-        assert_eq!(got[0], "  jane          open a shell    on this computer   asked 2m ago   wants 3 days");
+        assert_eq!(got[0], "  jane          open a shell    on this computer   asked 2m ago    wants 3 days");
         assert_eq!(got[1], "  ana-laptop    open folders    on build-server    asked 9m ago");
         assert_eq!(hidden_line(2), "2 older requests are hidden:  tunlion requests -v");
         assert_eq!(LIST_FOOTER, "Answer them in a terminal:  tunlion requests");

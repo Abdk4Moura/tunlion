@@ -975,7 +975,7 @@ async fn requests_list(all: bool) -> Result<()> {
             .unwrap_or_default();
         if let Some(id) = ids.first().filter(|_| !live.is_empty()) {
             ui::say(&format!(
-                "  {} requests from an older tunlion are waiting; approve them by their id:  tunlion requests approve {id}",
+                "  {} older requests are waiting (from an earlier tunlion); approve one by its id:  tunlion requests approve {id}",
                 ids.len()
             ));
         }
