@@ -2366,12 +2366,14 @@ def authkey_check():
 # by showing the wider scope (visible=True).
 #
 # This is the older request model: one ask at a time per asker, targets,
-# widening, the rate limit and expiry on a coarse clock (1 step for a shell, 3
-# for a device, standing for the contract's 1 h and 24 h). It stays the check
-# for those rules; the one request model below is the spec for routing, the
-# card, the request's life and the temporary path. Both keep the expiry rule.
+# widening, the rate limit and expiry on a coarse clock of six steps. Its TTLs
+# are counted in those steps, not hours (a shell request lives one step, a files
+# request three, so the expiry transition is reachable inside the clock); the
+# hours rule is the one request model's REQ_TTL_HOURS. It stays the check for
+# targets, widening, the rate limit and that expiry shape; the one request model
+# below is the spec for routing, the card and the request's life.
 
-REQ_TTL = {"shell": 1, "files": 3}
+REQ_TTL_STEPS = {"shell": 1, "files": 3}
 RATE, PERIOD, REQ_CLOCK = 2, 3, 6
 TARGETS = frozenset({"pop", "dvps"})
 
@@ -2400,7 +2402,7 @@ def request_check(mutant=None):
                     succ.append(("ask", None, None, (now, new, grants, frozenset({"D1", "D2"}), asked + 1, serial + 1)))
         if req is not None:
             rid, asker, verb, tgts, until, made = req
-            expired = now - made >= REQ_TTL[verb] and mutant != "no-expiry"
+            expired = now - made >= REQ_TTL_STEPS[verb] and mutant != "no-expiry"
             if expired:
                 succ.append(("expire", None, None, (now, None, grants, frozenset(), asked, serial)))
             for dev in shown:
@@ -2457,7 +2459,7 @@ def req_violation(prev, label, rid, ans, st):
         wider = until > p_req[4] or not tgts <= p_req[3] or RANK_VERB[verb] > RANK_VERB[p_req[2]]
         if wider and not visible:
             return "REQUEST violated: an answer widened the request without showing it"
-        if p_now - p_req[5] >= REQ_TTL[p_req[2]]:
+        if p_now - p_req[5] >= REQ_TTL_STEPS[p_req[2]]:
             return "REQUEST violated: an expired request was answered"
     if label in ("answer", "decline") and shown:
         return "REQUEST violated: an answered request still shows on another device"
@@ -2467,12 +2469,16 @@ def req_violation(prev, label, rid, ans, st):
 # --- requests: routing and the request's life (REQ-*) -------------------------------------
 # Who owns each device, and each person's primary device. device_e is a
 # second person's server; guest holds temporary access to device_c (it ends
-# at TEMP_END) and owns no device here. An answer's signer is the target device
-# itself (its local person accepted on it) or its owner's person.
+# at TEMP_END) and owns no device here. device_s is a paired server, in the
+# fleet but not owner-enrolled (like the engine's dvps), so OWNERSHELL does not
+# apply to it: an ordinary grant carries shell there. person_s holds no
+# credential in this cast. An answer's signer is the target device itself (its
+# local person accepted on it) or its owner's person.
 REQ_PERSON = {"device_a": "person_a", "device_b": "person_a", "device_c": "person_a", "device_d": "person_a",
-              "device_e": "person_b", "device_f": "person_b", "device_g": "person_c", "guest": "guest"}
+              "device_e": "person_b", "device_f": "person_b", "device_g": "person_c", "guest": "guest",
+              "device_s": "person_s"}
 REQ_PRIMARY = {"person_a": "device_a", "person_b": "device_e", "person_c": "device_g"}
-REQ_TARGETS = ("device_a", "device_b", "device_c", "device_d", "device_e", "device_f", "device_g")
+REQ_TARGETS = ("device_a", "device_b", "device_c", "device_d", "device_e", "device_f", "device_g", "device_s")
 REQ_CREDS = (("person_a", "primary"), ("person_a", "passkey"), ("person_b", "primary"), ("person_b", "passkey"))
 TEMP_END = 2
 
@@ -2482,14 +2488,12 @@ TEMP_END = 2
 # returns None there, and lengths falls back to what was asked); one click
 # grants the asked length when it is plain and at most 30 days, else 1 hour
 # when the ask named none or no end (accept_window); and no end is never
-# offered (length.rs, "Never 'no end'"). The model carries the plain lengths
-# its cases use and reads any other value as not plain, so its tables cover a
-# unit the CLI does not take, a leading zero, over five digits, past a year, and
-# the 30-day boundary on both sides.
+# offered (length.rs, "Never 'no end'"). A length is plain when it is 1 to 5
+# ASCII digits with no leading zero, then m, h, d or w, and at most a year
+# (valid_duration and MAX_ASKED_SECS in length.rs).
 REQ_USUAL = ("1h", "today", "7d", "30d")
-REQ_HOURS = {"1h": 1, "2h": 2, "3d": 72, "5w": 840, "7d": 168, "30d": 720,
-             "31d": 744, "45d": 1080}
-REQ_ONE_CLICK_HOURS = 720
+REQ_ONE_CLICK_SECS = 30 * 86400
+REQ_MAX_ASKED_SECS = 365 * 86400
 
 # The at-hand table, written out here on its own so that a bug in at_hand
 # shows: a person's primary key is at hand only on that person's primary, a
@@ -2513,15 +2517,19 @@ REQ_AT_HAND_DEVICES = {
 REQ_CARD_LENGTHS = (
     (None, ("1h", "today", "7d", "30d")),
     ("", ("1h", "today", "7d", "30d")),
+    (" 1h ", ("1h", "today", "7d", "30d")),
     ("1h", ("1h", "today", "7d", "30d")),
     ("today", ("1h", "today", "7d", "30d")),
     ("7d", ("1h", "today", "7d", "30d")),
     ("30d", ("1h", "today", "7d", "30d")),
     ("2h", ("2h", "1h", "today", "7d", "30d")),
+    ("6h", ("6h", "1h", "today", "7d", "30d")),
+    ("1d", ("1d", "1h", "today", "7d", "30d")),
     ("3d", ("3d", "1h", "today", "7d", "30d")),
     ("5w", ("5w", "1h", "today", "7d", "30d")),
     ("31d", ("31d", "1h", "today", "7d", "30d")),
     ("45d", ("45d", "1h", "today", "7d", "30d")),
+    ("720h", ("720h", "1h", "today", "7d", "30d")),
     ("never", ("1h", "today", "7d", "30d")),
     ("90s", ("1h", "today", "7d", "30d")),
     ("0h", ("1h", "today", "7d", "30d")),
@@ -2531,13 +2539,14 @@ REQ_CARD_LENGTHS = (
     ("99999w", ("1h", "today", "7d", "30d")),
 )
 REQ_END_CASES = (
-    ("1h", 0, 1), ("1h", 5, 6), ("2h", 0, 2), ("today", 0, 24), ("today", 23, 24),
-    ("today", 24, 48), ("3d", 0, 72), ("5w", 0, 840), ("7d", 0, 168), ("30d", 0, 720),
-    ("31d", 0, 744), ("45d", 0, 1080),
+    ("1h", 0, 1), ("1h", 5, 6), ("2h", 0, 2), ("6h", 0, 6), ("today", 0, 24),
+    ("today", 23, 24), ("today", 24, 48), ("1d", 0, 24), ("3d", 0, 72), ("5w", 0, 840),
+    ("7d", 0, 168), ("30d", 0, 720), ("31d", 0, 744), ("45d", 0, 1080), ("720h", 0, 720),
 )
 REQ_ONE_CLICK = (
-    (None, "1h"), ("", "1h"), ("never", "1h"),
-    ("1h", "1h"), ("2h", "2h"), ("3d", "3d"), ("30d", "30d"),
+    (None, "1h"), ("", "1h"), ("never", "1h"), (" 1h ", "1h"),
+    ("1h", "1h"), ("2h", "2h"), ("6h", "6h"), ("1d", "1d"), ("3d", "3d"),
+    ("7d", "7d"), ("30d", "30d"), ("720h", "720h"), ("today", None),
     ("31d", None), ("5w", None), ("45d", None), ("90s", None), ("0h", None),
     ("01h", None), ("1y", None), ("100000m", None), ("99999w", None),
 )
@@ -2563,19 +2572,25 @@ REQ_ANSWERERS = {
     ("device_e", "device_d"): {"device_d", "person_a"},
     ("device_b", "device_f"): {"device_f", "person_b"},
     ("guest", "device_c"): {"device_c", "person_a"},
+    ("device_e", "device_s"): {"device_s", "person_s"},
 }
 
 # The one touch's signing order, stated here on its own: the primary key
 # first, then a passkey; a credential whose signing fails or is cancelled is
-# dropped and the ask is routed again.
+# dropped and the ask is routed again. The primary key is at hand only on its
+# own primary (device_a), a passkey anywhere, so each row names its asker.
 REQ_SIGN_CASES = (
-    (frozenset({("person_a", "primary"), ("person_a", "passkey")}), (),
+    (frozenset({("person_a", "primary"), ("person_a", "passkey")}), (), "device_a",
      ("granted", ("person_a", "primary"))),
-    (frozenset({("person_a", "primary"), ("person_a", "passkey")}), (("person_a", "primary"),),
+    (frozenset({("person_a", "primary"), ("person_a", "passkey")}), (("person_a", "primary"),), "device_a",
      ("granted", ("person_a", "passkey"))),
-    (frozenset({("person_a", "passkey"), ("person_b", "passkey")}), (),
+    (frozenset({("person_a", "primary")}), (), "device_a",
+     ("granted", ("person_a", "primary"))),
+    (frozenset({("person_a", "primary")}), (), "device_e",
+     ("target_person", "device_c")),
+    (frozenset({("person_a", "passkey"), ("person_b", "passkey")}), (), "device_e",
      ("granted", ("person_a", "passkey"))),
-    (frozenset({("person_a", "passkey")}), (("person_a", "passkey"),),
+    (frozenset({("person_a", "passkey")}), (("person_a", "passkey"),), "device_e",
      ("target_person", "device_c")),
 )
 
@@ -2592,21 +2607,34 @@ REQ_ROUTE_EXTRA = (
 )
 
 
+def length_secs(wants):
+    """A length in seconds (length_secs in cli/src/api_types.rs): 1 to 5 ASCII
+    digits with no leading zero, then m, h, d or w; None for anything else."""
+    if not isinstance(wants, str) or len(wants) < 2:
+        return None
+    num, unit = wants[:-1], wants[-1]
+    if not (num.isascii() and num.isdigit() and len(num) <= 5 and not num.startswith("0")):
+        return None
+    mul = {"m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}.get(unit)
+    return None if mul is None else int(num) * mul
+
+
 def plain(wants):
-    """A plain length the model carries: the shape valid_duration takes in
-    desktop/common/src/length.rs (1 to 5 digits with no leading zero, then m,
-    h, d or w), no longer than a year. The model holds the plain lengths its
-    cases use, so a value outside REQ_HOURS is not plain to it."""
-    return wants in REQ_HOURS
+    """A plain length of at most a year (valid_duration and MAX_ASKED_SECS in
+    desktop/common/src/length.rs)."""
+    secs = length_secs(wants)
+    return secs is not None and secs <= REQ_MAX_ASKED_SECS
 
 
 def one_click(wants, mutant=None):
     """accept_window: the asked length when it is plain and at most 30 days,
     else 1 hour when the ask named none or no end, else None (the owner
     picks)."""
+    wants = wants.strip() if isinstance(wants, str) else wants
     if wants in (None, "", "never"):
-        return "1h"
-    if plain(wants) and (REQ_HOURS[wants] <= REQ_ONE_CLICK_HOURS or mutant == "one-click-asked"):
+        return None if mutant == "one-click-none" else "1h"
+    secs = length_secs(wants)
+    if secs is not None and (secs <= REQ_ONE_CLICK_SECS or mutant == "one-click-asked"):
         return wants
     return None
 
@@ -2624,11 +2652,13 @@ def req_lengths(wants, mutant=None):
 def req_until(length, now, mutant=None):
     if length == "today":
         return now if mutant == "today-now" else (now // 24 + 1) * 24
-    if length not in REQ_HOURS:
+    secs = length_secs(length)
+    if secs is None:
         # "never" and anything the card does not offer: no end is never
         # offered, and the caller refuses such an answer first.
         return None
-    return now + REQ_HOURS[length] + (1 if mutant == "length-hours-off" else 0)
+    hours = secs // 3600 if secs % 3600 == 0 else secs / 3600
+    return now + hours + (1 if mutant == "length-hours-off" else 0)
 
 
 def req_ttl(verbs, mutant=None):
@@ -2731,11 +2761,15 @@ def req_expiry_cases(mutant=None):
 
 
 def req_sign_cases(mutant=None):
-    for creds, fails, want in REQ_SIGN_CASES:
-        got = sign_route(creds, "device_e", "device_c", "person_a", False, False, "files", set(fails), mutant)
+    for creds, fails, asker, want in REQ_SIGN_CASES:
+        got = sign_route(creds, asker, "device_c", "person_a", False, False, "files", set(fails), mutant)
         if got != want:
-            label = "REQ-ROUTE" if got[0] == "granted" and want[0] != "granted" else "REQ-SIGN"
-            return (f"{label} violated: with {sorted(creds)} at hand and {sorted(fails)} failing, "
+            used_failed = got[0] == "granted" and got[1] in fails
+            if used_failed or (got[0] == "granted" and want[0] != "granted"):
+                label = "REQ-ROUTE"
+            else:
+                label = "REQ-SIGN"
+            return (f"{label} violated: with {sorted(creds)} at hand on {asker} and {sorted(fails)} failing, "
                     f"the one touch signed {got}, not {want}")
     return None
 
@@ -2837,15 +2871,28 @@ def route_violation(creds, asker, target, headless, lock, verb, mutant):
 # length the card does not offer, "never" included, is refused. For a
 # temporary guest the card also shows the effective end, capped by its access
 # end. An answer is the card as signed: (rid, signer, verbs or None for
-# decline, length). A request lives until its TTL (24 h, 1 h for a shell ask);
+# decline, length), where rid is the request's position here and the request
+# hash in the engine. A request lives until its TTL (24 h, 1 h for a shell ask);
 # the clock visits only the first hours, so the 24 h boundary is checked by
 # req_expiry_cases' rows as well.
 # State: (now, requests as (made, verbs, wants), lockdown, grants as (rid,
 # verbs, until), withdrawn, answered, declined); ends past the clock are kept
 # as LIFE_CLOCK + 1.
-REQ_SETUPS = (("device_e", "device_c", False), ("device_e", "device_d", True),
-              ("device_b", "device_f", None), ("guest", "device_c", False))
-REQ_ASKS = ((frozenset({"shell"}), "1h"), (frozenset({"files", "shell"}), "3d"))
+#
+# Shell is asked only of device_s, the paired server that is not owner-enrolled:
+# an owner device refuses shell unless admin opened it (OWNERSHELL, CONTRACT
+# A7), which this model does not decide, so the request path's shell answers are
+# exercised where an ordinary grant carries shell. The owner-device setups ask
+# for files only. The #1061 rebase makes the owner-shell closure the ordinary
+# grant rule and adds the primary target and the locked-primary case; until then
+# this model claims nothing about shell on an owner device.
+REQ_OWNER_ASKS = ((frozenset({"files"}), "3d"),)
+REQ_SERVER_ASKS = ((frozenset({"shell"}), "1h"), (frozenset({"files", "shell"}), "3d"))
+REQ_SETUPS = (("device_e", "device_c", False, REQ_OWNER_ASKS),
+              ("device_e", "device_d", True, REQ_OWNER_ASKS),
+              ("device_b", "device_f", None, REQ_OWNER_ASKS),
+              ("guest", "device_c", False, REQ_OWNER_ASKS),
+              ("device_e", "device_s", False, REQ_SERVER_ASKS))
 REQ_ANSWER_VERBS = (None, frozenset({"files"}), frozenset({"shell"}), frozenset({"files", "shell"}),
                     frozenset({"files", "folders", "shell"}))
 REQ_ANSWER_LENGTHS = ("1h", "today", "2h", "3d", "7d", "30d", "45d")
@@ -2854,7 +2901,7 @@ LIFE_CLOCK = 3
 
 def req_answer(setup, st, ans, mutant=None):
     """The answer rule: the state after `ans` arrives."""
-    asker, target, _ = setup
+    asker, target = setup[0], setup[1]
     now, reqs, lock, grants, withdrawn, answered, declined = st
     rid, signer, verbs, length = ans
     if rid < 1 or rid > len(reqs):
@@ -2902,7 +2949,7 @@ def req_allows(st, verb, mutant=None):
 
 
 def life_violation(setup, prev, ev, st, mutant):
-    asker, target, _ = setup
+    asker, target = setup[0], setup[1]
     now, reqs, lock, grants, withdrawn, answered, declined = st
     if lock:
         for verb in VERBS:
@@ -2985,8 +3032,14 @@ def life_violation(setup, prev, ev, st, mutant):
     return None
 
 
+def req_ask(now, reqs, kept, wants, mutant=None):
+    """A new request supersedes the one before and starts its own clock."""
+    made = reqs[-1][0] if mutant == "ask-keeps-clock" and reqs else now
+    return reqs + ((made, kept, wants),)
+
+
 def life_check(setup, mutant=None):
-    asker, target, headless = setup
+    asker, target, headless, asks = setup
     other = "person_b" if REQ_PERSON[target] == "person_a" else "person_a"
     start = (0, (), False, frozenset(), frozenset(), frozenset(), frozenset())
     seen, stack = {start}, [start]
@@ -2996,11 +3049,11 @@ def life_check(setup, mutant=None):
         succ = [(("lock",), (now, reqs, not lock, grants, withdrawn, answered, declined))]
         if now < LIFE_CLOCK:
             succ.append((("tick",), (now + 1, reqs, lock, grants, withdrawn, answered, declined)))
-        if len(reqs) < len(REQ_ASKS):
-            for verbs, wants in REQ_ASKS:
+        if len(reqs) < len(asks):
+            for verbs, wants in asks:
                 kept = frozenset(v for v in verbs if route((), asker, target, REQ_PERSON[target], headless, lock, v,
                                                            mutant)[0] != "refused")
-                new = reqs + ((now, kept, wants),) if kept else reqs
+                new = req_ask(now, reqs, kept, wants, mutant) if kept else reqs
                 succ.append((("ask", verbs), (now, new, lock, grants, withdrawn, answered, declined)))
         for rid in range(1, len(reqs) + 1):
             succ.append((("withdraw", rid), (now, reqs, lock, grants, withdrawn | {rid}, answered, declined)))
@@ -3575,13 +3628,13 @@ REQUEST_MUTANTS = [
 REQ_ROUTE_MUTANTS = frozenset({
     "lock-routes-card", "one-touch-any-target", "lock-blocks-files", "primary-of-asker",
     "unknown-is-live", "headless-to-person", "primaryless-none", "primary-on-any-device",
-    "passkey-primary-only", "phrase-at-hand", "one-click-asked", "usual-missing",
-    "no-end-offered", "today-now", "length-hours-off", "ttl-hours-off",
+    "passkey-primary-only", "phrase-at-hand", "one-click-asked", "one-click-none",
+    "usual-missing", "no-end-offered", "today-now", "length-hours-off", "ttl-hours-off",
     "answer-never-accepted", "sign-passkey-first", "sign-fail-grants", "answer-after-expiry",
 })
 REQ_LIFE_MUTANTS = frozenset({
     "lock-routes-card", "one-touch-any-target", "lock-blocks-files", "lock-answer-overrides",
-    "owner-any-device", "asker-answers", "withdraw-ignored", "answer-replay",
+    "owner-any-device", "asker-answers", "ask-keeps-clock", "withdraw-ignored", "answer-replay",
     "decline-stays-open", "answer-superseded", "card-widen", "sign-wants-not-pick",
     "grant-ignores-end", "answer-after-expiry", "temp-after-end", "temp-outlives",
 })
@@ -3602,12 +3655,14 @@ REQ_MUTANTS = [
     ("passkey-primary-only", "REQ-AT-HAND", "a passkey counts only on its primary"),
     ("phrase-at-hand", "REQ-AT-HAND", "the phrase counts without a prompt"),
     ("one-click-asked", "REQ-ONE-CLICK", "one click grants a length past 30 days"),
+    ("one-click-none", "REQ-ONE-CLICK", "one click on an ask that named no length grants nothing"),
     ("usual-missing", "REQ-LENGTH", "the card omits 7 days"),
     ("no-end-offered", "REQ-LENGTH", "the card offers no end"),
     ("today-now", "REQ-END", "Today ends now, not at local midnight"),
     ("length-hours-off", "REQ-END", "a plain length grants an hour too many"),
     ("ttl-hours-off", "REQ-TTL", "a request's TTL is the other verb's"),
     ("answer-after-expiry", "REQ-EXPIRY", "an answer arrives after the request's TTL"),
+    ("ask-keeps-clock", "REQ-EXPIRY", "a new request keeps the request before it as its start"),
     ("withdraw-ignored", "REQ-WITHDRAW", "a withdrawn request can be answered"),
     ("answer-replay", "REQ-ONCE", "an answer can be counted twice"),
     ("decline-stays-open", "REQ-ONCE", "a decline leaves the request open"),
