@@ -299,6 +299,7 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
         locked: in_flight.is_some(),
         done: r.done.clone().unwrap_or_default().into(),
         done_dot: false,
+        choosing_open: false,
         spoken: ux::card_spoken(&a.peer, verb, &on, if at.person.is_some() { Some(kind) } else { None }, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
     }
 }
@@ -388,6 +389,7 @@ pub(crate) fn signed_ask_row(
         locked: in_flight.is_some(),
         done: done.into(),
         done_dot,
+        choosing_open: false,
         spoken: ux::card_spoken(&q.asker, q.verb, &on, Some(kind_word), &ago, q.wants.as_deref(), &label, &end, focused).into(),
     }
 }
@@ -549,7 +551,7 @@ pub(crate) fn read_requests() -> Option<RequestsReport> {
 /// yours (the card's kind word). A failed read leaves the kind word out.
 fn read_peers() -> HashMap<String, bool> {
     common::run_json(&["devices", "--json"], Duration::from_secs(8))
-        .map(|v| window_model::devices(&v).into_iter().map(|d| (d.name, window_model::is_mine(&d))).collect())
+        .map(|v| window_model::devices(&v).into_iter().map(|d| { let mine = window_model::is_mine(&d); (d.name, mine) }).collect())
         .unwrap_or_default()
 }
 
@@ -731,7 +733,6 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, key: i32, accept: bool) {
     let w = ui.as_weak();
     let st = st.clone();
     let req2 = req.clone();
-    let timer_label = label.clone();
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
@@ -753,7 +754,7 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, key: i32, accept: bool) {
         k.stop();
         note(&format!("answer {}: {:?}", result.id, result.outcome));
         let Some(ui) = w.upgrade() else { return };
-        let done = model::done_line(result.outcome, &timer_label);
+        let done = model::done_line(result.outcome, &req2.pick);
         {
             let mut s = st.borrow_mut();
             s.in_flight = None;
@@ -1316,16 +1317,16 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
                     id: 9,
                     peer: g("peer").into(),
                     what: g("count").into(),
-                    title: format!("{} wants to send you {}", g("peer"), g("count")),
-                    sub: format!("on this Mac · your device · asked {} ago", g("ago")),
+                    title: format!("{} wants to send you {}", g("peer"), g("count")).into(),
+                    sub: format!("on this Mac · your device · asked {} ago", g("ago")).into(),
                     asker_note: SharedString::default(),
                     warn: SharedString::default(),
-                    note: format!("{} · {} · saves to ~/Downloads", g("names"), g("size")),
+                    note: format!("{} · {} · saves to ~/Downloads", g("names"), g("size")).into(),
                     lockdown: SharedString::default(),
                     accept_label: "Accept".into(),
-                    accept_spoken: format!("Accept {} from {}", g("count"), g("peer")),
+                    accept_spoken: format!("Accept {} from {}", g("count"), g("peer")).into(),
                     decline_label: "Decline".into(),
-                    decline_spoken: format!("Decline {}'s request to send files", g("peer")),
+                    decline_spoken: format!("Decline {}'s request to send files", g("peer")).into(),
                     change_spoken: SharedString::default(),
                     until: SharedString::default(),
                     kind: 1,
@@ -1340,7 +1341,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
                     done: SharedString::default(),
                     done_dot: false,
                     choosing_open: false,
-                    spoken: format!("{} wants to send you {}", g("peer"), g("count")),
+                    spoken: format!("{} wants to send you {}", g("peer"), g("count")).into(),
                 });
             }
             ui.set_waiting(ui.get_waiting() + 1);

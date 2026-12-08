@@ -367,8 +367,8 @@ fn signed_card(s: &State, r: &SignedRow) -> AskRow {
     }
     if at_key("/proof_unavailable") {
         row.owner_ready = false;
-        row.owner_why = ux::proof_unavailable(window_model::proof_word()).into();
-        row.accept_spoken = ux::accept_unavailable_spoken(window_model::proof_word(), row.owner_why.as_str()).into();
+        row.owner_why = ux::proof_unavailable(wm::proof_word()).into();
+        row.accept_spoken = ux::accept_unavailable_spoken(wm::proof_word(), row.owner_why.as_str()).into();
     }
     row
 }
@@ -1250,7 +1250,7 @@ impl State {
         let lens = crate::ask_lengths(a.wants.as_deref());
         let p = self.picked.get(&key).copied().unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len().saturating_sub(1));
         let req = common::answer::AnswerRequest {
-            nonce: format!("window-{key}-{self.now}"),
+            nonce: format!("window-{key}-{}", self.now),
             at: self.now,
             id: a.id,
             peer: a.peer.clone(),
@@ -2337,7 +2337,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         _ => {}
     }
     match key {
-        "choosing" => c.st.borrow_mut().picked.insert(key_of(1), 2),
+        "choosing" => {
+            c.st.borrow_mut().picked.insert(key_of(1), 2);
+        }
         "touch" => {
             let k = key_of(3);
             if let Some(p) = c.st.borrow_mut().preview.as_mut() {
