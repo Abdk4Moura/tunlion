@@ -2777,10 +2777,13 @@ pub(crate) async fn send_cmd(
                     // A room send names no device: the room is the rendezvous
                     // the user chose, and the offer goes to whoever joined it,
                     // as before. The proof gate is for DEVICE-targeted sends.
-                    let room_send = known_target.is_none() && key_target.is_none() && !fleet_target;
                     // A fleet transfer is authorized ONLY by the fleet session's
                     // proof: the shared rendezvous secret is not an identity.
-                    let may = if room_send {
+                    let may = if room_send(
+                        known_target.is_some(),
+                        key_target.is_some(),
+                        fleet_target,
+                    ) {
                         true
                     } else if fleet_target {
                         fleet_proven
@@ -3159,7 +3162,11 @@ pub(crate) async fn send_cmd(
                 // again; a channel match alone accepts nothing.
                 Some("file-accept" | "delivery-ack" | "file-decline")
                     if !(conn.is_active(&pid)
-                        && if known_target.is_none() && key_target.is_none() && !fleet_target {
+                        && if room_send(
+                            known_target.is_some(),
+                            key_target.is_some(),
+                            fleet_target,
+                        ) {
                             true
                         } else if fleet_target {
                             fleet_proven_now(
@@ -3208,7 +3215,11 @@ pub(crate) async fn send_cmd(
                     // Transfer divergence: I believe it complete; the peer
                     // holds fewer bytes, the END/tail was lost. Re-offer.
                     let trusted = conn.is_active(&pid)
-                        && if fleet_target {
+                        && (room_send(
+                            known_target.is_some(),
+                            key_target.is_some(),
+                            fleet_target,
+                        ) || if fleet_target {
                             fleet_proven_now(
                                 fleet_target,
                                 &fleet_sess,
@@ -3219,7 +3230,7 @@ pub(crate) async fn send_cmd(
                         } else {
                             proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
                                 || conn.link_may_carry(&pid, use_code, known_target.as_ref())
-                        };
+                        });
                     if let (true, Some(obj)) = (trusted, v["transfers"].as_object()) {
                         let mut out = outgoing.lock().await;
                         for o in out.iter_mut() {
@@ -3239,10 +3250,11 @@ pub(crate) async fn send_cmd(
                                             o.name, o.size
                                         ),
                                     ));
-                                    let may = if known_target.is_none()
-                                        && key_target.is_none()
-                                        && !fleet_target
-                                    {
+                                    let may = if room_send(
+                                        known_target.is_some(),
+                                        key_target.is_some(),
+                                        fleet_target,
+                                    ) {
                                         true
                                     } else if fleet_target {
                                         fleet_proven_now(
@@ -3362,7 +3374,11 @@ pub(crate) async fn send_cmd(
                 // and is closing the link: a refusal (exit 4), not a lost peer.
                 Some("link-revoked")
                     if conn.is_active(&pid)
-                        && (proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                        && (room_send(
+                            known_target.is_some(),
+                            key_target.is_some(),
+                            fleet_target,
+                        ) || proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
                             || conn.link_may_carry(&pid, use_code, known_target.as_ref())) =>
                 {
                     ui::clear_sticky();
@@ -3381,7 +3397,11 @@ pub(crate) async fn send_cmd(
                 Some("pair-proof-ack") => {
                     if v["ok"].as_bool() == Some(false) {
                         let trusted = conn.is_active(&pid)
-                            && if fleet_target {
+                            && (room_send(
+                                known_target.is_some(),
+                                key_target.is_some(),
+                                fleet_target,
+                            ) || if fleet_target {
                                 fleet_proven_now(
                                     fleet_target,
                                     &fleet_sess,
@@ -3392,7 +3412,7 @@ pub(crate) async fn send_cmd(
                             } else {
                                 proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
                                     || conn.link_may_carry(&pid, use_code, known_target.as_ref())
-                            };
+                            });
                         if !trusted {
                             continue;
                         }
@@ -3624,7 +3644,11 @@ pub(crate) async fn send_cmd(
                 // from here on is someone deciding, so the no-answer clock stops.
                 Some("file-pending") => {
                     if !(conn.is_active(&pid)
-                        && if fleet_target {
+                        && (room_send(
+                            known_target.is_some(),
+                            key_target.is_some(),
+                            fleet_target,
+                        ) || if fleet_target {
                             fleet_proven_now(
                                 fleet_target,
                                 &fleet_sess,
@@ -3635,7 +3659,7 @@ pub(crate) async fn send_cmd(
                         } else {
                             proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
                                 || conn.link_may_carry(&pid, use_code, known_target.as_ref())
-                        })
+                        }))
                     {
                         continue;
                     }
@@ -3733,7 +3757,11 @@ pub(crate) async fn send_cmd(
                         .unwrap_or_default();
                     // A cancel names the file, so it goes only to a link that
                     // proved it is the target.
-                    let cancel_ok = if known_target.is_none() && key_target.is_none() && !fleet_target {
+                    let cancel_ok = if room_send(
+                        known_target.is_some(),
+                        key_target.is_some(),
+                        fleet_target,
+                    ) {
                         true
                     } else {
                         conn.active.as_ref().is_some_and(|p| {
@@ -3859,10 +3887,11 @@ pub(crate) async fn send_cmd(
                             ui::debug(&format!(
                                 "  resume skipped: no live transport for {pid}, awaiting next repair cycle"
                             ));
-                        } else if !(if known_target.is_none()
-                            && key_target.is_none()
-                            && !fleet_target
-                        {
+                        } else if !(if room_send(
+                            known_target.is_some(),
+                            key_target.is_some(),
+                            fleet_target,
+                        ) {
                             true
                         } else if fleet_target {
                             fleet_proven_now(
@@ -4298,6 +4327,13 @@ const WARM_FLUSH_BOUND: Duration = Duration::from_secs(5);
 /// nowhere in this input.
 pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool) -> bool {
     link_may_carry || proven
+}
+
+/// A send that names no device: the room is the rendezvous the user chose, so
+/// the device-target proof gate does not apply (the offer goes to whoever
+/// joined the room, as it always did).
+pub(crate) fn room_send(known_target: bool, key_target: bool, fleet: bool) -> bool {
+    !known_target && !key_target && !fleet
 }
 
 /// Is this pid a fleet sibling that proved on THIS exact transport? The shared
