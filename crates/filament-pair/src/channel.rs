@@ -46,7 +46,8 @@
 //! Functional core only. The CLI transport (filament-transport `net.rs`) and
 //! the browser (through the wasm module) drive it.
 
-use crate::{wipe, OsRngCompat, KEM_CIPHERTEXT_LEN, KEM_DK_LEN, KEM_KEY_LEN};
+use crate::{OsRngCompat, KEM_CIPHERTEXT_LEN, KEM_DK_LEN, KEM_KEY_LEN};
+use zeroize::Zeroize;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
@@ -141,7 +142,7 @@ pub struct Offerer {
 
 impl Drop for Offerer {
     fn drop(&mut self) {
-        wipe(&mut self.dk[..]);
+        self.dk[..].zeroize();
     }
 }
 
@@ -151,7 +152,7 @@ impl Offerer {
         let mut seed = [0u8; 64];
         OsRngCompat.fill_bytes(&mut seed);
         let out = Self::from_seed(seed);
-        wipe(&mut seed);
+        seed.zeroize();
         out
     }
 
@@ -174,9 +175,9 @@ impl Offerer {
         let dk = libcrux_ml_kem::mlkem768::MlKem768PrivateKey::from(&*self.dk);
         let mut ss = libcrux_ml_kem::mlkem768::portable::decapsulate(&dk, &parsed);
         let mut dk: [u8; KEM_DK_LEN] = dk.into();
-        wipe(&mut dk);
+        dk.zeroize();
         let keys = derive(&ss, &self.ek, ct, fp_offerer, fp_answerer, true);
-        wipe(&mut ss);
+        ss.zeroize();
         Ok(keys)
     }
 }
@@ -187,7 +188,7 @@ pub fn answer(offer: &[u8], fp_offerer: &str, fp_answerer: &str) -> Result<(Vec<
     let mut coins = [0u8; 32];
     OsRngCompat.fill_bytes(&mut coins);
     let out = answer_with_coins(offer, fp_offerer, fp_answerer, coins);
-    wipe(&mut coins);
+    coins.zeroize();
     out
 }
 
@@ -206,7 +207,7 @@ pub fn answer_with_coins(
     }
     let (ct, mut ss) = libcrux_ml_kem::mlkem768::portable::encapsulate(&parsed, coins);
     let keys = derive(&ss, ek, ct.as_slice(), fp_offerer, fp_answerer, false);
-    wipe(&mut ss);
+    ss.zeroize();
     Ok((frame(ANSWER, ct.as_slice()), keys))
 }
 
@@ -260,8 +261,8 @@ fn derive(ss: &[u8], ek: &[u8], ct: &[u8], fp_offerer: &str, fp_answerer: &str, 
         sealer: Sealer { aead: ChaCha20Poly1305::new(Key::from_slice(send)), next: 0 },
         opener: Opener { aead: ChaCha20Poly1305::new(Key::from_slice(recv)), next: 0 },
     };
-    wipe(&mut o2a);
-    wipe(&mut a2o);
+    o2a.zeroize();
+    a2o.zeroize();
     keys
 }
 
@@ -309,7 +310,7 @@ impl Sealer {
             .aead
             .encrypt(&nonce(counter), plain.as_slice())
             .expect("ChaCha20-Poly1305 seals any length a DataChannel carries");
-        wipe(&mut plain);
+        plain.zeroize();
         let mut out = Vec::with_capacity(COUNTER + sealed.len());
         out.extend_from_slice(&counter.to_be_bytes());
         out.extend_from_slice(&sealed);
@@ -339,7 +340,7 @@ impl Opener {
         let kind = Kind::from_byte(plain[0]).ok_or(ChannelError::Unsealed)?;
         self.next = counter.checked_add(1).ok_or(ChannelError::Unsealed)?;
         let body = plain[1..].to_vec();
-        wipe(&mut plain);
+        plain.zeroize();
         Ok((kind, body))
     }
 }

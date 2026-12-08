@@ -62,6 +62,8 @@ Mutants (each must be caught):
   transcript-free  the KDF does not bind the transcript
   mac-on-spake     the confirmation MAC is keyed by K_spake2, so it does not
                    authenticate the KEM exchange
+  decap-received-ek D's transcript names the encapsulation key it received
+                   instead of its own, so a substituted key goes unbound
 
 STATE <-> CODE MAPPING
   crates/filament-pair/src/lib.rs   `Session` (start, finish, ciphertext,

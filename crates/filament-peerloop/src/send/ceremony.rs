@@ -819,7 +819,7 @@ impl Ceremony {
                         return Inbound::Abort("malformed key-exchange ciphertext (abort)".to_string());
                     }
                 }
-                let Some(k) = self.session.key().cloned() else {
+                let Some(k) = self.session.key().map(|k| zeroize::Zeroizing::new(k.clone())) else {
                     return Inbound::Abort(
                         "confirmation arrived before key exchange (abort)".to_string(),
                     );

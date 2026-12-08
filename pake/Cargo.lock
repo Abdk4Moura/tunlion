@@ -257,6 +257,7 @@ dependencies = [
  "sha2",
  "spake2",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]

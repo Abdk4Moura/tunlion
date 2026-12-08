@@ -1257,6 +1257,7 @@ dependencies = [
  "sha2 0.10.9",
  "spake2",
  "wasm-bindgen",
+ "zeroize",
 ]
 
 [[package]]
@@ -4308,6 +4309,7 @@ dependencies = [
  "webrtc",
  "windows-sys 0.59.0",
  "wintun",
+ "zeroize",
 ]
 
 [[package]]
