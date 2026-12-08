@@ -1350,7 +1350,11 @@ device's local settings or switches.
   object states and never where the key is held: the recovery phrase is rank 3,
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
-  word for people, not a rule), owner-device keys rank 1. A key held on a
+  word for people, not a rule), owner-device keys rank 1. On macOS the CLI
+  creates that key with `owner add-passkey` (no key argument) in the Secure
+  Enclave behind Touch ID, and the assertion it produces verifies like any
+  passkey's: the hosted origin and the presence flags are a convention the CLI
+  writes, not an attestation (docs/design-access.md section 4). A key held on a
   device counts for nothing while that device is cut, at any rank: a rank-1
   freeze of the primary suspends its key until its rank-2 counter-freeze of
   the freezing key's device ends that freeze. The genesis is always the
