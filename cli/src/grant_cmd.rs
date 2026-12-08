@@ -124,6 +124,10 @@ pub(crate) fn grant_text(g: &Grant) -> String {
     ))
 }
 
+/// What a shell grant on this device prints when it is an owner device.
+pub(crate) const PRIMARY_SHELL_LINE: &str =
+    "This is your primary device. A shell here can act as you, e.g. approve devices.";
+
 /// The one line a shell grant on an owner device prints after "ok grant":
 /// who may now open a shell there, in names, never keys. `None` for any other
 /// grant. Pure but for the names this device gave.
@@ -143,7 +147,8 @@ pub(crate) fn owner_shell_warning(
         Grantee::Mesh(_) => "every device in that mesh".into(),
     };
     let (on, account) = match &g.target {
-        Target::Device(t) if t == me => ("this device".to_string(), "you"),
+        // On this device, the owner's own words: what a shell here means.
+        Target::Device(t) if t == me => return Some(PRIMARY_SHELL_LINE.to_string()),
         Target::Device(t) => (named(t, "that owner device"), "its user"),
         Target::All => ("owner devices".to_string(), "their users"),
         Target::Group(n) => (format!("owner devices in group {n}"), "their users"),
@@ -850,11 +855,12 @@ mod tests {
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("that device may open a shell on this device as you.")
+            Some(PRIMARY_SHELL_LINE)
         );
         assert_eq!(
-            owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("every device in group ci may open a shell on this device as you.")
+            owner_shell_warning(&g(Grantee::All, shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
+            Some(PRIMARY_SHELL_LINE),
+            "a shell grant here for every device at once warns the same, once"
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| false), None);
         assert_eq!(
