@@ -1,9 +1,11 @@
 //! The Touch ID helper process (docs/design-access.md section 4).
 //!
 //! The helper is `tunlion-touchid`, installed beside the tunlion binary by the
-//! same artifact. The CLI runs it from that directory only, never from `PATH`.
-//! A platform without the helper answers as if it were absent, so the caller
-//! asks for the owner-device key or the recovery phrase exactly as before.
+//! same artifact. The CLI runs it from that directory only, never from `PATH`,
+//! and only after src/touchid.rs matches it against the digest pinned at build
+//! time. A platform without the helper answers as if it were absent, so the
+//! caller asks for the owner-device key or the recovery phrase exactly as
+//! before.
 //!
 //! Nothing here decides anything about keys or assertions: it runs the helper
 //! and returns what it printed. The assertion is built and verified in
@@ -43,6 +45,9 @@ fn run(args: &[std::ffi::OsString]) -> Result<serde_json::Value> {
     use anyhow::Context as _;
 
     let helper = helper_path().ok_or_else(|| anyhow::anyhow!("the Touch ID helper ({HELPER_NAME}) is not installed beside tunlion"))?;
+    if let Err(why) = crate::touchid::check_helper(&helper) {
+        anyhow::bail!("{why}");
+    }
     let out = crate::platform::command(&helper)
         .args(args)
         .output()
@@ -113,4 +118,38 @@ pub(crate) fn sign_message(sealed: &Path, message: &[u8]) -> Result<Vec<u8>> {
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn sign_message(_sealed: &Path, _message: &[u8]) -> Result<Vec<u8>> {
     anyhow::bail!("a Touch ID owner key is available on macOS only")
+}
+
+#[cfg(all(test, touchid_ci, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    /// Run by the macOS helper workflow: this test binary was built with the
+    /// pin (TUNLION_TOUCHID_HELPER) and the helper was copied beside it. It
+    /// passes the pin, answers create, and signs nothing from a file that is
+    /// not a sealed key. The real enclave prompt is checked by hand.
+    #[test]
+    fn the_pinned_helper_beside_this_binary_runs() {
+        assert!(crate::touchid::available(), "the pinned helper beside this binary is offered");
+        let dir = std::env::temp_dir().join(format!(
+            "tunlion-touchid-run-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sealed = dir.join("touchid-key.bin");
+        match create_key(&sealed) {
+            Ok(public) => {
+                assert_eq!(public.len(), 33);
+                assert!(sealed.is_file(), "create wrote the sealed key");
+                // Not a sealed key: the helper refuses it before any prompt.
+                let garbage = dir.join("garbage.bin");
+                std::fs::write(&garbage, [0u8; 8]).unwrap();
+                let e = sign_message(&garbage, b"message").unwrap_err();
+                assert!(!e.to_string().is_empty());
+            }
+            // A Mac without a Secure Enclave: create refuses, nothing was made.
+            Err(e) => assert!(format!("{e:#}").contains("no Secure Enclave"), "{e:#}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

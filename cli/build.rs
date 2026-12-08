@@ -24,6 +24,13 @@ fn watch_if_exists(path: &str) {
     }
 }
 
+// The Mach-O covered-bytes parser, shared with the runtime check in
+// src/touchid.rs. In the build script only a macOS build reads it, so a Linux
+// build script sees no use of it.
+#[allow(dead_code)]
+#[path = "src/touchid_digest.rs"]
+mod touchid_digest;
+
 #[path = "build_profile.rs"]
 mod build_profile_path;
 
@@ -93,5 +100,25 @@ fn main() {
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if matches!(os.as_str(), "linux" | "macos" | "windows" | "android") {
         println!("cargo:rustc-cfg=l3");
+    }
+
+    // The Touch ID helper this binary may run (src/touchid.rs): its digest is
+    // pinned here from the helper built for the same release
+    // (cli/macos/touchid/build.sh). A macOS build without it has no Touch ID.
+    println!("cargo:rustc-check-cfg=cfg(touchid_ci)");
+    println!("cargo:rerun-if-env-changed=TUNLION_TOUCHID_HELPER");
+    if os == "macos" {
+        if let Ok(helper) = std::env::var("TUNLION_TOUCHID_HELPER") {
+            println!("cargo:rerun-if-changed={helper}");
+            let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_TOUCHID_HELPER {helper}: {e}"));
+            let covered = touchid_digest::covered_bytes(&bytes)
+                .unwrap_or_else(|e| panic!("TUNLION_TOUCHID_HELPER {helper}: {e}"));
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(touchid_digest::DIGEST_DOMAIN);
+            h.update(&covered);
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            println!("cargo:rustc-env=TUNLION_TOUCHID_DIGEST={hex}");
+        }
     }
 }

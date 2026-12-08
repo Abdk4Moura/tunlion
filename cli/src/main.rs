@@ -174,6 +174,8 @@ pub(crate) use update_cmd::update_cmd;
 mod owner_proof;
 /// The macOS Touch ID owner key (a Secure Enclave passkey behind Touch ID).
 mod touchid;
+/// The bytes of the Touch ID helper that its pinned digest covers.
+mod touchid_digest;
 /// Device lookups and views.
 mod device_view;
 pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};

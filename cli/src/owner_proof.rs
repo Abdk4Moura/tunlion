@@ -1380,6 +1380,12 @@ pub(crate) fn signing_bytes_for(object: &Object, signer: &PublicKey) -> Vec<u8> 
     Signed::sign(object.clone(), signer.clone(), |_| Vec::new()).signing_bytes()
 }
 
+/// The line the prompt prints when the Touch ID arm signed nothing. Prose
+/// only: no command and no key, so the next credential can be offered.
+pub(crate) fn touchid_failure_line(error: &anyhow::Error) -> String {
+    format!("  Touch ID did not sign: {error:#}. Use another owner credential.")
+}
+
 /// The Touch ID arm of the interactive prompt: offer it only when the caller
 /// allowed it for this object and a live key is held here, ask once, and sign.
 /// A cancel, a missing helper or a signature that does not verify signs
@@ -1402,9 +1408,7 @@ fn prompt_touchid(
     match sign(config_dir, object.clone(), verifier) {
         Ok(signed) => Ok(Some(signed)),
         Err(e) => {
-            ui::say(&format!(
-                "  Touch ID did not sign: {e:#}. Use another owner credential."
-            ));
+            ui::say(&touchid_failure_line(&e));
             Ok(None)
         }
     }
