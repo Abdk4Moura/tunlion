@@ -118,8 +118,12 @@ impl Tracker {
         let ids: BTreeSet<u64> = r.asks.iter().map(|a| a.id).collect();
         let new: Vec<Pending> = r.asks.iter().map(Pending::from).filter(|p| self.seen.get(&p.id) != Some(p)).collect();
         self.seen = r.asks.iter().map(|a| (a.id, Pending::from(a))).collect();
-        // Answered elsewhere: take the notification down.
+        // Answered elsewhere: take the ask notification down. A signed
+        // request's notification is judged below, by its own id.
         self.shown.retain(|s| {
+            if s.key.starts_with("req-") {
+                return true;
+            }
             let live = s.asks.iter().any(|a| ids.contains(&a.id));
             if !live {
                 up.withdraw.push(s.key.clone());
@@ -510,7 +514,10 @@ mod tests {
         let mut lines = Vec::new();
         walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false }), &mut lines);
         for x in a.iter().map(Pending::from).map(|p| one(&p, 1000)) {
-            lines.extend([x.title, x.body, x.accept.unwrap_or_default()]);
+            // A notification wraps; its widest line is what matters.
+            lines.extend(x.title.lines().map(str::to_string));
+            lines.extend(x.body.lines().map(str::to_string));
+            lines.push(x.accept.unwrap_or_default());
         }
         let widest = lines.iter().max_by_key(|l| l.chars().count()).unwrap();
         println!("widest line: {widest:?} ({} characters)", widest.chars().count());
