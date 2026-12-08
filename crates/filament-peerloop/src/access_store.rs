@@ -4745,7 +4745,7 @@ mod tests {
             .unwrap();
         }
         let links = a.store().history(&a_dev);
-        let head = |i: usize| Head { len: i + 1, hash: links[i].hash };
+        let head = |i: usize| Head { len: i as u64 + 1, hash: links[i].hash };
 
         let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
         for i in 0..2 {
