@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Lockdown, end to end on one host: a primary device in lockdown refuses every
+# remote shell whatever it granted, ends the one already open, still accepts
+# files, and only a command run on it turns lockdown off. Standalone,
+# hermetic, fixture port 8291 ONLY.
+#
+#   TUNLION_BIN=/path/to/tunlion ./lockdown-gates.sh
+#
+# Topology: alpha is the primary device (it holds the owner key) and serves;
+# bravo is enrolled with a shell grant on alpha.
+#
+# Gates:
+#   A  the granted shell streams before lockdown                (positive control)
+#   B  `tunlion set lockdown on` at alpha ends the open shell: nonzero, with
+#      "in lockdown" on the initiator's stderr, within the recheck grace
+#   C  a new shell is refused, by name, with the way off and the files line,
+#      and never as "can't reach"
+#   D  alpha's status says it is locked down (text and --json)
+#   E  files still arrive at alpha while it is locked down
+#   F  `tunlion set lockdown off` at alpha: the granted shell runs again
+set -uo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+CLI_DIR="$(dirname "$HERE")"
+BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
+PORT=8291
+SERVER="http://127.0.0.1:$PORT"
+PYV="${TUNLION_TEST_VENV:-python3}"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/wt-lockdown.XXXXXX")"
+DA="$WORK/A"
+GRACE=15   # > the 5 s recheck, with slack for a slow box
+
+source "$HERE/lib/fixture.sh"
+trap fixture_cleanup EXIT
+
+start_backend
+init_owner "$DA"
+start_acceptor "$DA"
+enroll_delegate bravo --allow transfer,shell
+
+at_alpha() { env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" "$@"; }
+from_bravo() { env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" "$@"; }
+shell_tick() {
+  from_bravo shell alpha -- 'for i in $(seq 1 60); do echo TICK-$i; sleep 1; done'
+}
+
+say A
+shell_tick >"$WORK/pty.out" 2>"$WORK/pty.err" &
+SHELL_PID=$!; FIX_PIDS+=($SHELL_PID)
+sleep 6
+if tail -3 "$WORK/pty.out" | grep -q "TICK-"; then
+  ok "gateA: the granted shell streams before lockdown"
+else
+  bad "gateA: shell never established, the rest proves nothing"
+  tail -5 "$WORK/pty.err"
+  exit 1
+fi
+
+say B
+at_alpha set lockdown on >"$WORK/on.out" 2>&1; on_rc=$?
+cat "$WORK/on.out"
+sleep "$GRACE"
+wedged=0
+if kill -0 "$SHELL_PID" 2>/dev/null; then wedged=1; kill "$SHELL_PID" 2>/dev/null; fi
+wait "$SHELL_PID" 2>/dev/null; rc=$?
+echo "## set rc=$on_rc; shell rc=$rc wedged=$wedged; stderr: $(tail -3 "$WORK/pty.err" | tr '\n' ' ')"
+if [ "$on_rc" != 0 ]; then bad "gateB: tunlion set lockdown on failed (rc $on_rc)"
+elif [ "$wedged" = 1 ]; then bad "gateB: the open shell kept running ${GRACE}s after lockdown"
+elif [ "$rc" = 0 ]; then bad "gateB: the cut shell exited 0 (false success)"
+elif grep -q "in lockdown" "$WORK/pty.err"; then ok "gateB: lockdown ended the open shell, nonzero, saying why"
+else bad "gateB: the shell ended without the lockdown reason"; fi
+
+say C
+fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
+  shell alpha -- echo SHELL-MARK-C </dev/null
+rcC=$(fs_rc); fs_out >"$WORK/C.out"; cat "$WORK/C.out"
+if grep -q SHELL-MARK-C "$WORK/C.out"; then bad "gateC1: a locked-down device opened a shell"
+elif [ "$rcC" != 0 ] && ! grep -q "can't reach" "$WORK/C.out"; then ok "gateC1: refused (rc $rcC), not reported as unreachable"
+else bad "gateC1: rc=$rcC"; fi
+if grep -q "alpha is in lockdown, so it refuses shells and folders" "$WORK/C.out" \
+   && grep -q "by running there:  tunlion set lockdown off" "$WORK/C.out" \
+   && grep -q "Sending files still works:  tunlion send <file> --to alpha" "$WORK/C.out"; then
+  ok "gateC2: the refusal names lockdown, the way off and the files line"
+else bad "gateC2: the lockdown refusal text is missing"; fi
+if grep -qi "primary" "$WORK/C.out"; then bad "gateC3: the refusal names the primary device"
+else ok "gateC3: the refusal does not say what kind of device alpha is"; fi
+
+say D
+at_alpha status >"$WORK/D.out" 2>&1
+at_alpha status --json >"$WORK/D.json" 2>/dev/null
+if grep -q "Locked down: no remote access to this device" "$WORK/D.out" \
+   && "$PYV" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["lockdown"] is True else 1)' "$WORK/D.json"; then
+  ok "gateD: status says alpha is locked down (text and --json)"
+else bad "gateD: status does not say it: $(head -5 "$WORK/D.out" | tr '\n' ' ')"; fi
+
+say E
+echo "lockdown files $$" >"$WORK/while-locked.txt"
+timeout 60 env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" send "$WORK/while-locked.txt" --to alpha \
+  >"$WORK/E.out" 2>&1 </dev/null; rcE=$?
+sleep 1
+if [ "$rcE" = 0 ] && [ -f "$WORK/Adrop/while-locked.txt" ]; then ok "gateE: files still arrive while locked down"
+else bad "gateE: send rc=$rcE: $(tail -3 "$WORK/E.out" | tr '\n' ' ')"; fi
+
+say F
+at_alpha set lockdown off >"$WORK/off.out" 2>&1
+sleep 2
+fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
+  shell alpha -- echo SHELL-MARK-F </dev/null
+if [ "$(fs_rc)" = 0 ] && fs_out | grep -q SHELL-MARK-F; then ok "gateF: lockdown off, the granted shell runs again"
+else bad "gateF: rc=$(fs_rc): $(fs_out | tail -3 | tr '\n' ' ')"; fi
+
+echo
+echo "lockdown gates: $PASS passed, $FAIL failed${FAILED:+ ($FAILED )}"
+echo "work: $WORK"
+[ "$FAIL" = 0 ]
