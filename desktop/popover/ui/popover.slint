@@ -176,12 +176,13 @@ export component Popover inherits Window {
                             }
                         }
                     }
-                    if root.phase == "loading": Text {
-                        text: "Loading";
-                        font-size: TypeSize.small;
-                        color: Theme.sub;
+                    if root.phase == "loading": HorizontalLayout {
                         height: 36px;
-                        vertical-alignment: center;
+                        alignment: start;
+                        Mark {
+                            size: 16px;
+                            pulse: true;
+                        }
                     }
                     if root.note != "": HorizontalLayout {
                         spacing: Space.s8;

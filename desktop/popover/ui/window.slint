@@ -103,6 +103,8 @@ export struct SettingRow {
 component PageHead inherits VerticalLayout {
     in property <string> title;
     in property <string> sub;
+    // The first read: the subtitle area shows the pulse mark only (G6).
+    in property <bool> busy: false;
     spacing: Space.s4;
     Text {
         text: root.title;
@@ -112,7 +114,15 @@ component PageHead inherits VerticalLayout {
         overflow: elide;
         accessible-role: AccessibleRole.text;
     }
-    if root.sub != "": Text {
+    if root.busy: HorizontalLayout {
+        height: 18px;
+        alignment: start;
+        Mark {
+            size: 16px;
+            pulse: true;
+        }
+    }
+    if !root.busy && root.sub != "": Text {
         text: root.sub;
         font-size: TypeSize.small;
         color: Theme.sub;
@@ -1322,6 +1332,7 @@ export component AppWindow inherits Window {
                                 PageHead {
                                     title: "Requests";
                                     sub: root.waiting > 0 ? root.waiting + " waiting on you" : "Nothing waiting";
+                                    busy: root.loading;
                                 }
                                 if root.asks.length > 0: SectionLabel {
                                     text: "Waiting on you · " + root.waiting;

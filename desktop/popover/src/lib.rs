@@ -1257,7 +1257,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     }
     let v: serde_json::Value = serde_json::from_str(window::FIXTURE).map_err(|e| e.to_string())?;
     let mut req = v["requests"].clone();
-    if matches!(key, "first" | "expect" | "ending" | "empty" | "error") {
+    if matches!(key, "first" | "expect" | "ending" | "empty" | "error" | "loading") {
         req["asks"] = serde_json::Value::Array(vec![]);
         req["access_requests"] = serde_json::Value::Array(vec![]);
     }
@@ -1286,6 +1286,9 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     if key == "error" {
         ui.set_phase("ok".into());
         ui.set_note(tunlion_desktop_common::request_ux::SERVICE_READ_RESULT.into());
+    }
+    if key == "loading" {
+        ui.set_phase("loading".into());
     }
     fn set_row(asks: &ModelRc<AskRow>, i: i32, f: impl Fn(&mut AskRow)) {
         if let Some(mut a) = asks.row_data(i as usize) {

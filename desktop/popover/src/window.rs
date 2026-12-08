@@ -2149,6 +2149,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/answered", false),
     ("B/ending", false),
     ("B/empty", false),
+    ("B/loading", false),
     ("B/error", false),
     ("A/ask", true),
     ("A/askwait", false),
@@ -2380,6 +2381,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     if key == "answered" {
         c.say(1, &ux::accepted_result("studio", ux::Verb::Folders, &c.st.borrow().here.clone(), "15:35"));
+    }
+    if key == "loading" {
+        ui.set_loading(true);
     }
     match key {
         "adv" => {
