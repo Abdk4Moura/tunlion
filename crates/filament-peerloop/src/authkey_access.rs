@@ -45,6 +45,10 @@ pub const AUTHKEY_HELLO_TYPE: &str = "authkey-redeem-hello";
 pub const AUTHKEY_CHALLENGE_TYPE: &str = "authkey-redeem-challenge";
 pub const AUTHKEY_PROOF_TYPE: &str = "authkey-redeem-proof";
 pub const AUTHKEY_ACK_TYPE: &str = "authkey-redeem-ack";
+/// One part of an ack too large for a single control message. A distinct type
+/// keeps an older joiner from applying one part as if it were the whole store:
+/// it ignores an unknown type and waits out its window.
+pub const AUTHKEY_PART_TYPE: &str = "authkey-redeem-part";
 pub const AUTHKEY_DENY_TYPE: &str = "authkey-redeem-deny";
 pub const AUTHKEY_DEPART_TYPE: &str = "authkey-depart";
 
@@ -855,6 +859,61 @@ pub fn apply_redeem_ack(
     Ok((groups.into_iter().collect(), ephemeral))
 }
 
+/// Room for the part envelope (type, root, part, of, bytes and JSON
+/// punctuation) on top of the base64 payload.
+const ACK_PART_ENVELOPE: usize = 512;
+
+/// Split a redeem ack so every control message fits `transport_max` bytes.
+/// The parts are base64 slices of the ack's serialized JSON, in `part` order;
+/// `of` says how many there are. An ack that fits is returned unchanged, so a
+/// small store still travels as one normal ack. A non-ack message (a deny) is
+/// returned unchanged.
+pub fn split_redeem_ack(reply: &Value, transport_max: usize) -> Vec<Value> {
+    if reply.get("type").and_then(Value::as_str) != Some(AUTHKEY_ACK_TYPE) {
+        return vec![reply.clone()];
+    }
+    let Ok(full) = serde_json::to_vec(reply) else {
+        return vec![reply.clone()];
+    };
+    let budget = transport_max.saturating_sub(ACK_PART_ENVELOPE);
+    if budget == 0 || full.len() <= budget {
+        return vec![reply.clone()];
+    }
+    // Base64 inflates by 4/3: slice the raw JSON so the encoded part fits.
+    let slice = budget / 4 * 3;
+    if slice == 0 {
+        return vec![reply.clone()];
+    }
+    let of = ((full.len() + slice - 1) / slice) as u64;
+    full.chunks(slice)
+        .enumerate()
+        .map(|(i, chunk)| {
+            json!({
+                "type": AUTHKEY_PART_TYPE,
+                "root": reply.get("root").cloned().unwrap_or(Value::Null),
+                "part": i as u64,
+                "of": of,
+                "bytes": B64.encode(chunk),
+            })
+        })
+        .collect()
+}
+
+/// Assemble the parts of one redeem ack, in `part` order. `None` until every
+/// part is present. The result is the original ack JSON, byte for byte.
+pub fn assemble_redeem_ack(parts: &BTreeMap<u64, Value>) -> Option<Value> {
+    let of = parts.values().next()?.get("of")?.as_u64()?;
+    if of == 0 || parts.len() as u64 != of {
+        return None;
+    }
+    let mut raw = Vec::new();
+    for i in 0..of {
+        let encoded = parts.get(&i)?.get("bytes")?.as_str()?;
+        raw.extend_from_slice(&B64.decode(encoded).ok()?);
+    }
+    serde_json::from_slice(&raw).ok()
+}
+
 /// Whether `device` is a member through an ephemeral auth key right now.
 fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now: u64) -> bool {
     let did = device_id(device);
@@ -1366,6 +1425,56 @@ mod tests {
         assert!(k.answered_at(1000 + EXPIRED_GRACE_SECS - 1));
         let k = &list_auth_keys(ps.store(), Some(&adm), ps.local_state(), 1010)[0];
         assert_eq!((k.used, k.devices.clone()), (1, vec![device_id(&j1)]));
+    }
+
+    /// The 2026-12-08 canary failure: the ack carries the whole visible
+    /// store, the SCTP data channel caps a message at 64 KiB, and the send
+    /// failed with "outbound packet larger than maximum message size". A real
+    /// admitted ack, padded to that field size, splits into parts that each
+    /// fit, reassembles to the same objects, and still admits the device.
+    /// Revert arm: return the ack unsplit in `split_redeem_ack` and the part
+    /// assertions fail.
+    #[test]
+    fn a_redeem_ack_larger_than_a_data_channel_splits_and_still_admits() {
+        let (adm_kp, adm) = gen_ed25519();
+        let (j1_kp, j1) = gen_ed25519();
+        let mesh = Mesh::new(&[adm]);
+        let (tok, rec) = mesh.key(Some(1), 10_000, true);
+        let d_adm = TempDir::new("adm-chunk");
+        let mut ps = mesh.store(&d_adm.0);
+        ps.insert_signed(&rec).unwrap();
+        let mut state = AdmitterState::default();
+        let (ack, root) =
+            redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok, (&j1_kp, &j1), "c1", 1000);
+        assert_eq!(ack["type"], AUTHKEY_ACK_TYPE);
+        let base_objects = ack["objects"].as_array().unwrap().clone();
+        let mut big = ack.clone();
+        let mut objects = base_objects.clone();
+        while serde_json::to_vec(&big).unwrap().len() <= 60 * 1024 {
+            objects.extend(base_objects.iter().cloned());
+            big["objects"] = Value::Array(objects.clone());
+        }
+        let parts = split_redeem_ack(&big, 60 * 1024);
+        assert!(
+            parts.len() > 1,
+            "a {} byte ack was not split",
+            serde_json::to_vec(&big).unwrap().len()
+        );
+        for p in &parts {
+            assert_eq!(p["type"], AUTHKEY_PART_TYPE);
+            let n = serde_json::to_vec(p).unwrap().len();
+            assert!(n <= 60 * 1024, "a part is {n} bytes");
+        }
+        let mut map = BTreeMap::new();
+        for p in parts {
+            map.insert(p["part"].as_u64().unwrap(), p);
+        }
+        let full = assemble_redeem_ack(&map).expect("every part is present");
+        assert_eq!(full["objects"], big["objects"], "the parts lost or reordered objects");
+        let d_j1 = TempDir::new("j1-chunk");
+        let (groups, _) =
+            apply_redeem_ack(&d_j1.0, &j1, &root.unwrap(), &full, 1001).unwrap();
+        assert_eq!(groups, vec!["ci".to_string()]);
     }
 
     #[test]
