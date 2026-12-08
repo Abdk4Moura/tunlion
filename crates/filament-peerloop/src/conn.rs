@@ -1740,6 +1740,50 @@ impl Conn {
         }
     }
 
+    /// Whether a `known-peer` roster push for this pid can change nothing.
+    /// The server re-pushes the roster on every (re)subscribe and sync tick,
+    /// so a push for a link that is already live, bound to the same secret,
+    /// and past any slot decision is a duplicate: `maybe_adopt` only repeats
+    /// what the link's ChannelReady did, and `start_direct` has nothing to dial
+    /// (its flap-cooldown commit is deferred to the next real dial, the moment
+    /// it matters). A reconnect removes the link first, so a real re-dial is
+    /// never skipped.
+    pub fn roster_push_changes_nothing(
+        &self,
+        pid: &str,
+        name: &str,
+        secret: &str,
+        uid: Option<&str>,
+    ) -> bool {
+        let Some(l) = self.links.get(pid) else { return false };
+        if l.expected_secret.as_ref() != Some(&(name.to_string(), secret.to_string())) {
+            return false;
+        }
+        if !l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead()) {
+            return false;
+        }
+        // A stale link of the same install would be superseded: real work.
+        if uid.is_some()
+            && self
+                .links
+                .iter()
+                .any(|(sid, other)| {
+                    sid != pid && other.uid.as_deref().is_some() && other.uid.as_deref() == uid
+                })
+        {
+            return false;
+        }
+        // Claiming a staged binding is real work.
+        if self.builds.pending_bindings.contains_key(pid) {
+            return false;
+        }
+        // The one remaining side effect is claiming a free or deferred slot.
+        match self.active.as_deref() {
+            None => false,
+            Some(a) => !self.digest.deferred_left.contains_key(a),
+        }
+    }
+
     /// Track a roster entry and (re)connect to it. `want_active` marks it as
     /// the intended transfer target if it passes the target filters and no
     /// target exists yet. Returns true if this peer is (now) the active one.
