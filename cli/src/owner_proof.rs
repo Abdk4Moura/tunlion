@@ -2185,12 +2185,29 @@ fn pending_confirm_allows_touchid(
     interactive && !yes && batch_allows_touchid(items, creds)
 }
 
-/// Pure: does this batch hold a removal that only the phrase may sign?
+/// Pure: may a rank-2 credential (the Touch ID key) sign this batch? A
+/// removal of a rank-2 credential needs the phrase, and so does an unfreeze
+/// (it may lift a freeze made with a passkey, and the batch cannot see the
+/// freeze's signer here). A removal whose target this store does not know is
+/// refused too: the safe answer when the rank cannot be established.
 fn batch_allows_touchid(items: &[BatchItem], creds: &[CredentialSummary]) -> bool {
     !items.iter().any(|it| match &it.object {
-        Object::CredRm { key, .. } => creds.iter().any(|c| &c.key == key && c.rank >= 2),
+        Object::CredRm { key, .. } => creds
+            .iter()
+            .find(|c| &c.key == key)
+            .is_none_or(|c| c.rank >= 2),
+        Object::Unfreeze { .. } => true,
         _ => false,
     })
+}
+
+/// Pure: may a rank-2 credential sign these objects outside a pending batch?
+/// An unfreeze may lift a passkey's freeze, which only the phrase lifts, and
+/// the caller does not resolve the freeze's signer here, so it says no and the
+/// phrase decides. Everything else that reaches `sign_now` is grant/freeze/
+/// enrol work a passkey may sign.
+pub(crate) fn objects_allow_touchid(objects: &[Object]) -> bool {
+    !objects.iter().any(|o| matches!(o, Object::Unfreeze { .. }))
 }
 
 /// A removal that re-signs kept freezes or removals (the removal screen's
@@ -4659,13 +4676,15 @@ pub(crate) async fn pending_cmd(
 
             let creds_now =
                 collect_credentials(ps.store(), Some(&self_dev), ps.local_state(), now_utc_secs());
+            let touchid_ok =
+                pending_confirm_allows_touchid(&plan.items, &creds_now, interactive, yes);
             let (signed, counter_upd) = sign_with_owner_auth(
                 &config_dir,
                 &ps,
                 plan.batch_object.clone(),
                 &auth,
-                pending_confirm_allows_rank1(&plan.items, interactive, yes),
-                pending_confirm_allows_touchid(&plan.items, &creds_now, interactive, yes),
+                pending_confirm_allows_rank1(&plan.items, interactive, yes) && touchid_ok,
+                touchid_ok,
                 &verifier,
             )?;
             ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -6470,6 +6489,7 @@ mod tests {
     /// helper, so this runs without a terminal, an enclave or hardware.
     #[test]
     fn the_touchid_prompt_arm_signs_only_when_offered_and_confirmed() {
+        use tunlion_objects::Verifier as _;
         let dir = TempDir::new("touchid-arm");
         let (kp, public) = gen_p256();
         let verifier = OwnerVerifier::tunlion();
@@ -6566,6 +6586,21 @@ mod tests {
         );
         assert!(batch_allows_touchid(&[remove_device.clone()], &creds));
         assert!(pending_confirm_allows_touchid(&[remove_device], &creds, true, false));
+        // A removal whose target this store does not know is refused: the
+        // rank cannot be established, so the safe answer is no.
+        let unknown = BatchItem {
+            queued_by,
+            object: Object::CredRm { key: PublicKey::ed25519([4u8; 32]), keep: vec![] },
+        };
+        assert!(!batch_allows_touchid(&[unknown], &creds));
+        // An unfreeze may lift a passkey's freeze: only the phrase, never a
+        // rank-2 credential, and the objects helper agrees outside a batch.
+        let unfreeze = Object::Unfreeze { freeze: [6u8; 32] };
+        let item = BatchItem { queued_by, object: unfreeze.clone() };
+        assert!(!batch_allows_touchid(&[item.clone()], &creds));
+        assert!(!pending_confirm_allows_touchid(&[item], &creds, true, false));
+        assert!(!objects_allow_touchid(&[unfreeze]));
+        assert!(objects_allow_touchid(&[Object::Freeze { device: [2u8; 32] }]));
         // No person at the prompt, or --yes: nothing is offered either.
         let other = BatchItem { queued_by, object: Object::Enrol { device: [8u8; 32], until: None } };
         assert!(!pending_confirm_allows_touchid(&[other.clone()], &creds, false, false));
@@ -6621,6 +6656,7 @@ mod tests {
         let (mut ps, _phrase, _dev) = phrase_store(&dir);
         let verifier = OwnerVerifier::tunlion();
         let auth = OwnerAuthArgs::default();
+        let _no_interactive = NoInteractiveGuard::on();
         let e = add_touchid_key_cmd(&dir.0, &mut ps, "Touch ID", &auth, &verifier, false)
             .await
             .unwrap_err();

@@ -16,8 +16,8 @@ use tunlion_owner_proof::batch;
 use crate::cli_def::OwnerAuthArgs;
 use crate::exit_codes::{ExitKind, err};
 use crate::owner_proof::{
-    build_batch_plan, build_pending_entry, load_pending_entries, persist_counter_update, save_pending_entries,
-    sign_with_owner_auth, verifier_from_args,
+    build_batch_plan, build_pending_entry, load_pending_entries, objects_allow_touchid,
+    persist_counter_update, save_pending_entries, sign_with_owner_auth, verifier_from_args,
 };
 use crate::policy::interactive_allowed;
 
@@ -90,7 +90,15 @@ pub(crate) async fn sign_now(
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
-    let (signed, counter) = sign_with_owner_auth(&config_dir, &*ps, object, auth, allow_rank1, true, &verifier)?;
+    let (signed, counter) = sign_with_owner_auth(
+        &config_dir,
+        &*ps,
+        object,
+        auth,
+        allow_rank1,
+        objects_allow_touchid(objects),
+        &verifier,
+    )?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     let _ = crate::ctl::try_access_sync().await;
