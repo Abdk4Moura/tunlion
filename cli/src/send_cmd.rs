@@ -1005,10 +1005,11 @@ pub(crate) async fn send_cmd(
     // When the warm link stopped moving bytes mid-transfer (see the
     // TransferStalled arm).
     let mut warm_stall_since: Option<Instant> = None;
-    // Links that PROVED they are the send target (a passing pair-proof or a
-    // key-possession answer). A roster channel match only says which link MIGHT
-    // be the device: until it appears here, nothing is offered on it.
-    let mut proven_send: HashSet<String> = HashSet::new();
+    // Links that PROVED they are the send target, with the exact transport
+    // epoch they proved on (a passing pair-proof or a key-possession answer).
+    // A roster channel match only says which link MIGHT be the device, and a
+    // rebuilt or replaced transport has a new epoch, so it must prove again.
+    let mut proven_send: HashMap<String, (u32, usize)> = HashMap::new();
     let mut code_used = !use_code && known_target.is_none();
     // L1-a ephemeral PAKE on the transfer path. When `--code` is used, run the
     // SAME SPAKE2 ceremony `pair` runs, then DISCARD the secret (auth only). The
@@ -2497,17 +2498,31 @@ pub(crate) async fn send_cmd(
                     // link answers only in response to it. Nothing is offered
                     // until the peer proves back.
                     if proves_target && !use_code {
-                        let creds = conn.link(&pid).and_then(|l| {
-                            if l.direct {
-                                return None;
-                            }
-                            let (_, sec) = l.expected_secret.clone()?;
-                            Some((sec, l.uid.clone().unwrap_or_default()))
-                        });
-                        if let Some((sec, peer_uid)) = creds {
-                            if let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await {
-                                let mac = proof_for(&sec, &conn.my_uid, &conn.my_uid, &peer_uid, &my_fp, &their_fp);
-                                let _ = t.send_control(&json!({ "type": "pair-proof", "mac": mac })).await;
+                        if let Some(l) = conn.link(&pid) {
+                            let creds = (!l.direct)
+                                .then(|| l.expected_secret.clone())
+                                .flatten()
+                                .map(|(_, sec)| (sec, l.uid.clone().unwrap_or_default()));
+                            if let Some((sec, peer_uid)) = creds {
+                                // The prover and the verifier hash the SAME
+                                // source: the DTLS peer fingerprints.
+                                let fps = match &l.peer {
+                                    Some(p) => p.fingerprints().await,
+                                    None => None,
+                                };
+                                if let Some((my_fp, their_fp)) = fps {
+                                    let mac = proof_for(
+                                        &sec,
+                                        &conn.my_uid,
+                                        &conn.my_uid,
+                                        &peer_uid,
+                                        &my_fp,
+                                        &their_fp,
+                                    );
+                                    let _ = t
+                                        .send_control(&json!({ "type": "pair-proof", "mac": mac }))
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -2713,11 +2728,8 @@ pub(crate) async fn send_cmd(
                     // pair-proof arm) or answers the key challenge. `proven_send`
                     // is fed only by those two proofs.
                     let fleet_proven = fleet_target && fleet_sess.proved(&pid);
-                    if !may_offer_on(
-                        conn.link_may_carry(&pid, use_code),
-                        proven_send.contains(&pid),
-                        fleet_proven,
-                    ) {
+                    let proven_here = proven_on(&proven_send, &pid, conn.transport_epoch(&pid));
+                    if !may_offer_on(conn.link_may_carry(&pid, use_code), proven_here, fleet_proven) {
                         ui::debug(&format!(
                             "send: {pid} has not proved it is the target; nothing is offered on it"
                         ));
@@ -2957,7 +2969,9 @@ pub(crate) async fn send_cmd(
                     let gate = key_gate.as_mut().expect("checked");
                     match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
                         filament_peerloop::send::engine::KeyAnswer::Proven => {
-                            proven_send.insert(pid.clone());
+                            if let Some(epoch) = conn.transport_epoch(&pid) {
+                                proven_send.insert(pid.clone(), epoch);
+                            }
                             if let Some(t) = conn.transport_of(&pid) {
                                 let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
                             }
@@ -3008,6 +3022,82 @@ pub(crate) async fn send_cmd(
                         }
                     }
                 }
+                // The peer proves the pairing secret over THIS link's
+                // fingerprints. Only a passing proof makes a channel-bound link
+                // the target; the channel hash alone is a dial hint.
+                Some("pair-proof") => {
+                    let Some((target_name, secret)) = known_target.clone() else { continue };
+                    if !conn.link_matches_device(&pid, &target_name, &secret) {
+                        continue;
+                    }
+                    let Some(l) = conn.link(&pid) else { continue };
+                    if l.direct || l.lan_binding.is_some() {
+                        // Born verified by the transport itself.
+                        continue;
+                    }
+                    let peer_uid = l.uid.clone().unwrap_or_default();
+                    // Our own install's proof is not evidence: a self-connect
+                    // never names the target.
+                    let host = crate::host_impl::cli_host();
+                    if peer_uid.is_empty() || host.is_self_uid(&conn.my_uid, Some(peer_uid.as_str())) {
+                        continue;
+                    }
+                    // The SAME fingerprint source the prover used: the DTLS
+                    // peer fingerprints, not the identity channel binding.
+                    let Some((my_fp, their_fp)) = (match &l.peer {
+                        Some(p) => p.fingerprints().await,
+                        None => None,
+                    }) else {
+                        continue;
+                    };
+                    let Some(offered) = v["mac"].as_str() else { continue };
+                    if !filament_peerloop::send::engine::peer_proof_ok(
+                        &secret,
+                        &peer_uid,
+                        &conn.my_uid,
+                        &my_fp,
+                        &their_fp,
+                        offered,
+                    ) {
+                        continue;
+                    }
+                    // Stamp the exact transport the proof arrived on: a
+                    // rebuilt or replaced transport has a new epoch and must
+                    // prove again.
+                    if let Some(epoch) = conn.transport_epoch(&pid) {
+                        proven_send.insert(pid.clone(), epoch);
+                    }
+                    if !conn.is_active(&pid) {
+                        if let Some(old) = conn.active.clone() {
+                            ui::debug(&format!(
+                                "send: {pid} proved it is the target; releasing the slot held by {old}"
+                            ));
+                            conn.drop_link(&old);
+                        }
+                        conn.active = Some(pid.clone());
+                        warm_fell_back = false;
+                    }
+                    // Re-run the ready arm so our proof and the offers go out
+                    // on this link through the one path that owns them.
+                    if let Some(t) = conn.transport_of(&pid) {
+                        let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
+                    }
+                }
+                // File bytes and delivery truth belong to the PROVED target
+                // only. A rebuilt transport has a new epoch and must prove
+                // again; a channel match alone accepts nothing.
+                Some("file-accept" | "delivery-ack" | "file-decline")
+                    if !(conn.is_active(&pid)
+                        && (proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                            || conn.link_may_carry(&pid, use_code)
+                            || (fleet_target && fleet_sess.proved(&pid)))) =>
+                {
+                    ui::debug(&format!(
+                        "send: ignoring {} from {pid}: the link has not proved it is the target",
+                        v["type"].as_str().unwrap_or("control")
+                    ));
+                    continue;
+                }
                 _ if !conn.is_active(&pid) => {}
                 Some("brb") => {
                     let ttl = v["ttl"].as_u64().unwrap_or(120).min(300);
@@ -3054,6 +3144,15 @@ pub(crate) async fn send_cmd(
                                             o.name, o.size
                                         ),
                                     ));
+                                    let may = proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                        || conn.link_may_carry(&pid, use_code)
+                                        || (fleet_target && fleet_sess.proved(&pid));
+                                    if !may {
+                                        ui::debug(&format!(
+                                            "  state-diverged: {pid} has not proved it is the target; not re-offering"
+                                        ));
+                                        continue;
+                                    }
                                     if let Some(t) = conn.transport_of(&pid) {
                                         let offer = protocol::offer_msg(
                                             &o.id,
@@ -3163,54 +3262,6 @@ pub(crate) async fn send_cmd(
                         ExitKind::Denied,
                         unrecognized_message(&n, v["reason"].as_str()),
                     ));
-                }
-                // The peer proves the pairing secret over THIS link's
-                // fingerprints. Only a passing proof makes a channel-bound link
-                // the target; the channel hash alone is a dial hint.
-                Some("pair-proof") => {
-                    let Some((target_name, secret)) = known_target.clone() else { continue };
-                    if !conn.link_matches_device(&pid, &target_name, &secret) {
-                        continue;
-                    }
-                    let Some(l) = conn.link(&pid) else { continue };
-                    if l.direct || l.lan_binding.is_some() {
-                        // Born verified by the transport itself.
-                        continue;
-                    }
-                    let peer_uid = l.uid.clone().unwrap_or_default();
-                    // Our own install's proof is not evidence: a self-connect
-                    // never names the target.
-                    if peer_uid.is_empty() || peer_uid == conn.my_uid {
-                        continue;
-                    }
-                    let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await else { continue };
-                    let Some(offered) = v["mac"].as_str() else { continue };
-                    if !filament_peerloop::send::engine::peer_proof_ok(
-                        &secret,
-                        &peer_uid,
-                        &conn.my_uid,
-                        &my_fp,
-                        &their_fp,
-                        offered,
-                    ) {
-                        continue;
-                    }
-                    proven_send.insert(pid.clone());
-                    if !conn.is_active(&pid) {
-                        if let Some(old) = conn.active.clone() {
-                            ui::debug(&format!(
-                                "send: {pid} proved it is the target; releasing the slot held by {old}"
-                            ));
-                            conn.drop_link(&old);
-                        }
-                        conn.active = Some(pid.clone());
-                        warm_fell_back = false;
-                    }
-                    // Re-run the ready arm so our proof and the offers go out
-                    // on this link through the one path that owns them.
-                    if let Some(t) = conn.transport_of(&pid) {
-                        let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
-                    }
                 }
                 // C27: their verdict on our identity proof. false = they have
                 // no memory of us, stop acting like a known device.
@@ -3605,7 +3656,8 @@ pub(crate) async fn send_cmd(
                         ui::debug(&format!(
                             "  {next} is a live link to the same device; resuming there"
                         ));
-                        conn.active = Some(next.clone());
+                        // Not active on the channel hash: its ChannelReady proves
+                        // us, and the slot moves when the peer proves back.
                         let _ = tx.send(Ev::sourced_channel_ready(next, t));
                     }
                 }
@@ -3645,6 +3697,13 @@ pub(crate) async fn send_cmd(
                         if conn.transport_of(&pid).is_none() {
                             ui::debug(&format!(
                                 "  resume skipped: no live transport for {pid}, awaiting next repair cycle"
+                            ));
+                        } else if !(proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                            || conn.link_may_carry(&pid, use_code)
+                            || (fleet_target && fleet_sess.proved(&pid)))
+                        {
+                            ui::debug(&format!(
+                                "  resume skipped: {pid} has not proved it is the target"
                             ));
                         } else if let Some(t) = conn.transport_of(&pid) {
                             let out = outgoing.lock().await;
@@ -4059,6 +4118,16 @@ const WARM_FLUSH_BOUND: Duration = Duration::from_secs(5);
 /// nowhere in this input.
 pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool, fleet_proven: bool) -> bool {
     link_may_carry || proven || fleet_proven
+}
+
+/// Did THIS link generation prove? A replacement link under the same pid has a
+/// new generation, so it inherits nothing.
+pub(crate) fn proven_on(
+    proven: &HashMap<String, (u32, usize)>,
+    pid: &str,
+    epoch: Option<(u32, usize)>,
+) -> bool {
+    epoch.is_some() && proven.get(pid).copied() == epoch
 }
 
 /// Whether the active link is the daemon's warm link.

@@ -1155,6 +1155,20 @@ impl Conn {
     /// dial hint and never authority, so the matches on `expected_secret` that
     /// select a target do not satisfy this. Callers ask at the POINT OF USE,
     /// immediately before writing an offer or any file metadata.
+    /// An identity for the exact transport a proof was verified on. A rebuilt,
+    /// replaced or re-adopted transport has a different epoch, so a proof can
+    /// never carry over to it. `(generation, transport pointer)`.
+    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, usize)> {
+        let l = self.links.get(pid)?;
+        Some((
+            l.generation,
+            l.transport
+                .as_ref()
+                .map(|t| std::sync::Arc::as_ptr(t) as usize)
+                .unwrap_or(0),
+        ))
+    }
+
     pub fn link_may_carry(&self, pid: &str, use_code: bool) -> bool {
         if use_code {
             return true;
