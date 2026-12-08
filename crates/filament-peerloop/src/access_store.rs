@@ -934,8 +934,9 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
         .collect()
 }
 
-/// One held signed request and its state on this device: the bridge half of
-/// the one request model (docs/requests-contract.md).
+/// One held signed request and its state, with every routing and card input
+/// the engine knows: the bridge half of the one request model
+/// (docs/requests-contract.md). The CLI only reads these and adds names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestRow {
     /// The request's hash: its id everywhere.
@@ -943,19 +944,53 @@ pub struct RequestRow {
     pub asker: DeviceKey,
     pub target: DeviceKey,
     pub note: Option<String>,
-    /// The request as the engine reads it, with the time this device first
-    /// held it.
+    /// The request as the engine reads it (signed values only).
     pub held: tunlion_access::requests::HeldRequest,
     /// `tunlion_access::requests::state` over every held request and answer.
     pub state: tunlion_access::requests::RequestState,
+    /// `requests::expires_at` (the ask's shortest TTL from the signed `at`).
+    pub expires_at: u64,
+    /// The asker's relation to the target's owner.
+    pub asker_kind: tunlion_access::requests::AskerKind,
+    /// The target's owner's primary device ([`owner_primary`]) when the target
+    /// is one of this mesh's owner-enrolled devices; `None` otherwise.
+    pub owner_primary: Option<DeviceKey>,
+    /// `requests::route` with nothing at hand (the one touch, if any, already
+    /// happened on the asker's device), from `owner_primary`,
+    /// `requests::target_ui` and `requests::lockdown`.
+    pub route: tunlion_access::requests::Route,
+    /// The device that has the card (`route`'s device); `None` when refused.
+    pub holder: Option<DeviceKey>,
+    /// The holder belongs to the asker's own owner (the same mesh).
+    pub holder_is_mine: bool,
+    /// The target is this device: it answers with its device key.
+    pub target_is_here: bool,
+    /// A live owner-device key of the target's owner is held on this device.
+    pub owner_key_here: bool,
+    /// This device signed the request: the asker's side.
+    pub mine: bool,
+    /// The asker already holds this verb on the target until then
+    /// (`Engine::grant_until`), when it does.
+    pub holds_until: Option<u64>,
+    /// The device a counted answer came from (the target, or the device that
+    /// holds the owner key that signed it); `None` when unanswered, when it
+    /// was this device, or for a passkey.
+    pub answered_on: Option<DeviceKey>,
 }
 
 /// Every held `Request` with its state at `clock_now`, oldest first. M2 fills
-/// it in: the first-held times live in this device's own state, an answer
-/// signer is resolved with `requests::answer_from`, and an `Answer` makes a
-/// grant only when its request's state is `Accepted` by that answer.
+/// it in: an answer signer is resolved with `requests::answer_from`, and an
+/// `Answer` makes a grant only while its request's state is `Accepted` by
+/// that answer. No local arrival time is kept or read.
 pub fn request_rows(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Vec<RequestRow> {
     todo!("M2: docs/requests-contract.md, the bridge")
+}
+
+/// This mesh's owner's primary device: the device that holds the live
+/// owner-device key (its declaration's `held_on`). `None` when there is
+/// none, or more than one.
+pub fn owner_primary(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Option<DeviceKey> {
+    todo!("M2: the primary-device lookup")
 }
 
 /// One thing a device added: an object signed by an owner credential held on

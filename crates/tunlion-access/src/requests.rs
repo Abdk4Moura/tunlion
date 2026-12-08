@@ -1,8 +1,7 @@
 //! The one request model, engine half: where a refused ask goes (routing),
-//! and the life of a signed request (open, accepted, declined, withdrawn,
-//! expired, stale). Pure, like the rest of this crate: the bridge passes in
-//! the held requests and answers, the times it first held them, and the
-//! time now.
+//! and the life of a signed request (pending, accepted, declined,
+//! withdrawn, expired, superseded). Pure, like the rest of this crate: the
+//! bridge passes in the held requests and answers and the time now.
 //!
 //! The spec is `proofs/access_model.py` (`route`, `req_answer`, the REQ-*
 //! invariants) and CONTRACT.md "Requests: one model". `route` must give the
@@ -18,13 +17,12 @@
 //! decline by its signer, the asker's device key, which never answers.
 //! No other object and no new field is used.
 //!
-//! Order: an `Answer` carries no time, and gossip delivers in any order, so
-//! "before" means before on THIS device: each held request and answer comes
-//! with the time this device first held it (`held_at`, kept by the bridge
-//! in the device's own state). Within that order the rules are the model's,
-//! step for step: the first of withdraw, a newer request, a decline or a
-//! counted accept decides the request, and what comes after it changes
-//! nothing.
+//! Order: an `Answer` carries no time and gossip delivers in any order, so
+//! the state is decided from the SET of held signed objects, never from the
+//! order they arrived in: the asker, the target and the owner's primary
+//! compute the same state from the same objects. The target's view is the
+//! one that decides access. Expiry never removes an answered request's
+//! grant; it only closes a request nobody answered.
 
 use crate::engine::Engine;
 use crate::objects::{Id, Local, Signer, Time, Verb};
@@ -45,7 +43,12 @@ pub const ONE_CLICK_MAX: Time = 30 * 86400;
 /// desktop/common/src/length.rs).
 pub const ASKED_MAX: Time = 365 * 86400;
 
-/// How long a request for `verb` lives (REQ-TTL).
+/// Clock slack between the asker, the answerer and the target: 15 minutes.
+/// Every bound on a signed time allows it.
+pub const SKEW: Time = 15 * 60;
+
+/// How long a request for `verb` alone lives (REQ-TTL). An ask for several
+/// verbs at once lives as long as its shortest ([`ask_ttl`]).
 pub fn ttl(verb: Verb) -> Time {
     match verb {
         Verb::Shell => SHELL_TTL,
@@ -129,14 +132,15 @@ pub enum Refusal {
 }
 
 impl Route {
-    /// The model's first word: `one_touch`, `target_person`, `primary` or
-    /// `refused`. The `route.to` of `requests --json`.
+    /// The `route` of `requests --json`: `one_touch`, `target_person`,
+    /// `primary` or `refused_lockdown`. The model's ("refused", "lockdown")
+    /// maps to `refused_lockdown` here and nowhere else.
     pub fn word(&self) -> &'static str {
         match self {
             Route::OneTouch(_) => "one_touch",
             Route::TargetPerson(_) => "target_person",
             Route::Primary(_) => "primary",
-            Route::Refused(_) => "refused",
+            Route::Refused(Refusal::Lockdown) => "refused_lockdown",
         }
     }
 
@@ -185,9 +189,10 @@ pub fn target_ui(_target: &str) -> TargetUi {
 }
 
 // --- the request's life (REQ-WITHDRAW, REQ-ONCE, REQ-STALE, REQ-EXPIRY, ----
-// --- REQ-CARD, REQ-OWNER) ----------------------------------------------------
+// --- REQ-CARD, REQ-OWNER), from the set of signed objects ----------------------
 
-/// A held signed `Request`, as the bridge passes it.
+/// A held signed `Request`, as the bridge passes it. Only signed values: no
+/// local time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRequest {
     /// The request's hash, hex: the id every client shows and answers.
@@ -196,28 +201,17 @@ pub struct HeldRequest {
     pub asker: Id,
     /// The device it asks about.
     pub target: Id,
-    /// A request asks one verb (the object carries one grant verb).
+    /// A `Request` object carries one grant verb. An ask for several verbs
+    /// is one request per verb, all with the same asker, target and `at`
+    /// ([`HeldRequest::same_ask`]); they share one TTL ([`ask_ttl`]).
     pub verb: Verb,
-    /// The `at` the asker signed.
+    /// The `at` the asker signed: when it was made.
     pub at: Time,
     /// The asked end; `None` for an ask with no end.
     pub until: Option<Time>,
-    /// When this device first held it.
-    pub held_at: Time,
 }
 
 impl HeldRequest {
-    /// When it was made: the signed `at`, but never later than this device
-    /// first held it (an asker cannot stretch its own TTL by a future `at`).
-    pub fn made(&self) -> Time {
-        self.at.min(self.held_at)
-    }
-
-    /// When it stops being answerable: made + [`ttl`].
-    pub fn expires(&self) -> Time {
-        self.made().saturating_add(ttl(self.verb))
-    }
-
     /// The asked length in seconds (`until - at`); `None` for no end.
     pub fn asked(&self) -> Option<Time> {
         self.until.map(|u| u.saturating_sub(self.at))
@@ -227,6 +221,26 @@ impl HeldRequest {
     pub fn same_thing(&self, other: &HeldRequest) -> bool {
         self.asker == other.asker && self.target == other.target && self.verb == other.verb
     }
+
+    /// Part of the same ask: the same asker, target and signed `at` (the
+    /// requests one refusal files for several verbs).
+    pub fn same_ask(&self, other: &HeldRequest) -> bool {
+        self.asker == other.asker && self.target == other.target && self.at == other.at
+    }
+}
+
+/// The TTL of the ask `req` belongs to: the shortest [`ttl`] among the held
+/// requests of the same ask, so a files and shell ask lives 1 hour, as in
+/// the model (`req_ttl`).
+pub fn ask_ttl(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
+    requests.iter().filter(|r| r.same_ask(req)).map(|r| ttl(r.verb)).chain([ttl(req.verb)]).min().unwrap_or(TTL)
+}
+
+/// When `req` stops being answerable: its signed `at` + [`ask_ttl`]. Only
+/// an unanswered request expires; an accepted one keeps its grant to the
+/// grant's own end.
+pub fn expires_at(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
+    req.at.saturating_add(ask_ttl(req, requests))
 }
 
 /// Who signed an answer, against the request it names ([`answer_from`]).
@@ -269,58 +283,59 @@ pub struct HeldAnswer {
     pub from: AnswerFrom,
     /// The grant it shows; `None` declines (or, from the asker, withdraws).
     pub scope: Option<Scope>,
-    /// When this device first held it.
-    pub held_at: Time,
 }
 
-/// What a held request is now, on this device.
+/// What a held request is, from the signed objects held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestState {
     /// Waiting for an answer, and still answerable.
-    Open,
-    /// An accept counted; its grant is named by this answer's id.
-    Accepted { answer: Id },
+    Pending,
+    /// An accept counted: its grant is named by `answer` and ends at `until`.
+    Accepted { answer: Id, until: Time },
     /// The target or its owner declined.
     Declined { answer: Id },
-    /// The asker withdrew it (Esc).
+    /// The asker withdrew it (Esc). Any grant made on it counts for nothing.
     Withdrawn,
-    /// Its TTL passed with nothing counted.
+    /// Nobody answered before its TTL.
     Expired,
-    /// The asker asked the same thing again; `by` is the newer request.
-    Stale { by: Id },
+    /// The asker asked the same thing again, and nobody answered this one;
+    /// `by` is the newer request.
+    Superseded { by: Id },
 }
 
 impl RequestState {
-    /// The `state` of `requests --json`: `open`, `accepted`, `declined`,
-    /// `withdrawn`, `expired` or `stale`.
+    /// The `status` of `requests --json`: `pending`, `accepted`, `declined`,
+    /// `withdrawn`, `expired` or `superseded` (the UX spec's words; the
+    /// model's open and stale map here and nowhere else).
     pub fn word(&self) -> &'static str {
         match self {
-            RequestState::Open => "open",
+            RequestState::Pending => "pending",
             RequestState::Accepted { .. } => "accepted",
             RequestState::Declined { .. } => "declined",
             RequestState::Withdrawn => "withdrawn",
             RequestState::Expired => "expired",
-            RequestState::Stale { .. } => "stale",
+            RequestState::Superseded { .. } => "superseded",
         }
     }
 }
 
-/// The latest end an accept may sign, for an answer first held at
-/// `held_at`: the longest length the card offers (30 days, or the asked
-/// length when it is at most a year). The engine cannot see which length
-/// was pressed, so this is a bound; the client test holds the exact card.
-pub fn card_max_end(asked: Option<Time>, held_at: Time) -> Time {
-    let longest = match asked {
+/// The latest end an accept of `req` may sign: an honest card is pressed
+/// before the request expires and offers at most its longest length (30
+/// days, or the asked length up to a year), so the end is at most
+/// `expires_at + longest + SKEW`. A bound from signed times only; the
+/// client test holds the exact card.
+pub fn card_max_end(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
+    let longest = match req.asked() {
         Some(a) if a <= ASKED_MAX => a.max(ONE_CLICK_MAX),
         _ => ONE_CLICK_MAX,
     };
-    held_at.saturating_add(longest)
+    expires_at(req, requests).saturating_add(longest).saturating_add(SKEW)
 }
 
-/// Whether an accept's scope is the card of `req` (REQ-CARD): the same
-/// asker, target and verb, an end, after it was held and no later than
-/// [`card_max_end`].
-pub fn scope_fits(_req: &HeldRequest, _scope: &Scope, _held_at: Time) -> bool {
+/// Whether an accept's scope is the card of `req` (REQ-CARD, engine side):
+/// the same asker, target and verb; an end; after `req.at - SKEW`; and no
+/// later than [`card_max_end`].
+pub fn scope_fits(_req: &HeldRequest, _requests: &[HeldRequest], _scope: &Scope) -> bool {
     todo!("M2: REQ-CARD, engine side")
 }
 
@@ -330,23 +345,46 @@ pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> An
     todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for an owner device")
 }
 
-/// The state of `req` on this device at `now`. `requests` is every held
-/// request (it may include `req`); `answers` is every held answer (those
-/// naming other requests are ignored).
+/// The state of `req` at `now`, from the held signed objects only.
+/// `requests` is every held request (it may include `req`); `answers` is
+/// every held answer (those naming other requests are ignored). Answers
+/// from `Other`, the asker's answers with a scope, and accepts that do not
+/// [`scope_fits`] count for nothing. The first rule that applies decides:
 ///
-/// In `held_at` order, the first of these decides, and nothing after it
-/// changes the state:
-/// - a withdraw (the asker's answer with scope `None`): `Withdrawn`;
-/// - a newer request for the same thing (a later `at`, or the same `at` and
-///   a greater id): `Stale`;
-/// - a decline from the target or its owner: `Declined`;
-/// - an accept from the target or its owner whose scope fits the card:
-///   `Accepted`.
+/// 1. a withdraw (the asker's answer with scope `None`): `Withdrawn`;
+/// 2. a decline from the target or its owner: `Declined` (the smallest id);
+/// 3. accepts from the target or its owner: `Accepted` by the one with the
+///    earliest end, then the smallest id;
+/// 4. a newer request for the same thing (a later `at`, or the same `at`
+///    and a greater id): `Superseded`;
+/// 5. `now >= expires_at`: `Expired`;
+/// 6. else `Pending`.
 ///
-/// Answers from anyone else, an accept that does not fit, and anything held
-/// at or after [`HeldRequest::expires`] count for nothing. Events held at
-/// the same moment are taken in that list's order (withdraw first), then by
-/// id. With nothing decided: `Expired` from `expires` on, else `Open`.
+/// Time never turns an accepted request back: an old store keeps every
+/// grant it holds.
 pub fn state(_req: &HeldRequest, _requests: &[HeldRequest], _answers: &[HeldAnswer], _now: Time) -> RequestState {
-    todo!("M2: the model's req_answer, in held_at order; tests/request_life.rs")
+    todo!("M2: the rules above; tests/request_life.rs")
+}
+
+/// The asker's relation to the target's owner: the spec's `asker_kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskerKind {
+    /// One of the owner's own devices (owner-enrolled in this mesh).
+    YourDevice,
+    /// Another person's device (paired or linked).
+    Person,
+    /// A device with temporary access (it joined with an ephemeral key, or
+    /// its introduction ends).
+    Guest,
+}
+
+impl AskerKind {
+    /// `your_device`, `person` or `guest`.
+    pub fn word(self) -> &'static str {
+        match self {
+            AskerKind::YourDevice => "your_device",
+            AskerKind::Person => "person",
+            AskerKind::Guest => "guest",
+        }
+    }
 }

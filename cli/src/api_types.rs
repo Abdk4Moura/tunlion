@@ -151,64 +151,85 @@ pub fn card_lengths(wants: Option<&str>) -> Vec<(String, String)> {
 
 /// One signed request (a `Request` object, answered by a signed `Answer`),
 /// as `requests --json` lists it in `access_requests`: every request this
-/// device can answer while it is open, and every request this device asked
-/// until it expires, whatever its state (the asker's waiting line reads its
-/// state here). One shape for the CLI card, the window and the popover; the
-/// rules behind each field are docs/requests-contract.md. Every field reads
-/// as its default when absent, so a reader takes a line from an older CLI.
+/// device can answer while it is pending, and every request this device
+/// asked until it expires, whatever its status (the asker's waiting line
+/// reads it here). One shape for the CLI card, the window and the popover.
+/// The field names and meanings are the requests UX spec's (section 1);
+/// where each comes from is docs/requests-contract.md. Every field reads as
+/// its default when absent, so a reader takes a line from an older CLI.
+///
+/// Names: a device or person this device has no name for is shown as
+/// `a device` (or `someone`), never as a key or a fingerprint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccessRequest {
     /// The length one click grants (`accept_window(wants)`), a `--for`
-    /// value; null when the person must pick (the asked length is not plain
-    /// or is longer than 30 days). The same rule as [`Ask::accept`].
+    /// value; null when the person must pick. The same rule as [`Ask::accept`].
     pub accept: Option<String>,
-    /// This device is the target: it answers with its own device key.
-    pub answer_here: bool,
-    /// Who asks: the asking device's name as this device files it.
-    pub asker: String,
-    /// When it stops being answerable, Unix seconds: made + 24 h, or + 1 h
-    /// for a shell ask.
-    pub expires: u64,
-    /// The request's hash, hex: what `requests approve` and `requests deny`
-    /// take, and what an answer names.
-    pub id: String,
-    /// When it was made (its signed `at`, never later than first held),
-    /// Unix seconds.
-    pub made: u64,
+    /// The device a counted answer came from, when it was not this one.
+    pub answered_on: Option<String>,
+    /// A root shell. Always false: no signed object carries it yet.
+    pub as_root: bool,
+    /// When it was made: the request's signed `at`, Unix seconds.
+    pub asked_at: u64,
+    /// The asking device's name here.
+    pub asker_device: String,
+    /// `your_device`, `person` or `guest`.
+    pub asker_kind: String,
+    /// The person's name for a person or guest, the device name for your
+    /// own device.
+    pub asker_name: String,
+    /// What: `files`, `folders` or `shell`.
+    pub capability: String,
+    /// `asked_at` + the ask's TTL (1 h when it includes a shell, else 24 h).
+    pub expires_at: u64,
+    /// The signed end of an accepted request.
+    pub granted_until: Option<u64>,
+    /// The device that has the card; null when refused.
+    pub holder_device: Option<String>,
+    /// The holder belongs to the asker's own owner.
+    pub holder_is_mine: bool,
+    /// Whether the holder is online; null when unknown.
+    pub holder_online: Option<bool>,
+    /// The holder's owner's name, when the holder is someone else's and the
+    /// name is known.
+    pub holder_owner_name: Option<String>,
+    /// The asker already holds this capability on the target until then.
+    pub holds_until: Option<u64>,
     /// This device asked it: the asker's side (the waiting line; Esc, or
     /// `requests deny` here, withdraws it).
     pub mine: bool,
-    /// The asker's note, one short line; null when none.
+    /// The asker's note, one short line, verbatim.
     pub note: Option<String>,
-    /// A live owner key of the target's owner is held on this device: it can
-    /// answer as the owner with one touch (the owner's own devices only).
-    pub owner_here: bool,
-    /// Where the card is (`requests::route` with nothing at hand: the one
-    /// touch, if any, already happened on the asker's device).
-    pub route: RouteTo,
-    /// `open`, `accepted`, `declined`, `withdrawn`, `expired` or `stale`.
-    pub state: String,
-    /// Which device it is about, by name.
+    /// `touchid_unavailable`, `windows_hello_unavailable` or
+    /// `passkey_missing`: the first proof exists but cannot run now.
+    pub proof_unavailable: Option<String>,
+    /// The credentials at hand here that can sign this answer as the owner,
+    /// in `requests::one_touch_order` (owner key first, then passkey):
+    /// `owner_key_touchid`, `owner_key_windows_hello`, `owner_key_file`,
+    /// `passkey`. Never the phrase. Empty: this device cannot answer as the
+    /// owner.
+    pub proofs: Vec<String>,
+    /// The request's hash, 64 hex digits: what `requests approve` and `deny`
+    /// take, and what an answer names.
+    pub request_id: String,
+    /// `one_touch`, `target_person`, `primary` or `refused_lockdown`.
+    pub route: String,
+    /// `pending`, `accepted`, `declined`, `withdrawn`, `expired` or
+    /// `superseded`.
+    pub status: String,
+    /// The target device's name here.
     pub target: String,
-    /// The end it asked for, Unix seconds; null for an ask with no end.
-    pub until: Option<u64>,
-    /// What: `files`, `folders` or `shell` (the wire word; the card words it).
-    pub verb: String,
-    /// The asked length as a `--for` word (`3d`, `never`): the `wants` that
-    /// `accept_window` and the desktop's `length::lengths` take.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Whether the target has no live acceptance UI; null when unknown
+    /// (which routes as headless).
+    pub target_headless: Option<bool>,
+    /// The target is this device.
+    pub target_is_here: bool,
+    /// The target is in lockdown (always false until W6).
+    pub target_lockdown: bool,
+    /// The asked length as a `--for` word (`3d`, `never`), from `until -
+    /// at`: the `wants` that `accept_window` and `card_lengths` take.
     pub wants: Option<String>,
-}
-
-/// Where a signed request's card is: `requests::Route` on the wire.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RouteTo {
-    /// The device that has the card, by name; null when refused.
-    pub device: Option<String>,
-    /// `one_touch`, `target_person`, `primary` or `refused` (lockdown).
-    pub to: String,
 }
 
 /// How many of your own devices this one knows (active, not cut off or
