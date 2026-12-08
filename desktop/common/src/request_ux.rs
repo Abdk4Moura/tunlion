@@ -202,7 +202,9 @@ pub fn note_line(note: &str) -> String {
 pub fn context_line(route: Route, target: &str, target_headless: bool) -> String {
     match route {
         Route::Primary if target_headless => format!("Nobody answers on {target}, so it came to you."),
-        Route::Primary => format!("{target} can answer this itself, or you confirm as the owner."),
+        // The owner's override, and a primary card whose target does have a
+        // person: the target can answer it, and so can the owner.
+        Route::Primary | Route::TargetPerson => format!("{target} can answer this itself, or you confirm as the owner."),
         _ => String::new(),
     }
 }
@@ -571,6 +573,7 @@ mod tests {
         assert_eq!(note_line("Need to check the deploy logs."), "\"Need to check the deploy logs.\"");
         assert_eq!(context_line(Route::Primary, "build-server", true), "Nobody answers on build-server, so it came to you.");
         assert_eq!(context_line(Route::Primary, "build-server", false), "build-server can answer this itself, or you confirm as the owner.");
+        assert_eq!(context_line(Route::TargetPerson, "studio", false), "studio can answer this itself, or you confirm as the owner.", "the owner's override");
         assert_eq!(context_line(Route::OneTouch, "build-server", false), "");
         assert_eq!(holds_line("jane", "18:00"), "jane already has this until 18:00. Accepting moves the end.");
         assert_eq!(warn(shell, "jane", "this computer", Kind::Person), "A shell lets jane do anything you can on this computer.");
