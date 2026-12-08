@@ -95,6 +95,11 @@ pub(super) fn hmac_sha256(key: &[u8], msg: &[u8]) -> String {
     hex::encode(outer.finalize())
 }
 
+/// Compare two MAC strings without an early exit.
+pub fn mac_eq(a: &str, b: &str) -> bool {
+    ring::constant_time::verify_slices_are_equal(a.as_bytes(), b.as_bytes()).is_ok()
+}
+
 pub fn proof_for(
     secret: &str,
     prover_uid: &str,

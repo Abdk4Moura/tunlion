@@ -515,10 +515,11 @@ pub struct Link {
     /// (`l3_verified`), so a link on an access channel that never paired
     /// still has a key the access engine can decide on. Never a name.
     pub announced_device_pub: Option<[u8; 32]>,
-    /// Has this link already answered a verified prover with our own proof?
-    /// One answer per link (a link is a transport epoch): a second answer would
-    /// start a proof exchange between two honest peers.
-    pub pair_proof_answered: bool,
+    /// On which transport epoch this link already answered a verified prover
+    /// with our own proof. One answer per EPOCH: a rebuilt transport is asked
+    /// again, and a second answer on the same one would start a proof exchange
+    /// between two honest peers.
+    pub pair_proof_answered_epoch: Option<(u32, usize)>,
     /// Identity cert user_pub (set when identity-expose is verified).
     pub identity_user_pub: Option<[u8; 32]>,
     /// Binding strength of the identity fields (set alongside them).
@@ -1191,6 +1192,12 @@ impl Conn {
         // peer must have proved possession over this link. A proved key alone
         // is never enough, so a refactor cannot widen this by accident.
         let Some((name, secret)) = target else { return false };
+        // A record whose pair secret its own page can read (a browser,
+        // `provesKey`) is proved only by the key-possession gate; a pair-secret
+        // proof says nothing about the device there.
+        if self.host.device_proves_key(name.as_str()) {
+            return false;
+        }
         self.link_matches_device(pid, name.as_str(), secret.as_str())
             && crate::access_gate::peer_device_key(l).is_some()
     }

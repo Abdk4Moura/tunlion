@@ -838,6 +838,9 @@ pub(crate) async fn send_cmd(
         None
     };
     let mut fleet_sess = fleet_session::FleetSession::new(own_device);
+    // The transport epoch each fleet sibling proved on: a hello is bound to one
+    // link, so a rebuilt transport must prove again. Synced each iteration.
+    let mut fleet_epoch: HashMap<String, (u32, usize)> = HashMap::new();
     let fleet_proof_budget = Duration::from_secs(
         std::env::var("TUNLION_FLEET_PROOF_SECS")
             .ok()
@@ -1205,6 +1208,30 @@ pub(crate) async fn send_cmd(
 
     loop {
         conn.pump_builds();
+        if fleet_target {
+            // Bind every fleet proof to the transport it was made on. A proof
+            // whose epoch is gone is dropped, so the peer must greet again.
+            let pids: Vec<String> = conn.links.keys().cloned().collect();
+            for p in pids {
+                let epoch = conn.transport_epoch(&p);
+                if fleet_sess.proved(&p) {
+                    match fleet_epoch.get(&p).copied() {
+                        None => {
+                            if let Some(e) = epoch {
+                                fleet_epoch.insert(p, e);
+                            }
+                        }
+                        Some(e) if Some(e) == epoch => {}
+                        _ => {
+                            fleet_sess.forget(&p);
+                            fleet_epoch.remove(&p);
+                        }
+                    }
+                } else {
+                    fleet_epoch.remove(&p);
+                }
+            }
+        }
         // The daemon's warm link failed (it died, the daemon ended the session,
         // or it stopped moving bytes for WARM_STALL_GRACE). Drop it and look for
         // the device the way a send without a daemon does: subscribe to its
@@ -2727,9 +2754,26 @@ pub(crate) async fn send_cmd(
                     // hint, so it is offered nothing until the peer proves (the
                     // pair-proof arm) or answers the key challenge. `proven_send`
                     // is fed only by those two proofs.
-                    let fleet_proven = fleet_target && fleet_sess.proved(&pid);
+                    let fleet_proven = fleet_proven_now(
+                        fleet_target,
+                        &fleet_sess,
+                        &fleet_epoch,
+                        &pid,
+                        conn.transport_epoch(&pid),
+                    );
                     let proven_here = proven_on(&proven_send, &pid, conn.transport_epoch(&pid));
-                    if !may_offer_on(conn.link_may_carry(&pid, use_code, known_target.as_ref()), proven_here, fleet_proven) {
+                    // A fleet transfer is authorized ONLY by the fleet session's
+                    // proof: the shared rendezvous secret is not an identity.
+                    let may = if fleet_target {
+                        fleet_proven
+                    } else {
+                        may_offer_on(
+                            conn.link_may_carry(&pid, use_code, known_target.as_ref()),
+                            proven_here,
+                            false,
+                        )
+                    };
+                    if !may {
                         ui::debug(&format!(
                             "send: {pid} has not proved it is the target; nothing is offered on it"
                         ));
@@ -3025,7 +3069,7 @@ pub(crate) async fn send_cmd(
                 // The peer proves the pairing secret over THIS link's
                 // fingerprints. Only a passing proof makes a channel-bound link
                 // the target; the channel hash alone is a dial hint.
-                Some("pair-proof") => {
+                Some("pair-proof") if !fleet_target => {
                     let Some((target_name, secret)) = known_target.clone() else { continue };
                     if !conn.link_matches_device(&pid, &target_name, &secret) {
                         continue;
@@ -3061,6 +3105,16 @@ pub(crate) async fn send_cmd(
                     ) {
                         continue;
                     }
+                    // A provesKey record (a browser) is proved only by the key
+                    // challenge: its page can read the pair secret.
+                    if !filament_peerloop::conn::link_proves_recorded_key(
+                        host.as_ref(),
+                        l,
+                        &target_name,
+                        Some((my_fp.as_str(), their_fp.as_str())),
+                    ) {
+                        continue;
+                    }
                     // Stamp the exact transport the proof arrived on: a
                     // rebuilt or replaced transport has a new epoch and must
                     // prove again.
@@ -3088,9 +3142,18 @@ pub(crate) async fn send_cmd(
                 // again; a channel match alone accepts nothing.
                 Some("file-accept" | "delivery-ack" | "file-decline")
                     if !(conn.is_active(&pid)
-                        && (proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())
-                            || (fleet_target && fleet_sess.proved(&pid)))) =>
+                        && if fleet_target {
+                            fleet_proven_now(
+                                fleet_target,
+                                &fleet_sess,
+                                &fleet_epoch,
+                                &pid,
+                                conn.transport_epoch(&pid),
+                            )
+                        } else {
+                            proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                        }) =>
                 {
                     ui::debug(&format!(
                         "send: ignoring {} from {pid}: the link has not proved it is the target",
@@ -3144,9 +3207,18 @@ pub(crate) async fn send_cmd(
                                             o.name, o.size
                                         ),
                                     ));
-                                    let may = proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                        || conn.link_may_carry(&pid, use_code, known_target.as_ref())
-                                        || (fleet_target && fleet_sess.proved(&pid));
+                                    let may = if fleet_target {
+                                        fleet_proven_now(
+                                            fleet_target,
+                                            &fleet_sess,
+                                            &fleet_epoch,
+                                            &pid,
+                                            conn.transport_epoch(&pid),
+                                        )
+                                    } else {
+                                        proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                                    };
                                     if !may {
                                         ui::debug(&format!(
                                             "  state-diverged: {pid} has not proved it is the target; not re-offering"
@@ -3698,9 +3770,18 @@ pub(crate) async fn send_cmd(
                             ui::debug(&format!(
                                 "  resume skipped: no live transport for {pid}, awaiting next repair cycle"
                             ));
-                        } else if !(proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())
-                            || (fleet_target && fleet_sess.proved(&pid)))
+                        } else if !(if fleet_target {
+                            fleet_proven_now(
+                                fleet_target,
+                                &fleet_sess,
+                                &fleet_epoch,
+                                &pid,
+                                conn.transport_epoch(&pid),
+                            )
+                        } else {
+                            proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
+                                || conn.link_may_carry(&pid, use_code, known_target.as_ref())
+                        })
                         {
                             ui::debug(&format!(
                                 "  resume skipped: {pid} has not proved it is the target"
@@ -3812,6 +3893,11 @@ pub(crate) async fn send_cmd(
             }
             Ev::PcState(pid, s) => conn.on_pc_state(&pid, &s).await,
             Ev::PeerLeft(v) => {
+                if let Some(p) = v["id"].as_str() {
+                    fleet_sess.forget(p);
+                    fleet_epoch.remove(p);
+                    proven_send.remove(p);
+                }
                 let gone = v["id"]
                     .as_str()
                     .and_then(|p| conn.link(p))
@@ -4118,6 +4204,19 @@ const WARM_FLUSH_BOUND: Duration = Duration::from_secs(5);
 /// nowhere in this input.
 pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool, fleet_proven: bool) -> bool {
     link_may_carry || proven || fleet_proven
+}
+
+/// Is this pid a fleet sibling that proved on THIS exact transport? The shared
+/// rendezvous secret is not an identity; only the fleet hello is, and it is
+/// bound to the link it was proved on.
+pub(crate) fn fleet_proven_now(
+    fleet_target: bool,
+    sess: &fleet_session::FleetSession,
+    proved_epoch: &HashMap<String, (u32, usize)>,
+    pid: &str,
+    current: Option<(u32, usize)>,
+) -> bool {
+    fleet_target && sess.proved(pid) && current.is_some() && proved_epoch.get(pid).copied() == current
 }
 
 /// Did THIS link generation prove? A replacement link under the same pid has a
@@ -4469,5 +4568,26 @@ mod offer_gate_tests {
         assert!(may_offer_on(false, false, true), "a verified fleet hello may offer");
         // A direct link and a proof together are still fine.
         assert!(may_offer_on(true, true, false));
+    }
+}
+
+/// The fleet gate's contract: a shared rendezvous secret is never an identity,
+/// and a proof only counts on the transport epoch it was made on.
+#[cfg(test)]
+mod fleet_gate_tests {
+    use super::fleet_proven_now;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_fleet_transfer_needs_a_proof_and_that_proofs_epoch() {
+        let sess = crate::fleet_session::FleetSession::new(None);
+        let mut epochs = HashMap::new();
+        epochs.insert("p".to_string(), (1u32, 2usize));
+        // Unproven: never.
+        assert!(!fleet_proven_now(true, &sess, &epochs, "p", Some((1, 2))));
+        // Not a fleet target: the fleet rule never grants.
+        assert!(!fleet_proven_now(false, &sess, &epochs, "p", Some((1, 2))));
+        // No current transport: never.
+        assert!(!fleet_proven_now(true, &sess, &epochs, "p", None));
     }
 }

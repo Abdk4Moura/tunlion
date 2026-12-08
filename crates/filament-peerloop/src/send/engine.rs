@@ -310,7 +310,10 @@ pub fn peer_proof_ok(
     their_fp: &str,
     offered: &str,
 ) -> bool {
-    offered == proof_for(secret, peer_uid, peer_uid, my_uid, my_fp, their_fp)
+    crate::recv::dispatch::mac_eq(
+        offered,
+        &proof_for(secret, peer_uid, peer_uid, my_uid, my_fp, their_fp),
+    )
 }
 
 async fn offer_unfinished(
@@ -1350,6 +1353,16 @@ async fn drive_over(
                     let Some((my_fp, their_fp)) = fps else { continue };
                     let Some(offered) = v["mac"].as_str() else { continue };
                     if !peer_proof_ok(&secret, &peer_uid, &conn.my_uid, &my_fp, &their_fp, offered) {
+                        continue;
+                    }
+                    // A provesKey record (a browser) is proved only by the key
+                    // challenge: its page can read the pair secret.
+                    if !crate::conn::link_proves_recorded_key(
+                        ports.host.as_ref(),
+                        l,
+                        &target_name,
+                        Some((my_fp.as_str(), their_fp.as_str())),
+                    ) {
                         continue;
                     }
                     if let Some(epoch) = conn.transport_epoch(&pid) {

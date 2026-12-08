@@ -172,16 +172,21 @@ impl RecvLoop<'_> {
             None
         } else {
             devices.iter().find(|(_, s)| {
-                proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp)
-                    == mac
+                mac_eq(
+                    &proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp),
+                    mac,
+                )
             })
         };
         // Answer the prover with our own proof unless this link already has:
         // one answer per transport epoch, whatever the binding state. A binding
         // that arrived between channel-ready and this proof therefore cannot
         // strand a sender, and two honest peers cannot ping-pong.
-        let should_answer =
-            should_answer_pair_proof(conn.link(&pid).is_some_and(|l| l.pair_proof_answered));
+        let epoch = conn.transport_epoch(&pid);
+        let should_answer = should_answer_pair_proof(
+            conn.link(&pid)
+                .is_some_and(|l| epoch.is_some() && l.pair_proof_answered_epoch == epoch),
+        );
         let ok = if let Some((n, secret)) = hit {
             let view = conn.store_view();
             if let Some(l) = conn.link_mut(&pid) {
@@ -264,7 +269,7 @@ impl RecvLoop<'_> {
             // not answer each other forever.
             if should_answer {
                 if let Some(l) = conn.link_mut(&pid) {
-                    l.pair_proof_answered = true;
+                    l.pair_proof_answered_epoch = epoch;
                 }
                 if let Some(t) = conn.transport_of(&pid) {
                     let mac = proof_for(

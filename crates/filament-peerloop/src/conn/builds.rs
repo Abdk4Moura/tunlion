@@ -1341,7 +1341,7 @@ impl Conn {
                 peer_daemon: self.links.get(&built.peer_id).is_some_and(|l| l.peer_daemon),
                 identity_device_pub: None,
                 announced_device_pub: None,
-                pair_proof_answered: false,
+                pair_proof_answered_epoch: None,
                 identity_user_pub: None,
                 identity_binding: BindingStrength::None,
                 identity_state: IdentityState::Pending,

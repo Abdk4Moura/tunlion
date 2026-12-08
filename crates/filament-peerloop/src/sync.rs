@@ -2444,7 +2444,7 @@ mod tests {
                 peer_daemon: false,
                 identity_device_pub: Some(DEVICE),
                 announced_device_pub: None,
-                pair_proof_answered: false,
+                pair_proof_answered_epoch: None,
                 identity_user_pub: Some(USER),
                 identity_binding: filament_cap::capability::BindingStrength::Proven,
                 identity_state: filament_cap::capability::IdentityState::Resolved,

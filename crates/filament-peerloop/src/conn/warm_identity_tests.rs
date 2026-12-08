@@ -144,7 +144,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         peer_daemon: false,
         identity_device_pub: None,
         announced_device_pub: None,
-        pair_proof_answered: false,
+        pair_proof_answered_epoch: None,
         identity_user_pub: None,
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,
