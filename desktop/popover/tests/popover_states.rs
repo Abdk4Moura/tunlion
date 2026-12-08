@@ -128,7 +128,7 @@ fn the_popover_draws_the_specs_states() {
     // An answered card keeps its height: the cards below do not move.
     let ui = state("B/answered", false);
     assert!(by(&ui, "Accepted for 1 hour", AccessibleRole::Text).is_some(), "the done line");
-    assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().all(|e| !e.accessible_label().is_some_and(|l| l.starts_with("Accept: jane"))), "an answered card has no controls");
+    assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().all(|e| !e.accessible_label().is_some_and(|l| l.starts_with("Accept: studio"))), "the answered card has no controls");
     assert_eq!(ui.get_status_text().as_str(), "Accepted. studio can open folders on this Mac until 15:35.");
 
     // Ending soon: Let it end, Extend 1 hour.
