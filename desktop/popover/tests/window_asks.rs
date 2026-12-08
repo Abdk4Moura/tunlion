@@ -141,8 +141,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     let st = pop::window::fixture(&ui, "B/other", false).unwrap();
     show(&ui);
     assert!(by(&ui, "Nobody answers on old-laptop, so it came to you.", AccessibleRole::Text).is_some(), "the context line");
-    let proof_word = pop::window_model::proof_word();
-    let proof = button_prefix(&ui, &format!("Confirm with {proof_word}: studio gets folders on old-laptop"));
+    let proof = button_prefix(&ui, "Confirm with Touch ID: studio gets folders on old-laptop");
     assert_eq!(proof.accessible_enabled(), Some(true));
     assert_eq!(st.borrow().answer_argv(FIRST + 3, true).unwrap(), ["requests", "approve", "4c8d2e10f7a2", "--for", "1h", "-y"]);
     let calls = spy(&ui);
@@ -154,7 +153,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     pop::window::fixture(&ui, "B/override", false).unwrap();
     show(&ui);
     assert!(by(&ui, "studio can answer this itself, or you confirm as the owner.", AccessibleRole::Text).is_some());
-    assert!(button_prefix(&ui, &format!("Confirm with {proof_word}: dvps gets a shell on studio")).accessible_enabled() == Some(true));
+    assert!(button_prefix(&ui, "Confirm with Touch ID: dvps gets a shell on studio").accessible_enabled() == Some(true));
 
     // The asker's own request, waiting: one line naming who has it, and
     // Withdraw, which is the request's deny.
@@ -205,16 +204,16 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "B/touch", true).unwrap();
     show(&ui);
-    assert!(by(&ui, &format!("{proof_word}…, waiting"), AccessibleRole::Text).is_some());
-    assert!(by(&ui, &format!("Cancel {proof_word}, nothing is signed"), AccessibleRole::Button).is_some());
+    assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
+    assert!(by(&ui, "Cancel Touch ID, nothing is signed", AccessibleRole::Button).is_some());
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "B/cancelled", true).unwrap();
     show(&ui);
-    assert!(by(&ui, &format!("{proof_word} was cancelled. Nothing was signed."), AccessibleRole::Text).is_some());
+    assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "B/unavailable", true).unwrap();
     show(&ui);
-    let b = button_prefix(&ui, &format!("Confirm with {proof_word}, not available now"));
+    let b = button_prefix(&ui, "Confirm with Touch ID, not available now");
     assert_eq!(b.accessible_enabled(), Some(false));
 
     // Settings: the curated rows.

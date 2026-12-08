@@ -88,13 +88,18 @@ pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
     crate::length::lengths(wants).iter().any(|(v, _)| v == pick)
 }
 
-/// Does a fresh read still list this signed request, open, as the card saw
-/// it? The one request model's rule: same id, asker, verb and asked length,
-/// and still `open`; anything else counts for nothing (REQ-STALE).
+/// Does a fresh read still list this signed request, pending, as the card
+/// saw it? The one request model's rule: `request_id`, `asker_device`,
+/// `capability` and the asked length, and still `pending`; anything else
+/// counts for nothing (REQ-STALE).
 fn same_signed(req: &AnswerRequest, id: &str, fresh: &RequestsReport) -> bool {
     let Some(cap) = ux::Verb::of(&req.capability) else { return false };
     fresh.access_requests.iter().any(|r| {
-        r.id == id && r.asker == req.peer && ux::Verb::of(&r.verb).map(ux::Verb::wire) == Some(cap.wire()) && r.wants == req.wants && r.state == "open"
+        r.request_id == id
+            && r.asker_device == req.peer
+            && ux::Verb::of(&r.capability).map(ux::Verb::wire) == Some(cap.wire())
+            && r.wants == req.wants
+            && r.status == "pending"
     })
 }
 
@@ -265,48 +270,52 @@ mod tests {
     }
 
     /// A signed request (the one request model) is answered with its own
-    /// hex id, and only while the fresh read still lists it open, as the
-    /// card saw it. On the asker's own request, deny is the withdraw.
+    /// id, and only while the fresh read still lists it pending, as the card
+    /// saw it. On the asker's own request, deny is the withdraw.
     #[test]
-    fn a_signed_request_is_answered_only_while_open_and_unchanged() {
-        let report = |state: &str, verb: &str, wants: Option<&str>| -> RequestsReport {
+    fn a_signed_request_is_answered_only_while_pending() {
+        let report = |status: &str, capability: &str, wants: Option<&str>| -> RequestsReport {
             serde_json::from_value(serde_json::json!({
                 "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
                 "access_requests": [{
-                    "id": "9f2c0a1b7e", "asker": "dvps", "verb": verb, "target": "pop-os",
-                    "wants": wants, "accept": null, "made": 900, "expires": 9000, "note": null,
-                    "answer_here": false, "owner_here": true, "mine": false,
-                    "route": {"to": "primary", "device": "dvps"}, "state": state,
-                    "until": null
+                    "request_id": "9f2c0a1b7e", "asker_name": "dvps", "asker_device": "dvps",
+                    "asker_kind": "your_device", "capability": capability, "target": "pop-os",
+                    "target_is_here": false, "wants": wants, "asked_at": 900, "expires_at": 9000,
+                    "note": null, "mine": false, "route": "primary", "holder_device": "dvps",
+                    "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": status,
+                    "accept": null
                 }]
             }))
             .unwrap()
         };
-        let open = report("open", "shell", Some("1h"));
+        let pending = report("pending", "shell", Some("1h"));
         let mut r = req(true, "1h");
         r.id = 0;
         r.request = Some("9f2c0a1b7e".into());
         r.capability = "shell".into();
         r.wants = Some("1h".into());
         r.peer = "dvps".into();
-        assert_eq!(plan(&r, Some(&open), 1001, 60).unwrap(), ["requests", "approve", "9f2c0a1b7e", "--for", "1h", "-y"]);
-        assert_eq!(plan(&req(false, "1h"), Some(&open), 1001, 60).unwrap_err().outcome, Outcome::Gone, "the unsigned shape names no ask");
+        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "approve", "9f2c0a1b7e", "--for", "1h", "-y"]);
+        assert_eq!(plan(&req(false, "1h"), Some(&pending), 1001, 60).unwrap_err().outcome, Outcome::Gone, "the unsigned shape names no ask");
         r.accept = false;
-        assert_eq!(plan(&r, Some(&open), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e", "-y"]);
+        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e", "-y"]);
         // Answered, withdrawn or superseded elsewhere: nothing runs.
-        for state in ["accepted", "declined", "withdrawn", "expired", "stale"] {
-            let e = plan(&req_with(&r, true), Some(&report(state, "shell", Some("1h"))), 1001, 60).unwrap_err();
-            assert_eq!(e.outcome, Outcome::Gone, "{state}");
+        for status in ["accepted", "declined", "withdrawn", "expired", "superseded"] {
+            let e = plan(&req_with(&r, true), Some(&report(status, "shell", Some("1h"))), 1001, 60).unwrap_err();
+            assert_eq!(e.outcome, Outcome::Gone, "{status}");
             assert_eq!(e.text, "dvps's request is no longer waiting. Nothing was granted.");
         }
-        // Another verb, another asker, another asked length: not the card.
-        for (verb, wants) in [("folders", Some("1h")), ("shell", Some("3d"))] {
-            assert!(plan(&req_with(&r, true), Some(&report("open", verb, wants)), 1001, 60).is_err());
+        // Another capability, another asker, another asked length: not the card.
+        for (cap, wants) in [("folders", Some("1h")), ("shell", Some("3d"))] {
+            assert!(plan(&req_with(&r, true), Some(&report("pending", cap, wants)), 1001, 60).is_err());
         }
+        let mut other = req_with(&r, true);
+        other.peer = "studio".into();
+        assert!(plan(&other, Some(&pending), 1001, 60).is_err(), "another asker's device");
         // No end is refused for a signed request too.
         let mut never = req_with(&r, true);
         never.pick = "never".into();
-        assert!(plan(&never, Some(&open), 1001, 60).is_err());
+        assert!(plan(&never, Some(&pending), 1001, 60).is_err());
         assert!(plan(&r, None, 1001, 60).is_err(), "no read, nothing run");
     }
 

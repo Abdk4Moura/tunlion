@@ -584,7 +584,7 @@ impl Core {
         self.snap
             .requests
             .as_ref()
-            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.state == "open" && (q.answer_here || q.owner_here) && !q.mine).count())
+            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count())
             .unwrap_or(0)
     }
 

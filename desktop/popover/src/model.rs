@@ -53,9 +53,9 @@ pub const DONE_ELSEWHERE: &str = "No longer waiting";
 pub fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[crate::window_model::Signed], next_key: &mut i32, step: i32, now: u64) -> bool {
     let mut changed = false;
     for r in rows.iter_mut().filter(|r| r.done.is_none()) {
-        match fresh.iter().find(|f| f.id == r.req.id) {
+        match fresh.iter().find(|f| f.request_id == r.req.request_id) {
             Some(f) => {
-                changed |= (&f.asker, &f.verb, &f.wants, f.state.as_str()) != (&r.req.asker, &r.req.verb, &r.req.wants, r.req.state.as_str());
+                changed |= (&f.asker_name, &f.verb, &f.wants, f.status.as_str()) != (&r.req.asker_name, &r.req.verb, &r.req.wants, r.req.status.as_str());
                 r.req = f.clone();
             }
             None => {
@@ -66,7 +66,7 @@ pub fn merge_signed(rows: &mut Vec<SignedRow>, fresh: &[crate::window_model::Sig
         }
     }
     for f in fresh {
-        if !rows.iter().any(|r| r.req.id == f.id) {
+        if !rows.iter().any(|r| r.req.request_id == f.request_id) {
             rows.push(SignedRow { req: f.clone(), key: *next_key, done: None, done_at: None });
             *next_key += step;
             changed = true;

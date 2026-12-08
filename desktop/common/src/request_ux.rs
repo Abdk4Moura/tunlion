@@ -24,6 +24,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The wire word: `your_device`, `person`, `guest`.
+    pub fn of(kind: &str) -> Kind {
+        match kind {
+            "your_device" => Kind::YourDevice,
+            "guest" => Kind::Guest,
+            _ => Kind::Person,
+        }
+    }
+
     pub fn word(self) -> &'static str {
         match self {
             Kind::YourDevice => "your device",

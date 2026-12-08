@@ -138,8 +138,8 @@ impl Tracker {
         }
         // The one request model: a request another device of the owner's (or
         // this device, as its target) may answer, while it is open.
-        let cards: Vec<&AccessRequest> = r.access_requests.iter().filter(|q| q.state == "open" && (q.answer_here || q.owner_here) && !q.mine).collect();
-        let live: BTreeSet<String> = cards.iter().map(|q| q.id.clone()).collect();
+        let cards: Vec<&AccessRequest> = r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).collect();
+        let live: BTreeSet<String> = cards.iter().map(|q| q.request_id.clone()).collect();
         self.seen_signed.retain(|id| live.contains(id));
         self.shown.retain(|s| {
             let is_card = s.key.starts_with("req-");
@@ -150,7 +150,7 @@ impl Tracker {
             live
         });
         for q in cards {
-            if self.seen_signed.insert(q.id.clone()) {
+            if self.seen_signed.insert(q.request_id.clone()) {
                 let n = signed_notice(q, now);
                 self.shown.retain(|s| s.key != n.key);
                 self.shown.push(Shown { key: n.key.clone(), asks: vec![] });
@@ -195,16 +195,17 @@ pub fn one(p: &Pending, now: u64) -> Notice {
 
 /// The notification for a signed request: the same card words.
 pub fn signed_notice(q: &AccessRequest, now: u64) -> Notice {
-    let verb = ux::Verb::of(&q.verb).unwrap_or(ux::Verb::Shell { as_root: false });
-    let on = if q.answer_here { HERE.to_lowercase_first() } else { q.target.clone() };
-    let mut sub = format!("on {on}");
+    let verb = if q.as_root { ux::Verb::Shell { as_root: true } } else { ux::Verb::of(&q.capability).unwrap_or(ux::Verb::Shell { as_root: false }) };
+    let on = if q.target_is_here { HERE.to_lowercase_first() } else { q.target.clone() };
+    let kind = ux::Kind::of(&q.asker_kind);
+    let mut sub = format!("on {on} · {}", kind.word());
     let w = ux::wants_phrase(q.wants.as_deref());
     if !w.is_empty() {
         sub.push_str(" · ");
         sub.push_str(&w);
     }
     let (label, end) = card_end(q.wants.as_deref(), now);
-    Notice::info(&format!("req-{}", q.id), ux::title(&q.asker, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
+    Notice::info(&format!("req-{}", q.request_id), ux::title(&q.asker_name, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
 }
 
 /// The card's first length and its end at `now`.
@@ -374,29 +375,26 @@ mod tests {
     #[test]
     fn a_signed_card_is_announced_once_and_withdrawn_when_it_closes() {
         let mut t = Tracker::default();
-        let card = |state: &str| AccessRequest {
-            accept: Some("1h".into()),
-            answer_here: false,
-            asker: "dvps".into(),
-            expires: 9000,
-            id: "e91c0f53a2b4".into(),
-            made: 900,
-            mine: false,
-            note: None,
-            owner_here: true,
-            route: tunlion_desktop_common::api_types::RouteTo { device: Some("me".into()), to: "primary".into() },
-            state: state.into(),
-            target: "pop-os".into(),
-            until: None,
-            verb: "folders".into(),
-            wants: Some("1h".into()),
+        let card = |status: &str| {
+            let mut v = serde_json::json!({
+                "request_id": "e91c0f53a2b4", "asker_name": "dvps", "asker_device": "dvps",
+                "asker_kind": "your_device", "capability": "folders", "target": "pop-os",
+                "target_is_here": false, "target_headless": true, "wants": "1h",
+                "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
+                "holder_device": "me", "holder_is_mine": true,
+                "proofs": ["owner_key_touchid"], "status": status, "accept": "1h"
+            });
+            if status != "pending" {
+                v["answered_on"] = serde_json::json!("pop-os");
+            }
+            serde_json::from_value::<AccessRequest>(v).unwrap()
         };
         let mut r = report(vec![]);
-        r.access_requests = vec![card("open")];
+        r.access_requests = vec![card("pending")];
         let n = t.observe(Some(&r), 1000).show.unwrap();
         assert_eq!(n.key, "req-e91c0f53a2b4");
         assert_eq!(n.title, "dvps asks to open folders");
-        assert!(n.body.starts_with("on pop-os · wants 1 hour\nFor 1 hour, until "));
+        assert!(n.body.starts_with("on pop-os · your device · wants 1 hour\nFor 1 hour, until "), "{}", n.body);
         assert!(t.observe(Some(&r), 1000).show.is_none(), "announced once");
         r.access_requests = vec![card("accepted")];
         assert_eq!(t.observe(Some(&r), 1000).withdraw, ["req-e91c0f53a2b4"]);

@@ -354,21 +354,16 @@ fn signed_lengths(r: &wm::Signed) -> Vec<(String, String)> {
 }
 
 fn signed_card(s: &State, r: &SignedRow) -> AskRow {
-    let at = crate::AskPlace { here: &s.here, person: s.person(&r.req.asker) };
-    let mut row = crate::signed_ask_row(r, s.picked.get(&r.key).copied(), s.in_flight, s.focus == Some(r.key), &s.me, at.person, &at, s.now);
-    // A --preview render shows the proof's own states (under way, a
-    // cancelled line, the proof unavailable): the CLI runs the proof, so a
-    // live window has no event to draw until the answer comes back.
+    let mut row = crate::signed_ask_row(r, s.picked.get(&r.key).copied(), s.in_flight, s.focus == Some(r.key), &s.here, s.now);
+    // A render shows the proof under way and a cancelled proof: the CLI
+    // runs the proof, so a live window has no event to draw until the answer
+    // comes back. (The unavailable proof is live: the row's `proofs` and
+    // `proof_unavailable` say so.)
     let key = r.key.to_string();
     let at_key = |p: &str| s.preview_str(&format!("{p}/key")).is_some_and(|k| k == key);
     row.step = if at_key("/ask_step") { s.preview_str("/ask_step/step").unwrap_or_default().into() } else { SharedString::default() };
     if at_key("/proof_line") {
         row.owner_why = s.preview_str("/proof_line/line").unwrap_or_default().into();
-    }
-    if at_key("/proof_unavailable") {
-        row.owner_ready = false;
-        row.owner_why = ux::proof_unavailable(wm::proof_word()).into();
-        row.accept_spoken = ux::accept_unavailable_spoken(wm::proof_word(), row.owner_why.as_str()).into();
     }
     row
 }
@@ -546,14 +541,14 @@ fn render_device(ui: &AppWindow, s: &State) {
     let asking: Vec<(&wm::Signed, i32)> = s
         .signed
         .iter()
-        .filter(|r| r.req.mine && r.req.target == d.name && r.req.state != "withdrawn")
+        .filter(|r| r.req.mine && r.req.target == d.name && r.req.status != "withdrawn")
         .map(|r| (&r.req, r.key))
         .collect();
     let await_rows: Vec<AwaitRow> = asking
         .iter()
         .map(|(q, key)| {
             let q: &wm::Signed = q;
-            let holder = wm::holder_word(q, q.route_device.as_deref().unwrap_or(&s.me), wm::is_mine(&d), s.fleet.here, None);
+            let holder = wm::holder_word(q);
             let l = wm::asker_line(q, &holder, s.now);
             AwaitRow { key: *key, line: l.line.into(), waiting: l.waiting, ask_again: l.ask_again }
         })
@@ -1243,7 +1238,7 @@ impl State {
             // "Today" is a card choice; the CLI takes minutes to midnight.
             let pick = if lens[p].0 == "today" { format!("{}m", common::length::today_minutes(self.now)) } else { lens[p].0.clone() };
             let argv = wm::signed_answer_args(&r.req, accept, &pick)?;
-            return Some((Planned::Signed(argv), r.req.asker.clone(), lens[p].1.clone()));
+            return Some((Planned::Signed(argv), r.req.asker_name.clone(), lens[p].1.clone()));
         }
         let r = self.rows.iter().find(|r| r.ask.id as i32 == key && r.done.is_none())?;
         let a = &r.ask;
@@ -2005,7 +2000,7 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
         s.focus = ask;
     }
     ui.window().set_size(slint::LogicalSize::new(WIDTH, HEIGHT));
-    ui.global::<crate::Words>().set_proof(wm::proof_word().into());
+    ui.global::<crate::Words>().set_proof("Touch ID".into());
     ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let c = wire(&ui, &st);
     render(&ui, &st.borrow());
@@ -2189,7 +2184,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     st.borrow_mut().home = Some("/Users/you".into());
     let c = wire(ui, &st);
     ui.global::<crate::Motion>().set_still(true);
-    ui.global::<crate::Words>().set_proof(wm::proof_word().into());
+    ui.global::<crate::Words>().set_proof("Touch ID".into());
     ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let mut requests = v["requests"].clone();
     let mut status = v["status"].clone();
@@ -2291,8 +2286,11 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "C" => sel(&c, "this", false),
         _ => sel(&c, "studio", true),
     }
-    // A signed request's key: the first is SIGNED_KEYS, in list order.
-    let key_of = |i: usize| SIGNED_KEYS + i as i32;
+    // A signed request's key, by its id: the first is SIGNED_KEYS, in list
+    // order.
+    let ids: Vec<String> = v["requests"]["access_requests"].as_array().into_iter().flatten().filter_map(|r| r["request_id"].as_str().map(str::to_string)).collect();
+    let key_of = |id: &str| ids.iter().position(|x| x == id).map(|i| SIGNED_KEYS + i as i32).unwrap_or(0);
+    let _ = key_of("");
     match key {
         "menu" => ui.set_menu_open(true),
         "details" => ui.set_details_open(true),
@@ -2315,19 +2313,18 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "this" | "join" => sel(&c, "this", false),
         "pinned" => {
             sel(&c, "jane", false);
-            c.st.borrow_mut().pinned = Some(key_of(1));
-            c.st.borrow_mut().focus = Some(key_of(1));
+            c.st.borrow_mut().pinned = Some(key_of("b20d64a7c19e"));
+            c.st.borrow_mut().focus = Some(key_of("b20d64a7c19e"));
         }
         "settings" | "adv" => sel(&c, "settings", false),
         "fleet" => sel(&c, "fleet", false),
         "activity" => sel(&c, "activity", false),
-        "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of(0)),
-        "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of(1)),
-        "override" => c.st.borrow_mut().focus = Some(key_of(2)),
+        "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of("7f3a9c1e04ab")),
+        "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of("b20d64a7c19e")),
+        "override" => c.st.borrow_mut().focus = Some(key_of("e91c0f53a2b4")),
         "files" => c.st.borrow_mut().focus = Some(9),
-        "other" | "touch" | "cancelled" | "unavailable" => {
-            c.st.borrow_mut().focus = Some(key_of(3));
-        }
+        "other" | "touch" | "cancelled" => c.st.borrow_mut().focus = Some(key_of("4c8d2e10f7a2")),
+        "unavailable" => c.st.borrow_mut().focus = Some(key_of("5d0e11c2aa77")),
         // The asker's own requests, on the page of the device they are for.
         "ask" | "askwait" => sel(&c, "media-pc", true),
         "askok" => sel(&c, "nas", true),
@@ -2339,32 +2336,26 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     match key {
         "choosing" => {
-            c.st.borrow_mut().picked.insert(key_of(1), 2);
+            c.st.borrow_mut().picked.insert(key_of("b20d64a7c19e"), 2);
         }
         "touch" => {
-            let k = key_of(3);
+            let k = key_of("4c8d2e10f7a2");
             if let Some(p) = c.st.borrow_mut().preview.as_mut() {
                 p["ask_step"] = serde_json::json!({"key": k.to_string(), "step": "touch"});
             }
         }
         "cancelled" => {
-            let k = key_of(3);
+            let k = key_of("4c8d2e10f7a2");
             if let Some(p) = c.st.borrow_mut().preview.as_mut() {
-                p["proof_line"] = serde_json::json!({"key": k.to_string(), "line": ux::proof_cancelled(wm::proof_word())});
-            }
-        }
-        "unavailable" => {
-            let k = key_of(3);
-            if let Some(p) = c.st.borrow_mut().preview.as_mut() {
-                p["proof_unavailable"] = serde_json::json!({"key": k.to_string()});
+                p["proof_line"] = serde_json::json!({"key": k.to_string(), "line": ux::proof_cancelled("Touch ID")});
             }
         }
         "answered" => {
-            let k = key_of(0);
+            let k = key_of("7f3a9c1e04ab");
             if let Some(r) = c.st.borrow_mut().signed.iter_mut().find(|r| r.key == k) {
                 r.done = Some("Accepted for 1 hour".into());
             }
-            c.st.borrow_mut().picked.insert(key_of(0), 0);
+            c.st.borrow_mut().picked.insert(key_of("7f3a9c1e04ab"), 0);
         }
         _ => {}
     }
@@ -2372,7 +2363,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     if key == "choosing" {
         // The lengths under the focused card, the current one marked.
         let asks = st.borrow().asks.clone();
-        if let Some(i) = (0..asks.row_count()).find(|i| asks.row_data(*i).is_some_and(|a| a.id == key_of(1)))
+        if let Some(i) = (0..asks.row_count()).find(|i| asks.row_data(*i).is_some_and(|a| a.id == key_of("b20d64a7c19e")))
             && let Some(mut a) = asks.row_data(i)
         {
             a.choosing_open = true;
@@ -2510,21 +2501,31 @@ mod tests {
 
     fn signed(id: &str, target: &str) -> wm::Signed {
         wm::Signed {
-            id: id.into(),
-            asker: "jane".into(),
+            request_id: id.into(),
+            asker_name: "jane".into(),
+            asker_device: "jane".into(),
+            asker_kind: ux::Kind::Person,
             verb: ux::Verb::Shell { as_root: false },
             target: target.into(),
-            until: None,
+            target_is_here: true,
+            target_headless: None,
+            target_lockdown: false,
             wants: None,
+            asked_at: 0,
+            expires_at: 10_000,
+            granted_until: None,
+            answered_on: None,
+            holds_until: None,
             note: String::new(),
-            made: 0,
-            expires: 10_000,
-            answer_here: true,
-            owner_here: false,
             mine: false,
             route: ux::Route::TargetPerson,
-            route_device: Some("me".into()),
-            state: "open".into(),
+            holder_device: Some("me".into()),
+            holder_is_mine: true,
+            holder_owner_name: None,
+            holder_online: None,
+            proofs: vec![],
+            proof_unavailable: None,
+            status: "pending".into(),
             accept: Some("1h".into()),
         }
     }
@@ -2535,7 +2536,7 @@ mod tests {
         let mut k = SIGNED_KEYS;
         merge_signed(&mut rows, &[signed("aa", "me"), signed("bb", "me")], &mut k, 0);
         merge_signed(&mut rows, &[signed("bb", "me"), signed("cc", "me")], &mut k, 5);
-        assert_eq!(rows.iter().map(|r| r.req.id.as_str()).collect::<Vec<_>>(), ["aa", "bb", "cc"]);
+        assert_eq!(rows.iter().map(|r| r.req.request_id.as_str()).collect::<Vec<_>>(), ["aa", "bb", "cc"]);
         assert_eq!(rows[0].done.as_deref(), Some(model::DONE_ELSEWHERE));
         assert_eq!(rows[2].key, SIGNED_KEYS + 2);
         // Every length length.rs offers, and no end: exactly the card's.
@@ -2552,8 +2553,8 @@ mod tests {
         let mut s = State::new("me".into(), 10_000);
         let mut k = SIGNED_KEYS;
         let mut owner = signed("aa", "pop-os");
-        owner.answer_here = false;
-        owner.owner_here = true;
+        owner.target_is_here = false;
+        owner.proofs = vec!["owner_key_touchid".into()];
         owner.route = ux::Route::Primary;
         merge_signed(&mut s.signed, &[owner], &mut k, 0);
         assert_eq!(s.plan_answer(SIGNED_KEYS, true).unwrap().0, Planned::Signed(vec!["requests".into(), "approve".into(), "aa".into(), "--for".into(), "1h".into(), "-y".into()]));
@@ -2563,8 +2564,8 @@ mod tests {
         // The asker's own request: only Withdraw is offered, which is deny.
         let mut mine = signed("bb", "pop-os");
         mine.mine = true;
-        mine.answer_here = false;
-        mine.owner_here = false;
+        mine.target_is_here = false;
+        mine.proofs.clear();
         merge_signed(&mut s.signed, &[mine], &mut k, 0);
         let key = s.signed[1].key;
         assert!(s.plan_answer(key, true).is_none(), "the asker does not accept their own request");

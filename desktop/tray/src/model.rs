@@ -196,7 +196,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     }
     m.push(Item::Sep);
     if let Some(r) = &c.snap.requests {
-        let cards = r.access_requests.iter().filter(|q| q.state == "open" && (q.answer_here || q.owner_here) && !q.mine).count();
+        let cards = r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count();
         if !r.asks.is_empty() || cards > 0 {
             m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards)));
             for a in &r.asks {

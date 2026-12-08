@@ -158,8 +158,6 @@ struct State {
     /// The signed requests this device can answer (the one request model).
     signed: Vec<model::SignedRow>,
     next_key: i32,
-    /// Is the asker one of your devices? From `devices --json`, by name.
-    peers: HashMap<String, bool>,
     picked: HashMap<u64, usize>,
     /// The answer handed to the tray and not yet reported: its nonce and
     /// ask id. Every row is locked meanwhile.
@@ -196,7 +194,6 @@ impl State {
             rows: vec![],
             signed: vec![],
             next_key: -1,
-            peers: HashMap::new(),
             picked: HashMap::new(),
             in_flight: None,
             in_flight_key: None,
@@ -216,11 +213,7 @@ impl State {
     }
 
     fn signed_row(&self, r: &model::SignedRow) -> AskRow {
-        let at = AskPlace { here: window_model::this_word(), person: None };
-        // peers holds whether the asker is one of yours; the card's field is
-        // whether it is a person.
-        let person = self.peers.get(&r.req.asker).map(|mine| !*mine);
-        signed_ask_row(r, self.picked.get(&(r.key as u64)).copied(), self.in_flight_key, self.focus == Some(r.key as u64), &self.me, person, &at, self.now.unwrap_or_else(common::now_secs))
+        signed_ask_row(r, self.picked.get(&(r.key as u64)).copied(), self.in_flight_key, self.focus == Some(r.key as u64), window_model::this_word(), self.now.unwrap_or_else(common::now_secs))
     }
 }
 
@@ -310,79 +303,71 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
 /// kind 0 when this device is the target). All words come from
 /// common::request_ux, so the window and the popover say the same.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn signed_ask_row(
-    r: &model::SignedRow,
-    picked: Option<usize>,
-    in_flight: Option<i32>,
-    focused: bool,
-    me: &str,
-    person: Option<bool>,
-    at: &AskPlace,
-    now: u64,
-) -> AskRow {
+pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_flight: Option<i32>, focused: bool, here: &str, now: u64) -> AskRow {
     let q = &r.req;
-    let kind = if q.answer_here { 0 } else { 2 };
-    let here = at.here;
-    let on = ux::on(&q.target, q.answer_here, here);
-    let kind_word = match person {
-        Some(false) => ux::Kind::YourDevice,
-        Some(true) | None => ux::Kind::Person,
-    };
-    let ago = ux::ago(now.saturating_sub(q.made));
+    let kind = q.kind();
+    let on = ux::on(&q.target, q.target_is_here, here);
+    let ago = ux::ago(now.saturating_sub(q.asked_at));
     let lens = model::lengths(q.wants.as_deref());
     let picked = picked.unwrap_or_else(|| model::default_pick(q.wants.as_deref())).min(lens.len().saturating_sub(1));
     let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
     let end = ux::pick_end(&pick, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
-    let proof = window_model::proof_word();
-    let owner_ready = kind != 2 || q.owner_here;
-    let route = q.route;
-    let context = if kind == 2 { ux::context_line(route, &q.target, route == ux::Route::Primary) } else { String::new() };
-    let note = ux::note_line(&q.note);
-    let sub = match person {
-        Some(_) => ux::sub(&on, kind_word, &ago, q.wants.as_deref()),
-        None => {
-            let mut s = format!("on {on} · asked {ago}");
-            let w = ux::wants_phrase(q.wants.as_deref());
-            if !w.is_empty() {
-                s.push_str(" · ");
-                s.push_str(&w);
-            }
-            s
+    // The proof the button names: the first at hand, or the next one when
+    // the first cannot run now. With none left, the button is disabled.
+    let unavailable = window_model::proof_unavailable_line(q.proof_unavailable.as_deref());
+    let (mut proof, mut proof_is_file) = window_model::proof_of(&q.proofs);
+    let mut owner_ready = kind == 0 || !q.proofs.is_empty();
+    if kind == 2 && !unavailable.is_empty() {
+        if q.proofs.len() > 1 {
+            (proof, proof_is_file) = window_model::proof_of(&q.proofs[1..]);
+        } else {
+            owner_ready = false;
         }
-    };
-    let done = r.done.clone().unwrap_or_else(|| match q.state.as_str() {
-        "open" => String::new(),
-        "accepted" => ux::Done::Accepted { len: label.clone() }.line(),
-        "declined" => ux::Done::Declined.line(),
+    }
+    let route = q.route;
+    let context = if kind == 2 { ux::context_line(route, &q.target, q.target_headless.unwrap_or(true)) } else { String::new() };
+    let holds = q.holds_until.map(|t| ux::holds_line(&q.asker_name, &ux::end_word(t, now))).unwrap_or_default();
+    let context = [context, holds].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+    let lockdown = if q.target_lockdown && q.verb != ux::Verb::Files { ux::lockdown_line(&on) } else { String::new() };
+    let done = r.done.clone().unwrap_or_else(|| match q.status.as_str() {
+        "pending" => String::new(),
+        "accepted" => match &q.answered_on {
+            Some(dev) => ux::Done::AcceptedOn { device: dev.clone() }.line(),
+            None => ux::Done::Accepted { len: ux::len_word(&label) }.line(),
+        },
+        "declined" => match &q.answered_on {
+            Some(dev) => ux::Done::DeclinedOn { device: dev.clone() }.line(),
+            None => ux::Done::Declined.line(),
+        },
         "withdrawn" => ux::Done::Withdrawn.line(),
-        _ => ux::Done::Gone.line(),
+        "superseded" => ux::Done::Superseded.line(),
+        _ => ux::Done::Expired.line(),
     });
-    let done_dot = r.done.as_deref().is_some_and(|d| d.starts_with("Accepted"));
-    let decline_label = ux::decline_label(route);
+    let done_dot = done.starts_with("Accepted");
     AskRow {
         id: r.key,
-        peer: q.asker.clone().into(),
+        peer: q.asker_name.clone().into(),
         what: q.verb.what().into(),
-        title: ux::title(&q.asker, q.verb).into(),
-        sub: sub.into(),
+        title: ux::title(&q.asker_name, q.verb).into(),
+        sub: ux::sub(&on, q.asker_kind, &ago, q.wants.as_deref()).into(),
         until: ux::until_line(&label, &end).into(),
-        asker_note: if q.note.is_empty() { SharedString::default() } else { note.into() },
-        warn: ux::warn(q.verb, &q.asker, &on, kind_word).into(),
+        asker_note: if q.note.is_empty() { SharedString::default() } else { ux::note_line(&q.note).into() },
+        warn: ux::warn(q.verb, &q.asker_name, &on, q.asker_kind).into(),
         note: context.into(),
-        lockdown: SharedString::default(),
-        accept_label: ux::accept_label(kind, false, &label, proof).into(),
+        lockdown: lockdown.into(),
+        accept_label: ux::accept_label(kind, proof_is_file, &label, &proof).into(),
         accept_spoken: if owner_ready {
-            ux::accept_spoken(kind, proof, &q.asker, q.verb, &on, &label, &end)
+            ux::accept_spoken(kind, &proof, &q.asker_name, q.verb, &on, &label, &end)
         } else {
-            ux::accept_unavailable_spoken(proof, ux::proof_unavailable(proof))
+            ux::accept_unavailable_spoken(&proof, if unavailable.is_empty() { ux::proof_unavailable(window_model::proof_word()) } else { unavailable })
         }
         .into(),
-        decline_label: decline_label.into(),
-        decline_spoken: ux::decline_spoken(&q.asker, q.verb).into(),
-        change_spoken: ux::change_spoken(&q.asker, q.verb, &label).into(),
+        decline_label: ux::decline_label(route).into(),
+        decline_spoken: ux::decline_spoken(&q.asker_name, q.verb).into(),
+        change_spoken: ux::change_spoken(&q.asker_name, q.verb, &label).into(),
         kind,
         owner_ready,
-        owner_why: if owner_ready { SharedString::default() } else { ux::proof_unavailable(proof).into() },
+        owner_why: if owner_ready { SharedString::default() } else if unavailable.is_empty() { ux::proof_unavailable(window_model::proof_word()).into() } else { unavailable.into() },
         step: SharedString::default(),
         focused,
         lengths: ModelRc::new(VecModel::from(lens.iter().map(|(v, l)| Choice { value: v.clone().into(), label: l.clone().into() }).collect::<Vec<_>>())),
@@ -392,7 +377,7 @@ pub(crate) fn signed_ask_row(
         done: done.into(),
         done_dot,
         choosing_open: false,
-        spoken: ux::card_spoken(&q.asker, q.verb, &on, Some(kind_word), &ago, q.wants.as_deref(), &label, &end, focused).into(),
+        spoken: ux::card_spoken(&q.asker_name, q.verb, &on, Some(q.asker_kind), &ago, q.wants.as_deref(), &label, &end, focused).into(),
     }
 }
 
@@ -491,10 +476,7 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
         Some(r) => {
             let now = s.now.unwrap_or_else(common::now_secs);
             let mut changed = model::merge(&mut s.rows, &r.asks);
-            let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&r)
-                .into_iter()
-                .filter(|q| q.state == "open" && (q.answer_here || q.owner_here))
-                .collect();
+            let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&r).into_iter().filter(|q| q.card_here()).collect();
             let State { signed, next_key, .. } = &mut *s;
             changed |= model::merge_signed(signed, &fresh, next_key, -1, now);
             if changed && !first {
@@ -547,14 +529,6 @@ fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: boo
 
 pub(crate) fn read_requests() -> Option<RequestsReport> {
     common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok())
-}
-
-/// Who the askers are here: each device's name, and whether it is one of
-/// yours (the card's kind word). A failed read leaves the kind word out.
-fn read_peers() -> HashMap<String, bool> {
-    common::run_json(&["devices", "--json"], Duration::from_secs(8))
-        .map(|v| window_model::devices(&v).into_iter().map(|d| { let mine = window_model::is_mine(&d); (d.name, mine) }).collect())
-        .unwrap_or_default()
 }
 
 pub(crate) fn read_me() -> Option<String> {
@@ -633,19 +607,14 @@ fn outcome<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<Option<T>> {
 fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<Timing>>) {
     let w = ui.as_weak();
     let st = st.clone();
-    let need_peers = st.borrow().peers.is_empty();
     off_thread(
         move || {
             let me = if need_me { read_me() } else { None };
-            let peers = if need_peers { Some(read_peers()) } else { None };
-            (read_requests(), me, peers)
+            (read_requests(), me)
         },
         move |r| {
-            let (rep, me, peers) = r.unwrap_or_default();
+            let (rep, me) = r.unwrap_or_default();
             if let Some(ui) = w.upgrade() {
-                if let Some(p) = peers {
-                    st.borrow_mut().peers = p;
-                }
                 apply(&ui, &st, rep, me);
                 if let Some(t) = &timing {
                     t.data();
@@ -673,13 +642,13 @@ fn answer_request(s: &State, key: i32, accept: bool) -> Option<common::answer::A
             nonce,
             at: common::now_secs(),
             id: 0,
-            peer: q.asker.clone(),
+            peer: q.asker_device.clone(),
             capability: q.verb.capability().into(),
             wants: q.wants.clone(),
             accept,
             pick,
             me: s.me.clone(),
-            request: Some(q.id.clone()),
+            request: Some(q.request_id.clone()),
         });
     }
     let r = s.rows.iter().find(|r| r.ask.id as i32 == key && r.done.is_none())?;
@@ -947,7 +916,7 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     ui.set_framed(framed);
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.set_first(o.first);
-    ui.global::<Words>().set_proof(window_model::proof_word().into());
+    ui.global::<Words>().set_proof("Touch ID".into());
     ui.global::<Words>().set_mono(window_model::mono_family().into());
     render(&ui, &st.borrow());
     {
@@ -1215,27 +1184,16 @@ pub fn ask_tray(what: &str) {
 /// Fixture data for headless renders: a RequestsReport, `me`, the clicked
 /// ask and a confirmation line.
 pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, now: Option<u64>, ui: &Popover) {
-    fixture_state_with_peers(me, rep, focus, status, now, &[], ui)
-}
-
-#[cfg(feature = "renders")]
-/// `fixture_state`, with the askers' names and whether they are your own
-/// devices (the card's kind word, from `devices --json` in a live popover).
-pub fn fixture_state_with_peers(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, now: Option<u64>, peers: &[(&str, bool)], ui: &Popover) {
     let st = Rc::new(RefCell::new(State::new(Some(me.into()), focus)));
     st.borrow_mut().now = now;
-    st.borrow_mut().peers = peers.iter().map(|(n, mine)| ((*n).to_string(), *mine)).collect();
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
-    ui.global::<Words>().set_proof(window_model::proof_word().into());
+    ui.global::<Words>().set_proof("Touch ID".into());
     {
         // The signed requests this device may answer, in the fixture's order
         // (the one request model): the same cards a live popover shows.
         let mut s = st.borrow_mut();
-        let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&rep)
-            .into_iter()
-            .filter(|q| q.state == "open" && (q.answer_here || q.owner_here))
-            .collect();
+        let fresh: Vec<window_model::Signed> = window_model::signed_requests_report(&rep).into_iter().filter(|q| q.card_here()).collect();
         let mut next = s.next_key;
         model::merge_signed(&mut s.signed, &fresh, &mut next, -1, now.unwrap_or_else(common::now_secs));
         s.next_key = next;
@@ -1267,19 +1225,23 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         req["ending_soon"] = serde_json::Value::Array(vec![]);
     }
     let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
-    // A signed request's key: the first is -1, in list order.
-    let key_of = |i: i32| (-(i + 1)) as u64;
+    // A signed request's key, by its id: the first is -1, in card order.
+    let card_ids: Vec<String> = {
+        let signed = window_model::signed_requests(&v["requests"]);
+        signed.iter().filter(|q| q.card_here()).map(|q| q.request_id.clone()).collect()
+    };
+    let key_of = |id: &str| card_ids.iter().position(|x| x == id).map(|i| (-(i as i64 + 1)) as u64);
     let focus = match key {
-        "notif" | "answered" => Some(key_of(0)),
-        "person" | "choosing" => Some(key_of(1)),
-        "override" => Some(key_of(2)),
-        "other" | "touch" | "cancelled" | "unavailable" => Some(key_of(3)),
+        "notif" | "answered" => key_of("7f3a9c1e04ab"),
+        "person" | "choosing" => key_of("b20d64a7c19e"),
+        "override" => key_of("e91c0f53a2b4"),
+        "other" | "touch" | "cancelled" => key_of("4c8d2e10f7a2"),
+        "unavailable" => key_of("5d0e11c2aa77"),
         "files" => None,
-        _ => Some(key_of(0)),
+        _ => key_of("7f3a9c1e04ab"),
     };
     let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
-    let peers: Vec<(&str, bool)> = v["devices"]["data"]["devices"].as_array().into_iter().flatten().filter_map(|d| Some((d["name"].as_str()?, matches!(d["tier"].as_str(), Some("FLEET" | "MESH" | "EPHEMERAL"))))).collect();
-    fixture_state_with_peers(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), &peers, ui);
+    fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), ui);
     ui.set_first(key == "first");
     if key == "expect" {
         ui.set_receive(2);
@@ -1306,13 +1268,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
             a.choosing_open = true;
         }),
         "touch" => set_row(&asks, 3, |a| a.step = "touch".into()),
-        "cancelled" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled(window_model::proof_word()).into()),
-        "unavailable" => set_row(&asks, 3, |a| {
-            let proof = window_model::proof_word();
-            a.owner_ready = false;
-            a.owner_why = ux::proof_unavailable(proof).into();
-            a.accept_spoken = ux::accept_unavailable_spoken(proof, ux::proof_unavailable(proof)).into();
-        }),
+        "cancelled" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled("Touch ID").into()),
         "files" => {
             // A file offer (send-as-request, not built): drawn only in a
             // preview render.
