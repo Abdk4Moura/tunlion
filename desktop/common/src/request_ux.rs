@@ -535,8 +535,6 @@ impl CaseFirst for str {
 mod tests {
     use super::*;
 
-    const NOW: u64 = 1_800_000_000;
-
     #[test]
     fn the_card_lines_are_the_specs_words() {
         let shell = Verb::Shell { as_root: false };
@@ -659,7 +657,7 @@ mod tests {
 
     #[test]
     fn times_are_local_24_hour_and_midnight_says_so() {
-        use chrono::{Datelike, Local, TimeZone};
+        use chrono::{Local, TimeZone};
         let now = Local.with_ymd_and_hms(2026, 12, 8, 14, 35, 0).unwrap().timestamp() as u64;
         assert_eq!(end_word(now + 3600, now), "15:35", "today, no zone");
         let tomorrow = Local.with_ymd_and_hms(2026, 12, 9, 14, 35, 0).unwrap().timestamp() as u64;

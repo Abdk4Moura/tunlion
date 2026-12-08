@@ -511,7 +511,7 @@ mod tests {
         }
         let mut lines = Vec::new();
         walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false }), &mut lines);
-        for x in a.iter().map(Pending::from).map(|p| one(&p)) {
+        for x in a.iter().map(Pending::from).map(|p| one(&p, 1000)) {
             lines.extend([x.title, x.body, x.accept.unwrap_or_default()]);
         }
         let widest = lines.iter().max_by_key(|l| l.chars().count()).unwrap();
@@ -521,7 +521,7 @@ mod tests {
 
     #[test]
     fn nothing_in_a_notification_carries_a_secret_or_a_link() {
-        let mut all = vec![one(&Pending::from(&ask(1, "studio", "shell", None)))];
+        let mut all = vec![one(&Pending::from(&ask(1, "studio", "shell", None)), 1000)];
         all.push(many(&[Pending::from(&ask(1, "a", "shell", None)), Pending::from(&ask(2, "b", "shell", None))]));
         for n in all {
             for s in [&n.title, &n.body, &n.key] {
