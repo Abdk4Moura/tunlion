@@ -2663,7 +2663,7 @@ def req_until(length, now, mutant=None):
 
 def req_ttl(verbs, mutant=None):
     hours = min(REQ_TTL_HOURS[v] for v in verbs)
-    return (24 if hours > 1 else 1) if mutant == "ttl-hours-off" else hours
+    return (1 if hours > 1 else 24) if mutant == "ttl-hours-off" else hours
 
 
 def at_hand(cred, device, mutant=None):
@@ -2987,34 +2987,39 @@ def life_violation(setup, prev, ev, st, mutant):
     made, asked, wants = p_reqs[rid - 1]
     new = grants - p_grants
     expired = p_now - made >= req_ttl(asked)
-    open_ = (rid == len(p_reqs) and rid not in p_withdrawn and rid not in p_answered
-             and rid not in p_declined and signer in REQ_ANSWERERS[(asker, target)]
-             and (asker != "guest" or p_now < TEMP_END) and not expired)
+    # Why an answer to this request must not count, in the order req_answer
+    # refuses it; None means the request is open to this answer. The decline
+    # branch reads the same list, so a decline that a mutant lets through is
+    # named by the guard it bypassed, never blamed on the decline itself.
+    why = None
+    if rid in p_withdrawn:
+        why = f"REQ-WITHDRAW violated: an answer counted for withdrawn request {rid}"
+    elif rid != len(p_reqs):
+        why = f"REQ-STALE violated: an answer counted for request {rid}, superseded by {len(p_reqs)}"
+    elif rid in p_answered:
+        why = f"REQ-ONCE violated: request {rid} counted a second answer"
+    elif rid in p_declined:
+        why = f"REQ-ONCE violated: an answer counted for declined request {rid}"
+    elif signer not in REQ_ANSWERERS[(asker, target)]:
+        why = f"REQ-OWNER violated: {signer}'s answer counted on {target}, which is {REQ_PERSON[target]}'s"
+    elif asker == "guest" and p_now >= TEMP_END:
+        why = "REQ-TEMP violated: an answer counted after the temporary access ended"
+    elif expired:
+        why = (f"REQ-EXPIRY violated: an answer counted for request {rid}, {p_now - made} h after "
+               f"it was made (it expires at {req_ttl(asked)} h)")
     shown = verbs is None or (verbs <= asked and length in req_lengths(wants))
     if verbs is None:
         newly = rid in declined and rid not in p_declined
-        if open_ and not newly:
+        if newly:
+            # refused for the reason in why, or a legal decline when why is None
+            return why
+        if why is None:
             return f"REQ-ONCE violated: a decline left request {rid} open"
-        if newly and not open_:
-            return f"REQ-ONCE violated: a decline closed request {rid} that was not open"
         return None
     counted = bool(new) or answered != p_answered
     if counted:
-        if rid in p_withdrawn:
-            return f"REQ-WITHDRAW violated: an answer counted for withdrawn request {rid}"
-        if rid != len(p_reqs):
-            return f"REQ-STALE violated: an answer counted for request {rid}, superseded by {len(p_reqs)}"
-        if rid in p_answered:
-            return f"REQ-ONCE violated: request {rid} counted a second answer"
-        if rid in p_declined:
-            return f"REQ-ONCE violated: an answer counted for declined request {rid}"
-        if signer not in REQ_ANSWERERS[(asker, target)]:
-            return f"REQ-OWNER violated: {signer}'s answer counted on {target}, which is {REQ_PERSON[target]}'s"
-        if asker == "guest" and p_now >= TEMP_END:
-            return "REQ-TEMP violated: an answer counted after the temporary access ended"
-        if expired:
-            return (f"REQ-EXPIRY violated: an answer counted for request {rid}, {p_now - made} h after "
-                    f"it was made (it expires at {req_ttl(asked)} h)")
+        if why:
+            return why
         for (_, v, u) in new:
             if asker == "guest" and u > TEMP_END:
                 return f"REQ-TEMP violated: a grant to the temporary guest ends at {u}, after its access ({TEMP_END})"
@@ -3025,7 +3030,7 @@ def life_violation(setup, prev, ev, st, mutant):
                         f"{sorted(verbs)} for {length} was signed; {sorted(v)} until {u} counted")
         if len(new) > 1:
             return "REQ-CARD violated: an answer counted other than as signed"
-    elif open_ and shown:
+    elif why is None and shown:
         if signer == REQ_PERSON[target] != REQ_PERSON[asker]:
             return f"REQ-OWNER violated: {signer}'s answer for its own {target} did not count"
         return f"REQ-CARD violated: {signer}'s answer equal to the card did not count"
