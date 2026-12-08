@@ -1392,9 +1392,10 @@ device's local settings or switches.
   One owner key per device. A device shows one owner-key row: the hardware
   key it holds (a passkey whose secure hardware is on that device) when there
   is one, otherwise its file owner-device key. The phrase is never a row, and
-  a row names the protection, never a key: the Mac's row is "this Mac's
-  security chip (Touch ID or password)" (placeholder until the owner chooses
-  the final wording).
+  a row names the protection and the device, never a key: the Mac's row is
+  "Mac security chip". The prompt the row opens may still name Touch ID or the
+  login password. Renaming the row renames no credential: an existing
+  credential keeps its stored label until it is re-enrolled.
 
   | protection | credential | rank |
   |---|---|---|
@@ -1412,9 +1413,11 @@ device's local settings or switches.
   device, or that would remove the phrase, is refused whole. After the signed
   batch is stored, the CLI deletes the retired file key's key file; if the
   delete fails it warns in prose, and the key is retired either way. The
-  file-key prompt that follows a cancelled or failed hardware prompt defaults
-  to No, so a stray Enter cannot sign with the file key; every other prompt
-  keeps its default (a device with only a file key still defaults to Yes).
+  file-key prompt that follows a cancelled, failed or declined hardware prompt
+  defaults to No, so a stray Enter cannot sign with the file key; every other
+  prompt keeps its default (a device with only a file key still defaults to
+  Yes). This is a UI rule for the local prompt, not a decision of the access
+  engine: it adds no access-vector row.
   Credential changes are never batched except for that one-key enrolment
   (model: RANKS, ESCALATE, KIND, HELD, KEYDECL, ONEKEY, DEFAULT).
 - A3 **Freeze is monotone.** No timestamp decides it. The phrase's freezes and

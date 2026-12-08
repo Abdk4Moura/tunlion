@@ -71,9 +71,11 @@ Invariants:
               hardware key is later removed; a batch that would leave the device
               or the mesh without an owner path is refused whole (the successor
               is held on the device, and the phrase is never retired)
-  DEFAULT     the owner-device prompt that follows a cancelled or failed
-              hardware prompt defaults to No; every other prompt keeps its
-              default (a device with only a file key still defaults to Yes)
+  DEFAULT     the file-key prompt that follows a cancelled, failed or declined
+              hardware prompt, on a device that keeps a hardware key, defaults
+              to No; every other prompt keeps its default (a device with only a
+              file key still defaults to Yes). A UI rule for the local prompt,
+              not a decision about held objects
   NEVER       a device's own never (or a remote never set with owner proof)
               refuses, unless a live allowance names that subject and verb
   REMOVE      a removal keeps the keys it names (keep), among those the
@@ -174,6 +176,9 @@ FOREVER = 10**6
 WINDOW = 24              # hours without hearing from the mesh before outsiders pause
 VERBS = ("files", "folders", "shell")
 MUTANT = None
+# The outcomes of a hardware prompt after which a device that keeps the file
+# key must not offer it as the default.
+HARDWARE_REFUSALS = ("cancelled", "failed", "declined")
 
 # The cast. Mesh M: mac and phone are owner devices; mac is the primary and
 # holds the primary-device key pkmac (rank 2, Touch ID or the OS password),
@@ -259,17 +264,23 @@ def kind_rank(c):
 
 
 def prompt_default(device, prompt, after_hardware):
-    """DEFAULT: the default of an owner prompt on a device. Only the file-key
-    prompt that follows a cancelled or failed hardware prompt on a device that
-    keeps a hardware key defaults to No, so a stray Enter cannot sign with the
-    file key; every other prompt keeps its default. The phrase is typed, so it
-    has no default. This is a rule for the local prompt, not for a decision
-    about held objects."""
-    if MUTANT == "default-yes-after-cancel":
+    """DEFAULT: the default of an owner prompt on a device. The file-key
+    prompt of a device that keeps a hardware key defaults to No when the
+    hardware prompt before it was cancelled, failed or declined (answered n),
+    so a stray Enter after any of those cannot sign with the file key; a
+    device with no hardware key keeps its Yes. The hardware prompt itself
+    defaults to Yes, and the phrase is typed, so it has no default. A UI rule
+    for the local prompt, not a decision about held objects: it adds no
+    access-vector row."""
+    if MUTANT == "default-yes-after-hardware":
         return "yes" if prompt != "phrase" else None
     if MUTANT == "default-no-everywhere":
         return "no" if prompt == "file-key" else ("yes" if prompt == "hardware" else None)
-    if prompt == "file-key" and after_hardware and device == "hardware key":
+    if MUTANT == "default-yes-after-decline" and after_hardware == "declined" \
+            and prompt == "file-key":
+        return "yes"
+    if prompt == "file-key" and device == "hardware key" \
+            and after_hardware in HARDWARE_REFUSALS:
         return "no"
     return "yes" if prompt in ("hardware", "file-key") else None
 
@@ -2426,14 +2437,18 @@ def batch_check():
     return None
 
 
+# The prompt defaults are a UI rule for the local prompt, not decision rows:
+# they add no access-vector row, so the access vectors do not change.
 PROMPTS = [
-    # (device, prompt, shown after a cancelled or failed hardware prompt, default)
-    ("hardware key", "hardware", False, "yes"),
-    ("hardware key", "file-key", True, "no"),
-    ("hardware key", "file-key", False, "yes"),
-    ("file key only", "file-key", False, "yes"),
-    ("file key only", "phrase", False, None),
-    ("no owner key", "phrase", False, None),
+    # (device, prompt, outcome of the hardware prompt before it, default)
+    ("hardware key", "hardware", None, "yes"),
+    ("hardware key", "file-key", "cancelled", "no"),
+    ("hardware key", "file-key", "failed", "no"),
+    ("hardware key", "file-key", "declined", "no"),
+    ("hardware key", "file-key", None, "yes"),
+    ("file key only", "file-key", None, "yes"),
+    ("file key only", "phrase", None, None),
+    ("no owner key", "phrase", None, None),
 ]
 
 
@@ -2503,12 +2518,14 @@ def one_key_check():
         e = Engine(objs + [b], local, 10)
         if not e.cred_ok("okmac") or e.cred_ok("pkH") or e.cred_ok("pkG") or "phrase" not in e.r3:
             return f"LASTPATH violated: {tag}: the batch applied"
-    # DEFAULT: only the file-key prompt after a cancelled or failed hardware
-    # prompt defaults to No.
+    # DEFAULT: only the file-key prompt after a cancelled, failed or declined
+    # hardware prompt defaults to No; elsewhere the defaults are unchanged.
     for device, prompt, after, want in PROMPTS:
+        assert after is None or after in HARDWARE_REFUSALS, after
+        where = f"after a {after} hardware prompt" if after else "with no hardware prompt before it"
         got = prompt_default(device, prompt, after)
         if got != want:
-            return f"DEFAULT violated: {device} {prompt} after a cancel defaults {got}, not {want}"
+            return f"DEFAULT violated: {device} {prompt} {where} defaults {got}, not {want}"
     return None
 
 
@@ -3144,7 +3161,8 @@ ONEKEY_MUTANTS = [
     ("hardware-key-not-held", "LASTPATH", "an enrolment adds the hardware key with no device holding it"),
     ("retired-key-still-counts", "RETIRE", "a retired file key signs again"),
     ("row-picks-file-key", "ROW", "a device's one row is its file key though it holds a hardware key"),
-    ("default-yes-after-cancel", "DEFAULT", "the file-key prompt after a cancelled hardware prompt defaults to Yes"),
+    ("default-yes-after-hardware", "DEFAULT", "the file-key prompt after a cancelled, failed or declined hardware prompt defaults to Yes"),
+    ("default-yes-after-decline", "DEFAULT", "the file-key prompt after a declined hardware prompt defaults to Yes"),
     ("default-no-everywhere", "DEFAULT", "the file-key prompt defaults to No on a device with no hardware key"),
 ]
 

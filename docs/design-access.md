@@ -175,9 +175,10 @@ owner-device keys rank 1.
 - **One key per device.** A device shows one owner-key row: the hardware key it
   holds (a passkey whose secure hardware is on the device, rank 2) when there is
   one, otherwise its file owner-device key (rank 1). The phrase stays rank 3 and
-  is never a row. The row names the protection and never a key; the Mac's row
-  reads "this Mac's security chip (Touch ID or password)" (placeholder until
-  the owner chooses the final wording).
+  is never a row. The row names the protection and the device, never a key; the
+  Mac's row reads "Mac security chip". The prompt the row opens may still name
+  Touch ID or the login password. Renaming the row renames no credential: an
+  existing credential keeps its stored label until it is re-enrolled.
 - **Retirement on enrol.** When a device enrols a hardware key, its file key is
   retired in the same signed batch. That is the only batch that carries
   credentials: the hardware key held on the device and the removal of that
@@ -188,10 +189,13 @@ owner-device keys rank 1.
   remove the phrase, is refused whole. After the batch is stored the CLI
   deletes the old key file; if the delete fails it says so in prose, and the
   key is retired either way.
-- **The file-key prompt after a cancelled hardware prompt defaults to No.** A
-  stray Enter then cannot sign with the file key. Every other prompt keeps its
-  default: on a device with only a file key (Linux today) the file-key prompt
-  still defaults to Yes.
+- **The file-key prompt after a cancelled, failed or declined hardware prompt
+  defaults to No.** A stray Enter then cannot sign with the file key, including
+  after the person answered n at the hardware prompt (a decline is a fallback,
+  not a failure, but the file key must not be the default). Every other prompt
+  keeps its default: on a device with only a file key (Linux today) the file-key
+  prompt still defaults to Yes. This is a UI rule for the local prompt, not a
+  decision of the access engine, so it adds no access-vector row.
 
 - **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
   rank-2 claim assumes you register hardware keys that need your presence (a
@@ -872,8 +876,9 @@ engine:
   - stolen-key enrolments, cut and kept;
   - the one-key rules: a device's one owner-key row by protection, the
     enrolment batch that retires its file key, the refusal of a batch that
-    would leave a device or the mesh without an owner path, and the prompt
-    default (fixed tables, not a second copy of the engine);
+    would leave a device or the mesh without an owner path, and the file-key
+    prompt's default after a cancelled, failed or declined hardware prompt
+    (fixed tables, not a second copy of the engine);
   - auth-key redemptions (forged proofs, unenrolled or cut recorders, expiry,
     use counts settled by recorder time);
   - batches;
