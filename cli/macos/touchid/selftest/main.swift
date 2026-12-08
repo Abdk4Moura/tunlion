@@ -125,7 +125,7 @@ check((cancelledAnswer["message"] as? String) == "cancelled, nothing signed", "c
 check(cancelledAnswer["signature"] == nil, "cancel prints no signature")
 
 // Usage and input errors.
-let usage: [([String], String)] = [
+let usageCases: [([String], String)] = [
     ([argv0], "no operation"),
     ([argv0, "frobnicate"], "unknown operation"),
     ([argv0, "create"], "create without a file"),
@@ -133,7 +133,7 @@ let usage: [([String], String)] = [
     ([argv0, "sign", keyPath, "abc"], "odd hex"),
     ([argv0, "sign", keyPath, "zz"], "not hex"),
 ]
-for (args, what) in usage {
+for (args, what) in usageCases {
     let r = run(arguments: args, backend: soft)
     let answer = json(r.stdout)
     check(r.code == 1 && (answer["ok"] as? Bool) == false, "refused: \(what)")

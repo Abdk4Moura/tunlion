@@ -23,7 +23,7 @@ import Foundation
 import LocalAuthentication
 import Security
 
-let usage = "usage: tunlion-touchid create <file> | sign <file> <message-hex> | pubkey <file>"
+let usageText = "usage: tunlion-touchid create <file> | sign <file> <message-hex> | pubkey <file>"
 
 /// What the system prompt says it is approving.
 let touchIDReason = "confirm this owner action with Touch ID"
@@ -164,7 +164,7 @@ func run(arguments: [String], backend: KeyBackend) -> RunResult {
         case 2 where args[0] == "pubkey":
             return RunResult(code: 0, stdout: jsonLine(try publicKey(file: args[1], backend: backend)))
         default:
-            return failure("usage", usage)
+            return failure("usage", usageText)
         }
     } catch HelperError.message(let text) {
         return failure("failed", text)

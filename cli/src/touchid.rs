@@ -306,10 +306,10 @@ mod tests {
     /// pin (TUNLION_TOUCHID_HELPER) and the helper was copied beside it. One
     /// changed byte is refused before the helper runs, and the caller's line
     /// stays prose.
-    #[cfg(all(touchid_ci, target_os = "macos"))]
+    #[cfg(touchid_ci)]
     #[test]
     fn a_changed_helper_is_refused_before_it_runs() {
-        let helper = std::env::current_exe().unwrap().parent().unwrap().join(crate::platform::touchid::HELPER_NAME);
+        let helper = std::env::current_exe().unwrap().parent().unwrap().join("tunlion-touchid");
         let original = std::fs::read(&helper).unwrap();
         check_helper(&helper).expect("the helper beside this test binary is the pinned one");
 
@@ -322,7 +322,7 @@ mod tests {
 
         let why = refused.unwrap_err();
         let line = crate::owner_proof::touchid_failure_line(&anyhow::anyhow!("{why}"));
-        println!("{line}");
+        crate::ui::say(&line);
         assert_eq!(why, "the Touch ID helper is not the one this build was made with");
         assert!(line.starts_with("  Touch ID did not sign: "), "{line}");
         assert!(line.ends_with(". Use another owner credential."), "{line}");
