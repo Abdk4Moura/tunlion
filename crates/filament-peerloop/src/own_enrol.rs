@@ -71,15 +71,31 @@ pub fn ask() -> Value {
     json!({ "type": ASK_TYPE })
 }
 
-/// The answer to `peer`'s ask: the core objects of this mesh, or `None` when
-/// `peer` is not owner-enrolled here (an outsider, a key-joined device, a cut
-/// one) or the bundle would not fit one control message.
-pub fn bundle_for(ps: &PersistentAccessStore, self_key: Option<&DeviceKey>, peer: &DeviceKey, now: u64) -> Option<Value> {
+/// Why a peer's ask gets no bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoBundle {
+    /// The peer is not owner-enrolled here (an outsider, a key-joined
+    /// device, a cut one), or this store holds no mesh.
+    NotMember,
+    /// The core objects, serialized, exceed [`MAX_BUNDLE_BYTES`].
+    TooLarge(usize),
+}
+
+/// The answer to `peer`'s ask: the core objects of this mesh, only when
+/// `peer` is owner-enrolled here and the bundle fits one control message.
+pub fn bundle_for(
+    ps: &PersistentAccessStore,
+    self_key: Option<&DeviceKey>,
+    peer: &DeviceKey,
+    now: u64,
+) -> std::result::Result<Value, NoBundle> {
     let store = ps.store();
     if classify_peer_scope(store, self_key, ps.local_state(), peer, now) != GossipPeerScope::OwnerEnrolled {
-        return None;
+        return Err(NoBundle::NotMember);
     }
-    store.of_kind(Kind::Genesis).next()?;
+    if store.of_kind(Kind::Genesis).next().is_none() {
+        return Err(NoBundle::NotMember);
+    }
     let objects: Vec<String> = visible_hashes(store, GossipPeerScope::OwnerEnrolled)
         .iter()
         .filter_map(|h| store.get(h))
@@ -87,7 +103,21 @@ pub fn bundle_for(ps: &PersistentAccessStore, self_key: Option<&DeviceKey>, peer
         .map(|s| B64.encode(s.encode()))
         .collect();
     let v = json!({ "type": BUNDLE_TYPE, "root": hash_id(store.root()), "objects": objects });
-    (v.to_string().len() <= MAX_BUNDLE_BYTES).then_some(v)
+    let len = v.to_string().len();
+    if len > MAX_BUNDLE_BYTES {
+        return Err(NoBundle::TooLarge(len));
+    }
+    Ok(v)
+}
+
+/// The line the owner's daemon prints when an own device's bundle is too
+/// large to send, so it is never silent. Pure.
+pub fn too_large_line(len: usize) -> String {
+    format!(
+        "  an own device asked for its mesh's access objects, but they take {} KiB, more than the {} KiB one message carries, so none were sent; that device stays without them until the mesh holds fewer credentials, freezes or batches",
+        len.div_ceil(1024),
+        MAX_BUNDLE_BYTES / 1024
+    )
 }
 
 /// Adopt the bundle `v` from `sender` into the rootless store `ps`, under the
@@ -329,6 +359,12 @@ mod tests {
         let b = bundle_for(&ps, Some(&me), &pubkey(&joiner), NOW).expect("an enrolled peer gets the bundle");
         assert_eq!(b["root"], json!(hash_id(&root)));
         assert_eq!(b["objects"].as_array().unwrap().len(), objs.len());
-        assert!(bundle_for(&ps, Some(&me), &pubkey(&outsider), NOW).is_none(), "an outsider gets nothing");
+        assert_eq!(bundle_for(&ps, Some(&me), &pubkey(&outsider), NOW).unwrap_err(), NoBundle::NotMember, "an outsider gets nothing");
+    }
+
+    #[test]
+    fn the_too_large_line_says_why_nothing_was_sent() {
+        let line = too_large_line(70 * 1024);
+        assert!(line.contains("70 KiB") && line.contains("60 KiB") && line.contains("none were sent"), "{line}");
     }
 }

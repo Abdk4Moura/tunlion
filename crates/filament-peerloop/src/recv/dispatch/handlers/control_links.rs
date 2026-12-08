@@ -267,17 +267,22 @@ impl RecvLoop<'_> {
         let cache = self.reads.access_cache.clone();
         let log = self.log.clone();
         self.reads.store_lane.write(move || {
-            let reply = cache
-                .with_store(&config_dir, |ps| {
-                    let now = crate::access_store::now_utc_secs();
-                    Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, now))
-                })
-                .ok()
-                .flatten();
+            let reply = cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, now))
+            });
             let messages = match reply {
-                Some(b) => vec![(pid, b)],
-                None => {
-                    log.debug(&format!("own-device bundle: nothing for {pid}"));
+                Ok(Ok(b)) => vec![(pid, b)],
+                Ok(Err(crate::own_enrol::NoBundle::TooLarge(len))) => {
+                    log.say(&crate::own_enrol::too_large_line(len));
+                    Vec::new()
+                }
+                Ok(Err(crate::own_enrol::NoBundle::NotMember)) => {
+                    log.debug(&format!("own-device bundle: {pid} is not owner-enrolled here"));
+                    Vec::new()
+                }
+                Err(e) => {
+                    log.debug(&format!("own-device bundle for {pid}: {e}"));
                     Vec::new()
                 }
             };
