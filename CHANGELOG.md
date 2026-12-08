@@ -13,6 +13,14 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- On macOS, `tunlion owner add-passkey` with no key creates an owner key in
+  the Secure Enclave and adds it as a rank-2 passkey held on that Mac; the
+  recovery phrase approves the addition once. After that, owner actions on
+  that Mac ask `Confirm with Touch ID? [Y/n]` before the owner-device key and
+  the phrase. The key is device-bound, so it is not a recovery method: keep
+  the phrase. A missing helper, a cancelled prompt or a signature that does
+  not verify falls back to the same prompts as before.
+
 - tunlion no longer touches the system ssh setup on any device. It never
   writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`
   block, no `TrustedUserCAKeys` or principals lines), never adds a line to
