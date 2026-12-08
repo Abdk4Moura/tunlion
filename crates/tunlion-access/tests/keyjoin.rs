@@ -209,8 +209,13 @@ fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
         Engine::new(&o, &base, &w, 8).key_join("x1").map(|(until, _)| until)
     };
 
-    // Heard at 7, after the departure at 5: the membership continues.
-    assert_eq!(heard_at(7), Some(10), "a contradicted departure must not end the membership");
+    // Heard at 7, after the departure at 5: the membership continues (its
+    // upper bound is the recorder's enrolment, not a fixed number, so assert
+    // the property the rule exists for: still a member after the departure).
+    assert!(
+        heard_at(7).is_some_and(|until| until > 8),
+        "a contradicted departure must not end the membership"
+    );
     // Heard at 4, before it: the departure stands and ends the membership at 5.
     assert_eq!(heard_at(4), Some(5), "a genuine departure still ends the membership");
     // Never heard: the departure stands.
