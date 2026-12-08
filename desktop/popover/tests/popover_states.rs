@@ -29,6 +29,14 @@ fn button(ui: &pop::Popover, label: &str) -> ElementHandle {
     by(ui, label, AccessibleRole::Button).unwrap_or_else(|| panic!("no button {label:?}"))
 }
 
+fn text_prefix(ui: &pop::Popover, prefix: &str) -> Option<ElementHandle> {
+    ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Text)
+        .find_all()
+        .into_iter()
+        .find(|e| e.accessible_label().is_some_and(|l| l.starts_with(prefix)))
+}
+
 /// A button whose label starts with `prefix` (a label that ends in a local
 /// time the fixture cannot pin).
 fn button_prefix(ui: &pop::Popover, prefix: &str) -> ElementHandle {
@@ -55,9 +63,9 @@ fn the_popover_draws_the_specs_states() {
     // jane asks for a shell: the warning, the until line and her note. The
     // card is the one request model's (a signed request here).
     let ui = state("B/person", false);
-    assert!(by(&ui, "A shell lets jane do anything you can on this Mac.", AccessibleRole::Text).is_some() || by(&ui, "A shell lets jane do anything you can on this computer.", AccessibleRole::Text).is_some(), "the shell warning in the popover");
+    assert!(text_prefix(&ui, "A shell lets jane do anything you can on this ").is_some(), "the shell warning in the popover");
     assert!(by(&ui, "\"Need to check the deploy logs.\"", AccessibleRole::Text).is_some(), "the note in the asker's own words");
-    let first = ui.get_asks().row_data(0).unwrap();
+    let first = ui.get_asks().row_data(1).unwrap();
     assert!(first.title.starts_with("jane asks to open a shell"), "{}", first.title);
     assert!(first.until.starts_with("For 3 days, until "), "{}", first.until);
     assert_eq!(first.asker_note.as_str(), "\"Need to check the deploy logs.\"");
@@ -93,7 +101,7 @@ fn the_popover_draws_the_specs_states() {
     let yes = button_prefix(&ui, "Accept: jane gets a shell on this");
     assert_eq!(yes.accessible_enabled(), Some(true));
     yes.mock_single_click(PointerEventButton::Left);
-    assert_eq!(*accept.borrow(), [-1], "a click accepts");
+    assert_eq!(*accept.borrow(), [-2], "a click accepts jane's request");
 
     // Down, Down, Return picks a length; a screen reader hears where the
     // keyboard is.

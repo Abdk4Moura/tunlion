@@ -105,8 +105,6 @@ pub struct State {
     preview: Option<Value>,
     /// The home directory, shown as `~`.
     home: Option<String>,
-    /// A `--preview` render: the states whose commands have not landed show.
-    show_preview: bool,
     /// Make a code's `tunlion add`, while it runs.
     code: Option<CodeJob>,
 }
@@ -181,7 +179,6 @@ impl State {
             grants: None,
             grant_busy: false,
             preview: None,
-            show_preview: false,
             home: home(),
             code: None,
         }
@@ -2189,7 +2186,6 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     let st = Rc::new(RefCell::new(State::new(v["me"].as_str().unwrap_or("this device").into(), now)));
     st.borrow_mut().here = "This Mac".into();
     st.borrow_mut().home = Some("/Users/you".into());
-    st.borrow_mut().show_preview = preview;
     let c = wire(ui, &st);
     ui.global::<crate::Motion>().set_still(true);
     ui.global::<crate::Words>().set_proof("Touch ID".into());

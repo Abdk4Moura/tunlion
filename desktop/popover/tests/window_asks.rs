@@ -34,6 +34,14 @@ fn button(ui: &pop::AppWindow, label: &str) -> ElementHandle {
     by(ui, label, AccessibleRole::Button).unwrap_or_else(|| panic!("no button {label:?}"))
 }
 
+fn text_prefix(ui: &pop::AppWindow, prefix: &str) -> Option<ElementHandle> {
+    ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Text)
+        .find_all()
+        .into_iter()
+        .find(|e| e.accessible_label().is_some_and(|l| l.starts_with(prefix)))
+}
+
 fn button_prefix(ui: &pop::AppWindow, prefix: &str) -> ElementHandle {
     ui_buttons(ui)
         .find(|e| e.accessible_label().is_some_and(|l| l.starts_with(prefix)))
@@ -121,7 +129,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     let ui = pop::AppWindow::new().unwrap();
     let st = pop::window::fixture(&ui, "B/person", false).unwrap();
     show(&ui);
-    assert!(by(&ui, "A shell lets jane do anything you can on this Mac.", AccessibleRole::Text).is_some(), "the inline warning");
+    assert!(text_prefix(&ui, "A shell lets jane do anything you can on this ").is_some(), "the inline warning");
     assert!(by(&ui, "\"Need to check the deploy logs.\"", AccessibleRole::Text).is_some(), "the asker's note");
     let card = ui.get_asks().row_data(1).unwrap();
     assert!(card.until.starts_with("For 3 days, until "), "{}", card.until);

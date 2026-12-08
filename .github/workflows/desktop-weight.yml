@@ -313,18 +313,20 @@ jobs:
           Stop-Process $p -ErrorAction SilentlyContinue
           $tree | Set-Content uia-popover.txt
           $tree
+          # The card's own labels (requests-ux-spec.md 4.5). The until time
+          # follows the clock, so the check matches up to it.
           $want = @(
-            "ListItem 'jane asks to open a shell on this PC, asked 1m ago, from the notification'",
+            "ListItem 'jane asks to open a shell on this PC, asked 1m ago, for 1 hour, until ",
             "Text 'A shell lets jane do anything you can on this PC.'",
-            "Button 'Decline jane's ask for shell'",
-            "Button 'Accept jane for shell for 1 hour'",
-            "Button 'Change how long jane gets shell, now 1 hour'",
-            "ListItem 'phone asks to send files on this PC, asked 4m ago, wants 3 days'",
-            "Button 'Accept phone for files for 3 days'",
+            "Button 'Decline jane's request to open a shell'",
+            "Button 'Accept: jane gets a shell on this PC for 1 hour, until ",
+            "Button 'Change how long jane gets a shell, now 1 hour'",
+            "ListItem 'phone asks to send files on this PC, asked 4m ago, wants 3 days, for 3 days, until ",
+            "Button 'Accept: phone gets files on this PC for 3 days, until ",
             "Button 'Change how long phone gets files, now 3 days'",
-            "ListItem 'web asks to open folders on this PC, asked 9m ago, wants no end'",
-            "Button 'Accept web for folders for 1 hour'",
-            "Button 'Details for jane's ask, in the window'"
+            "ListItem 'web asks to open folders on this PC, asked 9m ago, wants no end, for 1 hour, until ",
+            "Button 'Accept: web gets folders on this PC for 1 hour, until ",
+            "Button 'Details for jane's request, in the window'"
           )
           $missing = $want | Where-Object { -not ($tree | Select-String -SimpleMatch $_) }
           if ($missing) { throw "missing from the UIA tree: $($missing -join '; ')" }

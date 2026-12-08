@@ -287,6 +287,7 @@ mod tests {
         r.id = 0;
         r.request = Some("9f2c0a1b7e".into());
         r.capability = "shell".into();
+        r.wants = Some("1h".into());
         assert_eq!(plan(&r, Some(&open), 1001, 60).unwrap(), ["requests", "approve", "9f2c0a1b7e", "--for", "1h", "-y"]);
         assert_eq!(plan(&req(false, "1h"), Some(&open), 1001, 60).unwrap_err().outcome, Outcome::Gone, "the unsigned shape names no ask");
         r.accept = false;

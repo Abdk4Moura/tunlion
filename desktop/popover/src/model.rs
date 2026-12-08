@@ -124,10 +124,10 @@ pub fn expired(rows: &[RowState], since: &mut std::collections::HashMap<u64, u64
 
 /// What a row says once its answer came back: the spec's `done` line
 /// (2.4), or None while the card stays live.
-pub fn done_line(outcome: tunlion_desktop_common::answer::Outcome, pick: &str) -> Option<String> {
+pub fn done_line(outcome: tunlion_desktop_common::answer::Outcome, len_label: &str) -> Option<String> {
     use tunlion_desktop_common::answer::Outcome::*;
     match outcome {
-        Applied => Some(ux::Done::Accepted { len: ux::len_word(pick) }.line()),
+        Applied => Some(ux::Done::Accepted { len: len_label.to_string() }.line()),
         Declined => Some(ux::Done::Declined.line()),
         Gone => Some(ux::Done::Gone.line()),
         NoAnswer | Unconfirmed => None,

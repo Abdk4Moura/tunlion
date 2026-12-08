@@ -299,7 +299,7 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
         locked: in_flight.is_some(),
         done: r.done.clone().unwrap_or_default().into(),
         done_dot: false,
-        spoken: ux::card_spoken(&a.peer, verb, &on, kind, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
+        spoken: ux::card_spoken(&a.peer, verb, &on, if at.person.is_some() { Some(kind) } else { None }, &a.ago, a.wants.as_deref(), &label, &end, focused).into(),
     }
 }
 
@@ -347,7 +347,13 @@ pub(crate) fn signed_ask_row(
             s
         }
     };
-    let done = r.done.clone().unwrap_or_else(|| if q.state == "open" { String::new() } else { ux::Done::Expired.line() });
+    let done = r.done.clone().unwrap_or_else(|| match q.state.as_str() {
+        "open" => String::new(),
+        "accepted" => ux::Done::Accepted { len: label.clone() }.line(),
+        "declined" => ux::Done::Declined.line(),
+        "withdrawn" => ux::Done::Withdrawn.line(),
+        _ => ux::Done::Gone.line(),
+    });
     let done_dot = r.done.as_deref().is_some_and(|d| d.starts_with("Accepted"));
     let decline_label = ux::decline_label(route);
     AskRow {
@@ -382,7 +388,7 @@ pub(crate) fn signed_ask_row(
         locked: in_flight.is_some(),
         done: done.into(),
         done_dot,
-        spoken: ux::card_spoken(&q.asker, q.verb, &on, kind_word, &ago, q.wants.as_deref(), &label, &end, focused).into(),
+        spoken: ux::card_spoken(&q.asker, q.verb, &on, Some(kind_word), &ago, q.wants.as_deref(), &label, &end, focused).into(),
     }
 }
 
@@ -725,6 +731,7 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, key: i32, accept: bool) {
     let w = ui.as_weak();
     let st = st.clone();
     let req2 = req.clone();
+    let timer_label = label.clone();
     let t = Rc::new(slint::Timer::default());
     let k = t.clone();
     t.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
@@ -746,18 +753,17 @@ fn answer(ui: &Popover, st: &Rc<RefCell<State>>, key: i32, accept: bool) {
         k.stop();
         note(&format!("answer {}: {:?}", result.id, result.outcome));
         let Some(ui) = w.upgrade() else { return };
+        let done = model::done_line(result.outcome, &timer_label);
         {
             let mut s = st.borrow_mut();
             s.in_flight = None;
             s.in_flight_key = None;
-            if let Some(done) = model::done_line(result.outcome, &req2.pick)
-                && let Some(r) = s.rows.iter_mut().find(|r| r.ask.id as i32 == key)
-            {
-                r.done = Some(done);
-            } else if let Some(done) = model::done_line(result.outcome, &req2.pick)
-                && let Some(r) = s.signed.iter_mut().find(|r| r.key == key)
-            {
-                r.done = Some(done);
+            if let Some(done) = done.clone() {
+                if let Some(r) = s.rows.iter_mut().find(|r| r.ask.id as i32 == key) {
+                    r.done = Some(done);
+                } else if let Some(r) = s.signed.iter_mut().find(|r| r.key == key) {
+                    r.done = Some(done);
+                }
             }
         }
         render(&ui, &st.borrow());
@@ -1206,8 +1212,16 @@ pub fn ask_tray(what: &str) {
 /// Fixture data for headless renders: a RequestsReport, `me`, the clicked
 /// ask and a confirmation line.
 pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, now: Option<u64>, ui: &Popover) {
+    fixture_state_with_peers(me, rep, focus, status, now, &[], ui)
+}
+
+#[cfg(feature = "renders")]
+/// `fixture_state`, with the askers' names and whether they are your own
+/// devices (the card's kind word, from `devices --json` in a live popover).
+pub fn fixture_state_with_peers(me: &str, rep: RequestsReport, focus: Option<u64>, status: Option<(i32, String)>, now: Option<u64>, peers: &[(&str, bool)], ui: &Popover) {
     let st = Rc::new(RefCell::new(State::new(Some(me.into()), focus)));
     st.borrow_mut().now = now;
+    st.borrow_mut().peers = peers.iter().map(|(n, mine)| ((*n).to_string(), *mine)).collect();
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
     {
@@ -1260,7 +1274,8 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         _ => Some(key_of(0)),
     };
     let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
-    fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), ui);
+    let peers: Vec<(&str, bool)> = v["devices"]["data"]["devices"].as_array().into_iter().flatten().filter_map(|d| Some((d["name"].as_str()?, matches!(d["tier"].as_str(), Some("FLEET" | "MESH" | "EPHEMERAL"))))).collect();
+    fixture_state_with_peers(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), &peers, ui);
     ui.set_first(key == "first");
     if key == "expect" {
         ui.set_receive(2);

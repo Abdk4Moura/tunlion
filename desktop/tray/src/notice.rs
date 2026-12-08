@@ -216,32 +216,11 @@ fn card_end(wants: Option<&str>, now: u64) -> (String, String) {
     (label, end)
 }
 
-/// One notification for a burst. No buttons: each ask is answered on its own.
+/// One notification for a burst: the count, and where to answer them. No
+/// buttons: each request is answered on its own card.
 pub fn many(asks: &[Pending]) -> Notice {
-    let mut peers: Vec<&str> = Vec::new();
-    for a in asks {
-        if !peers.contains(&a.peer.as_str()) {
-            peers.push(&a.peer);
-        }
-    }
-    let title = if peers.len() == 1 {
-        let caps: Vec<&str> = asks.iter().map(|a| a.capability.as_str()).collect();
-        format!("{} asks for {}", peers[0], and_list(&caps))
-    } else {
-        format!("{} devices ask for access", peers.len())
-    };
-    let body = if peers.len() == 1 { format!("On {HERE}") } else { and_list(&peers) };
-    Notice { key: format!("asks-{}", asks[0].id), title, body, accept: None, decline: false }
-}
-
-/// `a`, `a and b`, `a, b and c`, `a, b, c and 2 more`.
-fn and_list(xs: &[&str]) -> String {
-    match xs {
-        [] => String::new(),
-        [a] => a.to_string(),
-        _ if xs.len() > 4 => format!("{} and {} more", xs[..3].join(", "), xs.len() - 3),
-        _ => format!("{} and {}", xs[..xs.len() - 1].join(", "), xs[xs.len() - 1]),
-    }
+    let n = asks.len();
+    Notice::info(&format!("asks-{}", asks[0].id), if n == 1 { "1 request is waiting.".to_string() } else { format!("{n} requests are waiting.") }, "Open tunlion to answer them.")
 }
 
 /// What a press comes to, once the asks have been read again.
@@ -344,11 +323,11 @@ mod tests {
         let mut t = Tracker::default();
         let r = report(vec![ask(1, "studio", "shell", None), ask(2, "jade", "mount", None), ask(3, "web", "shell", Some("2h"))]);
         let n = t.observe(Some(&r), 1000).show.unwrap();
-        assert_eq!(n.title, "3 devices ask for access");
-        assert_eq!(n.body, "studio, jade and web");
+        assert_eq!(n.title, "3 requests are waiting.");
+        assert_eq!(n.body, "Open tunlion to answer them.");
         assert_eq!(n.accept, None);
         let same = many(&[Pending::from(&ask(4, "studio", "shell", None)), Pending::from(&ask(5, "studio", "mount", None))]);
-        assert_eq!(same.title, "studio asks for shell and mount");
+        assert_eq!(same.title, "2 requests are waiting.");
         // Its buttons-less notification cannot accept anything.
         let s = t.take("asks-1").unwrap();
         assert!(matches!(resolve("asks-1", Some(&s), Act::Accept, Some(&r)), Resolution::Refuse(_)));

@@ -444,9 +444,14 @@ pub fn cancel_proof_spoken(proof: &str) -> String {
 
 /// The card's label, read as one sentence (commas for the visible `·`):
 /// `{asker} asks to {verb} on {on}, {kind_word}, asked {ago}[, {wants}],
-/// for {len}, until {end}[, from the notification]`.
-pub fn card_spoken(asker: &str, verb: Verb, on: &str, kind: Kind, ago: &str, wants: Option<&str>, len: &str, end: &str, focused: bool) -> String {
-    let mut s = format!("{asker} asks to {} on {on}, {}, asked {ago}", verb.words(), kind.word());
+/// for {len}, until {end}[, from the notification]`. The kind word is left
+/// out when the surface cannot name the asker, never guessed.
+pub fn card_spoken(asker: &str, verb: Verb, on: &str, kind: Option<Kind>, ago: &str, wants: Option<&str>, len: &str, end: &str, focused: bool) -> String {
+    let mut s = format!("{asker} asks to {} on {on}", verb.words());
+    if let Some(k) = kind {
+        s.push_str(&format!(", {}", k.word()));
+    }
+    s.push_str(&format!(", asked {ago}"));
     let w = wants_phrase(wants);
     if !w.is_empty() {
         s.push_str(", ");
@@ -480,7 +485,7 @@ pub fn pick_ok(pick: &str) -> bool {
 /// not this one; `midnight` for the next local midnight. Local, 24-hour,
 /// no zone suffix.
 pub fn end_word(t: u64, now: u64) -> String {
-    use chrono::TimeZone;
+    use chrono::{Datelike, TimeZone};
     let (Some(at), Some(n)) = (chrono::Local.timestamp_opt(t as i64, 0).single(), chrono::Local.timestamp_opt(now as i64, 0).single()) else {
         return String::new();
     };
@@ -643,11 +648,11 @@ mod tests {
         assert_eq!(proof_wait_spoken("Touch ID"), "Touch ID…, waiting");
         assert_eq!(cancel_proof_spoken("Touch ID"), "Cancel Touch ID, nothing is signed");
         assert_eq!(
-            card_spoken("jane", shell, "this computer", Kind::Person, "2m ago", Some("3d"), "3 days", "Fri 11 Dec 14:35", true),
+            card_spoken("jane", shell, "this computer", Some(Kind::Person), "2m ago", Some("3d"), "3 days", "Fri 11 Dec 14:35", true),
             "jane asks to open a shell on this computer, person, asked 2m ago, wants 3 days, for 3 days, until Fri 11 Dec 14:35, from the notification"
         );
         assert_eq!(
-            card_spoken("jane", Verb::Folders, "this computer", Kind::Person, "2m ago", None, "1 hour", "15:35", false),
+            card_spoken("jane", Verb::Folders, "this computer", Some(Kind::Person), "2m ago", None, "1 hour", "15:35", false),
             "jane asks to open folders on this computer, person, asked 2m ago, for 1 hour, until 15:35"
         );
     }
@@ -721,7 +726,7 @@ mod tests {
             change_spoken("jane", shell, "1 hour"),
             proof_wait_spoken("Touch ID"),
             cancel_proof_spoken("Touch ID"),
-            card_spoken("jane", shell, "this computer", Kind::Person, "2m ago", Some("3d"), "3 days", "Fri 11 Dec 14:35", false),
+            card_spoken("jane", shell, "this computer", Some(Kind::Person), "2m ago", Some("3d"), "3 days", "Fri 11 Dec 14:35", false),
         ];
         const ACRONYMS: [&str; 7] = ["PC", "ID", "USB", "VPN", "SSH", "DNS", "IP"];
         for s in all {
