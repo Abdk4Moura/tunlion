@@ -9,7 +9,10 @@
 //!   ([`enrol_joined`]), through the one owner-proof chain;
 //! - with no owner credential at hand, or nobody at the prompt: it waits in
 //!   the pending queue for `tunlion pending confirm` ([`backfill`]);
-//! - an own device added before this rule: queued the same way, once.
+//! - an own device without one, recorded as joined as yours: queued the
+//!   same way, once. A device not positively recorded as yours (a person's,
+//!   a record whose write failed, one that joined before the record existed)
+//!   is never offered; `tunlion enrol` enrols it.
 //!
 //! "Once" is a list of the devices already offered, beside the pending queue:
 //! an item the owner removed from the queue is not put back.
@@ -63,22 +66,30 @@ pub(crate) struct Candidate {
     pub(crate) key: DeviceKey,
     /// Its certificate was issued by this owner's fleet key.
     pub(crate) own_cert: bool,
-    /// Invited as a person (`add --for person`): someone else's device.
-    pub(crate) person: bool,
+    /// Positively recorded as joined as the owner's own device (`invitedAs`
+    /// is `device`). Nothing else is offered: a record without it (a person's,
+    /// one whose write failed) fails closed.
+    pub(crate) recorded_own: bool,
     /// An ephemeral device (a runner): it leaves, it is never enrolled.
     pub(crate) ephemeral: bool,
     /// Owner-enrolled in this store already.
     pub(crate) enrolled: bool,
 }
 
-/// The own devices to offer an `Enrol` for now: certified by this owner, not
-/// a person's, not ephemeral, not this device, not enrolled, never offered.
-/// Pure.
+/// Whether `c` is the owner's own device, as far as the offer may trust:
+/// certified by this owner's fleet key, recorded as joined as his own device,
+/// not ephemeral, not this device. Pure.
+pub(crate) fn is_own(c: &Candidate, me: &DeviceKey) -> bool {
+    c.own_cert && c.recorded_own && !c.ephemeral && c.key != *me
+}
+
+/// The own devices to offer an `Enrol` for now: [`is_own`], not enrolled,
+/// never offered. Pure.
 pub(crate) fn to_offer<'a>(cands: &'a [Candidate], me: &DeviceKey, offered: &BTreeSet<String>) -> Vec<&'a Candidate> {
     let mut seen = BTreeSet::new();
     cands
         .iter()
-        .filter(|c| c.own_cert && !c.person && !c.ephemeral && !c.enrolled && c.key != *me)
+        .filter(|c| is_own(c, me) && !c.enrolled)
         .filter(|c| !offered.contains(&device_id(&c.key)))
         .filter(|c| seen.insert(c.key))
         .collect()
@@ -103,7 +114,7 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
             Some(Candidate {
                 key: cert.device_pub,
                 own_cert: cert.user_pub == owner,
-                person: r["invitedAs"].as_str() == Some("person"),
+                recorded_own: r["invitedAs"].as_str() == Some("device"),
                 ephemeral: filament_peerloop::recv::store::record_is_ephemeral(r),
                 enrolled: is_owner_enrolled(ps.store(), Some(me), ps.local_state(), &cert.device_pub, now),
                 name,
@@ -141,6 +152,13 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
     if is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &dev, now_utc_secs()) {
+        return Ok(());
+    }
+    // The device that joined is matched by its record, so check that record
+    // again: certified by this owner, recorded as his own device, not
+    // ephemeral. Anything else is not offered.
+    let cands = candidates(&ps, &me);
+    if !cands.iter().any(|c| c.name == name && c.key == dev && is_own(c, &me)) {
         return Ok(());
     }
     let object = Object::Enrol { device: dev, until: None };
@@ -182,7 +200,7 @@ mod tests {
             name: format!("d{seed}"),
             key: [seed; 32],
             own_cert: true,
-            person: false,
+            recorded_own: true,
             ephemeral: false,
             enrolled: false,
         }
@@ -197,7 +215,7 @@ mod tests {
         let me = [9u8; 32];
         let cands = vec![
             cand(1),
-            Candidate { person: true, ..cand(2) },
+            Candidate { recorded_own: false, ..cand(2) },
             Candidate { ephemeral: true, ..cand(3) },
             Candidate { enrolled: true, ..cand(4) },
             Candidate { own_cert: false, ..cand(5) },

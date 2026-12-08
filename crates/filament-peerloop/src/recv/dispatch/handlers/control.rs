@@ -222,7 +222,7 @@ impl RecvLoop<'_> {
                 Step::Proceed
             }
             Some(crate::own_enrol::ASK_TYPE) if self.conn.links.contains_key(&pid) => {
-                self.on_own_ask(pid);
+                self.on_own_ask(pid, v);
                 Step::Proceed
             }
             Some(crate::own_enrol::BUNDLE_TYPE) if self.conn.links.contains_key(&pid) => {

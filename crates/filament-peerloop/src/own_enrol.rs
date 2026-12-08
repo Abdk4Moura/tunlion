@@ -1,35 +1,45 @@
 //! A device the owner added as his own, made able to judge.
 //!
-//! An invitation join leaves the joiner's access store rootless: it holds the
-//! `Pair` (and its grant) the joiner signed toward the device it joined under,
-//! and nothing of the mesh. Gossip carries only a message whose root is the
-//! store's own, so even once the owner signs the joiner's `Enrol`, the joiner
-//! never learns the mesh it is now a member of.
+//! An own-device join (`add --for device`, by invitation or by code) leaves
+//! the joiner's access store rootless: it holds the joiner's own introduction
+//! toward the device it joined under, and nothing of the mesh. Gossip carries
+//! only a message whose root is the store's own, so even once the owner signs
+//! the joiner's `Enrol`, the joiner never learns the mesh it is now in.
 //!
-//! So the joiner asks the device it joined under, on the first gossip message
-//! that device sends while the store is rootless ([`ASK_TYPE`]); that device
-//! answers only a peer owner-enrolled in its store, with the mesh's core
-//! objects ([`BUNDLE_TYPE`]): the genesis, the credentials and their removals,
-//! the mesh, enrolments, removals, freezes and batches. The joiner adopts them
+//! At that join, and only at an own-device join, the joiner records the one
+//! device allowed to hand it a mesh: its inviter, under the owner's fleet key
+//! ([`record_inviter`]). Then, while its store is rootless, it asks that device
+//! on the first gossip message from it ([`ASK_TYPE`], carrying a fresh nonce);
+//! that device answers only a peer owner-enrolled in its store, with the
+//! mesh's core objects and the nonce ([`BUNDLE_TYPE`]). The joiner adopts them
 //! ([`adopt`]) only when all of these hold, else nothing is written:
 //!
+//! - this device holds no owner key (it is nobody's owner device);
+//! - it joined as the owner's own device: an inviter is recorded;
+//! - the sender is that inviter, on a link verified as a fleet sibling under
+//!   the same fleet key as this device's own certificate;
+//! - the bundle answers this device's own unexpired ask to that sender;
 //! - its store is rootless (never set up, no root);
-//! - the sender is the device it joined under: the joiner signed a `Pair`
-//!   naming it (the fleet certificate's key and the mesh's owner proof are
-//!   different key families, so this pairing is the link between them);
 //! - the genesis's fingerprint is the bundle's root, and a mesh object exists;
 //! - the bundle owner-enrols both the joiner and the sender (the engine's
 //!   count: a live credential of that mesh, not cut).
 //!
+//! A pairing by code, a person's or a runner's join, and a device set up as an
+//! owner record no inviter, so they never adopt. The accepted limit: a
+//! compromised inviter (an owner device) can still hand a joiner its own mesh.
+//!
 //! Ordinary gossip carries everything else once the store is active.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tunlion_objects::{DeviceKey, Hash, Kind, Object, PublicKey, Signed, Store};
+use tunlion_objects::{DeviceKey, Hash, Kind, Object, Signed, Store};
 
 use crate::access_store::{
     classify_peer_scope, hash_id, is_owner_enrolled, parse_hash_id, visible_hashes,
@@ -44,6 +54,12 @@ pub const BUNDLE_TYPE: &str = "access-own-bundle";
 /// The largest bundle sent: one control message on the smallest transport (an
 /// SCTP data channel caps a message at 64 KiB), with room for the envelope.
 pub const MAX_BUNDLE_BYTES: usize = 60 * 1024;
+
+/// How long an ask stays answerable.
+pub const ASK_TTL: Duration = Duration::from_secs(60);
+
+/// The file, in the config directory, naming this device's own-device inviter.
+const INVITER_FILE: &str = "own-inviter.json";
 
 /// The kinds a joiner needs to judge: who the owner is, which credentials
 /// count, the mesh, and who is in or out of it. Everything else follows by
@@ -61,14 +77,72 @@ const CORE: &[Kind] = &[
     Kind::Batch,
 ];
 
+/// The device this one joined under as the owner's own device, and the
+/// owner's fleet key both certificates chain to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inviter {
+    pub device: DeviceKey,
+    pub fleet_user: [u8; 32],
+}
+
+/// Record, at an own-device join only, the one device allowed to hand this
+/// device a mesh. Called by the joiner's write path for an invitation of kind
+/// device and for a code pairing that certified this device as the owner's.
+pub fn record_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
+    let body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
+    std::fs::write(config_dir.join(INVITER_FILE), serde_json::to_vec(&body)?)?;
+    Ok(())
+}
+
+/// The recorded inviter, if this device joined as the owner's own device.
+pub fn recorded_inviter(config_dir: &Path) -> Option<Inviter> {
+    let raw = std::fs::read(config_dir.join(INVITER_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let key = |k: &str| -> Option<[u8; 32]> { hex::decode(v.get(k)?.as_str()?).ok()?.try_into().ok() };
+    Some(Inviter { device: key("device")?, fleet_user: key("fleet_user")? })
+}
+
 /// Whether the store at `ps` is rootless: never set up and holding no root.
 pub fn is_rootless(ps: &PersistentAccessStore) -> bool {
     !ps.local_state().setup_complete && ps.local_state().root_hash().ok().flatten().is_none()
 }
 
-/// The ask, as sent.
-pub fn ask() -> Value {
-    json!({ "type": ASK_TYPE })
+/// The asks this device has sent and not yet seen answered, by peer.
+static ASKED: Mutex<BTreeMap<DeviceKey, ([u8; 16], Instant)>> = Mutex::new(BTreeMap::new());
+
+/// The ask to `peer`, as sent: the unexpired nonce already asked of it, or a
+/// fresh one, remembered until [`ASK_TTL`] passes or a bundle answers it.
+pub fn ask(peer: &DeviceKey, now: Instant) -> Value {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    asked.retain(|_, (_, at)| now.saturating_duration_since(*at) < ASK_TTL);
+    let nonce = match asked.get(peer) {
+        Some((n, _)) => *n,
+        None => {
+            let mut n = [0u8; 16];
+            if getrandom::getrandom(&mut n).is_err() {
+                return json!({ "type": ASK_TYPE });
+            }
+            asked.insert(*peer, (n, now));
+            n
+        }
+    };
+    json!({ "type": ASK_TYPE, "nonce": hex::encode(nonce) })
+}
+
+/// Whether `v` answers this device's own unexpired ask to `peer`. Consumes
+/// the ask: one ask is answered at most once.
+pub fn take_answered(peer: &DeviceKey, v: &Value, now: Instant) -> bool {
+    let Some(got) = v.get("nonce").and_then(Value::as_str).and_then(|h| hex::decode(h).ok()) else {
+        return false;
+    };
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    match asked.get(peer) {
+        Some((n, at)) if now.saturating_duration_since(*at) < ASK_TTL && got.as_slice() == n.as_slice() => {
+            asked.remove(peer);
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Why a peer's ask gets no bundle.
@@ -81,12 +155,14 @@ pub enum NoBundle {
     TooLarge(usize),
 }
 
-/// The answer to `peer`'s ask: the core objects of this mesh, only when
-/// `peer` is owner-enrolled here and the bundle fits one control message.
+/// The answer to `peer`'s ask `asked`: the core objects of this mesh, with
+/// the ask's nonce, only when `peer` is owner-enrolled here and the bundle
+/// fits one control message.
 pub fn bundle_for(
     ps: &PersistentAccessStore,
     self_key: Option<&DeviceKey>,
     peer: &DeviceKey,
+    asked: &Value,
     now: u64,
 ) -> std::result::Result<Value, NoBundle> {
     let store = ps.store();
@@ -102,7 +178,12 @@ pub fn bundle_for(
         .filter(|s| CORE.contains(&s.object.kind()))
         .map(|s| B64.encode(s.encode()))
         .collect();
-    let v = json!({ "type": BUNDLE_TYPE, "root": hash_id(store.root()), "objects": objects });
+    let v = json!({
+        "type": BUNDLE_TYPE,
+        "root": hash_id(store.root()),
+        "nonce": asked.get("nonce").cloned().unwrap_or(Value::Null),
+        "objects": objects,
+    });
     let len = v.to_string().len();
     if len > MAX_BUNDLE_BYTES {
         return Err(NoBundle::TooLarge(len));
@@ -120,28 +201,55 @@ pub fn too_large_line(len: usize) -> String {
     )
 }
 
-/// Adopt the bundle `v` from `sender` into the rootless store `ps`, under the
-/// checks in the module comment. Returns the adopted root. On any refusal
-/// nothing is written.
-pub fn adopt(
-    ps: &mut PersistentAccessStore,
-    self_key: &DeviceKey,
-    sender: &DeviceKey,
-    v: &Value,
-    now: u64,
-) -> Result<Hash> {
+/// What the joiner knows about itself and the sender when a bundle arrives.
+#[derive(Clone, Copy, Debug)]
+pub struct Adoption {
+    /// This device holds an owner (fleet user) key.
+    pub owner_here: bool,
+    /// The inviter recorded at an own-device join, if any.
+    pub inviter: Option<Inviter>,
+    /// The fleet key this device's own certificate chains to.
+    pub own_fleet_user: Option<[u8; 32]>,
+    /// The sender's device key, from the link.
+    pub sender: DeviceKey,
+    /// The fleet key the link verified the sender's certificate under, when
+    /// the link is a verified fleet sibling.
+    pub sender_fleet_user: Option<[u8; 32]>,
+    /// The bundle answers this device's own unexpired ask to the sender.
+    pub answers_ask: bool,
+}
+
+/// Whether a bundle may be adopted at all, before its objects are read: the
+/// checks that bind it to this device's own-device join. Pure.
+pub fn may_adopt(a: &Adoption) -> std::result::Result<Inviter, &'static str> {
+    if a.owner_here {
+        return Err("this device holds an owner key");
+    }
+    let Some(inviter) = a.inviter else {
+        return Err("this device did not join as the owner's own device");
+    };
+    if a.sender != inviter.device {
+        return Err("the bundle does not come from the device this one joined under");
+    }
+    if a.own_fleet_user != Some(inviter.fleet_user) || a.sender_fleet_user != Some(inviter.fleet_user) {
+        return Err("the sender is not a verified device of this device's owner");
+    }
+    if !a.answers_ask {
+        return Err("the bundle does not answer this device's own ask");
+    }
+    Ok(inviter)
+}
+
+/// Adopt the bundle `v` into the rootless store `ps`, under the checks in the
+/// module comment. Returns the adopted root. On any refusal nothing is
+/// written.
+pub fn adopt(ps: &mut PersistentAccessStore, self_key: &DeviceKey, a: &Adoption, v: &Value, now: u64) -> Result<Hash> {
     if v.get("type").and_then(Value::as_str) != Some(BUNDLE_TYPE) {
         bail!("expected {BUNDLE_TYPE}");
     }
+    let inviter = may_adopt(a).map_err(|e| anyhow!(e))?;
     if !is_rootless(ps) {
         bail!("this device's access store already belongs to a mesh");
-    }
-    let me = PublicKey::ed25519(*self_key);
-    let joined_under = ps.store().of_kind(Kind::Pair).any(|(_, s)| {
-        s.signer == me && matches!(&s.object, Object::Pair { subject, .. } if subject == sender)
-    });
-    if !joined_under {
-        bail!("the bundle does not come from the device this one joined under");
     }
     let root = v
         .get("root")
@@ -166,7 +274,7 @@ pub fn adopt(
     if !is_owner_enrolled(&mem, Some(self_key), &local, self_key, now) {
         bail!("the bundle does not enrol this device with owner proof");
     }
-    if !is_owner_enrolled(&mem, Some(self_key), &local, sender, now) {
+    if !is_owner_enrolled(&mem, Some(self_key), &local, &inviter.device, now) {
         bail!("the bundle does not enrol the device that sent it");
     }
     ps.set_root(root)?;
@@ -205,6 +313,7 @@ fn decode_objects(v: &Value) -> Result<Vec<Vec<u8>>> {
 mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    use tunlion_objects::PublicKey;
     use tunlion_objects::{CredKind, Credential};
     use tunlion_owner_proof::phrase::RecoveryPhrase;
 
@@ -280,6 +389,26 @@ mod tests {
     }
 
     const NOW: u64 = 1_800_000_000;
+    const FLEET: [u8; 32] = [7; 32];
+
+    /// The context of an honest own-device join under `inviter`, answering
+    /// this device's own ask.
+    fn honest(inviter: DeviceKey) -> Adoption {
+        Adoption {
+            owner_here: false,
+            inviter: Some(Inviter { device: inviter, fleet_user: FLEET }),
+            own_fleet_user: Some(FLEET),
+            sender: inviter,
+            sender_fleet_user: Some(FLEET),
+            answers_ask: true,
+        }
+    }
+
+    fn refused(ps: &mut PersistentAccessStore, me: &Ed25519KeyPair, a: &Adoption, b: &Value, want: &str) {
+        let err = adopt(ps, &pubkey(me), a, b, NOW).unwrap_err();
+        assert!(err.to_string().contains(want), "{err}");
+        assert!(is_rootless(ps), "nothing was written");
+    }
 
     #[test]
     fn a_rootless_joiner_adopts_the_mesh_that_enrols_it() {
@@ -288,13 +417,12 @@ mod tests {
         let mut ps = joined(dir.path(), &me, pubkey(&owner_dev));
         assert!(is_rootless(&ps));
         let (root, objs) = mesh(&owner, &[pubkey(&me), pubkey(&owner_dev)]);
-        let got = adopt(&mut ps, &pubkey(&me), &pubkey(&owner_dev), &bundle(&root, &objs), NOW).unwrap();
+        let got = adopt(&mut ps, &pubkey(&me), &honest(pubkey(&owner_dev)), &bundle(&root, &objs), NOW).unwrap();
         assert_eq!(got, root);
         assert!(PersistentAccessStore::exists(dir.path()), "the store is active");
         assert!(!is_rootless(&ps));
         assert!(is_owner_enrolled(ps.store(), Some(&pubkey(&me)), ps.local_state(), &pubkey(&me), NOW));
-        // The joiner's own Pair survived the re-root.
-        assert_eq!(ps.store().of_kind(Kind::Pair).count(), 1);
+        assert_eq!(ps.store().of_kind(Kind::Pair).count(), 1, "the joiner's own Pair survived the re-root");
     }
 
     #[test]
@@ -304,9 +432,7 @@ mod tests {
         let mut ps = joined(dir.path(), &me, pubkey(&owner_dev));
         let (root, _) = mesh(&owner, &[pubkey(&me), pubkey(&owner_dev)]);
         let (_, foreign) = mesh(&other, &[pubkey(&me), pubkey(&owner_dev)]);
-        let err = adopt(&mut ps, &pubkey(&me), &pubkey(&owner_dev), &bundle(&root, &foreign), NOW).unwrap_err();
-        assert!(err.to_string().contains("not the mesh it names"), "{err}");
-        assert!(is_rootless(&ps), "nothing was written");
+        refused(&mut ps, &me, &honest(pubkey(&owner_dev)), &bundle(&root, &foreign), "not the mesh it names");
         assert!(!PersistentAccessStore::exists(dir.path()));
     }
 
@@ -316,21 +442,45 @@ mod tests {
         let (me, owner_dev, owner) = (device(1), device(2), phrase());
         let mut ps = joined(dir.path(), &me, pubkey(&owner_dev));
         let (root, objs) = mesh(&owner, &[pubkey(&owner_dev)]);
-        let err = adopt(&mut ps, &pubkey(&me), &pubkey(&owner_dev), &bundle(&root, &objs), NOW).unwrap_err();
-        assert!(err.to_string().contains("does not enrol this device"), "{err}");
-        assert!(is_rootless(&ps));
+        refused(&mut ps, &me, &honest(pubkey(&owner_dev)), &bundle(&root, &objs), "does not enrol this device");
+    }
+
+    /// The hijack: a stranger this device paired with (by code, a send with
+    /// --remember, a person's invitation) builds its own mesh enrolling both
+    /// and sends it. Nothing it controls makes the joiner adopt it.
+    #[test]
+    fn a_strangers_own_mesh_is_refused_however_it_is_sent() {
+        let dir = TempDir::new("t");
+        let (me, owner_dev, stranger, stranger_phrase) = (device(1), device(2), device(5), phrase());
+        let mut ps = joined(dir.path(), &me, pubkey(&owner_dev));
+        // The joiner paired the stranger too.
+        let pair = sign(&me, Object::Pair { subject: pubkey(&stranger), until: Some(u64::MAX / 4), introduced_by: None });
+        ps.insert_signed(&pair).unwrap();
+        let (root, objs) = mesh(&stranger_phrase, &[pubkey(&me), pubkey(&stranger)]);
+        let b = bundle(&root, &objs);
+        let from_stranger = Adoption { sender: pubkey(&stranger), ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &from_stranger, &b, "joined under");
+        let other_fleet = Adoption { sender_fleet_user: Some([8; 32]), ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &other_fleet, &b, "verified device of this device's owner");
+        let not_a_sibling = Adoption { sender_fleet_user: None, ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &not_a_sibling, &b, "verified device of this device's owner");
+        let unsolicited = Adoption { answers_ask: false, ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &unsolicited, &b, "own ask");
+        let no_inviter = Adoption { inviter: None, ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &no_inviter, &b, "did not join as the owner's own device");
+        let owner_here = Adoption { owner_here: true, ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &owner_here, &b, "holds an owner key");
         assert!(!PersistentAccessStore::exists(dir.path()));
     }
 
     #[test]
-    fn a_bundle_from_a_device_it_did_not_join_under_is_refused() {
+    fn an_unsolicited_bundle_from_the_inviter_is_refused() {
         let dir = TempDir::new("t");
-        let (me, owner_dev, owner, stranger) = (device(1), device(2), phrase(), device(5));
+        let (me, owner_dev, owner) = (device(1), device(2), phrase());
         let mut ps = joined(dir.path(), &me, pubkey(&owner_dev));
-        let (root, objs) = mesh(&owner, &[pubkey(&me), pubkey(&stranger)]);
-        let err = adopt(&mut ps, &pubkey(&me), &pubkey(&stranger), &bundle(&root, &objs), NOW).unwrap_err();
-        assert!(err.to_string().contains("joined under"), "{err}");
-        assert!(is_rootless(&ps));
+        let (root, objs) = mesh(&owner, &[pubkey(&me), pubkey(&owner_dev)]);
+        let a = Adoption { answers_ask: false, ..honest(pubkey(&owner_dev)) };
+        refused(&mut ps, &me, &a, &bundle(&root, &objs), "own ask");
     }
 
     #[test]
@@ -340,13 +490,36 @@ mod tests {
         let mut ps = joined(dir.path(), &me, pubkey(&owner_dev));
         let (root, mut objs) = mesh(&owner, &[pubkey(&me), pubkey(&owner_dev)]);
         objs.push(sign(&owner_dev, Object::Pair { subject: pubkey(&me), until: None, introduced_by: None }));
-        let err = adopt(&mut ps, &pubkey(&me), &pubkey(&owner_dev), &bundle(&root, &objs), NOW).unwrap_err();
-        assert!(err.to_string().contains("carries a pair object"), "{err}");
-        assert!(is_rootless(&ps));
+        refused(&mut ps, &me, &honest(pubkey(&owner_dev)), &bundle(&root, &objs), "carries a pair object");
     }
 
     #[test]
-    fn the_owner_answers_only_an_owner_enrolled_peer() {
+    fn an_ask_is_answered_once_with_its_own_nonce_before_it_expires() {
+        let peer = [41u8; 32];
+        let t0 = Instant::now();
+        let a = ask(&peer, t0);
+        assert_eq!(ask(&peer, t0 + Duration::from_secs(1))["nonce"], a["nonce"], "an open ask is not replaced");
+        assert!(!take_answered(&peer, &json!({ "nonce": "00" }), t0), "a wrong nonce answers nothing");
+        assert!(!take_answered(&[42u8; 32], &a, t0), "another peer's answer answers nothing");
+        assert!(take_answered(&peer, &a, t0 + Duration::from_secs(2)));
+        assert!(!take_answered(&peer, &a, t0 + Duration::from_secs(3)), "once");
+        let late = [43u8; 32];
+        let b = ask(&late, t0);
+        assert!(!take_answered(&late, &b, t0 + ASK_TTL), "an expired ask answers nothing");
+        assert!(!take_answered(&[44u8; 32], &json!({}), t0), "no ask, nothing answered");
+    }
+
+    #[test]
+    fn the_inviter_record_round_trips() {
+        let dir = TempDir::new("inv");
+        assert!(recorded_inviter(dir.path()).is_none());
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        record_inviter(dir.path(), inv).unwrap();
+        assert_eq!(recorded_inviter(dir.path()), Some(inv));
+    }
+
+    #[test]
+    fn the_owner_answers_only_an_owner_enrolled_peer_with_the_asks_nonce() {
         let dir = TempDir::new("t");
         let (owner_dev, owner, joiner, outsider) = (device(2), phrase(), device(1), device(6));
         let (root, objs) = mesh(&owner, &[pubkey(&owner_dev), pubkey(&joiner)]);
@@ -356,10 +529,12 @@ mod tests {
             ps.insert_signed(s).unwrap();
         }
         let me = pubkey(&owner_dev);
-        let b = bundle_for(&ps, Some(&me), &pubkey(&joiner), NOW).expect("an enrolled peer gets the bundle");
+        let asked = json!({ "type": ASK_TYPE, "nonce": "ab12" });
+        let b = bundle_for(&ps, Some(&me), &pubkey(&joiner), &asked, NOW).expect("an enrolled peer gets the bundle");
         assert_eq!(b["root"], json!(hash_id(&root)));
+        assert_eq!(b["nonce"], json!("ab12"));
         assert_eq!(b["objects"].as_array().unwrap().len(), objs.len());
-        assert_eq!(bundle_for(&ps, Some(&me), &pubkey(&outsider), NOW).unwrap_err(), NoBundle::NotMember, "an outsider gets nothing");
+        assert_eq!(bundle_for(&ps, Some(&me), &pubkey(&outsider), &asked, NOW).unwrap_err(), NoBundle::NotMember);
     }
 
     #[test]

@@ -234,23 +234,31 @@ impl RecvLoop<'_> {
     }
 
     /// Joiner side: this store is rootless; ask `pid` for the mesh, off the
-    /// loop. Sent only on a gossip message from `pid`, so it is rate-limited
-    /// with gossip.
-    fn ask_own_bundle(&self, pid: String) {
+    /// loop, only when `pid` is the inviter this device recorded at its
+    /// own-device join. Sent only on a gossip message from `pid`, so it is
+    /// rate-limited with gossip.
+    fn ask_own_bundle(&self, pid: String, peer_key: [u8; 32]) {
         let config_dir = self.host.config_dir();
+        if crate::own_enrol::recorded_inviter(&config_dir).map(|i| i.device) != Some(peer_key) {
+            return;
+        }
         let cache = self.reads.access_cache.clone();
         self.reads.store_lane.write(move || {
             let rootless = cache
                 .with_store(&config_dir, |ps| Ok(crate::own_enrol::is_rootless(ps)))
                 .unwrap_or(false);
-            let messages = if rootless { vec![(pid, crate::own_enrol::ask())] } else { Vec::new() };
+            let messages = if rootless {
+                vec![(pid, crate::own_enrol::ask(&peer_key, std::time::Instant::now()))]
+            } else {
+                Vec::new()
+            };
             StoreDone::GossipOutbound { messages }
         });
     }
 
     /// Owner side: answer a rootless device's ask with the mesh's core
     /// objects, only when that device is owner-enrolled here.
-    pub(in crate::recv::dispatch) fn on_own_ask(&mut self, pid: String) {
+    pub(in crate::recv::dispatch) fn on_own_ask(&mut self, pid: String, v: Value) {
         let Some(peer_key) = self.gossip_peer_key(&pid) else {
             return;
         };
@@ -269,7 +277,7 @@ impl RecvLoop<'_> {
         self.reads.store_lane.write(move || {
             let reply = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
-                Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, now))
+                Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, &v, now))
             });
             let messages = match reply {
                 Ok(Ok(b)) => vec![(pid, b)],
@@ -293,9 +301,17 @@ impl RecvLoop<'_> {
     /// Joiner side: adopt the mesh `pid` sent, under the checks in
     /// [`crate::own_enrol::adopt`], then start ordinary gossip with it.
     pub(in crate::recv::dispatch) fn on_own_bundle(&mut self, pid: String, v: Value) {
-        let Some(sender) = self.gossip_peer_key(&pid) else {
+        let Some(link) = self.conn.link(&pid) else {
             return;
         };
+        let Some(sender) = link.identity_device_pub.or_else(|| self.gossip_peer_key(&pid)) else {
+            return;
+        };
+        // The fleet key the link proved the sender's certificate under; only
+        // a verified fleet sibling has one.
+        let sender_fleet_user = link.fleet_admitted().then_some(link.identity_user_pub).flatten();
+        // Consumed whatever happens next: an answer counts once.
+        let answers_ask = crate::own_enrol::take_answered(&sender, &v, std::time::Instant::now());
         let config_dir = self.host.config_dir();
         let Some(self_key) = self.host.device_pubkey_bytes() else {
             return;
@@ -305,12 +321,21 @@ impl RecvLoop<'_> {
         {
             return;
         }
+        let devices = crate::recv::store::DeviceStore::open(&config_dir);
+        let adoption = crate::own_enrol::Adoption {
+            owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
+            inviter: crate::own_enrol::recorded_inviter(&config_dir),
+            own_fleet_user: devices.local_device_cert(Some(&self_key), "").map(|c| c.user_pub),
+            sender,
+            sender_fleet_user,
+            answers_ask,
+        };
         let cache = self.reads.access_cache.clone();
         let log = self.log.clone();
         self.reads.store_lane.write(move || {
             let res = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
-                crate::own_enrol::adopt(ps, &self_key, &sender, &v, now)?;
+                crate::own_enrol::adopt(ps, &self_key, &adoption, &v, now)?;
                 Ok(crate::access_store::build_gossip_fingerprints(
                     ps,
                     Some(self_key),
@@ -369,7 +394,7 @@ impl RecvLoop<'_> {
             // A store an invitation join left rootless cannot read a mesh's
             // gossip: ask the sender for the mesh (crate::own_enrol).
             if crate::access_store::PersistentAccessStore::has_files(&config_dir) {
-                self.ask_own_bundle(pid);
+                self.ask_own_bundle(pid, peer_key);
             }
             return;
         }

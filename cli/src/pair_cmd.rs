@@ -48,6 +48,18 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     cert.verify(identity::now_secs())
         .map_err(|e| anyhow!("the certificate does not verify: {e}"))?;
     let owner_name = grant["owner_name"].as_str().unwrap_or("owner");
+    // A code pairing that certified this device as the owner's own names the
+    // one device allowed to hand it its mesh later: the owner's device that
+    // certified it, under the same fleet key (filament_peerloop::own_enrol).
+    if let Some(owner_cert) = identity::DeviceCert::from_json(&grant["owner_cert"])
+        .filter(|_| grant["invited_as"].as_str() == Some("device"))
+        .filter(|c| c.user_pub == cert.user_pub && c.verify(identity::now_secs()).is_ok())
+    {
+        filament_peerloop::own_enrol::record_inviter(
+            &crate::settings::config_dir(),
+            filament_peerloop::own_enrol::Inviter { device: owner_cert.device_pub, fleet_user: owner_cert.user_pub },
+        )?;
+    }
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
         &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
@@ -843,6 +855,9 @@ fn seal_enrol_grant(
     };
     grant["type"] = json!("enrol-grant");
     grant["owner_name"] = json!(display_name());
+    if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
+        grant["invited_as"] = json!("device");
+    }
     let sk = identity::sealing_key_from_k(k);
     let (gn, gs) = identity::seal_plaintext(&sk, grant.to_string().as_bytes()).ok()?;
     Some((
@@ -1798,6 +1813,13 @@ async fn pair_with_purpose(
                                     ui::debug(&format!(
                                         "enrol: could not record the certificate: {e}"
                                     ));
+                                } else if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
+                                    // A positive record that this is the owner's own
+                                    // device: the only thing its owner-proof offer
+                                    // (own_device) trusts.
+                                    if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
+                                        ui::debug(&format!("enrol: could not record the device as yours: {e}"));
+                                    }
                                 }
                                 let ceiling = crate::principal_ceiling_for(&n);
                                 if let Some(hint) =

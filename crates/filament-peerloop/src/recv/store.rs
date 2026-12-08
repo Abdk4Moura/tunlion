@@ -1603,8 +1603,9 @@ impl DeviceStore {
             .is_some_and(|d| d.get("introducedBy").is_some_and(|v| !v.is_null()))
     }
 
-    /// Record what the owner invited this device as (`person`). Display only:
-    /// the signed ceiling, not this field, bounds what the device may do.
+    /// Record what the owner invited this device as (`person` or `device`).
+    /// It grants nothing: the signed ceiling bounds what the device may do.
+    /// `device` is what the owner-proof offer for your own devices reads.
     pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
             if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
