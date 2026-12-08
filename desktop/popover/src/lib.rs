@@ -357,7 +357,9 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
         lockdown: lockdown.into(),
         accept_label: ux::accept_label(kind, proof_is_file, &label, &proof).into(),
         accept_spoken: if owner_ready {
-            ux::accept_spoken(kind, &proof, &q.asker_name, q.verb, &on, &label, &end)
+            // A file owner key names no prompt: the button, and the label,
+            // name the length (D10).
+            ux::accept_spoken(if proof_is_file { 0 } else { kind }, &proof, &q.asker_name, q.verb, &on, &label, &end)
         } else {
             ux::accept_unavailable_spoken(&proof, if unavailable.is_empty() { ux::proof_unavailable(window_model::proof_word()) } else { unavailable })
         }
@@ -1278,10 +1280,13 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     }
     let asks = ui.get_asks();
     match key {
-        "answered" => set_row(&asks, 0, |a| {
-            a.done = "Accepted for 1 hour".into();
-            a.done_dot = true;
-        }),
+        "answered" => {
+            set_row(&asks, 0, |a| {
+                a.done = "Accepted for 1 hour".into();
+                a.done_dot = true;
+            });
+            ui.set_waiting(0);
+        }
         "choosing" => set_row(&asks, 1, |a| {
             a.picked = 2;
             a.choosing_open = true;

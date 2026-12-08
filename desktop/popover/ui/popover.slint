@@ -233,7 +233,7 @@ export component Popover inherits Window {
                         }
                     }
                     if root.asks.length > 0: VerticalLayout {
-                        SectionLabel {
+                        if root.waiting > 0: SectionLabel {
                             text: "Waiting on you · " + root.waiting;
                             spoken: "Waiting on you, " + root.waiting;
                         }
