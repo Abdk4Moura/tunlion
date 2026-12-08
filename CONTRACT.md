@@ -1467,7 +1467,7 @@ device's local settings or switches.
   duplicate sequence number is a fork wherever it sits. Alerts are evidence,
   display-only: they withdraw when the alerted sequence later verifies
   contiguously under a held head. Two limits are accepted: a gap that never
-  fills stays silent (the held head does not advance past it, so withheld
+  fills stays silent (the held head does not advance, so withheld
   entries are never credited), and a rewrite that is reverted before the next
   exchange, or a fork branch deleted after the fact, cannot be told apart from
   a transient gap and leaves no alert. Detection is made by receivers.

@@ -2561,7 +2561,7 @@ ITEMNAME_MUTANTS = [
 #
 # A gap ABOVE the held head is not a rewrite: a restart re-gossips a history, and a newer
 # entry can arrive before its predecessor. It is an incomplete view: nothing is judged
-# beyond the gap and the held head does not advance past it. A gap at or below the held
+# beyond the gap and the held head does not advance. A gap at or below the held
 # head, a fork, or a mismatch at the held head is still an alert. On any alert NO entry
 # counts: the owner decides, nothing is shown as fact. An alert is evidence and can
 # expire: a later view that verifies the chain over its entry withdraws it.
@@ -2629,7 +2629,8 @@ def history_audit(entries, held, earlier=None, mutant=None):
     if alert:
         return alert, held
     head = held
-    if len(counted) == len(entries) or mutant == "gap-advance":
+    complete = len(counted) == len(entries)
+    if (complete and mutant != "no-advance") or mutant == "gap-advance":
         tip = counted[-1] if counted else None
         if tip and (not held or tip[0] + 1 > held[0]):
             head = (tip[0] + 1, tip[2])
@@ -2718,6 +2719,11 @@ def history_audit_check(mutant=None):
         incomplete = len(counted) != len(entries)
         if incomplete and head != held:
             return n, "HISTAUDIT violated: an incomplete view advanced the held head"
+        if not incomplete and counted:
+            tip = counted[-1]
+            want = (tip[0] + 1, tip[2])
+            if (not held or want[0] > held[0]) and head != want:
+                return n, "HISTAUDIT violated: a complete verified view did not advance the held head"
         if head != held:
             if not counted:
                 return n, "HISTAUDIT violated: an empty verified prefix advanced the head"
@@ -2736,6 +2742,7 @@ def history_audit_check(mutant=None):
 
 HISTAUDIT_MUTANTS = [
     ("gap-advance", "an incomplete view advances the held head to the prefix tip"),
+    ("no-advance", "a complete view does not advance the held head to the verified tip"),
 ]
 
 

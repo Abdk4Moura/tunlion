@@ -4781,7 +4781,7 @@ mod tests {
         assert_eq!(
             b.local_state().held_heads[&device_id(&a_dev)].len,
             2,
-            "the held head must not advance past a gap"
+            "the held head does not advance"
         );
         assert!(b.local_state().tamper_alerts.is_empty());
 

@@ -361,7 +361,7 @@ Remove work-macbook-pro
   Alerts are evidence and display-only: nothing is frozen automatically, and
   an alert is withdrawn when the alerted sequence later verifies contiguously
   under a held head. Two limits are accepted: a gap that never fills stays
-  silent (the held head never advances past it, so withheld entries are never
+  silent (the held head never advances, so withheld entries are never
   credited), and a rewrite that is reverted before the next exchange, or a
   fork branch deleted after the fact, cannot be told apart from a transient
   gap and leaves no alert. The owner decides.
