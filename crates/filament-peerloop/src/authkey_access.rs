@@ -1741,6 +1741,69 @@ mod tests {
         assert_eq!(verify_depart_msg(&good), Some((j, 1200)));
     }
 
+    /// A departure that arrives by gossip is judged against a live,
+    /// authenticated link this device holds now, not only against the last
+    /// periodic `seen` snapshot. The same record counts when that link is
+    /// gone: the control.
+    #[test]
+    fn a_gossiped_departure_is_judged_against_a_live_authenticated_link() {
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, adm) = gen_ed25519();
+        let (_, j) = gen_ed25519();
+        let mesh = Mesh::new(&[adm, rec]);
+        let (tok, key_rec) = mesh.key(Some(1), 10_000, true);
+        let join = |dir: &std::path::Path| {
+            let mut ps = mesh.store(dir);
+            ps.insert_signed(&key_rec).unwrap();
+            ps.insert_signed(&sign_ed(
+                &rec_kp,
+                Object::Redeem {
+                    key_id: tok.key_id,
+                    device: j,
+                    nonce: 1,
+                    at: 1000,
+                    proof: tok.sign_redemption(&j, 1, 1000).unwrap(),
+                },
+            ))
+            .unwrap();
+            ps
+        };
+        let member = |ps: &PersistentAccessStore| {
+            with_engine(ps.store(), Some(&adm), ps.local_state(), 1210, |e, _| {
+                e.key_join(&device_id(&j)).is_some()
+            })
+        };
+        let departure = |ps: &PersistentAccessStore| crate::access_store::GossipMsg::Objects {
+            root: *ps.store().root(),
+            objects: vec![sign_ed(&rec_kp, Object::Left { device: j, at: 1200 }).encode()],
+        };
+
+        // The judge has a live link to the member and records it while the
+        // gossip is applied: the record is contradicted and does not count.
+        let live_dir = TempDir::new("left-live");
+        let mut live_ps = join(&live_dir.0);
+        let live: BTreeMap<[u8; 32], u64> = [(j, 1205u64)].into_iter().collect();
+        live_ps
+            .apply_gossip_with_live_seen(Some(&adm), &rec, departure(&live_ps), &live, 1210)
+            .unwrap();
+        assert!(member(&live_ps), "a live link after the record must keep the membership");
+
+        // A judge that has not heard the member since the record counts the
+        // same departure.
+        let dead_dir = TempDir::new("left-dead");
+        let mut dead_ps = join(&dead_dir.0);
+        dead_ps
+            .apply_gossip_with_live_seen(
+                Some(&adm),
+                &rec,
+                departure(&dead_ps),
+                &BTreeMap::new(),
+                1210,
+            )
+            .unwrap();
+        assert!(!member(&dead_ps), "a record after the last hearing must end the membership");
+    }
+
     #[test]
     fn unheard_ephemeral_devices_are_due_only_after_this_member_watched_long_enough() {
         let (a_kp, a) = gen_ed25519();

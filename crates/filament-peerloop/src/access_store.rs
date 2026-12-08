@@ -1498,6 +1498,18 @@ impl GossipMsg {
         }
     }
 
+    /// Whether this message carries a departure record: the object a judge
+    /// must weigh against what it has heard, not against what it last
+    /// persisted.
+    pub fn carries_left(&self) -> bool {
+        let GossipMsg::Objects { objects, .. } = self else {
+            return false;
+        };
+        objects
+            .iter()
+            .any(|raw| Signed::decode(raw).is_ok_and(|s| matches!(s.object, Object::Left { .. })))
+    }
+
     pub fn to_json(&self) -> Value {
         let head_json = |head: Option<Head>| -> Value {
             match head {
@@ -3176,6 +3188,25 @@ impl PersistentAccessStore {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
         self.apply_gossip_unlocked(self_key, peer_key, scope, msg, now)
+    }
+
+    /// Apply one gossip message with this device's live, authenticated links
+    /// recorded as heard now. A departure record carried in the message is
+    /// judged on that evidence; without this it can arrive faster than the
+    /// periodic `seen` snapshot and end a membership this device can still
+    /// reach.
+    pub fn apply_gossip_with_live_seen(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        peer_key: &DeviceKey,
+        msg: GossipMsg,
+        live: &BTreeMap<[u8; 32], u64>,
+        now: u64,
+    ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
+        if msg.carries_left() {
+            self.record_seen(live)?;
+        }
+        self.apply_gossip_verified(self_key, peer_key, msg, now)
     }
 
     /// Apply one incoming gossip message, automatically determining the peer's
