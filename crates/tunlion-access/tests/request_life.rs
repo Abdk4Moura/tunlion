@@ -15,7 +15,21 @@ const H: i64 = 3600;
 const D: i64 = 86400;
 
 fn req(id: &str, verb: Verb, at: i64) -> HeldRequest {
-    HeldRequest { id: id.into(), asker: "asker".into(), target: "target".into(), verb, at, until: Some(at + H) }
+    HeldRequest {
+        id: id.into(),
+        asker: "asker".into(),
+        target: "target".into(),
+        verb,
+        at,
+        until: Some(at + H),
+        note: None,
+    }
+}
+
+fn req_noted(id: &str, verb: Verb, at: i64, note: &str) -> HeldRequest {
+    let mut r = req(id, verb, at);
+    r.note = Some(note.to_string());
+    r
 }
 
 fn scope(verb: Verb, until: Option<i64>) -> Scope {
@@ -56,11 +70,12 @@ fn a_request_lives_24_hours_and_an_ask_with_a_shell_1_hour() {
     let f = req("f", Verb::Files, T);
     assert_eq!(expires_at(&f, &[f.clone()]), T + 24 * H);
     // One ask for files and a shell (two requests, one signed `at`) lives
-    // 1 hour, as the model's req_ttl says; another ask does not shorten it.
+    // 1 hour: each request carries the ask's verb set in its note.
+    let noted = req_noted("nf", Verb::Files, T, "ask:files,shell");
+    assert_eq!(expires_at(&noted, &[noted.clone()]), T + H);
+    // A sibling in the store changes nothing; the signed note is the carrier.
     let s = req("s", Verb::Shell, T);
-    assert_eq!(expires_at(&f, &[f.clone(), s]), T + H);
-    let later = req("s2", Verb::Shell, T + 5);
-    assert_eq!(expires_at(&f, &[f.clone(), later]), T + 24 * H);
+    assert_eq!(expires_at(&f, &[f.clone(), s]), T + 24 * H);
     assert_eq!(f.asked(), Some(H));
 }
 
@@ -219,26 +234,63 @@ fn expired_only_after_the_skew() {
     assert_eq!(both_orders(&r, &rs, &[a], T + 200 * D), accepted("a1", T + H));
 }
 
-/// One ask for files and a shell is two requests with one signed `at`; they
-/// share the shortest TTL (REQ-TTL) whichever arrives first, and a lone
-/// sibling is its own single-verb ask.
+/// One ask for files and a shell is two requests with one signed `at`, each
+/// carrying the ask's full verb set in its note: any single one gives the
+/// ask's 1 h TTL, whichever arrives first. A request with no valid prefix
+/// keeps its own verb's TTL (REQ-TTL).
 #[test]
-fn a_two_verb_ask_shares_one_ttl_in_either_arrival_order() {
-    let f = req("f", Verb::Files, T);
-    let s = req("s", Verb::Shell, T);
-    assert_eq!(expires_at(&f, &[f.clone()]), T + 24 * H);
-    assert_eq!(expires_at(&f, &[f.clone(), s.clone()]), T + H);
-    assert_eq!(expires_at(&f, &[s.clone(), f.clone()]), T + H);
-    assert_eq!(card_max_end(&f, &[f.clone()]), T + 24 * H + 30 * D + SKEW);
-    assert_eq!(card_max_end(&f, &[s.clone(), f.clone()]), T + H + 30 * D + SKEW);
-    // An end only a 24 h ask could sign no longer fits once the shell sibling
-    // is held.
+fn a_two_verb_ask_carries_its_ttl_in_the_note() {
+    let note = "ask:files,shell\nfor movie night";
+    let f = req_noted("f", Verb::Files, T, note);
+    let s = req_noted("s", Verb::Shell, T, note);
+    // Either one alone, or both in either order: the ask's shortest TTL.
+    for rs in [vec![f.clone()], vec![s.clone()], vec![f.clone(), s.clone()], vec![s.clone(), f.clone()]] {
+        assert_eq!(expires_at(&f, &rs), T + H);
+        assert_eq!(expires_at(&s, &rs), T + H);
+    }
+    assert_eq!(card_max_end(&f, &[f.clone()]), T + H + 30 * D + SKEW);
+    // An end only a 24 h ask could sign no longer fits.
     let end = scope(Verb::Files, Some(T + 24 * H + 30 * D));
-    assert!(scope_fits(&f, &[f.clone()], &end));
-    assert!(!scope_fits(&f, &[s.clone(), f.clone()], &end));
-    // A shell at another `at` is another ask and shortens nothing.
-    let later = req("s2", Verb::Shell, T + 1);
-    assert_eq!(expires_at(&f, &[f.clone(), later]), T + 24 * H);
+    assert!(!scope_fits(&f, &[f.clone()], &end));
+    // A note naming only its own verb is its own single-verb ask.
+    let lone = req_noted("l", Verb::Files, T, "ask:files");
+    assert_eq!(expires_at(&lone, &[lone.clone()]), T + 24 * H);
+    // No prefix, or a malformed one: the verb's own TTL.
+    for bad in [
+        "for movie night",
+        "ask:",
+        "ask:files,",
+        "ask:files,files",
+        "ask:files shell",
+        "ask:root",
+        " ask:files,shell",
+    ] {
+        let r = req_noted("b", Verb::Files, T, bad);
+        assert_eq!(expires_at(&r, &[r.clone()]), T + 24 * H, "{bad}");
+    }
+    // A prefix that does not name this request's verb is no prefix.
+    let wrong = req_noted("w", Verb::Files, T, "ask:shell");
+    assert_eq!(expires_at(&wrong, &[wrong.clone()]), T + 24 * H);
+    // The model's TTL is the shortest of the noted verbs.
+    assert_eq!(ask_ttl(&f, &[]), H);
+    assert_eq!(ask_ttl(&req_noted("x", Verb::Folders, T, "ask:folders,shell"), &[]), H);
+    assert_eq!(ask_ttl(&req_noted("y", Verb::Files, T, "ask:files,folders"), &[]), 24 * H);
+}
+
+/// The note's machine prefix splits from the person's text; a malformed
+/// prefix is no prefix, so the whole note is the person's.
+#[test]
+fn the_note_splits_into_the_ask_and_the_person_text() {
+    assert_eq!(ask_verbs(Some("ask:files,shell")), Some(vec![Verb::Files, Verb::Shell]));
+    assert_eq!(ask_verbs(Some("ask:files,shell\nfor movie night")), Some(vec![Verb::Files, Verb::Shell]));
+    assert_eq!(ask_verbs(Some("ask:folders")), Some(vec![Verb::Folders]));
+    assert_eq!(ask_verbs(None), None);
+    assert_eq!(ask_verbs(Some("")), None);
+    assert_eq!(note_text(Some("ask:files,shell\nfor movie night")), Some("for movie night".into()));
+    assert_eq!(note_text(Some("ask:files,shell")), None);
+    assert_eq!(note_text(Some("for movie night")), Some("for movie night".into()));
+    assert_eq!(note_text(Some("")), None);
+    assert_eq!(note_text(Some("ask:files,\nhi")), Some("ask:files,\nhi".into()));
 }
 
 #[test]

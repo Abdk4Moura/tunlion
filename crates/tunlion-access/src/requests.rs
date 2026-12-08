@@ -247,12 +247,18 @@ pub struct HeldRequest {
     pub target: Id,
     /// A `Request` object carries one grant verb. An ask for several verbs
     /// is one request per verb, all with the same asker, target and `at`
-    /// ([`HeldRequest::same_ask`]); they share one TTL ([`ask_ttl`]).
+    /// ([`HeldRequest::same_ask`]); each carries the ask's full verb set in
+    /// its signed note ([`ask_verbs`]), so any one of them gives the ask's
+    /// TTL ([`ask_ttl`]).
     pub verb: Verb,
     /// The `at` the asker signed: when it was made.
     pub at: Time,
     /// The asked end; `None` for an ask with no end.
     pub until: Option<Time>,
+    /// The signed note, verbatim. Its machine prefix (`ask:<verb>[,...]`, then
+    /// a newline and any human note) is the ask's verb set; without a valid
+    /// prefix the note is only the person's text ([`note_text`]).
+    pub note: Option<String>,
 }
 
 impl HeldRequest {
@@ -267,17 +273,66 @@ impl HeldRequest {
     }
 
     /// Part of the same ask: the same asker, target and signed `at` (the
-    /// requests one refusal files for several verbs).
+    /// requests one refusal files for several verbs). The ask's TTL itself
+    /// comes from each request's signed note ([`ask_ttl`]), not from grouping.
     pub fn same_ask(&self, other: &HeldRequest) -> bool {
         self.asker == other.asker && self.target == other.target && self.at == other.at
     }
 }
 
-/// The TTL of the ask `req` belongs to: the shortest [`ttl`] among the held
-/// requests of the same ask, so a files and shell ask lives 1 hour, as in
-/// the model (`req_ttl`).
-pub fn ask_ttl(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
-    requests.iter().filter(|r| r.same_ask(req)).map(|r| ttl(r.verb)).chain([ttl(req.verb)]).min().unwrap_or(TTL)
+/// The TTL of the ask `req` belongs to: the shortest [`ttl`] among the verbs
+/// its signed note names ([`ask_verbs`]), so a files and shell ask lives 1
+/// hour, as in the model (`req_ttl`). A note with no valid prefix, or one
+/// that does not name this request's own verb, gives this request's verb's
+/// TTL. One held request is enough: nothing is grouped by arrival.
+pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
+    match ask_verbs(req.note.as_deref()).filter(|verbs| verbs.contains(&req.verb)) {
+        Some(verbs) => verbs.into_iter().map(ttl).min().unwrap_or_else(|| ttl(req.verb)),
+        None => ttl(req.verb),
+    }
+}
+
+/// The machine form M3 writes at the start of a `Request` note: `ask:` and
+/// the ask's verbs, comma separated, then a newline and the person's note
+/// (`ask:files,shell\nfor movie night`). `None` when the note has no such
+/// prefix, or the prefix is malformed (empty, an unknown verb, a duplicate,
+/// an empty field, anything before `ask:`), so the request's own verb's TTL
+/// applies.
+pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
+    let rest = note?.strip_prefix("ask:")?;
+    let list = rest.split_once('\n').map_or(rest, |(list, _)| list);
+    let mut verbs: Vec<Verb> = Vec::new();
+    if list.is_empty() {
+        return None;
+    }
+    for word in list.split(',') {
+        let verb = match word {
+            "files" => Verb::Files,
+            "folders" => Verb::Folders,
+            "shell" => Verb::Shell,
+            _ => return None,
+        };
+        if verbs.contains(&verb) {
+            return None;
+        }
+        verbs.push(verb);
+    }
+    Some(verbs)
+}
+
+/// The person's part of a note: after the machine prefix and its newline, or
+/// the whole note when there is no valid prefix. `None` when the note is
+/// absent, or is only the machine prefix.
+pub fn note_text(note: Option<&str>) -> Option<String> {
+    let note = note?;
+    match ask_verbs(Some(note)) {
+        Some(_) => note
+            .split_once('\n')
+            .map(|(_, text)| text)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+        None => (!note.is_empty()).then(|| note.to_string()),
+    }
 }
 
 /// When `req` stops being answerable: its signed `at` + [`ask_ttl`]. Only

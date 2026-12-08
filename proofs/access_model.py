@@ -184,7 +184,9 @@ Invariants:
               owner picks
   REQ-END     a length ends when its own rule says: now + its hours, or local
               midnight for today
-  REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask
+  REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask;
+              an ask for several verbs carries its full verb set in each
+              request's note (`ask:<verb>[,...]`), so one request gives it
   REQ-SIGN    the one touch signs with the primary key first, then a passkey;
               a failure or a cancel drops that credential and routes again
   REQ-CARD    the signed answer is the card: its verbs within the ask and a
@@ -3141,6 +3143,9 @@ REQ_ONE_CLICK = (
 
 # A request expires 24 h after it was made, 1 h for a shell ask (CONTRACT A12,
 # design-access section 10); a request that carries a shell expires with it.
+# An ask for several verbs travels as one request per verb, each carrying the
+# full verb set in its signed note (`ask:<verb>[,...]`), so any one of them
+# gives the ask's TTL here; the model's rule is the minimum over the set.
 # The life clock visits only the first hours, so the 24 h boundary is checked
 # by the expiry rows below and the 1 h boundary by the life search as well.
 REQ_TTL_HOURS = {"shell": 1, "files": 24, "folders": 24}

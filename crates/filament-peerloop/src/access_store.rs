@@ -32,9 +32,9 @@ use secret_write::SecretFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
-    answer_from, expires_at as request_expires_at, lockdown as request_lockdown, route as request_route,
-    state as request_state, target_ui as request_target_ui, AnswerFrom, AskerKind, HeldAnswer, HeldRequest,
-    RequestState, Route, RouteQuery, Scope,
+    answer_from, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
+    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom,
+    AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
 use tunlion_access::{
     Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
@@ -1141,7 +1141,8 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                 hash: r.hash,
                 asker: r.asker,
                 target: r.target,
-                note: r.note,
+                // The card shows the person's text, not the machine prefix.
+                note: note_text(r.note.as_deref()),
                 held: r.held,
             }
         })
@@ -1241,6 +1242,7 @@ fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
                     verb: convert_verb(*verb),
                     at: clamp_time(*at),
                     until: grant.until.map(clamp_time),
+                    note: note.clone(),
                 },
             })
         })
@@ -7668,7 +7670,13 @@ mod tests {
         (ps, phrase)
     }
 
-    fn request(asker: DeviceKey, target: DeviceKey, verb: Verb, at: u64) -> Object {
+    fn request_noted(
+        asker: DeviceKey,
+        target: DeviceKey,
+        verb: Verb,
+        at: u64,
+        note: Option<&str>,
+    ) -> Object {
         Object::Request {
             grant: Grant {
                 intro: None,
@@ -7678,8 +7686,12 @@ mod tests {
                 until: Some(at + 3600),
             },
             at,
-            note: Some("one line".into()),
+            note: note.map(str::to_string),
         }
+    }
+
+    fn request(asker: DeviceKey, target: DeviceKey, verb: Verb, at: u64) -> Object {
+        request_noted(asker, target, verb, at, Some("one line"))
     }
 
     fn answer_scope(asker: DeviceKey, target: DeviceKey, verb: Verb, until: u64) -> Grant {
@@ -7977,57 +7989,60 @@ mod tests {
         assert!(primary_rows.iter().find(|r| r.hash == mine_hash).unwrap().owner_key_here);
     }
 
-    /// One ask for files and a shell is two signed requests with one `at`
-    /// (M3 files them together). They share the ask's shortest TTL whichever
-    /// arrives first, and a lone sibling is its own single-verb ask until the
-    /// other is held.
+    /// One ask for files and a shell is two signed requests with one `at`,
+    /// each carrying the ask's full verb set in its note (M3 writes it): any
+    /// single one gives the ask's 1 h TTL, whichever arrives first. A request
+    /// with no valid prefix keeps its own verb's TTL.
     #[test]
-    fn a_two_verb_ask_shares_one_ttl_whichever_arrives_first() {
-        let dir = TempDir::new("two-verb-ttl");
+    fn a_two_verb_ask_carries_its_ttl_in_the_note() {
+        let dir = TempDir::new("two-verb-note");
         let (asker_kp, asker) = gen_ed25519();
         let (_, target) = gen_ed25519();
         let (_, other) = gen_ed25519();
         let (mut ps, _phrase) = request_mesh(&dir, &[asker, target, other]);
         let at = now_utc_secs();
-        let expires = |ps: &PersistentAccessStore, h: Hash| {
+        let note = "ask:files,shell\nfor movie night";
+        let row = |ps: &PersistentAccessStore, h: Hash| {
             request_rows(ps.store(), &target, ps.local_state(), at)
                 .into_iter()
                 .find(|r| r.hash == h)
-                .unwrap()
-                .expires_at
+                .expect("a row for the request")
         };
 
-        // Files first: the lone sibling is its own 24 h ask until the shell
-        // arrives, then both share the ask's 1 h.
-        let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
-        let shell = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at));
+        // Files first: its note already gives the ask's 1 h, and the human
+        // part is what the card shows.
+        let files = sign_ed(&asker_kp, request_noted(asker, target, Verb::Files, at, Some(note)));
+        let shell = sign_ed(&asker_kp, request_noted(asker, target, Verb::Shell, at, Some(note)));
         let (files_hash, shell_hash) = (files.hash(), shell.hash());
         ps.insert_signed(&files).unwrap();
-        assert_eq!(expires(&ps, files_hash), at + 24 * 3600);
+        let files_row = row(&ps, files_hash);
+        assert_eq!(files_row.expires_at, at + 3600);
+        assert_eq!(files_row.note.as_deref(), Some("for movie night"));
         ps.insert_signed(&shell).unwrap();
-        assert_eq!(expires(&ps, files_hash), at + 3600);
-        assert_eq!(expires(&ps, shell_hash), at + 3600);
+        assert_eq!(row(&ps, files_hash).expires_at, at + 3600);
+        assert_eq!(row(&ps, shell_hash).expires_at, at + 3600);
 
-        // The other order: the shell is held first (1 h on its own), then the
-        // files arrives and groups with it.
+        // The other order: the shell is held first, and the files' note is
+        // what carries the 1 h both ways.
         let at2 = at + 100;
-        let shell2 = sign_ed(&asker_kp, request(asker, other, Verb::Shell, at2));
-        let files2 = sign_ed(&asker_kp, request(asker, other, Verb::Files, at2));
+        let shell2 = sign_ed(&asker_kp, request_noted(asker, other, Verb::Shell, at2, Some(note)));
+        let files2 = sign_ed(&asker_kp, request_noted(asker, other, Verb::Files, at2, Some(note)));
         let (shell2_hash, files2_hash) = (shell2.hash(), files2.hash());
         ps.insert_signed(&shell2).unwrap();
-        assert_eq!(expires(&ps, shell2_hash), at2 + 3600);
+        assert_eq!(row(&ps, shell2_hash).expires_at, at2 + 3600);
         ps.insert_signed(&files2).unwrap();
-        assert_eq!(expires(&ps, shell2_hash), at2 + 3600);
-        assert_eq!(expires(&ps, files2_hash), at2 + 3600);
+        assert_eq!(row(&ps, shell2_hash).expires_at, at2 + 3600);
+        assert_eq!(row(&ps, files2_hash).expires_at, at2 + 3600);
 
-        // A shell at another `at` is another ask and shortens nothing.
+        // A lone request with no prefix, or a malformed one, is its own 24 h
+        // single-verb ask.
         let at3 = at + 200;
-        let files3 = sign_ed(&asker_kp, request(asker, target, Verb::Files, at3));
-        let shell3 = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at3 + 1));
-        let files3_hash = files3.hash();
-        ps.insert_signed(&files3).unwrap();
-        ps.insert_signed(&shell3).unwrap();
-        assert_eq!(expires(&ps, files3_hash), at3 + 24 * 3600);
+        for (i, note) in ["for movie night", "ask:files,", "ask:shell"].into_iter().enumerate() {
+            let lone = sign_ed(&asker_kp, request_noted(asker, target, Verb::Files, at3 + i as u64, Some(note)));
+            let h = lone.hash();
+            ps.insert_signed(&lone).unwrap();
+            assert_eq!(row(&ps, h).expires_at, at3 + i as u64 + 24 * 3600, "{note}");
+        }
     }
 
     /// The asker's waiting line reads the row's `mine`, `expires_at` and
