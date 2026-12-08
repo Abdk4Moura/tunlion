@@ -356,7 +356,7 @@ async fn print_list() -> Result<()> {
     if let Some(reason) = filament_peerloop::l3::sockets::available() {
         ui::say(&ui::paint(
             ui::Tone::Dim,
-            &format!("  services bound to the tunlion address need expose on this system ({reason})"),
+            &format!("  services bound to this device's overlay address cannot be seen on this system; expose is the way in ({reason})"),
         ));
     }
     for b in cfg {
