@@ -2562,11 +2562,17 @@ ITEMNAME_MUTANTS = [
 # --- the history view: what counts locally ----------------------------------------------
 # Before a device shows another device's history, it verifies it locally (section 6,
 # section 13 "studio's history shows 10:02-10:20"). The held entries are walked from the
-# lowest sequence number by `prev`: a gap, a fork (two entries at one sequence number), an
-# entry that does not name its predecessor, or an entry off the walk is a rewrite. The
-# head this device held from an earlier exchange must lie on the walk, else it is a
-# rewrite (another hash at that length) or a truncation (the walk is shorter, or starts
-# above it). On any alert NO entry counts: the owner decides, nothing is shown as fact.
+# lowest sequence number by `prev`: a gap ends the walk; a fork (two entries at one
+# sequence number) or an entry that does not name its predecessor is a rewrite. The head
+# this device held from an earlier exchange must lie on the walk, else it is a rewrite
+# (another hash at that length) or a truncation (the walk is shorter, or starts above it).
+#
+# A gap ABOVE the held head is not a rewrite: a restart re-gossips a history, and a newer
+# entry can arrive before its predecessor. It is an incomplete view: nothing is judged
+# beyond the gap and the held head does not advance. A gap at or below the held
+# head, a fork, or a mismatch at the held head is still an alert. On any alert NO entry
+# counts: the owner decides, nothing is shown as fact. An alert is evidence and can
+# expire: a later view that verifies the chain over its entry withdraws it.
 #
 # Entries are (seq, prev, h); h = H([prev, content]). Ground truth: an honest chain of
 # HIST_N entries; the store holds any subset of it plus at most one forged entry.
@@ -2582,6 +2588,7 @@ def history_view(entries, held, mutant=None):
             return [], ("truncated", held[0] - 1)
         return [], None
     start = min(e[0] for e in entries)
+    k = held[0] if held else 0            # one past the held head's sequence number
     walk, prev, seq, alert = [], None, start, None
     while True:
         at = [e for e in entries if e[0] == seq]
@@ -2593,21 +2600,51 @@ def history_view(entries, held, mutant=None):
         e = sorted(at)[0]
         linked = e[1] == HIST_ZERO if seq == 0 else (prev is None or e[1] == prev)
         if not linked and mutant != "no-link":
-            alert = ("rewritten", seq)
+            # A gap: at or below the held head it is a rewrite; above it the
+            # entry may simply have arrived before its predecessor.
+            if seq < k:
+                alert = ("rewritten", seq)
             break
         walk.append(e)
         prev, seq = e[2], seq + 1
     if alert is None and mutant != "fork-first":
         off = sorted(e for e in entries if e not in walk)
-        if off:
+        dup = sorted({e[0] for e in entries if sum(1 for x in entries if x[0] == e[0]) > 1})
+        if mutant == "gap-alert" and off:
             alert = ("rewritten", off[0][0])
+        elif dup:
+            # A fork is positive evidence at any sequence number, even past a gap.
+            alert = ("rewritten", dup[0])
+        elif off and off[0][0] < k:
+            alert = ("rewritten", off[0][0])
+        # else: an entry above the held head beyond a gap: incomplete, not judged
     if alert is None and held and held[0] > 0 and mutant != "skip-held":
         idx = held[0] - 1 - start
         if idx < 0 or idx >= len(walk):
             alert = ("truncated", held[0] - 1)
-        elif walk[idx][2] != held[1]:
+        elif walk[idx][2] != held[1] and mutant != "rewrite-silent":
             alert = ("rewritten", held[0] - 1)
     return ([] if alert else walk), alert
+
+
+def history_audit(entries, held, earlier=None, mutant=None):
+    """(alert, head) after this view. A gap above the held head is Incomplete:
+    Unchanged, with no held-head advance, matching the Rust audit's Incomplete
+    rule. A view that covers every stored entry advances to its tip. An
+    `earlier` alert is withdrawn when the chain now verifies over its entry
+    under a held head (a transient gap), and kept otherwise."""
+    counted, alert = history_view(entries, held, mutant)
+    if alert:
+        return alert, held
+    head = held
+    complete = len(counted) == len(entries)
+    if (complete and mutant != "no-advance") or mutant == "gap-advance":
+        tip = counted[-1] if counted else None
+        if tip and (not held or tip[0] + 1 > held[0]):
+            head = (tip[0] + 1, tip[2])
+    if earlier and head and earlier[1] < head[0] and any(e[0] == earlier[1] for e in counted):
+        earlier = None
+    return earlier, head
 
 
 def history_cases():
@@ -2655,6 +2692,11 @@ def history_view_check(mutant=None, collect=None):
             return n, "HISTVIEW violated: an entry rewritten below the held head raised no alert"
         if alert is None and len({e[0] for e in entries}) < len(entries):
             return n, "HISTVIEW violated: two entries at one sequence number raised no alert"
+        # a gap above the held head is incomplete, not a rewrite: the chain at
+        # and below the held head is honest and fork-free, so nothing alerts
+        below = sorted(e for e in entries if e[0] < k)
+        if k and alert and below == honest[:k] and len({e[0] for e in entries}) == len(entries):
+            return n, "HISTVIEW violated: a gap above the held head was reported as a rewrite"
         if alert is None and k and not counted:
             return n, "HISTVIEW violated: a held head vanished without an alert"
         # no false alarm: an honest store holding the chain from 0 through the held head
@@ -2667,10 +2709,57 @@ def history_view_check(mutant=None, collect=None):
     return n, None
 
 
+def history_audit_check(mutant=None):
+    """Incomplete is Unchanged: a gap above the held head raises no alert and does not
+    move the held head. A view that covers every stored entry advances to its tip, and
+    an earlier alert is withdrawn exactly when the chain now verifies over its entry."""
+    n = 0
+    for _, entries, held in history_cases():
+        n += 1
+        counted, alert = history_view(entries, held, mutant)
+        got_alert, head = history_audit(entries, held, mutant=mutant)
+        if got_alert != alert:
+            return n, "HISTAUDIT violated: the audit and the view disagree on the alert"
+        if alert:
+            if head != held:
+                return n, "HISTAUDIT violated: an alert moved the held head"
+            continue
+        incomplete = len(counted) != len(entries)
+        if incomplete and head != held:
+            return n, "HISTAUDIT violated: an incomplete view advanced the held head"
+        if not incomplete and counted:
+            tip = counted[-1]
+            want = (tip[0] + 1, tip[2])
+            if (not held or want[0] > held[0]) and head != want:
+                return n, "HISTAUDIT violated: a complete verified view did not advance the held head"
+        if head != held:
+            if not counted:
+                return n, "HISTAUDIT violated: an empty verified prefix advanced the head"
+            tip = counted[-1]
+            if head != (tip[0] + 1, tip[2]):
+                return n, "HISTAUDIT violated: the head is not the tip of the verified prefix"
+        for s in range(HIST_N + 1):
+            kept, head = history_audit(entries, held, earlier=("rewritten", s), mutant=mutant)
+            verified = bool(head) and s < head[0] and any(e[0] == s for e in counted)
+            if verified and kept is not None:
+                return n, "HISTAUDIT violated: an alert the held head verifies was kept"
+            if not verified and kept is None:
+                return n, "HISTAUDIT violated: an alert was withdrawn without a held head verifying it"
+    return n, None
+
+
+HISTAUDIT_MUTANTS = [
+    ("gap-advance", "an incomplete view advances the held head to the prefix tip"),
+    ("no-advance", "a complete view does not advance the held head to the verified tip"),
+]
+
+
 HISTVIEW_MUTANTS = [
     ("no-link", "an entry counts by its sequence number without naming its predecessor"),
     ("fork-first", "of two entries at one sequence number the first counts, and entries off the walk are ignored"),
     ("skip-held", "the held head is not checked against the walk"),
+    ("gap-alert", "an entry beyond a gap is a rewrite even when the gap is above the held head"),
+    ("rewrite-silent", "the held head's hash is not checked, so a rewrite below it raises no alert"),
 ]
 
 HISTORY_VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "history_vectors.json")
@@ -3359,7 +3448,8 @@ def main(argv):
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
-              ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check)]
+              ("itemname", item_names_check), ("histview", history_view_check),
+              ("histaudit", history_audit_check), ("filter", filter_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -3435,6 +3525,8 @@ def main(argv):
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])
         for m, what in HISTVIEW_MUTANTS:
             ok &= report(m, "HISTVIEW", what, history_view_check(m)[1])
+        for m, what in HISTAUDIT_MUTANTS:
+            ok &= report(m, "HISTAUDIT", what, history_audit_check(m)[1])
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
