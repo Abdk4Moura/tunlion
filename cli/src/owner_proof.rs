@@ -404,13 +404,13 @@ fn describe_object_raw(obj: &Object) -> String {
             format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
         }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
-            "create auth key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
+            "create join key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
             hex::encode(key_id),
             groups.join(","),
             uses
         ),
         Object::KeyRevoke { key_id, at } => {
-            format!("revoke auth key {} at {at}", hex::encode(key_id))
+            format!("revoke join key {} at {at}", hex::encode(key_id))
         }
         Object::Answer { request, scope } => match scope {
             Some(g) => format!("approve request {} ({})", short_hash(request), fmt_verb(&g.verb)),

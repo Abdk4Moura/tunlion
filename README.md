@@ -96,7 +96,7 @@ Every command that matters to a script supports `--json` and documented exit cod
 
 **Coming (in progress):**
 - **Two-layer access with passkey owner proof:** keep device-layer access frictionless while requiring passkeys or security keys for fleet-wide owner actions such as freezing a lost device.
-- **Mesh-backed auth keys:** short (~35 character) enrollment keys with no central server.
+- **Mesh-backed join keys:** short (~35 character) enrollment keys with no central server.
 - **Groups, fleet posture, and access requests:** per-group rules, a stateful inbound network filter, and one-tap temporary access requests.
 - **Native desktop window:** unified desktop UI for devices, rules, and requests.
 

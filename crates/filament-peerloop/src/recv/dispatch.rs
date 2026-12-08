@@ -690,7 +690,7 @@ async fn recv_run(
             if ports.identity.is_armed() {
                 log.debug("enrollment armed: ephemeral devices may enroll");
             } else {
-                log.debug("enrollment closed (no armed keys: mint or arm an auth-key to open)");
+                log.debug("enrollment closed (no armed keys: mint or arm a join-key to open)");
             }
             let enroll = if ports.identity.is_armed() {
                 host.user_key()

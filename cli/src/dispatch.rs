@@ -1053,7 +1053,7 @@ pub(crate) async fn async_main() -> Result<()> {
                                 &crate::display_name(),
                                 ui_caps.json,
                             ) {
-                                // Joined with an auth key: a mesh member with no
+                                // Joined with a join key: a mesh member with no
                                 // owner key and no certificate. Say what it is.
                                 crate::outln!("{view}");
                             } else {
@@ -1547,7 +1547,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // ONE VERB FOR THE PERSON HOLDING THE THING. They were handed a code
             // or a file; making them know WHICH, and then pick between `join
             // <code>`, `join --invite-file` and `ephemeral enroll
-            // --auth-key-file`, puts the most spellings in front of the person
+            // --join-key-file`, puts the most spellings in front of the person
             // with the least information.
             //
             // A PATH is safe as a positional; the invitation MATERIAL is not,
@@ -1601,7 +1601,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 crate::identity_flow::join_guided(&ui_caps, &server, relay, name, to).await
             } else {
                 // No code, no file, nothing to prompt at: the key may be in the
-                // environment. `TUNLION_AUTH_KEY=... tunlion join` is the
+                // environment. `TUNLION_JOIN_KEY=... tunlion join` is the
                 // scripted spelling, and it keeps the material out of argv.
                 let material = if invite_file.is_none() && invite_fd.is_none() {
                     crate::authkey::from_env_or_file(None)?

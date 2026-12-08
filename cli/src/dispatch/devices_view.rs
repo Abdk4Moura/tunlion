@@ -176,7 +176,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
     arr
 }
 
-/// The rows for devices that are members of this mesh through an auth key and
+/// The rows for devices that are members of this mesh through a join key and
 /// have no record here (a record's row already lists its device). Named by
 /// key name, never by a name the device chose.
 fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
@@ -196,7 +196,7 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
         .collect()
 }
 
-/// The `--json` rows for members through an auth key that have no record
+/// The `--json` rows for members through a join key that have no record
 /// here, for the human `devices` block. Temporary ones are counted there,
 /// not listed; `devices --json` lists each one.
 pub(crate) fn key_member_rows_here(warm: Option<&Value>) -> Vec<Value> {
@@ -220,7 +220,7 @@ pub(crate) fn key_members_text(rows: &[Value], w: usize) -> String {
     let mut out = vec![format!(
         "  {}  {}",
         ui::paint(ui::Tone::Bold, "KEY-JOINED"),
-        ui::paint(ui::Tone::Dim, "members through an auth key")
+        ui::paint(ui::Tone::Dim, "members through a join key")
     )];
     let mut temporary: std::collections::BTreeMap<String, (usize, usize)> = std::collections::BTreeMap::new();
     for r in rows {
@@ -277,7 +277,7 @@ pub(crate) fn key_member_online(
     }
 }
 
-/// One `devices --json` row for a member through an auth key. What it may do
+/// One `devices --json` row for a member through a join key. What it may do
 /// is the engine's call per request, so no caps are claimed here. Pure.
 pub(crate) fn key_member_row(
     m: &filament_peerloop::authkey_access::KeyMember,

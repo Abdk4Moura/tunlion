@@ -118,7 +118,7 @@ Shrinking mount to read-only does **not** fix this; only scoping does.
 
 - **Deny-by-default**, per-capability, **directional** ("they send to me" ≠ "I send to
   them" ≠ "they shell in" — each a separate deliberate choice), **time-boxed by
-  default** (reuses the ephemeral-auth-key TTL machinery).
+  default** (reuses the ephemeral-join-key TTL machinery).
 - **The PAKE spoken-words ceremony is the trust flow.** Fingerprint display is
   *informational only* — real-world fingerprint-comparison compliance is ~zero and the
   design must not depend on a verification nobody performs. The spoken-word PAKE's
@@ -223,10 +223,10 @@ So the rule: **approvals are pull-safe now, push-better later.**
 - **The tray/applet is a delivery upgrade, not a prerequisite.** No flow may work
   *only* with push; everything routes through the queue first, push is enhancement.
 
-## Worked example: headless cloud fleet via an auth-key
+## Worked example: headless cloud fleet via a join-key
 
 Scenario: a user wants all his devices in one mesh, everything reachable, and shell into
-every cloud box. You can't interactively pair 30 VMs — the auth-key (pre-auth
+every cloud box. You can't interactively pair 30 VMs — the join-key (pre-auth
 self-enrollment) is the primitive. Same shape as `tailscale up --authkey`.
 
 ```
@@ -246,7 +246,7 @@ tier, so **minting the key is the single deliberate decision** (interactive conf
 the primary), not one per box; `mint --fleet` *without* those flags gives the scoped
 defaults. Short TTL for the provisioning burst + short auto-renewed enrolled certs mean
 a leaked key or a decommissioned box **ages out** — no chasing 30 machines to revoke.
-Interactive primary-approval is for phones/laptops; the auth-key is for headless/scripted
+Interactive primary-approval is for phones/laptops; the join-key is for headless/scripted
 fleets; the two paths coexist.
 
 ## Recovery: loss vs theft (state this plainly)

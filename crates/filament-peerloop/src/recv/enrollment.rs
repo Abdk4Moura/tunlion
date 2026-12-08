@@ -127,12 +127,12 @@ impl EnrollmentService {
             EnrollmentPrincipal::Compact(inv) => {
                 if !inv.verify_against_owner(&owner_pub) {
                     self.log
-                        .debug("enroll request auth-key rejected (fingerprint or signature)");
+                        .debug("enroll request join-key rejected (fingerprint or signature)");
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }
                 if now_secs() >= inv.expires {
-                    self.log.debug("enroll request auth-key expired");
+                    self.log.debug("enroll request join-key expired");
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }
@@ -153,7 +153,7 @@ impl EnrollmentService {
             }
             EnrollmentPrincipal::Legacy(ak) => {
                 if ak.verify_against_owner(&owner_pub, &verifier_pub).is_err() {
-                    self.log.debug("enroll request legacy auth-key rejected");
+                    self.log.debug("enroll request legacy join-key rejected");
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }

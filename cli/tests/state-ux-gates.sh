@@ -110,7 +110,7 @@ else bad "R2 receive --remember without a code (rc=$R2)"; tail -n 5 "$WORK/r2.lo
 
 # ---------------------------------------------------------------------- K --
 say "K: runner keys have one claim verb"
-"$BIN" ephemeral enroll --auth-key-file "$WORK/none" >"$WORK/k1.log" 2>&1; K1=$?
+"$BIN" ephemeral enroll --join-key-file "$WORK/none" >"$WORK/k1.log" 2>&1; K1=$?
 "$BIN" --help >"$WORK/k2.log" 2>&1
 if [ $K1 -eq 2 ] && grep -q "add --for runner.*tunlion join <file>" "$WORK/k2.log" \
    && ! grep -q "ephemeral enroll" "$WORK/k2.log"; then

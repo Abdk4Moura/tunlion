@@ -3,7 +3,7 @@
 //!
 //! A remote command should feel like the user opening a terminal on that
 //! machine. The daemon was started once, possibly long ago and possibly with
-//! variables only it should have (`TUNLION_AUTH_KEY`, a proxy or token it was
+//! variables only it should have (`TUNLION_JOIN_KEY`, a proxy or token it was
 //! launched with), so its own environment is the wrong base: it went stale
 //! (a PATH edit or a tool installed since was invisible until a restart) and
 //! anything copied from it could leak. Instead the child inherits the
@@ -527,7 +527,7 @@ mod tests {
         kv(&[
             ("PATH", "/stale/daemon/path"),
             ("HOME", "/daemon/home"),
-            ("TUNLION_AUTH_KEY", "filament-invite:secret"),
+            ("TUNLION_JOIN_KEY", "filament-invite:secret"),
             ("HTTPS_PROXY", "http://token@proxy"),
             ("SSH_AUTH_SOCK", "/tmp/agent"),
             ("TUNLION_CONFIG_DIR", "/srv/cfg"),
@@ -569,7 +569,7 @@ mod tests {
     }
 
     fn assert_nothing_else_of_the_daemon(env: &[(String, String)]) {
-        for k in ["TUNLION_AUTH_KEY", "HTTPS_PROXY", "SSH_AUTH_SOCK"] {
+        for k in ["TUNLION_JOIN_KEY", "HTTPS_PROXY", "SSH_AUTH_SOCK"] {
             assert_eq!(get(env, k), None, "{k} exists only in the daemon process");
         }
         assert_ne!(get(env, "PATH"), Some("/stale/daemon/path"));
@@ -614,7 +614,7 @@ mod tests {
         // ...the session facts, and nothing that could carry a secret.
         assert_eq!(get(&env, "TERM"), Some("xterm-256color"));
         assert_eq!(get(&env, "TUNLION_CONFIG_DIR"), Some("/srv/cfg"));
-        for k in ["TUNLION_AUTH_KEY", "HTTPS_PROXY", "SSH_AUTH_SOCK"] {
+        for k in ["TUNLION_JOIN_KEY", "HTTPS_PROXY", "SSH_AUTH_SOCK"] {
             assert_eq!(get(&env, k), None, "{k} exists only in the daemon process");
         }
 

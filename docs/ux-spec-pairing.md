@@ -1,4 +1,4 @@
-# tunlion — pairing / auth-key / fleet-trust UX spec
+# tunlion — pairing / join-key / fleet-trust UX spec
 
 Status: design (UX pass). Companion to `design-pairing-ux.md` (the model) and
 `design-command-surface.md` (the verbs). Built on the real `ui.rs` tokens so these
@@ -25,7 +25,7 @@ Four primitives reused everywhere; a fifth is a smell.
 | Fleet (same user) | `●` | Brand | `[fleet]` | your device, permissive within scope |
 | External (inter-user) | `○` | Dim | `[extern]` | someone else, deny-by-default, time-boxed |
 | Needs-review (legacy) | `◐` | Warn | `[review]` | predates tiers, one-command promote |
-| Delegated (auth-key) | `▷` | Dim | `[key]` | enrolled via a key, capped ceiling, ephemeral |
+| Delegated (join-key) | `▷` | Dim | `[key]` | enrolled via a key, capped ceiling, ephemeral |
 
 2. **The clock** — trust is always time-bounded, and its *shape* tells you the tier:
    fleet → a calm renewal countdown (`renews in 9m`); external → an expiry deadline

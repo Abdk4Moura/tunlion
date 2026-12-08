@@ -1,4 +1,4 @@
-//! Reading an auth key without putting it in argv.
+//! Reading a join key without putting it in argv.
 //!
 //! `tunlion add --for runner --out key` still works, and a file on disk is the
 //! right answer when a secret manager mounts one. The friction is that a CI box
@@ -8,8 +8,8 @@
 //! command without making the key an argument: argv lands in `ps` output and in
 //! shell history, and env vars do not.
 //!
-//! Precedence: an explicit `--auth-key-file` (or `-` for stdin) wins, then
-//! `TUNLION_AUTH_KEY`. The value is trimmed and held in `Zeroizing` so it does
+//! Precedence: an explicit `--join-key-file` (or `-` for stdin) wins, then
+//! `TUNLION_JOIN_KEY`. The value is trimmed and held in `Zeroizing` so it does
 //! not linger in a freed buffer.
 
 use anyhow::{bail, Context, Result};
@@ -17,9 +17,9 @@ use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-/// The one environment variable a key (an auth key or an invitation) is read
+/// The one environment variable a key (a join key or an invitation) is read
 /// from when no file is named.
-pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
+pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_JOIN_KEY";
 
 /// The material, if any, from the explicit path (or stdin for `-`), else from
 /// the environment. `Ok(None)` means "no key was offered", not an error.
@@ -29,11 +29,11 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
             let mut s = String::new();
             std::io::stdin()
                 .read_to_string(&mut s)
-                .context("read the auth key from stdin")?;
+                .context("read the join key from stdin")?;
             s
         } else {
             std::fs::read_to_string(path)
-                .with_context(|| format!("read the auth key from {}", path.display()))?
+                .with_context(|| format!("read the join key from {}", path.display()))?
         };
         return Ok(Some(clean(raw)?));
     }
@@ -44,7 +44,7 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
 /// The key `main` took out of the environment, if any.
 static TAKEN_FROM_ENV: std::sync::OnceLock<Option<Zeroizing<String>>> = std::sync::OnceLock::new();
 
-/// Read `TUNLION_AUTH_KEY` once and remove it from this process's
+/// Read `TUNLION_JOIN_KEY` once and remove it from this process's
 /// environment, so no daemon or child started from here inherits it
 /// (`/proc/<pid>/environ` of a detached daemon would hold it for its life).
 /// Called first thing in `main_inner`, before any runtime or other thread
@@ -73,7 +73,7 @@ pub(crate) fn from_env_value(raw: Option<String>) -> Result<Option<Zeroizing<Str
 pub(crate) fn clean(raw: String) -> Result<Zeroizing<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("the auth key is empty");
+        bail!("the join key is empty");
     }
     Ok(Zeroizing::new(trimmed.to_string()))
 }
@@ -89,14 +89,14 @@ mod tests {
     }
 
     #[test]
-    fn only_tunlion_auth_key_is_read_from_the_environment() {
-        assert_eq!(super::AUTH_KEY_ENV, "TUNLION_AUTH_KEY");
+    fn only_tunlion_join_key_is_read_from_the_environment() {
+        assert_eq!(super::AUTH_KEY_ENV, "TUNLION_JOIN_KEY");
         assert!(super::from_env_value(None).unwrap().is_none());
         assert!(super::from_env_value(Some("  ".into())).unwrap().is_none());
         // No source file in the CLI or the peer loop names an older spelling
         // outside its test module. The needles are built so this file does
         // not match itself.
-        let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE")];
+        let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE"), concat!("TUNLION_", "AUTH_KEY")];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut scanned = 0usize;
         let mut hits = Vec::new();

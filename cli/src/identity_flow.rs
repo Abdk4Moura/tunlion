@@ -173,7 +173,7 @@ pub(crate) fn has_identity() -> bool {
 }
 
 /// An identity, or a current membership in an access mesh (a device that
-/// joined with an auth key has neither an owner key nor a certificate, and is
+/// joined with a join key has neither an owner key nor a certificate, and is
 /// a member all the same). What the read-only verbs (`status`, `devices`) ask
 /// before answering "no identity". Reads only.
 pub(crate) fn has_identity_or_membership() -> bool {

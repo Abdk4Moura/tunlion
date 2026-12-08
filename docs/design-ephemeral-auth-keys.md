@@ -1,4 +1,4 @@
-# Ephemeral devices and auth keys
+# Ephemeral devices and join keys
 
 Status: designed + adversarially reviewed (claude-advisor), pending implementation.
 Sits after the capability layer, before the compute product. This is the
@@ -17,12 +17,12 @@ authenticate repeatedly, self-register, and be forgotten when they vanish.
 
 - **Interactive pairing** (spoken code / PAKE): people and persistent devices,
   live human authorization.
-- **Auth key**: programmatic and ephemeral, pre-authorized delegation.
+- **Join key**: programmatic and ephemeral, pre-authorized delegation.
 
-Both root in the same user key. The auth key is the user key pre-authorizing the
+Both root in the same user key. The join key is the user key pre-authorizing the
 second door with a scope and a clock on it.
 
-## The auth key (owner-signed)
+## The join key (owner-signed)
 
 ```
 AuthKey {
@@ -45,7 +45,7 @@ No bearer secret is ever transmitted.
 The machine generates its own device keypair and presents
 `{auth_key, device_pub, possession_sig}`, where `possession_sig` is over the
 session-bound possession message (the same confirmation-transcript binding the
-identity layer uses) signed by **enroll_priv** (proving it holds the auth key's
+identity layer uses) signed by **enroll_priv** (proving it holds the join key's
 private half) and by **device_priv** (proving it holds the device it claims).
 
 The verifying peer, in order:
@@ -57,9 +57,9 @@ The verifying peer, in order:
 3. Reject if `caps` contains `mesh`, structurally, regardless of a valid owner
    signature (see Mesh below). Enforced at the verifier, never only at issuance.
 4. Reject if `audience` names peers and this peer is not among them.
-5. Verify `possession_sig` under `enroll_pub` (holder possesses the auth key) and
+5. Verify `possession_sig` under `enroll_pub` (holder possesses the join key) and
    the device possession under `device_pub`.
-6. Burn / rate-limit checks keyed by `enroll_pub` (the auth-key identity), NEVER
+6. Burn / rate-limit checks keyed by `enroll_pub` (the join-key identity), NEVER
    by `device_pub` (attacker-chosen, and new on every ephemeral life).
 7. Admit as a DELEGATED principal with a ceiling of `auth_key.caps`.
 
@@ -69,14 +69,14 @@ A bearer `secret` cannot be validated without being disclosed. Coordinator-free,
 the verifier is any peer, and peers are not equally trusted, so every peer the
 machine enrolls at would learn the secret and could re-enroll itself as the
 owner's device at any other peer. Tailscale avoids this only because the secret
-goes to a single trusted coordinator. We have none. So the auth key carries an
+goes to a single trusted coordinator. We have none. So the join key carries an
 enroll PUBLIC key and the holder proves possession of `enroll_priv`; the verifier
 learns only a public key, nothing replayable. A leak (for example a forked-PR CI
 log) is then confined to whoever reads it, not extended to every peer contacted.
 
 ## Block 2: caps are a ceiling, via a delegated principal class
 
-An auth-key-enrolled machine is `principal_kind = Delegated`, NOT a device of the
+A join-key-enrolled machine is `principal_kind = Delegated`, NOT a device of the
 owner. Without a distinct class two mechanisms would make `auth_key.caps`
 decorative: the same-user full-trust default (an owner device inherits
 everything), and `user_pub`-targeted grants (which apply to any device of that
@@ -96,12 +96,12 @@ Two invariants to write next to the formula, each checkable:
 
 - **A delegated principal never exceeds `auth_key.caps`** (the ceiling).
 - **A delegated principal never exceeds what the OWNER holds at that peer.** You
-  cannot delegate access you do not have; without this, a narrow-looking auth key
+  cannot delegate access you do not have; without this, a narrow-looking join key
   becomes an escalation primitive the moment `caps` names something the owner was
   never granted.
 
 Property test (catches both failure directions): for random stores, owners, and
-auth keys, assert `effective(delegated)` is a subset of `caps` AND a subset of
+join keys, assert `effective(delegated)` is a subset of `caps` AND a subset of
 `effective(owner)`. Dropping the intersection fails the first; excluding
 user-targeted grants from the base empties the result and defeats the feature.
 
@@ -170,7 +170,7 @@ is the real control. Best-effort gossip narrows the window.
   user-key-in-browser problem: the browser holds `enroll_priv` plus a
   non-extractable device key, and never the user key.
 
-## Mesh in auth keys
+## Mesh in join keys
 
 Disallowed. A mesh cap hands a runner or borrower L3 reach that subsumes the
 gates (the accepted WG limit), the largest possible grant on the least

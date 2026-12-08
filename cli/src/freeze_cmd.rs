@@ -2,7 +2,7 @@
 //! (docs/design-access.md sections 4, 5 and 13). All three need owner proof.
 //!
 //! - **Freeze** is instant: the frozen device's sessions close everywhere and
-//!   nothing its keys sign counts. The screen offers to revoke the auth keys
+//!   nothing its keys sign counts. The screen offers to revoke the join keys
 //!   created on it, in the same confirmation.
 //! - **Unfreeze** names the freeze; it exists to undo a thief's spite freeze.
 //!   A freeze signed with a passkey or the phrase is final.
@@ -39,7 +39,7 @@ fn cut_state(ps: &PersistentAccessStore, me: &DeviceKey, dev: &DeviceKey) -> (bo
     (e.is_frozen(&id), e.is_cut_final(&id), !e.device_ok(&id))
 }
 
-/// The open auth keys whose record a credential held on `dev` signed. Pure.
+/// The open join keys whose record a credential held on `dev` signed. Pure.
 pub(crate) fn keys_created_on<'a>(keys: &'a [AuthKeySummary], dev: &DeviceKey) -> Vec<&'a AuthKeySummary> {
     let id = device_id(dev);
     keys.iter().filter(|k| k.created_on.as_deref() == Some(id.as_str()) && !k.revoked && !k.expired).collect()
@@ -64,7 +64,7 @@ fn key_text(k: &AuthKeySummary) -> String {
     ))
 }
 
-/// `tunlion freeze <device>`. The auth keys created on it are revoked with
+/// `tunlion freeze <device>`. The join keys created on it are revoked with
 /// the freeze unless a person at the prompt keeps them (design section 5).
 pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bool, yes: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
@@ -85,7 +85,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
         ui::say("  This is final: to use this device again later, you add it back as a new device.");
         if !keys.is_empty() {
             ui::say(&format!(
-                "  It created {} auth key{}: {}",
+                "  It created {} join key{}: {}",
                 keys.len(),
                 if keys.len() == 1 { "" } else { "s" },
                 keys.iter().map(|k| key_text(k)).collect::<Vec<_>>().join("; ")
@@ -147,7 +147,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
 }
 
 fn revoke_note(keys: &[String]) -> String {
-    if keys.is_empty() { String::new() } else { format!(", auth keys revoked: {}", keys.join(", ")) }
+    if keys.is_empty() { String::new() } else { format!(", join keys revoked: {}", keys.join(", ")) }
 }
 
 /// `tunlion enrol <device> [--until <when>]`: enrol a device into the mesh
@@ -275,7 +275,7 @@ pub(crate) fn default_keep(o: &Object, protected: &BTreeSet<DeviceKey>) -> bool 
 }
 
 /// Whether an item can be re-signed on the removal screen. Credentials are
-/// never batched (added again on their own), and an auth key's secret was on
+/// never batched (added again on their own), and a join key's secret was on
 /// the removed device, so it is made again rather than kept. Pure.
 pub(crate) fn keepable(o: &Object) -> bool {
     tunlion_owner_proof::batch::batchable(o.kind()).is_ok() && !matches!(o.kind(), Kind::Batch | Kind::AuthKey)
@@ -392,7 +392,7 @@ pub(crate) async fn remove_cmd(
                         let resting = ps.store().iter().filter(|(_, x)| x.signer == cred.key).count();
                         format!("a credential, added again on its own; {resting} object(s) signed with it stop counting")
                     }
-                    Object::AuthKey { .. } => "an auth key, made again rather than kept".to_string(),
+                    Object::AuthKey { .. } => "a join key, made again rather than kept".to_string(),
                     _ => "cannot be re-signed here".to_string(),
                 };
                 ui::say(&format!("    {}  {what}  (remove: {why})", owner_sign::short(&it.name)));
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(plan_keep(&items, &[], &protected, true), vec![false, true, false, false, false, false, false]);
         // no person: nothing is kept unless named
         assert_eq!(plan_keep(&items, &[], &protected, false), vec![false; 7]);
-        // named: the rule is kept; a credential or an auth key never
+        // named: the rule is kept; a credential or a join key never
         let keep = vec![hex::encode([3u8; 4]), hex::encode([4u8; 4]), hex::encode([8u8; 4])];
         assert_eq!(plan_keep(&items, &keep, &protected, false), vec![false, false, true, false, false, false, false]);
     }

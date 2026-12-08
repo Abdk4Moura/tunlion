@@ -13,6 +13,14 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- The join key (was `auth key`) is one concept for any device that joins
+  your mesh with a key, your own laptop as much as a server or a CI runner.
+  The verbs are `tunlion join-key create`, `tunlion join-key revoke` and
+  `tunlion join-keys` (were `tunlion key create`, `tunlion key revoke`, `tunlion keys`).
+  `up` takes `--join-key` and `--join-key-file` (were `--auth-key`, `--auth-key-file`),
+  and the environment variable is `TUNLION_JOIN_KEY` (was `TUNLION_AUTH_KEY`).
+  The `--json` actions are `join-key-create` and `join-key-revoke`. The old
+  spellings are gone, with no aliases.
 - `tunlion dashboard` is gone. The desktop app's native window is this
   device's control panel, tunlion.autumated.com is the browser client, and a
   headless machine is managed from the owner's window or the CLI.

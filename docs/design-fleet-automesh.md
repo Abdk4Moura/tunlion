@@ -772,7 +772,7 @@ simply could never be reached.
 
 `PrincipalKind::FleetDevice` carries no ceiling and is neither `Delegated` nor
 `OwnerDevice`:
-  - not `Delegated`, whose auth-key ceiling is unconditional and purely
+  - not `Delegated`, whose join-key ceiling is unconditional and purely
     restrictive, so the empty ceiling a sibling starts with denied everything
     before the fleet policy ran. `Delegated` ALSO means "ephemeral, drop on
     disconnect", which a persistent sibling is not, so it was wrong twice.

@@ -924,7 +924,7 @@ stream kinds are refused, never misinterpreted.
   from the password database. On Windows, `--shell-user` is refused because
   deriving another account's environment requires its token. Names are
   case-insensitive and de-duplicated on Windows.
-  Secrets the daemon was started with (`TUNLION_AUTH_KEY`, proxy credentials,
+  Secrets the daemon was started with (`TUNLION_JOIN_KEY`, proxy credentials,
   `SSH_AUTH_SOCK`, tokens) cannot reach the child by construction: it reaches
   the child only if the account's own default environment defines it.
   `--env` is the explicit opt-in. Nothing from either side's environment
@@ -1051,7 +1051,7 @@ resolved again.
 
 A bootstrap card is a short self-describing string that says "this key,
 reachable maybe at these addresses, until this instant", signed by the
-key it names. It is what `tunlion addr --card` prints, what an auth key
+key it names. It is what `tunlion addr --card` prints, what a join key
 or code exchange carries, what a pair QR encodes, and what a DNS TXT record
 publishes. It exists so a peer can be reached when the signaling server
 is unreachable, untrusted, or unwanted. It is also the ONLY artifact in
@@ -1344,7 +1344,7 @@ device's local settings or switches.
 
 - A1 **Two layers.** A device grants access to itself from itself (device
   layer), including pairing people by a short or long code.
-  Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
+  Fleet-wide actions (enrol, join keys, remove, freeze, groups, fleet rules,
   links, owner keys, remote nevers) need owner proof.
 - A2 **Credentials by rank.** A credential's rank is its kind's, never what an
   object states and never where the key is held: the recovery phrase is rank 3,
@@ -1451,7 +1451,7 @@ device's local settings or switches.
   window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
   exempt. A device without a real-time clock uses the latest signed time it
   holds as a floor.
-- A10 **Auth keys** enrol a presenting device into the key's groups only (not
+- A10 **Join keys** enrol a presenting device into the key's groups only (not
   Everyone), within uses and expiry. The token is `tlk_` + key ID + secret; the
   signed record lives in the mesh. A redemption is the joiner's signature, with
   the key derived from the secret, over (key ID, its device key, the admitting
