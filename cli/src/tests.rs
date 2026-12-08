@@ -1259,7 +1259,7 @@ fn route_address_classification() {
     }
     for a in [
         "1.2.3.4",
-        "165.22.207.231",
+        "203.0.113.10",
         "2606:4700::1",
         "8.8.8.8",
         "not-an-ip",
@@ -5505,6 +5505,35 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
             "no More entry ({owner}, {joined}, {count})"
         );
     }
+}
+
+/// `devices --json` names the held link's route as lan, direct or relay, from
+/// the daemon's own link list; the human row still calls out only lan.
+#[test]
+fn devices_json_route_names_lan_direct_and_relay() {
+    let links = json!({"links": [
+        {"name": "nas", "warm": true, "direct": true, "route": "lan"},
+        {"name": "Studio", "warm": true, "direct": true, "route": "direct-quic"},
+        {"name": "far", "warm": true, "direct": true, "route": "holepunched"},
+        {"name": "phone", "warm": true, "direct": false, "route": "relay"},
+        {"name": "cold", "warm": false, "direct": true, "route": "direct-quic"},
+        {"name": "webrtc", "warm": true, "direct": false, "route": "direct over eth0"},
+        {"name": "odd", "warm": true, "direct": false, "route": "something-new"},
+        {"name": "unlabelled", "warm": true, "direct": false},
+    ]});
+    let v = Some(&links);
+    assert_eq!(warm_route_kind(v, "nas"), Some("lan"));
+    assert_eq!(warm_route_kind(v, "studio"), Some("direct"));
+    assert_eq!(warm_route_kind(v, "far"), Some("direct"));
+    assert_eq!(warm_route_kind(v, "phone"), Some("relay"));
+    assert_eq!(warm_route_kind(v, "webrtc"), Some("direct"), "a direct ICE pair is direct, whatever `direct` says");
+    assert_eq!(warm_route_kind(v, "odd"), None, "an unknown label says nothing");
+    assert_eq!(warm_route_kind(v, "unlabelled"), None, "no label is not relay");
+    assert_eq!(warm_route_kind(v, "cold"), None, "not held");
+    assert_eq!(warm_route_kind(v, "absent"), None);
+    assert_eq!(warm_route_kind(None, "nas"), None);
+    assert_eq!(warm_device_route(v, "nas").as_deref(), Some("lan"));
+    assert_eq!(warm_device_route(v, "studio"), None, "the human row is unchanged");
 }
 
 /// quinn-proto's `__rustls-post-quantum-test` feature (enabled for

@@ -7,7 +7,7 @@ use webrtc::util::Conn;
 
 const LIVE_URLS: &[&str] = &[
     "stun:stun.l.google.com:19302",
-    "turn:162.35.114.254:3478",
+    "turn:198.51.100.20:3478",
     "turns:turn.tunlion.autumated.com:443?transport=tcp",
     "turns:turn.tunlion.autumated.com:443",
     "turn:turn.cloudflare.com:3478?transport=udp",
@@ -166,7 +166,7 @@ async fn install_rewrites_only_stream_urls_and_dedupes() {
     let urls = &out[0].urls;
     for keep in [
         "stun:stun.l.google.com:19302",
-        "turn:162.35.114.254:3478",
+        "turn:198.51.100.20:3478",
         "turn:turn.cloudflare.com:3478?transport=udp",
         "turn:turn.cloudflare.com:443?transport=udp",
     ] {

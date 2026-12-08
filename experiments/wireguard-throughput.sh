@@ -17,7 +17,7 @@ set -uo pipefail
 # number after it a measurement of something else.
 BIN=${TUNLION_BIN:-/tmp/sr-bin/tunlion}
 WANT_SHA=${WANT_SHA:-}
-PEER=${PEER:-interserver-0x0}
+PEER=${PEER:?set PEER to the remote device name}
 LOCAL_BIN=${LOCAL_BIN:-$HOME/.local/bin/tunlion}   # drives the remote PTY
 W=/tmp/wgperf; MYNAME=wgperf-owner
 RBIN=/tmp/sr-peer-bin/tunlion; RDIR=/tmp/wgperf-peer

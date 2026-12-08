@@ -50,6 +50,117 @@ UNITS=(filament-monitor.service filament-monitor.timer
 SERVICES=(filament-monitor.service filament-oom-shield.service filament-memory-pressure.service)
 TIMERS=(filament-monitor.timer filament-oom-shield.timer filament-memory-pressure.timer)
 DEST=/etc/systemd/system
+# The monitors' deployment environment. MONITOR_ALERT_TO (the alert recipient)
+# is required and has no default in code, so it lives here, on the host only.
+ENV_FILE=/etc/filament-monitor.env
+
+# Print the effective MONITOR_ALERT_TO from ENV_FILE as systemd will hand it to
+# the units: last assignment wins, single and double quotes are removed, and
+# backslash escapes and line continuations are honoured. A whitespace-only
+# result is empty (the monitors strip before use). Exits non-zero with a reason
+# when the file cannot be read, an assignment is malformed, or no effective
+# non-empty value remains.
+effective_alert_to() {
+  python3 - "$ENV_FILE" <<'PY'
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        text = f.read()
+except (OSError, UnicodeError) as e:
+    print(f"install-timers: cannot read {path}: {e}", file=sys.stderr)
+    sys.exit(1)
+
+# Join backslash continuations before parsing, as systemd does.
+lines, buf = [], None
+for line in text.splitlines():
+    if buf is not None:
+        line = buf + line
+        buf = None
+    if line.endswith("\\"):
+        buf = line[:-1]
+        continue
+    lines.append(line)
+if buf is not None:
+    lines.append(buf)
+
+def value_of(raw, where):
+    s = raw.lstrip(" \t")
+    if not s:
+        return ""
+    # systemd only treats a quote as quoting when it is the value's first
+    # non-whitespace character; quotes later in an unquoted value are literal.
+    if s[0] in "\"'":
+        quote, out, i = s[0], [], 1
+        while i < len(s):
+            c = s[i]
+            if quote == '"' and c == "\\" and i + 1 < len(s):
+                nxt = s[i + 1]
+                if nxt in '\\`"$':
+                    out.append(nxt)
+                else:
+                    # systemd keeps both the backslash and the character it
+                    # does not recognise as an escape.
+                    out.extend(("\\", nxt))
+                i += 2
+                continue
+            if c == quote:
+                if s[i + 1:].strip(" \t"):
+                    print(f"install-timers: {where}: unexpected text after quoted value", file=sys.stderr)
+                    sys.exit(1)
+                return "".join(out).strip()
+            out.append(c)
+            i += 1
+        print(f"install-timers: {where}: unterminated quote", file=sys.stderr)
+        sys.exit(1)
+    # Unquoted: same backslash rule as POSIX shell unquoted text, interior
+    # whitespace preserved. Trim only the ends, as systemd does.
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            i += 1
+            out.append(s[i])
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out).strip()
+
+value = None
+for n, line in enumerate(lines, 1):
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith(("#", ";")):
+        continue
+    key, sep, raw = stripped.partition("=")
+    if not sep:
+        continue  # systemd ignores a line without "="
+    # systemd strips trailing whitespace from the key, so `NAME = value` is
+    # the same assignment as `NAME=value`.
+    if key.rstrip(" \t") != "MONITOR_ALERT_TO":
+        continue
+    value = value_of(raw, f"{path}:{n}")
+
+if value is None:
+    print(f"install-timers: {path} does not set MONITOR_ALERT_TO", file=sys.stderr)
+    sys.exit(1)
+if not value:
+    print(f"install-timers: {path} sets MONITOR_ALERT_TO to an empty value", file=sys.stderr)
+    sys.exit(1)
+print(value)
+PY
+}
+
+# 0 when ENV_FILE's effective MONITOR_ALERT_TO is non-empty.
+check_env_file() {
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "install-timers: MISSING: $ENV_FILE (it must set MONITOR_ALERT_TO=<alert recipient>)"; return 1
+  fi
+  if ! effective_alert_to >/dev/null; then
+    return 1
+  fi
+  echo "install-timers: OK: $ENV_FILE sets MONITOR_ALERT_TO"
+}
 
 # Stable home for the deployed monitors, OUTSIDE any git worktree. Production
 # must never run from a checkout, because a branch switch silently changes what
@@ -115,6 +226,7 @@ verify() {
     echo "install-timers: OK: $u runs deployed copy $target"
   done
   show_version || bad=1
+  check_env_file || bad=1
   for t in "${TIMERS[@]}"; do
     if ! systemctl is-enabled --quiet "$t" 2>/dev/null; then
       echo "install-timers: NOT ENABLED: $t"; bad=1; continue
@@ -177,6 +289,9 @@ for u in "${UNITS[@]}"; do
   [ -z "$want" ] && continue
   [ -f "$want" ] || { echo "install-timers: $u ExecStart points at a missing file: $want"; exit 1; }
 done
+
+# Without the recipient every run would exit with a config error; refuse now.
+check_env_file || exit 1
 
 # --- Deploy the monitors to a stable path outside any git worktree ---
 install -d -m 0755 "$INSTALL_DIR"

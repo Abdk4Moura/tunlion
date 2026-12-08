@@ -10,6 +10,8 @@ shell script, nothing is compiled): a prewarm builds and runs nothing, a job
 preempts a prewarm mid-build at once, and a prewarm never waits for a job.
 """
 import argparse
+import contextlib
+import io
 import fcntl
 import json
 import os
@@ -40,7 +42,7 @@ def args(state_dir, **kw):
 
 
 def lease(n, state="ready", **kw):
-    l = {"state": state, "label": f"ci-worker-dovm-{90000 + n}", "worker": f"ci-worker-{n}",
+    l = {"state": state, "label": f"ci-worker-dvps-{90000 + n}", "worker": f"ci-worker-{n}",
          "expires": time.time() + 3 * 3600, "last_used": n, "warm_head": OLD, "last_head": OLD}
     l.update(kw)
     return l
@@ -431,6 +433,33 @@ class PoolModeTests(unittest.TestCase):
         self.p.lease_tick()
         self.assertEqual(len(self.provisioned), 1)
         self.assertEqual(self.p.s["mode"], "normal")
+
+    def test_new_lease_is_named_after_the_configured_host(self):
+        self.p.lease_tick()
+        self.assertEqual(len(self.provisioned), 1)
+        self.assertRegex(self.provisioned[0], r"^ci-worker-dvps-9\d{4}$")
+        self.assertTrue(pool.is_lease_label("dvps", self.provisioned[0]))
+        self.assertFalse(pool.is_lease_label("other", self.provisioned[0]))
+        self.assertFalse(pool.is_lease_label("dvps", "ci-worker-dvps-x1"))
+
+
+class PoolHostRequiredTests(unittest.TestCase):
+    def test_run_without_a_host_name_exits_with_a_clear_error(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        started = []
+        orig_pool, orig_argv = pool.Pool, sys.argv
+        pool.Pool = lambda a: started.append(a) or (_ for _ in ()).throw(AssertionError("pool started"))
+        self.addCleanup(setattr, pool, "Pool", orig_pool)
+        self.addCleanup(setattr, sys, "argv", orig_argv)
+        os.environ.pop("WARM_POOL_HOST_NAME", None)
+        sys.argv = ["pool.py", "run", "--state-dir", tmp]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            pool.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("WARM_POOL_HOST_NAME", err.getvalue())
+        self.assertEqual(started, [])
 
 
 if __name__ == "__main__":

@@ -2949,6 +2949,8 @@ pub(crate) async fn owner_cmd(
                         "alg": c.alg,
                         "public_key": c.key_hex,
                         "held_on": c.held_on,
+                        // Held on this device: the app's Fleet page names it.
+                        "here": c.held_on.is_some() && c.held_on == self_dev.as_ref().map(device_id),
                         "live": c.live,
                         "removed": c.removed,
                         "state": c.state,
