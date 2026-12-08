@@ -1442,8 +1442,12 @@ def check_decision(e, objs, local, now, q, got, tr):
     t, s, verb, arg = q
     allow, reason = got
     loc = local.get(t, {})
-    if allow and loc.get("lockdown") and verb != "files":
-        return f"LOCKDOWN violated: locked-down {t} lets {s} {verb} ({reason})"
+    if loc.get("lockdown") and verb != "files":
+        if allow:
+            return f"LOCKDOWN violated: locked-down {t} lets {s} {verb} ({reason})"
+        if reason not in ("LOCKDOWN", "FREEZE"):
+            return f"LOCKDOWN violated: locked-down {t} refuses {s} {verb} as {reason}"
+        return None                              # nothing else is owed while locked down
     if not allow:
         if e.device_ok(t) and e.device_ok(s) and verb in VERBS and allowance_lower(objs, now, t, s, verb, tr):
             return f"LIVE violated: {t} refuses {s} {verb} despite a live allowance ({reason})"
