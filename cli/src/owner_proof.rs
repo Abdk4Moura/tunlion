@@ -3005,7 +3005,7 @@ async fn add_touchid_key_cmd(
     // sensor and the run fails.
     if auth.rp_id.is_some() || auth.origin.is_some() {
         bail_usage!(
-            "a Touch ID key is bound to the hosted tunlion relying party; it cannot be created with --rp-id or --origin"
+            "a Touch ID key is bound to the hosted relying party; it cannot be created with --rp-id or --origin"
         );
     }
     if auth.phrase_file.is_none() && !interactive_allowed() {
