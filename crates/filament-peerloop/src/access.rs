@@ -2286,6 +2286,69 @@ mod tests {
         );
     }
 
+    /// The reviewer's case: a claim code issued (offered and accepted) before
+    /// lockdown, claimed after `tunlion set lockdown on` wrote the settings
+    /// file, is refused. The serving process is told nothing: it reads the
+    /// file again on its own.
+    #[cfg(feature = "forward-server")]
+    #[tokio::test]
+    async fn a_claim_code_issued_before_lockdown_is_refused_after_it() {
+        let host_key = key(); let me = peer(&host_key).public_key();
+        let k = key(); let them = peer(&k).public_key();
+        let (_mesh, host) = store_host(me, &[them]);
+        let config = host.dir.join("config");
+        std::fs::write(&config, "relay auto\n").unwrap();
+        crate::access_gate::set_lockdown_file(config.clone());
+        let e = AgreementEngine::new(me, Vec::new());
+        let now = host.now_secs();
+        let scope = AccessSpec {
+            services: vec![ServiceAccess { id: "echo".into(), target: "127.0.0.1:9".parse().unwrap(), protocol: ServiceProtocol::Tcp }],
+            ..AccessSpec::default()
+        };
+        let s = e.offer(peer(&k), "echo", scope, Lifetime::UntilEnded, now + 60, now).unwrap();
+        accept(&e, &s, &k, now);
+        std::fs::write(&config, "relay auto\nlockdown on\n").unwrap();
+        crate::access_gate::refresh_lockdown();
+        let (_, mut stream) = tokio::io::duplex(64);
+        let got = e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await;
+        std::fs::write(&config, "relay auto\nlockdown off\n").unwrap();
+        crate::access_gate::refresh_lockdown();
+        assert_eq!(got, Err(AccessError::Refused), "claimed under lockdown");
+        let (_, mut stream) = tokio::io::duplex(64);
+        assert_ne!(
+            e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await,
+            Err(AccessError::Refused),
+            "lockdown off: the claim serves again"
+        );
+    }
+
+    /// A live temporary session ends when the settings file turns lockdown
+    /// on, without anyone telling the serving process (the recheck re-reads it).
+    #[tokio::test]
+    async fn the_recheck_ends_a_live_agreement_when_the_settings_file_locks_down() {
+        let me = [1; 32];
+        let them = [2; 32];
+        let (_mesh, host) = store_host(me, &[them]);
+        let config = host.dir.join("config");
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        crate::access_gate::set_lockdown_file(config.clone());
+        let access = crate::access_store::SharedAccessStore::new();
+        let watch = vetoed_later(&host, &access, them, Some(tunlion_access::Verb::Shell));
+        tokio::pin!(watch);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut watch).await.is_err(),
+            "not locked down: the recheck keeps the session"
+        );
+        std::fs::write(&config, "lockdown on\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut watch)
+            .await
+            .expect("the recheck must see the settings file within its cadence");
+        assert_eq!(crate::access_gate::read_lockdown_file(&config), (true, None));
+        std::fs::write(&config, "lockdown maybe\n").unwrap();
+        let (on, problem) = crate::access_gate::read_lockdown_file(&config);
+        assert!(!on && problem.is_some(), "an invalid value counts as off, and says why");
+    }
+
     /// The recheck: a live serve re-asks on the host's cadence and ends when a
     /// freeze arrives after it started.
     #[tokio::test]

@@ -160,6 +160,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         // truecolor fine, so set this to get full-color output (verified: opencode
         // emits 38;2;R;G;B with this set, 38;5;N without).
         cmd.env("COLORTERM", "truecolor");
+        cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, "1");
         cmd.cwd(crate::platform::Paths::home_dir());
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
         drop(pair.slave); // close our copy so the shell owns the only slave

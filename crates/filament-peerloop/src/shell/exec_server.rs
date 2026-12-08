@@ -119,14 +119,18 @@ fn build_env(
     dropped: bool,
     account: Result<Vec<(String, String)>, String>,
 ) -> Result<Vec<(String, String)>, String> {
-    super::user_env::child_env(
+    let mut env = super::user_env::child_env(
         cfg!(windows),
         user,
         dropped,
         account,
         &process.daemon_environment(),
         explicit,
-    )
+    )?;
+    // Last, so an explicit `--env` cannot clear it.
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(super::user_env::REMOTE_SESSION_ENV));
+    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), "1".to_string()));
+    Ok(env)
 }
 
 /// Send `sig` to the session's whole tree (its own process group), or to the

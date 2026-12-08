@@ -147,8 +147,12 @@ pub(crate) fn owner_shell_warning(
         Grantee::Mesh(_) => "every device in that mesh".into(),
     };
     let (on, account) = match &g.target {
-        // On this device, the owner's own words: what a shell here means.
-        Target::Device(t) if t == me => return Some(PRIMARY_SHELL_LINE.to_string()),
+        // On this device, who may, then the owner's words on what a shell
+        // on the primary device means.
+        Target::Device(t) if t == me => {
+            let line = crate::access_target::shown(&format!("{who} may open a shell on this device as you."));
+            return Some(format!("{line}\n  {PRIMARY_SHELL_LINE}"));
+        }
         Target::Device(t) => (named(t, "that owner device"), "its user"),
         Target::All => ("owner devices".to_string(), "their users"),
         Target::Group(n) => (format!("owner devices in group {n}"), "their users"),
@@ -855,12 +859,16 @@ mod tests {
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some(PRIMARY_SHELL_LINE)
+            Some(format!("that device may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str())
+        );
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
+            Some(format!("every device in group ci may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str())
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::All, shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some(PRIMARY_SHELL_LINE),
-            "a shell grant here for every device at once warns the same, once"
+            Some(format!("every device may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str()),
+            "a shell grant here for every device at once warns once"
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| false), None);
         assert_eq!(

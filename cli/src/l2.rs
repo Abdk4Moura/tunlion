@@ -1895,6 +1895,12 @@ fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<
         ForwardProbe::Accepted | ForwardProbe::Silent => Ok(ForwardTarget::Open),
         ForwardProbe::Refused(reason) => match classify_forward_refusal(&reason) {
             ForwardRefusal::Policy => {
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
+                    return Err(crate::exit_codes::err(
+                        crate::exit_codes::ExitKind::Denied,
+                        format!("tunlion: {first}\n  {files}"),
+                    ));
+                }
                 let mut fix = match forward_refusal_fix(peer, &reason) {
                     Some((text, Some(c))) => format!("\n  {text}\n    {c}"),
                     Some((text, None)) => format!("\n  {text}"),
@@ -2326,6 +2332,12 @@ impl ForwardActivity {
     /// warm path, the cold path and a probe all come through here, so the
     /// forward stops the same way whichever learned it first.
     fn denied_by_policy(&self, reason: &str) {
+        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer, reason) {
+            crate::ui::critical(&format!("tunlion: {first}"));
+            crate::ui::critical(&format!("  {files}"));
+            let _ = self.denied.send(reason.trim().to_string());
+            return;
+        }
         crate::ui::critical(&format!(
             "tunlion: {}:{} refused the connection: {reason}",
             self.peer, self.rport

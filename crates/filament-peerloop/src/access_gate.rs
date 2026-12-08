@@ -102,52 +102,128 @@ pub fn set_relayed_ports(mut ports: Vec<u16>) {
     }
 }
 
-/// This device's lockdown (`tunlion set lockdown`), as the process last read
-/// it from its settings, and a counter that moves whenever it changes. The
-/// setting is the one source: the host reads it at start and again whenever
-/// it changes, and every engine this process builds for this device sees it
-/// through [`apply_lockdown`]. Nothing received over the network writes it.
+/// This device's lockdown (`tunlion set lockdown`). The settings file is the
+/// one source: every process that serves anything names it once
+/// ([`set_lockdown_file`]), and [`lockdown`] reads it again whenever it
+/// changes (checked at most once a second, by its modification time and
+/// length), so a daemon, a foreground `pair` serving a temporary shell or any
+/// other serving process sees a change without being told. A generation
+/// counter moves with every change, so the L3 gate and every live session's
+/// next recheck ask again. Nothing received over the network writes it.
+#[derive(Debug, Default)]
+struct LockState {
+    file: Option<std::path::PathBuf>,
+    checked: Option<std::time::Instant>,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    on: bool,
+    generation: u64,
+}
+
+impl LockState {
+    fn put(&mut self, on: bool) {
+        if self.on != on {
+            self.on = on;
+            self.generation += 1;
+        }
+    }
+
+    fn refresh(&mut self, force: bool) {
+        let Some(file) = self.file.clone() else { return };
+        let now = std::time::Instant::now();
+        if !force && self.checked.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        self.checked = Some(now);
+        let stamp = std::fs::metadata(&file).ok().map(|m| (m.modified().ok(), m.len()));
+        if !force && stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        self.put(read_lockdown_file(&file).0);
+    }
+}
+
 #[cfg(not(test))]
-static LOCKDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-#[cfg(not(test))]
-static LOCKDOWN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOCK: std::sync::Mutex<LockState> = std::sync::Mutex::new(LockState {
+    file: None,
+    checked: None,
+    stamp: None,
+    on: false,
+    generation: 0,
+});
 // Unit tests run side by side in one process: each test thread keeps its own.
 #[cfg(test)]
 thread_local! {
-    static LOCKDOWN_T: std::cell::Cell<(bool, u64)> = const { std::cell::Cell::new((false, 0)) };
+    static LOCK_T: std::cell::RefCell<LockState> = std::cell::RefCell::new(LockState::default());
 }
 
-/// Record this device's lockdown. Turning it on or off moves the generation,
-/// so every live session's next recheck (and the L3 gate's next packet) asks
-/// again.
-pub fn set_lockdown(on: bool) {
+fn with_lock<R>(f: impl FnOnce(&mut LockState) -> R) -> R {
     #[cfg(not(test))]
-    if LOCKDOWN.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
-        LOCKDOWN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
+    return f(&mut LOCK.lock().unwrap_or_else(|p| p.into_inner()));
     #[cfg(test)]
-    LOCKDOWN_T.with(|c| {
-        let (was, gen) = c.get();
-        if was != on {
-            c.set((on, gen + 1));
-        }
+    return LOCK_T.with(|c| f(&mut c.borrow_mut()));
+}
+
+/// The lockdown a settings file holds, and what is wrong with it when it
+/// cannot be trusted: unreadable, or a `lockdown` line with a value other than
+/// `on` or `off`. Either way the answer is off (the default), and `status`
+/// says why. A missing file is the default, with nothing wrong. Pure but for
+/// the read.
+pub fn read_lockdown_file(file: &std::path::Path) -> (bool, Option<String>) {
+    let text = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (false, None),
+        Err(e) => return (false, Some(format!("the settings file could not be read ({e})"))),
+    };
+    let Ok(text) = String::from_utf8(text) else {
+        return (false, Some("the settings file is not text".into()));
+    };
+    let value = text.lines().find_map(|l| {
+        let (k, v) = l.split_once(char::is_whitespace)?;
+        (k == "lockdown").then(|| v.trim().to_string())
+    });
+    match value.as_deref() {
+        None | Some("off") => (false, None),
+        Some("on") => (true, None),
+        Some(other) => (false, Some(format!("its lockdown value '{other}' is neither on nor off"))),
+    }
+}
+
+/// Name the settings file this process takes its lockdown from, and read it
+/// now.
+pub fn set_lockdown_file(file: std::path::PathBuf) {
+    with_lock(|l| {
+        l.file = Some(file);
+        l.refresh(true);
     });
 }
 
-/// Whether this device is in lockdown, as [`set_lockdown`] last recorded.
-pub fn lockdown() -> bool {
-    #[cfg(not(test))]
-    return LOCKDOWN.load(std::sync::atomic::Ordering::SeqCst);
-    #[cfg(test)]
-    return LOCKDOWN_T.with(|c| c.get().0);
+/// Read the settings file again now (a `tunlion set lockdown` the daemon was
+/// told about).
+pub fn refresh_lockdown() {
+    with_lock(|l| l.refresh(true));
 }
 
-/// Moves whenever [`set_lockdown`] changes the state.
+/// Record this device's lockdown directly, for a process with no settings
+/// file and for tests. A named file still wins at its next change.
+pub fn set_lockdown(on: bool) {
+    with_lock(|l| l.put(on));
+}
+
+/// Whether this device is in lockdown now.
+pub fn lockdown() -> bool {
+    with_lock(|l| {
+        l.refresh(false);
+        l.on
+    })
+}
+
+/// Moves whenever this device's lockdown changes.
 pub fn lockdown_generation() -> u64 {
-    #[cfg(not(test))]
-    return LOCKDOWN_GEN.load(std::sync::atomic::Ordering::SeqCst);
-    #[cfg(test)]
-    return LOCKDOWN_T.with(|c| c.get().1);
+    with_lock(|l| {
+        l.refresh(false);
+        l.generation
+    })
 }
 
 /// Put this device's lockdown into the engine's local settings for `me`.

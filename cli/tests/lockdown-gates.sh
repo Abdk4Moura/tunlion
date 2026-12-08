@@ -10,6 +10,8 @@
 # bravo is enrolled with a shell grant on alpha.
 #
 # Gates:
+#   G  `tunlion set lockdown off` run inside a served shell is refused: lockdown
+#      is turned off only by someone at the device
 #   A  the granted shell streams before lockdown                (positive control)
 #   B  `tunlion set lockdown on` at alpha ends the open shell: nonzero, with
 #      "in lockdown" on the initiator's stderr, within the recheck grace
@@ -42,6 +44,14 @@ from_bravo() { env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" "$
 shell_tick() {
   from_bravo shell alpha -- 'for i in $(seq 1 60); do echo TICK-$i; sleep 1; done'
 }
+
+say G
+fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
+  shell alpha -- "$BIN set lockdown off; echo rc=\$?" </dev/null
+fs_out >"$WORK/G.out"; cat "$WORK/G.out"
+if grep -q "never from a remote session" "$WORK/G.out" && grep -qE "rc=[1-9]" "$WORK/G.out"; then
+  ok "gateG: lockdown off is refused inside a served shell"
+else bad "gateG: a served shell could run set lockdown off: $(tail -3 "$WORK/G.out" | tr '\n' ' ')"; fi
 
 say A
 shell_tick >"$WORK/pty.out" 2>"$WORK/pty.err" &

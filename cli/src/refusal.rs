@@ -373,9 +373,25 @@ pub(crate) fn remedy_for(
 /// turn it off and the command they run there, then the files line. It does
 /// not say what kind of device the target is. Pure.
 pub(crate) fn lockdown_text(peer: &str) -> String {
+    lockdown_lines(peer).join("\n")
+}
+
+/// [`lockdown_text`] as its two lines, for a caller that indents them.
+pub(crate) fn lockdown_lines(peer: &str) -> [String; 2] {
+    let text = lockdown_text_raw(peer);
+    let (a, b) = text.split_once('\n').unwrap_or((&text, ""));
+    [a.to_string(), b.to_string()]
+}
+
+/// The lockdown text when `reason` is a lockdown refusal, else `None`.
+pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> {
+    (code_from_reason(reason) == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
+}
+
+fn lockdown_text_raw(peer: &str) -> String {
     let w = word(peer);
     format!(
-        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\n    Sending files still works:  tunlion send <file> --to {w}"
+        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\nSending files still works:  tunlion send <file> --to {w}"
     )
 }
 
@@ -484,6 +500,11 @@ pub(crate) fn explain_with(
     let Some(code) = code.or_else(|| code_from_reason(reason)) else {
         return format!("'{peer}' refused {verb}: {reason}");
     };
+    // Lockdown: the spec's sentence replaces the wire's "this device is in
+    // lockdown" (here the target is, not this device), with no remedy list.
+    if code == Code::Lockdown {
+        return lockdown_text(peer);
+    }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
     let reason = match code {
@@ -544,7 +565,7 @@ mod tests {
         assert_eq!(cmd, None);
         assert_eq!(
             text,
-            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\n    Sending files still works:  tunlion send <file> --to desk"
+            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\nSending files still works:  tunlion send <file> --to desk"
         );
         assert!(!text.contains("primary"), "{text}");
         assert!(<crate::Cli as clap::Parser>::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());

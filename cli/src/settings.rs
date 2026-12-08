@@ -668,9 +668,36 @@ pub(crate) fn raw_membership_at(root: &Path, peer: Option<&str>) -> String {
 }
 
 /// Effective string for a key, or None when it resolves to the empty default.
-/// Whether this device is in lockdown (`tunlion set lockdown on`).
+/// Whether this device is in lockdown (`tunlion set lockdown on`), read the
+/// way the gates read it.
 pub(crate) fn lockdown_on() -> bool {
-    get_str("lockdown", None).as_deref() == Some("on")
+    filament_peerloop::access_gate::read_lockdown_file(&global_path()).0
+}
+
+/// Why this device's lockdown setting cannot be trusted (an unreadable
+/// settings file, a value other than on or off), or `None`. Lockdown then
+/// counts as off, and `status` says so.
+pub(crate) fn lockdown_problem() -> Option<String> {
+    filament_peerloop::access_gate::read_lockdown_file(&global_path()).1
+}
+
+/// The settings file every `tunlion set` key lives in.
+pub(crate) fn global_config_file() -> PathBuf {
+    global_path()
+}
+
+/// The refusal for turning lockdown off from a served shell or exec: only
+/// someone at the device turns it off. `None` for any other change. Pure.
+pub(crate) fn lockdown_off_refusal(key: &str, turning_off: bool, remote: bool) -> Option<&'static str> {
+    (key == "lockdown" && turning_off && remote).then_some(LOCKDOWN_REMOTE_OFF)
+}
+
+pub(crate) const LOCKDOWN_REMOTE_OFF: &str =
+    "refused: lockdown is turned off only by someone at this device, never from a remote session";
+
+/// Whether this process runs in a shell or exec served to another device.
+fn in_remote_session() -> bool {
+    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
 }
 
 pub fn get_str(key: &str, peer: Option<&str>) -> Option<String> {
@@ -900,6 +927,9 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         require_peer_known(p)?;
     }
     let new = canonicalize(s, value)?;
+    if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
+        bail!("{no}");
+    }
     let stored = encode_for_store(s, &new, hard);
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
     let old = resolve(s, peer).0;
@@ -920,6 +950,9 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
 /// Remove an override (revert to the next layer down: global, then default).
 pub fn unset(key: &str, peer: Option<&str>) -> Result<Change> {
     let s = lookup(key)?;
+    if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+        bail!("{no}");
+    }
     let before = resolve(s, peer).0;
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
     match peer {
@@ -1195,6 +1228,10 @@ pub async fn run_set(
 
 fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     let color = ui::stdout_color();
+    // A reset turns lockdown off too: the same refusal from a remote session.
+    if let Some(no) = lockdown_off_refusal("lockdown", lockdown_on(), in_remote_session()) {
+        bail!("{no}");
+    }
     // Gather what would change so dry-run and the prompt are honest.
     let mut changes: Vec<String> = Vec::new();
     for s in registry() {
@@ -1557,6 +1594,17 @@ mod tests {
         assert_eq!(canonicalize(spec, "10.0.0.0/8").ok().as_deref(), Some("10.0.0.0/8"));
     }
     use super::*;
+
+    /// Turning lockdown off (a value, an unset or a reset) is refused only from
+    /// a served shell or exec; turning it on, or any other key, is not.
+    #[test]
+    fn lockdown_is_turned_off_only_at_the_device() {
+        assert_eq!(lockdown_off_refusal("lockdown", true, true), Some(LOCKDOWN_REMOTE_OFF));
+        assert_eq!(lockdown_off_refusal("lockdown", true, false), None);
+        assert_eq!(lockdown_off_refusal("lockdown", false, true), None);
+        assert_eq!(lockdown_off_refusal("relay", true, true), None);
+        assert!(crate::exit_codes::classify_text(LOCKDOWN_REMOTE_OFF) == crate::exit_codes::ExitKind::Denied);
+    }
 
     // TUNLION_CONFIG_DIR is process-global, so EVERY test that points it at a
     // temp dir must serialize on ONE lock. This used to be a lock private to

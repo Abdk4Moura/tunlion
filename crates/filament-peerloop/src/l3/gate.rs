@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tunlion_access::filter::{self, Conntrack, Drop, Own};
+use tunlion_access::packet::Flow;
 use tunlion_access::{packet, Ask, Engine, Interfaces, Local, Object, Ports, Prefix, World};
 
 use crate::access_store::{self, LocalState};
@@ -78,6 +79,11 @@ struct State {
     relayed_gen: Option<u64>,
     /// The `access_gate::lockdown_generation` the view was built at.
     lockdown_gen: Option<u64>,
+    /// Flows a peer opened to us (admitted by a decision, not as the return of
+    /// a flow we opened), with when they were last seen. Our replies put them
+    /// in `ct` too, so under lockdown they are refused here first: lockdown
+    /// ends a flow that was established before it.
+    admitted: HashMap<(String, Flow), u64>,
 }
 
 pub struct Gate {
@@ -183,6 +189,7 @@ impl Gate {
                 drops: HashMap::new(),
                 relayed_gen: None,
                 lockdown_gen: None,
+                admitted: HashMap::new(),
             }),
         }
     }
@@ -265,6 +272,7 @@ impl Gate {
         // and every cached answer, so a flow opened before it is refused at its
         // next packet. Flows this device opened stay tracked (outbound).
         let lgen = crate::access_gate::lockdown_generation();
+        let locked = crate::access_gate::lockdown();
         if st.lockdown_gen != Some(lgen) {
             st.view = None;
             st.cache.clear();
@@ -274,6 +282,11 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
+                Some(_) if locked && p.inbound_flow().is_some_and(|f| st.admitted.contains_key(&(pid.to_string(), f))) => {
+                    // A flow the peer opened before lockdown: our replies keep
+                    // it in `ct`, which would pass it below.
+                    Err(Drop::Port)
+                }
                 Some(peer) => {
                     let peer_addrs = peer.addrs.clone();
                     let peer_key = peer.device_key;
@@ -302,6 +315,24 @@ impl Gate {
                         |a| ask(Key::Route(a)),
                     );
                     st.cache = cache.into_inner();
+                    // Remember a flow the peer opened, and keep it fresh while
+                    // it lives. Ours (the return of a flow we opened) is not one.
+                    if v.is_ok() {
+                        if let Some(f) = p.inbound_flow() {
+                            let key = (pid.to_string(), f);
+                            if st.admitted.contains_key(&key) || !st.ct.tracked(&key.0, &f, now) {
+                                if st.admitted.len() >= filter::MAX_FLOWS && !st.admitted.contains_key(&key) {
+                                    st.admitted.retain(|_, t| now.saturating_sub(*t) <= filter::TCP_IDLE);
+                                    if st.admitted.len() >= filter::MAX_FLOWS {
+                                        if let Some(oldest) = st.admitted.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+                                            st.admitted.remove(&oldest);
+                                        }
+                                    }
+                                }
+                                st.admitted.insert(key, now);
+                            }
+                        }
+                    }
                     v
                 }
             },
@@ -532,6 +563,33 @@ mod tests {
         crate::access_gate::set_lockdown(false);
         assert!(refused, "lockdown refuses ports and routes at once");
         assert!(g.inbound("pid1", &syn(22)), "lockdown off: the rules apply again");
+    }
+
+    /// The reviewer's case: an ESTABLISHED inbound flow (our replies put it in
+    /// conntrack) dies under lockdown, while a flow this device opened keeps
+    /// its replies.
+    #[test]
+    fn lockdown_ends_an_established_inbound_flow_but_not_ours() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        let g = m.gate(Some(false), mem);
+        // The peer connects to our port 22, and we answer: established.
+        assert!(g.inbound("pid1", &syn(22)));
+        g.outbound("pid1", &build::tcp(a(ME4), 22, a(PEER4), 40000));
+        let data = build::tcp(a(PEER4), 40000, a(ME4), 22);
+        assert!(g.inbound("pid1", &data), "the established flow passes before lockdown");
+        // We open a flow to the peer's port 8080; its replies come back.
+        g.outbound("pid1", &build::tcp(a(ME4), 50000, a(PEER4), 8080));
+        let reply = build::tcp(a(PEER4), 8080, a(ME4), 50000);
+        assert!(g.inbound("pid1", &reply));
+        crate::access_gate::set_lockdown(true);
+        let established = g.inbound("pid1", &data);
+        let ours = g.inbound("pid1", &reply);
+        crate::access_gate::set_lockdown(false);
+        assert!(!established, "lockdown ends a flow the peer opened, though our replies track it");
+        assert!(ours, "a flow this device opened keeps its replies under lockdown");
+        assert!(g.inbound("pid1", &data), "lockdown off: the rules apply again");
     }
 
     #[test]

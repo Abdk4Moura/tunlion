@@ -1393,6 +1393,11 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
         "shell" | "mount" | "transfer" => {}
         _ => return,
     }
+    // Lockdown files no request for what it refuses (requests spec 2.6: no
+    // card, no request); files are not refused by it.
+    if cap != "transfer" && filament_peerloop::access_gate::lockdown() {
+        return;
+    }
     // A revoked, forgotten or expired device's refusals are final: no grant
     // can let it in, so a request from it only invites an approval that does
     // nothing (and lets a barred device spam the owner's queue).

@@ -204,6 +204,12 @@ pub(crate) fn lockdown_line(on: bool) -> Option<&'static str> {
     on.then_some(LOCKDOWN_LINE)
 }
 
+/// What status says when the lockdown setting cannot be read: it counts as
+/// off, why, and the command that sets it again. Pure.
+pub(crate) fn lockdown_problem_line(problem: &str) -> String {
+    format!("Lockdown counts as off here: {problem}. To lock this device down, run:  tunlion set lockdown on")
+}
+
 /// What status and the window say while lockdown is on (owner wording).
 pub(crate) const LOCKDOWN_LINE: &str = "Locked down: no remote access to this device";
 
@@ -340,6 +346,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // This device's lockdown (`tunlion set lockdown`): true while
                 // it refuses every remote access but files.
                 "lockdown": crate::settings::lockdown_on(),
+                // Why the lockdown setting cannot be trusted (it then counts
+                // as off), or null.
+                "lockdown_problem": crate::settings::lockdown_problem(),
                 // The local names this device answers to, or when they start.
                 "names": names_json,
                 // A running daemon's inbox that is missing or not a directory
@@ -392,6 +401,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     }
     if let Some(line) = lockdown_line(crate::settings::lockdown_on()) {
         ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, line)));
+    }
+    if let Some(problem) = crate::settings::lockdown_problem() {
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &lockdown_problem_line(&problem))));
     }
     match pid_alive {
         _ if starting.is_some() => {

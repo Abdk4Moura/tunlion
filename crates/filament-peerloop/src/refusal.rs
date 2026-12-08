@@ -326,6 +326,13 @@ pub struct Refusal {
 /// serving off, no grant, or a grant the owner withdrew. A ceiling, an
 /// expiry, a revoked certificate or an unknown device cannot be approved
 /// away. Pure.
+/// Whether a refusal for this engine reason may become a request on the
+/// refusing device. Lockdown files nothing: no card, no request (requests
+/// spec 2.6); nothing granted would count while it lasts. Pure.
+pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
+    reason != Some(tunlion_access::Reason::Lockdown)
+}
+
 pub fn askable(code: Code) -> bool {
     matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked)
 }
@@ -772,6 +779,10 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::Never).code, Code::Revoked);
         assert_eq!(r(Reason::OwnerShell).code, Code::NotGranted);
         assert_eq!(r(Reason::Lockdown).code, Code::Lockdown);
+        // Lockdown files no request, by either path: no card, no request.
+        assert!(!askable(Code::Lockdown));
+        assert!(!files_a_request(Some(Reason::Lockdown)));
+        assert!(files_a_request(Some(Reason::NoGrant)) && files_a_request(None));
         let none = r(Reason::NoGrant);
         assert_eq!(none.code, Code::NotGranted);
         assert!(none.reason.starts_with("shell not granted to 'dvps' here"), "{}", none.reason);

@@ -416,7 +416,7 @@ pub(crate) async fn apply_reconfigure(
         // Lockdown takes effect at once: the gates' next decision and every
         // live session's next recheck see it.
         "lockdown" => {
-            filament_peerloop::access_gate::set_lockdown(settings::lockdown_on());
+            filament_peerloop::access_gate::refresh_lockdown();
             true
         }
         "name" => {
