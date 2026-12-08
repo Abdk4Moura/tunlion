@@ -1497,10 +1497,13 @@ device, how long, and a note.
   request; Esc withdraws it, and the action resumes on accept.
 - **The one touch is the card.** The signed answer equals what the card showed:
   its verbs within the ask, a length the card offers, and the end it signs is
-  the end it shows. The card offers 1 hour, today, 3 days and 7 days; no end
-  takes the second press. The signer is the target device (its local person
-  accepted on it) or the target owner's person; the asker, the asker's own
-  device and any other person count for nothing.
+  the end it shows. The card offers 1 hour, today, 7 days and 30 days; a plain
+  length the ask named is offered first when it is at most a year. One click
+  grants the asked length when it is at most 30 days, and 1 hour when the ask
+  named none or no end; otherwise the owner picks. No end is never offered. The
+  signer is the target device (its local person accepted on it) or the target
+  owner's person; the asker, the asker's own device and any other person count
+  for nothing.
 - **Owner override.** The owner approves from anywhere for the owner's own
   devices and so overrides the local person; other people's devices decide for
   themselves. A local decline closes that request, and a re-ask is a new card.

@@ -626,8 +626,11 @@ Answering it creates the grant.
   target's person.
 - **The one touch is the card.** The signed answer is what the card shows: who,
   what (shell, files, folders), which device, and until. The card offers 1
-  hour, today, 3 days and 7 days; no end takes a second press. The signed
-  object equals the card, and a test holds the two together.
+  hour, today, 7 days and 30 days; a plain length the ask named is offered
+  first when it is at most a year. One click grants the asked length when it is
+  at most 30 days, and 1 hour when the ask named none or no end; otherwise the
+  owner picks. No end is never offered. The signed object equals the card, and
+  a test holds the two together.
 - **Waiting and withdrawing.** The asker sees one waiting line naming who has
   the request ("Waiting for <device> to accept. Esc to withdraw."). Esc closes
   it, and nothing accepts it later. The action resumes automatically on accept.
