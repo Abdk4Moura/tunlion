@@ -237,8 +237,8 @@ become the security layer for that path and boringtun would earn its place.
 Both daemons in ROOT namespaces on their real public IPs. No namespace, no
 MASQUERADE, no DNAT in the path:
 
-    owner  endpoint 162.35.114.254:51820  handshake 1m40s ago  220 B recv / 180 B sent
-    peer   endpoint 165.22.207.231:51820  handshake 1m42s ago  180 B recv / 400 B sent
+    owner  endpoint 198.51.100.20:51820  handshake 1m40s ago  220 B recv / 180 B sent
+    peer   endpoint 203.0.113.10:51820  handshake 1m42s ago  180 B recv / 400 B sent
 
 Real addresses on both sides, not 127.0.0.1, so nothing is being relayed: kernel
 crypto, kernel data path, zero userspace hops. That is the design this ADR asked
@@ -272,7 +272,7 @@ name; that is worth a separate fix and is not done.
 
 Plain kernel WireGuard between dvps and the KVM VPS, no tunlion involved:
 
-    endpoint: 162.35.114.254:51999
+    endpoint: 198.51.100.20:51999
     latest handshake: 11 seconds ago
     3 packets transmitted, 3 received, rtt avg 76.345 ms
 

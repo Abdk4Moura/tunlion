@@ -1,5 +1,5 @@
 # A reusable Windows worker over tunlion: the Windows twin of ci-dogfood's
-# worker mode (the ci-worker-dovm-N Linux leases).
+# worker mode (the ci-worker-<host>-N Linux leases).
 #
 # The runner builds THIS ref's tunlion.exe (so a Windows fix can be exercised
 # on the binary under test), joins the owner's mesh with the TUNLION_CI_AUTH_KEY
@@ -19,7 +19,7 @@
 # here changes privileges.
 #
 # What reaches the worker is the access engine's decision over the owner's
-# standing grant to group:ci (shell and files from do-vm's device key). The key is the
+# standing grant to group:ci (shell and files from the owner device's key). The key is the
 # same one the Linux leases use, minted once with owner proof
 # (docs/design-access.md section 9):
 #
@@ -41,7 +41,6 @@ on:
       host_name:
         description: "Owner device that drives this worker (shown in the summary only; the grant to group:ci decides access)"
         required: true
-        default: "dovm"
       worker_minutes:
         description: "Lease length, 1-330 minutes"
         required: true
@@ -64,7 +63,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 360
     env:
-      HOST_NAME: ${{ inputs.host_name || 'dovm' }}
+      HOST_NAME: ${{ inputs.host_name || 'none (push)' }}
       # The name this worker joins under.
       TUNLION_NAME: ci-worker-win-${{ github.run_id }}
       WORKER_MINUTES: ${{ inputs.worker_minutes || '180' }}

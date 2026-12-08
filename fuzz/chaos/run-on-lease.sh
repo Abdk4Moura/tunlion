@@ -2,9 +2,9 @@
 # Run a chaos campaign on a leased test machine, from the owner box.
 #
 #   fuzz/chaos/run-on-lease.sh WORKER MODE [chaos.py args...]
-#   e.g.  fuzz/chaos/run-on-lease.sh ci-worker-dovm-77 canary
-#         fuzz/chaos/run-on-lease.sh ci-worker-dovm-77 replay
-#         fuzz/chaos/run-on-lease.sh ci-worker-dovm-77 explore --budget-min 60
+#   e.g.  fuzz/chaos/run-on-lease.sh ci-worker-dvps-77 canary
+#         fuzz/chaos/run-on-lease.sh ci-worker-dvps-77 replay
+#         fuzz/chaos/run-on-lease.sh ci-worker-dvps-77 explore --budget-min 60
 #
 # WORKER is a machine attached to the fleet for testing (a lease brought up by
 # the ci-dogfood workflow in worker mode). It is driven with `tunlion exec`;
@@ -24,7 +24,7 @@
 #      a tarball over CHAOS_MAX_JOB_MIB (default 96) is not fetched whole:
 #      the essentials come back, the rest stays on the worker, loudly.
 #   6. absorb the job into the SHARED STORE (CHAOS_STORE, default ~/chaos-store:
-#      /root/chaos-store on do-vm) under its flock: coverage, grown schedules
+#      /root/chaos-store on dvps) under its flock: coverage, grown schedules
 #      and every finding's signature, so the next job of ANY agent starts from
 #      it. A snapshot of the store is shipped with the source (as
 #      fuzz/chaos/store/), so explore skips behaviour another worktree's job

@@ -47,7 +47,7 @@ pr (the fixing PR for fixed; an issue or open PR for open), merge_commit
 `owner` (the agent or worktree on it). One signature may have several entries
 (several PRs fixed one shape over time).
 
-THE STORE (default ~/chaos-store, i.e. /root/chaos-store on do-vm; env
+THE STORE (default ~/chaos-store, i.e. /root/chaos-store on dvps; env
 CHAOS_STORE) is what every agent's jobs fed it, under one flock:
     seen.json        the union of every behaviour any absorbed explore reached
     corpus-grown/    every schedule an explore kept, by content hash
