@@ -1005,6 +1005,10 @@ pub(crate) async fn send_cmd(
     // When the warm link stopped moving bytes mid-transfer (see the
     // TransferStalled arm).
     let mut warm_stall_since: Option<Instant> = None;
+    // Links that PROVED they are the send target (a passing pair-proof or a
+    // key-possession answer). A roster channel match only says which link MIGHT
+    // be the device: until it appears here, nothing is offered on it.
+    let mut proven_send: HashSet<String> = HashSet::new();
     let mut code_used = !use_code && known_target.is_none();
     // L1-a ephemeral PAKE on the transfer path. When `--code` is used, run the
     // SAME SPAKE2 ceremony `pair` runs, then DISCARD the secret (auth only). The
@@ -2487,7 +2491,31 @@ pub(crate) async fn send_cmd(
                         .as_ref()
                         .is_some_and(|(n, sec)| conn.link_matches_device(&pid, n, sec))
                         || (key_target.is_some() && warm_pid.as_deref() == Some(pid.as_str()));
-                    if proves_target {
+                    // Prove ourselves BEFORE asking for the slot. Our proof
+                    // carries no file information (it is an HMAC over this
+                    // link's fingerprints), and a receiver that never bound the
+                    // link answers only in response to it. Nothing is offered
+                    // until the peer proves back.
+                    if proves_target && !use_code {
+                        let creds = conn.link(&pid).and_then(|l| {
+                            if l.direct {
+                                return None;
+                            }
+                            let (_, sec) = l.expected_secret.clone()?;
+                            Some((sec, l.uid.clone().unwrap_or_default()))
+                        });
+                        if let Some((sec, peer_uid)) = creds {
+                            if let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await {
+                                let mac = proof_for(&sec, &conn.my_uid, &conn.my_uid, &peer_uid, &my_fp, &their_fp);
+                                let _ = t.send_control(&json!({ "type": "pair-proof", "mac": mac })).await;
+                            }
+                        }
+                    }
+                    // A link that only matched a channel hash may be claimed
+                    // only when it needs to be, to run the key-possession
+                    // challenge below; it still carries no offer until proven.
+                    let may_claim = conn.link_may_carry(&pid, use_code) || key_gate.is_some();
+                    if proves_target && may_claim {
                         if let Some(old) = conn.active.clone() {
                             ui::debug(&format!(
                                 "send: {pid} connected as the target; releasing the slot held by {old}, {}",
@@ -2678,6 +2706,22 @@ pub(crate) async fn send_cmd(
                             ui::debug(&format!("send: waiting for {pid} to prove the device key it was paired with"));
                             continue;
                         }
+                    }
+                    // Point of use: EVERY offer and all file metadata wait for
+                    // this. A link that only matched a channel hash is a dial
+                    // hint, so it is offered nothing until the peer proves (the
+                    // pair-proof arm) or answers the key challenge. `proven_send`
+                    // is fed only by those two proofs.
+                    let fleet_proven = fleet_target && fleet_sess.proved(&pid);
+                    if !may_offer_on(
+                        conn.link_may_carry(&pid, use_code),
+                        proven_send.contains(&pid),
+                        fleet_proven,
+                    ) {
+                        ui::debug(&format!(
+                            "send: {pid} has not proved it is the target; nothing is offered on it"
+                        ));
+                        continue;
                     }
                     // Everything unfinished is offered again below, so it will be
                     // streamed again from the receiver's offset: its delivery-ack
@@ -2913,6 +2957,7 @@ pub(crate) async fn send_cmd(
                     let gate = key_gate.as_mut().expect("checked");
                     match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
                         filament_peerloop::send::engine::KeyAnswer::Proven => {
+                            proven_send.insert(pid.clone());
                             if let Some(t) = conn.transport_of(&pid) {
                                 let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
                             }
@@ -3118,6 +3163,54 @@ pub(crate) async fn send_cmd(
                         ExitKind::Denied,
                         unrecognized_message(&n, v["reason"].as_str()),
                     ));
+                }
+                // The peer proves the pairing secret over THIS link's
+                // fingerprints. Only a passing proof makes a channel-bound link
+                // the target; the channel hash alone is a dial hint.
+                Some("pair-proof") => {
+                    let Some((target_name, secret)) = known_target.clone() else { continue };
+                    if !conn.link_matches_device(&pid, &target_name, &secret) {
+                        continue;
+                    }
+                    let Some(l) = conn.link(&pid) else { continue };
+                    if l.direct || l.lan_binding.is_some() {
+                        // Born verified by the transport itself.
+                        continue;
+                    }
+                    let peer_uid = l.uid.clone().unwrap_or_default();
+                    // Our own install's proof is not evidence: a self-connect
+                    // never names the target.
+                    if peer_uid.is_empty() || peer_uid == conn.my_uid {
+                        continue;
+                    }
+                    let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await else { continue };
+                    let Some(offered) = v["mac"].as_str() else { continue };
+                    if !filament_peerloop::send::engine::peer_proof_ok(
+                        &secret,
+                        &peer_uid,
+                        &conn.my_uid,
+                        &my_fp,
+                        &their_fp,
+                        offered,
+                    ) {
+                        continue;
+                    }
+                    proven_send.insert(pid.clone());
+                    if !conn.is_active(&pid) {
+                        if let Some(old) = conn.active.clone() {
+                            ui::debug(&format!(
+                                "send: {pid} proved it is the target; releasing the slot held by {old}"
+                            ));
+                            conn.drop_link(&old);
+                        }
+                        conn.active = Some(pid.clone());
+                        warm_fell_back = false;
+                    }
+                    // Re-run the ready arm so our proof and the offers go out
+                    // on this link through the one path that owns them.
+                    if let Some(t) = conn.transport_of(&pid) {
+                        let _ = tx.send(Ev::sourced_channel_ready(pid.clone(), t));
+                    }
                 }
                 // C27: their verdict on our identity proof. false = they have
                 // no memory of us, stop acting like a known device.
@@ -3956,6 +4049,18 @@ const WARM_RETRY_WINDOW: Duration = Duration::from_secs(30);
 /// whole-file `delivery-ack` decides what is done.
 const WARM_FLUSH_BOUND: Duration = Duration::from_secs(5);
 
+/// May files be offered on this link yet? ONE decision, used at the point of
+/// use so no state transition (adoption, a reconnect, a channel match) can
+/// stand in for proof. `link_may_carry` covers transports that authenticated
+/// themselves (a direct link is keyed by the pair secret, a LAN link carries
+/// its reservation) or a link whose identity is proven; `proven` is a passing
+/// pair-proof or a key-possession answer received on THIS link; `fleet_proven`
+/// is a verified fleet hello. A roster channel hash is a dial hint and appears
+/// nowhere in this input.
+pub(crate) fn may_offer_on(link_may_carry: bool, proven: bool, fleet_proven: bool) -> bool {
+    link_may_carry || proven || fleet_proven
+}
+
 /// Whether the active link is the daemon's warm link.
 fn warm_rides(conn: &Conn, warm_pid: Option<&str>) -> bool {
     warm_pid.is_some_and(|w| conn.is_active(w))
@@ -4276,5 +4381,24 @@ mod remember_capture_pin {
             "the remember arm must pass this link's code authority to the check"
         );
         assert!(!arm.contains("check_expose("), "the remember arm checks only through check_remember_expose");
+    }
+}
+
+/// The gate's contract, as a matrix. The first row is the 2026-12-07 incident:
+/// only the roster channel matched, nothing was proved, so no offer may leave.
+/// Revert arm: let the ready arm offer on `is_active` alone (true when adoption
+/// claimed the slot); the first row then fails.
+#[cfg(test)]
+mod offer_gate_tests {
+    use super::may_offer_on;
+
+    #[test]
+    fn nothing_is_offered_on_a_channel_match_that_never_proved() {
+        assert!(!may_offer_on(false, false, false), "a channel match alone must offer nothing");
+        assert!(may_offer_on(false, true, false), "a passing pair-proof may offer");
+        assert!(may_offer_on(true, false, false), "a direct or LAN link authenticates itself");
+        assert!(may_offer_on(false, false, true), "a verified fleet hello may offer");
+        // A direct link and a proof together are still fine.
+        assert!(may_offer_on(true, true, false));
     }
 }

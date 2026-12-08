@@ -1140,6 +1140,31 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
 }
 
 impl Conn {
+    /// May this link carry a SEND to its target yet? Only a transport that
+    /// authenticated itself, or a link that proved the device key:
+    ///
+    /// - a code ceremony authenticated the session;
+    /// - a direct link is keyed by the pair secret (its QUIC handshake proved
+    ///   possession);
+    /// - a LAN link carries its authenticated device reservation;
+    /// - anything else must reach an authenticated device key, which means the
+    ///   peer proved the pairing secret over THIS link and passed the identity
+    ///   possession challenge, or its overlay announce proved its key.
+    ///
+    /// A roster channel hash only says which link might be the device. It is a
+    /// dial hint and never authority, so the matches on `expected_secret` that
+    /// select a target do not satisfy this. Callers ask at the POINT OF USE,
+    /// immediately before writing an offer or any file metadata.
+    pub fn link_may_carry(&self, pid: &str, use_code: bool) -> bool {
+        if use_code {
+            return true;
+        }
+        let Some(l) = self.links.get(pid) else { return false };
+        l.direct
+            || l.lan_binding.is_some()
+            || crate::access_gate::peer_device_key(l).is_some()
+    }
+
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
     /// the device key). Recorded on the link so the access engine can decide
     /// on it and a warm request can be placed by it; a link that already
@@ -1795,7 +1820,7 @@ impl Conn {
                 return Ok(self.is_active(&old_sid));
             }
             self.log.debug(&format!("{name} reconnected, superseding old link"));
-            let was_active = self.is_active(&old_sid);
+            let _was_active = self.is_active(&old_sid);
             let secret = self
                 .links
                 .get(&old_sid)
@@ -1804,9 +1829,9 @@ impl Conn {
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
-            if was_active {
-                self.note_active(&peer_id);
-            }
+            // The replacement link has proved nothing yet, so it does not
+            // inherit the slot: it claims it through `link_may_carry`, after it
+            // proves, exactly like any other link.
             self.establish_as(v.clone(), None).await?;
             return Ok(self.is_active(&peer_id));
         }
@@ -1852,7 +1877,15 @@ impl Conn {
         if want_active && !binding_allows {
             self.log.debug("tunlion: ADOPT refused: peer is not the authenticated code sender");
         }
+        // A send target must be a link that can actually carry the send: a
+        // roster channel hash can make a link look like the device, so claiming
+        // the slot on adoption is what let an unproven session take the target
+        // before the point-of-use gate ever ran. A code-receive session
+        // authenticated by its ceremony may claim; every other link must
+        // authenticate itself or prove.
+        let may_carry_now = self.link_may_carry(&peer_id, self.active_binding.is_some());
         if want_active
+            && may_carry_now
             && binding_allows
             && (self.active.is_none() || active_deferred)
             && self.targetable(&name, peer_uid.as_deref())

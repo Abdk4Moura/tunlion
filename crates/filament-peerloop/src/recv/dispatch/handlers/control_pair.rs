@@ -251,6 +251,24 @@ impl RecvLoop<'_> {
                     }
                 }
             }
+            // Answer the prover on this link. A sender that waits for OUR
+            // proof before it offers has only our proof to go on, and a
+            // receiver that never bound this link at ChannelReady sent none.
+            // Only in that case: two peers that both proved proactively must
+            // not answer each other forever.
+            if conn.link(&pid).is_some_and(|l| l.expected_secret.is_none()) {
+                if let Some(t) = conn.transport_of(&pid) {
+                    let mac = proof_for(
+                        secret.as_str(),
+                        &conn.my_uid,
+                        &conn.my_uid,
+                        &peer_uid,
+                        &my_fp,
+                        &their_fp,
+                    );
+                    let _ = t.send_control(&json!({ "type": "pair-proof", "mac": mac })).await;
+                }
+            }
             log.say(&format!("identity verified: '{n}' (auto-accepting)"));
             unrecognized_pids.remove(&pid);
             true

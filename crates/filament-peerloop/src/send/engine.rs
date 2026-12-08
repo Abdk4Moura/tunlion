@@ -302,7 +302,7 @@ fn may_carry(use_code: bool, direct: bool, lan: bool, proven: bool) -> bool {
 /// Is `offered` the peer's proof of the pairing secret over THIS link? The MAC
 /// covers the prover's uid and both DTLS fingerprints, so a proof made for
 /// another link, or by a session that does not hold the secret, does not match.
-fn peer_proof_ok(
+pub fn peer_proof_ok(
     secret: &str,
     peer_uid: &str,
     my_uid: &str,
@@ -1037,7 +1037,31 @@ async fn drive_over(
                     let link = conn.link(&pid);
                     let direct = link.is_some_and(|l| l.direct);
                     let lan = link.is_some_and(|l| l.lan_binding.is_some());
-                    if proves && may_carry(use_code, direct, lan, peer_proven.contains(&pid)) {
+                    // Prove ourselves BEFORE asking for the slot: the proof is
+                    // an HMAC over this link, carries no file information, and
+                    // a receiver that never bound the link answers only in
+                    // response to it. Nothing is offered until it proves back.
+                    if proves && !direct && !use_code {
+                        if let Some(sec) = link.and_then(|l| l.expected_secret.as_ref().map(|(_, s)| s.clone())) {
+                            if let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await {
+                                if let Some(l) = conn.link(&pid) {
+                                    t.send_control(&json!({
+                                        "type": "pair-proof",
+                                        "mac": proof_for(&sec, &conn.my_uid, &conn.my_uid, l.uid.as_deref().unwrap_or(""), &my_fp, &their_fp),
+                                    }))
+                                    .await
+                                    .map_err(internal)?;
+                                }
+                            }
+                        }
+                    }
+                    if proves
+                        && (may_carry(use_code, direct, lan, peer_proven.contains(&pid))
+                            || key_gate.is_some())
+                    {
+                        // A key-possession target (a browser) is claimed only so
+                        // the challenge below can be sent; nothing is offered
+                        // until that challenge is answered.
                         conn.active = Some(pid.clone());
                     }
                 }
@@ -1091,6 +1115,19 @@ async fn drive_over(
                     }
                     continue;
                 }
+                // Point of use: whatever made this link active (adoption, a
+                // reconnect, a channel match), an unproven channel-bound link
+                // carries nothing. A direct link is keyed by the pair secret, a
+                // LAN link by its reservation, a code ceremony authenticated the
+                // session, and anything else must have passed the peer's proof
+                // or the key-possession challenge above.
+                let (direct, lan) = conn
+                    .link(&pid)
+                    .map(|l| (l.direct, l.lan_binding.is_some()))
+                    .unwrap_or((false, false));
+                if !may_carry(use_code, direct, lan, peer_proven.contains(&pid)) {
+                    continue;
+                }
                 offer_unfinished(&outgoing, &t).await?;
             }
             Ev::Control(pid, v) => match v["type"].as_str() {
@@ -1108,6 +1145,9 @@ async fn drive_over(
                     let gate = key_gate.as_mut().expect("checked");
                     match gate.answer(&pid, &v, fps.as_ref().map(|(a, b)| (a.as_str(), b.as_str()))) {
                         KeyAnswer::Proven => {
+                            // The challenge was answered over this link: the
+                            // peer proved the device key, so it may carry now.
+                            peer_proven.insert(pid.clone());
                             if let Some(t) = conn.transport_of(&pid) {
                                 established = true;
                                 last_activity = Instant::now();
@@ -1232,6 +1272,11 @@ async fn drive_over(
                         continue;
                     }
                     let peer_uid = l.uid.clone().unwrap_or_default();
+                    // Our own install's proof is not evidence: a self-connect
+                    // never names the target.
+                    if peer_uid.is_empty() || peer_uid == conn.my_uid {
+                        continue;
+                    }
                     let Some((my_fp, their_fp)) = conn.proof_fps(&pid).await else { continue };
                     let Some(offered) = v["mac"].as_str() else { continue };
                     if !peer_proof_ok(&secret, &peer_uid, &conn.my_uid, &my_fp, &their_fp, offered) {
