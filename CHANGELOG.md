@@ -28,8 +28,9 @@ release build failed and nothing was published under it.
   recovery phrase approves the addition once. After that, owner actions on
   that Mac ask `Confirm with Touch ID? [Y/n]` before the owner-device key and
   the phrase. The key is device-bound, so it is not a recovery method: keep
-  the phrase. A missing helper, a cancelled prompt or a signature that does
-  not verify falls back to the same prompts as before.
+  the phrase. A missing helper, a helper that is not the one this build
+  shipped, a cancelled prompt or a signature that does not verify falls back
+  to the same prompts as before.
 
 - tunlion no longer touches the system ssh setup on any device. It never
   writes under `/etc/ssh`, never edits `sshd_config` (no `ListenAddress`

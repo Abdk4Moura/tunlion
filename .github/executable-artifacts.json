@@ -1383,6 +1383,17 @@
           "topology": "two-leased-hosts"
         }
       ]
+    },
+    {
+      "path": "cli/macos/touchid/build.sh",
+      "disposition": "required",
+      "entrypoint": "bash cli/macos/touchid/build.sh selftest out/selftest",
+      "matrix": [
+        {
+          "platform": "macos",
+          "topology": "unit"
+        }
+      ]
     }
   ],
   "verdict_debt": [

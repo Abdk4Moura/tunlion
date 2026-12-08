@@ -853,8 +853,14 @@ jobs:
         if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'workflow_dispatch' && matrix.target == 'aarch64-apple-darwin' }}
         shell: bash
         run: |
-          swiftc -O -target arm64-apple-macos11 -o "target/${{ matrix.target }}/release/tunlion-touchid" cli/macos/touchid/main.swift
-          chmod +x "target/${{ matrix.target }}/release/tunlion-touchid"
+          set -euo pipefail
+          # Build the helper first, then the CLI with its digest pinned, so the
+          # two files in the archive are the pair a release ships.
+          bash cli/macos/touchid/build.sh helper aarch64-apple-darwin "target/${{ matrix.target }}/release/tunlion-touchid"
+          export TUNLION_TOUCHID_HELPER="$PWD/target/${{ matrix.target }}/release/tunlion-touchid"
+          # No sccache: the pin is an environment value the cached compile did
+          # not see, so this build must not reuse its output.
+          (cd cli && RUSTC_WRAPPER= cargo build --profile "$BUILD_PROFILE" --target "${{ matrix.target }}")
           codesign --force --sign - "target/${{ matrix.target }}/release/tunlion"
           codesign --force --sign - "target/${{ matrix.target }}/release/tunlion-touchid"
           codesign --verify --strict "target/${{ matrix.target }}/release/tunlion"

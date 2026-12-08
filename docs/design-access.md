@@ -259,6 +259,9 @@ verifier as a real passkey. Three honest notes:
   losing the Mac loses it. The phrase stays. A key whose credential is not
   live, a missing helper, a refused prompt or a signature that does not verify
   all fall through to the existing prompts; nothing weaker is accepted.
+- The CLI pins the helper's digest when it is built: it runs only the helper
+  its own release shipped, and a helper that changed or is not the pinned
+  shape is refused, falling through like a missing one.
 
 **The phrase is the ultimate authority; the primary-device key and passkeys
 do the routine work.** They can make any routine decision on behalf of any of

@@ -7,10 +7,11 @@
 //! around the helper's signature, self-verifies it with the verifier every
 //! device uses, and stores nothing but the sealed key file and its public key.
 //!
-//! Everything here fails closed. A helper that is missing, a key file that is
-//! absent, a cancel at the system prompt, a signature that does not verify, or
-//! a platform without the helper all return an error, and the caller asks for
-//! the owner-device key or the recovery phrase exactly as before.
+//! Everything here fails closed. A helper that is missing or not the one this
+//! build pinned, a key file that is absent, a cancel at the system prompt, a
+//! signature that does not verify, or a platform without the helper all return
+//! an error, and the caller asks for the owner-device key or the recovery
+//! phrase exactly as before.
 //!
 //! Honest about the bytes: `clientDataJSON` names
 //! `https://tunlion.autumated.com` although no browser ran, and the user
@@ -123,9 +124,52 @@ pub(crate) fn signed_object_with(
     Ok(Signed { object, signer: checked, sig: encoded })
 }
 
-/// Whether the helper is installed beside this binary.
+/// The digest of a helper file: SHA-256 over the domain and the Mach-O bytes
+/// the pin covers (see touchid_digest.rs). `Err` says why the file is not a
+/// helper this build can check.
+pub(crate) fn helper_digest(file: &[u8]) -> Result<String, String> {
+    let covered = crate::touchid_digest::covered_bytes(file)?;
+    let mut h = Sha256::new();
+    h.update(crate::touchid_digest::DIGEST_DOMAIN);
+    h.update(&covered);
+    Ok(hex::encode(h.finalize()))
+}
+
+/// The digest pinned at build time from the helper the release ships; only a
+/// macOS build made with TUNLION_TOUCHID_HELPER has one (build.rs).
+fn pinned_digest() -> Option<&'static str> {
+    option_env!("TUNLION_TOUCHID_DIGEST")
+}
+
+/// Whether this build pins a helper at all. A macOS build without a pin has no
+/// Touch ID: it never runs an unchecked helper.
+pub(crate) fn build_has_helper() -> bool {
+    pinned_digest().is_some()
+}
+
+/// Whether the helper is installed beside this binary and this build pins it.
 pub(crate) fn available() -> bool {
-    crate::platform::touchid::available()
+    build_has_helper() && crate::platform::touchid::available()
+}
+
+/// Check a helper file against `pinned`: it must parse as the thin Mach-O the
+/// pin covers and hash to the same digest. Prose only, because the caller
+/// prints this after "Touch ID did not sign:".
+fn check_helper_against(path: &Path, pinned: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|_| "the Touch ID helper could not be read".to_string())?;
+    let digest = helper_digest(&bytes).map_err(|why| format!("the Touch ID helper is unusable ({why})"))?;
+    if digest != pinned {
+        return Err("the Touch ID helper is not the one this build was made with".to_string());
+    }
+    Ok(())
+}
+
+/// Check the helper at `path` before running it. A build without a pin, an
+/// unreadable file, one that is not the pinned shape, or one changed by a byte
+/// all fail closed.
+pub(crate) fn check_helper(path: &Path) -> Result<(), String> {
+    let pinned = pinned_digest().ok_or_else(|| "this build carries no Touch ID helper".to_string())?;
+    check_helper_against(path, pinned)
 }
 
 /// Create a key here: the helper writes the sealed key (0600) and returns its
@@ -205,5 +249,83 @@ mod tests {
         std::fs::write(paths(&dir).public, hex::encode([9u8; 33])).unwrap();
         assert!(stored_public_key(&dir).is_none(), "not a P-256 point");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pin covers code and load commands, and nothing a re-signing
+    /// rewrites: a different signature of a different size hashes the same,
+    /// while one changed byte before it does not.
+    #[test]
+    fn the_pin_covers_code_and_ignores_a_re_signing() {
+        let a = crate::touchid_digest::test_image_signed(100);
+        let mut b = crate::touchid_digest::test_image_signed(180);
+        let n = b.len();
+        b[n - 180..].fill(0x5a);
+        assert_ne!(a, b);
+        assert_eq!(helper_digest(&a).unwrap(), helper_digest(&b).unwrap());
+
+        let covered = crate::touchid_digest::covered_bytes(&a).unwrap().len();
+        let mut changed = a.clone();
+        changed[covered / 2] ^= 1;
+        assert_ne!(helper_digest(&a).unwrap(), helper_digest(&changed).unwrap());
+        assert!(helper_digest(b"#!/bin/sh\nexit 0\n").is_err(), "a script is not a Mach-O");
+    }
+
+    /// A helper that changed, is not the pinned shape, or cannot be read is
+    /// refused, and the refusal is prose the prompt can print.
+    #[test]
+    fn a_helper_that_changed_or_does_not_parse_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunlion-touchid-pin-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tunlion-touchid");
+        let image = crate::touchid_digest::test_image();
+        std::fs::write(&path, &image).unwrap();
+        let pin = helper_digest(&image).unwrap();
+        check_helper_against(&path, &pin).expect("the test image is the pinned shape");
+        assert!(check_helper_against(&path, &"0".repeat(64)).unwrap_err().contains("not the one"));
+
+        let covered = crate::touchid_digest::covered_bytes(&image).unwrap().len();
+        let mut changed = image;
+        changed[covered / 2] ^= 1;
+        std::fs::write(&path, &changed).unwrap();
+        let e = check_helper_against(&path, &pin).unwrap_err();
+        assert_eq!(e, "the Touch ID helper is not the one this build was made with");
+
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        let e = check_helper_against(&path, &pin).unwrap_err();
+        assert!(e.contains("unusable") && e.contains("Mach-O"), "{e}");
+
+        let e = check_helper_against(&dir.join("missing"), &pin).unwrap_err();
+        assert!(e.contains("could not be read"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Run by the macOS helper workflow: this test binary was built with the
+    /// pin (TUNLION_TOUCHID_HELPER) and the helper was copied beside it. One
+    /// changed byte is refused before the helper runs, and the caller's line
+    /// stays prose.
+    #[cfg(touchid_ci)]
+    #[test]
+    fn a_changed_helper_is_refused_before_it_runs() {
+        let helper = std::env::current_exe().unwrap().parent().unwrap().join("tunlion-touchid");
+        let original = std::fs::read(&helper).unwrap();
+        check_helper(&helper).expect("the helper beside this test binary is the pinned one");
+
+        let covered = crate::touchid_digest::covered_bytes(&original).unwrap().len();
+        let mut changed = original.clone();
+        changed[covered / 2] ^= 1;
+        std::fs::write(&helper, &changed).unwrap();
+        let refused = check_helper(&helper);
+        std::fs::write(&helper, &original).expect("restore the helper");
+
+        let why = refused.unwrap_err();
+        let line = crate::owner_proof::touchid_failure_line(&anyhow::anyhow!("{why}"));
+        crate::ui::say(&line);
+        assert_eq!(why, "the Touch ID helper is not the one this build was made with");
+        assert!(line.starts_with("  Touch ID did not sign: "), "{line}");
+        assert!(line.ends_with(". Use another owner credential."), "{line}");
+        assert!(!line.contains('`'), "the line offers no command: {line}");
     }
 }

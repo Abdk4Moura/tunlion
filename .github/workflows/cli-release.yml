@@ -55,9 +55,21 @@ jobs:
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup target add ${{ matrix.target }}
+      - name: Build the Touch ID helper (macOS)
+        if: contains(matrix.target, 'apple-darwin')
+        shell: bash
+        run: |
+          # A Secure Enclave key behind Touch ID, beside the CLI in the tarball
+          # and in the Homebrew bin. Built for the artifact's own architecture:
+          # the Intel artifact is cross-built from the arm64 runner. The CLI is
+          # built with this file pinned below, so the two must be the same bytes.
+          mkdir -p out
+          bash cli/macos/touchid/build.sh helper "${{ matrix.target }}" out/tunlion-touchid
       - name: Build
         working-directory: cli
         shell: bash
+        env:
+          TUNLION_TOUCHID_HELPER: ${{ contains(matrix.target, 'apple-darwin') && format('{0}/out/tunlion-touchid', github.workspace) || '' }}
         run: |
           export TUNLION_BUILD_SHA="${GITHUB_SHA::7}"
           export TUNLION_BUILD_DATE="$(date -u +%Y-%m-%d)"
@@ -80,18 +92,6 @@ jobs:
             echo "::error::dev-debug profiling logging leaked into the release binary"; exit 1
           fi
           echo "release binary clean of dev-debug profiling logging"
-      - name: Build the Touch ID helper (macOS)
-        if: contains(matrix.target, 'apple-darwin')
-        shell: bash
-        run: |
-          # A Secure Enclave key behind Touch ID, beside the CLI in the tarball
-          # and in the Homebrew bin. Built for the artifact's own architecture:
-          # the Intel artifact is cross-built from the arm64 runner.
-          arch=arm64
-          [[ "${{ matrix.target }}" == x86_64-* ]] && arch=x86_64
-          mkdir -p out
-          swiftc -O -target "${arch}-apple-macos11" -o out/tunlion-touchid cli/macos/touchid/main.swift
-          chmod +x out/tunlion-touchid
       - name: Package (unix)
         if: runner.os != 'Windows'
         shell: bash
