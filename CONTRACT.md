@@ -1458,7 +1458,12 @@ device's local settings or switches.
   member's nonce, time), re-verified by every receiver, and recorded by a device
   enrolled with owner proof that is not cut. Use counts are settled by recorder
   time. Key-joined devices are explicit-only peers and never count as hearing
-  from the mesh. A key never carries owner powers.
+  from the mesh. An ephemeral membership ends on the device's departure, or
+  after 30 minutes unheard. A `Left` counts only for a device that has not
+  heard the member since the record's time, so a member that slept while others
+  kept hearing its lease cannot end that lease (model: DEPARTURE). A device
+  that never heard the member honours the record locally: cross-member liveness
+  is not gossiped yet. A key never carries owner powers.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is

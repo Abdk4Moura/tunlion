@@ -172,6 +172,8 @@ pub enum Object {
     Redeem { key_id: Id, device: Id, nonce: u64, at: Time, signed_by: Option<Id>, recorder: Id },
     KeyRevoke { key_id: Id, at: Time, signer: Signer },
     /// An ephemeral device's departure, signed by the member that saw it go.
+    /// It counts only for a device that has not heard `device` since `at`
+    /// (DEPARTURE); `World::seen` is that evidence, never `Local`.
     Left { device: Id, at: Time, signer: Id },
     /// Items signed together with one confirmation; they count whole or not at
     /// all, and never carry credential changes.
@@ -293,6 +295,10 @@ pub struct World {
     pub interfaces: BTreeMap<Id, Interfaces>,
     /// The overlay ranges, IPv4 and IPv6. Never routed.
     pub overlays: Vec<Prefix>,
+    /// When THIS device last heard from each peer, by device ID. A departure
+    /// record counts only for a member this device has not heard since
+    /// (DEPARTURE); it is never the peer's own view, which `Local` holds.
+    pub seen: BTreeMap<Id, Time>,
     /// How long a mesh device may go without hearing from its mesh before it
     /// refuses outsiders.
     pub window: Time,

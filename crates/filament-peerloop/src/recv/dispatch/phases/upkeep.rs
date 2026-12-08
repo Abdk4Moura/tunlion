@@ -476,6 +476,12 @@ impl RecvLoop<'_> {
         store_lane.write(move || {
             match cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
+                // The recorder's liveness map: the key this link authenticated
+                // (peer_device_key). The gossip path also records the
+                // L3-verified key it accepts, immediately before applying a
+                // departure; the two views can differ on an L3-only link. It
+                // covers key-joined members, which never gossip with us.
+                let _ = ps.record_seen(&last_seen_snap);
                 if let Some(sk) = self_key {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),
@@ -498,9 +504,9 @@ impl RecvLoop<'_> {
                         );
                         if ps.insert_signed(&signed).is_ok() {
                             log_for_lane.say(&format!(
-                                "ephemeral device {} left (unheard for {} minutes); departure recorded by this device {}",
+                                "ephemeral device {} left (unheard for {}s); departure recorded by this device {}",
                                 &crate::access_store::device_id(&dk)[..16],
-                                crate::authkey_access::EPHEMERAL_UNHEARD_SECS / 60,
+                                crate::test_hooks::ephemeral_unheard_secs(),
                                 &crate::access_store::device_id(&sk)[..16],
                             ));
                         }

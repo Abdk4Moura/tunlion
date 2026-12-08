@@ -112,6 +112,11 @@ Invariants:
   KEYJOIN     a device in the mesh without an owner-proof enrolment holds a
               redemption that ground truth accepts: signed with the key's secret,
               recorded by an owner-enrolled device that is not cut, in time
+  DEPARTURE   an ephemeral key membership ends at a departure record only for a
+              device that has not heard the member since the record's time; a
+              device that never heard the member honours the record. Cross-member
+              liveness is not gossiped yet, so a member that slept while others
+              kept hearing it cannot be ended by their record
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -157,7 +162,9 @@ Invariants:
               an unfreeze naming an item acts as on the object signed alone
   HISTVIEW    a device counts another's history only as a chain it walked by
               `prev` from the lowest entry it holds, with its held head on it;
-              a fork, a break or a lost head is an alert, and then nothing counts
+              a fork, a break at or below the held head or a lost head is an
+              alert, and then nothing counts. A gap above the held head is
+              incomplete: nothing above it is judged and the head does not move
   FILTER      the inbound filter: a foreign source only as the return of a flow we
               opened through that peer; our addresses only on ports the engine
               allows; never another overlay address; a routed address only under
@@ -331,9 +338,12 @@ def expand(objs, mutant=None):
 class Engine:
     """The reference decision. Pure: held objects, local settings, now."""
 
-    def __init__(self, objs, local, now):
+    def __init__(self, objs, local, now, seen=None):
         self.now = now
         self.local = local
+        # What THIS device has heard from each peer (not the peer's own view,
+        # which `local` holds): a departure is judged against it.
+        self.seen = dict(seen or {})
         self.objs = expand(objs, MUTANT)
         self.set = set(self.objs)
         self.by = {}
@@ -713,8 +723,14 @@ class Engine:
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or after 30 minutes unheard by any
                 # owner-enrolled member; the member signs the departure
+                # A departure ends an ephemeral membership only when this
+                # device has not heard the member since it was signed: a member
+                # that slept while others kept hearing the device must not end
+                # it (DEPARTURE).
                 lefts = [x[2] for x in self.of("left") if x[1] == d and x[2] >= firsts[d]
-                         and self.owner_enrolled(x[-1])]
+                         and self.owner_enrolled(x[-1])
+                         and (MUTANT == "departure-after-heard"
+                              or self.seen.get(d, 0) <= x[2])]
                 if lefts:
                     until = min(until, min(lefts))
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
@@ -2337,6 +2353,24 @@ def batch_check():
 
 
 # --- auth keys: redemption, recorders, use counts ---------------------------------------
+
+def departure_check(mutant=None):
+    """One ephemeral membership, one departure, three histories of hearing it."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), 1, 10, True, "pub-k1", "pk1")   # ephemeral
+    red = ("redeem", "k1", "x1", 3, 2, "sig:pub-k1", "pop")          # admitted at seq clock 3
+    left = ("left", "x1", 5, "pop")                                   # pop signs a departure at 5
+    # what THIS device heard from the member: before the departure (or never),
+    # the record stands; after it, the record is contradicted and does not count
+    cases = ((0, False), (4, False), (7, True))
+    for n, (heard, survives) in enumerate(cases, 1):
+        joins = Engine(objs + [key, red, left], local, 8, seen={"x1": heard}).key_join("x1")
+        live = joins is not None and joins[0] > 8
+        if live != survives:
+            return n, ("DEPARTURE violated: a departure ended a membership this device "
+                       "had heard the member on the far side of")
+    return len(cases), None
+
 
 def authkey_check():
     """Exhaustive over small sets of redemptions: forged proofs, recorders that
@@ -4213,7 +4247,8 @@ def main(argv):
         return 0
     checks = [("owner shell", owner_shell_grant_check), ("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
-              ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
+              ("authkeys", authkey_check), ("departure", departure_check),
+              ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check)]
@@ -4287,6 +4322,12 @@ def main(argv):
             ok &= report(m + " (allowance)", "ALLOWANCE", what, with_mutant(m, allowance_check)[1])
         for m, what in AUTHKEY_MUTANTS:
             ok &= report(m + " (keys)", "KEYJOIN", what, with_mutant(m, authkey_check)[1])
+        ok &= report(
+            "departure-after-heard",
+            "DEPARTURE",
+            "a departure signed while others kept hearing the member ends its membership",
+            with_mutant("departure-after-heard", departure_check)[1],
+        )
         ok &= report("keep-all", "STOLEN", "the removal keeps what the thief added", with_mutant("keep-all", stolen_check))
         for m, what in BATCH_MUTANTS:
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))

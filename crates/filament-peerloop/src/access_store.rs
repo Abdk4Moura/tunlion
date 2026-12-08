@@ -140,6 +140,12 @@ pub struct LocalState {
     pub root: Option<String>,
     /// Last UTC seconds this device heard from an owner-enrolled mesh member.
     pub last_heard: u64,
+    /// When this device last heard from each peer, by device ID. A departure
+    /// record only ends a member this device has not heard since (see
+    /// `Engine::key_join`); cross-member liveness needs a gossiped object and
+    /// is not represented here.
+    #[serde(default)]
+    pub seen: BTreeMap<String, u64>,
     /// "Only what I explicitly expose" (`None` defaults to on for owner devices).
     pub explicit_only: Option<bool>,
     /// "Only accept decisions made on this device".
@@ -340,6 +346,11 @@ pub fn bridge_store(
 
     let mut world = World {
         own_mesh: hash_id(store.root()),
+        seen: local_state
+            .seen
+            .iter()
+            .map(|(id, at)| (id.clone(), (*at).min(i64::MAX as u64) as i64))
+            .collect(),
         device_groups,
         listening,
         interfaces,
@@ -1544,6 +1555,18 @@ impl GossipMsg {
             | GossipMsg::Want { root, .. }
             | GossipMsg::Objects { root, .. } => *root,
         }
+    }
+
+    /// Whether this message carries a departure record: the object a judge
+    /// must weigh against what it has heard, not against what it last
+    /// persisted.
+    pub fn carries_left(&self) -> bool {
+        let GossipMsg::Objects { objects, .. } = self else {
+            return false;
+        };
+        objects
+            .iter()
+            .any(|raw| Signed::decode(raw).is_ok_and(|s| matches!(s.object, Object::Left { .. })))
     }
 
     pub fn to_json(&self) -> Value {
@@ -2886,6 +2909,28 @@ impl PersistentAccessStore {
         write_local_state(&self.local_path, &self.local_state)
     }
 
+    /// Record what this device has heard from each peer. This is the evidence a
+    /// departure record is judged against (DEPARTURE): it comes from authenticated
+    /// traffic of any kind (a link from that device key, gossip or exec), never
+    /// from the peer's own claim, and only advances.
+    pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>) -> Result<()> {
+        let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
+        let mut dirty = false;
+        for (dk, at) in seen {
+            let id = device_id(dk);
+            if self.local_state.seen.get(&id).is_none_or(|t| *at > *t) {
+                self.local_state.seen.insert(id, *at);
+                dirty = true;
+            }
+        }
+        if !dirty {
+            return Ok(());
+        }
+        self.revision = self.revision.saturating_add(1);
+        write_local_state(&self.local_path, &self.local_state)
+    }
+
     pub fn update_local_settings(&mut self, f: impl FnOnce(&mut LocalState)) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
@@ -3172,6 +3217,11 @@ impl PersistentAccessStore {
                 local_dirty = true;
             }
             if let Some(pk) = peer_key {
+                let id = device_id(pk);
+                if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
+                    self.local_state.seen.insert(id, now);
+                    local_dirty = true;
+                }
                 let (res, audit_dirty) =
                     self.audit_and_update_local_unlocked(pk, step.peer_reported_head, now);
                 audit = Some(res);
@@ -3198,6 +3248,25 @@ impl PersistentAccessStore {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
         self.apply_gossip_unlocked(self_key, peer_key, scope, msg, now)
+    }
+
+    /// Apply one gossip message with this device's live, authenticated links
+    /// recorded as heard now. A departure record carried in the message is
+    /// judged on that evidence; without this it can arrive faster than the
+    /// periodic `seen` snapshot and end a membership this device can still
+    /// reach.
+    pub fn apply_gossip_with_live_seen(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        peer_key: &DeviceKey,
+        msg: GossipMsg,
+        live: &BTreeMap<[u8; 32], u64>,
+        now: u64,
+    ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
+        if msg.carries_left() && msg.root() == *self.store().root() {
+            self.record_seen(live)?;
+        }
+        self.apply_gossip_verified(self_key, peer_key, msg, now)
     }
 
     /// Apply one incoming gossip message, automatically determining the peer's
@@ -3227,6 +3296,11 @@ impl PersistentAccessStore {
             let mut local_dirty = false;
             if now > self.local_state.last_heard {
                 self.local_state.last_heard = now;
+                local_dirty = true;
+            }
+            let id = device_id(peer_key);
+            if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
+                self.local_state.seen.insert(id, now);
                 local_dirty = true;
             }
             let (res, audit_dirty) =
