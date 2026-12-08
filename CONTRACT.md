@@ -1505,22 +1505,26 @@ device, how long, and a note.
 - **The one touch is the card.** The signed answer equals what the card showed:
   its verbs within the ask, a length the card offers, and the end it signs is
   the end it shows. The card offers 1 hour, today, 7 days and 30 days; a plain
-  length the ask named is offered first when it is at most a year. One click
-  grants the asked length when it is at most 30 days, and 1 hour when the ask
-  named none or no end; otherwise the owner picks. No end is never offered. The
-  signer is the target device (its local person accepted on it) or the target
-  owner's person; the asker, the asker's own device and any other person count
-  for nothing.
+  length the ask named is offered first when it is at most a year, and today
+  ends at the next local midnight. One click grants the asked length when it is
+  at most 30 days, and 1 hour when the ask named none or no end; otherwise the
+  owner picks. No end is never offered. The signer is the target device (its
+  local person accepted on it) or the target owner's person; the asker, the
+  asker's own device and any other person count for nothing.
 - **Owner override.** The owner approves from anywhere for the owner's own
   devices and so overrides the local person; other people's devices decide for
   themselves. A local decline closes that request, and a re-ask is a new card.
-- **Lockdown** is the target's own state and is checked before any route.
-  While it is on the device refuses shell, exec, folders and forwarding with no
-  card, allows files, cuts open sessions, and pauses no passkey approval: an
-  answer made meanwhile is recorded and usable when lockdown ends. No incoming
-  answer and no remote approval switches it off.
-- **Withdraw** (Esc, or the asker's own decline) closes the request: nothing
-  accepts it later, and an answer to it counts for nothing.
+- **Lockdown** is the target's own state and is checked before any route. For a
+  request it refuses the request verbs that are not files: shell and folders get
+  no card, while files are allowed, and an answer made meanwhile is recorded and
+  usable when lockdown ends. The rest of lockdown (exec, forwarding, and cutting
+  open sessions) is the engine's and W6's, not claimed here. No incoming answer
+  and no remote approval switches it off.
+- **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
+  that can be accepted later, and an answer to it counts for nothing. The client
+  sends Esc as a withdraw; an asker's own decline is not an answer (the model
+  accepts a decline only from the target or its owner), so a client that offers
+  the asker a decline must send the withdraw.
 - **Expiry.** A request lives 24 h, 1 h for a shell ask, counted from when that
   request was made; a re-ask supersedes the old one and restarts the clock, and
   an answer after its TTL counts for nothing.
