@@ -184,7 +184,23 @@ pub(crate) fn remedy(code: Code, peer: &str, me: &str) -> (String, Option<String
 /// [`remedy`], with the re-invite read from the refusal's reason string: the
 /// one form every path has, so every path gives the same remedy.
 pub(crate) fn remedy_from_reason(code: Code, peer: &str, me: &str, reason: &str) -> (String, Option<String>) {
+    if let Some(text) = owner_device_shell_text(reason, peer, me) {
+        return (text, None);
+    }
     remedy_with(code, peer, me, reinvite_from_reason(reason).as_ref())
+}
+
+/// The remedy for a shell an owner device refused for want of a grant: in
+/// prose, naming both devices, with no command (the grant is made on that
+/// device, by its owner). `None` for any other reason. Pure.
+pub(crate) fn owner_device_shell_text(reason: &str, peer: &str, me: &str) -> Option<String> {
+    let text = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell).text("x");
+    let why = text.strip_prefix("x refused: ")?;
+    reason.trim().ends_with(why).then(|| {
+        format!(
+            "'{peer}' is an owner device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
+        )
+    })
 }
 
 /// [`remedy`], with what the acceptor said about an ended invitation.
@@ -471,6 +487,9 @@ pub(crate) fn explain_with(
     // The frame's fields when it had them, else what the reason carries:
     // the same acceptor record either way.
     let reinvite = reinvite.cloned().or_else(|| reinvite_from_reason(&reason));
+    if let Some(text) = owner_device_shell_text(&reason, peer, &me) {
+        return format!("{head}\n  {text}");
+    }
     match remedy_with(code, peer, &me, reinvite.as_ref()) {
         (text, Some(cmd)) => format!("{head}\n  {text}\n    {cmd}"),
         (text, None) => format!("{head}\n  {text}"),
@@ -540,6 +559,28 @@ mod tests {
             }
             assert!(!got.0.contains("with a fresh invitation"), "{}", got.0);
         }
+    }
+
+    /// A shell an owner device refused for want of a grant reads, on every
+    /// path, as prose naming both devices, with no command and no key.
+    #[test]
+    fn an_owner_device_refusal_names_devices_and_prints_no_command() {
+        let v = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell);
+        let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
+        assert_eq!(r.code, Code::NotGranted);
+        let text = explain("exec", "desk", &r.reason, Some(r.code), Some("laptop"));
+        let want = "'desk' is an owner device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
+        assert_eq!(text.lines().nth(1).map(str::trim), Some(want), "{text}");
+        assert_eq!(text.lines().count(), 2, "one head and one line of prose: {text}");
+        assert!(!text.contains("tunlion "), "no command to copy: {text}");
+        assert_eq!(remedy_from_reason(r.code, "desk", "laptop", &r.reason), (want.to_string(), None));
+        // Any other missing grant keeps its own remedy.
+        let none = filament_peerloop::refusal::Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::NoGrant),
+            "shell",
+            Some("laptop".into()),
+        );
+        assert_eq!(owner_device_shell_text(&none.reason, "desk", "laptop"), None);
     }
 
     #[test]

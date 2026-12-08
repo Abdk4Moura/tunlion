@@ -247,8 +247,6 @@ pub struct Local {
     /// "Only what I explicitly expose". `None` takes the default: on for owner
     /// devices, off otherwise.
     pub explicit_only: Option<bool>,
-    /// Admin rights on this device opened it to shell (owner devices).
-    pub admin_shell_open: bool,
     /// "Only accept decisions made on this device".
     pub local_only: bool,
     /// When this device left its mesh (`tunlion down` on a device that joined
