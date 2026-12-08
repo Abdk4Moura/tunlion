@@ -2326,7 +2326,8 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "other" | "touch" | "cancelled" => c.st.borrow_mut().focus = Some(key_of("4c8d2e10f7a2")),
         "unavailable" => c.st.borrow_mut().focus = Some(key_of("5d0e11c2aa77")),
         // The asker's own requests, on the page of the device they are for.
-        "ask" | "askwait" => sel(&c, "media-pc", true),
+        "ask" => sel(&c, "media-pc", true),
+        "askwait" => sel(&c, "studio", true),
         "askok" => sel(&c, "nas", true),
         "askno" => sel(&c, "jane", false),
         "joined" | "ended" => sel(&c, "kim", false),

@@ -160,7 +160,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     let ui = pop::AppWindow::new().unwrap();
     let st = pop::window::fixture(&ui, "A/askwait", false).unwrap();
     show(&ui);
-    assert!(by(&ui, "Waiting for media-pc to accept.", AccessibleRole::Text).is_some(), "the waiting line");
+    assert!(by(&ui, "Waiting for studio to accept.", AccessibleRole::Text).is_some(), "the waiting line");
     let calls = spy(&ui);
     button(&ui, "Withdraw").mock_single_click(PointerEventButton::Left);
     assert_eq!(calls.borrow().withdraw, [FIRST + 4]);
