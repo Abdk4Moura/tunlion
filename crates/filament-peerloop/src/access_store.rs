@@ -32,7 +32,7 @@ use secret_write::SecretFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tunlion_access::requests::{
-    answer_from, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
+    answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
     route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom,
     AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
 };
@@ -1051,7 +1051,13 @@ pub struct RequestRow {
     pub hash: Hash,
     pub asker: DeviceKey,
     pub target: DeviceKey,
+    /// The person's note (the text after the note's machine prefix), if any.
     pub note: Option<String>,
+    /// The asked length token the asker signed (`--for` word: `today`, `1h`,
+    /// `never`), when the request's note carries one. It keeps `today` from
+    /// being rebuilt as a number of hours; the caller falls back to
+    /// `until - at`.
+    pub wants: Option<String>,
     /// The request as the engine reads it (signed values only).
     pub held: HeldRequest,
     /// `tunlion_access::requests::state` over every held request and answer.
@@ -1141,8 +1147,10 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
                 hash: r.hash,
                 asker: r.asker,
                 target: r.target,
-                // The card shows the person's text, not the machine prefix.
+                // The card shows the person's text, not the machine prefix;
+                // the asked token survives as the card's length word.
                 note: note_text(r.note.as_deref()),
+                wants: asked_token(r.note.as_deref()),
                 held: r.held,
             }
         })
@@ -7717,11 +7725,14 @@ mod tests {
         let dir = TempDir::new("answer-gate");
         let (asker_kp, asker) = gen_ed25519();
         let (target_kp, target) = gen_ed25519();
-        let (mut ps, phrase) = request_mesh(&dir, &[asker, target]);
+        let (other_kp, other) = gen_ed25519();
+        let (mut ps, phrase) = request_mesh(&dir, &[asker, target, other]);
         let at = now_utc_secs();
 
+        // A second ask to the same target would supersede the first; these
+        // are independent requests, so they name different targets.
         let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
-        let folders = sign_ed(&asker_kp, request(asker, target, Verb::Folders, at));
+        let folders = sign_ed(&asker_kp, request(asker, other, Verb::Folders, at));
         let (files_hash, folders_hash) = (files.hash(), folders.hash());
         ps.insert_signed(&files).unwrap();
         ps.insert_signed(&folders).unwrap();
@@ -7739,9 +7750,9 @@ mod tests {
         let later_hash = later.hash();
         ps.insert_signed(&later).unwrap();
         // A second request: an accept and a decline both held mean declined.
-        let beaten = sign_ed(&target_kp, Object::Answer {
+        let beaten = sign_ed(&other_kp, Object::Answer {
             request: folders_hash,
-            scope: Some(answer_scope(asker, target, Verb::Folders, at + 600)),
+            scope: Some(answer_scope(asker, other, Verb::Folders, at + 600)),
         });
         let beaten_hash = beaten.hash();
         ps.insert_signed(&beaten).unwrap();
@@ -7776,7 +7787,7 @@ mod tests {
             engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)),
             (true, Reason::Grant)
         );
-        assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Folders)).0);
+        assert!(!engine.decide(&device_id(&other), &device_id(&asker), &Ask::Use(AccessVerb::Folders)).0);
     }
 
     /// REQ-WITHDRAW, bridge side: the asker's own `Answer` with no scope is
@@ -7787,11 +7798,14 @@ mod tests {
         let dir = TempDir::new("withdraw");
         let (asker_kp, asker) = gen_ed25519();
         let (target_kp, target) = gen_ed25519();
-        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let (other_kp, other) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target, other]);
         let at = now_utc_secs();
 
+        // Independent requests to different targets (a second ask to one
+        // target supersedes the first).
         let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
-        let folders = sign_ed(&asker_kp, request(asker, target, Verb::Folders, at));
+        let folders = sign_ed(&asker_kp, request(asker, other, Verb::Folders, at));
         let (files_hash, folders_hash) = (files.hash(), folders.hash());
         ps.insert_signed(&files).unwrap();
         ps.insert_signed(&folders).unwrap();
@@ -7802,9 +7816,9 @@ mod tests {
         let lost_hash = lost.hash();
         ps.insert_signed(&lost).unwrap();
         ps.insert_signed(&sign_ed(&asker_kp, Object::Answer { request: files_hash, scope: None })).unwrap();
-        let kept = sign_ed(&target_kp, Object::Answer {
+        let kept = sign_ed(&other_kp, Object::Answer {
             request: folders_hash,
-            scope: Some(answer_scope(asker, target, Verb::Folders, at + 600)),
+            scope: Some(answer_scope(asker, other, Verb::Folders, at + 600)),
         });
         let kept_hash = kept.hash();
         ps.insert_signed(&kept).unwrap();
@@ -7827,7 +7841,7 @@ mod tests {
         let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
         assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)).0);
         assert_eq!(
-            engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Folders)),
+            engine.decide(&device_id(&other), &device_id(&asker), &Ask::Use(AccessVerb::Folders)),
             (true, Reason::Grant)
         );
     }
@@ -8084,5 +8098,189 @@ mod tests {
             accepted.state,
             RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 12 * 3600) as i64 }
         );
+    }
+
+    /// A withdraw is the asker's own scope-None `Answer`; the sender's
+    /// outsider filter must not drop it, or the target never learns the ask
+    /// was withdrawn. It crosses gossip and the target records it.
+    #[test]
+    fn a_withdraw_crosses_gossip_to_the_target() {
+        let asker_dir = TempDir::new("withdraw-asker");
+        let target_dir = TempDir::new("withdraw-target");
+        let (asker_kp, asker) = gen_ed25519();
+        let (_, target) = gen_ed25519();
+        let (ps_target, _phrase) = request_mesh(&target_dir, &[target]);
+        let at = now_utc_secs();
+
+        // The asker's store: its signed request and its withdraw.
+        let mut ps_asker = PersistentAccessStore::open(asker_dir.0.as_path()).unwrap();
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps_asker.insert_signed(&req).unwrap();
+        let withdraw = sign_ed(&asker_kp, Object::Answer { request: req_hash, scope: None });
+        let withdraw_hash = withdraw.hash();
+        ps_asker.insert_signed(&withdraw).unwrap();
+
+        // What the asker may send the target, who is an outsider in the
+        // asker's store (it holds no mesh objects).
+        let visible: Vec<Hash> = ps_asker
+            .store()
+            .iter()
+            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None))
+            .map(|(h, _)| *h)
+            .collect();
+        assert!(visible.contains(&withdraw_hash), "the withdraw is sent to the target");
+        assert!(visible.contains(&req_hash), "the request is sent with it");
+        let raws: Vec<Vec<u8>> = visible
+            .iter()
+            .filter_map(|h| ps_asker.store().get(h).map(|s| s.encode()))
+            .collect();
+
+        let mut target_store = ps_target.store().clone();
+        let root = *target_store.root();
+        let step = handle_gossip_msg(
+            &mut target_store,
+            Some(&target),
+            GossipPeerScope::Outsider(asker),
+            GossipMsg::Objects { root, objects: raws },
+            &OwnerVerifier::tunlion(),
+            at,
+        );
+        assert!(step.inserted.contains(&withdraw_hash), "the target records the withdraw: {:?}", step.refused);
+        assert!(target_store.get(&withdraw_hash).is_some());
+
+        let rows = request_rows(&target_store, &target, ps_target.local_state(), at + 30);
+        assert_eq!(rows.iter().find(|r| r.hash == req_hash).unwrap().state, RequestState::Withdrawn);
+    }
+
+    /// REQ-CARD: a 1 h ask + a signed 14 d end is not the card, so it is not
+    /// accepted and grants nothing.
+    #[test]
+    fn a_card_end_must_be_an_offered_length() {
+        let dir = TempDir::new("card-lengths");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps.insert_signed(&req).unwrap();
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 14 * 86400)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let now = at + 60;
+
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(rows[0].state, RequestState::Pending);
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        assert!(!grants.iter().any(|g| g.name == accept_hash), "a non-card end grants nothing");
+        let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)).0);
+    }
+
+    /// The asked `--for` token rides the signed note, so a "today" ask stays
+    /// "today" in the row instead of being rebuilt as a number of hours.
+    #[test]
+    fn the_today_ask_keeps_its_token_in_the_row() {
+        let dir = TempDir::new("today-token");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let end = at + 14 * 3600; // the next local midnight, 14 h away
+        let note = "ask:files for:today\nfor movie night";
+        let today = sign_ed(&asker_kp, Object::Request {
+            grant: Grant {
+                intro: None,
+                from: Grantee::Device(asker),
+                verb: GrantVerb::Use(Verb::Files),
+                target: Target::Device(target),
+                until: Some(end),
+            },
+            at,
+            note: Some(note.into()),
+        });
+        let req_hash = today.hash();
+        ps.insert_signed(&today).unwrap();
+        let row = request_rows(ps.store(), &target, ps.local_state(), at + 30)
+            .into_iter()
+            .find(|r| r.hash == req_hash)
+            .unwrap();
+        assert_eq!(row.wants.as_deref(), Some("today"));
+        assert_eq!(row.note.as_deref(), Some("for movie night"));
+
+        // The card's today end is accepted and grants.
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, end)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let now = at + 60;
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(
+            rows[0].state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: end as i64 }
+        );
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        assert!(grants.iter().any(|g| g.name == accept_hash && g.counts()));
+    }
+
+    /// A shell re-ask to the same target supersedes the files request and the
+    /// accept on it grants nothing (the model supersedes any newer ask).
+    #[test]
+    fn a_re_ask_for_another_verb_supersedes_and_grants_nothing() {
+        let dir = TempDir::new("re-ask");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let files_hash = files.hash();
+        ps.insert_signed(&files).unwrap();
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: files_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 600)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let now = at + 30;
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(rows[0].state, RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 });
+
+        // The asker changes its mind to a shell, another verb, same target.
+        let shell = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at + 100));
+        let shell_hash = shell.hash();
+        ps.insert_signed(&shell).unwrap();
+        let now = at + 130;
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        let files_row = rows.iter().find(|r| r.hash == files_hash).unwrap();
+        assert_eq!(files_row.state, RequestState::Superseded { by: hash_id(&shell_hash) });
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        assert!(!grants.iter().any(|g| g.name == accept_hash), "the superseded accept grants nothing");
+        let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)).0);
+    }
+
+    /// An old local.json (the fields from before the request lanes) still
+    /// loads: every field added since must be `serde(default)`.
+    #[test]
+    fn an_old_local_json_loads_without_new_fields() {
+        let dir = TempDir::new("old-local");
+        fs::create_dir_all(dir.0.join(ACCESS_DIR)).unwrap();
+        let old = format!(
+            "{{\"root\":\"{}\",\"last_heard\":7,\"never\":[\"shell\"],\"local_only\":false,\"held_heads\":{{}},\"tamper_alerts\":{{}}}}",
+            hex::encode([0x11u8; 32])
+        );
+        fs::write(dir.0.join(ACCESS_DIR).join(LOCAL_FILE), old).unwrap();
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        assert_eq!(ps.local_state().last_heard, 7);
+        assert!(ps.local_state().never.contains("shell"));
+        assert!(ps.local_state().held_heads.is_empty());
     }
 }

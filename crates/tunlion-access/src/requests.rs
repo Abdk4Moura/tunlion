@@ -278,6 +278,18 @@ impl HeldRequest {
     pub fn same_ask(&self, other: &HeldRequest) -> bool {
         self.asker == other.asker && self.target == other.target && self.at == other.at
     }
+
+    /// The two requests of one multi-verb ask: the same asker, target and
+    /// signed `at`, different verbs, and each note naming the other's verb
+    /// ([`ask_verbs`]). They are one ask, so neither supersedes the other.
+    pub fn siblings(&self, other: &HeldRequest) -> bool {
+        self.asker == other.asker
+            && self.target == other.target
+            && self.at == other.at
+            && self.verb != other.verb
+            && ask_verbs(self.note.as_deref()).is_some_and(|verbs| verbs.contains(&other.verb))
+            && ask_verbs(other.note.as_deref()).is_some_and(|verbs| verbs.contains(&self.verb))
+    }
 }
 
 /// The TTL of the ask `req` belongs to: the shortest [`ttl`] among the verbs
@@ -300,7 +312,12 @@ pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
 /// applies.
 pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
     let rest = note?.strip_prefix("ask:")?;
-    let list = rest.split_once('\n').map_or(rest, |(list, _)| list);
+    let list = rest.split(|c: char| c == ' ' || c == '\n').next().unwrap_or("");
+    parse_verb_list(list)
+}
+
+/// A comma-separated verb list with no empty or repeated field.
+fn parse_verb_list(list: &str) -> Option<Vec<Verb>> {
     let mut verbs: Vec<Verb> = Vec::new();
     if list.is_empty() {
         return None;
@@ -318,6 +335,53 @@ pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
         verbs.push(verb);
     }
     Some(verbs)
+}
+
+/// The asked length token M3 writes after the verbs on the same machine line:
+/// `ask:<verb>[,...] for:<token>`, where `token` is the `--for` word the
+/// person asked for (`today`, `1h`, `30m`, `3d`, `2w`, `never`). Carrying the
+/// token keeps `today` a day, not a number of hours, when `until - at` is
+/// rebuilt for the card. `None` when the note has no valid ask line, no
+/// `for:` field, or a token that is not a `--for` word of at most a year.
+pub fn asked_token(note: Option<&str>) -> Option<String> {
+    let rest = note?.strip_prefix("ask:")?;
+    let line = rest.split_once('\n').map_or(rest, |(line, _)| line);
+    let (list, tail) = line.split_once(' ')?;
+    parse_verb_list(list)?;
+    let token = tail.strip_prefix("for:")?;
+    valid_for_token(token).then(|| token.to_string())
+}
+
+/// A `--for` word: `today`, `never`, or 1 to 5 digits with no leading zero
+/// and a unit, at most a year ([`ASKED_MAX`]).
+fn valid_for_token(token: &str) -> bool {
+    if token == "today" || token == "never" {
+        return true;
+    }
+    // The split below indexes by bytes; a note is untrusted text.
+    if !token.is_ascii() {
+        return false;
+    }
+    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    !num.is_empty()
+        && num.len() <= 5
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && matches!(unit, "m" | "h" | "d" | "w")
+        && for_secs(token).is_some_and(|secs| secs <= ASKED_MAX)
+}
+
+/// A plain `--for` length in seconds; `None` for anything else.
+fn for_secs(token: &str) -> Option<Time> {
+    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    let mul = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 7 * 86400,
+        _ => return None,
+    };
+    num.parse::<Time>().ok()?.checked_mul(mul)
 }
 
 /// The person's part of a note: after the machine prefix and its newline, or
@@ -431,16 +495,44 @@ pub fn card_max_end(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
     expires_at(req, requests).saturating_add(longest).saturating_add(SKEW)
 }
 
+/// The card's usual lengths in seconds: 1 hour, 7 days, 30 days. "today" is
+/// a local-midnight end the engine cannot compute (see [`card_end_fits`]).
+const CARD_USUAL_SECS: [Time; 3] = [3600, 7 * 86400, 30 * 86400];
+
+/// A day, for the "today" length: its end is the next local midnight, so an
+/// honest end is within a day of the press.
+const DAY: Time = 86400;
+
+/// Whether an accept's signed end could be the card of `req` (REQ-CARD): one
+/// of the lengths the card offers, pressed anywhere between `at - SKEW` and
+/// `expires_at + SKEW`. The offered lengths are the usual three (1 hour, 7
+/// days, 30 days) and the ask's own length when it is at most a year. "today"
+/// ends at the next local midnight, which the engine cannot see, so any end
+/// within a day of the press counts for it. An end that no offered length can
+/// give from any allowed press is not the card.
+fn card_end_fits(req: &HeldRequest, requests: &[HeldRequest], until: Time) -> bool {
+    let first = req.at.saturating_sub(SKEW);
+    let last = expires_at(req, requests).saturating_add(SKEW);
+    if until > first && until <= last.saturating_add(DAY) {
+        return true;
+    }
+    let asked = req.asked().filter(|a| *a > 0 && *a <= ASKED_MAX);
+    CARD_USUAL_SECS.iter().copied().chain(asked).any(|len| {
+        let pressed = until.saturating_sub(len);
+        pressed >= first && pressed <= last
+    })
+}
+
 /// Whether an accept's scope is the card of `req` (REQ-CARD, engine side):
-/// the same asker, target and verb; an end; after `req.at - SKEW`; and no
-/// later than [`card_max_end`].
+/// the same asker, target and verb, and an end one of the card's offered
+/// lengths gives ([`card_end_fits`]), no later than [`card_max_end`].
 pub fn scope_fits(req: &HeldRequest, requests: &[HeldRequest], scope: &Scope) -> bool {
     scope.from == req.asker
         && scope.target == req.target
         && scope.verb == req.verb
-        && scope.until.is_some_and(|until| {
-            until > req.at.saturating_sub(SKEW) && until <= card_max_end(req, requests)
-        })
+        && scope
+            .until
+            .is_some_and(|until| until <= card_max_end(req, requests) && card_end_fits(req, requests, until))
 }
 
 /// Who signed an answer to `req` ([`AnswerFrom`]), from the engine's view of
@@ -481,8 +573,10 @@ pub fn answer_from(engine: &Engine, req: &HeldRequest, signer: &Signer) -> Answe
 /// 3. accepts from the target or its owner that fit the card, while no newer
 ///    request supersedes this one (REQ-STALE): `Accepted` by the one with the
 ///    earliest end, then the smallest id;
-/// 4. a newer request for the same thing (a later `at`, or the same `at`
-///    and a greater id): `Superseded` (the newest is the one named);
+/// 4. a newer request to the same target by the same asker, of any verb (a
+///    later `at`, or the same `at` and a greater id; the requests of one
+///    multi-verb ask are not newer asks of each other): `Superseded` (the
+///    newest is the one named);
 /// 5. `now >= expires_at + SKEW`: `Expired`;
 /// 6. else `Pending`.
 ///
@@ -505,10 +599,12 @@ pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer]
         return RequestState::Declined { answer: answer.to_string() };
     }
     // 4's request, needed before the accept rule: a superseded request never
-    // accepts (REQ-STALE), so its accepts are not part of 3.
+    // accepts (REQ-STALE), so its accepts are not part of 3. A newer ask of
+    // any verb to the same target supersedes (the model's ask supersedes the
+    // one before); the requests of one ask are not newer asks of each other.
     let newer = requests
         .iter()
-        .filter(|s| s.id != req.id && req.same_thing(s))
+        .filter(|s| s.id != req.id && s.asker == req.asker && s.target == req.target && !s.siblings(req))
         .filter(|s| s.at > req.at || (s.at == req.at && s.id > req.id))
         .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
     // 3. Accepts from the target or its owner that fit the card: the one with

@@ -211,13 +211,6 @@ fn a_newer_request_supersedes_an_answered_one_too() {
     // The same `at`: the greater id is the newer.
     let r3 = req("r3", Verb::Files, T);
     assert_eq!(both_orders(&r1, &[r1.clone(), r3], &[], T + 1), RequestState::Superseded { by: "r3".into() });
-    // Another verb is another thing: the accept counts, and nothing supersedes.
-    let shell = req("r4", Verb::Shell, T + 100);
-    assert_eq!(
-        both_orders(&r1, &[r1.clone(), shell.clone()], &[accept("a1", "r1", AnswerFrom::Target, T + H)], T + 300),
-        accepted("a1", T + H)
-    );
-    assert_eq!(both_orders(&r1, &[r1.clone(), shell], &[], T + 300), RequestState::Pending);
 }
 
 /// REQ-EXPIRY with the clock slack: a request only expires after
@@ -261,7 +254,7 @@ fn a_two_verb_ask_carries_its_ttl_in_the_note() {
         "ask:",
         "ask:files,",
         "ask:files,files",
-        "ask:files shell",
+        "ask:files, shell",
         "ask:root",
         " ask:files,shell",
     ] {
@@ -271,6 +264,10 @@ fn a_two_verb_ask_carries_its_ttl_in_the_note() {
     // A prefix that does not name this request's verb is no prefix.
     let wrong = req_noted("w", Verb::Files, T, "ask:shell");
     assert_eq!(expires_at(&wrong, &[wrong.clone()]), T + 24 * H);
+    // The optional for: token rides the same line and does not disturb the
+    // verbs or the TTL.
+    let with_token = req_noted("wt", Verb::Shell, T, "ask:files,shell for:3d\nfor movie night");
+    assert_eq!(expires_at(&with_token, &[with_token.clone()]), T + H);
     // The model's TTL is the shortest of the noted verbs.
     assert_eq!(ask_ttl(&f, &[]), H);
     assert_eq!(ask_ttl(&req_noted("x", Verb::Folders, T, "ask:folders,shell"), &[]), H);
@@ -284,6 +281,7 @@ fn the_note_splits_into_the_ask_and_the_person_text() {
     assert_eq!(ask_verbs(Some("ask:files,shell")), Some(vec![Verb::Files, Verb::Shell]));
     assert_eq!(ask_verbs(Some("ask:files,shell\nfor movie night")), Some(vec![Verb::Files, Verb::Shell]));
     assert_eq!(ask_verbs(Some("ask:folders")), Some(vec![Verb::Folders]));
+    assert_eq!(ask_verbs(Some("ask:files,shell for:today\nx")), Some(vec![Verb::Files, Verb::Shell]));
     assert_eq!(ask_verbs(None), None);
     assert_eq!(ask_verbs(Some("")), None);
     assert_eq!(note_text(Some("ask:files,shell\nfor movie night")), Some("for movie night".into()));
@@ -358,4 +356,77 @@ fn the_target_its_owner_and_the_asker_sign_answers() {
     cut.push(Object::Freeze(Freeze { device: "target".into(), signer: cred("phrase") }));
     let cut_engine = Engine::new(&cut, &local, &world, 5);
     assert_eq!(answer_from(&cut_engine, &r, &Signer::device("target")), AnswerFrom::Other);
+}
+
+/// REQ-CARD: an accept's end must be one of the lengths the card offers. A 1 h
+/// ask can take 1 h, 7 d, 30 d or today, not an arbitrary 14 d.
+#[test]
+fn a_card_end_is_one_of_the_offered_lengths() {
+    let f = req("f", Verb::Files, T); // asked 1 h
+    let rs = [f.clone()];
+    for end in [T + H, T + 7 * D, T + 30 * D] {
+        assert!(scope_fits(&f, &rs, &scope(Verb::Files, Some(end))), "a {} end", end - T);
+    }
+    // "today" ends at the local midnight after the press, anywhere in a day.
+    assert!(scope_fits(&f, &rs, &scope(Verb::Files, Some(T + 14 * H))));
+    // 14 days is no offered length and not today.
+    assert!(!scope_fits(&f, &rs, &scope(Verb::Files, Some(T + 14 * D))));
+    let a = HeldAnswer {
+        id: "a1".into(),
+        request: "f".into(),
+        from: AnswerFrom::Target,
+        scope: Some(scope(Verb::Files, Some(T + 14 * D))),
+    };
+    assert_eq!(state(&f, &rs, &[a], T + 60), RequestState::Pending);
+}
+
+/// The asked `--for` token rides the note's machine line, so "today" is not
+/// rebuilt as a number of hours; the card's today end still fits.
+#[test]
+fn the_asked_token_survives_the_today_round_trip() {
+    let note = "ask:files for:today\nfor movie night";
+    assert_eq!(ask_verbs(Some(note)), Some(vec![Verb::Files]));
+    assert_eq!(asked_token(Some(note)), Some("today".to_string()));
+    assert_eq!(note_text(Some(note)), Some("for movie night".to_string()));
+    // A today ask made at 10:00 has an end at midnight, 14 h away.
+    let mut r = req_noted("t", Verb::Files, T, note);
+    r.until = Some(T + 14 * H);
+    let a = HeldAnswer {
+        id: "a1".into(),
+        request: "t".into(),
+        from: AnswerFrom::Target,
+        scope: Some(scope(Verb::Files, Some(T + 14 * H))),
+    };
+    assert_eq!(
+        state(&r, &[r.clone()], &[a], T + H),
+        RequestState::Accepted { answer: "a1".into(), until: T + 14 * H }
+    );
+    // Plain lengths, no end, and the fallbacks.
+    assert_eq!(asked_token(Some("ask:files for:3d\nx")), Some("3d".to_string()));
+    assert_eq!(asked_token(Some("ask:files for:never")), Some("never".to_string()));
+    assert_eq!(asked_token(Some("ask:files")), None);
+    assert_eq!(asked_token(Some("ask:files for:90s")), None);
+    assert_eq!(asked_token(Some("ask:files for:400d")), None);
+    assert_eq!(asked_token(Some("for:today")), None);
+}
+
+/// A re-ask of another verb to the same target supersedes the earlier ask
+/// (the model's ask supersedes the one before); the two requests of one
+/// multi-verb ask do not supersede each other.
+#[test]
+fn a_re_ask_for_another_verb_supersedes() {
+    let files = req("f", Verb::Files, T);
+    let shell = req("s", Verb::Shell, T + 100);
+    let a = accept("a1", "f", AnswerFrom::Target, T + H);
+    assert_eq!(
+        both_orders(&files, &[files.clone(), shell.clone()], &[a], T + 200),
+        RequestState::Superseded { by: "s".into() }
+    );
+    assert_eq!(both_orders(&shell, &[files.clone(), shell.clone()], &[], T + 200), RequestState::Pending);
+    // One ask, two verbs: the sibling is not a newer ask.
+    let note = "ask:files,shell\n";
+    let f2 = req_noted("f2", Verb::Files, T, note);
+    let s2 = req_noted("s2", Verb::Shell, T, note);
+    let a2 = accept("a2", "f2", AnswerFrom::Target, T + H);
+    assert_eq!(both_orders(&f2, &[f2.clone(), s2.clone()], &[a2], T + 60), accepted("a2", T + H));
 }
