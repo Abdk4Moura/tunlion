@@ -4653,7 +4653,7 @@ mod fleet_gate_tests {
     fn a_fleet_transfer_needs_a_proof_and_that_proofs_epoch() {
         let sess = crate::fleet_session::FleetSession::new(None);
         let mut epochs = HashMap::new();
-        epochs.insert("p".to_string(), (1u32, 2usize));
+        epochs.insert("p".to_string(), (1u32, 2u64));
         // Unproven: never.
         assert!(!fleet_proven_now(true, &sess, &epochs, "p", Some((1, 2))));
         // Not a fleet target: the fleet rule never grants.

@@ -1172,14 +1172,6 @@ impl Conn {
     /// dial hint and never authority, so the matches on `expected_secret` that
     /// select a target do not satisfy this. Callers ask at the POINT OF USE,
     /// immediately before writing an offer or any file metadata.
-    /// An identity for the exact transport a proof was verified on. A rebuilt,
-    /// replaced or re-adopted transport has a different epoch, so a proof can
-    /// never carry over to it. `(generation, transport pointer)`.
-    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, u64)> {
-        let l = self.links.get(pid)?;
-        Some((l.generation, l.transport_id))
-    }
-
     pub fn link_may_carry(
         &self,
         pid: &str,
@@ -1215,6 +1207,14 @@ impl Conn {
             Some(cert) => proven == Some(cert.device_pub),
             None => proven.is_some(),
         }
+    }
+
+    /// An identity for the exact transport a proof was verified on. A rebuilt,
+    /// replaced or re-adopted transport has a different epoch, so a proof can
+    /// never carry over to it. `(generation, monotonic transport id)`.
+    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, u64)> {
+        let l = self.links.get(pid)?;
+        Some((l.generation, l.transport_id))
     }
 
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
