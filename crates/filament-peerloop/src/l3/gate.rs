@@ -76,6 +76,8 @@ struct State {
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
     /// The `access_gate::relayed_generation` that `own.relayed` was read at.
     relayed_gen: Option<u64>,
+    /// The `access_gate::lockdown_generation` the view was built at.
+    lockdown_gen: Option<u64>,
 }
 
 pub struct Gate {
@@ -127,6 +129,7 @@ impl View {
             st.own.overlays.clone(),
             now,
         );
+        crate::access_gate::apply_lockdown(&mut b.local, &self_id);
         if engine_now.is_none() {
             // Neither RTC nor trusted store floor is available: nothing
             // time-bound can be judged, so the view allows nothing (the same
@@ -179,6 +182,7 @@ impl Gate {
                 ct: Conntrack::default(),
                 drops: HashMap::new(),
                 relayed_gen: None,
+                lockdown_gen: None,
             }),
         }
     }
@@ -256,6 +260,15 @@ impl Gate {
         if st.relayed_gen != Some(gen) {
             st.own.relayed = crate::access_gate::relayed_ports();
             st.relayed_gen = Some(gen);
+        }
+        // Lockdown changes the answer for every port and route: drop the view
+        // and every cached answer, so a flow opened before it is refused at its
+        // next packet. Flows this device opened stay tracked (outbound).
+        let lgen = crate::access_gate::lockdown_generation();
+        if st.lockdown_gen != Some(lgen) {
+            st.view = None;
+            st.cache.clear();
+            st.lockdown_gen = Some(lgen);
         }
         let verdict = match packet::parse(pkt) {
             Err(_) => Err(Drop::Malformed),
@@ -499,6 +512,26 @@ mod tests {
         assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
         let (_, stranger) = gen_kp();
         assert!(!m.gate(Some(false), stranger).inbound("pid1", &syn(22)), "an unknown key reaches nothing");
+    }
+
+    /// Lockdown refuses the overlay at the next packet, a flow opened before
+    /// it included, and turning it off restores what the grants allow. The
+    /// flag is per test thread here (access_gate), so this test owns it.
+    #[test]
+    fn lockdown_refuses_the_overlay_at_the_next_packet() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        m.route("10.0.0.0", 8);
+        let g = m.gate(Some(false), mem);
+        let routed = build::tcp(a(PEER4), 40000, a("10.1.2.3"), 443);
+        assert!(g.inbound("pid1", &syn(22)), "the LAN rule allows it before lockdown");
+        assert!(g.inbound("pid1", &routed), "the route grant allows it before lockdown");
+        crate::access_gate::set_lockdown(true);
+        let refused = !g.inbound("pid1", &syn(22)) && !g.inbound("pid1", &routed);
+        crate::access_gate::set_lockdown(false);
+        assert!(refused, "lockdown refuses ports and routes at once");
+        assert!(g.inbound("pid1", &syn(22)), "lockdown off: the rules apply again");
     }
 
     #[test]

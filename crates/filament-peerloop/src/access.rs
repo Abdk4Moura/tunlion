@@ -363,7 +363,8 @@ pub struct AgreementEngine {
 /// win over it (design rule 5). `verb` is `None` for a port, which no never
 /// switch covers. No access store: no freeze or never can exist, nothing to
 /// refuse. A store that exists but cannot be read, or a store without a
-/// device key to ask it with: refused.
+/// device key to ask it with: refused. This device's lockdown refuses every
+/// verb but files before any of that.
 pub(crate) fn agreement_veto(
     host: &dyn HostServices,
     access: &crate::access_store::SharedAccessStore,
@@ -376,6 +377,12 @@ pub(crate) fn agreement_veto(
     // A key this device forgot or revoked in place refuses before the store.
     if host.cert_revoked_for(Some(peer)) {
         return Some(Reason::Freeze);
+    }
+    // Lockdown refuses temporary access too, with or without a store: every
+    // verb but files, and a port (`None`). The revoke watch re-asks, so
+    // turning it on ends a live temporary session.
+    if crate::access_gate::lockdown() && verb != Some(Verb::Files) {
+        return Some(Reason::Lockdown);
     }
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
@@ -2198,6 +2205,31 @@ mod tests {
             agreement_veto(&Keyless(host), &access, &peer, None),
             Some(tunlion_access::Reason::NoChain)
         );
+    }
+
+    /// Lockdown vetoes temporary access with and without a store: every verb
+    /// but files, and a port. The flag is per test thread (access_gate).
+    #[test]
+    fn lockdown_vetoes_temporary_access_with_or_without_a_store() {
+        use tunlion_access::{Reason, Verb};
+        let access = crate::access_store::SharedAccessStore::new();
+        let me = [1; 32];
+        let them = [2; 32];
+        let (_mesh, host) = store_host(me, &[them]);
+        crate::access_gate::set_lockdown(true);
+        let no_store: Vec<_> = [Some(Verb::Shell), Some(Verb::Folders), None, Some(Verb::Files)]
+            .into_iter()
+            .map(|v| agreement_veto(&crate::host::NoHost, &access, &them, v))
+            .collect();
+        let with_store: Vec<_> = [Some(Verb::Shell), Some(Verb::Folders), None, Some(Verb::Files)]
+            .into_iter()
+            .map(|v| agreement_veto(&host, &access, &them, v))
+            .collect();
+        crate::access_gate::set_lockdown(false);
+        let want = vec![Some(Reason::Lockdown), Some(Reason::Lockdown), Some(Reason::Lockdown), None];
+        assert_eq!(no_store, want, "no store");
+        assert_eq!(with_store, want, "with a store");
+        assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Shell)), None, "lockdown off");
     }
 
     #[test]

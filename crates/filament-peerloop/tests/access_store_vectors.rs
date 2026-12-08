@@ -799,7 +799,7 @@ fn access_vectors_replay_through_bridge_store() {
         // Preserve bridge_store's own entry for target_key; supply other devices' local maps.
         for (dev_name, loc_val) in r["local"].as_object().unwrap() {
             let dk = device_id(&model_device_key(dev_name));
-            bridged.local.entry(dk).or_insert_with(|| {
+            bridged.local.entry(dk.clone()).or_insert_with(|| {
                 let ls = json_to_local_state(root, loc_val);
                 tunlion_access::Local {
                     last_heard: ls.last_heard as i64,
@@ -807,8 +807,14 @@ fn access_vectors_replay_through_bridge_store() {
                     explicit_only: ls.explicit_only,
                     local_only: ls.local_only,
                     left: ls.departed_at.map(|t| t as i64),
+                    lockdown: false,
                 }
             });
+            // Lockdown is the device's own setting, outside the store's local
+            // state: the daemon puts it in (access_gate::apply_lockdown).
+            if loc_val.get("lockdown").and_then(Json::as_bool) == Some(true) {
+                bridged.local.entry(dk).or_default().lockdown = true;
+            }
         }
 
         let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now as i64);

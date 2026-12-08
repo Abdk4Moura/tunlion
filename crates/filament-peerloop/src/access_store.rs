@@ -340,6 +340,9 @@ pub fn bridge_store(
                 explicit_only: local_state.explicit_only,
                 local_only: local_state.local_only,
                 left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
+                // This device's lockdown is its setting, put in by
+                // access_gate::apply_lockdown wherever an engine decides.
+                lockdown: false,
             },
         );
     }

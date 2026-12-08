@@ -18,6 +18,7 @@ fn the_redrive_never_overturns_a_final_deny() {
         Reason::FailClosed,
         Reason::Expose,
         Reason::OwnerShell,
+        Reason::Lockdown,
     ] {
         assert!(!deny_is_proof_attributable(Some(reason)), "parked a final deny: {reason:?}");
     }

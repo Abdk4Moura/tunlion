@@ -78,6 +78,7 @@ pub struct Setting {
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
 const EXPLICIT_ONLY_VALS: &[&str] = &["auto", "on", "off"];
+const LOCKDOWN_VALS: &[&str] = &["off", "on"];
 
 pub fn registry() -> &'static [Setting] {
     static R: &[Setting] = &[
@@ -294,6 +295,19 @@ pub fn registry() -> &'static [Setting] {
             env: None,
             daemon: true,
             help: "Over the overlay, reach only the ports this device shares with `tunlion expose`: on, off, or auto (on for an owner device). Off lets your fleet's devices reach anything listening here; paired devices outside the fleet always reach only shared ports.",
+        },
+        Setting {
+            key: "lockdown",
+            aliases: &[],
+            store: "lockdown",
+            kind: Kind::Enum(LOCKDOWN_VALS),
+            default: "off",
+            // This device only, set at this device: no --peer form, and
+            // nothing received from another device writes it.
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: true,
+            help: "Lockdown: on refuses every remote shell, command, folder, sync and forward to this device, whatever is granted; files can still be sent here. It can be turned off only on this device.",
         },
         Setting {
             key: "warm-peers",
@@ -654,6 +668,11 @@ pub(crate) fn raw_membership_at(root: &Path, peer: Option<&str>) -> String {
 }
 
 /// Effective string for a key, or None when it resolves to the empty default.
+/// Whether this device is in lockdown (`tunlion set lockdown on`).
+pub(crate) fn lockdown_on() -> bool {
+    get_str("lockdown", None).as_deref() == Some("on")
+}
+
 pub fn get_str(key: &str, peer: Option<&str>) -> Option<String> {
     get_str_at(&config_dir(), key, peer)
 }

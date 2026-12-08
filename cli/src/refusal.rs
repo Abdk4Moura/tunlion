@@ -363,8 +363,25 @@ pub(crate) fn remedy_for(
             ),
             None,
         ),
+        // Nothing granted anywhere lifts a lockdown, and no request reaches a
+        // card: only someone at that device turns it off. Files still work.
+        Code::Lockdown => (lockdown_text(peer), None),
     }
 }
+
+/// The lockdown refusal (requests spec 2.6): what the target refuses, who can
+/// turn it off and the command they run there, then the files line. It does
+/// not say what kind of device the target is. Pure.
+pub(crate) fn lockdown_text(peer: &str) -> String {
+    let w = word(peer);
+    format!(
+        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\nSending files still works:  tunlion send <file> --to {w}"
+    )
+}
+
+/// The command that turns lockdown off, printed exactly as it parses
+/// (`{lockdown_off_cmd}` in the requests spec).
+pub(crate) const LOCKDOWN_OFF_CMD: &str = "tunlion set lockdown off";
 
 /// The re-enrolment that widens this device's ceiling, as `on X:  command`
 /// lines in the order they must run. `--allow` replaces the default ceiling,
@@ -500,7 +517,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 10] = [
+    const ALL: [Code; 11] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -511,12 +528,35 @@ mod tests {
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,
+        Code::Lockdown,
     ];
 
     /// An ended membership (a key member that left, expired or lapsed; an
     /// ended enrolment or introduction) is refused with its own code, and its
     /// remedy never tells the asking device to reset or join again: that
     /// device may be an enrolled member, and a reset would wipe it.
+    /// The lockdown refusal is the requests spec's 2.6 text: no card, who
+    /// can turn it off and the command they run there, then the files line;
+    /// it says nothing of what kind of device the target is.
+    #[test]
+    fn a_lockdown_refusal_names_the_way_off_and_files() {
+        let (text, cmd) = remedy_for(Code::Lockdown, "desk", "laptop", None, true, &PeerFacts::default());
+        assert_eq!(cmd, None);
+        assert_eq!(
+            text,
+            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\nSending files still works:  tunlion send <file> --to desk"
+        );
+        assert!(!text.contains("primary"), "{text}");
+        assert!(crate::Cli::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
+        let wire = filament_peerloop::refusal::Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown),
+            "shell",
+            None,
+        );
+        assert_eq!(wire.code, Code::Lockdown);
+        assert_eq!(code_from_reason(&wire.reason), Some(Code::Lockdown), "{}", wire.reason);
+    }
+
     #[test]
     fn an_ended_membership_never_advises_a_reset() {
         let r = Refusal::from_verdict(

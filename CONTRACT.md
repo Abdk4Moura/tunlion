@@ -1531,9 +1531,18 @@ device, how long, and a note.
 - **Lockdown** is the target's own state and is checked before any route. For a
   request it refuses the request verbs that are not files: shell and folders get
   no card, while files are allowed, and an answer made meanwhile is recorded and
-  usable when lockdown ends. The rest of lockdown (exec, forwarding, and cutting
-  open sessions) is the engine's and W6's, not claimed here. No incoming answer
-  and no remote approval switches it off.
+  usable when lockdown ends. No incoming answer and no remote approval switches
+  it off.
+- **Lockdown in the engine** (LOCKDOWN). `tunlion set lockdown on` is a device's
+  own setting: local only, never synced, and no signed object sets or clears
+  it. While it is on, the device refuses every inbound ask but files, as
+  LOCKDOWN, whatever it granted or a passkey signed elsewhere: shell and exec
+  (and so ssh), folders and every folder sync, every connect (port forwards,
+  published services, the LAN rule, loopback) and every route through it; no
+  route through it is installed. Temporary access is refused too, with or
+  without an access store. Turning it on ends the open inbound sessions at
+  their next recheck. Files to it, relay transit and its own outbound asks are
+  unaffected. It is turned off only at the device: `tunlion set lockdown off`.
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
   that can be accepted later, and an answer to it counts for nothing. The client
   sends Esc as a withdraw; an asker's own decline is not an answer (the model

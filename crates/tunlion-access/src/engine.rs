@@ -39,6 +39,8 @@ pub enum Reason {
     Never,
     /// Refused: a shell to an owner device with no live grant.
     OwnerShell,
+    /// Refused: the target is in lockdown (everything but files).
+    Lockdown,
 }
 
 impl Reason {
@@ -56,6 +58,7 @@ impl Reason {
             Reason::Expose => "EXPOSE",
             Reason::Never => "NEVER",
             Reason::OwnerShell => "OWNERSHELL",
+            Reason::Lockdown => "LOCKDOWN",
         }
     }
 }
@@ -126,7 +129,7 @@ pub struct Engine<'a> {
 }
 
 static NO_LOCAL: Local =
-    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, local_only: false, left: None };
+    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, local_only: false, left: None, lockdown: false };
 
 /// What decides a key (KEYDECL): its rank and holder, and the keys whose
 /// agreeing declarations anchor it (`None`: the genesis or the phrase).
@@ -1144,10 +1147,21 @@ impl<'a> Engine<'a> {
             .unwrap_or(Service::Port(port))
     }
 
+    /// Whether `t` is in lockdown, by its own local setting.
+    pub fn locked_down(&self, t: &str) -> bool {
+        self.local(t).lockdown
+    }
+
     /// May `s` do `ask` on `t`?
     pub fn decide(&self, t: &str, s: &str, ask: &Ask) -> (bool, Reason) {
         if !self.device_ok(t) || !self.device_ok(s) {
             return (false, Reason::Freeze);
+        }
+        // Lockdown is the target's own state and wins over every grant,
+        // allowance and rule: only files pass. It is never asked of `s`, so
+        // the locked device's own outbound use is unaffected.
+        if self.locked_down(t) && *ask != Ask::Use(Verb::Files) {
+            return (false, Reason::Lockdown);
         }
         let inside = self.shares_mesh(t, s);
         if inside.is_none() {
@@ -1271,7 +1285,7 @@ impl<'a> Engine<'a> {
     /// Which destinations a packet may reach is still the filter's per-packet
     /// question on `t`.
     pub fn route_prefix_allowed(&self, t: &str, s: &str, prefix: Prefix) -> bool {
-        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
+        if !self.device_ok(t) || !self.device_ok(s) || self.locked_down(t) || self.shares_mesh(t, s).is_none() {
             return false;
         }
         self.objs.iter().any(|o| match o {

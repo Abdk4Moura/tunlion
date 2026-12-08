@@ -288,6 +288,7 @@ fn locals(v: &Value) -> BTreeMap<Id, Local> {
                 explicit_only: b("explicit_only"),
                 local_only: b("local_only").unwrap_or(false),
                 left: l.get("left").map(time),
+                lockdown: b("lockdown").unwrap_or(false),
             };
             (d.clone(), local)
         })

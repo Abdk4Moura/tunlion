@@ -50,6 +50,7 @@ impl Verdict {
             Reason::Expose => "that port is not shared",
             Reason::Never => "switched off on this device",
             Reason::OwnerShell => "this is an owner device, and it opens a shell only to a device granted one on it",
+            Reason::Lockdown => "this device is in lockdown",
         };
         format!("{what} refused: {why}")
     }
@@ -98,6 +99,61 @@ pub fn set_relayed_ports(mut ports: Vec<u16>) {
     if *cur != ports {
         *cur = ports;
         RELAYED_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// This device's lockdown (`tunlion set lockdown`), as the process last read
+/// it from its settings, and a counter that moves whenever it changes. The
+/// setting is the one source: the host reads it at start and again whenever
+/// it changes, and every engine this process builds for this device sees it
+/// through [`apply_lockdown`]. Nothing received over the network writes it.
+#[cfg(not(test))]
+static LOCKDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+static LOCKDOWN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Unit tests run side by side in one process: each test thread keeps its own.
+#[cfg(test)]
+thread_local! {
+    static LOCKDOWN_T: std::cell::Cell<(bool, u64)> = const { std::cell::Cell::new((false, 0)) };
+}
+
+/// Record this device's lockdown. Turning it on or off moves the generation,
+/// so every live session's next recheck (and the L3 gate's next packet) asks
+/// again.
+pub fn set_lockdown(on: bool) {
+    #[cfg(not(test))]
+    if LOCKDOWN.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
+        LOCKDOWN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    LOCKDOWN_T.with(|c| {
+        let (was, gen) = c.get();
+        if was != on {
+            c.set((on, gen + 1));
+        }
+    });
+}
+
+/// Whether this device is in lockdown, as [`set_lockdown`] last recorded.
+pub fn lockdown() -> bool {
+    #[cfg(not(test))]
+    return LOCKDOWN.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    return LOCKDOWN_T.with(|c| c.get().0);
+}
+
+/// Moves whenever [`set_lockdown`] changes the state.
+pub fn lockdown_generation() -> u64 {
+    #[cfg(not(test))]
+    return LOCKDOWN_GEN.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    return LOCKDOWN_T.with(|c| c.get().1);
+}
+
+/// Put this device's lockdown into the engine's local settings for `me`.
+pub fn apply_lockdown(local: &mut BTreeMap<tunlion_access::Id, tunlion_access::Local>, me: &str) {
+    if lockdown() {
+        local.entry(me.to_string()).or_default().lockdown = true;
     }
 }
 
@@ -190,7 +246,7 @@ pub fn decide_in_at(
     let listening = BTreeMap::from([(me.clone(), Ports::Any)]);
     let interfaces =
         BTreeMap::from([(me.clone(), Interfaces { addrs: own.addrs.clone(), subnets: own.subnets.clone() })]);
-    let b = access_store::bridge_store(
+    let mut b = access_store::bridge_store(
         store,
         Some(self_key),
         local,
@@ -199,6 +255,7 @@ pub fn decide_in_at(
         overlay_prefixes(),
         now,
     );
+    apply_lockdown(&mut b.local, &me);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
     let them = access_store::device_id(peer);
     let (allowed, reason) = engine.decide(&me, &them, ask);
@@ -920,6 +977,29 @@ mod tests {
         // ...but never a port on localhost (rule 6): that needs a published
         // service and a grant.
         assert_eq!(m.ask(&Ask::Connect(Service::Loopback(22))), Verdict::refused(Reason::Expose));
+    }
+
+    /// Lockdown wins over every grant on this device but files, and leaves
+    /// what this device asks of others alone. Per test thread (see LOCKDOWN_T).
+    #[test]
+    fn lockdown_refuses_everything_but_files() {
+        let mut m = Mesh::new();
+        for v in [ObjVerb::Shell, ObjVerb::Folders, ObjVerb::Files] {
+            m.grant(GrantVerb::Use(v));
+        }
+        assert!(m.ask(&use_ask(Verb::Shell)).allowed && m.ask(&connect_ask(22)).allowed);
+        set_lockdown(true);
+        let gen = lockdown_generation();
+        let got: Vec<Verdict> =
+            [use_ask(Verb::Shell), use_ask(Verb::Folders), connect_ask(22), use_ask(Verb::Files)].iter().map(|a| m.ask(a)).collect();
+        set_lockdown(false);
+        assert_ne!(gen, lockdown_generation(), "turning it off moves the generation");
+        for v in &got[..3] {
+            assert_eq!(*v, Verdict::refused(Reason::Lockdown));
+        }
+        assert!(got[3].allowed, "files still allowed: {:?}", got[3]);
+        assert_eq!(Verdict::refused(Reason::Lockdown).text("shell"), "shell refused: this device is in lockdown");
+        assert!(m.ask(&use_ask(Verb::Shell)).allowed, "lockdown off: the grant counts again");
     }
 
     #[test]

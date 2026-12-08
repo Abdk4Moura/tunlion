@@ -681,9 +681,13 @@ Answering it creates the grant.
 - **Lockdown** is the target's own state and is checked before any route. A
   request sees the request verbs: shell and folders get no card, files are
   allowed, and an answer made meanwhile is recorded and usable when lockdown
-  ends. The rest of lockdown (exec, forwarding, cutting open sessions) belongs
-  to the engine and W6, not this model. No incoming answer and no remote
-  approval switches it off.
+  ends. No incoming answer and no remote approval switches it off. In the
+  engine (LOCKDOWN), lockdown is the device's own setting (`tunlion set
+  lockdown on`, local only, written by no object): it refuses every inbound
+  ask but files (shell and exec, folders and every sync, every connect, every
+  route through it, temporary access), ends open inbound sessions at their next
+  recheck, and leaves files, relay transit and the device's own outbound asks
+  alone. Only someone at the device turns it off: `tunlion set lockdown off`.
 - **Expiry and re-asking.** A request lives 24 h, 1 h for a shell ask, counted
   from when that request was made; a re-ask supersedes the old one and restarts
   the clock; an answer after its TTL counts for nothing.

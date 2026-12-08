@@ -126,6 +126,9 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         platform::tighten_config_dir(&platform::Paths::config_dir());
     }
+    // Every process that serves anything decides with this device's lockdown,
+    // read once here and again by the daemon when `tunlion set lockdown` moves.
+    filament_peerloop::access_gate::set_lockdown(crate::settings::lockdown_on());
     // Bare-arg comfort dispatch: `tunlion <path>` sends it with a code;
     // `tunlion <something-like-a-code>` claims it. Subcommands still win.
     let mut argv: Vec<String> = std::env::args().collect();
