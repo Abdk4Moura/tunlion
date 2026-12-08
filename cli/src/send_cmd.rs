@@ -2529,7 +2529,7 @@ pub(crate) async fn send_cmd(
                     // A link that only matched a channel hash may be claimed
                     // only when it needs to be, to run the key-possession
                     // challenge below; it still carries no offer until proven.
-                    let may_claim = conn.link_may_carry(&pid, use_code) || key_gate.is_some();
+                    let may_claim = conn.link_may_carry(&pid, use_code, known_target.as_ref()) || key_gate.is_some();
                     if proves_target && may_claim {
                         if let Some(old) = conn.active.clone() {
                             ui::debug(&format!(
@@ -2729,7 +2729,7 @@ pub(crate) async fn send_cmd(
                     // is fed only by those two proofs.
                     let fleet_proven = fleet_target && fleet_sess.proved(&pid);
                     let proven_here = proven_on(&proven_send, &pid, conn.transport_epoch(&pid));
-                    if !may_offer_on(conn.link_may_carry(&pid, use_code), proven_here, fleet_proven) {
+                    if !may_offer_on(conn.link_may_carry(&pid, use_code, known_target.as_ref()), proven_here, fleet_proven) {
                         ui::debug(&format!(
                             "send: {pid} has not proved it is the target; nothing is offered on it"
                         ));
@@ -3089,7 +3089,7 @@ pub(crate) async fn send_cmd(
                 Some("file-accept" | "delivery-ack" | "file-decline")
                     if !(conn.is_active(&pid)
                         && (proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                            || conn.link_may_carry(&pid, use_code)
+                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())
                             || (fleet_target && fleet_sess.proved(&pid)))) =>
                 {
                     ui::debug(&format!(
@@ -3145,7 +3145,7 @@ pub(crate) async fn send_cmd(
                                         ),
                                     ));
                                     let may = proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                                        || conn.link_may_carry(&pid, use_code)
+                                        || conn.link_may_carry(&pid, use_code, known_target.as_ref())
                                         || (fleet_target && fleet_sess.proved(&pid));
                                     if !may {
                                         ui::debug(&format!(
@@ -3699,7 +3699,7 @@ pub(crate) async fn send_cmd(
                                 "  resume skipped: no live transport for {pid}, awaiting next repair cycle"
                             ));
                         } else if !(proven_on(&proven_send, &pid, conn.transport_epoch(&pid))
-                            || conn.link_may_carry(&pid, use_code)
+                            || conn.link_may_carry(&pid, use_code, known_target.as_ref())
                             || (fleet_target && fleet_sess.proved(&pid)))
                         {
                             ui::debug(&format!(

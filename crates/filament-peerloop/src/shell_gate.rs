@@ -150,6 +150,7 @@ pub(crate) mod link_fixture {
             peer_daemon: false,
             identity_device_pub: device,
             announced_device_pub: None,
+            pair_proof_answered: false,
             identity_user_pub: user,
             identity_binding: BindingStrength::Proven,
             identity_state: IdentityState::Resolved,

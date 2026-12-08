@@ -176,11 +176,12 @@ impl RecvLoop<'_> {
                     == mac
             })
         };
-        // Whether this link carried no stored binding before this proof. Such
-        // a link sent NO proactive proof at ChannelReady, so a sender waiting
-        // for our proof has only an answer to go on; `admit_pair_proof` below
-        // sets the binding, so this must be read first.
-        let was_unbound = conn.link(&pid).is_some_and(|l| l.expected_secret.is_none());
+        // Answer the prover with our own proof unless this link already has:
+        // one answer per transport epoch, whatever the binding state. A binding
+        // that arrived between channel-ready and this proof therefore cannot
+        // strand a sender, and two honest peers cannot ping-pong.
+        let should_answer =
+            should_answer_pair_proof(conn.link(&pid).is_some_and(|l| l.pair_proof_answered));
         let ok = if let Some((n, secret)) = hit {
             let view = conn.store_view();
             if let Some(l) = conn.link_mut(&pid) {
@@ -261,7 +262,10 @@ impl RecvLoop<'_> {
             // receiver that never bound this link at ChannelReady sent none.
             // Only in that case: two peers that both proved proactively must
             // not answer each other forever.
-            if was_unbound {
+            if should_answer {
+                if let Some(l) = conn.link_mut(&pid) {
+                    l.pair_proof_answered = true;
+                }
                 if let Some(t) = conn.transport_of(&pid) {
                     let mac = proof_for(
                         secret.as_str(),
@@ -418,5 +422,30 @@ impl RecvLoop<'_> {
                 }
             }
         }
+    }
+}
+
+/// A verified prover is answered at most once per link, which is one transport
+/// epoch. The decision deliberately does not consult when the link was bound.
+fn should_answer_pair_proof(already_answered: bool) -> bool {
+    !already_answered
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::should_answer_pair_proof;
+
+    #[test]
+    fn a_binding_that_arrives_after_readiness_still_gets_an_answer() {
+        // The interleaving that used to strand a legitimate send: the link was
+        // unbound at channel-ready (so it sent no proactive proof) and bound
+        // just before the peer's proof arrived. The answer rule ignores the
+        // binding entirely, so the answer still goes out.
+        assert!(should_answer_pair_proof(false));
+    }
+
+    #[test]
+    fn a_link_answers_at_most_once() {
+        assert!(!should_answer_pair_proof(true));
     }
 }

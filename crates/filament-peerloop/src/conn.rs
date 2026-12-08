@@ -515,6 +515,10 @@ pub struct Link {
     /// (`l3_verified`), so a link on an access channel that never paired
     /// still has a key the access engine can decide on. Never a name.
     pub announced_device_pub: Option<[u8; 32]>,
+    /// Has this link already answered a verified prover with our own proof?
+    /// One answer per link (a link is a transport epoch): a second answer would
+    /// start a proof exchange between two honest peers.
+    pub pair_proof_answered: bool,
     /// Identity cert user_pub (set when identity-expose is verified).
     pub identity_user_pub: Option<[u8; 32]>,
     /// Binding strength of the identity fields (set alongside them).
@@ -1169,14 +1173,26 @@ impl Conn {
         ))
     }
 
-    pub fn link_may_carry(&self, pid: &str, use_code: bool) -> bool {
+    pub fn link_may_carry(
+        &self,
+        pid: &str,
+        use_code: bool,
+        target: Option<&(String, String)>,
+    ) -> bool {
         if use_code {
             return true;
         }
         let Some(l) = self.links.get(pid) else { return false };
-        l.direct
-            || l.lan_binding.is_some()
-            || crate::access_gate::peer_device_key(l).is_some()
+        if l.direct || l.lan_binding.is_some() {
+            return true;
+        }
+        // A proved link may carry only as the TARGET: it must carry the
+        // target's pair secret (the channel match that selected it), and the
+        // peer must have proved possession over this link. A proved key alone
+        // is never enough, so a refactor cannot widen this by accident.
+        let Some((name, secret)) = target else { return false };
+        self.link_matches_device(pid, name.as_str(), secret.as_str())
+            && crate::access_gate::peer_device_key(l).is_some()
     }
 
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
@@ -1897,7 +1913,16 @@ impl Conn {
         // before the point-of-use gate ever ran. A code-receive session
         // authenticated by its ceremony may claim; every other link must
         // authenticate itself or prove.
-        let may_carry_now = self.link_may_carry(&peer_id, self.active_binding.is_some());
+        // Adoption claims a self-authenticating transport (or a code session),
+        // or an ALREADY PROVEN link: the target is the binding the link itself
+        // was built with, so a proved link may claim while an unproven channel
+        // match may not.
+        let link_target = self.links.get(&peer_id).and_then(|l| l.expected_secret.clone());
+        let may_carry_now = self.link_may_carry(
+            &peer_id,
+            self.active_binding.is_some(),
+            link_target.as_ref(),
+        );
         if want_active
             && may_carry_now
             && binding_allows

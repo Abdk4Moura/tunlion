@@ -144,6 +144,7 @@ fn direct_link(pid: &str, petname: &str, display: &str, t: Arc<dyn Transport>) -
         peer_daemon: false,
         identity_device_pub: None,
         announced_device_pub: None,
+        pair_proof_answered: false,
         identity_user_pub: None,
         identity_binding: BindingStrength::None,
         identity_state: IdentityState::Pending,
@@ -9104,7 +9105,11 @@ async fn an_unproven_channel_bound_link_never_takes_the_send_slot_on_adoption() 
     l.expected_secret = Some(("target".into(), "pair-secret".into()));
     conn.links.insert(pid.into(), l);
 
-    assert!(!conn.link_may_carry(pid, false), "a channel-matched relay link may not carry");
+    let target = ("target".to_string(), "pair-secret".to_string());
+    assert!(
+        !conn.link_may_carry(pid, false, Some(&target)),
+        "a channel-matched relay link may not carry"
+    );
     assert!(
         !conn.maybe_adopt(&info, true).await.expect("adopt"),
         "an unproven channel-bound link took the send slot on adoption"
@@ -9120,7 +9125,7 @@ async fn an_unproven_channel_bound_link_never_takes_the_send_slot_on_adoption() 
         l.identity_proven_fps = None;
         l.verified_name = Some("target".into());
     }
-    assert!(conn.link_may_carry(pid, false), "a proved link may carry");
+    assert!(conn.link_may_carry(pid, false, Some(&target)), "a proved target link may carry");
     assert!(
         conn.maybe_adopt(&info, true).await.expect("adopt"),
         "a proved link still could not take the slot"
