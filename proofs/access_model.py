@@ -2849,7 +2849,6 @@ ENGINE_MUTANTS = [
     ("owner-shell-open", "GRANT", "an owner device opens a shell with no grant"),
     ("owner-devices-open", "EXPOSE", "owner devices expose every listening port to the mesh"),
     ("key-lan", "EXPOSE", "key-joined devices reach every listening port like owner-enrolled ones"),
-    ("no-fail-closed", "FAILCLOSED", "outsiders are admitted by a device that has not heard from its mesh"),
     ("freeze-partial", "FREEZE", "a freeze stops the device but not what its keys sign"),
     ("adder-not-followed", "FREEZE", "a key added by a frozen device's key keeps signing"),
     ("grant-other-side", "GRANT", "a device grants on another device"),
@@ -2949,6 +2948,22 @@ def owner_shell_grant_check():
         if got != expected:
             return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
     return 2, None
+
+
+def fail_closed_check():
+    """A mesh device that has not heard from its mesh for longer than the window
+    refuses an outsider by name (FAILCLOSED), not merely by some other refusal.
+    The mutant that ignores the window changes the reason to EXPOSE, so only a
+    check that reads the reason catches it. The vectors catch it on a pull
+    request; the full sample decides scenarios and does not compare a refusal's
+    reason, so the full tier needs this check of its own."""
+    objs, local = genesis("primary")
+    objs += [("link", "L", FOREVER, "okphone")]
+    local["mac"]["last_heard"] = 0
+    got = Engine(objs, local, 40).decide("mac", "bob", "connect", 22)
+    if got != (False, "FAILCLOSED"):
+        return 1, f"FAILCLOSED violated: got {got}, expected the silence refusal"
+    return 1, None
 
 
 def fixture_rows():
@@ -3390,6 +3405,9 @@ def main(argv):
         for m in ("owner-shell-open", "owner-shell-closed"):
             _, err = with_mutant(m, owner_shell_grant_check)
             ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
+        _, err = with_mutant("no-fail-closed", fail_closed_check)
+        ok &= report("no-fail-closed", "FAILCLOSED",
+                     "an unheard-from mesh device refuses an outsider by name", err)
         nightly = {m.rstrip("*") for m in NIGHTLY_ONLY}
         for m, expect, what in ENGINE_MUTANTS:
             if fast:
