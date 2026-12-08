@@ -1520,8 +1520,11 @@ device, how long, and a note.
 - **The temporary guest's card** shows the end its temporary access allows; its
   request ends with that access and its grant never outlives it.
 - One open request per thing, notes one short line. Model:
-  `proofs/access_model.py` (the REQ-* invariants and a mutant for each), whose
-  `--request-route-vectors` table the engine replays.
+  `proofs/access_model.py` (the REQ-* invariants and a mutant for each); the
+  engine's replay of its `--request-route-vectors` table lands with the engine
+  port in M2. Not modelled here (client work, M3 to M5): the waiting line and
+  auto-resume, the rate limit, note text, the phrase prompt as a one-touch
+  fallback, and the target carried in the answer.
 
 ## Settle-then-evaluate for shell-class opens
 
