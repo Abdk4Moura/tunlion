@@ -1164,7 +1164,7 @@ impl Conn {
             l.generation,
             l.transport
                 .as_ref()
-                .map(|t| std::sync::Arc::as_ptr(t) as usize)
+                .map(|t| std::sync::Arc::as_ptr(t) as *const () as usize)
                 .unwrap_or(0),
         ))
     }
