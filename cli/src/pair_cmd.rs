@@ -2017,6 +2017,18 @@ async fn pair_with_purpose(
                         if let Some(mut h) = lan_host.take() {
                             h.shutdown().await;
                         }
+                        // The owner's own device, certified here: its Enrol
+                        // needs owner proof, one touch now or the pending queue.
+                        if let Some((cert, _)) = issued_cert.as_ref().filter(|_| {
+                            internal
+                                && !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed)
+                                && !for_program
+                                && interactive_allowed()
+                        }) {
+                            if let Err(e) = crate::own_device::enrol_joined(&n, cert.device_pub).await {
+                                ui::say(&format!("  {n} is not enrolled in your mesh: {e:#}"));
+                            }
+                        }
                         offer_background_after_pairing();
                         return Ok(());
                     } // close: not awaiting an enrolment answer

@@ -150,6 +150,26 @@ fn revoke_note(keys: &[String]) -> String {
     if keys.is_empty() { String::new() } else { format!(", auth keys revoked: {}", keys.join(", ")) }
 }
 
+/// How the device on the enrol screen came to be named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnrolFrom {
+    /// Named at `tunlion enrol`: its key is compared with the one it shows.
+    Named,
+    /// It joined with the owner's own invitation just now (`add --for
+    /// device`), which already proved its key.
+    Invited,
+}
+
+/// The enrol screen: what owner proof signs, by name and full key. One
+/// screen for `enrol` and for adding your own device, so both read the same.
+pub(crate) fn enrol_screen(name: &str, id: &str, from: EnrolFrom) {
+    ui::say(&format!("Enrol this device into your mesh?\n  {name}  {id}"));
+    ui::say(match from {
+        EnrolFrom::Named => "  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.",
+        EnrolFrom::Invited => "  It joined with your invitation. Your owner proof makes it one of your devices.",
+    });
+}
+
 /// `tunlion enrol <device> [--until <when>]`: enrol a device into the mesh
 /// with owner proof. The device is named the way `grant` and `freeze` name
 /// one: a name this device gave it, its full key (as `tunlion join` prints it
@@ -182,8 +202,7 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
             Err(owner_sign::queued_exit())
         }
         Mode::Sign => {
-            ui::say(&format!("Enrol this device into your mesh?\n  {name}  {id}"));
-            ui::say("  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.");
+            enrol_screen(&name, &id, EnrolFrom::Named);
             if !confirm_yes_no("  Enrol it? [y/N]: ", false)? {
                 return Err(err(ExitKind::Usage, "cancelled"));
             }

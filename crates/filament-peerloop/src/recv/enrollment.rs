@@ -419,10 +419,8 @@ impl EnrollmentService {
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }
-                if persistent
-                    && self.store.invitee_kind(&hex::encode(enroll_pub)).as_deref()
-                        == Some("person")
-                {
+                let invited_kind = self.store.invitee_kind(&hex::encode(enroll_pub));
+                if persistent && invited_kind.as_deref() == Some("person") {
                     if let Err(error) = self.store.devices_mark_invited_as(&stored_name, "person") {
                         self.log.debug(&format!(
                             "enroll response: could not record the invited kind: {error}"
@@ -456,6 +454,14 @@ impl EnrollmentService {
                     self.log.paint(Tone::Ok, self.log.glyph_ok()),
                     capability_summary(&ak.caps)
                 ));
+                // The owner's own device: the join made it a fleet device, not
+                // a member of the mesh. That takes owner proof, which only a
+                // person gives (the pending queue holds its Enrol).
+                if own_device_needs_proof(persistent, invited_kind.as_deref()) {
+                    self.log.say(&format!(
+                        "  {stored_name} is not in your mesh until you confirm it with your owner proof:  tunlion pending confirm"
+                    ));
+                }
             }
             Err(e) => {
                 self.log
@@ -484,6 +490,13 @@ impl EnrollmentService {
             persistent,
         )
     }
+}
+
+/// Whether a join just accepted was the owner's own device, whose mesh
+/// enrolment still needs owner proof: persistent, and not invited as a person.
+/// Pure.
+pub fn own_device_needs_proof(persistent: bool, invited_kind: Option<&str>) -> bool {
+    persistent && invited_kind != Some("person")
 }
 
 /// One enrolment builder for the enrollment handler and the pairing ceremony.
@@ -1160,5 +1173,18 @@ mod tests {
             "cut peer must not be persisted into devices store"
         );
         let _ = std::fs::remove_dir_all(&owner_root);
+    }
+}
+
+#[cfg(test)]
+mod own_device_tests {
+    use super::own_device_needs_proof;
+
+    #[test]
+    fn only_the_owners_own_persistent_device_waits_for_owner_proof() {
+        assert!(own_device_needs_proof(true, Some("device")));
+        assert!(own_device_needs_proof(true, None));
+        assert!(!own_device_needs_proof(true, Some("person")));
+        assert!(!own_device_needs_proof(false, Some("device")), "a runner leaves; it is never enrolled");
     }
 }
