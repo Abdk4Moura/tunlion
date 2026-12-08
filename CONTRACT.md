@@ -1460,8 +1460,12 @@ device's local settings or switches.
   already allowed. Expiry 24 h (1 h for shell); a re-ask replaces; rate-limited.
 - A13 **Gossip and history.** Every device passes on every object it accepts.
   Each device's history is a hash chain whose head is gossiped; a rewrite below
-  a held head is reported to every device that can confirm owner actions.
-  Detection is made by receivers.
+  a held head is reported to every device that can confirm owner actions. Only
+  the contiguous prefix is judged: a gap above the held head (entries still
+  arriving after a restart) is incomplete, not a rewrite, while a gap at or
+  below it, a fork, or a mismatch at the held head is still reported. Alerts
+  are evidence, display-only: they withdraw when a later exchange verifies the
+  chain over their entry. Detection is made by receivers.
 - A14 **Non-interactive parity.** Every prompt has a flag; a non-TTY never
   blocks on a prompt and fails with the flag to pass; `--json` output and exit
   codes are stable. Agents queue owner actions; only a human confirms them.

@@ -352,9 +352,15 @@ Remove work-macbook-pro
 - **Tamper evidence.** Each device's history is a hash chain; its head (length
   and hash) is gossiped with every exchange. A peer whose stored head is no
   longer a prefix of the device's chain has caught a rewrite or truncation.
-  Every device that can confirm owner actions then shows "studio's history was
-  changed after 14:02", and the device view flags it. Nothing is frozen
-  automatically; the owner decides.
+  Only the contiguous prefix is judged: a restart re-gossips a history, and a
+  newer entry can arrive before its predecessor, so a gap above the held head
+  is an incomplete view, not a rewrite. A gap at or below the held head, a
+  fork (two entries at one sequence number) or a hash mismatch at the held head
+  is still caught. Every device that can confirm owner actions then shows
+  "studio's history was changed after 14:02", and the device view flags it.
+  Alerts are evidence and display-only: nothing is frozen automatically, and
+  an alert is withdrawn when a later exchange verifies the chain over its
+  entry. The owner decides.
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
@@ -850,8 +856,9 @@ engine:
   - batches;
   - requests (3,656 states);
   - history chains, and the local history view (what of a device's history
-    counts here: a chain walked by `prev` with the held head on it; on a fork,
-    a break or a lost head, nothing counts), replayed from
+    counts here: a chain walked by `prev` with the held head on it; a gap above
+    the held head is incomplete and not judged, while on a fork, a break at or
+    below the held head or a lost head nothing counts), replayed from
     `proofs/history_vectors.json`;
   - the stateful inbound filter (8,720 packets, both address families: foreign
     sources, connection tracking and related ICMP errors; every interface

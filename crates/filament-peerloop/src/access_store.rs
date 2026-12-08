@@ -1047,9 +1047,10 @@ pub fn latest_history_time(store: &Store, device: &DeviceKey) -> Option<u64> {
 
 /// What of a device's history counts here (`proofs/access_model.py`
 /// `history_view`). The held entries are walked from the lowest sequence
-/// number by `prev`: a gap ends the walk; a fork, an entry that does not name
-/// its predecessor, or an entry off the walk is a rewrite. The head this
-/// device held must lie on the walk. On any alert nothing counts.
+/// number by `prev`: a gap ends the walk; a fork or an entry that does not
+/// name its predecessor at or below the held head is a rewrite, while a gap
+/// above it is only an incomplete view. The head this device held must lie on
+/// the walk. On any alert nothing counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryView {
     /// Indices into the links, in chain order, of the entries that count.
@@ -1062,6 +1063,7 @@ pub struct HistoryView {
 /// number, forks included).
 pub fn history_view(links: &[chain::Link], held: Option<Head>) -> HistoryView {
     let held = held.filter(|h| h.len > 0);
+    let held_len = held.map_or(0, |h| h.len);
     let Some(start) = links.iter().map(|l| l.seq).min() else {
         let alert = held.map(|h| ("truncated", h.len - 1));
         return HistoryView { counted: Vec::new(), alert };
@@ -1082,7 +1084,11 @@ pub fn history_view(links: &[chain::Link], held: Option<Head>) -> HistoryView {
         let l = &links[at[0]];
         let linked = if seq == 0 { l.prev == CHAIN_ZERO } else { prev.is_none_or(|p| l.prev == p) };
         if !linked {
-            alert = Some(("rewritten", seq));
+            // A gap: at or below the held head it is a rewrite; above it the
+            // entry may simply have arrived before its predecessor.
+            if seq < held_len {
+                alert = Some(("rewritten", seq));
+            }
             break;
         }
         walk.push(at[0]);
@@ -1090,8 +1096,19 @@ pub fn history_view(links: &[chain::Link], held: Option<Head>) -> HistoryView {
         seq += 1;
     }
     if alert.is_none() {
-        if let Some(off) = (0..links.len()).filter(|i| !walk.contains(i)).map(|i| links[i].seq).min() {
-            alert = Some(("rewritten", off));
+        let off: Vec<u64> =
+            (0..links.len()).filter(|&i| !walk.contains(&i)).map(|i| links[i].seq).collect();
+        // A fork is positive evidence at any sequence number, even beyond a gap.
+        let mut seqs: Vec<u64> = links.iter().map(|l| l.seq).collect();
+        seqs.sort_unstable();
+        let fork = seqs.windows(2).find(|w| w[0] == w[1]).map(|w| w[0]);
+        if let Some(s) = fork {
+            alert = Some(("rewritten", s));
+        } else if let Some(&s) = off.iter().min() {
+            // An entry above the held head beyond a gap is not judged yet.
+            if s < held_len {
+                alert = Some(("rewritten", s));
+            }
         }
     }
     if let (None, Some(h)) = (alert, held) {
@@ -1148,6 +1165,11 @@ pub fn audit_peer_history_at(
     retention_secs: u64,
 ) -> HistoryAudit {
     let links = store.history(peer);
+    // The contiguous prefix is all this device can judge. A restart re-gossips
+    // a history, so entries above a gap may be honest but early: they are not
+    // evidence of a rewrite.
+    let prefix = chain::prefix_head(&links);
+    let mut incomplete = false;
     if links.is_empty() {
         if let Some(h) = held {
             if h.len > 0 {
@@ -1161,6 +1183,7 @@ pub fn audit_peer_history_at(
         if let Some(h) = held {
             match chain::check(&h, &links) {
                 ChainCheck::Extends => {}
+                ChainCheck::Incomplete => incomplete = true,
                 ChainCheck::Truncated => {
                     return HistoryAudit::Tampered {
                         seq: h.len.saturating_sub(1),
@@ -1173,33 +1196,34 @@ pub fn audit_peer_history_at(
             }
         } else {
             let empty = Head { len: 0, hash: CHAIN_ZERO };
-            if let ChainCheck::Rewritten { seq } = chain::check(&empty, &links) {
-                return HistoryAudit::Tampered { seq, kind: "rewritten" };
+            match chain::check(&empty, &links) {
+                ChainCheck::Rewritten { seq } => {
+                    return HistoryAudit::Tampered { seq, kind: "rewritten" };
+                }
+                ChainCheck::Incomplete => incomplete = true,
+                ChainCheck::Extends | ChainCheck::Truncated => {}
             }
         }
     } else {
+        // A compacted prefix (the oldest entries were pruned): judge from the
+        // lowest stored entry with the same contiguous-prefix rule.
+        let tip = prefix.expect("links is not empty");
         for i in 1..links.len() {
             if links[i].seq != links[i - 1].seq + 1 || links[i].prev != links[i - 1].hash {
-                return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
+                // A repeated sequence number is a fork: always an alert. A
+                // forward gap is only one at or below the held head.
+                let fork = links[i].seq <= links[i - 1].seq;
+                let above_held = held.is_none_or(|h| h.len == 0 || h.len - 1 <= links[i - 1].seq);
+                if fork || !above_held {
+                    return HistoryAudit::Tampered { seq: links[i].seq, kind: "rewritten" };
+                }
+                incomplete = true;
+                break;
             }
         }
         if let Some(h) = held {
             if h.len > 0 {
-                let tip_len = links.last().map_or(0, |l| l.seq + 1);
-                if tip_len < h.len {
-                    return HistoryAudit::Tampered {
-                        seq: h.len.saturating_sub(1),
-                        kind: "truncated",
-                    };
-                }
-                if h.len - 1 >= links[0].seq {
-                    let idx = (h.len - 1 - links[0].seq) as usize;
-                    if let Some(l) = links.get(idx) {
-                        if l.hash != h.hash {
-                            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
-                        }
-                    }
-                } else {
+                if h.len - 1 < links[0].seq {
                     let aged_out_locally = held_recorded_at
                         .is_some_and(|recorded_at| recorded_at.saturating_add(retention_secs) <= now);
                     if !aged_out_locally {
@@ -1208,14 +1232,36 @@ pub fn audit_peer_history_at(
                             kind: "truncated",
                         };
                     }
+                } else if h.len > tip.len {
+                    // the verified prefix ends below the held head
+                    return HistoryAudit::Tampered {
+                        seq: h.len.saturating_sub(1),
+                        kind: "truncated",
+                    };
+                } else {
+                    let idx = (h.len - 1 - links[0].seq) as usize;
+                    if let Some(l) = links.get(idx) {
+                        if l.hash != h.hash {
+                            return HistoryAudit::Tampered { seq: h.len - 1, kind: "rewritten" };
+                        }
+                    }
                 }
             }
         }
     }
 
+    // A gap above the held head: no alert and no held-head advance; the next
+    // complete exchange decides.
+    if incomplete {
+        return HistoryAudit::Unchanged;
+    }
+
     let find_by_seq = |seq_idx: u64| -> Option<&chain::Link> {
         let first_seq = links.first()?.seq;
-        if seq_idx < first_seq {
+        let tip = prefix?;
+        // Only the contiguous prefix can be judged: an index past a gap would
+        // name some other entry.
+        if seq_idx < first_seq || seq_idx >= tip.len {
             return None;
         }
         links.get((seq_idx - first_seq) as usize)
@@ -1240,7 +1286,8 @@ pub fn audit_peer_history_at(
         }
     }
 
-    match links.last().map(|l| Head { len: l.seq + 1, hash: l.hash }) {
+    // The new head is the contiguous prefix's tip, never an entry beyond a gap.
+    match prefix {
         Some(new_head) if new_head.len > held.map_or(0, |h| h.len) => {
             HistoryAudit::Advanced(new_head)
         }
@@ -2961,12 +3008,12 @@ impl PersistentAccessStore {
             now,
             HISTORY_RETENTION_SECS,
         );
-        let changed = match audit {
+        let mut changed = match audit {
             HistoryAudit::Unchanged => false,
             HistoryAudit::Advanced(head) => {
                 self.local_state
                     .held_heads
-                    .insert(pid, StoredHead::from_head(head, now));
+                    .insert(pid.clone(), StoredHead::from_head(head, now));
                 true
             }
             HistoryAudit::Tampered { seq, kind } => {
@@ -2977,7 +3024,7 @@ impl PersistentAccessStore {
                     .map(|h| h.updated_at)
                     .or_else(|| latest_history_time(&self.store, peer));
                 self.local_state.tamper_alerts.insert(
-                    pid,
+                    pid.clone(),
                     TamperAlert {
                         seq,
                         kind: kind.to_string(),
@@ -2988,6 +3035,29 @@ impl PersistentAccessStore {
                 true
             }
         };
+        // An alert is evidence, and evidence can expire. A later audit that
+        // finds no tampering, and whose contiguous chain covers the alerted
+        // entry under a held head (that head's hash commits to everything
+        // below it), shows the alert came from a transient gap (entries
+        // arriving out of order), not a rewrite. A real rewrite keeps its
+        // alert: the audit stays Tampered at or below the held head. An alert
+        // at or above the held head stays too: nothing has verified it yet.
+        if !matches!(audit, HistoryAudit::Tampered { .. }) {
+            if let Some(alert) = self.local_state.tamper_alerts.get(&pid).map(|a| a.seq) {
+                let links = self.store.history(peer);
+                let held_now = self.local_state.held_heads.get(&pid).and_then(|s| s.to_head());
+                let verified = held_now.is_some_and(|h| {
+                    alert < h.len
+                        && chain::prefix_head(&links).is_some_and(|tip| {
+                            h.len <= tip.len && links.first().is_some_and(|f| f.seq <= alert)
+                        })
+                });
+                if verified {
+                    self.local_state.tamper_alerts.remove(&pid);
+                    changed = true;
+                }
+            }
+        }
         (audit, changed)
     }
 
@@ -4658,6 +4728,163 @@ mod tests {
         b.insert_signed(&forked).unwrap();
         let fork_audit = b.audit_and_record_peer_history(&a_dev, None, 230).unwrap();
         assert!(matches!(fork_audit, HistoryAudit::Tampered { kind: "rewritten", .. }));
+    }
+
+    #[test]
+    fn a_gap_above_the_held_head_is_incomplete_and_its_alert_withdraws_when_filled() {
+        let dir_a = TempDir::new("hist-gap-a");
+        let dir_b = TempDir::new("hist-gap-b");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let links = a.store().history(&a_dev);
+        let head = |i: usize| Head { len: i + 1, hash: links[i].hash };
+
+        let mut b = PersistentAccessStore::open(&dir_b.0).unwrap();
+        for i in 0..2 {
+            b.insert_signed(a.store().get(&links[i].hash).unwrap()).unwrap();
+        }
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(1)), 200).unwrap(),
+            HistoryAudit::Advanced(head(1))
+        );
+
+        // The newer entry 3 arrives before its predecessor 2: a gap above the
+        // held head, an incomplete view, not a rewrite.
+        b.insert_signed(a.store().get(&links[3].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(3)), 210).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert_eq!(
+            b.local_state().held_heads[&device_id(&a_dev)].len,
+            2,
+            "the held head must not advance past a gap"
+        );
+        assert!(b.local_state().tamper_alerts.is_empty());
+
+        // An alert recorded earlier (as the old rule did at the gap) stays
+        // while the gap is unverified...
+        b.update_local_settings(|l| {
+            l.tamper_alerts.insert(
+                device_id(&a_dev),
+                TamperAlert { seq: 2, kind: "rewritten".into(), detected_at: 190, after_time: Some(150) },
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(3)), 220).unwrap(),
+            HistoryAudit::Unchanged
+        );
+        assert!(b.local_state().tamper_alerts.contains_key(&device_id(&a_dev)));
+
+        // ...and withdraws once the gap fills and the chain verifies over it.
+        b.insert_signed(a.store().get(&links[2].hash).unwrap()).unwrap();
+        assert_eq!(
+            b.audit_and_record_peer_history(&a_dev, Some(head(3)), 230).unwrap(),
+            HistoryAudit::Advanced(head(3))
+        );
+        assert!(!b.local_state().tamper_alerts.contains_key(&device_id(&a_dev)));
+    }
+
+    #[test]
+    fn a_rewrite_below_the_held_head_still_alerts() {
+        let dir_a = TempDir::new("hist-rw-a");
+        let dir_c = TempDir::new("hist-rw-c");
+        let (a_kp, a_dev) = gen_ed25519();
+        let (_, b_dev) = gen_ed25519();
+
+        let mut a = PersistentAccessStore::open(&dir_a.0).unwrap();
+        for i in 0..4 {
+            a.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let held = chain::head(&a.store().history(&a_dev)).unwrap();
+
+        // The same first two entries, then a re-signed tail: a contiguous chain
+        // that no longer holds the held head.
+        let mut c = PersistentAccessStore::open(&dir_c.0).unwrap();
+        for i in 0..2 {
+            c.append_history(&a_dev, 100 + i, b_dev, "shell", "allowed", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        for i in 2..4 {
+            c.append_history(&a_dev, 100 + i, b_dev, "files", "denied", |m| {
+                a_kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            audit_peer_history_at(c.store(), &a_dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Tampered { seq: 3, kind: "rewritten" }
+        );
+    }
+
+    #[test]
+    fn a_fork_at_one_sequence_number_still_alerts() {
+        let dir = TempDir::new("hist-fork");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..3 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let links = ps.store().history(&dev);
+        let held = Head { len: 2, hash: links[1].hash };
+        let forked = sign_ed(
+            &kp,
+            Object::History {
+                seq: 2,
+                at: 999,
+                subject: other,
+                verb: "files".into(),
+                outcome: "denied".into(),
+                prev: links[1].hash,
+            },
+        );
+        ps.insert_signed(&forked).unwrap();
+        let got = audit_peer_history_at(ps.store(), &dev, Some(held), None, None, 500, HISTORY_RETENTION_SECS);
+        assert!(matches!(got, HistoryAudit::Tampered { kind: "rewritten", .. }), "got {got:?}");
+    }
+
+    #[test]
+    fn a_contiguous_chain_advances_the_held_head() {
+        let dir = TempDir::new("hist-adv");
+        let (kp, dev) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let mut ps = PersistentAccessStore::open(&dir.0).unwrap();
+        for i in 0..4 {
+            ps.append_history(&dev, 100 + i, other, "shell", "allowed", |m| {
+                kp.sign(m).as_ref().to_vec()
+            })
+            .unwrap();
+        }
+        let links = ps.store().history(&dev);
+        let head2 = Head { len: 2, hash: links[1].hash };
+        let head4 = chain::head(&links).unwrap();
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, Some(head2), None, Some(head4), 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Advanced(head4)
+        );
+        // No held head: the whole contiguous chain is adopted.
+        assert_eq!(
+            audit_peer_history_at(ps.store(), &dev, None, None, Some(head4), 500, HISTORY_RETENTION_SECS),
+            HistoryAudit::Advanced(head4)
+        );
     }
 
     #[test]
