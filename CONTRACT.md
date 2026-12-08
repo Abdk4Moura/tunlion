@@ -1389,8 +1389,34 @@ device's local settings or switches.
   (any `tunlion owner` command) and at `tunlion up`, so the daemon path
   records it too; `owner list` shows the key as waiting for its own
   declaration until then.
-  Credential changes are never batched (model: RANKS, ESCALATE, KIND, HELD,
-  KEYDECL).
+  One owner key per device. A device shows one owner-key row: the hardware
+  key it holds (a passkey whose secure hardware is on that device) when there
+  is one, otherwise its file owner-device key. The phrase is never a row, and
+  a row names the protection, never a key: the Mac's row is "this Mac's
+  security chip (Touch ID or password)" (placeholder until the owner chooses
+  the final wording).
+
+  | protection | credential | rank |
+  |---|---|---|
+  | hardware with user presence (Touch ID, Windows Hello) | a passkey held on the device | 2 |
+  | a file key protected by the device's login | an owner-device key | 1 |
+  | on paper, never stored | the recovery phrase | 3 |
+
+  When a device enrols a hardware key, its file key is retired in the same
+  signed batch. That is the one batch, and the only one, that carries
+  credentials: the hardware key held on the device and the removal of that
+  device's file keys, signed together. The retired key stops counting for
+  good, even if the hardware key is later removed. The device keeps the new
+  hardware key and the mesh keeps the phrase, so the retirement never leaves
+  either without an owner path: a batch whose successor is not held on the
+  device, or that would remove the phrase, is refused whole. After the signed
+  batch is stored, the CLI deletes the retired file key's key file; if the
+  delete fails it warns in prose, and the key is retired either way. The
+  file-key prompt that follows a cancelled or failed hardware prompt defaults
+  to No, so a stray Enter cannot sign with the file key; every other prompt
+  keeps its default (a device with only a file key still defaults to Yes).
+  Credential changes are never batched except for that one-key enrolment
+  (model: RANKS, ESCALATE, KIND, HELD, KEYDECL, ONEKEY, DEFAULT).
 - A3 **Freeze is monotone.** No timestamp decides it. The phrase's freezes and
   removals stand first and nothing lifts them; then rank 2's, which only the
   phrase lifts; a rank-2 key's freezes and removals count unless a rank-3 cut
@@ -1453,7 +1479,9 @@ device's local settings or switches.
   time. Key-joined devices are explicit-only peers and never count as hearing
   from the mesh. A key never carries owner powers.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
-  bytes it signs; they count whole or not at all and never carry credentials.
+  bytes it signs; they count whole or not at all. The one batch that carries
+  credentials is a device's one-key enrolment: the hardware key held on the
+  device and the retirement of its file keys, signed together (A2).
 - A12 **Requests** grant nothing until answered; the signed answer is
   re-checked, grants exactly what it shows (narrower, or wider only when shown),
   and clears everywhere. Only introduced parties ask, and not for what is

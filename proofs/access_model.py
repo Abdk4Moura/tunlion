@@ -63,6 +63,17 @@ Invariants:
               at any rank: a rank-1 freeze of the primary suspends its rank-2
               key, and the primary key's rank-2 counter-freeze of the freezing
               key's device ends that freeze
+  ONEKEY      a device shows one owner-key row: the live hardware key held on it
+              (a passkey, rank 2) when there is one, else its live file
+              owner-device key (rank 1); the phrase is rank 3 and never a row. A
+              device's file key is retired in the same signed batch that adds its
+              hardware key, and a retired key never counts again, even after the
+              hardware key is later removed; a batch that would leave the device
+              or the mesh without an owner path is refused whole (the successor
+              is held on the device, and the phrase is never retired)
+  DEFAULT     the owner-device prompt that follows a cancelled or failed
+              hardware prompt defaults to No; every other prompt keeps its
+              default (a device with only a file key still defaults to Yes)
   NEVER       a device's own never (or a remote never set with owner proof)
               refuses, unless a live allowance names that subject and verb
   REMOVE      a removal keeps the keys it names (keep), among those the
@@ -115,7 +126,9 @@ Invariants:
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
               allowance, with nothing refusing it, is allowed
-  BATCH       a batch counts whole or not at all; it never carries credentials
+  BATCH       a batch counts whole or not at all; the only batch that carries
+              credentials is a device's one-key enrolment (a hardware key held on
+              the device and the retirement of its file keys)
   REQUEST     requests grant nothing until answered; answers are re-checked,
               narrow (time, verb, targets) and widen only what was shown; expiry;
               one open per thing; only introduced parties ask
@@ -179,7 +192,8 @@ OWNER_DEVICES = ("mac", "phone")
 # and a passkey made in a device's secure hardware (pkmac, pkphone). Holding
 # decides liveness only (a cut of the device ends the key), never rank. pk1,
 # pk2 and pkT name no device. okT: a key the thief keeps on its own laptop.
-HELD_ON = {"pkmac": "mac", "pkphone": "phone", "okmac": "mac", "okphone": "phone", "okT": "eve"}
+HELD_ON = {"pkmac": "mac", "pkphone": "phone", "okmac": "mac", "okphone": "phone", "okT": "eve",
+           "pkH": "mac"}
 GROUP_KIND = {"laptops": "devices", "servers": "devices", "ci": "devices", "media": "services"}
 SERVICES = {"pop": {"jellyfin": 8096, "ssh": 22}, "dvps": {"web": 8080}, "mac": {"dev": 3000}}
 LISTENING = {"pop": {8096, 22, 9000}, "dvps": {8080, 5432}, "mac": {3000, 22}}
@@ -244,6 +258,22 @@ def kind_rank(c):
     return RANK_OF_KIND.get(k, 0)
 
 
+def prompt_default(device, prompt, after_hardware):
+    """DEFAULT: the default of an owner prompt on a device. Only the file-key
+    prompt that follows a cancelled or failed hardware prompt on a device that
+    keeps a hardware key defaults to No, so a stray Enter cannot sign with the
+    file key; every other prompt keeps its default. The phrase is typed, so it
+    has no default. This is a rule for the local prompt, not for a decision
+    about held objects."""
+    if MUTANT == "default-yes-after-cancel":
+        return "yes" if prompt != "phrase" else None
+    if MUTANT == "default-no-everywhere":
+        return "no" if prompt == "file-key" else ("yes" if prompt == "hardware" else None)
+    if prompt == "file-key" and after_hardware and device == "hardware key":
+        return "no"
+    return "yes" if prompt in ("hardware", "file-key") else None
+
+
 def exc_until(o):
     """An allowance's end; None (standing until revoked) reads as FOREVER."""
     return FOREVER if o[4] is None else o[4]
@@ -283,6 +313,56 @@ def intro_of(g):
     return g[5] if len(g) == 7 else None
 
 
+def declared_holder(objs, c):
+    """The device the objects so far hold key c on: c's newest declaration
+    naming a holder, else where the cast holds it (HELD_ON). Read only to
+    check an enrolment batch's own items, never a decision rule."""
+    h = HELD_ON.get(c)
+    for o in objs:
+        if o[0] in ("genesis", "cred_add") and o[1] == c:
+            h = o[3] if len(o) == 5 else HELD_ON.get(c)
+    return h
+
+
+def enrolment_batch(items, prefix):
+    """BATCH/ONEKEY: what a batch's credential items may be. The one batch that
+    carries credentials is a device's one-key enrolment: exactly one hardware
+    key (a passkey, rank 2) declared held on a device, and the retirement of
+    that device's file keys (rank-1 owner-device keys the objects so far hold
+    on the same device). The phrase is never retired. A batch that would leave
+    the device without an owner path is refused whole: the successor must be
+    held on the device it retires keys from. Returns ("ok", (add, removals)),
+    ("bad", None) for any other credential batch, or None when the batch
+    carries no credentials."""
+    creds = [it for it in items if it[0] in ("cred_add", "cred_rm")]
+    if not creds:
+        return None
+    if MUTANT == "batch-allows-cred":
+        return ("any", None)
+    adds = [it for it in creds if it[0] == "cred_add"]
+    rms = [it for it in creds if it[0] == "cred_rm"]
+    if MUTANT == "file-key-survives-enrol" and len(adds) == 1:
+        return ("ok", (adds[0], []))
+    if MUTANT == "retire-last-owner-path" and rms:
+        return ("ok", (adds[0] if len(adds) == 1 else None, rms))
+    if len(adds) != 1 or not rms:
+        return ("bad", None)
+    a = adds[0]
+    if kind_rank(a[1]) != 2:
+        return ("bad", None)
+    held = len(a) == 5 and a[3] in DEVICES
+    if not held and MUTANT != "hardware-key-not-held":
+        return ("bad", None)
+    dev = a[3] if len(a) == 5 else None
+    for r in rms:
+        t = r[1]
+        if t == a[1] or kind_of(t) == "phrase" or kind_rank(t) != 1:
+            return ("bad", None)
+        if dev is not None and declared_holder(prefix, t) != dev:
+            return ("bad", None)
+    return ("ok", (a, rms))
+
+
 def expand(objs, mutant=None):
     out = []
     for o in objs:
@@ -290,10 +370,21 @@ def expand(objs, mutant=None):
             out.append(o)
             continue
         _, items, digest, s = o
-        if any(it[0] in ("cred_add", "cred_rm") for it in items) and mutant != "batch-allows-cred":
+        if H(items) != digest and mutant != "batch-partial":
             continue
-        if H(items) == digest or mutant == "batch-partial":
-            out += [it[:-1] + (s,) for it in items]
+        got = enrolment_batch(items, out)
+        if got is not None:
+            if got[0] == "bad":
+                continue
+            if got[0] == "any":
+                out += [it[:-1] + (s,) for it in items]
+                continue
+            _, (add, rms) = got
+            keep = ([add] if add is not None else []) + list(rms)
+            out += [it[:-1] + (s,) for it in items
+                    if it[0] not in ("cred_add", "cred_rm") or it in keep]
+            continue
+        out += [it[:-1] + (s,) for it in items]
     return out
 
 
@@ -545,6 +636,38 @@ class Engine:
                 out.add(eff[1])
         return out
 
+    def owner_key_rows(self):
+        """ONEKEY: the one owner-key row a device shows. Of the live owner keys
+        held on a device, the hardware key (rank 2) is the row when there is
+        one, else its file key (rank 1); the phrase is rank 3 and never a row.
+        A key that is cut, removed or retired is no row. A store made before
+        this rule may hold a file key beside a hardware key; the row is still
+        one, the hardware key, and the next enrolment retires the file key. Two
+        keys of the same rank on one device (never made by an enrolment, which
+        retires the others) are shown by name, a display order only: rank and
+        holder never come from order or hash."""
+        cand = {}
+        for c in {d[0] for d in self.decls}:
+            if kind_of(c) == "phrase":
+                continue
+            if not self.cred_ok(c):
+                continue
+            eff = self.effective(c, self.cut, self.gone)
+            if eff is None or eff[1] is None:
+                continue
+            r = self.rank_live(c)
+            if r in (1, 2):
+                cand.setdefault(eff[1], []).append((r, c))
+        rows = {}
+        for d, cs in cand.items():
+            if MUTANT == "two-owner-keys-on-one-device":
+                rows[d] = sorted(c for _, c in cs)
+                continue
+            rank_key = (lambda x: (x[0], x[1])) if MUTANT == "row-picks-file-key" \
+                else (lambda x: (-x[0], x[1]))
+            rows[d] = min(cs, key=rank_key)[1]
+        return rows
+
     # --- freezes and removals: rank 3, then 2, then 1; monotone, no timestamps ---
     def _cuts(self):
         def cuts_by(signers):
@@ -601,6 +724,8 @@ class Engine:
     def cred_ok(self, c):
         """Does owner proof by c count for anything beyond freezes and removals?"""
         if c in self.r3:
+            return True
+        if MUTANT == "retired-key-still-counts" and c in self.gone and kind_of(c) == "device":
             return True
         if c in self.s2 or c in self.s1:
             return self.live(c, self.cut, self.gone)
@@ -1224,7 +1349,7 @@ QUERIES = [(t, s, verb, None) for t in OWN + ("solo",) for s in DEVICES for verb
 CHECK_RANK = {"phrase": 3, "passkey": 2, "device": 1}
 CHECK_KIND = {"phrase": "phrase", "pk1": "passkey", "pk2": "passkey", "pkmac": "passkey", "pkphone": "passkey",
               "pkT": "passkey", "okmac": "device", "okphone": "device", "okT": "device", "okZ": "device",
-              "okW": "device", "pkP": "passkey"}
+              "okW": "device", "pkP": "passkey", "pkH": "passkey", "pkG": "passkey"}
 
 
 def check_rank(c):
@@ -2279,12 +2404,15 @@ def stolen_check():
 # --- batches -------------------------------------------------------------------------
 
 def batch_check():
+    """BATCH: a batch applies whole, with its own digest; a batch that is not
+    the one-key enrolment shape carries no credentials."""
     objs, local = genesis()
     items = (("grant", ("all",), "folders", ("all",), FOREVER, "-"), ("freeze", "dvps", "-"))
     cases = [
         (items, H(items), True),
         (items, H(items[:1]), False),
         (items + (("cred_add", "pkT", 2, "-"),), None, False),
+        (items + (("cred_rm", "okphone", "-"),), None, False),
     ]
     for its, digest, applies in cases:
         digest = digest or H(its)
@@ -2295,6 +2423,85 @@ def batch_check():
             return "BATCH violated: a batch applied in part, or a forbidden batch applied"
         if "pkT" in e.r2_all:
             return "BATCH violated: a batch added a credential"
+    return None
+
+
+PROMPTS = [
+    # (device, prompt, shown after a cancelled or failed hardware prompt, default)
+    ("hardware key", "hardware", False, "yes"),
+    ("hardware key", "file-key", True, "no"),
+    ("hardware key", "file-key", False, "yes"),
+    ("file key only", "file-key", False, "yes"),
+    ("file key only", "phrase", False, None),
+    ("no owner key", "phrase", False, None),
+]
+
+
+def one_key_check():
+    """ONEKEY, ROW, RETIRE, LASTPATH and DEFAULT on fixed states, from the
+    checker's own table (CHECK_KIND, HELD_ON) and literal expected rows, never
+    from the engine's predicates. The only batch that carries credentials is a
+    device's one-key enrolment: the hardware key held on the device and the
+    retirement of that device's file key, signed by the phrase."""
+    objs, local = genesis("devices")
+    for d in local:
+        local[d]["last_heard"] = 10
+    add = ("cred_add", "pkH", 2, "mac", "-")
+    rm = ("cred_rm", "okmac", "-")
+    items = (add, rm)
+    enrol = ("batch", items, H(items), "phrase")
+    # ROW: one row per device, by protection; the phrase is never a row.
+    cases = [
+        ("file-key-only", [], "mac", "okmac"),
+        ("hardware-and-file", [("cred_add", "pkH", 2, "mac", "phrase")], "mac", "pkH"),
+        ("enrolled", [enrol], "mac", "pkH"),
+        ("retired-then-removed", [enrol, ("cred_rm", "pkH", "phrase")], "mac", None),
+        ("no-owner-key", [], "pop", None),
+        ("file-key-phone", [], "phone", "okphone"),
+    ]
+    for tag, extra, dev, want in cases:
+        e = Engine(objs + extra, local, 10)
+        rows = e.owner_key_rows()
+        if rows.get(dev) != want:
+            return f"ROW violated: {tag}: {dev} shows {rows.get(dev)}, not {want}"
+        if want is not None and (check_rank(want) not in (1, 2) or HELD_ON.get(want) != dev):
+            return f"ROW table: {want} is not a rank-1 or rank-2 key held on {dev}"
+        if "phrase" in rows.values():
+            return "ROW violated: the phrase is a row"
+    # RETIRE: the enrolment retires the file key in the same batch, and the
+    # retired key never counts again, even after the phrase removes the
+    # hardware key.
+    e = Engine(objs + [enrol], local, 10)
+    if not e.cred_ok("pkH") or e.cred_ok("okmac") or "okmac" not in e.gone:
+        return "RETIRE violated: the enrolment did not replace the file key with the hardware key"
+    e = Engine(objs + [enrol, ("cred_rm", "pkH", "phrase")], local, 10)
+    if e.cred_ok("okmac"):
+        return "RETIRE violated: the retired file key counts again after the hardware key was removed"
+    # an enrolment without its retirement is refused whole
+    b = ("batch", (add,), H((add,)), "phrase")
+    e = Engine(objs + [b], local, 10)
+    if e.cred_ok("pkH") or not e.cred_ok("okmac"):
+        return "RETIRE violated: an enrolment without its retirement applied"
+    # LASTPATH: a batch that would leave the device without an owner path is
+    # refused whole: a successor held elsewhere, no successor, a retirement
+    # alone, or a removal of the phrase.
+    last = [
+        ("successor-elsewhere", (("cred_add", "pkH", 2, "phone", "-"), rm)),
+        ("successor-unheld", (("cred_add", "pkG", 2, "-"), rm)),
+        ("retirement-only", (rm,)),
+        ("retire-phrase", (add, ("cred_rm", "phrase", "-"))),
+    ]
+    for tag, its in last:
+        b = ("batch", its, H(its), "phrase")
+        e = Engine(objs + [b], local, 10)
+        if not e.cred_ok("okmac") or e.cred_ok("pkH") or e.cred_ok("pkG") or "phrase" not in e.r3:
+            return f"LASTPATH violated: {tag}: the batch applied"
+    # DEFAULT: only the file-key prompt after a cancelled or failed hardware
+    # prompt defaults to No.
+    for device, prompt, after, want in PROMPTS:
+        got = prompt_default(device, prompt, after)
+        if got != want:
+            return f"DEFAULT violated: {device} {prompt} after a cancel defaults {got}, not {want}"
     return None
 
 
@@ -2923,6 +3130,16 @@ FILTER_MUTANTS = [
 ]
 BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
+ONEKEY_MUTANTS = [
+    ("two-owner-keys-on-one-device", "ROW", "a device shows a row for every owner key it holds"),
+    ("file-key-survives-enrol", "RETIRE", "a hardware enrolment applies without retiring the file key"),
+    ("retire-last-owner-path", "LASTPATH", "a batch retires a device's owner keys with no successor held on it"),
+    ("hardware-key-not-held", "LASTPATH", "an enrolment adds the hardware key with no device holding it"),
+    ("retired-key-still-counts", "RETIRE", "a retired file key signs again"),
+    ("row-picks-file-key", "ROW", "a device's one row is its file key though it holds a hardware key"),
+    ("default-yes-after-cancel", "DEFAULT", "the file-key prompt after a cancelled hardware prompt defaults to Yes"),
+    ("default-no-everywhere", "DEFAULT", "the file-key prompt defaults to No on a device with no hardware key"),
+]
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "access_vectors.json")
 
@@ -3317,6 +3534,7 @@ def main(argv):
     checks = [("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
+              ("onekey", lambda: (0, one_key_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check), ("filter", filter_check)]
     for name, fn in checks:
@@ -3381,6 +3599,8 @@ def main(argv):
         ok &= report("keep-all", "STOLEN", "the removal keeps what the thief added", with_mutant("keep-all", stolen_check))
         for m, what in BATCH_MUTANTS:
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))
+        for m, expect, what in ONEKEY_MUTANTS:
+            ok &= report(m + " (one key)", expect, what, with_mutant(m, one_key_check))
         for m, what in REQUEST_MUTANTS:
             ok &= report(m, "REQUEST", what, request_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))

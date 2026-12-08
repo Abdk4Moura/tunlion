@@ -166,6 +166,33 @@ primary-device key is a passkey like any other, so a passkey on the phone or a
 second Mac ranks 2 too; "primary" names the device you work from, not a rule);
 owner-device keys rank 1.
 
+| protection | credential | rank |
+|---|---|---|
+| hardware with user presence (Touch ID, Windows Hello) | a passkey held on the device | 2 |
+| a file key protected by the device's login | an owner-device key | 1 |
+| on paper, never stored | the recovery phrase | 3 |
+
+- **One key per device.** A device shows one owner-key row: the hardware key it
+  holds (a passkey whose secure hardware is on the device, rank 2) when there is
+  one, otherwise its file owner-device key (rank 1). The phrase stays rank 3 and
+  is never a row. The row names the protection and never a key; the Mac's row
+  reads "this Mac's security chip (Touch ID or password)" (placeholder until
+  the owner chooses the final wording).
+- **Retirement on enrol.** When a device enrols a hardware key, its file key is
+  retired in the same signed batch. That is the only batch that carries
+  credentials: the hardware key held on the device and the removal of that
+  device's file keys, signed together. The retired key stops counting for good,
+  even if the hardware key is later removed. The device keeps the new hardware
+  key and the mesh keeps the phrase, so no retirement leaves either without an
+  owner path: a batch whose successor is not held on the device, or that would
+  remove the phrase, is refused whole. After the batch is stored the CLI
+  deletes the old key file; if the delete fails it says so in prose, and the
+  key is retired either way.
+- **The file-key prompt after a cancelled hardware prompt defaults to No.** A
+  stray Enter then cannot sign with the file key. Every other prompt keeps its
+  default: on a device with only a file key (Linux today) the file-key prompt
+  still defaults to Yes.
+
 - **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
   rank-2 claim assumes you register hardware keys that need your presence (a
   secure enclave behind Touch ID, a phone passkey, a security key), not a
@@ -228,8 +255,6 @@ owner-device keys rank 1.
   of the device holding it). A rank-1 key's lapse when the key is cut or
   removed. The removal screen lists them, pre-ticked, and re-signs the ones
   you keep at a higher rank.
-- **Never batched.** Credential additions and removals are each confirmed on
-  their own.
 
 Why the phrase is above the primary key: the primary key also opens with the
 OS password, so a thief with the Mac and its password could otherwise add a
@@ -813,7 +838,7 @@ verify path.
 | `Revoke` | grant signer, target, or owner proof; for an allowance, the device it opens or owner proof | grant or allowance hash |
 | `Never` | owner proof (remote, on only) | device, service |
 | `Exception` (an allowance) | owner proof of rank 2 or more | device, subject, verb, optional until |
-| `Batch` | owner proof | items (never credentials), digest |
+| `Batch` | owner proof | items (credentials only in a device's one-key enrolment), digest |
 | `Request` / `Answer` | asker / answerer | proposed grant, note / request hash, shown scope |
 | History entry | the target device | time, subject, verb, outcome, previous hash |
 
@@ -845,6 +870,10 @@ engine:
   removals and enrolments.
 - **Exhaustive:**
   - stolen-key enrolments, cut and kept;
+  - the one-key rules: a device's one owner-key row by protection, the
+    enrolment batch that retires its file key, the refusal of a batch that
+    would leave a device or the mesh without an owner path, and the prompt
+    default (fixed tables, not a second copy of the engine);
   - auth-key redemptions (forged proofs, unenrolled or cut recorders, expiry,
     use counts settled by recorder time);
   - batches;
@@ -858,7 +887,7 @@ engine:
     address, including loopback, a Docker bridge and a public address;
     link-local, multicast, broadcast and subnet-broadcast destinations; outsiders
     never routing).
-- **Mutants:** 45, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones.
+- **Mutants:** 95, each of which must fail. Lifetimes and ephemeral departures are also checked on fixed cases before the random ones.
 - **Vectors:** `proofs/access_vectors.json` samples every decision reason,
   weighted towards allows, never and cascade cases, plus fixtures so every
   reason appears whatever the sampling (passkey exceptions, rank-2 freezes that
