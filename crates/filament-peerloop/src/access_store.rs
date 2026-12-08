@@ -2856,6 +2856,7 @@ impl PersistentAccessStore {
     /// from the peer's own claim, and only advances.
     pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
+        self.refresh_unlocked()?;
         let mut dirty = false;
         for (dk, at) in seen {
             let id = device_id(dk);
@@ -3203,7 +3204,7 @@ impl PersistentAccessStore {
         live: &BTreeMap<[u8; 32], u64>,
         now: u64,
     ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
-        if msg.carries_left() {
+        if msg.carries_left() && msg.root() == *self.store().root() {
             self.record_seen(live)?;
         }
         self.apply_gossip_verified(self_key, peer_key, msg, now)

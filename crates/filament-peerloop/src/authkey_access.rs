@@ -1770,7 +1770,7 @@ mod tests {
         };
         let member = |ps: &PersistentAccessStore| {
             with_engine(ps.store(), Some(&adm), ps.local_state(), 1210, |e, _| {
-                e.key_join(&device_id(&j)).is_some()
+                e.key_join(&device_id(&j)).is_some_and(|(until, _)| until > 1210)
             })
         };
         let departure = |ps: &PersistentAccessStore| crate::access_store::GossipMsg::Objects {
