@@ -918,10 +918,16 @@ pub fn this_word() -> &'static str {
 }
 
 /// The owner proof this OS offers in a button ("Confirm with Touch ID"):
-/// Touch ID on a Mac (the Secure Enclave key, Q5); elsewhere the owner's
-/// passkey.
+/// Touch ID on a Mac, Windows Hello on a Windows PC (each holds an owner
+/// key); elsewhere the owner's passkey.
 pub fn proof_word() -> &'static str {
-    if cfg!(target_os = "macos") { "Touch ID" } else { "your passkey" }
+    if cfg!(target_os = "macos") {
+        "Touch ID"
+    } else if cfg!(windows) {
+        "Windows Hello"
+    } else {
+        "your passkey"
+    }
 }
 
 /// The monospace family this OS ships, for commands and codes: Slint

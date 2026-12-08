@@ -147,16 +147,17 @@ fn the_popover_draws_the_specs_states() {
 
     // A kind 2 card: the owner's, its proof ready, then under way.
     let ui = state("B/other", false);
-    let proof = button_prefix(&ui, "Confirm with Touch ID: studio gets folders on old-laptop for 1 hour, until ");
+    let proof_word = pop::window_model::proof_word();
+    let proof = button_prefix(&ui, &format!("Confirm with {proof_word}: studio gets folders on old-laptop for 1 hour, until "));
     assert_eq!(proof.accessible_enabled(), Some(true));
     assert!(by(&ui, "Nobody answers on old-laptop, so it came to you.", AccessibleRole::Text).is_some(), "the context line");
     let ui = state("B/touch", true);
     assert!(by(&ui, "Cancel", AccessibleRole::Button).is_some(), "the proof waits with Cancel");
-    assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
+    assert!(by(&ui, &format!("{proof_word}…, waiting"), AccessibleRole::Text).is_some());
     let ui = state("B/cancelled", true);
-    assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
+    assert!(by(&ui, &format!("{proof_word} was cancelled. Nothing was signed."), AccessibleRole::Text).is_some());
     let ui = state("B/unavailable", true);
-    let disabled = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available now")));
+    let disabled = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with(&format!("Confirm with {proof_word}, not available now"))));
     let disabled = disabled.expect("the unavailable proof's button");
     assert_eq!(disabled.accessible_enabled(), Some(false));
 

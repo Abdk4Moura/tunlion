@@ -2188,7 +2188,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     st.borrow_mut().home = Some("/Users/you".into());
     let c = wire(ui, &st);
     ui.global::<crate::Motion>().set_still(true);
-    ui.global::<crate::Words>().set_proof("Touch ID".into());
+    ui.global::<crate::Words>().set_proof(wm::proof_word().into());
     ui.global::<crate::Words>().set_mono(wm::mono_family().into());
     let mut requests = v["requests"].clone();
     let mut status = v["status"].clone();
@@ -2349,7 +2349,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "cancelled" => {
             let k = key_of(3);
             if let Some(p) = c.st.borrow_mut().preview.as_mut() {
-                p["proof_line"] = serde_json::json!({"key": k.to_string(), "line": "Touch ID was cancelled. Nothing was signed."});
+                p["proof_line"] = serde_json::json!({"key": k.to_string(), "line": ux::proof_cancelled(wm::proof_word())});
             }
         }
         "unavailable" => {

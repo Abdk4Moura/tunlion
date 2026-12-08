@@ -1225,6 +1225,7 @@ pub fn fixture_state_with_peers(me: &str, rep: RequestsReport, focus: Option<u64
     st.borrow_mut().peers = peers.iter().map(|(n, mine)| ((*n).to_string(), *mine)).collect();
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
+    ui.global::<Words>().set_proof(window_model::proof_word().into());
     {
         // The signed requests this device may answer, in the fixture's order
         // (the one request model): the same cards a live popover shows.
@@ -1300,11 +1301,12 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
             a.choosing_open = true;
         }),
         "touch" => set_row(&asks, 3, |a| a.step = "touch".into()),
-        "cancelled" => set_row(&asks, 3, |a| a.owner_why = "Touch ID was cancelled. Nothing was signed.".into()),
+        "cancelled" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled(window_model::proof_word()).into()),
         "unavailable" => set_row(&asks, 3, |a| {
+            let proof = window_model::proof_word();
             a.owner_ready = false;
-            a.owner_why = "Touch ID isn't available right now.".into();
-            a.accept_spoken = "Confirm with Touch ID, not available now: Touch ID isn't available right now.".into();
+            a.owner_why = ux::proof_unavailable(proof).into();
+            a.accept_spoken = ux::accept_unavailable_spoken(proof, ux::proof_unavailable(proof)).into();
         }),
         "files" => {
             // A file offer (send-as-request, not built): drawn only in a
