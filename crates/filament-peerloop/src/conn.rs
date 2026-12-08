@@ -1927,13 +1927,19 @@ impl Conn {
         // Adoption claims a self-authenticating transport (or a code session),
         // or an ALREADY PROVEN link: the target is the binding the link itself
         // was built with, so a proved link may claim while an unproven channel
-        // match may not.
+        // match may not. With no link yet the claim is target SELECTION for the
+        // asynchronous build (room adoption); every offer and accept is still
+        // proof-gated when that link installs.
         let link_target = self.links.get(&peer_id).and_then(|l| l.expected_secret.clone());
-        let may_carry_now = self.link_may_carry(
-            &peer_id,
-            self.active_binding.is_some(),
-            link_target.as_ref(),
-        );
+        let may_carry_now = if self.links.contains_key(&peer_id) {
+            self.link_may_carry(
+                &peer_id,
+                self.active_binding.is_some(),
+                link_target.as_ref(),
+            )
+        } else {
+            true
+        };
         if want_active
             && may_carry_now
             && binding_allows

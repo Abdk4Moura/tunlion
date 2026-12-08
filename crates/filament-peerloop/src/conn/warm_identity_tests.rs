@@ -9133,12 +9133,11 @@ async fn an_unproven_channel_bound_link_never_takes_the_send_slot_on_adoption() 
     assert_eq!(conn.active.as_deref(), Some(pid));
 }
 
-/// The 2026-12-07 bypass, reconnect half: a replacement link for the same
-/// install has proved nothing yet, so it must not inherit the send target slot.
-/// Revert arm: restore `if was_active { self.note_active(&peer_id); }`; the
-/// assertion that the slot is empty then fails.
+/// The 2026-12-07 bypass, reconnect half: the routing slot follows the same
+/// install across a reconnect, but the PROOF does not. The replacement link
+/// may not carry a send until it proves on its own transport.
 #[tokio::test]
-async fn a_same_uid_reconnect_does_not_inherit_the_send_slot() {
+async fn a_same_uid_reconnect_inherits_the_slot_but_not_the_proof() {
     let (mut conn, _far, _rx) = test_conn().await;
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
     let old_transport: Arc<dyn Transport> = Rec::new("old", &log);
@@ -9152,6 +9151,11 @@ async fn a_same_uid_reconnect_does_not_inherit_the_send_slot() {
     old_transport.force_close();
     let info = json!({ "id": "sid-new", "name": "target", "uid": "uid-target" });
     let active = conn.maybe_adopt(&info, true).await.expect("adopt");
-    assert!(!active, "a same-uid reconnect inherited the send slot unproven");
-    assert!(conn.active.is_none(), "the replacement link took the slot with no proof");
+    assert!(active, "the routing slot must follow the same install");
+    assert_eq!(conn.active.as_deref(), Some("sid-new"));
+    let target = ("target".to_string(), "pair-secret".to_string());
+    assert!(
+        !conn.link_may_carry("sid-new", false, Some(&target)),
+        "the replacement link may carry only after it proves on its own transport"
+    );
 }
