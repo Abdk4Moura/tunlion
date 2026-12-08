@@ -217,7 +217,9 @@ impl State {
 
     fn signed_row(&self, r: &model::SignedRow) -> AskRow {
         let at = AskPlace { here: window_model::this_word(), person: None };
-        let person = self.peers.get(&r.req.asker).copied();
+        // peers holds whether the asker is one of yours; the card's field is
+        // whether it is a person.
+        let person = self.peers.get(&r.req.asker).map(|mine| !*mine);
         signed_ask_row(r, self.picked.get(&(r.key as u64)).copied(), self.in_flight_key, self.focus == Some(r.key as u64), &self.me, person, &at, self.now.unwrap_or_else(common::now_secs))
     }
 }
