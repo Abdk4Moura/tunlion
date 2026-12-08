@@ -1333,7 +1333,7 @@ export component AppWindow inherits Window {
                             if root.sel == "requests": VerticalLayout {
                                 PageHead {
                                     title: "Requests";
-                                    sub: root.waiting > 0 ? root.waiting + " waiting on you" : "Nothing waiting";
+                                    sub: !root.requests-failed && root.waiting > 0 ? root.waiting + " waiting on you" : "";
                                     busy: root.loading;
                                 }
                                 if root.asks.length > 0: SectionLabel {

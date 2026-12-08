@@ -207,7 +207,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
     assert!(by(&ui, "Cancel Touch ID, nothing is signed", AccessibleRole::Button).is_some());
     let ui = pop::AppWindow::new().unwrap();
-    pop::window::fixture(&ui, "B/cancelled", true).unwrap();
+    pop::window::fixture(&ui, "B/cancelledproof", true).unwrap();
     show(&ui);
     assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
     let ui = pop::AppWindow::new().unwrap();

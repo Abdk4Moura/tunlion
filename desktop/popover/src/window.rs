@@ -549,7 +549,12 @@ fn render_device(ui: &AppWindow, s: &State) {
         .map(|(q, key)| {
             let q: &wm::Signed = q;
             let holder = wm::holder_word(q);
-            let l = wm::asker_line(q, &holder, s.now);
+            let mut l = wm::asker_line(q, &holder, s.now);
+            // Only a shell can be asked again from this window (the CLI's
+            // --request path); another verb offers no button that cannot act.
+            if !matches!(q.verb, ux::Verb::Shell { .. }) {
+                l.ask_again = false;
+            }
             AwaitRow { key: *key, line: l.line.into(), waiting: l.waiting, ask_again: l.ask_again }
         })
         .collect();
@@ -1476,7 +1481,13 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         let c = c.clone();
         ui.on_ask_again(move |key| {
             // The same request, filed again: a shell asks for 1 hour.
-            let target = c.st.borrow().signed.iter().find(|r| r.key == key).map(|r| r.req.target.clone());
+            let target = c
+                .st
+                .borrow()
+                .signed
+                .iter()
+                .find(|r| r.key == key && matches!(r.req.verb, ux::Verb::Shell { .. }))
+                .map(|r| r.req.target.clone());
             let Some(name) = target else { return };
             let n2 = name.clone();
             c.run(vec!["shell".into(), name, "--request".into(), "--for".into(), "1h".into()], move |c, r| match r {
@@ -2139,7 +2150,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("B/other", false),
     ("B/override", false),
     ("B/touch", false),
-    ("B/cancelled", false),
+    ("B/cancelledproof", false),
     ("B/unavailable", false),
     ("B/answered", false),
     ("B/ending", false),
@@ -2200,7 +2211,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
     }
     match key {
-        "empty" => {
+        "empty" | "loading" => {
             requests["asks"] = Value::Array(vec![]);
             requests["access_requests"] = Value::Array(vec![]);
             requests["ending_soon"] = Value::Array(vec![]);
@@ -2323,7 +2334,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of("b20d64a7c19e")),
         "override" => c.st.borrow_mut().focus = Some(key_of("e91c0f53a2b4")),
         "files" => c.st.borrow_mut().focus = Some(9),
-        "other" | "touch" | "cancelled" => c.st.borrow_mut().focus = Some(key_of("4c8d2e10f7a2")),
+        "other" | "touch" | "cancelledproof" => c.st.borrow_mut().focus = Some(key_of("4c8d2e10f7a2")),
         "unavailable" => c.st.borrow_mut().focus = Some(key_of("5d0e11c2aa77")),
         // The asker's own requests, on the page of the device they are for.
         "ask" => sel(&c, "media-pc", true),
@@ -2345,7 +2356,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
                 p["ask_step"] = serde_json::json!({"key": k.to_string(), "step": "touch"});
             }
         }
-        "cancelled" => {
+        "cancelledproof" => {
             let k = key_of("4c8d2e10f7a2");
             if let Some(p) = c.st.borrow_mut().preview.as_mut() {
                 p["proof_line"] = serde_json::json!({"key": k.to_string(), "line": ux::proof_cancelled("Touch ID")});
@@ -2372,10 +2383,16 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
     }
     if key == "answered" {
-        c.say(1, &ux::accepted_result("studio", ux::Verb::Folders, &c.st.borrow().here.clone(), "15:35"));
+        c.say(1, &ux::accepted_result("studio", ux::Verb::Folders, &crate::lower_first(&c.st.borrow().here), "15:35"));
     }
     if key == "loading" {
         ui.set_loading(true);
+    }
+    match key {
+        // The card a state is about, brought fully into the 640 px page.
+        "other" | "touch" | "cancelledproof" => ui.set_page_y(-360.0),
+        "unavailable" => ui.set_page_y(-520.0),
+        _ => {}
     }
     match key {
         "adv" => {

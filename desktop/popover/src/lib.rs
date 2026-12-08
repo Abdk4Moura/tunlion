@@ -1221,8 +1221,14 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         req["asks"] = serde_json::Value::Array(vec![]);
         req["access_requests"] = serde_json::Value::Array(vec![]);
     }
-    if matches!(key, "first" | "expect" | "empty") {
+    if matches!(key, "first" | "expect" | "empty" | "error" | "loading") {
         req["ending_soon"] = serde_json::Value::Array(vec![]);
+    }
+    if key == "answered"
+        && let Some(arr) = req["access_requests"].as_array_mut()
+    {
+        // The status line under the list is the state's point: one card.
+        arr.retain(|r| r["request_id"] == "7f3a9c1e04ab");
     }
     let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
     // A signed request's key, by its id: the first is -1, in card order.
@@ -1235,12 +1241,15 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         "notif" | "answered" => key_of("7f3a9c1e04ab"),
         "person" | "choosing" => key_of("b20d64a7c19e"),
         "override" => key_of("e91c0f53a2b4"),
-        "other" | "touch" | "cancelled" => key_of("4c8d2e10f7a2"),
+        "other" | "touch" | "cancelledproof" => key_of("4c8d2e10f7a2"),
         "unavailable" => key_of("5d0e11c2aa77"),
         "files" => None,
         _ => key_of("7f3a9c1e04ab"),
     };
-    let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
+    let status = (key == "answered").then(|| {
+        let on = tunlion_desktop_common::request_ux::CaseFirst::to_lowercase_first(window_model::this_word());
+        (1, ux::accepted_result("studio", ux::Verb::Folders, &on, "15:35"))
+    });
     fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), ui);
     ui.set_first(key == "first");
     if key == "expect" {
@@ -1262,13 +1271,16 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     }
     let asks = ui.get_asks();
     match key {
-        "answered" => set_row(&asks, 0, |a| a.done = "Accepted for 1 hour".into()),
+        "answered" => set_row(&asks, 0, |a| {
+            a.done = "Accepted for 1 hour".into();
+            a.done_dot = true;
+        }),
         "choosing" => set_row(&asks, 1, |a| {
             a.picked = 2;
             a.choosing_open = true;
         }),
         "touch" => set_row(&asks, 3, |a| a.step = "touch".into()),
-        "cancelled" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled("Touch ID").into()),
+        "cancelledproof" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled("Touch ID").into()),
         "files" => {
             // A file offer (send-as-request, not built): drawn only in a
             // preview render.

@@ -129,7 +129,9 @@ fn the_popover_draws_the_specs_states() {
     let ui = state("B/answered", false);
     assert!(by(&ui, "Accepted for 1 hour", AccessibleRole::Text).is_some(), "the done line");
     assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().all(|e| !e.accessible_label().is_some_and(|l| l.starts_with("Accept: studio"))), "the answered card has no controls");
-    assert_eq!(ui.get_status_text().as_str(), "Accepted. studio can open folders on this Mac until 15:35.");
+    let w = pop::window_model::this_word();
+    let on = format!("{}{}", &w[..1].to_lowercase(), &w[1..]);
+    assert_eq!(ui.get_status_text().as_str(), format!("Accepted. studio can open folders on {on} until 15:35."));
 
     // Ending soon: Let it end, Extend 1 hour.
     let ui = state("B/ending", false);
@@ -153,7 +155,7 @@ fn the_popover_draws_the_specs_states() {
     let ui = state("B/touch", true);
     assert!(by(&ui, "Cancel Touch ID, nothing is signed", AccessibleRole::Button).is_some(), "the proof waits with Cancel");
     assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
-    let ui = state("B/cancelled", true);
+    let ui = state("B/cancelledproof", true);
     assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
     let ui = state("B/unavailable", true);
     let disabled = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available now")));
