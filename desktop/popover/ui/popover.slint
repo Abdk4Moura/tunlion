@@ -179,9 +179,20 @@ export component Popover inherits Window {
                     if root.phase == "loading": HorizontalLayout {
                         height: 36px;
                         alignment: start;
+                        spacing: Space.s8;
                         Mark {
                             size: 16px;
                             pulse: true;
+                        }
+                        // G6 allows one line while loading; it is the line the
+                        // popover has always shown.
+                        Text {
+                            text: "Loading";
+                            font-size: TypeSize.body;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Loading";
                         }
                     }
                     if root.note != "": HorizontalLayout {

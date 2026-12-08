@@ -68,6 +68,8 @@ export struct EndingRow {
 export struct AwaitRow {
     key: int,
     line: string,
+    // The holder is offline: it sees the request when it is back.
+    offline: string,
     waiting: bool,
     ask-again: bool,
 }
@@ -1769,13 +1771,23 @@ export component AppWindow inherits Window {
                                                     pulse: true;
                                                 }
                                             }
-                                            Text {
-                                                text: a.line;
-                                                color: Theme.ink;
-                                                vertical-alignment: center;
+                                            VerticalLayout {
+                                                spacing: Space.s2;
                                                 horizontal-stretch: 1;
-                                                wrap: word-wrap;
-                                                accessible-role: none;
+                                                Text {
+                                                    text: a.line;
+                                                    color: Theme.ink;
+                                                    wrap: word-wrap;
+                                                    accessible-role: none;
+                                                }
+                                                if a.offline != "": Text {
+                                                    text: a.offline;
+                                                    font-size: TypeSize.small;
+                                                    color: Theme.sub;
+                                                    wrap: word-wrap;
+                                                    accessible-role: AccessibleRole.text;
+                                                    accessible-label: a.offline;
+                                                }
                                             }
                                             if a.waiting: Button {
                                                 text: "Withdraw";

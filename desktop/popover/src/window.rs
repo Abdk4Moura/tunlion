@@ -555,7 +555,12 @@ fn render_device(ui: &AppWindow, s: &State) {
             if !matches!(q.verb, ux::Verb::Shell { .. }) {
                 l.ask_again = false;
             }
-            AwaitRow { key: *key, line: l.line.into(), waiting: l.waiting, ask_again: l.ask_again }
+            let offline = if l.waiting && q.holder_online == Some(false) {
+                ux::holder_offline(q.holder_device.as_deref().unwrap_or(&q.target))
+            } else {
+                String::new()
+            };
+            AwaitRow { key: *key, line: l.line.into(), offline: offline.into(), waiting: l.waiting, ask_again: l.ask_again }
         })
         .collect();
     ui.set_awaiting(list(await_rows));
