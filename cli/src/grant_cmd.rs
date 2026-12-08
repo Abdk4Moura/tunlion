@@ -365,15 +365,15 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
 /// a person reading it knows what the first column is for without typing
 /// anything from this screen. A regression test rejects a command here.
 pub(crate) const GRANTS_FOOTER: &str =
-    "  To revoke one, name it from the first column (at least 6 characters) when you run the revoke command.";
+    "  To revoke one:  tunlion revoke <name from the first column>";
 
-/// The one line that says rows are hidden. It names no flag: the verbose view
-/// is a place to look, not a command to type. None when nothing is hidden.
+/// The one line that says rows are hidden, with the command that shows them.
+/// None when nothing is hidden.
 pub(crate) fn hidden_grants_line(hidden: usize) -> Option<String> {
     match hidden {
         0 => None,
-        1 => Some("  1 grant does not count now and is hidden; the verbose view shows it.".into()),
-        n => Some(format!("  {n} grants do not count now and are hidden; the verbose view shows them.")),
+        1 => Some("  1 grant is hidden:  tunlion grants -v".into()),
+        n => Some(format!("  {n} grants are hidden:  tunlion grants -v")),
     }
 }
 
@@ -579,23 +579,27 @@ mod tests {
         assert!(!msg.contains('`') && !msg.contains("tunlion "), "prose only: {msg}");
     }
 
-    /// The grants footer is read, not typed: no command and no backticks.
+    /// The footer offers the action with a ready-to-run command and a
+    /// placeholder only where the name cannot be known (C4); no secret.
     #[test]
-    fn the_grants_footer_is_prose() {
-        assert!(!GRANTS_FOOTER.contains('`'), "{}", GRANTS_FOOTER);
-        assert!(!GRANTS_FOOTER.contains("tunlion "), "{}", GRANTS_FOOTER);
-        assert!(crate::tests::hint_problems(GRANTS_FOOTER).is_empty(), "{}", GRANTS_FOOTER);
+    fn the_grants_footer_names_the_command() {
+        assert!(GRANTS_FOOTER.contains("tunlion revoke"), "{}", GRANTS_FOOTER);
+        assert!(GRANTS_FOOTER.contains("<name from the first column>"), "{}", GRANTS_FOOTER);
+        assert!(!GRANTS_FOOTER.contains("tlk_"), "no join key in a printed command");
+        assert!(!GRANTS_FOOTER.to_ascii_lowercase().contains("phrase"), "no phrase");
     }
 
     #[test]
-    fn the_hidden_rows_line_names_no_flag() {
+    fn the_hidden_rows_line_names_the_command() {
         assert!(hidden_grants_line(0).is_none());
         let one = hidden_grants_line(1).expect("one hidden row is named");
-        assert!(one.contains("1 grant") && one.contains("verbose view"), "{one}");
-        assert!(!one.contains("-v") && !one.contains('`'), "names no flag: {one}");
+        assert!(one.contains("1 grant is hidden") && one.contains("tunlion grants -v"), "{one}");
         let many = hidden_grants_line(3).expect("several hidden rows are named");
-        assert!(many.contains("3 grants") && many.contains("verbose view"), "{many}");
-        assert!(!many.contains("-v") && !many.contains('`'), "names no flag: {many}");
+        assert!(many.contains("3 grants are hidden") && many.contains("tunlion grants -v"), "{many}");
+        for line in [&one, &many] {
+            assert!(!line.contains("tlk_"), "no join key in a printed command");
+            assert!(!line.to_ascii_lowercase().contains("phrase"), "no phrase");
+        }
     }
 
     /// The doctor style: the default view is the rows that count now; ended,
