@@ -18,9 +18,9 @@ use tunlion_objects::{DeviceKey, Hash};
 
 use crate::access_store::now_utc_secs;
 use crate::authkey_access::{
-    AUTHKEY_ACK_TYPE, AUTHKEY_CHALLENGE_TYPE, AUTHKEY_DENY_TYPE, AuthKeyToken,
-    apply_redeem_ack, authkey_channel, check_challenge, device_proof_bytes, make_hello_msg,
-    make_proof_msg,
+    AUTHKEY_ACK_TYPE, AUTHKEY_CHALLENGE_TYPE, AUTHKEY_DENY_TYPE, AUTHKEY_PART_TYPE, AuthKeyToken,
+    accept_redeem_ack_part, apply_redeem_ack, assemble_redeem_ack, authkey_channel,
+    check_challenge, device_proof_bytes, make_hello_msg, make_proof_msg,
 };
 use crate::conn::Conn;
 use crate::host::{HostServices, LogSink};
@@ -114,6 +114,9 @@ pub async fn join_with_authkey(
     let mut busy_retry: std::collections::HashMap<String, (Instant, u32)> =
         std::collections::HashMap::new();
     let mut busy_tries: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // Parts of an ack too large for one control message, keyed by `part`.
+    let mut ack_parts: std::collections::BTreeMap<u64, serde_json::Value> =
+        std::collections::BTreeMap::new();
 
     loop {
         conn.pump_builds();
@@ -253,7 +256,37 @@ pub async fn join_with_authkey(
                     let msg = make_proof_msg(&token.key_id, nonce, at, &proof, &device_sig);
                     admitter = v.get("admitter").and_then(|x| x.as_str()).map(str::to_string);
                     answered = Some((pid.clone(), root));
+                    ack_parts.clear();
                     let _ = transport.send_control(&msg).await;
+                }
+                Some(t) if t == AUTHKEY_PART_TYPE => {
+                    let Some((apid, _)) = answered.as_ref() else {
+                        continue;
+                    };
+                    if *apid != pid {
+                        continue;
+                    }
+                    if !accept_redeem_ack_part(&mut ack_parts, &v) {
+                        log.say(&format!(
+                            "auth key ack part from {pid} rejected; discarding the partial reply"
+                        ));
+                        ack_parts.clear();
+                        continue;
+                    }
+                    let Some(full) = assemble_redeem_ack(&ack_parts) else {
+                        continue;
+                    };
+                    let Some((_, root)) = answered.as_ref() else {
+                        continue;
+                    };
+                    let (groups, ephemeral) =
+                        apply_redeem_ack(config_dir, &self_key, root, &full, now_utc_secs())?;
+                    return Ok(JoinAuthKeyOutcome {
+                        root: *root,
+                        groups,
+                        ephemeral,
+                        admitter,
+                    });
                 }
                 Some(t) if t == AUTHKEY_ACK_TYPE => {
                     let Some((apid, root)) = answered.as_ref() else {
@@ -293,6 +326,14 @@ pub async fn join_with_authkey(
                 }
                 _ => {}
             },
+            Ev::PeerLeft(v) => {
+                // A part buffer is only valid for the link it was answered on.
+                if v["id"].as_str().is_some_and(|p| {
+                    answered.as_ref().is_some_and(|(a, _)| a.as_str() == p)
+                }) {
+                    ack_parts.clear();
+                }
+            }
             Ev::SignalingDown(reason, _) => {
                 bail!("signaling connection lost during auth key join: {reason}");
             }

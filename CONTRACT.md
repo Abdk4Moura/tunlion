@@ -1350,7 +1350,11 @@ device's local settings or switches.
   object states and never where the key is held: the recovery phrase is rank 3,
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
-  word for people, not a rule), owner-device keys rank 1. A key held on a
+  word for people, not a rule), owner-device keys rank 1. On macOS the CLI
+  creates that key with `owner add-passkey` (no key argument) in the Secure
+  Enclave behind Touch ID, and the assertion it produces verifies like any
+  passkey's: the hosted origin and the presence flags are a convention the CLI
+  writes, not an attestation (docs/design-access.md section 4). A key held on a
   device counts for nothing while that device is cut, at any rank: a rank-1
   freeze of the primary suspends its key until its rank-2 counter-freeze of
   the freezing key's device ends that freeze. The genesis is always the
@@ -1419,11 +1423,14 @@ device's local settings or switches.
   pair that device signed (direct or `introduced_by`), or a mesh link made with
   owner proof.
 - A7 **Never switch.** A device's never (or a remote never set with owner
-  proof, which only narrows) wins over every rule. Owner devices are closed to
-  shell unless admin opens it there. An allowance (an `Exception`, made with
-  owner proof of rank 2 or more) lets one named subject, an owner-enrolled
-  member of the same mesh, through for one verb on one device; its end is
-  optional (none: it stands until revoked). It ends when revoked, when its
+  proof, which only narrows) wins over every rule. A shell into a device that
+  holds an owner key is an ordinary grant, like any other verb: closed by
+  default, opened by a live grant the target signed (or one made with owner
+  proof, per A4), and the grant says once in prose that a shell there acts as
+  its owner. An allowance (an `Exception`, made with owner proof of rank 2 or
+  more) lets one named subject, an owner-enrolled member of the same mesh,
+  through for one verb on one device; its end is optional (none: it stands
+  until revoked). It ends when revoked, when its
   subject is frozen, or when a rank-3 cut ends the key that signed it, and it
   never changes the switch (model: ALLOWANCE).
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,

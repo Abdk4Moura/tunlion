@@ -62,7 +62,9 @@ ASSERT = os.environ.get("OOM_ASSERT_SCRIPT", os.path.join(HERE, "..", "assert-oo
 STATE_FILE = os.environ.get(
     "OOM_MONITOR_STATE", os.path.expanduser("~/.cache/filament-oom-shield-monitor.json")
 )
-ALERT_TO = os.environ.get("MONITOR_ALERT_TO", "pro.kaiserlautern@gmail.com")
+# Required, no default: the alert recipient comes from the deployment
+# (EnvironmentFile=/etc/filament-monitor.env), never from the code.
+ALERT_TO = os.environ.get("MONITOR_ALERT_TO", "").strip()
 ALERT_FROM = os.environ.get("MONITOR_ALERT_FROM", "Tunlion Monitor <monitor@send.autumated.com>")
 RESEND_KEY_FILE = os.environ.get("RESEND_KEY_FILE", os.path.expanduser("~/secret_keys/resend_api_key"))
 TIMEOUT = int(os.environ.get("MONITOR_TIMEOUT", "10"))
@@ -209,4 +211,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if not ALERT_TO:
+        print(f"{os.path.basename(__file__)}: MONITOR_ALERT_TO is not set; set the alert recipient "
+              "in /etc/filament-monitor.env (see deploy/README.md section 7)", file=sys.stderr)
+        sys.exit(78)  # EX_CONFIG: outside every unit's SuccessExitStatus, so the unit fails visibly
     sys.exit(main())

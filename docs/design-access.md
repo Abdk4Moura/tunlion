@@ -84,9 +84,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    over every rule. Owner proof may switch a remote never **on** (that only
    narrows). Only the device itself switches it off, or a passkey grants a
    temporary exception (section 10).
-   - Owner devices are closed to shell unless admin rights on that device open
-     it. That closure behaves like a never switch: a passkey exception can open
-     it for one subject for an hour.
+   - An owner device opens a shell by grant like any device, or by an
+     allowance (granting one prints a one-line warning); with neither its
+     refusal says it is an owner device.
    - **Yes if any rule allows it, unless that device switched it off.**
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
@@ -203,9 +203,8 @@ owner-device keys rank 1.
   device an owner device.
 - **Holding a key makes an owner device.** A device that a live declaration
   names as holding an owner key of any kind (an owner-device key, or a
-  hardware passkey made on it) is an owner device: closed to shell and
-  explicit-only by default. A server that holds a
-  hardware passkey therefore takes no shell grant; only an allowance opens it.
+  hardware passkey made on it) is an owner device: explicit-only by default,
+  and a shell there rests on a grant or an allowance, as on any device.
 
 - **Genesis.** Always the phrase. It is never removed and never added again.
 - **Adding and removing.** A credential is added only by a signer of at least
@@ -243,6 +242,30 @@ OS password, so a thief with the Mac and its password could otherwise add a
 key of their own and remove the phrase, and so take the fleet. With the phrase
 at rank 3, all such a thief signs lapses when the owner freezes the Mac with
 the phrase, and the phrase and the other passkeys cannot be touched.
+
+**The primary-device key on macOS.** The Mac's key is a P-256 key in the
+Secure Enclave, created and used by a small helper installed beside the CLI. It
+is a passkey like any other: rank 2, held on that Mac, no protocol change.
+`tunlion owner add-passkey` with no key on macOS creates it (one phrase entry,
+because adding a credential is a credential add) and records the key's own
+declaration with one touch. After that, every routine owner action on that Mac
+asks "Confirm with Touch ID? [Y/n]" before the owner-device key and the phrase.
+
+The assertion is WebAuthn-shaped, so every device verifies it with the same
+verifier as a real passkey. Three honest notes:
+
+- `clientDataJSON` names `https://tunlion.autumated.com` although no browser
+  ran. The origin check stops phishing of browser credentials; this key is
+  usable only by code on this Mac holding the sealed file, so the bytes are a
+  convention, not an attestation.
+- The user-presence and user-verification flags in `authenticatorData` are set
+  by our code, not by an authenticator. The guarantee is the Secure Enclave
+  access policy fixed at creation: Touch ID, with the login password as the
+  system's fallback.
+- The key is device-bound and never synced, so it is not a recovery method:
+  losing the Mac loses it. The phrase stays. A key whose credential is not
+  live, a missing helper, a refused prompt or a signature that does not verify
+  all fall through to the existing prompts; nothing weaker is accepted.
 
 **The phrase is the ultimate authority; the primary-device key and passkeys
 do the routine work.** They can make any routine decision on behalf of any of
@@ -438,8 +461,7 @@ Change: tl block studio shell · tl unblock studio shell · tl freeze studio
 An owner device's lines:
 
 ```
-Open a shell   nobody · owner devices are closed to shell
-               (allow on this device with admin rights)
+Open a shell   nobody · an owner device opens a shell only by grant
 Ports          only what you share (owner devices default to explicit)
 ```
 
@@ -662,9 +684,9 @@ Allow it anyway for 1 hour with Touch ID? [Y/n]
 ```
 
 - **Shell into an owner device** is off by default and stays discouraged, not
-  impossible: one explicit allowance on the owner device lets one named device
-  in, with a single plain warning, and the owner device shows that it is open
-  (`status` and the window) until it is revoked or ends:
+  impossible: an ordinary shell grant from the owner device (or an allowance)
+  lets a named device in, with a single plain warning, and the owner device
+  shows that it is open (`status` and the window) until it is revoked or ends:
 
 ```
 Let dvps open a shell on this Mac?
@@ -769,8 +791,8 @@ shell into servers.
 10:02  Thief: `tl shell studio` → works (device layer: laptops may shell servers).
        studio records it in its hash-chained history and gossips the head.
 10:04  `tl shell iphone` / `ssh` to the iPhone over the mesh → refused (an owner
-       device: closed to shell, and explicit-only, so nothing unshared is
-       reachable).
+       device: no grant opens a shell there, and it is explicit-only, so nothing
+       unshared is reachable).
 10:05  The thief copies an auth key saved in the Mac's shell history or a CI
        config, and starts a runner with it → it joins only the key's group (ci),
        which reaches only what ci is granted.

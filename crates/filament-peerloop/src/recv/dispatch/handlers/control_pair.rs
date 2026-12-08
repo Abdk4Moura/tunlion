@@ -172,10 +172,21 @@ impl RecvLoop<'_> {
             None
         } else {
             devices.iter().find(|(_, s)| {
-                proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp)
-                    == mac
+                mac_eq(
+                    &proof_for(s, &peer_uid, &peer_uid, &conn.my_uid, &my_fp, &their_fp),
+                    mac,
+                )
             })
         };
+        // Answer the prover with our own proof unless this link already has:
+        // one answer per transport epoch, whatever the binding state. A binding
+        // that arrived between channel-ready and this proof therefore cannot
+        // strand a sender, and two honest peers cannot ping-pong.
+        let epoch = conn.transport_epoch(&pid);
+        let should_answer = should_answer_pair_proof(
+            conn.link(&pid)
+                .is_some_and(|l| epoch.is_some() && l.pair_proof_answered_epoch == epoch),
+        );
         let ok = if let Some((n, secret)) = hit {
             let view = conn.store_view();
             if let Some(l) = conn.link_mut(&pid) {
@@ -249,6 +260,27 @@ impl RecvLoop<'_> {
                             hold_pending.lock().unwrap().remove(&hold_pid);
                         });
                     }
+                }
+            }
+            // Answer the prover on this link. A sender that waits for OUR
+            // proof before it offers has only our proof to go on, and a
+            // receiver that never bound this link at ChannelReady sent none.
+            // Only in that case: two peers that both proved proactively must
+            // not answer each other forever.
+            if should_answer {
+                if let Some(l) = conn.link_mut(&pid) {
+                    l.pair_proof_answered_epoch = epoch;
+                }
+                if let Some(t) = conn.transport_of(&pid) {
+                    let mac = proof_for(
+                        secret.as_str(),
+                        &conn.my_uid,
+                        &conn.my_uid,
+                        &peer_uid,
+                        &my_fp,
+                        &their_fp,
+                    );
+                    let _ = t.send_control(&json!({ "type": "pair-proof", "mac": mac })).await;
                 }
             }
             log.say(&format!("identity verified: '{n}' (auto-accepting)"));
@@ -395,5 +427,30 @@ impl RecvLoop<'_> {
                 }
             }
         }
+    }
+}
+
+/// A verified prover is answered at most once per link, which is one transport
+/// epoch. The decision deliberately does not consult when the link was bound.
+fn should_answer_pair_proof(already_answered: bool) -> bool {
+    !already_answered
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::should_answer_pair_proof;
+
+    #[test]
+    fn a_binding_that_arrives_after_readiness_still_gets_an_answer() {
+        // The interleaving that used to strand a legitimate send: the link was
+        // unbound at channel-ready (so it sent no proactive proof) and bound
+        // just before the peer's proof arrived. The answer rule ignores the
+        // binding entirely, so the answer still goes out.
+        assert!(should_answer_pair_proof(false));
+    }
+
+    #[test]
+    fn a_link_answers_at_most_once() {
+        assert!(!should_answer_pair_proof(true));
     }
 }

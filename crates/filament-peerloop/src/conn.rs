@@ -446,6 +446,14 @@ pub fn exporter_fps(binding: &[u8]) -> String {
     format!("EXPORTER {}", hex::encode_upper(h.finalize()))
 }
 
+static NEXT_TRANSPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A process-unique transport id for a new or replaced transport. Monotonic and
+/// never reused, unlike an allocator address.
+pub fn next_transport_id() -> u64 {
+    NEXT_TRANSPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Link {
     /// WebRTC peer connection. `None` for a rung-1 direct link (no ICE/DTLS
     /// negotiation, it rides authenticated QUIC), so every WebRTC-only call
@@ -515,6 +523,15 @@ pub struct Link {
     /// (`l3_verified`), so a link on an access channel that never paired
     /// still has a key the access engine can decide on. Never a name.
     pub announced_device_pub: Option<[u8; 32]>,
+    /// A monotonic identity for this link's transport, assigned when the link
+    /// is created and again whenever a DIFFERENT transport is attached. Never
+    /// reused, so a proof can never carry over to a later transport.
+    pub transport_id: u64,
+    /// On which transport epoch this link already answered a verified prover
+    /// with our own proof. One answer per EPOCH: a rebuilt transport is asked
+    /// again, and a second answer on the same one would start a proof exchange
+    /// between two honest peers.
+    pub pair_proof_answered_epoch: Option<(u32, u64)>,
     /// Identity cert user_pub (set when identity-expose is verified).
     pub identity_user_pub: Option<[u8; 32]>,
     /// Binding strength of the identity fields (set alongside them).
@@ -1140,6 +1157,66 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
 }
 
 impl Conn {
+    /// May this link carry a SEND to its target yet? Only a transport that
+    /// authenticated itself, or a link that proved the device key:
+    ///
+    /// - a code ceremony authenticated the session;
+    /// - a direct link is keyed by the pair secret (its QUIC handshake proved
+    ///   possession);
+    /// - a LAN link carries its authenticated device reservation;
+    /// - anything else must reach an authenticated device key, which means the
+    ///   peer proved the pairing secret over THIS link and passed the identity
+    ///   possession challenge, or its overlay announce proved its key.
+    ///
+    /// A roster channel hash only says which link might be the device. It is a
+    /// dial hint and never authority, so the matches on `expected_secret` that
+    /// select a target do not satisfy this. Callers ask at the POINT OF USE,
+    /// immediately before writing an offer or any file metadata.
+    pub fn link_may_carry(
+        &self,
+        pid: &str,
+        use_code: bool,
+        target: Option<&(String, String)>,
+    ) -> bool {
+        if use_code {
+            return true;
+        }
+        let Some(l) = self.links.get(pid) else { return false };
+        if l.direct || l.lan_binding.is_some() {
+            return true;
+        }
+        // A proved link may carry only as the TARGET: it must carry the
+        // target's pair secret (the channel match that selected it), and the
+        // peer must have proved possession over this link. A proved key alone
+        // is never enough, so a refactor cannot widen this by accident.
+        let Some((name, secret)) = target else { return false };
+        // A record whose pair secret its own page can read (a browser,
+        // `provesKey`) is proved only by the key-possession gate; a pair-secret
+        // proof says nothing about the device there.
+        if self.host.device_proves_key(name.as_str()) {
+            return false;
+        }
+        if !self.link_matches_device(pid, name.as_str(), secret.as_str()) {
+            return false;
+        }
+        let proven = crate::access_gate::peer_device_key(l);
+        // When the store holds the target's key, the proved key must BE that
+        // key. Hosts that expose no certificate fall back to "an authenticated
+        // key over the target's secret", which is the binding the proof made.
+        match self.host.device_cert_for(name.as_str()) {
+            Some(cert) => proven == Some(cert.device_pub),
+            None => proven.is_some(),
+        }
+    }
+
+    /// An identity for the exact transport a proof was verified on. A rebuilt,
+    /// replaced or re-adopted transport has a different epoch, so a proof can
+    /// never carry over to it. `(generation, monotonic transport id)`.
+    pub fn transport_epoch(&self, pid: &str) -> Option<(u32, u64)> {
+        let l = self.links.get(pid)?;
+        Some((l.generation, l.transport_id))
+    }
+
     /// A verified overlay announce on `pid` proved `key` (the overlay key is
     /// the device key). Recorded on the link so the access engine can decide
     /// on it and a warm request can be placed by it; a link that already
@@ -1596,6 +1673,10 @@ impl Conn {
         claim_active: bool,
     ) -> bool {
         if let Some(l) = self.link_mut(pid) {
+            let same = l.transport.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t));
+            if !same {
+                l.transport_id = next_transport_id();
+            }
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
         }
@@ -1740,6 +1821,50 @@ impl Conn {
         }
     }
 
+    /// Whether a `known-peer` roster push for this pid can change nothing.
+    /// The server re-pushes the roster on every (re)subscribe and sync tick,
+    /// so a push for a link that is already live, bound to the same secret,
+    /// and past any slot decision is a duplicate: `maybe_adopt` only repeats
+    /// what the link's ChannelReady did, and `start_direct` has nothing to dial
+    /// (its flap-cooldown commit is deferred to the next real dial, the moment
+    /// it matters). A reconnect removes the link first, so a real re-dial is
+    /// never skipped.
+    pub fn roster_push_changes_nothing(
+        &self,
+        pid: &str,
+        name: &str,
+        secret: &str,
+        uid: Option<&str>,
+    ) -> bool {
+        let Some(l) = self.links.get(pid) else { return false };
+        if l.expected_secret.as_ref() != Some(&(name.to_string(), secret.to_string())) {
+            return false;
+        }
+        if !l.transport.as_ref().is_some_and(|t| t.is_alive() && !t.is_dead()) {
+            return false;
+        }
+        // A stale link of the same install would be superseded: real work.
+        if uid.is_some()
+            && self
+                .links
+                .iter()
+                .any(|(sid, other)| {
+                    sid != pid && other.uid.as_deref().is_some() && other.uid.as_deref() == uid
+                })
+        {
+            return false;
+        }
+        // Claiming a staged binding is real work.
+        if self.builds.pending_bindings.contains_key(pid) {
+            return false;
+        }
+        // The one remaining side effect is claiming a free or deferred slot.
+        match self.active.as_deref() {
+            None => false,
+            Some(a) => !self.digest.deferred_left.contains_key(a),
+        }
+    }
+
     /// Track a roster entry and (re)connect to it. `want_active` marks it as
     /// the intended transfer target if it passes the target filters and no
     /// target exists yet. Returns true if this peer is (now) the active one.
@@ -1804,6 +1929,10 @@ impl Conn {
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
+            // The routing slot follows the same device across its reconnect (a
+            // transfer must not lose its target), but the proof does NOT: every
+            // offer and accept is gated on the replacement transport's own
+            // epoch, so an unproven replacement carries nothing.
             if was_active {
                 self.note_active(&peer_id);
             }
@@ -1852,7 +1981,30 @@ impl Conn {
         if want_active && !binding_allows {
             self.log.debug("tunlion: ADOPT refused: peer is not the authenticated code sender");
         }
+        // A send target must be a link that can actually carry the send: a
+        // roster channel hash can make a link look like the device, so claiming
+        // the slot on adoption is what let an unproven session take the target
+        // before the point-of-use gate ever ran. A code-receive session
+        // authenticated by its ceremony may claim; every other link must
+        // authenticate itself or prove.
+        // Adoption claims a self-authenticating transport (or a code session),
+        // or an ALREADY PROVEN link: the target is the binding the link itself
+        // was built with, so a proved link may claim while an unproven channel
+        // match may not. With no link yet the claim is target SELECTION for the
+        // asynchronous build (room adoption); every offer and accept is still
+        // proof-gated when that link installs.
+        let link_target = self.links.get(&peer_id).and_then(|l| l.expected_secret.clone());
+        let may_carry_now = if self.links.contains_key(&peer_id) {
+            self.link_may_carry(
+                &peer_id,
+                self.active_binding.is_some(),
+                link_target.as_ref(),
+            )
+        } else {
+            true
+        };
         if want_active
+            && may_carry_now
             && binding_allows
             && (self.active.is_none() || active_deferred)
             && self.targetable(&name, peer_uid.as_deref())

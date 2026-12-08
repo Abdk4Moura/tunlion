@@ -249,8 +249,8 @@ the plan above is the specification for what to wire to it.
 `experiments/exit-node-e2e.sh` measures the only thing that settles it, the public
 address the receiver presents to the world:
 
-    before:         165.22.207.231   (the receiver's own address)
-    with exit node: 162.35.114.254   (the router's address)
+    before:         203.0.113.10   (the receiver's own address)
+    with exit node: 198.51.100.20   (the router's address)
 
 Reproduced on three consecutive runs. The link carrying the route stays up
 throughout, which is the hard part.
@@ -299,6 +299,6 @@ it captures everything, so it must not outlive its link even briefly.
 
 Measured end to end, the full cycle:
 
-    before:           165.22.207.231
-    with exit node:   162.35.114.254
-    after withdrawal: 165.22.207.231
+    before:           203.0.113.10
+    with exit node:   198.51.100.20
+    after withdrawal: 203.0.113.10

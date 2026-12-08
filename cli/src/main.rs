@@ -172,6 +172,8 @@ pub(crate) use first_screen::{classify_bare_token, first_screen_actions};
 mod update_cmd;
 pub(crate) use update_cmd::update_cmd;
 mod owner_proof;
+/// The macOS Touch ID owner key (a Secure Enclave passkey behind Touch ID).
+mod touchid;
 /// Device lookups and views.
 mod device_view;
 pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
@@ -1476,6 +1478,28 @@ pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<Str
         .filter(|l| l["warm"].as_bool() == Some(true))
         .filter(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
         .find_map(|l| (l["route"].as_str() == Some("lan")).then(|| "lan".to_string()))
+}
+
+/// The route of the held link to `name`, for `devices --json`, read only
+/// from the daemon's own `route` label: `lan` (met by local discovery),
+/// `relay`, or `direct` (`direct-quic`, `direct over <iface>`,
+/// `holepunched`). None with no held link, or a label this does not know:
+/// it says less rather than guess. The human row keeps
+/// [`warm_device_route`], which calls out only `lan`.
+pub(crate) fn warm_route_kind(value: Option<&Value>, name: &str) -> Option<&'static str> {
+    let link = value?
+        .get("links")?
+        .as_array()?
+        .iter()
+        .filter(|l| l["warm"].as_bool() == Some(true))
+        .find(|l| l["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))?;
+    match link["route"].as_str()? {
+        "lan" => Some("lan"),
+        "relay" => Some("relay"),
+        "holepunched" => Some("direct"),
+        r if r.starts_with("direct") => Some("direct"),
+        _ => None,
+    }
 }
 
 fn pending_request_count(value: Option<&Value>) -> usize {

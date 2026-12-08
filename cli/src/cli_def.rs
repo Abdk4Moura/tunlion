@@ -1126,7 +1126,7 @@ pub(crate) enum Cmd {
     /// Open a shell on a device.
     ///
     /// Default: Tunlion's native PTY. The peer must hold a grant to open a
-    /// shell there (owner devices are closed to shell unless opened locally).
+    /// shell there (an owner device too).
     /// With `--ssh`: runs your own ssh client over the data channel via
     /// ProxyCommand, with your keys, agent and ~/.ssh/config. tunlion installs
     /// nothing on the device (no key, no sshd change), so your key must
@@ -1426,12 +1426,12 @@ pub(crate) enum OwnerAction {
     Repair,
     /// Add a rank-2 P-256 passkey or security key credential (requires rank-2 proof).
     AddPasskey {
-        /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars).
+        /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars). On macOS, leave it out to create and add this Mac's Touch ID key.
         #[arg(value_name = "HEX")]
-        public_key: String,
-        /// Human label for this passkey or security key.
-        #[arg(long, default_value = "passkey")]
-        label: String,
+        public_key: Option<String>,
+        /// Human label for this passkey or security key (defaults to "passkey", or "Touch ID" for this Mac's key).
+        #[arg(long)]
+        label: Option<String>,
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },

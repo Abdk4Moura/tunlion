@@ -49,7 +49,7 @@ impl Verdict {
             Reason::NoGrant => "no grant allows it",
             Reason::Expose => "that port is not shared",
             Reason::Never => "switched off on this device",
-            Reason::OwnerShell => "owner devices are closed to shell",
+            Reason::OwnerShell => "this is an owner device, and it opens a shell only to a device granted one on it",
         };
         format!("{what} refused: {why}")
     }

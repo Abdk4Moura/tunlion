@@ -1,0 +1,999 @@
+{
+ "_comment": "Sample CLI output for the window's headless renders, with the mockup's sample data (window-mock/index.html), in the shapes the CLI prints: devices --json, requests --json (with #964's access_requests), status --json, set --json, owner list --json, pending list --json, keys --json, reach --json, and #964's devices NAME --json views. `preview` holds the states whose commands have not landed (send-as-request, Receive now, Touch ID, codes from the window); only --preview renders draw them. Times are Unix seconds; `now` is 4 Dec 2026 14:35 UTC (renders run with TZ=UTC).",
+ "now": 1796394900,
+ "me": "work-macbook-pro",
+ "devices": {
+  "ok": true,
+  "verb": "devices",
+  "schema": 1,
+  "data": {
+   "devices": [
+    {
+     "name": "dvps",
+     "tier": "FLEET",
+     "online": true,
+     "route": "direct",
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::4",
+     "mesh": "dvps.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "media-pc",
+     "tier": "FLEET",
+     "online": true,
+     "route": "lan",
+     "caps": [
+      "transfer"
+     ],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::9",
+     "mesh": "media-pc.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "nas",
+     "tier": "FLEET",
+     "online": true,
+     "route": "relay",
+     "caps": [
+      "transfer"
+     ],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::6",
+     "mesh": "nas.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "old-laptop",
+     "tier": "FLEET",
+     "online": false,
+     "route": null,
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::3",
+     "mesh": "old-laptop.lion",
+     "lastSeen": 1796116440,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "offline"
+    },
+    {
+     "name": "studio",
+     "tier": "FLEET",
+     "online": true,
+     "route": "direct",
+     "caps": [
+      "transfer",
+      "mount"
+     ],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::2",
+     "mesh": "studio.lion",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "jane",
+     "tier": "PAIRED",
+     "online": true,
+     "route": "direct",
+     "caps": [],
+     "capEnds": {},
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::21",
+     "mesh": "",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    },
+    {
+     "name": "sam",
+     "tier": "PAIRED",
+     "online": true,
+     "route": "relay",
+     "caps": [
+      "transfer"
+     ],
+     "capEnds": {
+      "transfer": 1796398200
+     },
+     "accessUntil": null,
+     "address": "fd7a:115c:a1e0::22",
+     "mesh": "",
+     "lastSeen": 1796394880,
+     "state": "active",
+     "ephemeral": false,
+     "grantedCaps": [],
+     "certExpires": null,
+     "channel": null,
+     "invitationEnds": null,
+     "status": "online"
+    }
+   ]
+  }
+ },
+ "requests": {
+  "api_version": 1,
+  "ok": true,
+  "verb": "requests",
+  "asks": [
+   {
+    "ago": "2m ago",
+    "capability": "mount",
+    "id": 7,
+    "peer": "studio",
+    "accept": "1h"
+   },
+   {
+    "ago": "5m ago",
+    "capability": "shell",
+    "id": 8,
+    "peer": "jane",
+    "accept": "1h"
+   }
+  ],
+  "access_requests": [
+   {
+    "id": "e91c0f53a2b4",
+    "asker": "dvps",
+    "verb": "open a shell",
+    "target": "studio",
+    "until": null,
+    "note": null,
+    "answer_here": false
+   }
+  ],
+  "devices": {
+   "online": 5,
+   "total": 7
+  },
+  "ending_soon": [
+   {
+    "name": "sam",
+    "cap": "transfer",
+    "caps": [
+     "transfer"
+    ],
+    "ends": 1796398200
+   }
+  ]
+ },
+ "status": {
+  "verb": "status",
+  "ok": true,
+  "running": true,
+  "daemon": {
+   "version": "0.9.2"
+  },
+  "role": "owner",
+  "recent": [
+   {
+    "direction": "in",
+    "file": "report.pdf",
+    "peer": "studio",
+    "ok": true,
+    "time": 1796394600,
+    "bytes": 2100000
+   },
+   {
+    "direction": "in",
+    "file": "slides.key",
+    "peer": "sam",
+    "ok": true,
+    "time": 1796391660,
+    "bytes": 8000000
+   },
+   {
+    "direction": "in",
+    "file": "clip.mp4",
+    "peer": "media-pc",
+    "ok": true,
+    "time": 1796386800,
+    "bytes": 48000000
+   },
+   {
+    "direction": "out",
+    "file": "backup.tar",
+    "peer": "dvps",
+    "ok": true,
+    "time": 1796375400,
+    "bytes": 50000000
+   }
+  ]
+ },
+ "settings": [
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "you@host",
+   "group": "This device",
+   "help": "Display name other devices see (default: your platform username@hostname)",
+   "key": "name",
+   "kind": "text",
+   "origin": "config",
+   "per_device": false,
+   "scope": "global",
+   "value": "work-macbook-pro"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "https://api.tunlion.autumated.com",
+   "group": "Connections",
+   "help": "Signaling server URL",
+   "key": "server",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "https://api.tunlion.autumated.com"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "/Users/you/Downloads",
+   "group": "This device",
+   "help": "Where received files are saved",
+   "key": "drop-dir",
+   "kind": "path",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "/Users/you/Downloads"
+  },
+  {
+   "choices": [
+    "auto",
+    "always",
+    "never"
+   ],
+   "daemon": true,
+   "default": "auto",
+   "group": "Connections",
+   "help": "Relay policy: auto (direct, fall back to relay), always (force TURN), never (direct-only). Per-peer: tunlion set relay never --peer dvps",
+   "key": "relay",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Shell",
+   "help": "Shell program for PTY sessions (e.g. \"bash -l\", \"pwsh -NoLogo\"). Args allowed. Overrides platform default.",
+   "key": "shell-program",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "",
+   "group": "Connections",
+   "help": "Interfaces to prefer, in order: interface name (wl1, eth0), friendly group (wifi, ethernet), or CIDR (100.64.0.0/10). Non-preferred interfaces are still used as fallback.",
+   "key": "prefer",
+   "kind": "list",
+   "origin": "config",
+   "per_device": true,
+   "scope": "global",
+   "strength": "hard",
+   "value": "eth0,wifi"
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "",
+   "group": "Connections",
+   "help": "Deny-list (open set): interfaces or subnets never to use. Complements only/include; setting either replaces the membership config.",
+   "key": "avoid",
+   "kind": "list",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "",
+   "group": "Connections",
+   "help": "Allow-list (closed set): only these interfaces or subnets are eligible. Complements avoid; setting either replaces the membership config.",
+   "key": "only",
+   "kind": "list",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Network",
+   "help": "CIDRs this machine can reach and offers to carry for peers (a subnet router). Reaching a LAN needs this on the machine that sits on it; peers additionally need accept-routes for this device.",
+   "key": "advertise-routes",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "on",
+   "group": "Network",
+   "help": "Masquerade forwarded subnet traffic as this machine, so LAN hosts can reply without a route back to the overlay. Turn off only if the LAN already routes to your overlay range.",
+   "key": "route-snat",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Network",
+   "help": "Carry overlay traffic to DIRECT peers over kernel WireGuard instead of QUIC datagrams. Linux only, needs wireguard-tools and CAP_NET_ADMIN; falls back to the QUIC path per peer when unavailable.",
+   "key": "wireguard",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Network",
+   "help": "Install subnet routes advertised by a device. OFF by default: a prefix is a claim about what someone can reach, and unlike an overlay address it is not provable from their key. Scope it per device with --peer.",
+   "key": "accept-routes",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": true,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "This device",
+   "help": "Unpack received .tar/.tar.gz archives into the drop dir (off by default)",
+   "key": "auto-extract",
+   "kind": "bool",
+   "origin": "config",
+   "per_device": true,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Shell",
+   "help": "Drop the ssh/web-shell PTY to this non-root account (runuser)",
+   "key": "shell-user",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "off",
+   "group": "Shell",
+   "help": "Add L3 overlay addresses to sshd ListenAddress for L3 mounts",
+   "key": "sshd-overlay",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "off"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "auto",
+   "group": "Network",
+   "help": "L3 overlay address as IP/PREFIX (e.g. 10.9.0.1/24), \"auto\" to derive it from your key, empty = L3 off",
+   "key": "tun-addr",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [
+    "auto",
+    "kernel",
+    "userspace"
+   ],
+   "daemon": true,
+   "default": "auto",
+   "group": "Network",
+   "help": "L3 backend: auto (kernel TUN when privileged, else userspace netstack), kernel (require the TUN), userspace (zero-privilege netstack; host firewall NOT enforced, expose honored)",
+   "key": "l3-mode",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Connections",
+   "help": "Peers to keep connected (comma-separated names). These stay warm for instant ssh/ping. Recently-used peers are also kept warm automatically (last 5).",
+   "key": "warm-peers",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "on",
+   "group": "Connections",
+   "help": "Keep a live link to every online paired peer so ssh/pty/ping are instant (Tailscale-style). Turn off to connect on demand only. Capped by warm-max.",
+   "key": "auto-warm",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "12",
+   "group": "Connections",
+   "help": "Auto-warm at most this many online peers (most recently used win). Others stay discoverable via signaling and connect on demand.",
+   "key": "warm-max",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "12"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "on",
+   "group": "Network",
+   "help": "When kernel TUN is unavailable, auto-start a SOCKS5 proxy on 127.0.0.1:1080 so native tools reach <peer>.mesh. It requires a username/password (the password is in proxy.token in the config dir, owner-only). Turn off with `tunlion set auto-proxy off`.",
+   "key": "auto-proxy",
+   "kind": "bool",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "on"
+  },
+  {
+   "choices": [
+    "quiet",
+    "info",
+    "debug",
+    "trace"
+   ],
+   "daemon": false,
+   "default": "info",
+   "group": "This device",
+   "help": "Default verbosity level: quiet (errors only), info (progress + results), debug (-v equivalent, route/tunnel), trace (-vv equivalent, ICE/per-frame). CLI flags override.",
+   "key": "verbosity",
+   "kind": "enum",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "info"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "auto",
+   "group": "Network",
+   "help": "Which transports to use: auto (all), or a list of lan, direct, relay. Leave out lan to turn off local discovery (no beacons, no listener, no dialing remembered addresses): tunlion set network.transports direct,relay",
+   "key": "network.transports",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "auto"
+  },
+  {
+   "choices": [],
+   "daemon": true,
+   "default": "",
+   "group": "Network",
+   "help": "Interfaces where local discovery stays silent (no beacons, no probes, no replies): interface names or CIDRs, e.g. eth1,10.20.0.0/16. Remembered addresses of paired devices are still dialed.",
+   "key": "network.lan-skip",
+   "kind": "list",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": ""
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "2000",
+   "group": "Shell",
+   "help": "How long a shell-class open waits for identity proof before denying (ms); clamped to 5000 max, garbage means default.",
+   "key": "gate.settle_ms",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "2000"
+  },
+  {
+   "choices": [],
+   "daemon": false,
+   "default": "1h",
+   "group": "Shell",
+   "help": "SSH certificate lifetime for `shell --ssh` (e.g. 30m, 1h, or 3600); clamped to 24h max, garbage refuses to sign.",
+   "key": "ssh.cert_ttl",
+   "kind": "text",
+   "origin": "default",
+   "per_device": false,
+   "scope": "global",
+   "value": "1h"
+  },
+  {
+   "daemon": true,
+   "default": "auto",
+   "key": "relay",
+   "origin": "peer:studio",
+   "scope": "peer:studio",
+   "value": "always"
+  }
+ ],
+ "owner": {
+  "ok": true,
+  "credentials": [
+   {
+    "kind": "device",
+    "label": "work-macbook-pro",
+    "rank": 1,
+    "here": true,
+    "live": true,
+    "removed": false
+   },
+   {
+    "kind": "passkey",
+    "label": "iPhone",
+    "rank": 1,
+    "here": false,
+    "live": true,
+    "removed": false
+   },
+   {
+    "kind": "passkey",
+    "label": "YubiKey",
+    "rank": 1,
+    "here": false,
+    "live": true,
+    "removed": false
+   }
+  ]
+ },
+ "pending": {
+  "ok": true,
+  "count": 1,
+  "needs_review": true,
+  "batch": "9b1c000000000000000000000000000000000000000000000000000000000000",
+  "items": [
+   {
+    "kind": "freeze",
+    "summary": "Freeze old-laptop",
+    "queued_by": "5b5b5b5b",
+    "queued_by_name": "studio",
+    "from_here": false,
+    "note": null
+   }
+  ]
+ },
+ "keys": {
+  "ok": true,
+  "keys": [
+   {
+    "key_id": "3f9c2a7e5b1d0c84",
+    "name": "home-servers",
+    "groups": [
+     "home",
+     "servers"
+    ],
+    "used": 3,
+    "devices": [
+     "nas",
+     "media-pc",
+     "dvps"
+    ]
+   },
+   {
+    "key_id": "8d41b07c2e6f9a13",
+    "name": "gpu-box",
+    "groups": [
+     "servers"
+    ],
+    "uses": 1,
+    "used": 0,
+    "devices": []
+   }
+  ]
+ },
+ "reach": {
+  "direct": {
+   "ok": true,
+   "verb": "reach",
+   "data": {
+    "route": "direct-quic",
+    "direct": true,
+    "rtt_ms": 42,
+    "addr": "203.0.113.7:41641"
+   }
+  },
+  "relay": {
+   "ok": true,
+   "verb": "reach",
+   "data": {
+    "route": "relay",
+    "direct": false,
+    "rtt_ms": 88,
+    "addr": null
+   }
+  }
+ },
+ "views": {
+  "dvps": {
+   "ok": true,
+   "device": "dvps",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "servers"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "shell",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      },
+      {
+       "grantee": "jane",
+       "until": 1796407200
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "media-pc": {
+   "ok": true,
+   "device": "media-pc",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "nas": {
+   "ok": true,
+   "device": "nas",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home",
+    "servers"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "old-laptop": {
+   "ok": true,
+   "device": "old-laptop",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "shell",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  },
+  "studio": {
+   "ok": true,
+   "device": "studio",
+   "this_device": false,
+   "membership": "your device",
+   "owner_device": false,
+   "groups": [
+    "home"
+   ],
+   "lines": [
+    {
+     "subject": "files",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "shell",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    },
+    {
+     "subject": "folders",
+     "state": "on",
+     "who": [
+      {
+       "grantee": "your devices",
+       "until": null
+      }
+     ],
+     "exceptions": []
+    }
+   ],
+   "ports": "lan",
+   "outsiders_paused": false,
+   "recent": []
+  }
+ },
+ "preview": {
+  "_comment": "States the CLI cannot reach yet. Each names what it waits for: grants is #1002's `grants --json`; grants_elsewhere and views need #964.",
+  "people": {
+   "jane": "jane-thinkpad",
+   "sam": "sam-laptop",
+   "kim": "kim-laptop"
+  },
+  "offer": {
+   "key": 9,
+   "peer": "media-pc",
+   "count": "2 files",
+   "names": "clip.mp4, notes.txt",
+   "size": "48 MB",
+   "ago": "1m",
+   "waits_for": "send-as-request"
+  },
+  "send": {
+   "files": "report.pdf, scan-01.jpg",
+   "size": "3.1 MB",
+   "waits_for": "send-as-request"
+  },
+  "kim": {
+   "name": "kim",
+   "tier": "PAIRED",
+   "online": true,
+   "route": "direct",
+   "caps": [
+    "transfer"
+   ],
+   "capEnds": {
+    "transfer": 1796398500
+   },
+   "accessUntil": null,
+   "address": "fd7a:115c:a1e0::23",
+   "mesh": "",
+   "lastSeen": 1796394880,
+   "state": "active",
+   "ephemeral": false,
+   "grantedCaps": [],
+   "certExpires": null,
+   "channel": null,
+   "invitationEnds": null,
+   "status": "online"
+  },
+  "code": "7-tiger-lamp",
+  "long_code": "tl1-9f2k-lm4q-x7cd-r2hw-b8ne",
+  "code_until": 1796395500,
+  "grants_elsewhere": {
+   "jane": {
+    "on": "dvps",
+    "cap": "shell",
+    "until": 1796407200,
+    "sessions": 1,
+    "waits_for": "#964 device views across devices, owner proof for End and Extend"
+   }
+  },
+  "grants": {
+   "ok": true,
+   "grants": [
+    {
+     "name": "5a1c000000000000000000000000000000000000000000000000000000000000",
+     "summary": "from sam may send files on work-macbook-pro until 4 Dec 15:30",
+     "until": 1796398200,
+     "state": "counts",
+     "counts": true,
+     "signed_by_this_device": true,
+     "signer": "device"
+    },
+    {
+     "name": "7d2e000000000000000000000000000000000000000000000000000000000000",
+     "summary": "from your devices may send files on work-macbook-pro until revoked",
+     "until": null,
+     "state": "counts",
+     "counts": true,
+     "signed_by_this_device": false,
+     "signer": "owner"
+    }
+   ]
+  }
+ }
+}

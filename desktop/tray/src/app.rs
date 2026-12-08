@@ -139,6 +139,10 @@ pub struct Core {
     owned: Option<Owned>,
     starting_since: Option<Instant>,
     ui: Vec<Child>,
+    /// The native app window (`tunlion-popover --window`) while it is open.
+    window: Option<Child>,
+    /// The first run's popover is still to be shown (Q6).
+    first_run: bool,
     /// The popover process (`tunlion-popover`, Slint) while it is open, when
     /// it started, and what it shows.
     popover: Option<Popover>,
@@ -165,7 +169,7 @@ pub struct Core {
     /// Under the tray icon, where a popover opened from a notification
     /// goes (set by the platform backend once the icon is placed).
     pub anchor: Option<(i32, i32)>,
-    /// "Open the dashboard in my browser".
+    /// "Open tunlion in the browser".
     pub browser: bool,
     /// The dashboard child serving a browser tab, and when it was started.
     /// There is at most one. It ends on the next open, after BROWSER_TTL,
@@ -187,6 +191,8 @@ impl Core {
             owned: None,
             starting_since: None,
             ui: Vec::new(),
+            window: None,
+            first_run: !common::prefs().first_run_seen,
             popover: None,
             popover_gen: 0,
             said: None,
@@ -377,6 +383,7 @@ impl Core {
                 mode: self.mode().to_string(),
                 no_tray: self.no_tray,
                 cli: self.snap.cli.as_ref().map(|p| p.display().to_string()),
+                autostart: self.autostart,
             },
         );
     }
@@ -498,7 +505,7 @@ impl Core {
         std::thread::spawn(move || {
             use common::answer::{outcome, plan};
             // "Today" runs to the local midnight after the press.
-            let today = today_minutes(req.at);
+            let today = common::length::today_minutes(req.at);
             let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
                 common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
             let result = match plan(&req, fresh.as_ref(), common::now_secs(), today) {
@@ -596,6 +603,22 @@ impl Core {
             self.knock_left -= 1;
         }
         self.ui.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
+        if self.window.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_)))) {
+            self.window = None;
+        }
+        self.first_run_popover();
+        // The native window's requests: start tunlion, and the tray's two
+        // settings it shows.
+        let s = common::state_file(common::START_REQUEST);
+        if s.exists() {
+            let _ = std::fs::remove_file(&s);
+            self.start_daemon();
+        }
+        let t = common::state_file(common::TRAY_SET_REQUEST);
+        if let Ok(req) = std::fs::read_to_string(&t) {
+            let _ = std::fs::remove_file(&t);
+            self.tray_set(req.trim());
+        }
         if let Some(Popover { child, started, view, .. }) = self.popover.as_mut() {
             match child.try_wait() {
                 Ok(None) => {}
@@ -768,7 +791,7 @@ impl Core {
             let exe = common::popover_exe();
             match popover_choice(std::env::var("TUNLION_POPOVER").ok().as_deref(), exe.is_file()) {
                 PopoverKind::Slint => {
-                    if self.open_popover(&exe, v, ask, *at) {
+                    if self.open_popover(&exe, v, ask, *at, false) {
                         return;
                     }
                 }
@@ -776,11 +799,82 @@ impl Core {
                 PopoverKind::Webview => {}
             }
         }
-        if let (View::Window(route), true) = (v, self.browser) {
+        if let View::Window(route) = v {
             let route = route.clone();
-            return self.open_in_browser(&route);
+            if self.browser {
+                return self.open_in_browser(&route);
+            }
+            // The native window where it runs (Q1); the webview if it cannot
+            // be started.
+            if self.open_window(&route) {
+                return;
+            }
         }
         self.open_webview(v)
+    }
+
+    /// Open the native window on `route` (a deep link). One window: an open
+    /// one is closed and opened again on the new route.
+    fn open_window(&mut self, route: &str) -> bool {
+        let exe = common::popover_exe();
+        if !exe.is_file() {
+            return false;
+        }
+        if let Some(mut w) = self.window.take() {
+            let _ = w.kill();
+            let _ = w.wait();
+        }
+        let mut c = std::process::Command::new(exe);
+        common::no_window(&mut c);
+        c.args(window_args(route, self.snap.me.as_deref()));
+        match c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(child) => {
+                self.window = Some(child);
+                true
+            }
+            Err(e) => {
+                log(&format!("could not open the native window: {e}; opening the webview"));
+                false
+            }
+        }
+    }
+
+    /// The first run after install: the popover once, anchored to the icon,
+    /// so the person sees where tunlion lives (Q6). Where there is no tray
+    /// the window opens instead. Waits for the icon to be placed (a few
+    /// seconds), or 8 s where it never reports a place.
+    fn first_run_popover(&mut self) {
+        if !self.first_run || (self.anchor.is_none() && !self.no_tray && self.started.elapsed() < Duration::from_secs(8)) {
+            return;
+        }
+        self.first_run = false;
+        let mut p = common::prefs();
+        p.first_run_seen = true;
+        common::save_prefs(&p);
+        if self.no_tray {
+            self.open_window("");
+            return;
+        }
+        let exe = common::popover_exe();
+        let at = self.anchor;
+        if !exe.is_file() || !self.open_popover(&exe, &View::Tray { at }, None, at, true) {
+            log("first run: the popover could not open");
+        }
+    }
+
+    /// A tray setting from the native window: `login on|off`, `window on|off`.
+    fn tray_set(&mut self, req: &str) {
+        let on = req.ends_with(" on");
+        if req.starts_with("login ") {
+            if self.autostart.is_some_and(|a| a != on) {
+                self.autostart = crate::autostart::toggle();
+            }
+        } else if req.starts_with("window ") {
+            self.browser = !on;
+            let mut p = common::prefs();
+            p.open_in_browser = Some(self.browser);
+            common::save_prefs(&p);
+        }
     }
 
     /// The launcher asked for the tray view (no tray icon on this desktop):
@@ -796,11 +890,14 @@ impl Core {
     /// Answers come back on the popover's stdout (one JSON line each, read by
     /// a thread of this tray) and results go to its stdin: only a popover
     /// this tray started can ask it to grant anything.
-    fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>) -> bool {
+    fn open_popover(&mut self, exe: &Path, v: &View, ask: Option<u64>, at: Option<(i32, i32)>, first: bool) -> bool {
         self.close_popover();
         let mut c = std::process::Command::new(exe);
         common::no_window(&mut c);
         c.args(popover_args(ask, at, self.snap.me.as_deref()));
+        if first {
+            c.arg("--first");
+        }
         // When the click happened, for the click-to-first-frame figure the
         // popover writes to TUNLION_POPOVER_TIMING (benchmarks only).
         let t0 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
@@ -821,13 +918,18 @@ impl Core {
                         use std::io::BufRead;
                         for line in std::io::BufReader::new(out).lines() {
                             let Ok(line) = line else { break };
-                            match serde_json::from_str::<common::answer::AnswerRequest>(&line) {
-                                Ok(req) => {
-                                    if tx.send(crate::Ev::Cmd(Cmd::PopoverAnswer { launch, req })).is_err() {
-                                        break;
+                            let cmd = match serde_json::from_str::<common::answer::AnswerRequest>(&line) {
+                                Ok(req) => Cmd::PopoverAnswer { launch, req },
+                                Err(e) => match serde_json::from_str::<common::answer::ExtendRequest>(&line) {
+                                    Ok(req) => Cmd::PopoverExtend { launch, req },
+                                    Err(_) => {
+                                        log(&format!("popover {launch}: unreadable line ({e})"));
+                                        continue;
                                     }
-                                }
-                                Err(e) => log(&format!("popover {launch}: unreadable line ({e})")),
+                                },
+                            };
+                            if tx.send(crate::Ev::Cmd(cmd)).is_err() {
+                                break;
                             }
                         }
                     });
@@ -918,6 +1020,11 @@ impl Core {
             let _ = c.wait();
         }
         let _ = std::fs::remove_file(&req);
+        // The native window holds no session of its own: it ends at once.
+        if let Some(mut w) = self.window.take() {
+            let _ = w.kill();
+            let _ = w.wait();
+        }
     }
 
     pub fn quit(&mut self) {
@@ -932,7 +1039,7 @@ impl Core {
         self.end_browser_dash();
         common::sweep_redirects(common::REDIRECT_TTL, true);
         self.stop_owned();
-        let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray, cli: None });
+        let _ = common::write_json(&common::state_file("state.json"), &Shared { mode: "stopped".into(), no_tray: self.no_tray, cli: None, autostart: self.autostart });
         log("quit");
     }
 
@@ -944,16 +1051,30 @@ impl Core {
             Cmd::Accept { .. } | Cmd::Decline(_) => {
                 self.answer(&cmd);
             }
-            // The heads-up's Extend: the same `grant <device> <cap> --for`
-            // the dashboard's Extend runs, which decides whether a later end
-            // needs the device owner's consent.
+            // The heads-up's Extend: a new grant that ends an hour later, then
+            // the old one revoked by name (#1002's object commands; nothing
+            // writes the capability store). A change that needs owner proof
+            // is queued and said so: it has not happened.
             Cmd::Extend { device, capability, window } => {
-                let r = common::run_cli(&["grant", &device, &capability, "--for", &window, "-y"], Duration::from_secs(20));
-                log(&format!("extend {device} {capability} --for {window}: {:?}", r.as_ref().map(|x| x.0)));
-                // Said where the person looks, not only in the log: an
-                // extend the CLI refused (outside the device's ceiling, no
-                // such access) changed nothing.
-                let n = crate::notice::extend_result(&device, &capability, matches!(r, Some((0, _))));
+                use common::grants::{self as g, Outcome};
+                let t = Duration::from_secs(20);
+                let me = self.snap.me.clone().unwrap_or_default();
+                let end = common::length::window_secs(&window).map(|s| common::now_secs() + s);
+                let old = common::run_json(&["grants", "--json"], t).and_then(|v| g::parse(&v)).and_then(|all| g::for_cap(&all, &device, &me, &capability).cloned());
+                let run = |a: Vec<String>| {
+                    let a: Vec<&str> = a.iter().map(String::as_str).collect();
+                    let r = common::run_cli(&a, t);
+                    g::outcome(r.as_ref().map(|x| x.0), r.as_ref().map(|x| x.1.as_str()).unwrap_or_default())
+                };
+                let r = match (old, end) {
+                    (Some(old), Some(end)) => match run(g::grant_args(&device, &capability, Some(end))) {
+                        Outcome::Signed => run(g::revoke_args(&old.name)),
+                        other => other,
+                    },
+                    _ => Outcome::Refused("no grant to extend here".into()),
+                };
+                log(&format!("extend {device} {capability} by {window}: {r:?}"));
+                let n = crate::notice::extend_result(&device, &capability, &r);
                 if self.notifier.is_none() {
                     self.notifier = self.events.clone().and_then(crate::notifier::backend);
                 }
@@ -967,6 +1088,30 @@ impl Core {
             Cmd::NoticeDone { notice, .. } => self.confirm(&notice),
             Cmd::PopoverAnswer { launch, req } => self.answer_for_popover(launch, req),
             Cmd::PopoverDone { launch, result } => self.popover_done(launch, result),
+            // Extend from the popover's Ending soon: only an end that a fresh
+            // read still shows coming, moved an hour, through the Extend above.
+            Cmd::PopoverExtend { launch, req } => {
+                if !from_our_popover(launch, self.popover_gen) {
+                    log(&format!("popover extend {}: not from a popover this tray started; ignored", req.extend));
+                    return true;
+                }
+                let fresh: Option<tunlion_desktop_common::api_types::RequestsReport> =
+                    common::run_json(&["requests", "--json"], Duration::from_secs(8)).and_then(|v| serde_json::from_value(v).ok());
+                match common::answer::extend_window(&req, fresh.as_ref(), common::now_secs()) {
+                    Some(window) => return self.run(Cmd::Extend { device: req.extend, capability: req.capability, window }),
+                    None => {
+                        log(&format!("popover extend {}: nothing of it ends soon now", req.extend));
+                        let n = crate::notice::extend_result(&req.extend, &req.capability, &common::grants::Outcome::Refused("nothing of it ends soon any more".into()));
+                        if self.notifier.is_none() {
+                            self.notifier = self.events.clone().and_then(crate::notifier::backend);
+                        }
+                        match self.notifier.is_some() {
+                            true => self.confirm(&n),
+                            false => crate::platform::notify(&n.title, &n.body),
+                        }
+                    }
+                }
+            }
             Cmd::ToggleAutostart => self.autostart = crate::autostart::toggle(),
             Cmd::ToggleBrowser => {
                 self.browser = !self.browser;
@@ -1086,28 +1231,6 @@ pub fn from_our_popover(launch: u64, last: u64) -> bool {
     launch >= 1 && launch <= last
 }
 
-/// "Today" for a press at Unix time `at`: minutes to the local midnight
-/// after the press.
-fn today_minutes(at: u64) -> u64 {
-    use chrono::TimeZone;
-    let press = chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now);
-    minutes_until_midnight(&press)
-}
-
-/// Minutes from `now` to the next local midnight, for "Today": a real
-/// local midnight (a day with a clock change is 23 or 25 hours), at least
-/// 1 minute and at most 25 hours. Pure.
-pub fn minutes_until_midnight<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> u64 {
-    let tz = now.timezone();
-    let end = now.date_naive().succ_opt().and_then(|d| d.and_hms_opt(0, 0, 0)).and_then(|m| {
-        // Where midnight itself is skipped by a clock change, the first
-        // moment of the day.
-        tz.from_local_datetime(&m).earliest().or_else(|| tz.from_local_datetime(&(m + chrono::TimeDelta::hours(1))).earliest())
-    });
-    let secs = end.map(|e| (e.timestamp() - now.timestamp()).max(0) as u64).unwrap_or(0);
-    secs.div_ceil(60).clamp(1, 25 * 60)
-}
-
 /// Which popover a click opens.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -1139,6 +1262,19 @@ pub fn popover_args(ask: Option<u64>, at: Option<(i32, i32)>, me: Option<&str>) 
     }
     if let Some((x, y)) = at {
         a.extend(["--at".to_string(), format!("{x},{y}")]);
+    }
+    if let Some(me) = me.filter(|m| !m.is_empty()) {
+        a.extend(["--me".to_string(), me.to_string()]);
+    }
+    a
+}
+
+/// The native window's arguments: `--window`, the deep link, this device's
+/// name. Pure.
+pub fn window_args(route: &str, me: Option<&str>) -> Vec<String> {
+    let mut a = vec!["--window".to_string()];
+    if !route.is_empty() {
+        a.extend(["--route".to_string(), route.to_string()]);
     }
     if let Some(me) = me.filter(|m| !m.is_empty()) {
         a.extend(["--me".to_string(), me.to_string()]);
@@ -1194,20 +1330,6 @@ mod tests {
     }
 
     #[test]
-    fn today_runs_to_the_real_local_midnight() {
-        use chrono::{FixedOffset, TimeZone};
-        let tz = FixedOffset::east_opt(3600).unwrap();
-        let at = |h, m, s| tz.with_ymd_and_hms(2026, 12, 1, h, m, s).unwrap();
-        assert_eq!(super::minutes_until_midnight(&at(23, 58, 30)), 2);
-        assert_eq!(super::minutes_until_midnight(&at(23, 59, 59)), 1);
-        assert_eq!(super::minutes_until_midnight(&at(12, 0, 0)), 720);
-        assert_eq!(super::minutes_until_midnight(&at(0, 0, 0)), 1440);
-        // Local time works the same way, whatever its offset today.
-        let m = super::minutes_until_midnight(&chrono::Local::now());
-        assert!((1..=25 * 60).contains(&m), "{m}");
-    }
-
-    #[test]
     fn the_slint_popover_is_the_default_and_webview_the_fallback() {
         assert_eq!(popover_choice(None, true), PopoverKind::Slint);
         assert_eq!(popover_choice(Some(""), true), PopoverKind::Slint);
@@ -1219,15 +1341,18 @@ mod tests {
 
     #[test]
     fn the_popover_gets_the_ask_the_point_and_the_name() {
-        assert_eq!(popover_args(Some(7), Some((900, 40)), Some("dovm")), ["--ask", "7", "--at", "900,40", "--me", "dovm"]);
+        assert_eq!(popover_args(Some(7), Some((900, 40)), Some("dvps")), ["--ask", "7", "--at", "900,40", "--me", "dvps"]);
         assert!(popover_args(None, None, Some("")).is_empty());
     }
 
     #[test]
     fn the_popover_can_ask_only_for_a_screen_send_or_code() {
         assert_eq!(view_request("window asks\n"), Some(View::Window("asks".into())));
-        assert_eq!(view_request("window device=pop-os"), Some(View::Window("device=pop-os".into())));
+        assert_eq!(view_request("window device=studio"), Some(View::Window("device=studio".into())));
         assert_eq!(view_request("window"), Some(View::Window(String::new())));
+        assert_eq!(view_request("window ask=7"), Some(View::Window("ask=7".into())));
+        assert_eq!(super::window_args("device=studio", Some("mac")), ["--window", "--route", "device=studio", "--me", "mac"]);
+        assert_eq!(super::window_args("", None), ["--window"]);
         assert_eq!(view_request("window a#k=x&y"), Some(View::Window("ak=xy".into())));
         assert_eq!(view_request("send"), Some(View::Send));
         assert_eq!(view_request("code"), Some(View::Code));

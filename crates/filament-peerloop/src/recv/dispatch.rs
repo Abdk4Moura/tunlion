@@ -111,7 +111,7 @@ use recv_loop::*;
 use store_lane::*;
 use tasks::*;
 
-pub use binding::proof_for;
+pub use binding::{mac_eq, proof_for};
 pub use fleet_link::{
     admit_verified_fleet_hello, fleet_arm_allowed, fleet_arm_blocked_by_pair_link, fleet_arm_skips_pair_link, owed_arm_step,
     OwedArm, OwedStep,

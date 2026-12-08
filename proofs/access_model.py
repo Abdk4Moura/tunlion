@@ -79,8 +79,9 @@ Invariants:
   RECOVER     the phrase's removal of a passkey lapses everything that passkey
               did: its removals, freezes and enrolments, and every key it added
               that the phrase's removal does not keep
-  OWNERSHELL  owner devices refuse shell unless admin opened it there, or a live
-              allowance names that subject
+  OWNERSHELL  an owner device opens a shell by grant like any device, or by a
+              live allowance naming that subject; with neither its refusal is
+              OWNERSHELL
   ALLOWANCE   an allowance (Exception) opens only what it names, for a member
               of the mesh enrolled with owner proof (until that enrolment ends),
               when signed at rank 2 or more by a key that counts; its end is
@@ -982,10 +983,18 @@ class Engine:
             return True, "EXCEPTION"
         if self.never(t, verb) and MUTANT != "rules-beat-never":
             return False, "NEVER"
-        if verb == "shell" and t in self.owner_devs and not loc.get("admin_shell_open") \
-                and MUTANT not in ("owner-shell-open", "rules-beat-never"):
+        owner_shell = verb == "shell" and t in self.owner_devs
+        # Both owner-shell mutants are behavioural: one opens what should be
+        # closed, the other closes what its own live grant allows. The local
+        # admin flag that used to gate this no longer exists.
+        if owner_shell and MUTANT == "owner-shell-closed":
             return False, "OWNERSHELL"
-        return (True, "GRANT") if self.granted(t, s, verb, None) else (False, self.refusal(t, s, verb, None))
+        if owner_shell and MUTANT == "owner-shell-open":
+            return True, "GRANT"
+        if self.granted(t, s, verb, None):
+            return True, "GRANT"
+        why = self.refusal(t, s, verb, None)
+        return False, "OWNERSHELL" if owner_shell and why == "NO-GRANT" else why
 
     def grant_until(self, t, s, verb, arg=None):
         """When the allow `decide` gives ends: for an allow by grant, the latest
@@ -1191,7 +1200,7 @@ def random_action(rng, objs, now, thief, variant):
         return ("steal",)
     if r < 0.92:
         return ("local", rng.choice(OWN + ("solo",)),
-                rng.choice(("never", "admin_shell_open", "explicit_only", "local_only", "heard", "heard")),
+                rng.choice(("never", "explicit_only", "local_only", "heard", "heard")),
                 rng.choice(VERBS))
     return ("tick", rng.choice((1, 2, 5, 20)))
 
@@ -1357,7 +1366,8 @@ def check_decision(e, objs, local, now, q, got, tr):
     if not allow:
         if e.device_ok(t) and e.device_ok(s) and verb in VERBS and allowance_lower(objs, now, t, s, verb, tr):
             return f"LIVE violated: {t} refuses {s} {verb} despite a live allowance ({reason})"
-        if verb in ("files", "folders") and e.device_ok(t) and e.device_ok(s):
+        if (verb in ("files", "folders") or verb == "shell" and t in e.owner_devs) \
+                and e.device_ok(t) and e.device_ok(s):
             inside = e.shares_mesh(t, s)
             if inside and not e.never(t, verb):
                 for g in e.of("grant"):
@@ -1422,8 +1432,6 @@ def check_decision(e, objs, local, now, q, got, tr):
     if verb in loc.get("never", ()) or any(o[0] == "never" and o[1:3] == (t, verb) and e.cred_ok(o[-1])
                                           for o in e.objs):
         return f"NEVER violated: {t} allows {s} {verb} although its never switch is on"
-    if verb == "shell" and t in OWNER_DEVICES and not loc.get("admin_shell_open"):
-        return f"OWNERSHELL violated: owner device {t} allows shell to {s}"
     witnesses = []
     for g in e.of("grant"):
         if verb == "route":
@@ -2230,9 +2238,9 @@ def allowance_check():
         ("another verb", [("exception", "mac", "phone", "files", None, "pkmac"),
                           ("never", "mac", "shell", "pk1")], "mac", "phone"),
         ("a key-joined subject", [("exception", "mac", "ci1", "shell", None, "pkmac")], "mac", "ci1"),
-        ("an outsider", [("exception", "mac", "ana", "shell", None, "pkmac"),
-                         ("grant", ("dev", "ana"), "shell", ("dev", "mac"), FOREVER,
-                          ("pair", "mac", "ana", FOREVER, None, "mac"), "mac")], "mac", "ana"),
+        # mac's own grant to ana would open it like any grant: the allowance
+        # alone must not
+        ("an outsider", [("exception", "mac", "ana", "shell", None, "pkmac")], "mac", "ana"),
         ("a frozen subject", [standing, ("freeze", "phone", "pk1")], "mac", "phone"),
         ("a signer the phrase removed", [("exception", "mac", "phone", "shell", None, "pk1"),
                                          ("cred_rm", "pk1", "phrase")], "mac", "phone"),
@@ -2907,13 +2915,12 @@ ENGINE_MUTANTS = [
     ("intro-shell-only", "INTRO", "a shell grant counts under any introduction of its subject (other verbs are right)"),
     ("repair-keeps-old", "INTRO", "pairing again keeps what the earlier live pairing granted"),
     ("approve-longest-pair", "INTRO", "an approval after pairing again rests on the older, longer pairing"),
-    ("rules-beat-never", "NEVER|OWNERSHELL", "a rule overrides a device's never switch"),
+    ("rules-beat-never", "NEVER", "a rule overrides a device's never switch"),
     ("remote-never-ignored", "NEVER", "a never set with owner proof is ignored"),
     ("no-exception", "LIVE", "a live allowance is not honoured"),
-    ("owner-shell-open", "OWNERSHELL", "owner devices are open to shell"),
+    ("owner-shell-open", "GRANT", "an owner device opens a shell with no grant"),
     ("owner-devices-open", "EXPOSE", "owner devices expose every listening port to the mesh"),
     ("key-lan", "EXPOSE", "key-joined devices reach every listening port like owner-enrolled ones"),
-    ("no-fail-closed", "FAILCLOSED", "outsiders are admitted by a device that has not heard from its mesh"),
     ("freeze-partial", "FREEZE", "a freeze stops the device but not what its keys sign"),
     ("adder-not-followed", "FREEZE", "a key added by a frozen device's key keeps signing"),
     ("grant-other-side", "GRANT", "a device grants on another device"),
@@ -2999,6 +3006,38 @@ BATCH_MUTANTS = [("batch-partial", "part of a tampered batch applies"),
                  ("batch-allows-cred", "a batch adds a credential")]
 
 VECTORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "access_vectors.json")
+
+
+def owner_shell_grant_check():
+    """Direct shell decisions, separate from loopback and other vector rows."""
+    objs, local = genesis("passkeys")
+    for d in local:
+        local[d]["last_heard"] = 5
+    grant = ("grant", ("dev", "pop"), "shell", ("dev", "mac"), FOREVER, "mac")
+    for label, objects, expected in (
+        ("without grant", objs, (False, "OWNERSHELL")),
+        ("with grant", objs + [grant], (True, "GRANT")),
+    ):
+        got = Engine(objects, local, 5).decide("mac", "pop", "shell", None)
+        if got != expected:
+            return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
+    return 2, None
+
+
+def fail_closed_check():
+    """A mesh device that has not heard from its mesh for longer than the window
+    refuses an outsider by name (FAILCLOSED), not merely by some other refusal.
+    The mutant that ignores the window changes the reason to EXPOSE, so only a
+    check that reads the reason catches it. The vectors catch it on a pull
+    request; the full sample decides scenarios and does not compare a refusal's
+    reason, so the full tier needs this check of its own."""
+    objs, local = genesis("primary")
+    objs += [("link", "L", FOREVER, "okphone")]
+    local["mac"]["last_heard"] = 0
+    got = Engine(objs, local, 40).decide("mac", "bob", "connect", 22)
+    if got != (False, "FAILCLOSED"):
+        return 1, f"FAILCLOSED violated: got {got}, expected the silence refusal"
+    return 1, None
 
 
 def fixture_rows():
@@ -3170,13 +3209,15 @@ def fixture_rows():
             local, 5, ("pop", "dvps", "shell", None), expect=(True, "GRANT"))
         shell_x1 = ("grant", ("dev", "dvps"), "shell", ("dev", "x1"), FOREVER, "x1")
         row("ownerdev-self-declared", objs + [add, own, ("enrol", "x1", FOREVER, g), shell_x1],
+            local, 5, ("x1", "dvps", "shell", None), expect=(True, "GRANT"))
+        row("ownerdev-shell-no-grant", objs + [add, own, ("enrol", "x1", FOREVER, g)],
             local, 5, ("x1", "dvps", "shell", None), expect=(False, "OWNERSHELL"))
         row("ownerdev-foreign-only", objs + [add, ("enrol", "x1", FOREVER, g), shell_x1],
             local, 5, ("x1", "dvps", "shell", None), expect=(True, "GRANT"))
         row("ownerdev-adder-removed", objs + [rm_phone, add, own, ("enrol", "x1", FOREVER, g), shell_x1],
             local, 5, ("x1", "dvps", "shell", None), expect=(True, "GRANT"))
         row("ownerdev-adder-removed-kept", objs + [kept, add, own, ("enrol", "x1", FOREVER, g), shell_x1],
-            local, 5, ("x1", "dvps", "shell", None), expect=(False, "OWNERSHELL"))
+            local, 5, ("x1", "dvps", "shell", None), expect=(True, "GRANT"))
         if variant in ("devices", "both"):
             ex1 = ("enrol", "x1", FOREVER, "okmac")
             redecl = ("cred_add", "okmac", 1, "pop", "okmac")
@@ -3393,7 +3434,7 @@ def main(argv):
         assert not fast, "--vectors needs the full sample"
         sys.stdout.write(vectors())
         return 0
-    checks = [("adversary", adversarial_check), ("allowance", allowance_check),
+    checks = [("owner shell", owner_shell_grant_check), ("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("history", lambda: (0, history_check())),
@@ -3441,6 +3482,12 @@ def main(argv):
                 return fn()
             finally:
                 MUTANT = None
+        for m in ("owner-shell-open", "owner-shell-closed"):
+            _, err = with_mutant(m, owner_shell_grant_check)
+            ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
+        _, err = with_mutant("no-fail-closed", fail_closed_check)
+        ok &= report("no-fail-closed", "FAILCLOSED",
+                     "an unheard-from mesh device refuses an outsider by name", err)
         nightly = {m.rstrip("*") for m in NIGHTLY_ONLY}
         for m, expect, what in ENGINE_MUTANTS:
             if fast:

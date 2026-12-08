@@ -727,7 +727,6 @@ fn json_to_local_state(root: Hash, v: &Json) -> LocalState {
     ls.set_root_hash(root);
     ls.last_heard = obj.get("last_heard").and_then(Json::as_u64).unwrap_or(0);
     ls.explicit_only = obj.get("explicit_only").and_then(Json::as_bool);
-    ls.admin_shell_open = obj.get("admin_shell_open").and_then(Json::as_bool).unwrap_or(false);
     ls.local_only = obj.get("local_only").and_then(Json::as_bool).unwrap_or(false);
     ls.departed_at = obj.get("left").and_then(Json::as_u64);
     if let Some(arr) = obj.get("never").and_then(Json::as_array) {
@@ -806,7 +805,6 @@ fn access_vectors_replay_through_bridge_store() {
                     last_heard: ls.last_heard as i64,
                     never: ls.never_verbs(),
                     explicit_only: ls.explicit_only,
-                    admin_shell_open: ls.admin_shell_open,
                     local_only: ls.local_only,
                     left: ls.departed_at.map(|t| t as i64),
                 }
@@ -858,11 +856,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 568, "expected all 568 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 39, "expected 39 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 577, "expected all 577 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 38, "expected 38 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 60, "expected 60 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 41, "expected 41 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

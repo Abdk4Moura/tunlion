@@ -414,6 +414,7 @@ impl RecvLoop<'_> {
         let Some(self_key) = self.host.device_pubkey_bytes() else {
             return;
         };
+        let transport = self.conn.transport_of(&pid);
         let cache = self.reads.access_cache.clone();
         let admitter = self.reads.authkey_admitter.clone();
         self.reads.store_lane.write(move || {
@@ -433,6 +434,7 @@ impl RecvLoop<'_> {
             StoreDone::AuthKeyHandled {
                 pid,
                 reply,
+                transport,
                 gossip_messages: Vec::new(),
                 newly_cut_devices: Vec::new(),
                 authkey_channels: None,
@@ -456,6 +458,7 @@ impl RecvLoop<'_> {
             return;
         };
         let host = self.host.clone();
+        let transport = self.conn.transport_of(&pid);
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
         let admitter = self.reads.authkey_admitter.clone();
@@ -521,6 +524,7 @@ impl RecvLoop<'_> {
             StoreDone::AuthKeyHandled {
                 pid,
                 reply,
+                transport,
                 gossip_messages,
                 newly_cut_devices,
                 authkey_channels,
