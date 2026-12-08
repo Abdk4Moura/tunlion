@@ -2442,7 +2442,9 @@ def one_key_check():
     checker's own table (CHECK_KIND, HELD_ON) and literal expected rows, never
     from the engine's predicates. The only batch that carries credentials is a
     device's one-key enrolment: the hardware key held on the device and the
-    retirement of that device's file key, signed by the phrase."""
+    retirement of that device's file key, signed by the phrase. The retirement
+    state is checked before the row view: a mutant that drops the retirement is
+    then reported as RETIRE, the guard it bypassed, not masked by a row."""
     objs, local = genesis("devices")
     for d in local:
         local[d]["last_heard"] = 10
@@ -2450,6 +2452,25 @@ def one_key_check():
     rm = ("cred_rm", "okmac", "-")
     items = (add, rm)
     enrol = ("batch", items, H(items), "phrase")
+    # RETIRE: the enrolment retires the file key in the same batch, and the
+    # retired key never counts again, even after the phrase removes the
+    # hardware key. Checked before ROW so an engine that keeps the file key
+    # fails the rule it broke, not a row it also happens to break.
+    e = Engine(objs + [enrol], local, 10)
+    if not e.cred_ok("pkH"):
+        return "RETIRE violated: the hardware key the enrolment adds does not count"
+    if e.cred_ok("okmac"):
+        return "RETIRE violated: the file key still counts after the enrolment retired it"
+    if "okmac" not in e.gone:
+        return "RETIRE violated: the enrolment did not record the file key's removal"
+    e = Engine(objs + [enrol, ("cred_rm", "pkH", "phrase")], local, 10)
+    if e.cred_ok("okmac"):
+        return "RETIRE violated: the retired file key counts again after the phrase removed the hardware key"
+    # an enrolment without its retirement is refused whole
+    b = ("batch", (add,), H((add,)), "phrase")
+    e = Engine(objs + [b], local, 10)
+    if e.cred_ok("pkH") or not e.cred_ok("okmac"):
+        return "RETIRE violated: an enrolment without its retirement applied"
     # ROW: one row per device, by protection; the phrase is never a row.
     cases = [
         ("file-key-only", [], "mac", "okmac"),
@@ -2468,20 +2489,6 @@ def one_key_check():
             return f"ROW table: {want} is not a rank-1 or rank-2 key held on {dev}"
         if "phrase" in rows.values():
             return "ROW violated: the phrase is a row"
-    # RETIRE: the enrolment retires the file key in the same batch, and the
-    # retired key never counts again, even after the phrase removes the
-    # hardware key.
-    e = Engine(objs + [enrol], local, 10)
-    if not e.cred_ok("pkH") or e.cred_ok("okmac") or "okmac" not in e.gone:
-        return "RETIRE violated: the enrolment did not replace the file key with the hardware key"
-    e = Engine(objs + [enrol, ("cred_rm", "pkH", "phrase")], local, 10)
-    if e.cred_ok("okmac"):
-        return "RETIRE violated: the retired file key counts again after the hardware key was removed"
-    # an enrolment without its retirement is refused whole
-    b = ("batch", (add,), H((add,)), "phrase")
-    e = Engine(objs + [b], local, 10)
-    if e.cred_ok("pkH") or not e.cred_ok("okmac"):
-        return "RETIRE violated: an enrolment without its retirement applied"
     # LASTPATH: a batch that would leave the device without an owner path is
     # refused whole: a successor held elsewhere, no successor, a retirement
     # alone, or a removal of the phrase.
