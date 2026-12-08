@@ -662,23 +662,20 @@ Answering it creates the grant.
 - **The one touch is the card.** The signed answer is what the card shows: who,
   what (shell, files, folders), which device, and until. The card offers 1
   hour, today, 7 days and 30 days; a plain length the ask named is offered
-  first when it is at most a year, and today ends at the next local midnight.
-  One click grants the asked length when it is at most 30 days, and 1 hour when
-  the ask named none or no end; otherwise the owner picks. No end is never
-  offered. The signed object equals the card, and a test holds the two together.
+  first when it is at most a year. One click grants the asked length when it is
+  at most 30 days, and 1 hour when the ask named none or no end; otherwise the
+  owner picks. No end is never offered. The signed object equals the card, and
+  a test holds the two together.
 - **Waiting and withdrawing.** The asker sees one waiting line naming who has
   the request ("Waiting for <device> to accept. Esc to withdraw."). Esc closes
-  it, and nothing accepts it later. The client sends Esc as a withdraw: an
-  asker's own decline is not an answer (only the target or its owner declines),
-  and the action resumes automatically on accept.
+  it, and nothing accepts it later. The action resumes automatically on accept.
 - **Owner override.** The owner approves from anywhere for the owner's own
   devices, overriding the local person; other people's devices decide for
   themselves.
-- **Lockdown** is the target's own state and is checked before any route. A
-  request sees the request verbs: shell and folders get no card, files are
-  allowed, and an answer made meanwhile is recorded and usable when lockdown
-  ends. The rest of lockdown (exec, forwarding, cutting open sessions) belongs
-  to the engine and W6, not this model. No incoming answer and no remote
+- **Lockdown** is the target's own state and is checked before any route. It
+  refuses shell, exec, folders and forwarding with no card, allows files, cuts
+  open sessions, and pauses no passkey approval: an answer made meanwhile is
+  recorded and usable when lockdown ends. No incoming answer and no remote
   approval switches it off.
 - **Expiry and re-asking.** A request lives 24 h, 1 h for a shell ask, counted
   from when that request was made; a re-ask supersedes the old one and restarts
