@@ -43,9 +43,6 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 [dev-dependencies]
 serde_json = "1"
 
-[dev-dependencies]
-serde_json = "1"
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # OsRng -> crypto.getRandomValues in the browser; wasm-bindgen surface lives in
 # the (cfg-gated) `mod wasm` inside lib.rs.
