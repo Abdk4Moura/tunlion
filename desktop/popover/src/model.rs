@@ -127,7 +127,7 @@ pub fn expired(rows: &[RowState], since: &mut std::collections::HashMap<u64, u64
 pub fn done_line(outcome: tunlion_desktop_common::answer::Outcome, len_label: &str) -> Option<String> {
     use tunlion_desktop_common::answer::Outcome::*;
     match outcome {
-        Applied => Some(ux::Done::Accepted { len: crate::dur_words(len_label) }.line()),
+        Applied => Some(ux::Done::Accepted { len: dur_words(len_label) }.line()),
         Declined => Some(ux::Done::Declined.line()),
         Gone => Some(ux::Done::Gone.line()),
         NoAnswer | Unconfirmed => None,
