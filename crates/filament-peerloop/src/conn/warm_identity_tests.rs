@@ -9222,3 +9222,116 @@ async fn a_roster_push_with_real_work_is_not_skipped() {
     conn.links.insert("sid-old".into(), sibling);
     assert!(!conn.roster_push_changes_nothing(pid, "boxb", "pair-secret", Some("uid-b")));
 }
+
+/// The link kind rule for a warm exec (CONTRACT.md, WARM EXEC): a WebRTC link
+/// carries it when it reaches the target device's DAEMON and the target's
+/// identity is proven on it (here a verified fleet hello). The transport kind
+/// is not a criterion. A link to a command process of the device, or a link
+/// whose identity is not proven, never carries one, even beside a daemon
+/// link or when it is the only live link to the device.
+#[tokio::test]
+async fn warm_exec_rides_a_verified_daemon_webrtc_link_and_refuses_other_links() {
+    /// A fleet sibling on a WebRTC data channel: no pair secret, admitted by
+    /// its verified fleet hello (the name resolved from the proven key).
+    fn verified_sibling(pid: &str) -> Link {
+        let mut l = relay_link(pid, "mac", "user@mac", FakeQuic::flowing());
+        l.trusted = false;
+        l.expected_secret = None;
+        l.verified_name = Some("mac".into());
+        l.admit_fleet([1u8; 32], [2u8; 32], u64::MAX);
+        l
+    }
+    let daemon_caps = json!({ "type": "caps", "shell": true, "daemon": true });
+
+    // The positive control: the daemon's verified WebRTC link is placed.
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("sid-daemon".into(), verified_sibling("sid-daemon"));
+    conn.note_peer_caps("sid-daemon", &daemon_caps);
+    assert!(!conn.link("sid-daemon").unwrap().direct, "fixture: a WebRTC link");
+    assert_eq!(
+        warm_link_for(&conn, "mac").map(|(pid, _)| pid).as_deref(),
+        Some("sid-daemon"),
+        "a verified daemon link over WebRTC was refused for its transport kind"
+    );
+
+    // A command process of the device (`tunlion shell` on the mac): the
+    // same proven identity, but its far end sends no daemon caps. Refused,
+    // whether it is alone or beside an unverified link that claims to be
+    // the daemon.
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.links.insert("sid-cli".into(), verified_sibling("sid-cli"));
+    conn.note_peer_caps("sid-cli", &json!({ "type": "caps", "shell": false, "daemon": false }));
+    assert!(
+        warm_link_for(&conn, "mac").is_none(),
+        "a warm exec was placed on a command process's link"
+    );
+
+    // An unverified link to the device: its far end says it is a daemon, but
+    // no fleet hello or pair proof has proven who it is. Refused.
+    let mut unverified = relay_link("sid-unverified", "mac", "user@mac", FakeQuic::flowing());
+    unverified.trusted = false;
+    unverified.expected_secret = None;
+    unverified.verified_name = None;
+    unverified.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
+    conn.links.insert("sid-unverified".into(), unverified);
+    conn.note_peer_caps("sid-unverified", &daemon_caps);
+    assert!(
+        warm_link_for(&conn, "mac").is_none(),
+        "a warm exec was placed on an unverified link"
+    );
+    // A claimed display name is not a proof either.
+    conn.link_mut("sid-unverified").unwrap().verified_name = Some("mac".into());
+    assert!(
+        warm_link_for(&conn, "mac").is_none(),
+        "a name without a proven identity placed a warm exec"
+    );
+}
+
+/// The proof belongs to the transport it was made on: when a verified fleet
+/// daemon link adopts another transport (a new epoch), it carries no warm
+/// exec until a hello verifies on the new transport.
+#[cfg(feature = "dispatch")]
+#[tokio::test]
+async fn warm_exec_waits_for_the_fleet_proof_on_a_rotated_transport() {
+    use crate::recv::dispatch::admit_verified_fleet_hello;
+    use crate::recv::fleet_bind::Standing;
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.direct_ok = true;
+    let pid = "sid-mac";
+    let mut link = relay_link(pid, "mac", "user@mac", FakeQuic::flowing());
+    link.trusted = false;
+    link.verified_name = None;
+    link.expected_secret = None;
+    link.principal_kind = PrincipalKind::Delegated { caps: Vec::new() };
+    conn.links.insert(pid.to_string(), link);
+    conn.note_peer_caps(pid, &json!({ "type": "caps", "daemon": true }));
+    let mut standing = Standing::default();
+    let mut verified = std::collections::HashSet::new();
+    let (owner, device) = ([1u8; 32], [2u8; 32]);
+    assert!(warm_link_for(&conn, "mac").is_none(), "placed before any proof");
+
+    // The hello verified on the WebRTC binding: placed.
+    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    let before = conn.transport_epoch(pid);
+    assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
+
+    // A fleet-keyed direct is adopted in place: a new transport epoch, and
+    // nothing proven on the old one carries a warm exec.
+    let attempt = net::AttemptId::next();
+    let mut p = direct_pending_with(attempt, ("mac", "fleet-rv"));
+    p.fleet = true;
+    p.auth = DirectAuth::fleet(1);
+    conn.direct_pending.insert(pid.to_string(), p);
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let quic: Arc<dyn Transport> = Rec::with_attempt("quic", &log, attempt);
+    assert!(matches!(conn.adopt_direct(pid, quic, "direct-quic"), DirectAdoption::Adopted { .. }));
+    assert_ne!(conn.transport_epoch(pid), before, "fixture: the adoption rotated the epoch");
+    assert!(
+        warm_link_for(&conn, "mac").is_none(),
+        "a proof from the previous transport placed a warm exec"
+    );
+
+    // The hello verifies on the new transport: placed again.
+    admit_verified_fleet_hello(&mut conn, &mut standing, &mut verified, pid, Some("mac".into()), owner, device, u64::MAX);
+    assert_eq!(warm_link_for(&conn, "mac").map(|(p, _)| p).as_deref(), Some(pid));
+}
