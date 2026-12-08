@@ -1857,7 +1857,7 @@ impl Conn {
                 return Ok(self.is_active(&old_sid));
             }
             self.log.debug(&format!("{name} reconnected, superseding old link"));
-            let _was_active = self.is_active(&old_sid);
+            let was_active = self.is_active(&old_sid);
             let secret = self
                 .links
                 .get(&old_sid)
@@ -1866,9 +1866,13 @@ impl Conn {
             if let Some((name, secret)) = &secret {
                 self.note_binding(&peer_id, (name.clone(), secret.clone()));
             }
-            // The replacement link has proved nothing yet, so it does not
-            // inherit the slot: it claims it through `link_may_carry`, after it
-            // proves, exactly like any other link.
+            // The routing slot follows the same device across its reconnect (a
+            // transfer must not lose its target), but the proof does NOT: every
+            // offer and accept is gated on the replacement transport's own
+            // epoch, so an unproven replacement carries nothing.
+            if was_active {
+                self.note_active(&peer_id);
+            }
             self.establish_as(v.clone(), None).await?;
             return Ok(self.is_active(&peer_id));
         }
