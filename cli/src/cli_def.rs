@@ -918,8 +918,8 @@ pub(crate) enum Cmd {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// List grants by the name `tunlion revoke` takes, with whether each
-    /// counts now.
+    /// List the grants that count now (all with -v), by the name the revoke
+    /// command takes.
     Grants,
     /// Revoke a grant by its name (from `tunlion grants`). A grant on this
     /// device, or signed by it, this device revokes itself; any other needs

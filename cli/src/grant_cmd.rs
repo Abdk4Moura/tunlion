@@ -365,7 +365,7 @@ fn row_json(r: &GrantRow, me: &DeviceKey) -> Value {
 /// a person reading it knows what the first column is for without typing
 /// anything from this screen. A regression test rejects a command here.
 pub(crate) const GRANTS_FOOTER: &str =
-    "  To revoke one, name it from the first column (the first characters are enough) when you run the revoke command.";
+    "  To revoke one, name it from the first column (at least 6 characters) when you run the revoke command.";
 
 /// The rows the default view shows: the ones that count now. Ended, revoked
 /// and cut rows are behind the existing verbose path, and JSON always has
@@ -374,8 +374,8 @@ pub(crate) fn visible_grants(rows: &[GrantRow], show_all: bool) -> Vec<&GrantRow
     rows.iter().filter(|r| show_all || r.counts()).collect()
 }
 
-/// `tunlion grants`: every grant held, by the name `revoke` takes, with
-/// whether it counts now.
+/// `tunlion grants`: the grants that count now, by the name the revoke
+/// command takes; `-v` shows every row. The JSON output always has every row.
 pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = self_dev()?;
@@ -398,8 +398,10 @@ pub(crate) fn grants_cmd(json_out: bool) -> Result<()> {
     for r in shown {
         ui::say(&format!("{}  {:<10} {}", owner_sign::short(&r.name), row_state(r), grant_text(&r.grant)));
     }
-    if hidden > 0 {
-        ui::say(&format!("  {hidden} grant(s) no longer count and are hidden; -v shows them."));
+    if hidden == 1 {
+        ui::say("  1 grant does not count now and is hidden; -v shows it.");
+    } else if hidden > 1 {
+        ui::say(&format!("  {hidden} grants do not count now and are hidden; -v shows them."));
     }
     ui::say(GRANTS_FOOTER);
     Ok(())
@@ -565,6 +567,7 @@ mod tests {
         r.revoked = true;
         let msg = revoke_refusal(&r).expect("an already revoked grant is refused");
         assert!(msg.contains("already revoked"), "{msg}");
+        assert!(msg.contains(&owner_sign::short(&r.name)), "names the grant, not a key: {msg}");
         assert!(!msg.contains('`') && !msg.contains("tunlion "), "prose only: {msg}");
     }
 
