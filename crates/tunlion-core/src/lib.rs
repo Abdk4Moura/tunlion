@@ -22,7 +22,12 @@ mod host;
 mod devices;
 mod enrollment;
 mod lifecycle;
+mod owner_ask;
 mod owner_key;
+pub use owner_ask::{
+    OwnerAskAnswer, OwnerAskCard, OwnerAskFlood, OwnerAskHistoryRow, OwnerAskNotice, OwnerAskResult, OwnerAskState,
+    OwnerAsks,
+};
 pub use owner_key::{
     EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
     PHONE_CHIP_LABEL,

@@ -59,6 +59,8 @@ pub struct OwnerPrompt {
     pub title: String,
     /// One more line: who, what, where or until. May be empty.
     pub detail: String,
+    /// The line under the title (an owner ask's "asked by ..."). May be empty.
+    pub subtitle: String,
 }
 
 /// Why the platform key signed nothing.
@@ -184,8 +186,27 @@ pub(crate) fn chip_sign(
 ) -> Result<Signed, CoreError> {
     let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
     let signing_bytes = Signed::sign(object.clone(), key.clone(), |_| Vec::new()).signing_bytes();
+    let encoded = chip_assert(public, &signing_bytes, signer, prompt)?;
+    let signed = Signed { object, signer: key, sig: encoded };
+    signed
+        .verify_signature(&chip_verifier())
+        .map_err(|_| CoreError::Refused("the chip's signature did not verify; nothing was signed".into()))?;
+    Ok(signed)
+}
+
+/// The chip key's encoded assertion over `signing_bytes` (an object's signed
+/// bytes, or the lockdown-off message), through `signer`, verified with the
+/// fleet's verifier before it is returned.
+pub(crate) fn chip_assert(
+    public: &[u8; 33],
+    signing_bytes: &[u8],
+    signer: &dyn OwnerSigner,
+    prompt: OwnerPrompt,
+) -> Result<Vec<u8>, CoreError> {
+    use tunlion_objects::Verifier as _;
+    let key = PublicKey { alg: Alg::P256, key: public.to_vec() };
     let authenticator_data = authenticator_data();
-    let client_data_json = client_data_json(&signing_bytes);
+    let client_data_json = client_data_json(signing_bytes);
     let mut message = authenticator_data.clone();
     message.extend_from_slice(&Sha256::digest(&client_data_json));
     let signature = signer.sign(message, prompt).map_err(sign_error)?;
@@ -195,11 +216,10 @@ pub(crate) fn chip_sign(
     let encoded = Assertion { authenticator_data, client_data_json, signature }
         .encode()
         .map_err(|e| CoreError::Refused(format!("the chip's assertion does not encode: {e}")))?;
-    let signed = Signed { object, signer: key, sig: encoded };
-    signed
-        .verify_signature(&chip_verifier())
-        .map_err(|_| CoreError::Refused("the chip's signature did not verify; nothing was signed".into()))?;
-    Ok(signed)
+    if !chip_verifier().verify(&key, signing_bytes, &encoded) {
+        return Err(CoreError::Refused("the chip's signature did not verify; nothing was signed".into()));
+    }
+    Ok(encoded)
 }
 
 /// The live owner credentials held on `me`, by key. Pure over the store.
@@ -323,6 +343,7 @@ pub(crate) fn enrol(
         OwnerPrompt {
             title: "Set up this phone's owner key".into(),
             detail: "Your fingerprint unlocks it. It never leaves this phone.".into(),
+            subtitle: String::new(),
         },
     )?;
     let approved = Signed::sign(object, phrase_signer.public_key(), |m| phrase_signer.sign(m).to_vec());
@@ -353,6 +374,7 @@ pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<S
         Object::Enrol { device, until: None } => Some(OwnerPrompt {
             title: format!("Add {} as one of your devices", label(device)?),
             detail: String::new(),
+            subtitle: String::new(),
         }),
         _ => None,
     }
@@ -498,7 +520,7 @@ mod tests {
     fn the_assertion_is_the_macs_shape_and_passes_the_fleet_verifier() {
         let chip = SoftChip::new(7);
         let object = Object::Mesh { window: 60, until: None };
-        let prompt = OwnerPrompt { title: "t".into(), detail: "d".into() };
+        let prompt = OwnerPrompt { title: "t".into(), detail: "d".into(), subtitle: String::new() };
         let signed = chip_sign(&chip.public(), object, &chip, prompt.clone()).unwrap();
         // Accepted by the presence verifier the store uses today and by the
         // UV-requiring one (#1084).
@@ -517,7 +539,7 @@ mod tests {
     #[test]
     fn a_cancel_or_a_bad_signature_signs_nothing() {
         let chip = SoftChip::new(7);
-        let prompt = OwnerPrompt { title: "t".into(), detail: String::new() };
+        let prompt = OwnerPrompt { title: "t".into(), detail: String::new(), subtitle: String::new() };
         *chip.answer.lock().unwrap() = Some(OwnerSignError::Cancelled);
         let r = chip_sign(&chip.public(), Object::Mesh { window: 60, until: None }, &chip, prompt.clone());
         assert_eq!(r.unwrap_err(), CoreError::Cancelled);
