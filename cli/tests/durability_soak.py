@@ -78,6 +78,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CLI_DIR = ROOT / "cli"
 BACKEND_DIR = ROOT / "backend"
 PROXY = ROOT / "runner" / "sim" / "flaky_proxy.py"
+ACCESS_LIB = CLI_DIR / "tests" / "lib" / "access.sh"
 # Workspace builds land at <root>/target; the pre-workspace layout had
 # cli/target. Prefer the current one, keep the old as a fallback for local
 # checkouts that still use it.
@@ -693,6 +694,40 @@ class Run:
         env["TUNLION_LOG"] = "trace"
         return env
 
+    def access_fixture(self) -> None:
+        """Pair soak-a and soak-b and grant each shell on the other (lib/access.sh)."""
+        script = (
+            "set -uo pipefail\n"
+            f'. "{ACCESS_LIB}"\n'
+            'access_pair "$DA" soak-a "$DB" soak-b || exit 1\n'
+            'access_allow "$DA" "$DB" shell || exit 1\n'
+            'access_allow "$DB" "$DA" shell || exit 1\n'
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "BIN": str(self.bin),
+                "SERVER": self.server,
+                "DA": str(self.cfg_a),
+                "DB": str(self.cfg_b),
+                # Never the operator's real home (see base_env).
+                "HOME": str(self.dir),
+                "NO_COLOR": "1",
+            }
+        )
+        self.note("access fixture: pair soak-a/soak-b, each grants the other shell")
+        cp = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=300,
+        )
+        if cp.returncode != 0:
+            raise Failure(f"access fixture failed rc={cp.returncode}\n{cp.stdout}")
+
     def run_cli(self, cfg: Path, name: str, argv: list[str], timeout: float = 45.0) -> subprocess.CompletedProcess:
         cmd = [str(self.bin), "--server", self.server] + argv
         self.note(f"cli({name}): {' '.join(argv)}")
@@ -792,15 +827,15 @@ class Run:
         self.cfg_b = self.dir / "cfg-b"
         self.cfg_a.mkdir()
         self.cfg_b.mkdir()
-        secret = secrets.token_hex(32)
-        (self.cfg_a / "devices.json").write_text(
-            json.dumps([{"name": "soak-b", "secret": secret}]) + "\n"
-        )
-        (self.cfg_b / "devices.json").write_text(
-            json.dumps([{"name": "soak-a", "secret": secret}]) + "\n"
-        )
-        # Same-owner fleet pair: a reciprocal pair secret, no invitation/cert
-        # ceremony. This is the existing shell-gates/exec-gates topology.
+        # Authority comes from the access engine (docs/design-access.md), the
+        # same fixture the shell and exec gates use (cli/tests/lib/access.sh):
+        # soak-a and soak-b are paired with a code (the link and its identity),
+        # each device has its own access store, and each grants the other
+        # shell. Before efa4e5561 (2026-12-03) this wrote a reciprocal pair
+        # secret into devices.json and ran a bare `grant`, which the CLI now
+        # refuses ("access store is not initialized yet; run `tunlion setup`
+        # first"), so the soak failed at setup and covered nothing.
+        self.access_fixture()
 
         self.daemon_a = Daemon(self, "a", self.cfg_a, self.dir / "drop-a")
         self.daemon_b = Daemon(self, "b", self.cfg_b, self.dir / "drop-b")
@@ -808,14 +843,11 @@ class Run:
         self.daemon_a.start()
         self.daemon_b.start()
 
-        # Grant both directions explicitly. This is offline local state; it does
-        # not require an owner identity and is exactly what shell-gates does.
-        self.run_cli(self.cfg_b, "b", ["grant", "soak-a", "shell"], timeout=30)
-        self.run_cli(self.cfg_a, "a", ["grant", "soak-b", "shell"], timeout=30)
+        # Both grants must be in force before the soak relies on them.
         for label, cfg, peer in (("a", self.cfg_a, "soak-b"), ("b", self.cfg_b, "soak-a")):
-            raw = (cfg / "devices.json").read_text()
-            if '"shell"' not in raw:
-                raise Failure(f"grant did not persist shell for {peer}: {raw}")
+            out = self.run_cli(cfg, label, ["grants"], timeout=30).stdout
+            if "shell" not in out:
+                raise Failure(f"{label}'s store holds no shell grant for {peer}:\n{out}")
         self.note("both directions granted shell")
         self.wait_warm_links()
 
