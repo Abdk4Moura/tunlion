@@ -178,15 +178,11 @@ fn phrase_genesis_then_a_passkey_confirms_a_batch() {
     store.insert(&signed.encode(), &v).unwrap();
     assert_eq!(store.of_kind(Kind::Batch).count(), 1);
 
-    // A touch without UV is enough by default; without UP it is refused; an
-    // assertion for another batch is refused.
+    // A touch without UV is refused by the default verifier; without UP it
+    // is refused; an assertion for another batch is refused.
     let other = batch(&pending()[..1]).unwrap();
     let no_uv = Signed::sign(other.clone(), pk.public(), |m| pk.assert(m, 0x01));
-    let strict = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
-    let mut strict_store = Store::new(*store.root());
-    strict_store.insert(&genesis, &strict).unwrap();
-    strict_store.insert(&add, &strict).unwrap();
-    assert_eq!(strict_store.insert(&no_uv.encode(), &strict), Err(Refusal::Signature));
+    assert_eq!(store.insert(&no_uv.encode(), &v), Err(Refusal::Signature));
     let uv_only = Signed::sign(batch(&pending()[1..]).unwrap(), pk.public(), |m| pk.assert(m, 0x04));
     assert_eq!(store.insert(&uv_only.encode(), &v), Err(Refusal::Signature));
     let mut swapped = Signed::sign(other, pk.public(), |m| pk.assert(m, 0x05));
