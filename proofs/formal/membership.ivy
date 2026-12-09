@@ -76,6 +76,12 @@ relation cred_warp(V:device)              # ghost: V took a time from a compromi
 # device, any number of times, in any order, after any delay, or never.
 relation left_obj(S:device, D:device, T:time) # Left{device D, at T} signed by device key S
 relation cut_obj(C:cred, D:device)            # Remove / Freeze / KeyRevoke / CredRm / Mesh-until ending D, signed by C
+# "Ask my phone": a held credential is a phone's chip key. Its holder signs
+# only through ask_sign, after showing the card built from the object and the
+# person accepting it (right number, fingerprint).
+relation held(C:cred)                          # C is kept in a phone's chip (fixed)
+relation shown(C:cred, D:device)               # ghost: C's phone showed the card for the cut of D
+relation accepted(C:cred, D:device)            # ghost: the person accepted that card
 relation signed_cut(C:cred)                   # ghost: C signed some destructive object
 relation time_obj(C:cred, T:time)             # a credential-signed object carrying time T (floor source)
 
@@ -112,6 +118,8 @@ after init {
     left_obj(S,D,T) := false;
     cut_obj(C,D) := false;
     signed_cut(C) := false;
+    shown(C,D) := false;
+    accepted(C,D) := false;
     time_obj(C,T) := false;
     holds_left(V,S,D,T) := false;
     owner_enr(V,S) := false;
@@ -213,6 +221,28 @@ action adv_left(a:device, d:device, t:time) = {
 # covering D's key, CredRm of a credential D depends on, Mesh until). The
 # owner may do this at will; so may the adversary with a compromised one.
 action cred_cut(c:cred, d:device) = {
+    require ~held(c) | compromised(c);
+    cut_obj(c,d) := true;
+    signed_cut(c) := true;
+}
+
+# "Ask my phone". Any device may ask (the adversary included): the phone shows
+# a card built from the asked object and its own store, and the person may
+# accept it. Then the chip key signs exactly that object. A phished approval
+# is still the owner's signature (owner_only_destruction is unchanged); what
+# this proves is that an honest chip key signs nothing it did not show.
+action ask_show(c:cred, d:device) = {
+    shown(c,d) := true;
+}
+
+action ask_accept(c:cred, d:device) = {
+    require shown(c,d);
+    accepted(c,d) := true;
+}
+
+action ask_sign(c:cred, d:device) = {
+    require held(c) & ~compromised(c);
+    require accepted(c,d);
     cut_obj(c,d) := true;
     signed_cut(c) := true;
 }
@@ -345,6 +375,9 @@ export honest_left
 export go_down
 export adv_left
 export cred_cut
+export ask_show
+export ask_accept
+export ask_sign
 export cred_time
 export set_owner_enr
 export set_cred_live
@@ -437,8 +470,13 @@ invariant [no_collateral_membership] honest(V) & evicted(V,D) -> exists T. evict
 # real time plus the skew bound; only a compromised credential could.
 invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
 
+# ONLY-SIGNS-WHAT-IT-SHOWED ("Ask my phone", ASK-SHOWN): an honest chip key
+# signs a cut only after its phone showed that cut and the person accepted it.
+invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> accepted(C,D) & shown(C,D)
+
 # ===========================================================================
 # Supporting inductive invariants
+invariant [accepted_was_shown] accepted(C,D) -> shown(C,D)
 
 invariant [heard_le_clk] le(heard(V,D), clk(V))
 invariant [contact_le_heard] contact(V,D,T) -> le(T, heard(V,D))

@@ -41,16 +41,17 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   OWNER-ONLY-DESTRUCTION (third-party views and the device's own identity),
   NO-DISPLACEMENT (use counts), NO-ROLLBACK (no future-dated or backdated
   Left counts), NO-TIME-WARP, NO-COLLATERAL (a departure record ends only the
-  device it names), and the supporting invariants.
+  device it names), ONLY-SIGNS-WHAT-IT-SHOWED (an honest chip key signs a cut
+  only after showing it and its acceptance), and the supporting invariants.
 - **Bounded (BMC depth 10):** existence claims only. (a) Against the current
   design, a trace for each of the 12 headline properties, so none is vacuous
   and the model catches the real incident. (b) Each mutant's trace. (c) The
   control: the fixed design shows no trace for any property at depth 10
   (implied by the proof; it checks that BMC is not trivially failing).
-- **Mutants:** ten single-rule reversions of the fixed design
+- **Mutants:** eleven single-rule reversions of the fixed design
   (`self-left-counts`, `no-own-evidence`, `future-left`, `backdated-left`,
   `watch-start-once`, `refusal-is-silence`, `floor-from-any-signer`,
-  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`); each must break
+  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`, `sign-unshown`); each must break
   the unbounded proof AND give a reachable trace violating its headline
   property. `no_collateral` and `no_collateral_membership` hold on the current
   design too (the incident was not collateral), so their traces are checked
@@ -74,6 +75,7 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
 | `live_link_not_lapsed` | A device V heard at V's current clock is not evicted in V's view. |
 | `refusal_not_silence_sign` / `_count` | A refused attempt is contact: an honest member never signs, and a view never counts, a departure within the window after observing the device, live or refused. |
 | `sleep_safe` | An honest member signs no departure until a whole window after it woke. |
+| `held_signs_only_shown` | An honest chip key held in a phone signs a destructive object only after the phone showed it and the person accepted it (mutant `sign-unshown`). |
 | `owner_only_destruction` | An honest device's membership ends in an honest view only by a credential-signed object (counted under a credential that view holds live), its own expiry, its own `tunlion down`, or (third-party views only) that view's own liveness evidence. |
 | `identity_owner_only` | In its own view (where KEY-tier identity is derived from membership): only a credential, its own expiry, or its own `down`. |
 | `no_displacement` | An admitted device is never made a surplus use (`KEY_USED_UP`) by a later or backdated redemption of another device, in any honest view, its own included. |
@@ -116,6 +118,17 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   delay, or never. Devices sleep and wake at arbitrary times.
 - **A5 Honest viewer.** Properties are stated for honest views. An
   adversary's own view is whatever it likes.
+- **A6 The person reads the card ("Ask my phone").** When the owner's phone
+  shows a card for an asked object and the person picks the asker's number
+  and touches the sensor, the person meant it. This is outside the proof: a
+  phished approval is still the owner's signature, so `owner_only_destruction`
+  is unchanged. It is mitigated, not removed, by number matching (the person
+  must be looking at the asking device), by the line "Only accept what you
+  just started on {asker}." and by the asker's verified name and short key on
+  the card. What the proof does show is `held_signs_only_shown`: an honest
+  chip key (`held`, not `compromised`) signs a cut only after its phone showed
+  that cut and the person accepted it (`ask_show`, `ask_accept`, `ask_sign`);
+  `cred_cut` is never an honest chip key's action.
 
 ## Action to code (at `d109ccafc`; the fix PRs move these lines)
 
@@ -134,6 +147,7 @@ Paths: `access/` is `crates/tunlion-access/src/`, `peerloop/` is
 | `admit`, `record_more` | `access/engine.rs:658-690` `key_admissions` | FIX (A9): settled at first sight by the judge |
 | `resettle` (current; mutant `settle-by-recorder-at`) | `access/engine.rs:675-683` (`firsts ... t < mine`), recomputed on every evaluation; effect `peerloop/authkey_access.rs:1138-1156` `self_membership` | a backdated Redeem of another device makes an admitted device surplus |
 | `enrol` | `Enrol` with owner proof, `access/engine.rs:626-645` (`enrolments`, `owner_enrolled_until`) | |
+| `ask_show`, `ask_accept`, `ask_sign` | "Ask my phone": the phone's card and BiometricPrompt from one core function over the decoded `OwnerAsk` payload (`docs/requests-contract.md` section 7), the number match, then the chip key's signature over `signing_bytes_for(object, chip key)` (`tunlion-core` `owner_key.rs`) | the card is built from the object and the phone's own store only (`proofs/access_model.py` ASK-SHOWN) |
 | `cred_cut` | `Remove`/`Freeze` `access/engine.rs:473-575`, `KeyRevoke` `access/engine.rs:692-702`, `Mesh { until }` `access/engine.rs:199-207`, `CredRm` | all credential-signed |
 | `cred_time`, `time_floor` | `peerloop/access_store.rs:215-246` `collect_trusted_floor_time` | FIX: credential-signed objects only |
 | `member_floor` (current only) | `peerloop/access_store.rs:236-246` | Left/Redeem/History `at` of any owner-enrolled device |
