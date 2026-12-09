@@ -38,7 +38,17 @@ on:
 
 jobs:
   classify:
-    runs-on: ubuntu-latest
+    # LIGHT JOB ON owner-mac. This job reads paths (or other jobs' results)
+    # and compiles nothing, yet on a hosted runner it waited for a free slot
+    # like any build: 21 min p50 for classify and 20 min for the 0.1-min
+    # aggregators, measured over 40 PR heads, on the path to required green.
+    # A self-hosted runner takes no hosted concurrency slot. Same guards as
+    # the owner-mac macOS jobs: same-repo pull requests only (a fork's code
+    # never runs on the owner's machine), and `vars.OWNER_MAC_RUNNER=off`
+    # sends it back to ubuntu-latest. `vars.OWNER_MAC_LIGHT_RUNS_ON` (a JSON
+    # label list) can point it at a second runner instance reserved for light
+    # jobs, so it never waits behind a long macOS build.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.c.outputs.rust }}
@@ -51,5 +61,11 @@ jobs:
         with:
           # The diff needs the PR's merge base or the push's 'before' commit.
           fetch-depth: 0
+      # ci_impact.py needs Python 3.11 (tomllib); the hosted image has it, a
+      # self-hosted Mac may not.
+      - uses: actions/setup-python@v5
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.11'
       - id: c
         run: python3 scripts/ci_changes.py
