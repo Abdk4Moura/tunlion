@@ -1538,8 +1538,9 @@ device, how long, and a note.
   it. While it is on, the device refuses every inbound ask but files, as
   LOCKDOWN, whatever it granted or a passkey signed elsewhere: shell and exec
   (and so ssh), folders and every folder sync, every connect (port forwards,
-  published services, the LAN rule, loopback) and every route through it; no
-  route through it is installed. Temporary access is refused too, with or
+  published services, the LAN rule, loopback) and every route through it,
+  refused packet by packet at its own filter (a device installing a route
+  through it cannot know its lockdown). Temporary access is refused too, with or
   without an access store. `tunlion set lockdown on` ends every served
   session (shells attached or detached, exec, forwarded streams, syncs,
   temporary access) before it returns, and every process those sessions

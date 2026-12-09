@@ -93,8 +93,9 @@ Invariants:
               lower bound computed from raw objects, not from the engine
   LOCKDOWN    a device in lockdown (its own local setting, which no object
               writes) refuses every inbound ask but files: shell, folders,
-              every connect, every route, and no route through it is installed,
-              whatever grants or allowances it holds, so no remote approval
+              every connect and every route (refused packet by packet at its
+              own filter: a device installing a route through it cannot know
+              its lockdown), whatever grants or allowances it holds, so no remote approval
               switches it off; files to it and its own outbound asks decide as
               without lockdown
   EXPOSE      a port is reached without a published service and a grant only by
@@ -180,7 +181,8 @@ Invariants:
               exception, and the same allow holds up to that end (a time-bound
               credential handed out on it never outlives the allow)
   ROUTEPREFIX route_prefix_allowed(p) only when decide allows a route to every
-              routable address in p
+              routable address in p, unless the router is locked down (the
+              asker cannot know that; the router's filter refuses each packet)
   LOOPBACK    a port reached on a device's loopback (a listener bound only to
               127.0.0.0/8 or ::1) is never allowed by the LAN rule: only a
               service that device published on that port, by grant, or to a
@@ -1124,8 +1126,6 @@ class Engine:
         prefix holds all of it, and the two share a mesh."""
         if not self.device_ok(t) or not self.device_ok(s) or not self.shares_mesh(t, s):
             return False
-        if self.local.get(t, {}).get("lockdown") and MUTANT != "lockdown-skips-route-prefix":
-            return False
         p = ipaddress.ip_network(prefix)
         for g in self.of("grant"):
             if not g[2].startswith("route:"):
@@ -1591,6 +1591,10 @@ def check_ended(e, q, got):
 
 def check_route_prefix(e, t, s, prefix):
     if not e.route_prefix_allowed(t, s, prefix):
+        return None
+    # s cannot know t's lockdown when it installs a route; t's filter refuses
+    # every routed packet while it lasts (LOCKDOWN), so nothing is owed here.
+    if e.local.get(t, {}).get("lockdown"):
         return None
     for a in PREFIX_PROBES:
         if in_prefix(a, prefix) and not unroutable(t, a) and not e.decide(t, s, "route", a)[0]:
@@ -3760,7 +3764,6 @@ ENGINE_MUTANTS = [
 LOCKDOWN_MUTANTS = [
     ("lockdown-skips-connect", "lockdown leaves port forwards and published services open"),
     ("lockdown-skips-route", "lockdown leaves routing through the device open"),
-    ("lockdown-skips-route-prefix", "a route through a locked-down device is still installed"),
     ("lockdown-skips-folders", "lockdown leaves folders open"),
     ("lockdown-exception-wins", "an allowance signed elsewhere wins over lockdown"),
     ("lockdown-remote-unlock", "a grant signed elsewhere with owner proof switches lockdown off"),
@@ -3928,15 +3931,12 @@ def lockdown_check():
     LOCKDOWN, whatever grants, allowances or rules it holds, including what a
     passkey signed elsewhere (no remote approval switches it off: only the
     device's own setting, which no object writes, does). Files to it and its
-    own outbound asks decide as without lockdown. A route through it is not
-    installed either."""
+    own outbound asks decide as without lockdown."""
     objs, local = lockdown_setup()
     open_e = Engine(objs, local, 5)
     for q in LOCKDOWN_INBOUND + LOCKDOWN_UNTOUCHED:
         if not open_e.decide(*q)[0]:
             return 0, f"fixture: {q} is refused even without lockdown ({open_e.decide(*q)})"
-    if not open_e.route_prefix_allowed("pop", "dvps", "192.168.1.0/24"):
-        return 0, "fixture: the route prefix is refused even without lockdown"
     locked = {d: dict(x) for d, x in local.items()}
     locked["pop"]["lockdown"] = True
     e = Engine(objs, locked, 5)
@@ -3949,9 +3949,6 @@ def lockdown_check():
         n += 1
         if e.decide(*q) != open_e.decide(*q):
             return n, f"LOCKDOWN violated: lockdown changed {q}: {e.decide(*q)}, not {open_e.decide(*q)}"
-    n += 1
-    if e.route_prefix_allowed("pop", "dvps", "192.168.1.0/24"):
-        return n, "LOCKDOWN violated: dvps may install a route through locked-down pop"
     return n, None
 
 
@@ -4273,11 +4270,7 @@ def fixture_prefix_rows():
     e = Engine(o, local, 5)
     return [{"fixture": "route-prefix", "now": 5, "objects": enc(o), "local": enc_local(local),
              "via": "pop", "subject": "dvps", "prefix": p, "allowed": e.route_prefix_allowed("pop", "dvps", p)}
-            for p in ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0")] + \
-        [{"fixture": "route-prefix-lockdown", "now": 5, "objects": enc(o), "local": enc_local(locked),
-          "via": "pop", "subject": "dvps", "prefix": "192.168.1.0/24",
-          "allowed": Engine(o, locked, 5).route_prefix_allowed("pop", "dvps", "192.168.1.0/24")}
-         for locked in [{d: dict(x, lockdown=(d == "pop")) for d, x in local.items()}]]
+            for p in ("192.168.1.0/24", "192.168.1.128/25", "192.168.0.0/16", "0.0.0.0/0")]
 
 
 def filter_vectors_text():

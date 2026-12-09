@@ -377,7 +377,7 @@ fn every_route_prefix_row_matches_the_model() {
         allowed += usize::from(got);
     }
     assert!(failures.is_empty(), "{} of {} rows differ:\n{}", failures.len(), rows.len(), failures.join("\n"));
-    assert_eq!(rows.len(), 55, "route-prefix row count changed; regenerate and update");
+    assert_eq!(rows.len(), 54, "route-prefix row count changed; regenerate and update");
     assert!(allowed > 0 && allowed < rows.len(), "both answers must occur ({allowed} of {})", rows.len());
     println!("replayed {} route-prefix rows ({allowed} allowed)", rows.len());
 }

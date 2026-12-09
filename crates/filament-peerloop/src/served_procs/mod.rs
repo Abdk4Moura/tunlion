@@ -24,12 +24,14 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 
-/// A served session's root at spawn: pid, process group, session.
+/// A served session's root at spawn: pid, process group, session, and its
+/// start time (so a reused pid is never taken for it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Root {
     pub pid: i32,
     pub pgid: i32,
     pub sid: i32,
+    pub start: u64,
 }
 
 /// At most this many roots are remembered; the oldest go first.
@@ -38,19 +40,53 @@ const MAX_ROOTS: usize = 4096;
 static ROOTS: std::sync::Mutex<Vec<Root>> = std::sync::Mutex::new(Vec::new());
 
 /// Record a served session's root (a shell or an exec leader) right after it
-/// was spawned.
-pub fn record_root(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else { return };
+/// was spawned. The root counts while the returned guard lives: the session
+/// holds it and drops it when it ends, so a finished session's ids (which the
+/// system may hand to the owner's own processes later) are never matched.
+#[must_use = "the root counts only while its guard lives"]
+pub fn record_root(pid: u32) -> RootGuard {
+    let Ok(pid) = i32::try_from(pid) else { return RootGuard(None) };
     #[cfg(unix)]
     // SAFETY: getpgid(2)/getsid(2) only read the process table.
     let (pgid, sid) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
     #[cfg(not(unix))]
     let (pgid, sid) = (-1, -1);
+    let Some(start) = start_time(pid) else { return RootGuard(None) };
+    let root = Root { pid, pgid, sid, start };
     let mut roots = ROOTS.lock().unwrap_or_else(|p| p.into_inner());
     if roots.len() >= MAX_ROOTS {
         roots.remove(0);
     }
-    roots.push(Root { pid, pgid, sid });
+    roots.push(root);
+    RootGuard(Some(root))
+}
+
+/// Keeps a recorded root counting; dropping it forgets the root.
+pub struct RootGuard(Option<Root>);
+
+impl Drop for RootGuard {
+    fn drop(&mut self) {
+        if let Some(root) = self.0 {
+            ROOTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|r| *r != root);
+        }
+    }
+}
+
+/// When `pid` started, in the platform's own units, or `None` where unknown.
+pub fn start_time(pid: i32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::start_time(pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::start_time(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 /// One row of the process table: pid, parent, process group, session, and
@@ -61,6 +97,7 @@ pub struct Proc {
     pub ppid: i32,
     pub pgrp: i32,
     pub session: i32,
+    pub start: u64,
     pub marked: bool,
 }
 
@@ -97,22 +134,14 @@ pub fn process_table() -> Vec<Proc> {
     }
 }
 
-/// Send SIGKILL to each of `pids`, then forget the roots that are gone.
-/// Returns how many were signalled.
+/// Send SIGKILL to each of `pids`. Returns how many were signalled.
 pub fn kill(pids: &[i32]) -> usize {
     #[cfg(unix)]
     {
-        let n = pids
-            .iter()
+        pids.iter()
             // SAFETY: kill(2) with a pid above init and a constant signal.
             .filter(|&&p| p > 1 && unsafe { libc::kill(p, libc::SIGKILL) } == 0)
-            .count();
-        ROOTS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            // SAFETY: kill(2) with signal 0 only checks that the pid exists.
-            .retain(|r| unsafe { libc::kill(r.pid, 0) } == 0);
-        n
+            .count()
     }
     #[cfg(not(unix))]
     {
@@ -141,8 +170,12 @@ fn ancestors(table: &[Proc], me: i32) -> Vec<i32> {
 pub fn select(table: &[Proc], roots: &[Root], own: (i32, i32), keep: &[i32]) -> Vec<i32> {
     use std::collections::BTreeSet;
     let usable = |id: i32| id > 1 && id != own.0 && id != own.1;
+    // Only a root still running as the process recorded (same pid, same
+    // start time): a pid the system reused names someone else.
+    let roots: Vec<&Root> =
+        roots.iter().filter(|r| table.iter().any(|p| p.pid == r.pid && p.start == r.start)).collect();
     let mut ids: BTreeSet<i32> = BTreeSet::new();
-    for r in roots {
+    for r in &roots {
         for id in [r.pgid, r.sid] {
             if usable(id) {
                 ids.insert(id);
@@ -175,16 +208,20 @@ pub fn select(table: &[Proc], roots: &[Root], own: (i32, i32), keep: &[i32]) -> 
     out.into_iter().filter(|p| !keep.contains(p) && *p > 1).collect()
 }
 
-/// Parse `/proc/<pid>/stat`: (ppid, pgrp, session). The command name may
-/// hold spaces and parentheses, so fields are read after the last `)`.
-pub fn parse_stat(stat: &str) -> Option<(i32, i32, i32)> {
+/// Parse `/proc/<pid>/stat`: (ppid, pgrp, session, starttime). The command
+/// name may hold spaces and parentheses, so fields are read after the last
+/// `)`.
+pub fn parse_stat(stat: &str) -> Option<(i32, i32, i32, u64)> {
     let rest = &stat[stat.rfind(')')? + 1..];
-    let mut f = rest.split_whitespace();
-    let _state = f.next()?;
-    let ppid = f.next()?.parse().ok()?;
-    let pgrp = f.next()?.parse().ok()?;
-    let session = f.next()?.parse().ok()?;
-    Some((ppid, pgrp, session))
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt
+    // cmajflt utime stime cutime cstime priority nice num_threads
+    // itrealvalue starttime
+    let ppid = f.get(1)?.parse().ok()?;
+    let pgrp = f.get(2)?.parse().ok()?;
+    let session = f.get(3)?.parse().ok()?;
+    let start = f.get(19)?.parse().ok()?;
+    Some((ppid, pgrp, session, start))
 }
 
 /// Whether a `/proc/<pid>/environ` block carries the served-session marker.
@@ -198,7 +235,7 @@ mod tests {
     use super::*;
 
     fn p(pid: i32, ppid: i32, pgrp: i32, session: i32, marked: bool) -> Proc {
-        Proc { pid, ppid, pgrp, session, marked }
+        Proc { pid, ppid, pgrp, session, start: 7, marked }
     }
 
     /// A served shell (recorded root, its own session), its child, a process
@@ -219,8 +256,29 @@ mod tests {
             p(108, 1, 108, 108, true),    // setsid'd and orphaned, marker kept
             p(200, 1, 200, 200, false),   // unrelated
         ];
-        let roots = [Root { pid: 101, pgid: 101, sid: 101 }];
+        let roots = [Root { pid: 101, pgid: 101, sid: 101, start: 7 }];
         assert_eq!(select(&table, &roots, (100, 100), &[100]), vec![101, 102, 103, 104, 105, 108]);
+        // The same pid started at another time is someone else: its old ids
+        // match nothing (only the marked escapee remains).
+        let reused = [Root { pid: 101, pgid: 101, sid: 101, start: 6 }];
+        assert_eq!(select(&table, &reused, (100, 100), &[100]), vec![108]);
+    }
+
+    /// A root counts only while its session holds the guard: a finished
+    /// session's ids, which the system may give the owner's own processes
+    /// later, are forgotten.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_root_is_forgotten_when_its_session_ends() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().expect("spawn");
+        let pid = child.id() as i32;
+        let guard = record_root(child.id());
+        let held = ROOTS.lock().unwrap().iter().any(|r| r.pid == pid);
+        drop(guard);
+        let after = ROOTS.lock().unwrap().iter().any(|r| r.pid == pid);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(held && !after, "held {held}, after the guard {after}");
     }
 
     /// A root recorded in the daemon's own group or session (a spawn that did
@@ -228,13 +286,16 @@ mod tests {
     #[test]
     fn the_daemons_own_group_and_session_are_never_matched() {
         let table = [p(100, 1, 100, 100, false), p(106, 100, 100, 100, false), p(101, 100, 100, 100, false)];
-        let roots = [Root { pid: 101, pgid: 100, sid: 100 }];
+        let roots = [Root { pid: 101, pgid: 100, sid: 100, start: 7 }];
         assert_eq!(select(&table, &roots, (100, 100), &[100]), vec![101]);
     }
 
     #[test]
     fn stat_and_environ_parse() {
-        assert_eq!(parse_stat("42 (a (b) c) S 7 42 40 0 0"), Some((7, 42, 40)));
+        assert_eq!(
+            parse_stat("42 (a (b) c) S 7 42 40 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 12345 0"),
+            Some((7, 42, 40, 12345))
+        );
         assert!(environ_marked(b"PATH=/bin\0TUNLION_REMOTE_SESSION=1\0"));
         assert!(!environ_marked(b"PATH=/bin\0XTUNLION_REMOTE_SESSION=1\0"));
     }
@@ -266,7 +327,7 @@ mod tests {
             .env_remove(crate::shell::user_env::REMOTE_SESSION_ENV)
             .spawn()
             .expect("spawn an outsider");
-        record_root(root.id());
+        let _guard = record_root(root.id());
         let found = sweep_targets();
         kill(&[root.id() as i32, child]);
         let _ = outsider.kill();

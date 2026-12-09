@@ -91,6 +91,19 @@ pub struct Gate {
     state: Mutex<State>,
 }
 
+/// What lockdown refuses before the filter: a packet of a flow the peer
+/// opened, a non-first fragment between the same two addresses as one, and an
+/// echo request (a ping the peer starts; the filter otherwise lets it through).
+fn refused_in_lockdown(admitted: &HashMap<(String, Flow), u64>, pid: &str, p: &packet::Packet) -> bool {
+    match p.body {
+        packet::Body::Echo { request: true, .. } => true,
+        packet::Body::Fragment => {
+            admitted.keys().any(|(peer, f)| peer == pid && f.remote == p.src && f.local == p.dst)
+        }
+        _ => p.inbound_flow().is_some_and(|f| admitted.contains_key(&(pid.to_string(), f))),
+    }
+}
+
 /// Keep `admitted` under `cap`: drop the idle flows, then the oldest. A flow
 /// that leaves it leaves conntrack too, or our replies would keep passing it
 /// as one of ours after lockdown.
@@ -302,9 +315,10 @@ impl Gate {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
-                Some(_) if locked && p.inbound_flow().is_some_and(|f| st.admitted.contains_key(&(pid.to_string(), f))) => {
-                    // A flow the peer opened before lockdown: our replies keep
-                    // it in `ct`, which would pass it below.
+                Some(_) if locked && refused_in_lockdown(&st.admitted, pid, &p) => {
+                    // A flow the peer opened before lockdown (our replies keep
+                    // it in `ct`, which would pass it below), a later fragment
+                    // of one, or a ping the peer starts.
                     Err(Drop::Port)
                 }
                 Some(peer) => {
@@ -605,6 +619,23 @@ mod tests {
         assert!(!established, "lockdown ends a flow the peer opened, though our replies track it");
         assert!(ours, "a flow this device opened keeps its replies under lockdown");
         assert!(g.inbound("pid1", &data), "lockdown off: the rules apply again");
+    }
+
+    /// Under lockdown a ping the peer starts is refused, and so is a later
+    /// fragment between the same addresses as a flow the peer opened; a
+    /// fragment of anything else is left to the filter.
+    #[test]
+    fn lockdown_refuses_a_peer_ping_and_fragments_of_its_flows() {
+        let flow = packet::parse(&build::tcp(a(PEER4), 40001, a(ME4), 22)).unwrap().inbound_flow().unwrap();
+        let mut admitted = HashMap::new();
+        admitted.insert(("pid1".to_string(), flow), 0u64);
+        let ping = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Echo { id: 1, request: true } };
+        let frag = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Fragment };
+        let other = packet::Packet { src: a(PEER4), dst: a("192.168.1.9"), body: packet::Body::Fragment };
+        assert!(refused_in_lockdown(&admitted, "pid1", &ping));
+        assert!(refused_in_lockdown(&admitted, "pid1", &frag));
+        assert!(!refused_in_lockdown(&admitted, "pid1", &other));
+        assert!(!refused_in_lockdown(&HashMap::new(), "pid1", &frag));
     }
 
     /// A flow evicted from the admitted set leaves conntrack too: lockdown

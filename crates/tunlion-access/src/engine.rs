@@ -1285,7 +1285,10 @@ impl<'a> Engine<'a> {
     /// Which destinations a packet may reach is still the filter's per-packet
     /// question on `t`.
     pub fn route_prefix_allowed(&self, t: &str, s: &str, prefix: Prefix) -> bool {
-        if !self.device_ok(t) || !self.device_ok(s) || self.locked_down(t) || self.shares_mesh(t, s).is_none() {
+        // Not lockdown: `s` asks this before it installs a route, and only
+        // `t` knows its own lockdown. `t`'s filter refuses every routed packet
+        // while it lasts (`decide` on `Ask::Route`).
+        if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
             return false;
         }
         self.objs.iter().any(|o| match o {

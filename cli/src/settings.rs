@@ -971,6 +971,9 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
 /// Remove an override (revert to the next layer down: global, then default).
 pub fn unset(key: &str, peer: Option<&str>) -> Result<Change> {
     let s = lookup(key)?;
+    if peer.is_some() && s.scope == ScopeKind::GlobalOnly {
+        bail!("'{}' is global-only; drop --peer", s.key);
+    }
     if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
         bail!("{no}");
     }
@@ -1640,6 +1643,14 @@ mod tests {
         assert_eq!(lockdown_off_refusal("lockdown", false, true), None);
         assert_eq!(lockdown_off_refusal("relay", true, true), None);
         assert!(crate::exit_codes::classify_text(LOCKDOWN_REMOTE_OFF) == crate::exit_codes::ExitKind::Denied);
+    }
+
+    /// A global-only key (lockdown among them) has no per-device form to
+    /// remove either: `--unset --peer` is refused like `set --peer`.
+    #[test]
+    fn a_global_only_key_refuses_unset_per_peer() {
+        let e = unset("lockdown", Some("laptop")).expect_err("global-only");
+        assert!(e.to_string().contains("global-only"), "{e}");
     }
 
     /// A session the daemon could not end before it answered is reported, by
