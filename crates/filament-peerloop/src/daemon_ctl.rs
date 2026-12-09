@@ -329,7 +329,8 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
     let control::ReqKind::RemoteLockdown { peer, approval } = &req.kind else {
         return;
     };
-    let Some((pid, t)) = warm_link_for(conn, peer) else {
+    let (peer, approval) = (peer.clone(), approval.clone());
+    let Some((pid, t)) = warm_link_for(conn, &peer) else {
         req.reject(&format!("no link to '{peer}' now; is it up?")).await;
         return;
     };
@@ -337,7 +338,7 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
         req.reject(&format!("'{peer}' is not one of your own devices")).await;
         return;
     }
-    let (frame, kind) = match approval {
+    let (frame, kind) = match &approval {
         None => (json!({ "type": lr::CHALLENGE_REQ }), lr::CHALLENGE),
         Some(a) => (json!({ "type": lr::OFF, "approval": a }), lr::OFF_RESULT),
     };
@@ -346,7 +347,6 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
         req.reject(&format!("the link to '{peer}' closed")).await;
         return;
     }
-    let peer = peer.clone();
     tokio::spawn(async move {
         match tokio::time::timeout(Duration::from_secs(5), answer).await {
             Ok(Ok(mut v)) => {
