@@ -232,6 +232,9 @@ impl PtyBackend for CliPty {
     async fn end_device(&self, device: &[u8; 32]) -> usize {
         self.sessions.end_device(device).await
     }
+    async fn end_all(&self) -> usize {
+        self.sessions.end_all().await
+    }
 }
 
 #[cfg(feature = "pty-server")]

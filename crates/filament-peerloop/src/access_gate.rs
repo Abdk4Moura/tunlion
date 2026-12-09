@@ -124,6 +124,11 @@ impl LockState {
         if self.on != on {
             self.on = on;
             self.generation += 1;
+            if on {
+                // Wake every served session waiting on its recheck: it asks
+                // again now, not at its next tick.
+                lockdown_notify().notify_waiters();
+            }
         }
     }
 
@@ -162,6 +167,64 @@ fn with_lock<R>(f: impl FnOnce(&mut LockState) -> R) -> R {
     return f(&mut LOCK.lock().unwrap_or_else(|p| p.into_inner()));
     #[cfg(test)]
     return LOCK_T.with(|c| f(&mut c.borrow_mut()));
+}
+
+fn lockdown_notify() -> &'static tokio::sync::Notify {
+    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    N.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Resolves when this device goes into lockdown. A served session's recheck
+/// waits on this next to its tick, so it ends at once, not up to a tick later.
+pub async fn lockdown_began() {
+    lockdown_notify().notified().await
+}
+
+/// Wait for `tick` or for lockdown, whichever comes first.
+pub async fn tick_or_lockdown(tick: &mut tokio::time::Interval) {
+    tokio::select! {
+        _ = tick.tick() => {}
+        _ = lockdown_began() => {}
+    }
+}
+
+static SERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held by every served session that lockdown ends through its recheck
+/// (exec and shell, forwarded streams, temporary access), so turning
+/// lockdown on can wait until they have all ended.
+pub struct ServedSession(());
+
+impl ServedSession {
+    pub fn begin() -> Self {
+        SERVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ServedSession(())
+    }
+}
+
+impl Drop for ServedSession {
+    fn drop(&mut self) {
+        SERVED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How many served sessions are open now.
+pub fn served_sessions() -> usize {
+    SERVED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Go into lockdown NOW, on the value the caller was sent (not a re-read of
+/// the file): every served session is woken to end itself, and this waits,
+/// up to `bound`, until none is left. Returns how many were still open when it
+/// gave up (0: all ended).
+pub async fn lock_down_now(bound: std::time::Duration) -> usize {
+    set_lockdown(true);
+    lockdown_notify().notify_waiters();
+    let until = std::time::Instant::now() + bound;
+    while served_sessions() > 0 && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    served_sessions()
 }
 
 /// The lockdown a settings file holds, and what is wrong with it when it

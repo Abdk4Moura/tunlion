@@ -96,7 +96,9 @@ pub enum ReqKind {
     /// `{"ok":true,"live":<bool>}`: `live:true` = applied without a restart;
     /// `live:false` = the key is woven into startup (relay/server, or arming
     /// the L2 acceptor from cold) and needs `tunlion up`. Answered INLINE.
-    Reconfigure { key: String },
+    /// `value` is the value just set, when the change must act on it rather
+    /// than on a re-read of the file (`lockdown`).
+    Reconfigure { key: String, value: Option<String> },
     /// Tell the daemon to re-read `expose.json` and reconcile its overlay
     /// listeners (`tunlion expose`/`unexpose`). Answered INLINE with
     /// `{"ok":true,"live":true,"count":<n>}` where `n` is the number of ports

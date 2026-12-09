@@ -174,7 +174,10 @@ pub fn one_touch_order(_q: &RouteQuery) -> Vec<AtHand> {
 
 /// Whether the target is locked down: its own local setting (`tunlion set
 /// lockdown`), which no object sets or clears. Every caller passes it to
-/// [`route`] and to the decision.
+/// [`route`] and to the decision. The bridged `Local` carries no lockdown of
+/// its own: a caller on the target first applies it with
+/// `filament_peerloop::access_gate::apply_lockdown` (as every engine there
+/// does), or this reads false.
 pub fn lockdown(local: &Local) -> bool {
     local.lockdown
 }

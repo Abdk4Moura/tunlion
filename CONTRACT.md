@@ -1540,8 +1540,10 @@ device, how long, and a note.
   (and so ssh), folders and every folder sync, every connect (port forwards,
   published services, the LAN rule, loopback) and every route through it; no
   route through it is installed. Temporary access is refused too, with or
-  without an access store. Turning it on ends the open inbound sessions at
-  their next recheck. Files to it, relay transit and its own outbound asks are
+  without an access store. `tunlion set lockdown on` ends every served
+  session (shells attached or detached, exec, forwarded streams, syncs,
+  temporary access) before it returns, so no session from before lockdown is
+  left to turn it off. Files to it, relay transit and its own outbound asks are
   unaffected. It is turned off only at the device: `tunlion set lockdown off`.
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
   that can be accepted later, and an answer to it counts for nothing. The client

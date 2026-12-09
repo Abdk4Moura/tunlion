@@ -81,11 +81,13 @@ pub fn direct_permitted(relay_only: bool, direct_ok: bool) -> bool {
 pub struct RevokeRecheck {
     last: Instant,
     interval: Duration,
+    /// The lockdown generation at the last recheck: a change is due at once.
+    lockdown_gen: u64,
 }
 
 impl RevokeRecheck {
     pub fn new(interval: Duration) -> Self {
-        Self { last: Instant::now(), interval }
+        Self { last: Instant::now(), interval, lockdown_gen: crate::access_gate::lockdown_generation() }
     }
 
     /// The re-check interval this instance was built with.
@@ -97,10 +99,14 @@ impl RevokeRecheck {
     /// A caller that asks more than one question per tick asks them all on
     /// a `true`.
     pub fn due(&mut self) -> bool {
-        if self.last.elapsed() < self.interval {
+        // Lockdown changed since the last recheck: ask now, at the very next
+        // request, not after the interval (a mount or a sync asked per frame).
+        let gen = crate::access_gate::lockdown_generation();
+        if self.last.elapsed() < self.interval && gen == self.lockdown_gen {
             return false;
         }
         self.last = Instant::now();
+        self.lockdown_gen = gen;
         true
     }
 

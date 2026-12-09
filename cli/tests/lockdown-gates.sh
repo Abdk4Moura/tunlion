@@ -13,6 +13,8 @@
 #   G  `tunlion set lockdown off` run inside a served shell is refused: lockdown
 #      is turned off only by someone at the device
 #   A  the granted shell streams before lockdown                (positive control)
+#   B0 the remote shell is dead when `tunlion set lockdown on` returns: the
+#      daemon ends every served session before it answers
 #   B  `tunlion set lockdown on` at alpha ends the open shell: nonzero, with
 #      "in lockdown" on the initiator's stderr, within the recheck grace
 #   C  a new shell is refused, by name, with the way off and the files line,
@@ -41,9 +43,12 @@ enroll_delegate bravo --allow transfer,shell
 
 at_alpha() { env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" "$@"; }
 from_bravo() { env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" "$@"; }
+# Each tick also leaves a file on alpha (this host), so the gate can tell when
+# the REMOTE shell stopped, not only when the client noticed.
 shell_tick() {
-  from_bravo shell alpha -- 'for i in $(seq 1 60); do echo TICK-$i; sleep 1; done'
+  from_bravo shell alpha -- "for i in \$(seq 1 60); do echo TICK-\$i; touch $WORK/remote-tick-\$i; sleep 1; done"
 }
+ticks() { ls "$WORK" | grep -c '^remote-tick-'; }
 
 say G
 fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
@@ -67,7 +72,14 @@ fi
 
 say B
 at_alpha set lockdown on >"$WORK/on.out" 2>&1; on_rc=$?
+n_at_return=$(ticks)
 cat "$WORK/on.out"
+sleep 3
+n_after=$(ticks)
+echo "## remote ticks when set returned: $n_at_return; 3 s later: $n_after"
+if [ "$n_at_return" -gt 0 ] && [ "$n_after" = "$n_at_return" ]; then
+  ok "gateB0: the remote shell was dead when \`set lockdown on\` returned"
+else bad "gateB0: the remote shell kept running after set returned ($n_at_return then $n_after ticks)"; fi
 sleep "$GRACE"
 wedged=0
 if kill -0 "$SHELL_PID" 2>/dev/null; then wedged=1; kill "$SHELL_PID" 2>/dev/null; fi

@@ -1033,7 +1033,11 @@ async fn announce_to_daemon(key: &str, color: bool) {
     // effect on next up"), which is a silent fallback over a daemon whose
     // control socket is gone: the user restarts nothing and nothing changes.
     // (A platform with no control socket answers `live: false` itself.)
-    let (tone, msg) = match crate::ctl::try_reconfigure(key).await {
+    // Lockdown carries its value: the daemon acts on it as sent, ending every
+    // served session before it answers, so this returns only once none is
+    // left (never a re-read of a file a session could still edit).
+    let sent = (key == "lockdown").then(|| if lockdown_on() { "on" } else { "off" });
+    let (tone, msg) = match crate::ctl::try_reconfigure_to(key, sent).await {
         Some(v) if v["live"].as_bool() == Some(true) => {
             (ui::Tone::Ok, "applied to the running daemon".to_string())
         }

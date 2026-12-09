@@ -23,6 +23,8 @@ impl RecvLoop<'_> {
             ref mut l2_enabled,
             #[cfg(not(unix))]
             ref mut l2_muxes,
+            #[cfg(unix)]
+            ref sync_tasks,
             run: RunArgs {
                 #[cfg(unix)]
                 server,
@@ -89,7 +91,34 @@ impl RecvLoop<'_> {
                 // `tunlion set` live-reconfigure: re-read the changed key
                 // into this loop's live state, then report whether it took
                 // without a restart. Handled here (we own dir/policy/sess).
-                if let ReqKind::Reconfigure { key } = &req.kind {
+                let lockdown_value = match &req.kind {
+                    ReqKind::Reconfigure { key, value: Some(v) } if key == "lockdown" => Some(v.clone()),
+                    _ => None,
+                };
+                if let Some(value) = lockdown_value {
+                    // Act on the value sent, never on a re-read of the file a
+                    // session could still edit: on, every served session ends
+                    // before this answers, so none from before lockdown is
+                    // left to turn it off.
+                    #[allow(unused_mut)]
+                    let mut ended = 0usize;
+                    let mut left = 0usize;
+                    if value == "on" {
+                        crate::access_gate::set_lockdown(true);
+                        #[cfg(feature = "pty-server")]
+                        {
+                            ended += ports.pty.end_all().await;
+                        }
+                        sync_tasks.stop_sync_tasks(log.as_ref()).await;
+                        left = crate::access_gate::lock_down_now(std::time::Duration::from_millis(2500)).await;
+                        log.say(&format!(
+                            "lockdown on: ended {ended} shell session(s); {left} served session(s) still closing"
+                        ));
+                    } else {
+                        crate::access_gate::set_lockdown(false);
+                    }
+                    req.reply(&json!({ "ok": true, "live": true, "ended": ended, "left": left })).await;
+                } else if let ReqKind::Reconfigure { key, .. } = &req.kind {
                     let key = key.clone();
                     let live = ports.servers.apply_reconfigure(
                         &key, &mut *dir, &mut *shell_user,

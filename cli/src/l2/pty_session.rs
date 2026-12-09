@@ -313,6 +313,16 @@ impl PtySessions {
         victims.len()
     }
 
+    /// End every session, attached or detached, and forget them: this device
+    /// went into lockdown. Returns how many ended. Does not wait for them.
+    pub async fn end_all(&self) -> usize {
+        let victims: Vec<PtySessionHandle> = self.map.lock().await.drain().map(|(_, h)| h).collect();
+        for h in &victims {
+            h.end();
+        }
+        victims.len()
+    }
+
     /// #927: bound the DETACHED sessions of `session_id`'s device scope before a
     /// fresh spawn for it. `PerPeerCap` ends the oldest detached ones until no
     /// more than `MAX_DETACHED_PER_PEER` remain; `ForSlot` (the process-wide

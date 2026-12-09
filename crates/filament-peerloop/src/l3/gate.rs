@@ -91,6 +91,26 @@ pub struct Gate {
     state: Mutex<State>,
 }
 
+/// Keep `admitted` under `cap`: drop the idle flows, then the oldest. A flow
+/// that leaves it leaves conntrack too, or our replies would keep passing it
+/// as one of ours after lockdown.
+fn make_room(admitted: &mut HashMap<(String, Flow), u64>, ct: &mut Conntrack<String>, now: u64, cap: usize) {
+    if admitted.len() < cap {
+        return;
+    }
+    let idle: Vec<(String, Flow)> =
+        admitted.iter().filter(|(_, t)| now.saturating_sub(**t) > filter::TCP_IDLE).map(|(k, _)| k.clone()).collect();
+    for k in idle {
+        admitted.remove(&k);
+        ct.forget(&k.0, &k.1);
+    }
+    while admitted.len() >= cap {
+        let Some(oldest) = admitted.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
+        admitted.remove(&oldest);
+        ct.forget(&oldest.0, &oldest.1);
+    }
+}
+
 impl View {
     /// No store, or a store without a readable device key: no objects, so the
     /// engine allows nothing that needs a decision.
@@ -321,13 +341,8 @@ impl Gate {
                         if let Some(f) = p.inbound_flow() {
                             let key = (pid.to_string(), f);
                             if st.admitted.contains_key(&key) || !st.ct.tracked(&key.0, &f, now) {
-                                if st.admitted.len() >= filter::MAX_FLOWS && !st.admitted.contains_key(&key) {
-                                    st.admitted.retain(|_, t| now.saturating_sub(*t) <= filter::TCP_IDLE);
-                                    if st.admitted.len() >= filter::MAX_FLOWS {
-                                        if let Some(oldest) = st.admitted.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
-                                            st.admitted.remove(&oldest);
-                                        }
-                                    }
+                                if !st.admitted.contains_key(&key) {
+                                    make_room(&mut st.admitted, &mut st.ct, now, filter::MAX_FLOWS);
                                 }
                                 st.admitted.insert(key, now);
                             }
@@ -590,6 +605,24 @@ mod tests {
         assert!(!established, "lockdown ends a flow the peer opened, though our replies track it");
         assert!(ours, "a flow this device opened keeps its replies under lockdown");
         assert!(g.inbound("pid1", &data), "lockdown off: the rules apply again");
+    }
+
+    /// A flow evicted from the admitted set leaves conntrack too: lockdown
+    /// cannot miss it because the set was full.
+    #[test]
+    fn an_evicted_admitted_flow_leaves_conntrack_too() {
+        let mut admitted = HashMap::new();
+        let mut ct: Conntrack<String> = Conntrack::default();
+        let flow = |p: u16| packet::parse(&build::tcp(a(PEER4), p, a(ME4), 22)).unwrap().inbound_flow().unwrap();
+        for (i, port) in [40001u16, 40002].into_iter().enumerate() {
+            admitted.insert(("pid1".to_string(), flow(port)), i as u64);
+            ct.outbound(&"pid1".to_string(), &packet::parse(&build::tcp(a(ME4), 22, a(PEER4), port)).unwrap(), i as u64);
+        }
+        assert!(ct.tracked(&"pid1".to_string(), &flow(40001), 2));
+        make_room(&mut admitted, &mut ct, 2, 2);
+        assert!(!admitted.contains_key(&("pid1".to_string(), flow(40001))), "the oldest left the set");
+        assert!(!ct.tracked(&"pid1".to_string(), &flow(40001), 2), "and conntrack with it");
+        assert!(ct.tracked(&"pid1".to_string(), &flow(40002), 2), "the newer one stays tracked");
     }
 
     #[test]

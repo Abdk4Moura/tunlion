@@ -1109,6 +1109,9 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
     // cadence; the verdict is re-asked directly.
     let mut revoke_ticker = tokio::time::interval(mux.host.revoke_recheck_interval());
     revoke_ticker.tick().await; // consume the immediate first tick
+    // A served stream counts until it ends, so turning lockdown on can wait
+    // for it; its recheck also wakes at once when lockdown begins.
+    let _served = recheck.as_ref().map(|_| crate::access_gate::ServedSession::begin());
     let mut revoked_reason: Option<String> = None;
     loop {
         tokio::select! {
@@ -1137,7 +1140,7 @@ pub async fn serve_stream_until_close<S: AsyncRead + AsyncWrite + Unpin + Send +
                     break;
                 }
             }
-            _ = revoke_ticker.tick() => {
+            _ = crate::access_gate::tick_or_lockdown(&mut revoke_ticker) => {
                 // Re-ask the gate. A revoked peer loses the live forward; the
                 // denial is a close-with-reason so the client's connection breaks
                 // instead of hanging.

@@ -423,8 +423,12 @@ async fn vetoed_later(
     verb: Option<tunlion_access::Verb>,
 ) {
     let every = host.revoke_recheck_interval().max(std::time::Duration::from_millis(50));
+    let _served = crate::access_gate::ServedSession::begin();
     loop {
-        tokio::time::sleep(every).await;
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = crate::access_gate::lockdown_began() => {}
+        }
         if agreement_veto(host, access, &peer, verb).is_some() {
             return;
         }
