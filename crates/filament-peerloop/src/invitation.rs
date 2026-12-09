@@ -341,6 +341,13 @@ pub fn mint_armed(
         preview.owner_name.clone(),
         preview.routes.clone(),
     )?;
+    // The kind is signed: a joiner asks its person to join as one of the
+    // owner's devices only when the token says so (crate::own_enrol).
+    let invitation = if request.kind == InvitationKind::Person && !preview.ephemeral {
+        invitation.for_person(owner_key)?
+    } else {
+        invitation
+    };
     let token = invitation.to_token();
     store.arm_invitation(
         ArmedInvitation {

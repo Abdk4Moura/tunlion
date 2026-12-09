@@ -1333,13 +1333,32 @@ pub(crate) fn phrase_source_stdin_only(raw: &str) -> std::result::Result<String,
     }
 }
 
+/// How `--phrase-file -` reads the phrase: one hidden line at a terminal
+/// (a person typing ends with Enter, never with end of file), the whole
+/// stream from a pipe or a file. Pure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhraseRead {
+    HiddenLine,
+    ToEnd,
+}
+
+pub(crate) fn phrase_read(stdin_is_terminal: bool) -> PhraseRead {
+    if stdin_is_terminal { PhraseRead::HiddenLine } else { PhraseRead::ToEnd }
+}
+
 fn read_phrase_input(source: &str) -> Result<RecoveryPhrase> {
+    use std::io::IsTerminal;
     phrase_source_stdin_only(source).map_err(|e| err(ExitKind::Usage, e))?;
-    let mut s = String::new();
-    std::io::stdin()
-        .read_to_string(&mut s)
-        .context("read recovery phrase from stdin")?;
-    let raw = Zeroizing::new(s);
+    let raw = match phrase_read(std::io::stdin().is_terminal()) {
+        PhraseRead::HiddenLine => Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?),
+        PhraseRead::ToEnd => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .context("read recovery phrase from stdin")?;
+            Zeroizing::new(s)
+        }
+    };
     RecoveryPhrase::parse(&raw).map_err(|e| err(ExitKind::Usage, format!("{e}")))
 }
 
@@ -4545,6 +4564,19 @@ pub(crate) async fn pending_cmd(
     yes: bool,
 ) -> Result<()> {
     let config_dir = crate::settings::config_dir();
+    // Your own devices added without owner proof wait here, offered once,
+    // and only to a person at the prompt: a script's `--json` or `--yes`
+    // confirm signs what it queued, never an Enrol it did not ask for.
+    let offer = crate::own_device::backfill_runs(json_output, yes, interactive_allowed());
+    match if offer { crate::own_device::backfill(&config_dir) } else { Ok(Vec::new()) } {
+        Ok(names) if !names.is_empty() => ui::say(&format!(
+            "Your own {} not enrolled in your mesh yet; {} queued below.",
+            if names.len() == 1 { format!("device {} is", names[0]) } else { format!("devices {} are", names.join(", ")) },
+            if names.len() == 1 { "its enrolment is" } else { "their enrolments are" },
+        )),
+        Ok(_) => {}
+        Err(e) => ui::debug(&format!("own devices: {e:#}")),
+    }
     match action.unwrap_or(PendingAction::List) {
         PendingAction::List => {
             let entries = load_pending_entries(&config_dir)?;
@@ -6750,5 +6782,19 @@ mod tests {
             let e = local_add_needs_phrase(&auth).unwrap_err();
             assert!(e.to_string().contains("needs the recovery phrase"), "{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod phrase_read_tests {
+    use super::{PhraseRead, phrase_read};
+
+    /// A person at a terminal ends the phrase with Enter, which is not the end
+    /// of the stream: reading to the end there waited forever. A pipe or a
+    /// file still reads to the end.
+    #[test]
+    fn a_terminal_reads_one_hidden_line_and_a_pipe_reads_to_the_end() {
+        assert_eq!(phrase_read(true), PhraseRead::HiddenLine);
+        assert_eq!(phrase_read(false), PhraseRead::ToEnd);
     }
 }

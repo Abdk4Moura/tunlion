@@ -64,6 +64,7 @@ pub mod access_session;
 pub mod access_gate;
 pub mod access_store;
 pub mod authkey_access;
+pub mod own_enrol;
 pub mod conn;
 pub mod consent;
 pub mod control;

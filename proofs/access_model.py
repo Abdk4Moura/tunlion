@@ -147,6 +147,17 @@ Invariants:
   FIRST-SIGHT use counts are settled in the order this device first held
               the redemptions: one held later never displaces a device already
               admitted here
+  ADOPT       a rootless device adopts a root only when its person consented to
+              join as one of the owner's devices, after a code pairing or an
+              invitation whose signed kind is the owner's own device, from that
+              inviter, under its own fleet key, in reply to its own ask, and
+              only a mesh that owner-enrols it and that inviter
+  OWNADD      a device the owner adds as his own is owner-enrolled iff an owner
+              credential signed its Enrol: one touch at the add, or the queued
+              item confirmed later, ending with the device's access; the fleet
+              certificate and the introduction enrol nothing, a person or
+              runner is never enrolled by the add, and a device recorded as an
+              own-device join is offered once
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -714,6 +725,8 @@ class Engine:
         if not self.device_ok(d):
             return 0
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        if MUTANT == "fleet-counts":
+            e += [o[2] for o in self.of("fleetcert") if o[1] == d]
         return min(max(e), self.mesh_until()) if e else 0
 
     def owner_enrolled(self, d):
@@ -2697,6 +2710,193 @@ def authkey_check():
     return n, None
 
 
+# --- OWNADD: the owner adds his own device -----------------------------------------
+# An invitation join, as the product records it at the inviter (the Mac): the
+# fleet certificate, signed with the owner's fleet key (a different key family;
+# the engine never reads it, here a ("fleetcert", d, until, "USER") record), the
+# introduction (a device-signed Pair and the invitation's grants), and, for the
+# owner's own device only, the Enrol signed with owner proof at the one touch.
+# With no owner credential at hand the Enrol is queued for a person to confirm
+# (`tunlion pending confirm`, a passkey on the phone); nothing is signed. A
+# device added before this existed is offered once.
+
+def accept_own_join(objs, inviter, joiner, kind, until, at_hand, mutant=None):
+    """(objects, queued) after `joiner` joins on an invitation of `kind`
+    ("device", "person" or "runner"), with `at_hand` the owner credentials
+    that can sign at once on the inviter (first one signs)."""
+    out = introduce(objs, inviter, joiner, until, ["files"]) + [("fleetcert", joiner, until, kind, "USER")]
+    if not (kind == "device" or mutant == "add-enrols-person") or mutant == "add-skips-enrol":
+        return out, []
+    enrol = ("enrol", joiner, FOREVER if mutant == "enrol-outlives-access" else until)
+    if mutant == "enrol-by-device-key":
+        return out + [enrol + (inviter,)], []
+    if at_hand:
+        return out + [enrol + (at_hand[0],)], []
+    return out, [enrol]
+
+
+def confirm_queued(objs, queued, cred):
+    """A person confirms the queued items with owner credential `cred`."""
+    return list(objs) + [q + (cred,) for q in queued]
+
+
+def backfill_own(objs, offered, mutant=None):
+    """The Enrols to queue once for own devices: a fleet certificate recorded
+    as an own-device join (never a person's or a runner's), no owner-proof
+    Enrol held, never offered before."""
+    e = Engine(objs, {}, 0)
+    out = []
+    for o in objs:
+        if o[0] != "fleetcert" or o[1] in out:
+            continue
+        if o[3] != "device" and mutant != "backfill-any-kind":
+            continue
+        has = any(x[0] == "enrol" and x[1] == o[1] and e.cred_ok(x[-1]) for x in objs)
+        if not has and (o[1] not in offered or mutant == "backfill-repeats"):
+            out.append(o[1])
+    ends = {o[1]: o[2] for o in objs if o[0] == "fleetcert"}
+    return [("enrol", d, FOREVER if mutant == "enrol-outlives-access" else ends[d]) for d in out]
+
+
+def own_add_check(mutant=None):
+    """OWNADD, exhaustive over credential variants, invitation kinds, what is
+    at hand at the add, and whether the queued item is confirmed later (and
+    with which credential: an owner one, or a device key)."""
+    n = 0
+    for variant in VARIANTS:
+        objs, local = genesis(variant)
+        owner = set(owner_creds(variant))
+        for kind in ("device", "person", "runner"):
+            for at_hand in ([], [c for c in owner if c != "phrase"][:1], ["pk1"] if "pk1" in owner else ["okphone"]):
+                for later in (None, "owner", "device"):
+                    n += 1
+                    o, queued = accept_own_join(objs, "mac", "x1", kind, 9, at_hand, mutant)
+                    e = Engine(o, local, 5)
+                    proved = lambda os: any(x[0] == "enrol" and x[1] == "x1" and x[-1] in owner for x in os)
+                    if e.owner_enrolled("x1") != proved(o):
+                        return n, (f"OWNADD violated: x1 ({kind}, {at_hand or 'nothing'} at hand) is "
+                                   f"{'' if e.owner_enrolled('x1') else 'not '}owner-enrolled, "
+                                   f"{'with' if proved(o) else 'without'} an owner-signed Enrol")
+                    if kind != "device" and (proved(o) or queued):
+                        return n, f"OWNADD violated: an invitation for a {kind} enrolled or queued an Enrol"
+                    if kind == "device" and at_hand and not e.owner_enrolled("x1"):
+                        return n, f"OWNADD violated: the owner's own device added with {at_hand} at hand is not enrolled"
+                    if kind == "device" and not at_hand and not queued:
+                        return n, "OWNADD violated: the owner's own device added with nothing at hand left nothing to confirm"
+                    if Engine(o, local, 10).owner_enrolled("x1"):
+                        return n, "OWNADD violated: the own device's enrolment outlived its access (ended at 9)"
+                    if later is None:
+                        continue
+                    o2 = confirm_queued(o, queued, "pk1" if later == "owner" and "pk1" in owner
+                                        else "okphone" if later == "owner" else "mac")
+                    e2 = Engine(o2, local, 5)
+                    if e2.owner_enrolled("x1") != proved(o2):
+                        return n, "OWNADD violated: a confirmed item enrolled x1 without owner proof"
+                    if kind == "device" and later == "owner" and not e2.owner_enrolled("x1"):
+                        return n, "OWNADD violated: the confirmed item did not enrol the owner's own device"
+                    if kind == "device" and e2.owner_enrolled("x1") and not e2.in_mesh("x1"):
+                        return n, "OWNADD violated: an owner-enrolled own device is not in the mesh"
+        # A device recorded as yours: offered once, never again, and never once
+        # enrolled; a person's or a runner's never.
+        old = objs + [("fleetcert", "x1", 9, "device", "USER")]
+        n += 1
+        first = backfill_own(old, set(), mutant)
+        if first != [("enrol", "x1", 9)]:
+            return n, f"OWNADD violated: a device added before was offered {first}"
+        if backfill_own(old, {"x1"}, mutant):
+            return n, "OWNADD violated: a device added before was offered a second time"
+        if backfill_own(old + [("enrol", "x1", FOREVER, "phrase")], set(), mutant):
+            return n, "OWNADD violated: an enrolled device was offered again"
+        for kind in ("person", "runner"):
+            n += 1
+            if backfill_own(objs + [("fleetcert", "ana", 9, kind, "USER")], set(), mutant):
+                return n, f"OWNADD violated: a {kind}'s device was offered as the owner's own"
+    return n, adopt_check(mutant)
+
+
+OWNADD_MUTANTS = [
+    ("fleet-counts", "the fleet certificate counts as owner enrolment"),
+    ("add-skips-enrol", "adding the owner's own device writes no Enrol"),
+    ("add-enrols-person", "an invitation for a person enrols the device"),
+    ("enrol-by-device-key", "the inviter's device key signs the Enrol"),
+    ("backfill-repeats", "a device added before is offered every time"),
+    ("backfill-any-kind", "a person's or a runner's device is offered as the owner's own"),
+    ("enrol-outlives-access", "the own device's Enrol has no end while its access ends"),
+    ("adopt-from-any-paired", "a rootless device adopts a root from any device it paired"),
+    ("adopt-unsolicited", "a rootless device adopts a root it did not ask for"),
+    ("adopt-from-other-fleet", "a rootless device adopts a root from a device of another fleet"),
+    ("adopt-on-person-join", "a device that joined as a person adopts its inviter's root"),
+    ("kind-from-ack", "the joiner takes its kind from the inviter's unsigned acknowledgement"),
+    ("adopt-without-consent", "a rootless device adopts a root its person never agreed to"),
+    ("adopt-after-code-pairing", "a code pairing records its inviter without consent"),
+]
+
+
+# --- ADOPT: a rootless own device adopts its mesh ------------------------------------
+# A device that joined as the owner's own device starts with a rootless store.
+# The adversary chooses every label it can: the kind its acknowledgement
+# claims, the pairing it runs, the sender, the fleet key it shows, and when it
+# sends. The joiner records an inviter only for an invitation whose SIGNED kind
+# is the owner's own device, or a code pairing that certified it, and only
+# after its person consents at a prompt; it then adopts a bundle only from that
+# inviter, on a link verified under the same fleet key, in reply to its own
+# ask, when the bundle's mesh owner-enrols both.
+
+def adopt_ok(via, signed_kind, ack_kind, consent, owner_here, sender, sender_fleet, paired, asked, enrols,
+             mutant=None):
+    """The joiner's decision (Rust: own_enrol::inviter_of_join or grant_inviter,
+    own_device::consent_and_record, own_enrol::may_adopt, then adopt). The
+    joiner's fleet is "F"; the device it joined under is "mac"."""
+    kind = ack_kind if mutant == "kind-from-ack" else signed_kind
+    eligible = via == "code" or kind == "device" or (mutant == "adopt-on-person-join" and kind == "person")
+    agreed = consent or mutant == "adopt-without-consent" or (via == "code" and mutant == "adopt-after-code-pairing")
+    inviter = "mac" if eligible and agreed else None
+    if owner_here or inviter is None:
+        return False
+    if not (sender == inviter or (mutant == "adopt-from-any-paired" and sender in paired)):
+        return False
+    if sender_fleet != "F" and mutant != "adopt-from-other-fleet":
+        return False
+    if not asked and mutant != "adopt-unsolicited":
+        return False
+    return enrols == "both"
+
+
+def adopt_check(mutant=None):
+    """ADOPT, exhaustive over every label the adversary picks: a rootless
+    device adopts a root only when its person consented to join as one of
+    the owner's devices, after a code pairing that certified it or an
+    invitation whose signed kind is the owner's own device (never the kind an
+    acknowledgement claims), from that inviter, under its own fleet key, in
+    reply to its own ask, and only a mesh that owner-enrols it and the
+    inviter."""
+    senders = ("mac", "eve", "phone")       # the inviter, a paired stranger, a sibling
+    paired = {"mac", "eve"}
+    joins = [("invite", k) for k in ("device", "person", "runner")] + [("code", None)]
+    n = 0
+    for via, signed in joins:
+        for ack_kind in ("device", "person"):
+            for consent in (True, False):
+                for owner_here in (False, True):
+                    for sender in senders:
+                        for sender_fleet in ("F", "X", None):
+                            for asked in (True, False):
+                                for enrols in ("both", "joiner", "none"):
+                                    n += 1
+                                    got = adopt_ok(via, signed, ack_kind, consent, owner_here, sender, sender_fleet,
+                                                   paired, asked, enrols, mutant)
+                                    want = (consent and (via == "code" or signed == "device") and not owner_here
+                                            and sender == "mac" and sender_fleet == "F" and asked and enrols == "both")
+                                    if got != want:
+                                        what = "a code pairing" if via == "code" else f"a signed {signed} invitation"
+                                        return (f"ADOPT violated: {what} (ack says {ack_kind}, "
+                                                f"{'consented' if consent else 'no consent'}"
+                                                f"{', on an owner device' if owner_here else ''}) "
+                                                f"{'adopted' if got else 'refused'} a mesh from {sender} (fleet {sender_fleet}, "
+                                                f"{'asked' if asked else 'unasked'}, enrolling {enrols})")
+    return None
+
+
 # --- requests -------------------------------------------------------------------------
 # A request proposes (verb, targets, until). The answer shows a scope and grants
 # exactly what it shows: it may narrow time, verb or targets; it may widen only
@@ -4650,7 +4850,7 @@ def main(argv):
               ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
-              ("histaudit", history_audit_check), ("filter", filter_check)]
+              ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -4747,6 +4947,8 @@ def main(argv):
             ok &= report(m, "HISTAUDIT", what, history_audit_check(m)[1])
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])
+        for m, what in OWNADD_MUTANTS:
+            ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1
 

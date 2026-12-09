@@ -224,9 +224,11 @@ fi
 # and W7 with current joiners, which do receive the reason.
 #   before: the 0.9.1 joiner's output carries
 #           "enrollment denied: the owner withdrew this invitation"
-#   now:    the 0.9.1 joiner ends in error, nothing is enrolled, and the
-#           owner's log carries "...without the ML-KEM-768 link key exchange;
-#           update both devices"
+#   now:    the 0.9.1 joiner ends in error and nothing is enrolled: either
+#           it cannot read the current invitation format at all (format 0x04
+#           carries the signed kind, so a 0.9.1 build refuses the token before
+#           it connects), or it connects and the owner's log carries
+#           "...without the ML-KEM-768 link key exchange; update both devices"
 say "W8: a 0.9.1 joiner is refused cleanly"
 if [ -n "$V091" ] && [ -x "$V091" ]; then
   echo "## 0.9.1 joiner: $("$V091" --version 2>&1 | head -1)"
@@ -235,9 +237,10 @@ if [ -n "$V091" ] && [ -x "$V091" ]; then
     join --invite-file "$WORK/$NAME-inv.txt" --name old --no-interactive >"$WORK/W8.out" 2>&1
   stW8=$(fs_state); rcW8=$(fs_rc)
   after8=$(records "$NAME")
-  if [ "$stW8" = "err" ] && grep -q "without the ML-KEM-768 link key exchange; update both devices" "$WORK/up.log" \
-     && [ "$after8" = "$before" ]; then
-    ok "gateW8: the 0.9.1 joiner was refused (the owner says to update both devices), nothing enrolled"
+  if [ "$stW8" = "err" ] && [ "$after8" = "$before" ] \
+     && { grep -q "without the ML-KEM-768 link key exchange; update both devices" "$WORK/up.log" \
+          || grep -q "invitation payload is not a valid v2 invitation" "$WORK/W8.out"; }; then
+    ok "gateW8: the 0.9.1 joiner was refused (it cannot read the invitation, or the owner says to update both devices), nothing enrolled"
   else
     cat "$WORK/W8.out"; grep -E "link was refused|KX-REFUSED" "$WORK/up.log" | tail -5
     bad "gateW8: the 0.9.1 joiner was not refused cleanly (state=$stW8 rc=$rcW8 records $after8)"

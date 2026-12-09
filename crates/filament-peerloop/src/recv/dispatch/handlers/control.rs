@@ -221,6 +221,14 @@ impl RecvLoop<'_> {
                 self.on_authkey_depart(pid, v);
                 Step::Proceed
             }
+            Some(crate::own_enrol::ASK_TYPE) if self.conn.links.contains_key(&pid) => {
+                self.on_own_ask(pid, v);
+                Step::Proceed
+            }
+            Some(crate::own_enrol::BUNDLE_TYPE) if self.conn.links.contains_key(&pid) => {
+                self.on_own_bundle(pid, v);
+                Step::Proceed
+            }
             Some(
                 crate::access_store::GOSSIP_FP_TYPE
                 | crate::access_store::GOSSIP_BUCKETS_TYPE

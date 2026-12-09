@@ -346,7 +346,7 @@ impl AuthKey {
 ///   verifies the sig over (fields + pub) and learns only the public key.
 ///
 /// Shared field region: version(1) | issuer_fp(8) | caps(1) | expires_min(4 LE)
-/// | max_offline_s(4 LE) | reuse(1) | ephemeral(1) | owner_name_len(2 LE) |
+/// | max_offline_s(4 LE) | reuse(1) | kind(1) | owner_name_len(2 LE) |
 /// owner_name(N) | key(32) | sig(64). `sig` covers the signed prefix, which is
 /// the field region with the PUBLIC key where `key` sits (the seed is never in
 /// the signed domain, so the payload needs no seed to verify).
@@ -358,6 +358,12 @@ pub struct Invitation {
     pub max_offline: u64,
     pub reuse: Reuse,
     pub ephemeral: bool,
+    /// Signed: the invitation is for another person's device, not the
+    /// owner's own. It shares the `ephemeral` byte (0 the owner's own
+    /// device, 1 ephemeral, 2 a person's), so a joiner reads from the signed
+    /// token, never from anything the inviter says later, whether it is
+    /// asked to join as one of the owner's devices.
+    pub person: bool,
     /// The PUBLIC half. Always present, always in the signed domain: derived
     /// from the seed at mint and at token parse; parsed directly from the
     /// payload on the verifier side.
@@ -386,7 +392,11 @@ pub struct Invitation {
 /// parser: an invitation is a short-lived credential (minutes to days), so the
 /// cost of carrying a second encoding forever is real and the benefit is not.
 /// A byte that does not match is refused rather than guessed at.
-const INV_FORMAT: u8 = 0x03;
+///
+/// 0x04: the byte after reuse carries the signed kind (0 the owner's own
+/// device, 1 ephemeral, 2 a person's). A 0x03 token, where a person's
+/// invitation also read 0, is refused rather than read as the owner's own.
+const INV_FORMAT: u8 = 0x04;
 
 /// Invitation token prefixes. These are PROTOCOL LITERALS: released builds
 /// mint and parse exactly these bytes, and a find-and-replace must not move
@@ -606,6 +616,7 @@ impl Invitation {
             max_offline,
             reuse,
             ephemeral,
+            person: false,
             enroll_pub,
             enroll_private_key,
             owner_name,
@@ -616,6 +627,34 @@ impl Invitation {
         let sig = owner_uk.sign(&prefix);
         t.sig.copy_from_slice(sig.as_ref());
         Ok(t)
+    }
+
+    /// This invitation, for another person's device, signed again by
+    /// `owner_uk`. A person's invitation is never ephemeral.
+    pub fn for_person(mut self, owner_uk: &Ed25519KeyPair) -> Result<Self> {
+        if self.ephemeral {
+            bail!("an invitation for a person is not ephemeral");
+        }
+        self.person = true;
+        let sig = owner_uk.sign(&self.signed_prefix());
+        self.sig.copy_from_slice(sig.as_ref());
+        Ok(self)
+    }
+
+    /// Whether the signed token invites the owner's own device: persistent,
+    /// and not a person's.
+    pub fn own_device(&self) -> bool {
+        !self.ephemeral && !self.person
+    }
+
+    fn kind_byte(&self) -> u8 {
+        if self.ephemeral {
+            1
+        } else if self.person {
+            2
+        } else {
+            0
+        }
     }
 
     /// The bytes the signature covers: fields + the PUBLIC key. The seed is
@@ -638,7 +677,7 @@ impl Invitation {
         b.extend_from_slice(&(self.expires as u32).to_le_bytes());
         b.extend_from_slice(&(self.max_offline as u32).to_le_bytes());
         b.push(inv_reuse_to_byte(&self.reuse));
-        b.push(if self.ephemeral { 1 } else { 0 });
+        b.push(self.kind_byte());
         b.extend_from_slice(&(self.owner_name.len() as u16).to_le_bytes());
         b.extend_from_slice(self.owner_name.as_bytes());
         b.extend_from_slice(&inv_routes_encode(&self.routes));
@@ -665,7 +704,7 @@ impl Invitation {
         b.extend_from_slice(&(self.expires as u32).to_le_bytes());
         b.extend_from_slice(&(self.max_offline as u32).to_le_bytes());
         b.push(inv_reuse_to_byte(&self.reuse));
-        b.push(if self.ephemeral { 1 } else { 0 });
+        b.push(self.kind_byte());
         b.extend_from_slice(&(self.owner_name.len() as u16).to_le_bytes());
         b.extend_from_slice(self.owner_name.as_bytes());
         b.extend_from_slice(&inv_routes_encode(&self.routes));
@@ -693,7 +732,7 @@ impl Invitation {
         b.extend_from_slice(&(self.expires as u32).to_le_bytes());
         b.extend_from_slice(&(self.max_offline as u32).to_le_bytes());
         b.push(inv_reuse_to_byte(&self.reuse));
-        b.push(if self.ephemeral { 1 } else { 0 });
+        b.push(self.kind_byte());
         b.extend_from_slice(&(self.owner_name.len() as u16).to_le_bytes());
         b.extend_from_slice(self.owner_name.as_bytes());
         b.extend_from_slice(&inv_routes_encode(&self.routes));
@@ -716,7 +755,7 @@ impl Invitation {
         if raw.len() < fixed + 32 + 64 {
             return None;
         }
-        if raw[0] != INV_FORMAT {
+        if raw[0] != INV_FORMAT || raw[19] > 2 {
             return None;
         }
         let name_len = u16::from_le_bytes(raw[fixed - 2..fixed].try_into().ok()?) as usize;
@@ -741,6 +780,7 @@ impl Invitation {
             max_offline: u32::from_le_bytes(raw[14..18].try_into().ok()?) as u64,
             reuse: inv_reuse_from_byte(raw[18]),
             ephemeral: raw[19] == 1,
+            person: raw[19] == 2,
             enroll_pub: pubkey_from_seed(&enroll_private_key),
             enroll_private_key,
             owner_name: String::from_utf8(raw[fixed..after_name].to_vec()).ok()?,
@@ -761,7 +801,7 @@ impl Invitation {
         if raw.len() < fixed + 32 + 64 {
             return None;
         }
-        if raw[0] != INV_FORMAT {
+        if raw[0] != INV_FORMAT || raw[19] > 2 {
             return None;
         }
         let name_len = u16::from_le_bytes(raw[fixed - 2..fixed].try_into().ok()?) as usize;
@@ -782,6 +822,7 @@ impl Invitation {
             max_offline: u32::from_le_bytes(raw[14..18].try_into().ok()?) as u64,
             reuse: inv_reuse_from_byte(raw[18]),
             ephemeral: raw[19] == 1,
+            person: raw[19] == 2,
             enroll_pub: raw[key_off..key_off + 32].try_into().ok()?,
             enroll_private_key: [0u8; 32],
             owner_name: String::from_utf8(raw[fixed..after_name].to_vec()).ok()?,
@@ -2492,5 +2533,56 @@ mod owned_enrollment_state_tests {
             inv.caps,
             vec!["transfer".to_string(), "mount".to_string(), "all-ports".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn owner() -> Ed25519KeyPair {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    }
+
+    fn mint(o: &Ed25519KeyPair, ephemeral: bool) -> Invitation {
+        Invitation::mint(o, [3u8; 32], vec!["transfer".into()], 4_000_000_000, 600, Reuse::Once, ephemeral, "alpha".into(), Vec::new())
+            .unwrap()
+    }
+
+    /// The kind is in the signed domain: a person's invitation reads as one
+    /// after a round trip, and relabelling it as the owner's own device
+    /// breaks the signature.
+    #[test]
+    fn the_kind_is_signed_and_round_trips() {
+        let o = owner();
+        let pubkey: [u8; 32] = o.public_key().as_ref().try_into().unwrap();
+        let own = mint(&o, false);
+        assert!(own.own_device());
+        let person = mint(&o, false).for_person(&o).unwrap();
+        assert!(!person.own_device() && person.person);
+        let runner = mint(&o, true);
+        assert!(!runner.own_device());
+        assert!(mint(&o, true).for_person(&o).is_err(), "a person's invitation is never ephemeral");
+        for inv in [&own, &person, &runner] {
+            let back = Invitation::from_payload(&inv.to_payload()).unwrap();
+            assert_eq!((back.person, back.ephemeral), (inv.person, inv.ephemeral));
+            assert!(back.verify_against_owner(&pubkey));
+            let token = Invitation::from_token(&inv.to_token()).unwrap();
+            assert_eq!((token.person, token.ephemeral), (inv.person, inv.ephemeral));
+        }
+        let mut payload = person.to_payload();
+        payload[19] = 0;
+        let relabelled = Invitation::from_payload(&payload).unwrap();
+        assert!(relabelled.own_device());
+        assert!(!relabelled.verify_against_owner(&pubkey), "relabelling the kind breaks the signature");
+        payload[19] = 3;
+        assert!(Invitation::from_payload(&payload).is_none(), "an unknown kind is refused");
+        let mut old = person.to_token();
+        old[0] = 0x03;
+        old[19] = 0;
+        assert!(Invitation::from_token(&old).is_none(), "an old-format token is refused, never read as the owner's own");
     }
 }

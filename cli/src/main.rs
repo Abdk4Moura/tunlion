@@ -29,6 +29,7 @@ mod access_target;
 mod owner_sign;
 mod grant_cmd;
 mod freeze_cmd;
+mod own_device;
 mod history_cmd;
 mod ctl;
 mod lan_doctor;
@@ -1212,7 +1213,11 @@ pub(crate) fn prompt_secret(prompt: &str) -> Result<String> {
 
 fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
     match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
-        codeentry::LineAnswer::Line(line) => Ok(line.trim().to_string()),
+        codeentry::LineAnswer::Line(line) => {
+            // A hidden answer is a secret: the untrimmed copy is wiped too.
+            let line = zeroize::Zeroizing::new(line);
+            Ok(line.trim().to_string())
+        }
         codeentry::LineAnswer::Cancelled => Err(policy::cancelled()),
         codeentry::LineAnswer::Interrupted => {
             codeentry::leave_alt_screen();

@@ -47,7 +47,15 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
      owner proof. It **enrols** whoever presents it into the key's groups.
 
   Pairing a person or guest is device layer (the device signs it). Enrolling
-  into the mesh needs owner proof. Linking another mesh (verified by
+  into the mesh needs owner proof. Adding one of your own devices
+  (`tunlion add --for device`) asks for that proof once, when it joins: one
+  touch signs its `Enrol`. With no owner credential at hand, the `Enrol` waits
+  in the pending queue for `tunlion pending confirm`, once. Only a device
+  positively recorded as joined as yours is queued, or one you confirm is
+  yours at the prompt. The fleet certificate the join writes is not an
+  enrolment. On the joining device, nothing takes the owner's mesh unless its
+  person agrees at a prompt to join as one of that owner's devices; the
+  invitation's kind (yours, a person's, a runner) is signed. Linking another mesh (verified by
   fingerprint) needs owner proof. **Vouching** is a pair with an
   `introduced_by` field: B introduces A to C, C accepts, and the result is an
   ordinary direct A-C pair that names B and survives B. It is the only chaining.

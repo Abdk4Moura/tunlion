@@ -518,15 +518,25 @@ mod tests {
         // unknown DEVICE (a device_pub with no record) is likewise not revoked:
         // revocation is a decision about a known device, and a fresh code peer
         // legitimately has no record yet (#161 composition).
-        assert!(
-            !cert_revoked_for(None),
-            "no identity must not read as revoked"
-        );
+        // An empty config of its own, under the shared config lock: another
+        // test pointing TUNLION_CONFIG_DIR elsewhere, mid-write, must not
+        // decide what this one reads.
+        let _guard = crate::tests::lock_test_config();
+        let dir = std::env::temp_dir().join(format!("tunlion-unknown-not-revoked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prior = std::env::var_os("TUNLION_CONFIG_DIR");
+        unsafe { std::env::set_var("TUNLION_CONFIG_DIR", &dir) };
+        let none_revoked = !cert_revoked_for(None);
         let unknown = [0x44u8; 32];
-        assert!(
-            !cert_revoked_for(Some(&unknown)),
-            "an unknown device (no record) is not revoked"
-        );
+        let unknown_revoked = cert_revoked_for(Some(&unknown));
+        match prior {
+            Some(v) => unsafe { std::env::set_var("TUNLION_CONFIG_DIR", v) },
+            None => unsafe { std::env::remove_var("TUNLION_CONFIG_DIR") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(none_revoked, "no identity must not read as revoked");
+        assert!(!unknown_revoked, "an unknown device (no record) is not revoked");
     }
 }
 
