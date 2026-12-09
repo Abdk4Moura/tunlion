@@ -242,6 +242,16 @@ jobs:
           } > release-notes.md
           echo "--- full body ---"
           cat release-notes.md
+      # Test the version, not the tag: "cli-v" itself contains a hyphen, so
+      # contains(github.ref_name, '-') would mark every release a prerelease.
+      - name: Prerelease?
+        id: pre
+        run: |
+          if [[ "${GITHUB_REF_NAME#cli-v}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
@@ -250,7 +260,7 @@ jobs:
           # hides it from /releases/latest, and the installer + self-update
           # skip it unless explicitly opted in (TUNLION_CHANNEL=beta /
           # `tunlion update --beta`).
-          prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') }}
+          prerelease: ${{ steps.pre.outputs.prerelease == 'true' }}
           files: |
             dist/tunlion-*.tar.gz
             dist/tunlion-*.zip
