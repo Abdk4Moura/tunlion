@@ -133,3 +133,65 @@ jobs:
           # a clean refusal, never a crash.
           test "$rc" = 1; grep -q '"ok":false' any.json
           if grep -q '"ok":true' any.json; then echo "a result with no key"; exit 1; fi
+
+  # A session build for the owner's hardware check (a real security key and
+  # phone): the CLI with both helpers pinned, packaged as a release archive
+  # is. Only on request (workflow_dispatch), never on a pull request.
+  session:
+    name: Session build (${{ matrix.target }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add ${{ matrix.target }}
+      - name: Build dependencies (Linux)
+        if: contains(matrix.target, 'linux')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools libdbus-1-dev libudev-dev pkg-config
+      - name: Helpers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [[ "${{ matrix.target }}" == *apple-darwin ]]; then
+            bash cli/macos/touchid/build.sh helper "${{ matrix.target }}" out/tunlion-touchid
+            (cd cli/fido-helper && cargo build --release --locked --target "${{ matrix.target }}")
+            cp "cli/fido-helper/target/${{ matrix.target }}/release/tunlion-fido" out/tunlion-fido
+            codesign --force --sign - out/tunlion-fido
+          else
+            (cd cli/fido-helper && cargo build --release --locked)
+            cp cli/fido-helper/target/release/tunlion-fido out/tunlion-fido
+          fi
+          chmod 755 out/tunlion-fido
+      - name: CLI
+        working-directory: cli
+        shell: bash
+        env:
+          TUNLION_TOUCHID_HELPER: ${{ contains(matrix.target, 'apple-darwin') && format('{0}/out/tunlion-touchid', github.workspace) || '' }}
+          TUNLION_FIDO_HELPER: ${{ format('{0}/out/tunlion-fido', github.workspace) }}
+        run: |
+          export TUNLION_BUILD_SHA="${GITHUB_SHA::7}"
+          export TUNLION_BUILD_DATE="$(date -u +%Y-%m-%d)"
+          cargo build --release --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp "target/${{ matrix.target }}/release/tunlion" out/
+          files="tunlion tunlion-fido"
+          [[ "${{ matrix.target }}" == *apple-darwin ]] && files="tunlion tunlion-touchid tunlion-fido"
+          tar -C out -czf "tunlion-${{ matrix.target }}-phone-session.tar.gz" $files
+          shasum -a 256 "tunlion-${{ matrix.target }}-phone-session.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-${{ matrix.target }}-phone-session
+          path: tunlion-${{ matrix.target }}-phone-session.tar.gz
+          retention-days: 14
