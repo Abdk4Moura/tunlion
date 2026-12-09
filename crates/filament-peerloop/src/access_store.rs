@@ -177,6 +177,10 @@ pub struct LocalState {
     /// never displaces a device already admitted here (FIRST-SIGHT).
     #[serde(default)]
     pub redeem_sight: BTreeMap<String, u64>,
+    /// How far the effective clock led the raw clock when `seen` was last
+    /// kept: a rise is a floor jump, and the kept stamps move with it.
+    #[serde(default)]
+    pub seen_shift: u64,
 }
 
 impl LocalState {
@@ -2774,8 +2778,20 @@ impl PersistentAccessStore {
         // crash between the append and the stamp, a salvaged local.json) is
         // stamped now, after every sight already kept, so it can displace no
         // device this one admitted.
-        let held: Vec<Hash> = ps.store.of_kind(Kind::Redeem).map(|(h, _)| *h).collect();
-        ps.note_redeem_sights(&held)?;
+        // Their order is kept by the object log, which appends in the order
+        // this device first held them: they are stamped one after another in
+        // that order, never by a recorder's (signer-chosen) time nor by a
+        // hash a signer could grind.
+        let mut held: Vec<Hash> = Vec::new();
+        for raw in &raws {
+            if let Ok(s) = Signed::decode(raw) {
+                let h = s.hash();
+                if matches!(s.object, Object::Redeem { .. }) && ps.store.get(&h).is_some() && !held.contains(&h) {
+                    held.push(h);
+                }
+            }
+        }
+        ps.note_redeem_sights_in(&held, true)?;
         Ok(ps)
     }
 
@@ -2949,9 +2965,15 @@ impl PersistentAccessStore {
     /// in this order, so a redemption held later never displaces a device
     /// already admitted here.
     fn note_redeem_sights(&mut self, hashes: &[Hash]) -> Result<()> {
+        self.note_redeem_sights_in(hashes, false)
+    }
+
+    /// [`Self::note_redeem_sights`]; with `one_by_one`, each missing sight in
+    /// `hashes` order is stamped after the one before it (no ties).
+    fn note_redeem_sights_in(&mut self, hashes: &[Hash], one_by_one: bool) -> Result<()> {
         // Strictly after every earlier sight, even within one second: what
         // one call inserts is seen together, and after all held before.
-        let now = now_utc_secs().max(self.local_state.redeem_sight.values().max().map_or(0, |t| t + 1));
+        let mut now = now_utc_secs().max(self.local_state.redeem_sight.values().max().map_or(0, |t| t + 1));
         let keys: Vec<String> = hashes
             .iter()
             .filter_map(|h| match self.store.get(h).map(|s| &s.object) {
@@ -2966,6 +2988,9 @@ impl PersistentAccessStore {
             if !self.local_state.redeem_sight.contains_key(&k) {
                 self.local_state.redeem_sight.insert(k, now);
                 dirty = true;
+                if one_by_one {
+                    now += 1;
+                }
             }
         }
         if dirty {
@@ -2994,11 +3019,15 @@ impl PersistentAccessStore {
     /// `seen` holds raw-clock stamps taken at most moments before `raw_now`;
     /// they are kept on this device's effective clock (`effective_now`), the
     /// one clock departures are judged on.
-    pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>, raw_now: u64) -> Result<()> {
+    pub fn record_seen(
+        &mut self,
+        self_key: Option<&DeviceKey>,
+        seen: &BTreeMap<[u8; 32], u64>,
+        raw_now: u64,
+    ) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
-        let shift = effective_now(raw_now, &self.store, None, &self.local_state).saturating_sub(raw_now);
-        let mut dirty = false;
+        let (shift, mut dirty) = self.restamp_seen_for_floor(self_key, raw_now);
         for (dk, at) in seen {
             let at = &at.saturating_add(shift);
             let id = device_id(dk);
@@ -3012,6 +3041,27 @@ impl PersistentAccessStore {
         }
         self.revision = self.revision.saturating_add(1);
         write_local_state(&self.local_path, &self.local_state)
+    }
+
+    /// The effective clock's lead over the raw clock now, and whether kept
+    /// `seen` stamps moved. When the trusted floor jumps (a device without a
+    /// working clock learns a later credential-signed time), the effective
+    /// clock leaps ahead and every stamp kept before would look that much
+    /// older: each is moved forward by the jump, so the devices it heard do
+    /// not look silent. Only a rise moves them; the lead falling as the raw
+    /// clock advances is no jump.
+    fn restamp_seen_for_floor(&mut self, self_key: Option<&DeviceKey>, raw_now: u64) -> (u64, bool) {
+        let shift = effective_now(raw_now, &self.store, self_key, &self.local_state).saturating_sub(raw_now);
+        let jump = shift.saturating_sub(self.local_state.seen_shift);
+        let mut dirty = shift != self.local_state.seen_shift;
+        self.local_state.seen_shift = shift;
+        if jump > 0 {
+            for t in self.local_state.seen.values_mut() {
+                *t = t.saturating_add(jump);
+            }
+            dirty = dirty || !self.local_state.seen.is_empty();
+        }
+        (shift, dirty)
     }
 
     pub fn update_local_settings(&mut self, f: impl FnOnce(&mut LocalState)) -> Result<()> {
@@ -3304,6 +3354,8 @@ impl PersistentAccessStore {
             if let Some(pk) = peer_key {
                 let id = device_id(pk);
                 // On the effective clock, as every departure is judged.
+                let (_, restamped) = self.restamp_seen_for_floor(self_key, now);
+                local_dirty |= restamped;
                 let heard = effective_now(now, &self.store, self_key, &self.local_state);
                 if self.local_state.seen.get(&id).is_none_or(|t| heard > *t) {
                     self.local_state.seen.insert(id, heard);
@@ -3351,7 +3403,7 @@ impl PersistentAccessStore {
         now: u64,
     ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
         if msg.carries_left() && msg.root() == *self.store().root() {
-            self.record_seen(live, now)?;
+            self.record_seen(self_key, live, now)?;
         }
         self.apply_gossip_verified(self_key, peer_key, msg, now)
     }

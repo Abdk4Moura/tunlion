@@ -1471,7 +1471,11 @@ device's local settings or switches.
   claim is never contact; a member signs only after a whole window awake
   and online (SLEEP-SAFE); a `Left` dated ahead of the receiver's clock is
   refused, and no device's signed time moves the trusted floor
-  (NO-TIME-WARP). Use counts are settled in the order each device first held
+  (NO-TIME-WARP). A departure record ends only the membership of the device
+  it names: another device's departure changes nothing about this one
+  (NO-COLLATERAL). A device without a working clock that is held at its floor
+  does not age a stamp kept at that floor, so its departures wait until the
+  floor moves (liveness only). Use counts are settled in the order each device first held
   the redemptions, so a redemption held later never displaces a device already
   admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
   carries owner powers.
