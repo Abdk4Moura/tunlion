@@ -149,7 +149,8 @@ data class CoreOwnerAsks(
     val generation: Long,
 )
 
-enum class CoreOwnerAskResult { ACCEPTED, DECLINED, WRONG_NUMBER, CANCELLED, GONE, KEY_NOT_COUNTING, KEY_UNUSABLE, ACCEPTED_UNDELIVERED }
+/** CHIP_FAILED: the chip didn't sign this time; the card stays open with the core's line. */
+enum class CoreOwnerAskResult { ACCEPTED, DECLINED, WRONG_NUMBER, CANCELLED, GONE, KEY_NOT_COUNTING, KEY_UNUSABLE, ACCEPTED_UNDELIVERED, CHIP_FAILED }
 
 /** The core's outcome for one answer, with its line (spec section 4). */
 data class CoreOwnerAskAnswer(val result: CoreOwnerAskResult, val line: String)

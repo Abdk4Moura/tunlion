@@ -149,7 +149,8 @@ class ChipSigner : OwnerSigner {
         try {
             signature.initSign(key)
         } catch (_: KeyPermanentlyInvalidatedException) {
-            throw OwnerSignException.Failed("the chip key stopped working because the fingerprints on this phone changed")
+            // The only failure that ends an ask as key_unusable (spec 12.1); every other one may pass.
+            throw OwnerSignException.KeyInvalidated()
         }
         val answer = CompletableFuture<Result<ByteArray>>()
         val cancel = CancellationSignal()
@@ -168,7 +169,10 @@ class ChipSigner : OwnerSigner {
                             val s = result.cryptoObject?.signature ?: error("no signature object")
                             s.update(message)
                             s.sign()
-                        }.recoverCatching { throw OwnerSignException.Failed("the chip did not sign (${it.javaClass.simpleName})") })
+                        }.recoverCatching {
+                            if (invalidated(it)) throw OwnerSignException.KeyInvalidated()
+                            throw OwnerSignException.Failed("the chip did not sign (${it.javaClass.simpleName})")
+                        })
                     }
                     override fun onAuthenticationError(code: Int, text: CharSequence) {
                         val cancelled = code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
@@ -182,6 +186,12 @@ class ChipSigner : OwnerSigner {
             cancel.cancel()
             throw OwnerSignException.Cancelled()
         }
-        return result.getOrElse { throw (it as? OwnerSignException ?: OwnerSignException.Failed(it.toString())) }
+        return result.getOrElse {
+            throw (it as? OwnerSignException ?: if (invalidated(it)) OwnerSignException.KeyInvalidated() else OwnerSignException.Failed(it.toString()))
+        }
     }
+
+    /** Whether the platform invalidated the key for good, anywhere in the cause chain. */
+    private fun invalidated(t: Throwable): Boolean =
+        generateSequence(t) { it.cause }.take(8).any { it is KeyPermanentlyInvalidatedException }
 }
