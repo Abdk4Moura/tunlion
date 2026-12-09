@@ -51,6 +51,7 @@ left-ends-key|    require honest(v) & holds_left(v,s,d,t) & owner_enr(v,s) & s ~
 evicted-alone|    evicted_at(v,d,t) := true;||no_collateral_membership
 sign-unshown|    require accepted(c,a,d);||ask_signs_only_accepted
 show-unasked|    require held_on(c,p) & ask_obj(a,d) & owner_enr(p,a);|    require held_on(c,p) & owner_enr(p,a);|ask_signs_only_accepted
+cut-by-held-key|    require held(c) -> compromised(c);||held_signs_only_shown
 accept-unnumbered|    require shown(c,a,d) & displayed(s,a,d);|    require shown(c,a,d);|honest_screen_own_ask
 settle-by-recorder-at|# A9-FIRST-SIGHT: no action re-settles an admission after first sight.|action resettle(v:device, d:device, rd:device, td:time, e:device, re:device, te:time) = { require honest(v) & admitted(v,d) & e ~= d & holds_redeem(v,d,rd,td) & holds_redeem(v,e,re,te) & owner_enr(v,re) & le(te,td) & te ~= td; surplus(v,d) := true; } export resettle|no_displacement'
 while IFS='|' read -r name line repl prop; do

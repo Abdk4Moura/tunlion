@@ -87,7 +87,9 @@ relation shown(C:cred, A:device, D:device)     # ghost: C's phone showed the car
 relation accepted(C:cred, A:device, D:device)  # ghost: the person matched the number and accepted
 relation accepted_at(C:cred, S:device, A:device, D:device) # ghost: ... reading the number on S's screen
 relation signed_via(C:cred, A:device, D:device) # ghost: C signed the cut of D for A's ask
-relation ask_signed(C:cred, D:device)          # ghost: C signed the cut of D through some ask
+relation asked_cut(D:device)                   # ghost: some device asked for the cut of D
+relation shown_cut(C:cred, D:device)           # ghost: C's phone showed some ask's card for the cut of D
+relation accepted_cut(C:cred, D:device)        # ghost: the person accepted some ask's card for the cut of D
 relation signed_cut(C:cred)                   # ghost: C signed some destructive object
 relation time_obj(C:cred, T:time)             # a credential-signed object carrying time T (floor source)
 
@@ -128,7 +130,9 @@ after init {
     displayed(S,A,D) := false;
     accepted_at(C,S,A,D) := false;
     signed_via(C,A,D) := false;
-    ask_signed(C,D) := false;
+    asked_cut(D) := false;
+    shown_cut(C,D) := false;
+    accepted_cut(C,D) := false;
     shown(C,A,D) := false;
     accepted(C,A,D) := false;
     time_obj(C,T) := false;
@@ -232,7 +236,7 @@ action adv_left(a:device, d:device, t:time) = {
 # covering D's key, CredRm of a credential D depends on, Mesh until). The
 # owner may do this at will; so may the adversary with a compromised one.
 action cred_cut(c:cred, d:device) = {
-    require ~held(c) | compromised(c);
+    require held(c) -> compromised(c);
     cut_obj(c,d) := true;
     signed_cut(c) := true;
 }
@@ -244,6 +248,7 @@ action cred_cut(c:cred, d:device) = {
 # this proves is that an honest chip key signs nothing it did not show.
 action ask(a:device, d:device) = {
     ask_obj(a,d) := true;
+    asked_cut(d) := true;
     if honest(a) { displayed(a,a,d) := true; }
 }
 
@@ -259,6 +264,7 @@ action adv_display(s:device, a:device, d:device) = {
 action ask_show(c:cred, p:device, a:device, d:device) = {
     require held_on(c,p) & ask_obj(a,d) & owner_enr(p,a);
     shown(c,a,d) := true;
+    shown_cut(c,d) := true;
 }
 
 # Number matching: the person, looking at the device S they started on,
@@ -267,6 +273,7 @@ action ask_accept(c:cred, s:device, a:device, d:device) = {
     require shown(c,a,d) & displayed(s,a,d);
     accepted(c,a,d) := true;
     accepted_at(c,s,a,d) := true;
+    accepted_cut(c,d) := true;
 }
 
 # The chip key signs exactly the accepted ask's object.
@@ -276,7 +283,6 @@ action ask_sign(c:cred, a:device, d:device) = {
     cut_obj(c,d) := true;
     signed_cut(c) := true;
     signed_via(c,a,d) := true;
-    ask_signed(c,d) := true;
 }
 
 # A credential signs an object carrying a time. The owner's clock obeys A2;
@@ -506,7 +512,7 @@ invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
 
 # ONLY-SIGNS-WHAT-IT-SHOWED ("Ask my phone", ASK-SHOWN): an honest chip key
 # signs a cut only after its phone showed that cut and the person accepted it.
-invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> ask_signed(C,D)
+invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> accepted_cut(C,D) & shown_cut(C,D) & asked_cut(D)
 invariant [ask_signs_only_accepted] signed_via(C,A,D) -> accepted(C,A,D) & shown(C,A,D) & ask_obj(A,D)
 
 # NUMBER-MATCH: a person who accepts while reading an honest device's screen
@@ -518,6 +524,8 @@ invariant [honest_screen_own_ask] honest(S) & accepted_at(C,S,A,D) -> A = S & as
 invariant [accepted_was_shown] accepted(C,A,D) -> shown(C,A,D)
 invariant [accepted_at_read] accepted_at(C,S,A,D) -> displayed(S,A,D) & accepted(C,A,D)
 invariant [shown_was_asked] shown(C,A,D) -> ask_obj(A,D)
+invariant [accepted_cut_shown] accepted_cut(C,D) -> shown_cut(C,D)
+invariant [shown_cut_asked] shown_cut(C,D) -> asked_cut(D)
 invariant [honest_displays_own] honest(S) & displayed(S,A,D) -> A = S & ask_obj(A,D)
 
 invariant [heard_le_clk] le(heard(V,D), clk(V))

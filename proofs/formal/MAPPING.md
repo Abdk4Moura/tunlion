@@ -48,10 +48,10 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   and the model catches the real incident. (b) Each mutant's trace. (c) The
   control: the fixed design shows no trace for any property at depth 10
   (implied by the proof; it checks that BMC is not trivially failing).
-- **Mutants:** thirteen single-rule reversions of the fixed design
+- **Mutants:** fourteen single-rule reversions of the fixed design
   (`self-left-counts`, `no-own-evidence`, `future-left`, `backdated-left`,
   `watch-start-once`, `refusal-is-silence`, `floor-from-any-signer`,
-  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`, `sign-unshown`, `show-unasked`, `accept-unnumbered`); each must break
+  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`, `sign-unshown`, `show-unasked`, `cut-by-held-key`, `accept-unnumbered`); each must break
   the unbounded proof AND give a reachable trace violating its headline
   property. `no_collateral` and `no_collateral_membership` hold on the current
   design too (the incident was not collateral), so their traces are checked
@@ -75,7 +75,7 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
 | `live_link_not_lapsed` | A device V heard at V's current clock is not evicted in V's view. |
 | `refusal_not_silence_sign` / `_count` | A refused attempt is contact: an honest member never signs, and a view never counts, a departure within the window after observing the device, live or refused. |
 | `sleep_safe` | An honest member signs no departure until a whole window after it woke. |
-| `held_signs_only_shown`, `ask_signs_only_accepted` | An honest chip key held in a phone signs a destructive object only through an ask (`ask_sign`), and each such signature is on exactly the object of an existing ask, from a device the phone's own view holds as the owner's, whose card its phone showed and the person accepted (mutants `sign-unshown`, `show-unasked`). Stated as two implications through the ghosts `ask_signed` and `signed_via`, so the proof stays in the decidable fragment. |
+| `held_signs_only_shown`, `ask_signs_only_accepted` | An honest chip key held in a phone signs a destructive object only for a cut that some device asked for and whose card its phone showed and the person accepted (`held_signs_only_shown`, through the per-object ghosts `asked_cut`, `shown_cut`, `accepted_cut`); and each ask signature is on exactly the object of an existing ask, from a device the phone's own view holds as the owner's, shown and accepted (`ask_signs_only_accepted`). No existential, so the proof stays in the decidable fragment. Mutants `sign-unshown`, `show-unasked`, `cut-by-held-key` (an honest chip key signs a cut directly). |
 | `honest_screen_own_ask` | A person who accepts while reading an honest device's screen accepts that device's own ask: another device's ask cannot pass for it (number matching; mutant `accept-unnumbered`). A phished approval therefore needs the person to be reading a device the adversary holds. |
 | `owner_only_destruction` | An honest device's membership ends in an honest view only by a credential-signed object (counted under a credential that view holds live), its own expiry, its own `tunlion down`, or (third-party views only) that view's own liveness evidence. |
 | `identity_owner_only` | In its own view (where KEY-tier identity is derived from membership): only a credential, its own expiry, or its own `down`. |
