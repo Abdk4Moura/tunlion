@@ -147,8 +147,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         val next = core.ownerAsks(utcOffsetMinutes()) ?: return
         askGeneration = next.generation
         if (next != asks) asks = next
-        AskNotifier.sync(context, next.notices)
-        AskNotifier.markShown(core, next)
+        AskNotifier.markShown(core, next, AskNotifier.sync(context, next.notices))
     }
     LaunchedEffect(askRefetch) { if (askRefetch > 0) try { pollAsks(force = true) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { } }
     LaunchedEffect(core, lifecycle) {

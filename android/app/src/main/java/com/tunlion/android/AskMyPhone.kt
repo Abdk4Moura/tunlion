@@ -13,6 +13,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -81,14 +84,20 @@ internal object AskNotifier {
             })
     }
 
-    /** Post or replace one notification per notice; cancel ours that are gone. */
-    fun sync(context: Context, notices: List<CoreOwnerAskNotice>) {
+    /**
+     * Post or replace one notification per notice; cancel ours that are gone. Returns the
+     * tags actually posted (none when notifications are off), so only those count as shown.
+     */
+    fun sync(context: Context, notices: List<CoreOwnerAskNotice>): Set<String> {
         val manager = context.getSystemService(NotificationManager::class.java)
         channel(context)
         val ours = try { manager.activeNotifications.filter { it.notification.channelId == CHANNEL && it.tag != null }.map { it.tag } }
             catch (_: Exception) { emptyList() }
         staleTags(ours, notices.map { it.tag }).forEach { manager.cancel(it, ID) }
-        if (!androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+        if (!androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()) return emptySet()
+        val channelOff = manager.getNotificationChannel(CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        if (channelOff) return emptySet()
+        val posted = mutableSetOf<String>()
         val open = PendingIntent.getActivity(context, 7, Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
@@ -101,8 +110,9 @@ internal object AskNotifier {
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
                 .setOnlyAlertOnce(true).setAutoCancel(true).setContentIntent(open).build()
-            manager.notify(notice.tag, ID, n)
+            try { manager.notify(notice.tag, ID, n); posted += notice.tag } catch (_: SecurityException) { }
         }
+        return posted
     }
 
     /** The service's own poll while the app may be closed: fetch only when the generation moved. */
@@ -111,16 +121,50 @@ internal object AskNotifier {
         if (generation == serviceGeneration) return
         val asks = core.ownerAsks(utcOffsetMinutes()) ?: return
         serviceGeneration = asks.generation
-        sync(context, asks.notices)
-        markShown(core, asks)
+        markShown(core, asks, sync(context, asks.notices))
     }
 
-    /** A notification on screen counts as shown: one open ask per asker, one notice each. */
-    suspend fun markShown(core: TunlionCore, asks: CoreOwnerAsks) {
-        if (asks.notices.isEmpty()) return
-        asks.cards.filter { it.state == CoreOwnerAskState.OPEN }.forEach { core.markOwnerAskShown(it.askId) }
+    /** Only a notification really posted counts as shown (its tag is the asker's key). */
+    suspend fun markShown(core: TunlionCore, asks: CoreOwnerAsks, postedTags: Set<String>) {
+        shownByNotice(asks.cards, postedTags).forEach { core.markOwnerAskShown(it) }
     }
 }
+
+/** The open asks whose notification was posted: the core's notice tag is the asker's key. */
+internal fun shownByNotice(cards: List<CoreOwnerAskCard>, postedTags: Set<String>): List<String> =
+    cards.filter { it.state == CoreOwnerAskState.OPEN && it.askerKey in postedTags }.map { it.askId }
+
+/**
+ * Tapjacking guard (D1) while an open ask is on screen: overlay windows from other apps
+ * are hidden (API 31+) and touches that pass through or under another window are
+ * dropped. Counted, so two cards on screen keep it on until the last one leaves.
+ */
+internal class AskGuard(private val shield: Shield) {
+    interface Shield {
+        fun hideOverlays(on: Boolean)
+        fun filterObscured(on: Boolean)
+    }
+    private var holders = 0
+    val active: Boolean get() = holders > 0
+    @Synchronized fun acquire() { if (holders++ == 0) { shield.hideOverlays(true); shield.filterObscured(true) } }
+    @Synchronized fun release() { if (holders > 0 && --holders == 0) { shield.hideOverlays(false); shield.filterObscured(false) } }
+}
+
+/** The guard for one activity's window. */
+internal fun windowShield(activity: android.app.Activity) = object : AskGuard.Shield {
+    override fun hideOverlays(on: Boolean) {
+        if (android.os.Build.VERSION.SDK_INT >= 31) activity.window.setHideOverlayWindows(on)
+    }
+    override fun filterObscured(on: Boolean) { activity.window.decorView.filterTouchesWhenObscured = on }
+}
+
+private val guards = java.util.WeakHashMap<android.app.Activity, AskGuard>()
+private fun guardFor(activity: android.app.Activity) = synchronized(guards) { guards.getOrPut(activity) { AskGuard(windowShield(activity)) } }
+
+/** A touch that came through or under another app's window, which an ask must not take. */
+internal fun obscured(flags: Int): Boolean =
+    (flags and android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED) != 0 ||
+        (flags and android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0
 
 /**
  * Home's "Waiting on you" (android spec 3): the open asks as cards, then any
@@ -149,7 +193,18 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
     var busy by remember(card.askId) { mutableStateOf(false) }
     var line by remember(card.askId) { mutableStateOf<String?>(null) }
     val open = card.state == CoreOwnerAskState.OPEN
-    if (open) LaunchedEffect(card.askId) { core.markOwnerAskShown(card.askId) }
+    val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
+    if (open && activity != null) DisposableEffect(card.askId) {
+        val guard = guardFor(activity)
+        guard.acquire()
+        onDispose { guard.release() }
+    }
+    // Shown means on screen: laid out inside the window with the app resumed, not just composed.
+    var onScreen by remember(card.askId) { mutableStateOf(false) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val resumed by lifecycle.currentStateFlow.collectAsState()
+    val seen = open && onScreen && resumed.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+    LaunchedEffect(card.askId, seen) { if (seen) core.markOwnerAskShown(card.askId) }
     fun answer(number: Int, accept: Boolean) {
         if (busy) return
         busy = true
@@ -165,7 +220,8 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
             }
         }
     }
-    Column(Modifier.fillMaxWidth().soft(Radii.card).padding(horizontal = 18.dp, vertical = 16.dp).testTag("ask-${card.askId}"),
+    Column(Modifier.fillMaxWidth().onGloballyPositioned { onScreen = it.boundsInWindow().height > 0f }
+        .soft(Radii.card).padding(horizontal = 18.dp, vertical = 16.dp).testTag("ask-${card.askId}"),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(card.title, style = TlType.heading, color = if (open) tl.ink else tl.sub, modifier = Modifier.semantics { heading() })
         Text(card.sub, style = TlType.small, color = tl.sub)
@@ -185,13 +241,13 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
             card.choices.forEach { n ->
                 OutlinedButton(onClick = { answer(n, true) }, enabled = !busy, shape = Radii.control,
                     border = BorderStroke(1.dp, tl.rule),
-                    modifier = Modifier.weight(1f).heightIn(min = 56.dp).testTag("ask-number-$n")
+                    modifier = Modifier.weight(1f).heightIn(min = 56.dp).dropObscured().testTag("ask-number-$n")
                         .semantics { contentDescription = n.toString() }) {
                     Text(n.toString(), color = tl.ink, fontFamily = FontFamily.Monospace, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
-        TextButton(onClick = { answer(0, false) }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).testTag("ask-decline")) {
+        TextButton(onClick = { answer(0, false) }, enabled = !busy, modifier = Modifier.heightIn(min = 48.dp).dropObscured().testTag("ask-decline")) {
             Text(AskStrings.DECLINE, color = tl.ink, fontWeight = FontWeight.SemiBold)
         }
         line?.let {
@@ -199,6 +255,10 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
         }
     }
 }
+
+/** Swallows any touch that arrived obscured by another window, before the button sees it. */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+private fun Modifier.dropObscured(): Modifier = pointerInteropFilter { event -> obscured(event.flags) }
 
 /**
  * The flood row (spec section 5): the core's line, and the freeze it offers. The

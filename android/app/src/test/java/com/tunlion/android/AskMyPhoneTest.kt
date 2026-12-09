@@ -30,6 +30,49 @@ class AskMyPhoneTest {
         assertTrue(asksPending(CoreOwnerAsks(emptyList(), listOf(CoreOwnerAskFlood("k", "l", "f")), emptyList(), 1)))
     }
 
+    // D1: overlays hidden and obscured touches dropped while any open ask is on screen.
+    @Test fun guardHoldsUntilTheLastCardLeaves() {
+        val calls = mutableListOf<String>()
+        val guard = AskGuard(object : AskGuard.Shield {
+            override fun hideOverlays(on: Boolean) { calls += "hide=$on" }
+            override fun filterObscured(on: Boolean) { calls += "filter=$on" }
+        })
+        guard.acquire(); guard.acquire()
+        assertEquals(listOf("hide=true", "filter=true"), calls)
+        guard.release()
+        assertTrue(guard.active)
+        assertEquals(2, calls.size)
+        guard.release()
+        assertFalse(guard.active)
+        assertEquals(listOf("hide=true", "filter=true", "hide=false", "filter=false"), calls)
+        guard.release()
+        assertEquals(4, calls.size)
+    }
+
+    @Test fun obscuredTouchesAreRefused() {
+        assertTrue(obscured(android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED))
+        assertTrue(obscured(android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED))
+        assertFalse(obscured(0))
+    }
+
+    // "Seen" only for a notification really posted; none when notifications are off.
+    @Test fun shownOnlyForPostedNotices() {
+        val a = card("a", CoreOwnerAskState.OPEN).copy(askerKey = "laptop-key")
+        val b = card("b", CoreOwnerAskState.OPEN).copy(askerKey = "nas-key")
+        val c = card("c", CoreOwnerAskState.DECLINED).copy(askerKey = "nas-key")
+        assertEquals(listOf("a"), shownByNotice(listOf(a, b, c), setOf("laptop-key")))
+        assertEquals(emptyList<String>(), shownByNotice(listOf(a, b), emptySet()))
+    }
+
+    // An outside app can't open the demo: it needs a debuggable build, the extra, the adb-made file and Android 11+.
+    @Test fun demoNeedsEveryGate() {
+        assertTrue(demoAllowed(debuggable = true, asked = true, fileHere = true, sdk = 33))
+        assertFalse(demoAllowed(debuggable = false, asked = true, fileHere = true, sdk = 33))
+        assertFalse(demoAllowed(debuggable = true, asked = true, fileHere = false, sdk = 33))
+        assertFalse(demoAllowed(debuggable = true, asked = false, fileHere = true, sdk = 33))
+        assertFalse(demoAllowed(debuggable = true, asked = true, fileHere = true, sdk = 29))
+    }
+
     @Test fun countIsOpenAsksOnly() {
         assertNull(openCount(CoreOwnerAsks(listOf(card("a", CoreOwnerAskState.ACCEPTED)), emptyList(), emptyList(), 1)))
         assertEquals("2", openCount(CoreOwnerAsks(listOf(card("a", CoreOwnerAskState.OPEN), card("b", CoreOwnerAskState.OPEN),
