@@ -159,8 +159,11 @@ pub(super) struct StoreReads {
     pub(super) authkey_channels: std::collections::BTreeSet<String>,
     pub(super) mesh_root_channel: Option<String>,
     pub(super) ephemeral_last_seen: std::collections::BTreeMap<[u8; 32], u64>,
-    /// When this loop started watching for ephemeral key-joined devices.
+    /// When this loop started watching for ephemeral key-joined devices: at
+    /// start, and again on waking from sleep or while signaling is down.
     pub(super) ephemeral_watch_start: u64,
+    /// The wall time of the last watch tick, to tell a wake from sleep.
+    pub(super) ephemeral_watch_tick: Option<u64>,
     pub(super) authkey_rate: HashMap<String, (Instant, u32)>,
     /// Access-channel presences (by uid) whose link was ended for lost
     /// membership: not adopted again until the backoff passes.

@@ -134,8 +134,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
      an object or a gossip exchange from a current member that was **enrolled
      with owner proof**. Key-joined devices do not count.
    - Devices in no mesh and one-shot users are exempt.
-   - A device with no real-time clock uses a time floor: the latest signed time
-     it holds.
+   - A device with no real-time clock uses a time floor: the latest time
+     signed by a live credential or by the device itself. Another device's
+     signed time never moves it.
    - The device view shows "Outsiders paused since 14:02 (not heard from your
      devices)".
 
@@ -586,12 +587,19 @@ its use count and expiry. It is a first-class way to join, alongside the code.
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.
   - **Ephemeral** means the enrolment ends when the device leaves: on
-    `tunlion down`, or after 30 minutes unheard by any owner-enrolled member.
-    That member signs the departure, and the enrolment ends at its time. A
-    departure is honoured only by a device that has not heard the member after
-    the record's time, so a member that slept while others kept hearing the
-    lease cannot end it; cross-member liveness is not gossiped yet, and a
-    device that never heard the member honours the record locally.
+    `tunlion down`, or after 30 minutes unheard. An owner-enrolled member
+    that has watched for 30 minutes, awake and online, without hearing the
+    device signs a departure (`Left`). An attempt by the device, even one
+    this member refuses (a version or key exchange refusal, a failed proof, a
+    backoff), counts as hearing it. The record is advisory, a member's claim
+    about another device: it changes only how a device that holds it treats
+    the lease, and only when that device has not heard the lease since the
+    record's time and, if it heard it before, has itself gone 30 minutes
+    without hearing it. It never ends the lease in the lease's own view: there
+    the membership ends only by its own `tunlion down`, its key's expiry or
+    revocation, or an owner removal or freeze (of it or of its recorder). A
+    record dated ahead of the receiver's clock is refused. Cross-member
+    liveness (signed "heard" attestations) is not gossiped yet.
 - **Scope.** Key-joined devices belong only to the key's groups: not to
   Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
   never count as "heard from the mesh", and get no history gossip. A key never
@@ -880,6 +888,7 @@ verify path.
 | `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
+| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view) | departed device's key, time (refused when ahead of the receiver's clock) |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |

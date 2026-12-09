@@ -412,13 +412,18 @@ impl RecvLoop<'_> {
                 ref store_lane,
                 ref access_cache,
                 ref mut ephemeral_last_seen,
-                ephemeral_watch_start,
+                ref mut ephemeral_watch_start,
+                ref mut ephemeral_watch_tick,
                 ref mut mesh_backoff,
                 ..
             },
             ticks: Ticks {
                 ref mut last_gossip,
                 ref mut gossip_cursor,
+                ..
+            },
+            sig: SignalingHeal {
+                ref signaling_down_since,
                 ..
             },
             ..
@@ -435,6 +440,22 @@ impl RecvLoop<'_> {
             return;
         }
         let now_sec = crate::access_store::now_utc_secs();
+        // Claims made by another device about this one are refused by the
+        // runtime guard; say each refusal once, at info.
+        for line in crate::self_guard::drain_refusals() {
+            log.say(&line);
+        }
+        // A member that slept, or whose signaling is down, has heard nobody:
+        // it watches again from now, and signs nothing while it cannot hear.
+        let signaling_down = signaling_down_since.is_some();
+        *ephemeral_watch_start = crate::authkey_access::next_watch_start(
+            *ephemeral_watch_start,
+            *ephemeral_watch_tick,
+            now_sec,
+            signaling_down,
+        );
+        *ephemeral_watch_tick = Some(now_sec);
+        let ephemeral_watch_start = *ephemeral_watch_start;
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
@@ -453,6 +474,18 @@ impl RecvLoop<'_> {
                     }
                 }
             }
+        }
+        // Refusal is not silence: a device with a link entry here, live or
+        // not (an attempt in flight, a refused or failed handshake, a proof
+        // that did not complete), is trying to reach this member. Every key
+        // the entry names, and its presence name, counts as heard for
+        // departure. This only ever delays a departure record.
+        let mut attempted_names: Vec<String> = Vec::new();
+        for l in conn.links.values() {
+            for dk in crate::access_gate::link_named_keys(l) {
+                ephemeral_last_seen.insert(dk, now_sec);
+            }
+            attempted_names.push(l.name.clone());
         }
         let mut selected = Vec::new();
         if !peers.is_empty() {
@@ -482,16 +515,20 @@ impl RecvLoop<'_> {
                 // departure; the two views can differ on an L3-only link. It
                 // covers key-joined members, which never gossip with us.
                 let _ = ps.record_seen(&last_seen_snap);
-                if let Some(sk) = self_key {
+                if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),
                         &sk,
                         ps.local_state(),
                         &last_seen_snap,
+                        &attempted_names,
                         ephemeral_watch_start,
                         now,
                     );
                     for dk in due {
+                        if crate::self_guard::refuse_claim_about(Some(&sk), &dk, "departure record", "this device") {
+                            continue;
+                        }
                         let signed = tunlion_objects::Signed::sign(
                             tunlion_objects::Object::Left { device: dk, at: now },
                             tunlion_objects::PublicKey::ed25519(sk),

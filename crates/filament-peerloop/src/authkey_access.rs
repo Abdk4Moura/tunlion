@@ -1032,15 +1032,36 @@ pub fn should_record_departure(
     })
 }
 
+/// A gap between watch ticks longer than this means the member was not
+/// running (asleep or suspended): its watch starts again.
+pub const WATCH_GAP_SECS: u64 = 60;
+
+/// When this member's watch for unheard ephemeral devices starts, after a tick
+/// at `now`: again from now when it was not running since `last_tick` (a gap
+/// longer than [`WATCH_GAP_SECS`], or a clock that went back) or when its
+/// signaling is down (it can hear nobody). SLEEP-SAFE: a member signs a
+/// departure only after a whole window awake and online. Pure.
+pub fn next_watch_start(watch_start: u64, last_tick: Option<u64>, now: u64, signaling_down: bool) -> u64 {
+    let woke = last_tick.is_some_and(|t| now < t || now - t > WATCH_GAP_SECS);
+    if signaling_down || woke {
+        now
+    } else {
+        watch_start
+    }
+}
+
 /// Ephemeral key-joined devices this member has not heard from for
 /// `EPHEMERAL_UNHEARD_SECS`. "Heard" counts from when this member started
 /// watching (`watch_start`), so a member that just came up never declares a
-/// device gone that it has had no chance to hear.
+/// device gone that it has had no chance to hear. A device whose key name is
+/// among `attempted` (the presence names of link entries here, live or not:
+/// a refused or unfinished attempt is not silence) is heard now.
 pub fn due_ephemeral_departures(
     store: &Store,
     self_key: &DeviceKey,
     local_state: &LocalState,
     last_seen: &BTreeMap<DeviceKey, u64>,
+    attempted: &[String],
     watch_start: u64,
     clock_now: u64,
 ) -> Vec<DeviceKey> {
@@ -1053,7 +1074,11 @@ pub fn due_ephemeral_departures(
             let Object::AuthKey { key_id, ephemeral: true, .. } = &s.object else { continue };
             for (did, first) in e.key_admitted(&key_id_str(key_id)).unwrap_or_default() {
                 let Some(dk) = parse_device_id(&did) else { continue };
-                if due.contains(&dk) || !ephemeral_member(e, store, &dk, now) {
+                if dk == *self_key
+                    || due.contains(&dk)
+                    || !ephemeral_member(e, store, &dk, now)
+                    || attempted.iter().any(|n| crate::petname::key_name_matches(n, &dk))
+                {
                     continue;
                 }
                 let heard = last_seen
@@ -1821,13 +1846,139 @@ mod tests {
         let none = BTreeMap::new();
         let later = 1000 + 10 * EPHEMERAL_UNHEARD_SECS;
         // A member that started watching just now declares nobody gone.
-        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, later - 5, later).is_empty());
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], later - 5, later).is_empty());
         // Watching for the whole window without hearing it: due.
         let start = later - EPHEMERAL_UNHEARD_SECS;
-        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, start, later), vec![j]);
+        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], start, later), vec![j]);
         // Heard recently: not due.
         let seen = BTreeMap::from([(j, later - 60)]);
-        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, start, later).is_empty());
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, &[], start, later).is_empty());
+    }
+
+    /// The 2026-12-09 incident: one member that did not hear a lease (asleep,
+    /// refused by version, or hostile) signs departure records about it, and
+    /// gossip carries them to the lease. The lease keeps its membership in its
+    /// own view (NO-SELF-EVICT), the runtime guard refuses the records, and the
+    /// lease's clock floor does not move to a member's far-future date
+    /// (NO-TIME-WARP). Its own departure and an owner freeze still end it.
+    #[test]
+    fn a_member_s_departure_records_never_end_this_device_in_its_own_view() {
+        let (m_kp, m) = gen_ed25519();
+        let (rec_kp, rec) = gen_ed25519();
+        let (_, j) = gen_ed25519();
+        let mesh = Mesh::new(&[m, rec]);
+        let (tok, key_rec) = mesh.key(None, 1_000_000, true);
+        let d = TempDir::new("self-left");
+        let mut ps = mesh.store(&d.0);
+        ps.insert_signed(&key_rec).unwrap();
+        ps.insert_signed(&sign_ed(
+            &rec_kp,
+            Object::Redeem { key_id: tok.key_id, device: j, nonce: 1, at: 1000, proof: tok.sign_redemption(&j, 1, 1000).unwrap() },
+        ))
+        .unwrap();
+        let is_key_member = |ps: &PersistentAccessStore, now: u64| {
+            matches!(self_membership(ps.store(), &j, ps.local_state(), now), Some(SelfMembership::Key(_)))
+        };
+        assert!(is_key_member(&ps, 1200));
+        // Past, a run of seconds, and far-future records, gossiped by the member.
+        let lefts = [1000u64, 1199, 1200, 1201, 1202, 5_000_000]
+            .iter()
+            .map(|at| sign_ed(&m_kp, Object::Left { device: j, at: *at }).encode())
+            .collect();
+        let msg = crate::access_store::GossipMsg::Objects { root: mesh.root, objects: lefts };
+        let (_, refused_before) = crate::self_guard::counts();
+        ps.apply_gossip_with_live_seen(Some(&j), &m, msg, &BTreeMap::new(), 1200).unwrap();
+        assert_eq!(ps.store().of_kind(Kind::Left).count(), 5, "held (and gossiped on), the far-future one refused");
+        // Held some other way, the far-future one moves nothing here either.
+        ps.insert_signed(&sign_ed(&m_kp, Object::Left { device: j, at: 5_000_000 })).unwrap();
+        for now in [1200, 1300, 10_000, 100_000] {
+            assert!(is_key_member(&ps, now), "self-evicted at {now}");
+        }
+        assert!(crate::self_guard::counts().1 > refused_before, "the runtime guard refused them");
+        assert!(
+            crate::access_store::trusted_time_floor(ps.store(), Some(&j), ps.local_state()) < 5_000_000,
+            "a member's date moved this device's clock floor"
+        );
+        // Another device's view (a judge that never heard j) honours them.
+        assert!(!lapsed_key_joined_devices(ps.store(), Some(&m), ps.local_state(), &[j], 1300).is_empty());
+
+        // Its own departure ends it here.
+        let d2 = TempDir::new("self-left-own");
+        let mut own = mesh.store(&d2.0);
+        own.insert_signed(&key_rec).unwrap();
+        own.insert_signed(&ps.store().of_kind(Kind::Redeem).next().unwrap().1.clone()).unwrap();
+        own.update_local_settings(|l| l.departed_at = Some(1100)).unwrap();
+        assert!(!is_key_member(&own, 1200), "its own departure must end it");
+        // So does an owner freeze.
+        own.update_local_settings(|l| l.departed_at = None).unwrap();
+        assert!(is_key_member(&own, 1200));
+        own.insert_signed(&sign_phrase(&mesh.phrase, Object::Freeze { device: j })).unwrap();
+        assert!(!is_key_member(&own, 1200), "an owner freeze must end it");
+    }
+
+    /// A departure record dated ahead of this device's clock is refused at
+    /// ingest; one within the skew is held.
+    #[test]
+    fn a_future_dated_departure_is_refused_at_ingest() {
+        let (m_kp, m) = gen_ed25519();
+        let (_, adm) = gen_ed25519();
+        let (_, j) = gen_ed25519();
+        let mesh = Mesh::new(&[m, adm]);
+        let d = TempDir::new("future-left");
+        let mut ps = mesh.store(&d.0);
+        let now = 1_800_000_000u64;
+        let left = |at: u64| sign_ed(&m_kp, Object::Left { device: j, at }).encode();
+        let msg = crate::access_store::GossipMsg::Objects {
+            root: mesh.root,
+            objects: vec![left(now + crate::access_store::LEFT_FUTURE_SKEW_SECS + 1), left(now + 3600), left(now + 10)],
+        };
+        ps.apply_gossip_with_live_seen(Some(&adm), &m, msg, &BTreeMap::new(), now).unwrap();
+        let held: Vec<u64> = ps
+            .store()
+            .of_kind(Kind::Left)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Left { at, .. } => Some(*at),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held, vec![now + 10]);
+    }
+
+    /// SLEEP-SAFE: the watch starts again after a gap in the ticks (a wake
+    /// from sleep), when the clock goes back, and while signaling is down.
+    #[test]
+    fn the_watch_starts_again_on_waking_and_while_offline() {
+        assert_eq!(next_watch_start(100, None, 1000, false), 100, "first tick: the start stands");
+        assert_eq!(next_watch_start(100, Some(990), 1000, false), 100, "a normal tick");
+        assert_eq!(next_watch_start(100, Some(1000 - WATCH_GAP_SECS - 1), 1000, false), 1000, "woke from sleep");
+        assert_eq!(next_watch_start(100, Some(2000), 1000, false), 1000, "the clock went back");
+        assert_eq!(next_watch_start(100, Some(990), 1000, true), 1000, "signaling is down");
+    }
+
+    /// REFUSAL is not silence: a device whose presence names its key, with a
+    /// link entry here that never completed, is not due.
+    #[test]
+    fn an_attempting_device_is_not_due_for_departure() {
+        let (a_kp, a) = gen_ed25519();
+        let (_, j) = gen_ed25519();
+        let mesh = Mesh::new(&[a]);
+        let (tok, rec) = mesh.key(None, 1_000_000, true);
+        let d = TempDir::new("attempt");
+        let mut ps = mesh.store(&d.0);
+        ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&sign_ed(
+            &a_kp,
+            Object::Redeem { key_id: tok.key_id, device: j, nonce: 1, at: 1000, proof: tok.sign_redemption(&j, 1, 1000).unwrap() },
+        ))
+        .unwrap();
+        let later = 1000 + 10 * EPHEMERAL_UNHEARD_SECS;
+        let start = later - EPHEMERAL_UNHEARD_SECS;
+        let none = BTreeMap::new();
+        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], start, later), vec![j]);
+        let named = [crate::petname::key_name(&j)];
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &named, start, later).is_empty());
+        // A member never records its own departure.
+        assert!(due_ephemeral_departures(ps.store(), &j, ps.local_state(), &none, &[], start, later).is_empty());
     }
 
     #[test]

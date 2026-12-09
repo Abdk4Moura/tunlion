@@ -24,6 +24,8 @@ fn world() -> World {
         interfaces: Default::default(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],
         seen: Default::default(),
+        me: None,
+        departure_window: 3,
         window: 24,
     }
 }

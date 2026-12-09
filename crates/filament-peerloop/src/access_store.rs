@@ -212,9 +212,14 @@ fn parse_access_verb(s: &str) -> Option<AccessVerb> {
 /// use the trusted time floor from signed store objects (A9).
 pub const MIN_TRUSTED_RTC_EPOCH: u64 = 1_700_000_000;
 
+/// How far ahead of this device's clock a gossiped departure record may be
+/// dated (clock skew between members); a later one is refused at ingest.
+pub const LEFT_FUTURE_SKEW_SECS: u64 = 300;
+
 fn collect_trusted_floor_time(
     obj: &Object,
     signer_pk: &PublicKey,
+    local_device: Option<&DeviceKey>,
     engine: &Engine,
     best: &mut u64,
 ) {
@@ -222,7 +227,7 @@ fn collect_trusted_floor_time(
         Object::Batch { items } => {
             if engine.cred_ok(&AccessSigner::Credential(cred_id(signer_pk))) {
                 for item in items {
-                    collect_trusted_floor_time(&item.object, signer_pk, engine, best);
+                    collect_trusted_floor_time(&item.object, signer_pk, local_device, engine, best);
                 }
             }
         }
@@ -233,8 +238,11 @@ fn collect_trusted_floor_time(
                 *best = (*best).max(*at);
             }
         }
+        // Only this device's own records: another device's time is a claim
+        // about the world, and an enrolled member must not move this device's
+        // clock (NO-TIME-WARP).
         Object::Redeem { at, .. } | Object::Left { at, .. } | Object::History { at, .. } => {
-            if let Some(dk) = signer_pk.device_key() {
+            if let Some(dk) = signer_pk.device_key().filter(|dk| Some(dk) == local_device) {
                 let did = device_id(&dk);
                 if engine.device_ok(&did) && engine.owner_enrolled(&did) {
                     let until = engine.member_until(&did).max(0) as u64;
@@ -248,8 +256,9 @@ fn collect_trusted_floor_time(
     }
 }
 
-/// Latest signed timestamp held in `store` from a live credential or a current
-/// owner-enrolled, non-cut device, bounded below its enrolment lifetime (A9).
+/// Latest signed timestamp held in `store` from a live credential, or from
+/// this device itself while it is owner-enrolled and not cut, bounded below
+/// its enrolment lifetime (A9). Never another device's (NO-TIME-WARP).
 pub fn trusted_time_floor(
     store: &Store,
     local_device: Option<&DeviceKey>,
@@ -267,7 +276,7 @@ pub fn trusted_time_floor(
     let engine = Engine::new(&b.objects, &b.local, &b.world, 0);
     let mut best = 0u64;
     for (_, s) in store.iter() {
-        collect_trusted_floor_time(&s.object, &s.signer, &engine, &mut best);
+        collect_trusted_floor_time(&s.object, &s.signer, local_device, &engine, &mut best);
     }
     best
 }
@@ -282,6 +291,22 @@ pub fn effective_now(
         clock_now
     } else {
         clock_now.max(trusted_time_floor(store, local_device, local_state))
+    }
+}
+
+/// The runtime guard ([`crate::self_guard`]) on the stored objects that would
+/// end this device's own membership: another device's departure record about
+/// it is refused (left out of every engine built here), an owner's removal or
+/// freeze of it passes.
+fn self_end_passes(obj: &Object, signer: &PublicKey, me: &DeviceKey) -> bool {
+    use crate::self_guard::{allow, SelfEnd};
+    match obj {
+        Object::Left { device, .. } if device == me => allow(&SelfEnd::Claim {
+            what: "departure record",
+            by: signer.device_key().map(|k| device_id(&k)).unwrap_or_else(|| hex::encode(&signer.key)),
+        }),
+        Object::Remove { device } | Object::Freeze { device } if device == me => allow(&SelfEnd::OwnerCut),
+        _ => true,
     }
 }
 
@@ -318,6 +343,9 @@ pub fn bridge_store(
     let mut objects = Vec::new();
 
     for (_, s) in store.iter() {
+        if local_device.is_some_and(|me| !self_end_passes(&s.object, &s.signer, me)) {
+            continue;
+        }
         if let Some(converted) = convert_object(
             store,
             &s.object,
@@ -351,6 +379,8 @@ pub fn bridge_store(
             .iter()
             .map(|(id, at)| (id.clone(), (*at).min(i64::MAX as u64) as i64))
             .collect(),
+        me: local_device.map(device_id),
+        departure_window: crate::test_hooks::ephemeral_unheard_secs().min(i64::MAX as u64) as i64,
         device_groups,
         listening,
         interfaces,
@@ -2127,6 +2157,11 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
             continue;
         }
         if matches!(&decoded.object, Object::History { at, .. } if now > 0 && now.saturating_sub(*at) > HISTORY_RETENTION_SECS) {
+            continue;
+        }
+        // A departure dated ahead of this device's clock is refused: a member
+        // states what it has not heard, never what it will not hear.
+        if matches!(&decoded.object, Object::Left { at, .. } if eval_now > 0 && *at > eval_now.saturating_add(LEFT_FUTURE_SKEW_SECS)) {
             continue;
         }
         let signer_is_cred = held_creds.contains(&decoded.signer);

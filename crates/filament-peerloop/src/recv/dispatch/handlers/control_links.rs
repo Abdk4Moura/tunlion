@@ -558,6 +558,9 @@ impl RecvLoop<'_> {
         let Some(self_key) = self.host.device_pubkey_bytes() else {
             return;
         };
+        if crate::self_guard::refuse_claim_about(Some(&self_key), &device, "depart request", &pid) {
+            return;
+        }
         let host = self.host.clone();
         let log = self.log.clone();
         let connected = self.connected_device_peers();

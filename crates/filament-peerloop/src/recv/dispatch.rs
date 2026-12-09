@@ -1670,6 +1670,7 @@ async fn recv_run(
             mesh_root_channel,
             ephemeral_last_seen,
             ephemeral_watch_start,
+            ephemeral_watch_tick: None,
             authkey_rate,
             mesh_backoff,
         },

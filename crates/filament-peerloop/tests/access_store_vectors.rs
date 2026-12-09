@@ -786,9 +786,13 @@ fn access_vectors_replay_through_bridge_store() {
             .map(|v| json_to_local_state(root, v))
             .unwrap_or_default();
 
+        // The rows are the model's fleet-wide view (no `me`): bridged as no
+        // device's own view, so a departure record about the target counts
+        // as the model counts it (a device's own view refuses it: tested in
+        // the crate). Every device's local map comes from the row.
         let mut bridged = bridge_store(
             &store,
-            Some(&target_key),
+            None,
             &target_local,
             listening.clone(),
             interfaces.clone(),
@@ -796,7 +800,6 @@ fn access_vectors_replay_through_bridge_store() {
             now,
         );
 
-        // Preserve bridge_store's own entry for target_key; supply other devices' local maps.
         for (dev_name, loc_val) in r["local"].as_object().unwrap() {
             let dk = device_id(&model_device_key(dev_name));
             bridged.local.entry(dk).or_insert_with(|| {

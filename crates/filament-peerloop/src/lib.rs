@@ -106,6 +106,7 @@ pub mod removal;
 pub mod resilience;
 mod retry;
 pub mod secret;
+pub mod self_guard;
 #[cfg(feature = "dispatch")]
 pub mod send;
 pub mod session;
