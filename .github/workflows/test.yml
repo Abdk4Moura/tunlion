@@ -785,7 +785,9 @@ jobs:
       # green on this commit in the window after it is marked ready and
       # before the full run reports. ready_for_review starts that run.
       - name: Draft, the full suite runs when the PR is marked ready
-        if: ${{ github.event.pull_request.draft }}
+        # The gate output keeps the per-step contract scripts/check_ci_paths.py
+        # checks; on a draft the changes job is skipped, so it reads '' here.
+        if: ${{ github.event.pull_request.draft && needs.changes.outputs.rust != 'false' }}
         shell: bash
         run: |
           echo "::error::draft: the full suite runs when the pull request is marked ready"
