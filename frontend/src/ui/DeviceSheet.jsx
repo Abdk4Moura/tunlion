@@ -33,7 +33,7 @@ function routeMeta(route, T) {
 const RELAY_EXPLAINER =
   'Routed through a TURN server, not a direct link. Still end-to-end encrypted; the relay forwards bytes it can’t read.'
 
-const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'unreachable', away: 'away, be right back' }
+const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'unreachable', away: 'away, be right back', refused: 'refused' }
 
 // A single tappable action row. ≥44px tall for touch; accent only when primary.
 function ActionRow({ glyph, label, hint, onClick, tone, accent, T, danger, autoFocus }) {

@@ -38,6 +38,9 @@ getrandom = "0.2"
 # instantiation only (src/lib.rs), the code its formal verification (hax, F*)
 # covers on every target. Pinned exactly, as spake2 is.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
+# Seals every DataChannel message after the link key exchange (src/channel.rs).
+# Pure Rust, so the CLI and the browser's wasm module run the same code.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 serde_json = "1"

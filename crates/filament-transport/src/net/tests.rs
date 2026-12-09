@@ -1,5 +1,18 @@
 use super::*;
 
+const FP_O: &str = "SHA-256 0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29";
+const FP_A: &str = "SHA-256 F1:F2:F3:F4:F5:F6:F7:F8:F9:FA:FB:FC:FD:FE:E0:E1:E2:E3:E4:E5:E6:E7:E8:E9:EA:EB:EC:ED:EE:EF:D0:D1";
+
+/// A sealing direction and the opening direction that matches it, from one
+/// in-process run of the link key exchange.
+fn sealed_pair() -> (Sealer, kex::Opener) {
+    let (o, offer) = kex::Offerer::start();
+    let (answer, a) = kex::answer(&offer, FP_O, FP_A).expect("an honest offer");
+    let (sealer, _) = o.finish(&answer, FP_O, FP_A).expect("an honest answer").split();
+    let (_, opener) = a.split();
+    (sealer, opener)
+}
+
 /// A waking sink puts the event straight on the channel (no task, so it
 /// is there when `send` returns), wakes once until the consumer clears
 /// `pending`, and on a closed channel neither queues nor wakes.
@@ -200,7 +213,12 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
     .expect("a real data channel");
     ticker.abort();
     let _ = ticker.await;
+    dc_transport(Arc::new(raw), sealed_pair().0)
+}
 
+/// The production `DataChannelTransport` around a raw channel that the link
+/// key exchange keyed with `sealer`.
+fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>, SourceId, DcLatches) {
     let source = SourceId::next();
     let latches = DcLatches {
         dead: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -210,7 +228,7 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
     let (l3_out_tx, _l3_out_rx) = mpsc::channel(1);
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
     let transport: Arc<dyn Transport> = Arc::new(DataChannelTransport {
-        raw: Arc::new(raw),
+        raw,
         source,
         drained: Arc::new(Notify::new()),
         dead: latches.dead.clone(),
@@ -219,7 +237,7 @@ async fn real_data_channel_transport() -> (Arc<dyn Transport>, SourceId, DcLatch
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         peer_keepalives: latches.peer_keepalives.clone(),
         answerer: false,
-        write_gate: Arc::new(WriteGate::new()),
+        write_gate: Arc::new(WriteGate::new(sealer)),
         l3_in: Mutex::new(l3_in_rx),
         l3_out: l3_out_tx,
     });
@@ -349,7 +367,8 @@ fn a_silent_keepalive_peer_is_half_open() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writes_keep_one_control_per_message() {
     for round in 0..100 {
-        let gate = Arc::new(WriteGate::new());
+        let (sealer, mut opener) = sealed_pair();
+        let gate = Arc::new(WriteGate::new(sealer));
         let channel = Arc::new(MergingChannel::default());
         let mut writers = Vec::new();
         for sid in 0..16u64 {
@@ -357,7 +376,12 @@ async fn concurrent_writes_keep_one_control_per_message() {
             let channel = channel.clone();
             writers.push(tokio::spawn(async move {
                 let frame = json!({"type":"l2-open-ack","sid":sid,"credit":0}).to_string();
-                gate.write(channel.write(frame.as_bytes())).await;
+                gate.send(Kind::Control, frame.as_bytes(), |m| async move {
+                    channel.write(&m).await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
             }));
         }
         for writer in writers {
@@ -368,10 +392,14 @@ async fn concurrent_writes_keep_one_control_per_message() {
         let mut sids: Vec<u64> = messages
             .iter()
             .map(|message| {
-                let frame = crate::control_limits::decode_control(message)
+                let (kind, message) = opener
+                    .open(message)
+                    .unwrap_or_else(|e| panic!("round {round}: a merged message does not open: {e}"));
+                assert_eq!(kind, Kind::Control);
+                let frame = crate::control_limits::decode_control(&message)
                     .unwrap_or_else(|| panic!(
                         "round {round}: merged frame is not one control: {}",
-                        String::from_utf8_lossy(message)
+                        String::from_utf8_lossy(&message)
                     ));
                 frame["sid"].as_u64().expect("ack sid")
             })
@@ -388,7 +416,7 @@ async fn concurrent_writes_keep_one_control_per_message() {
 /// the holder lets the next write proceed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stalled_writer_cannot_park_a_later_write_past_the_bound() {
-    let gate = Arc::new(WriteGate::new());
+    let gate = Arc::new(WriteGate::new(sealed_pair().0));
     let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
     let holder = {
@@ -405,7 +433,9 @@ async fn a_stalled_writer_cannot_park_a_later_write_past_the_bound() {
     let stalled = write_within(
         &gate,
         std::time::Duration::from_millis(100),
-        std::future::ready(Ok::<u8, std::io::Error>(1)),
+        Kind::Control,
+        b"{}",
+        |_| std::future::ready(Ok(())),
     )
     .await;
     assert!(stalled.is_none(), "a later write waited out a stalled holder instead of its bound");
@@ -415,8 +445,9 @@ async fn a_stalled_writer_cannot_park_a_later_write_past_the_bound() {
     holder.await.unwrap();
     assert!(
         matches!(
-            write_within(&gate, std::time::Duration::from_secs(1), std::future::ready(Ok::<u8, std::io::Error>(1))).await,
-            Some(Ok(1))
+            write_within(&gate, std::time::Duration::from_secs(1), Kind::Control, b"{}", |_| std::future::ready(Ok(())))
+                .await,
+            Some(Ok(()))
         ),
         "the gate stayed locked after its holder finished"
     );
@@ -693,4 +724,215 @@ fn polite_role_rejects_non_ascii_session_id() {
 fn polite_role_legacy_rejects_non_ascii_session_id() {
     assert!(polite_role_legacy("uid-a", None, "sid-😀", "sid-b", "test", false).is_err());
     assert!(polite_role_legacy("uid-a", None, "sid-a", "sid-😀", "test", false).is_err());
+}
+
+/// Two ends of a real `webrtc-data` channel over an in-memory SCTP pair, the
+/// bridge kept ticking so messages flow. Abort the handle when done.
+async fn raw_channel_pair() -> (Arc<RawDataChannel>, Arc<RawDataChannel>, tokio::task::JoinHandle<()>) {
+    use webrtc::data::data_channel::Config as DataChannelConfig;
+    use webrtc::sctp::association::{Association as SctpAssociation, Config as SctpConfig};
+    use webrtc::util::conn::conn_bridge::Bridge;
+
+    let (bridge, ca, cb) = Bridge::new(0, None, None);
+    let ticker = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move {
+            loop {
+                bridge.tick().await;
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let config = |name: &str, net_conn: Arc<dyn webrtc::util::Conn + Send + Sync>| SctpConfig {
+        net_conn,
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        name: name.into(),
+        remote_port: 5000,
+        local_port: 5000,
+    };
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            SctpAssociation::client(config("client", Arc::new(ca))),
+            SctpAssociation::server(config("server", Arc::new(cb))),
+        )
+    })
+    .await
+    .expect("in-memory SCTP handshake timed out");
+    let client = Arc::new(client.expect("sctp client handshake"));
+    let server = Arc::new(server.expect("sctp server handshake"));
+    let existing: Vec<RawDataChannel> = Vec::new();
+    let (dialed, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            RawDataChannel::dial(&client, 100, DataChannelConfig { label: "filament".into(), ..Default::default() }),
+            RawDataChannel::accept(&server, DataChannelConfig::default(), &existing),
+        )
+    })
+    .await
+    .expect("in-memory data channel timed out");
+    (
+        Arc::new(dialed.expect("the dialing end")),
+        Arc::new(accepted.expect("the accepting end")),
+        ticker,
+    )
+}
+
+/// The channel carries the key exchange first, and after it only sealed
+/// binary messages: a control and a data frame sent through the production
+/// transport arrive as ciphertext that opens under the link key, and their
+/// plaintext appears nowhere on the channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_channel_carries_the_key_exchange_first_and_only_sealed_messages_after() {
+    let (o_raw, a_raw, ticker) = raw_channel_pair().await;
+    let (mut ob, mut ab) = (vec![0u8; READ_BUF], vec![0u8; READ_BUF]);
+    let (o, a) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            key_channel(&o_raw, true, FP_O, FP_A, &mut ob),
+            key_channel(&a_raw, false, FP_O, FP_A, &mut ab),
+        )
+    })
+    .await
+    .expect("the key exchange finished");
+    let (o, a) = (o.expect("the offerer keyed"), a.expect("the answerer keyed"));
+    assert_eq!(o.binding(), a.binding(), "the two ends bound different exchanges");
+    let (sealer, _) = o.split();
+    let (_, mut opener) = a.split();
+    let (t, _, _) = dc_transport(o_raw.clone(), sealer);
+    t.send_control(&json!({ "type": "probe", "v": "PLAINTEXT-CONTROL" })).await.unwrap();
+    t.send_frame(7, 0, b"PLAINTEXT-FRAME").await.unwrap();
+    for want in [Kind::Control, Kind::Frame] {
+        let (n, text) = tokio::time::timeout(Duration::from_secs(5), a_raw.read_data_channel(&mut ab))
+            .await
+            .expect("a message arrived")
+            .expect("read");
+        assert!(!text, "a keyed link sent a text message");
+        assert!(!ab[..n].windows(9).any(|w| w == b"PLAINTEXT"), "plaintext on a keyed channel");
+        let (kind, body) = opener.open(&ab[..n]).expect("sealed under the link key");
+        assert_eq!(kind, want);
+        assert!(body.windows(9).any(|w| w == b"PLAINTEXT"));
+    }
+    ticker.abort();
+}
+
+/// A build without the exchange starts with a control (text) or a plain
+/// frame. Either end refuses it with the sentence, and the refusal is kept
+/// for `doctor`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_without_the_exchange_is_refused_with_the_sentence() {
+    for offerer in [true, false] {
+        for text in [true, false] {
+            let (ours, theirs, ticker) = raw_channel_pair().await;
+            let first: Bytes = if text {
+                Bytes::from_static(br#"{"type":"announce","uid":"old"}"#)
+            } else {
+                Bytes::from_static(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 42])
+            };
+            theirs.write_data_channel(&first, text).await.unwrap();
+            let mut buf = vec![0u8; READ_BUF];
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                key_channel(&ours, offerer, FP_O, FP_A, &mut buf),
+            )
+            .await
+            .expect("refused at once, not at the deadline")
+            .err()
+            .expect("a peer without the exchange is refused");
+            assert!(
+                matches!(err, KexFailure::Refused(kex::ChannelError::NotKeyExchange)),
+                "offerer={offerer} text={text}: {err:?}"
+            );
+            assert_eq!(err.to_string(), kex::REFUSAL_LINE);
+            if offerer {
+                // The offer is the only thing it ever wrote.
+                let (n, is_text) = theirs.read_data_channel(&mut buf).await.unwrap();
+                assert!(!is_text && n == kex::OFFER_LEN && buf.starts_with(b"TLKX"));
+            }
+            let state = std::sync::Mutex::new(LinkKex::default());
+            refuse_link("old-peer", &err, &state, &std::sync::Weak::new());
+            assert_eq!(state.lock().unwrap().refusal.as_deref(), Some(kex::REFUSAL_LINE));
+            assert!(state.lock().unwrap().binding.is_none());
+            ticker.abort();
+        }
+    }
+}
+
+/// The gate's guarantee rests on one fact of the source: a channel is written
+/// only by the key exchange (its two messages) and by `write_raw`, which only
+/// the write gate calls with a sealed message. A new write elsewhere fails
+/// this until it is checked.
+#[test]
+fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
+    let src = include_str!("../net.rs");
+    let writes: Vec<&str> = src
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("//") && l.contains("write_data_channel("))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "raw.write_data_channel(&message, false).await?;",
+            "raw.write_data_channel(&Bytes::from(offer), false).await.map_err(|_| KexFailure::Closed)?;",
+            "raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;",
+        ]
+    );
+    let raw_writes: Vec<&str> =
+        src.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.contains("write_raw(")).collect();
+    assert_eq!(raw_writes.len(), 5, "write_raw is defined once and called only through the gate: {raw_writes:#?}");
+    assert!(raw_writes.iter().skip(1).all(|l| l.contains("|m| write_raw(")), "{raw_writes:#?}");
+}
+
+/// One data channel per connection, keyed once. A second channel, or keying a
+/// connection that already has a binding, is refused, so a proved link can
+/// never move to a channel keyed by someone else.
+#[test]
+fn a_second_channel_or_a_rekey_is_refused() {
+    let mut st = LinkKex::default();
+    assert!(admit_channel(&mut st).is_ok(), "the first channel is the link");
+    assert!(matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)));
+    assert!(matches!(admit_channel(&mut st), Err(KexFailure::SecondChannel)), "and every one after it");
+    let mut keyed = LinkKex { binding: Some([1; 32]), ..LinkKex::default() };
+    assert!(matches!(admit_channel(&mut keyed), Err(KexFailure::SecondChannel)), "a bound connection is never re-keyed");
+    let state = std::sync::Mutex::new(LinkKex::default());
+    refuse_link("p", &KexFailure::SecondChannel, &state, &std::sync::Weak::new());
+    assert!(state.lock().unwrap().refusal.as_deref().unwrap().contains("second data channel"));
+}
+
+/// The admission runs before anything else on every channel the connection
+/// gets, the one it opens and the ones the other end opens.
+#[test]
+fn every_channel_goes_through_admission() {
+    let src = include_str!("../net.rs");
+    let wire = &src[src.find("async fn wire_channel(").expect("wire_channel")..];
+    let body = &wire[..wire.find("dc.on_open(").expect("on_open")];
+    assert!(body.contains("admit_channel(&mut kex_state"), "wire_channel admits before wiring");
+    assert_eq!(src.matches("wire_channel(").count(), 3, "one definition, two call sites, all admitted inside");
+}
+
+/// What the link sends after the key fits one data channel message. A
+/// control part is sized by `max_payload()` (an auth-key reply split to fit
+/// it, #1068) and a data frame carries at most `MAX_DC_PAYLOAD` bytes behind
+/// its 12-byte header; sealed, each must stay within the 64 KiB a browser
+/// assumes when the description names no larger size.
+#[test]
+fn a_sealed_message_of_the_largest_size_fits_one_data_channel_message() {
+    const DEFAULT_SCTP_MESSAGE: usize = 65536;
+    let (mut sealer, mut opener) = sealed_pair();
+    let control = vec![b'x'; MAX_DC_PAYLOAD.min(crate::control_limits::MAX_CONTROL_BYTES)];
+    let sealed = sealer.seal(Kind::Control, &control);
+    assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed control part of {} bytes", sealed.len());
+    assert!(opener.open(&sealed).is_ok());
+    let frame = vec![0u8; 4 + 8 + MAX_DC_PAYLOAD];
+    let sealed = sealer.seal(Kind::Frame, &frame);
+    assert!(sealed.len() <= DEFAULT_SCTP_MESSAGE, "a sealed frame of {} bytes", sealed.len());
+}
+
+/// A control message larger than a peer accepts is refused at the sender with
+/// a sentence that says why; the largest accepted one is not.
+#[test]
+fn an_oversized_control_message_is_refused_before_it_is_sealed() {
+    let max = crate::control_limits::MAX_CONTROL_BYTES;
+    assert!(control_fits(max).is_ok());
+    let err = control_fits(max + 1).unwrap_err().to_string();
+    assert!(err.contains("larger than") && err.contains("split it"), "{err}");
 }

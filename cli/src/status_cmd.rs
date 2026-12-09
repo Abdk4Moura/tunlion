@@ -239,11 +239,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         .or_else(|| read_lane.as_ref().and_then(crate::daemon_health::read_lane_reason));
     // The peers it holds a live link to: those links do not need the server,
     // so while it is off the server they are what still works (#940).
-    let linked = if responding == Some(true) {
-        crate::daemon_health::linked_names(crate::ctl::try_list_warm().await.as_ref())
-    } else {
-        None
-    };
+    let warm = if responding == Some(true) { crate::ctl::try_list_warm().await } else { None };
+    let linked = crate::daemon_health::linked_names(warm.as_ref());
+    // Links the daemon refused because the peer did not run the link key
+    // exchange, with the reason (empty when none; null when no daemon answered).
+    let refused = crate::daemon_health::refused_links(warm.as_ref());
     let off_server = signaling.as_ref().is_some_and(|s| s["state"] != "connected");
     // The verdict comes first, before anything is printed: the human text, the
     // JSON and the exit code are three renderings of ONE answer. `--json` used
@@ -318,6 +318,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // do not need the server, so these stay reachable while
                 // `signaling` is not connected.
                 "linked": linked,
+                // Peers whose link was refused, each {name, reason, at}: the
+                // link key exchange did not run. Null when no daemon answered.
+                "refused": refused.as_ref().map(|r| {
+                    r.iter().map(|(n, why, at)| json!({ "name": n, "reason": why, "at": at })).collect::<Vec<_>>()
+                }),
                 // The running daemon's build (up.version): pid, version,
                 // api_version, sha, supervised, and stale_binary when the
                 // file it started from was replaced. Null when no daemon runs
@@ -428,6 +433,9 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             "  {} not running, start with: tunlion up",
             ui::paint(ui::Tone::Dim, "·")
         )),
+    }
+    for line in crate::daemon_health::refused_lines(refused.as_deref().unwrap_or_default()) {
+        ui::say(&format!("  {} {line}", ui::paint(ui::Tone::Err, ui::glyph_err())));
     }
     // Kernel or userspace overlay, and what that means for other apps here.
     if pid_alive.is_some() && responding != Some(false) {

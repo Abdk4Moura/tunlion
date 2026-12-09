@@ -18,7 +18,7 @@ import { log } from './log.js'
 import { devicesLoad, devicesStore, devicesStoreV2, devicesForget, devicesRenameResult, uniqueName, channelOf, proofFor } from './devices.js'
 import { mintWords, mintCreatedNameplate } from './words.js'
 import { loadDeviceName, saveDeviceName, loadOwnerToken, tabUid, currentGeneration, rotateGeneration } from './identity.js'
-import { pakeReady, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
+import { pakeReady, channelKexApi, PakePairing, parseSpokenCode, splitChosenCode, PAIR_V2_CAPS } from './pairing.js'
 import { respondToChallenge, deviceKey } from './deviceKey.js'
 
 /// The status line for a peer on another tunlion version (Tunlion.jsx
@@ -496,7 +496,9 @@ export function useTunlion() {
         peerUid: uid || null,
         stores: { partials: partialsRef.current, outgoing: outgoingRef.current },
         sendSignal: (data) => sigRef.current.signal(id, data),
+        loadKex: channelKexApi,
         onStatus: (status) => updatePeer(id, { status }),
+        onRefused: (refusal) => updatePeer(id, { status: 'refused', refusal }),
         onTransfer: (t) => {
           upsertTransfer(t)
           // Receive with code: typing the code was the consent, as on the CLI

@@ -18,6 +18,7 @@
 //
 // Output: a single JSON blob on window.__P1 the playwright spec asserts against.
 import { PeerLink } from '../src/lib/webrtc.js'
+import { channelKexApi } from '../src/lib/pairing.js'
 
 const results = []
 const rec = (name, pass, detail) => results.push({ name, pass: !!pass, detail: detail || '' })
@@ -26,6 +27,7 @@ async function run() {
   // -- TEST 1: relayOnly threads to a REAL RTCPeerConnection iceTransportPolicy --
   {
     const relayLink = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
       id: 'peerR', name: 'r', iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
       relayOnly: true, polite: true, sendSignal: () => {},
     })
@@ -36,6 +38,7 @@ async function run() {
     relayLink.close()
 
     const directLink = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
       id: 'peerD', name: 'd', iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
       polite: true, sendSignal: () => {},
     })
@@ -50,6 +53,7 @@ async function run() {
   {
     let stalls = []
     const link = new PeerLink({
+    loadKex: channelKexApi, // the link key exchange, as the app injects it
       id: 'peerS', name: 's', iceServers: [], polite: false, // impolite: rung (a) restartIce path
       sendSignal: () => {},
       onStall: (e) => stalls.push(e),

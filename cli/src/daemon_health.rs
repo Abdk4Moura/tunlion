@@ -92,6 +92,29 @@ pub(crate) fn linked_names(warm: Option<&Value>) -> Option<Vec<String>> {
     Some(names)
 }
 
+/// The refused links in the daemon's `list-warm` reply: (name, reason, unix
+/// seconds). None when no daemon answered. Pure.
+pub(crate) fn refused_links(warm: Option<&Value>) -> Option<Vec<(String, String, u64)>> {
+    let warm = warm?;
+    Some(
+        warm["refused"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|r| {
+                        Some((r["name"].as_str()?.to_string(), r["reason"].as_str()?.to_string(), r["at"].as_u64().unwrap_or(0)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// The lines `status` prints for refused links, one per peer. Pure.
+pub(crate) fn refused_lines(refused: &[(String, String, u64)]) -> Vec<String> {
+    refused.iter().map(|(name, why, _)| format!("link to {name} refused: {why}")).collect()
+}
+
 /// The line `status` prints under a daemon that is off the server: which
 /// peers its established links still reach. Pure.
 pub(crate) fn linked_line(linked: &[String]) -> String {
@@ -190,6 +213,25 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_names_each_refused_link_and_why() {
+        let warm = json!({ "ok": true, "links": [], "refused": [
+            { "name": "old-laptop", "reason": "the other device did not run the ML-KEM-768 link key exchange", "at": 5 },
+        ] });
+        let refused = refused_links(Some(&warm)).unwrap();
+        assert_eq!(refused, vec![(
+            "old-laptop".to_string(),
+            "the other device did not run the ML-KEM-768 link key exchange".to_string(),
+            5,
+        )]);
+        assert_eq!(
+            refused_lines(&refused),
+            ["link to old-laptop refused: the other device did not run the ML-KEM-768 link key exchange"]
+        );
+        assert_eq!(refused_links(Some(&json!({ "ok": true, "links": [] }))), Some(vec![]));
+        assert_eq!(refused_links(None), None, "no daemon answered: unknown, not none");
+    }
 
     #[test]
     fn degraded_reasons_are_said_and_healthy_is_silent() {
