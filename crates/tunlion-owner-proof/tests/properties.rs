@@ -198,5 +198,7 @@ fn phrase_genesis_then_a_passkey_confirms_a_batch() {
     // The confirming screen reads the queuers from the decoded, signed object.
     let Object::Batch { items } = Signed::decode(&signed.encode()).unwrap().object else { panic!("not a batch") };
     assert!(needs_review(&items, &MAC));
-    store.insert(&no_uv.encode(), &v).unwrap();
+    // The same batch with the PIN as well as the touch is accepted.
+    let with_uv = Signed::sign(batch(&pending()[..1]).unwrap(), pk.public(), |m| pk.assert(m, 0x05));
+    store.insert(&with_uv.encode(), &v).unwrap();
 }
