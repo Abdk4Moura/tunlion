@@ -1634,7 +1634,7 @@ fn phone_first_at_terminal(
         others.push(Way::OwnerKey);
     }
     others.push(Way::Phrase);
-    let vet = phone_vet(ps, self_dev, verifier, payload);
+    let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
     let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet)
         .map_err(crate::phone_ask::stop_error)?;
     match chosen {
@@ -1667,16 +1667,19 @@ fn phone_first_at_terminal(
 /// This device's own check of a phone's approval before it is claimed and
 /// published (defence in depth; the core checked it too): the exact object,
 /// a live rank-2 key held on the phone asked, a signature that verifies with
-/// user verification required.
+/// user verification required. The owner credentials are read from disk at
+/// the check, after the wait: a key revoked or cut meanwhile does not count.
 pub(crate) fn phone_vet<'a>(
-    ps: &PersistentAccessStore,
-    self_dev: Option<&DeviceKey>,
+    config_dir: &'a Path,
+    self_dev: Option<DeviceKey>,
     verifier: &OwnerVerifier,
     payload: &'a tunlion_objects::AskPayload,
 ) -> impl Fn(&crate::phone_ask::Approval, &[crate::owner_ask_api::AskReceiver]) -> std::result::Result<(), String> + 'a {
-    let creds = collect_credentials(ps.store(), self_dev, ps.local_state(), now_utc_secs());
     let uv = OwnerVerifier::requiring_verification(verifier.rp.clone());
     move |a: &crate::phone_ask::Approval, rx: &[crate::owner_ask_api::AskReceiver]| {
+        let ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(uv.clone()))
+            .map_err(|e| format!("the access store could not be read: {e}"))?;
+        let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
         crate::phone_ask::vet_approval(&creds, rx, &uv, payload, a)
     }
 }
@@ -1700,7 +1703,7 @@ fn phone_first_unattended(
 ) -> Result<(Signed, Option<(String, u32)>)> {
     use crate::phone_ask::{Approval, Unattended};
     let watch = crate::phone_ask::ParentWatch::start();
-    let vet = phone_vet(ps, self_dev, verifier, payload);
+    let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
     let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
     let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce) {
         Ok(o) => o,
@@ -5098,6 +5101,48 @@ mod tests {
         assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x01)).is_err(), "a touch alone");
         let other_phone = [AskReceiver { device: [8; 32], name: "Fold".into(), online: true }];
         assert!(vet_approval(&creds, &other_phone, &uv, &asked, &approval(0x05)).is_err(), "a key on a phone not asked");
+    }
+
+    /// The phone's approval is checked against the owner credentials as
+    /// they are when it arrives, not as they were when the ask went out: a
+    /// chip key removed during the wait no longer counts.
+    #[test]
+    fn a_key_removed_during_the_wait_fails_the_check() {
+        use crate::owner_ask_api::AskReceiver;
+        use crate::phone_ask::Approval;
+        let dir = TempDir::new("phone-vet-revoke");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (_pk, phone) = gen_ed();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: phone, until: None })).unwrap();
+        let (kp, comp) = gen_p256();
+        let key = PublicKey { alg: Alg::P256, key: comp.to_vec() };
+        let p256_sign = |obj: &Object, flags: u8, count: u32| {
+            let sb = signing_bytes_for(obj, &key);
+            let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &challenge(&sb), flags, count);
+            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier::tunlion(), &sb, &a, 0).unwrap();
+            Signed { object: obj.clone(), signer, sig }
+        };
+        let add = Object::CredAdd {
+            cred: Credential { kind: CredKind::Passkey, key: key.clone(), label: "Phone security chip".into(), held_on: Some(phone) },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, add.clone())).unwrap();
+        // The chip key declares itself (KEYDECL).
+        ps.insert_signed(&p256_sign(&add, 0x05, 1)).unwrap();
+        let live = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        assert!(live.iter().any(|c| c.key == key && c.live), "setup: the chip key counts: {:?}", live.iter().map(|c| (c.label.clone(), c.state)).collect::<Vec<_>>());
+
+        drop(ps);
+        let obj = Object::KeyRevoke { key_id: [2; 8], at: 9 };
+        let asked = tunlion_objects::AskPayload::Object(Box::new(obj.clone()));
+        let rx = [AskReceiver { device: phone, name: "Pixel".into(), online: true }];
+        let vet = phone_vet(&dir.0, Some(dev), &OwnerVerifier::tunlion(), &asked);
+        let approval = Approval::Object(p256_sign(&obj, 0x05, 2));
+        assert_eq!(vet(&approval, &rx), Ok(()));
+        // Removed on disk while the ask waited (another process, the daemon).
+        let mut other = PersistentAccessStore::open(&dir.0).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: key.clone(), keep: vec![] })).unwrap();
+        drop(other);
+        assert!(vet(&approval, &rx).is_err(), "a key removed during the wait still counted");
     }
 
     fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {

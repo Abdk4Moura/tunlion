@@ -186,12 +186,7 @@ fn approve(
     let what = approves(target);
     let other_answer = || Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"));
     // This device's own check of the phone's approval (defence in depth).
-    let vet = {
-        let me = crate::overlay::overlay_pubkey_bytes().ok();
-        let ps = filament_peerloop::access_store::PersistentAccessStore::open_with_verifier(dir, std::sync::Arc::new(verifier.clone()))
-            .map_err(|e| err(ExitKind::Denied, format!("the access store could not be read: {e}")))?;
-        crate::owner_proof::phone_vet(&ps, me.as_ref(), &verifier, &payload)
-    };
+    let vet = crate::owner_proof::phone_vet(dir, crate::overlay::overlay_pubkey_bytes().ok(), &verifier, &payload);
     if terminal {
         let mut others = Vec::new();
         if touch_id {

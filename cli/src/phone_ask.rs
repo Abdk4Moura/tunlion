@@ -326,7 +326,10 @@ pub(crate) fn vet_approval(
     let held_on_receiver = cred.held_on.as_deref().is_some_and(|h| {
         receivers.iter().any(|r| filament_peerloop::access_store::device_id(&r.device) == h)
     });
-    if !held_on_receiver && cred.kind != tunlion_objects::CredKind::Phrase {
+    // The recovery phrase signs only for the scripted phone of the tests; a
+    // real phone signs with its chip key.
+    let phrase = cfg!(any(test, feature = "test-hooks")) && cred.kind == tunlion_objects::CredKind::Phrase;
+    if !held_on_receiver && !phrase {
         return Err("the signer is not a key held on the phone asked".into());
     }
     if !verifier.verify(signer, &message, sig) {
@@ -593,6 +596,17 @@ impl std::error::Error for Stopped {}
 /// Set by the signal handler [`SignalGuard`] installs, or by the stdin
 /// watcher: the exit code to stop with.
 static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// An interrupt the `--json` handler caught: recorded here too, so a run
+/// between an accept and its claim sees it and publishes nothing.
+pub(crate) fn note_interrupt(code: i32) {
+    note_stop(&STOP, code);
+}
+
+/// The first stop wins. Pure but for the cell.
+fn note_stop(cell: &std::sync::atomic::AtomicI32, code: i32) {
+    let _ = cell.compare_exchange(0, code, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// The exit code a caught signal or a closed stdin asked for.
 pub(crate) fn stop_code() -> Option<i32> {
@@ -1696,6 +1710,16 @@ mod tests {
         withdraw_open_with(&move |_| Box::new(Slow(s3.clone())) as Box<dyn AskCore>);
         sender.join().unwrap();
         assert_eq!(shared.calls().last().unwrap(), "withdraw", "{:?}", shared.calls());
+    }
+
+    /// The `--json` interrupt handler's stop is recorded once (the first
+    /// wins), where the pre-claim check reads it.
+    #[test]
+    fn an_interrupt_is_noted_for_the_claim_check() {
+        let cell = std::sync::atomic::AtomicI32::new(0);
+        note_stop(&cell, 143);
+        note_stop(&cell, 130);
+        assert_eq!(cell.load(std::sync::atomic::Ordering::SeqCst), 143);
     }
 
     /// A served session neither withdraws an ask (`requests deny`) nor reads
