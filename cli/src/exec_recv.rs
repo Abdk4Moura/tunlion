@@ -65,6 +65,8 @@ struct ServedGroup(u32);
 #[cfg(feature = "exec-server")]
 impl ServedGroup {
     fn record(pgid: u32) -> ServedGroup {
+        // Lockdown ends this session's whole tree from its recorded ids.
+        filament_peerloop::served_procs::record_root(pgid);
         // Without a boot token a recorded number could not be trusted at the
         // next start, so the sweep ignores it; recording it anyway is harmless.
         let boot = crate::platform::boot_token().unwrap_or_else(|| "-".into());

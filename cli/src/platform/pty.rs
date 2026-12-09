@@ -41,6 +41,9 @@ mod android {
         pub fn spawn_command(&self, _cmd: CommandBuilder) -> anyhow::Result<Never> {
             match *self {}
         }
+        pub fn process_id(&self) -> Option<u32> {
+            match *self {}
+        }
         pub fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
             match *self {}
         }
@@ -163,6 +166,10 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, "1");
         cmd.cwd(crate::platform::Paths::home_dir());
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
+        // Lockdown ends this shell's whole tree from its recorded ids.
+        if let Some(pid) = child.process_id() {
+            filament_peerloop::served_procs::record_root(pid);
+        }
         drop(pair.slave); // close our copy so the shell owns the only slave
         let master = pair.master;
         let reader = master.try_clone_reader().map_err(|e| format!("pty: {e}"))?;

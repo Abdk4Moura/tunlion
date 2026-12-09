@@ -1543,9 +1543,11 @@ device, how long, and a note.
   without an access store. `tunlion set lockdown on` ends every served
   session (shells attached or detached, exec, forwarded streams, syncs,
   temporary access) before it returns, and every process those sessions
-  started, including ones that left their session (`setsid`, `nohup`; Linux:
-  found by the served-session marker and by descent; elsewhere the session's
-  process group), so nothing from before lockdown is left to turn it off.
+  started, including ones that left their session (`setsid`, `nohup`): every
+  process in a session or process group recorded at spawn, and their
+  descendants (Linux and macOS; on Linux also a process that started with the
+  served-session marker), so nothing from before lockdown is left to turn it
+  off.
   Temporary access served outside the daemon ends within about a second. Files to it, relay transit and its own outbound asks are
   unaffected. It is turned off only at the device: `tunlion set lockdown off`.
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
