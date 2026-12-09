@@ -314,7 +314,7 @@ mod tests {
             line("nope"),
             line("sausage"), // word 5
             line("nope"),
-            line("worth"), // word 8
+            line("useful"), // word 8
         ]);
         assert_eq!(asked, vec![2, 2, 5, 5, 8, 8]);
         for position in [2usize, 5, 8] {
@@ -331,7 +331,7 @@ mod tests {
             LineAnswer::Cancelled,
             line("winner"),
             line("sausage"),
-            line("worth"),
+            line("useful"),
         ]
         .into_iter();
         let mut asked = Vec::new();
