@@ -736,7 +736,7 @@ private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit)
         Checkbox(saved, null)
         Text("I have saved my recovery words", modifier = Modifier.padding(start = 8.dp))
     }
-    PrimaryButton("Finish setup", busy, saved, onConfirm)
+    PrimaryButton("Finish setup", busy, saved, onClick = onConfirm)
     SecondaryText("Your identity is saved on this phone only after you confirm. Going back discards these words.")
 }
 
