@@ -101,6 +101,11 @@ internal fun Modifier.panel(shape: Shape = Radii.panel) = composed {
     this.clip(shape).background(tl.surf, shape).border(BorderStroke(1.dp, tl.rule), shape)
 }
 
+/** A quiet container: a fill and no line, where whitespace alone would be too weak. */
+internal fun Modifier.soft(shape: Shape = Radii.panel) = composed {
+    this.clip(shape).background(LocalTl.current.surf, shape)
+}
+
 /** The section label: small, spaced capitals drawn from a sentence-case string (mock style). */
 @Composable
 internal fun SectionLabel(text: String, modifier: Modifier = Modifier, trailing: String? = null) {
