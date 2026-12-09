@@ -108,8 +108,10 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
     val press = remember { MutableInteractionSource() }
     val pressed by press.collectIsPressedAsState()
     // Rows arrive one after another, a beat apart, once.
-    val appear = remember { Animatable(0f) }
+    val still = LocalReducedMotion.current
+    val appear = remember { Animatable(if (still) 1f else 0f) }
     LaunchedEffect(Unit) {
+        if (still) return@LaunchedEffect
         kotlinx.coroutines.delay(35L * index)
         appear.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
     }

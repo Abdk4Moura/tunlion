@@ -144,10 +144,11 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
         }
     }
     val last = looks.lastOrNull() as? CoreProbe.Link
+    val reduce = LocalReducedMotion.current
     val straight by animateFloatAsState(if (last != null && !last.relayed) 1f else 0f,
-        spring(dampingRatio = 0.45f, stiffness = 160f), label = "straight")
+        if (reduce) snap() else spring(dampingRatio = 0.45f, stiffness = 160f), label = "straight")
     val run = remember { Animatable(0f) }
-    LaunchedEffect(straight >= 0.99f) { if (straight >= 0.99f) run.animateTo(1f, tween(700, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(straight >= 0.99f) { if (straight >= 0.99f && !reduce) run.animateTo(1f, tween(700, easing = FastOutSlowInEasing)) }
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = tl.surf,
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),

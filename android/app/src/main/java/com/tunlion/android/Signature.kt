@@ -28,12 +28,23 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun LiveMark(on: Boolean, busy: Boolean, modifier: Modifier = Modifier) {
     val tl = LocalTl.current
-    val rise by animateFloatAsState(if (on) 1f else 0f, spring(dampingRatio = 0.55f, stiffness = 220f), label = "rise")
-    val draw by animateFloatAsState(if (on) 1f else 0.62f, tween(520, easing = FastOutSlowInEasing), label = "arch")
-    val breathe = if (busy) {
+    val reduce = LocalReducedMotion.current
+    val rise by animateFloatAsState(if (on) 1f else 0f, if (reduce) snap() else spring(dampingRatio = 0.55f, stiffness = 220f), label = "rise")
+    val draw by animateFloatAsState(if (on) 1f else 0.62f, if (reduce) snap() else tween(520, easing = FastOutSlowInEasing), label = "arch")
+    // Reduced motion: the block and arch take their place at once and never breathe.
+    val still = LocalReducedMotion.current
+    val breathe = if (busy && !still) {
         rememberInfiniteTransition(label = "breathe").animateFloat(0.45f, 1f,
             infiniteRepeatable(tween(700, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "b").value
     } else 1f
+    // The moment it connects: one ring leaves the block and fades, once.
+    val ring = remember { Animatable(1f) }
+    var wasOn by remember { mutableStateOf(on) }
+    LaunchedEffect(on) {
+        if (on && !wasOn && !reduce) { ring.snapTo(0f); ring.animateTo(1f, tween(900, easing = LinearOutSlowInEasing)) }
+        wasOn = on
+    }
+    val accent = tl.acc
     val block = androidx.compose.ui.graphics.lerp(tl.sub, tl.acc, rise)
     val arch = androidx.compose.ui.graphics.lerp(tl.rule, tl.ink, rise.coerceIn(0f, 1f))
     Canvas(modifier) {
@@ -51,6 +62,8 @@ internal fun LiveMark(on: Boolean, busy: Boolean, modifier: Modifier = Modifier)
         // The block: 14 x 28 when in, rising from the floor.
         val h = 28f * u * (0.45f + 0.55f * rise)
         drawRect(block.copy(alpha = breathe), Offset(33f * u, 74f * u - h), Size(14f * u, h))
+        if (ring.value < 1f) drawCircle(accent.copy(alpha = (1f - ring.value) * 0.6f), radius = (10f + 40f * ring.value) * u,
+            center = Offset(40f * u, 60f * u), style = Stroke(width = 3f * u))
     }
 }
 

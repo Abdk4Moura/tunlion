@@ -53,6 +53,17 @@ internal val DarkTl = TlColors(
 
 internal val LocalTl = staticCompositionLocalOf { LightTl }
 
+/** True when the person turned animations off (Settings > Accessibility > Remove animations). */
+internal val LocalReducedMotion = staticCompositionLocalOf { false }
+
+@Composable
+internal fun reducedMotion(): Boolean {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    return remember {
+        android.provider.Settings.Global.getFloat(context.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    }
+}
+
 /** The 4 dp scale. */
 internal object Sp { val s4 = 4.dp; val s8 = 8.dp; val s12 = 12.dp; val s16 = 16.dp; val s20 = 20.dp; val s24 = 24.dp; val s32 = 32.dp }
 
@@ -90,7 +101,7 @@ internal fun TlTheme(content: @Composable () -> Unit) {
         outline = tl.rule, outlineVariant = tl.rule, error = tl.bad, surfaceContainerLow = tl.surf,
         surfaceContainer = tl.surf, surfaceContainerHigh = tl.surf,
     )
-    CompositionLocalProvider(LocalTl provides tl) {
+    CompositionLocalProvider(LocalTl provides tl, LocalReducedMotion provides reducedMotion()) {
         MaterialTheme(colorScheme = scheme, content = content)
     }
 }
@@ -126,7 +137,7 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier, trailing:
 internal fun StatusDot(online: Boolean?, pulsing: Boolean = false, size: androidx.compose.ui.unit.Dp = 9.dp) {
     val tl = LocalTl.current
     val shape = RoundedCornerShape(2.5.dp)
-    val alpha = if (pulsing) {
+    val alpha = if (pulsing && !LocalReducedMotion.current) {
         val t = rememberInfiniteTransition(label = "pulse")
         t.animateFloat(0.35f, 1f, infiniteRepeatable(tween(900, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "a").value
     } else 1f
