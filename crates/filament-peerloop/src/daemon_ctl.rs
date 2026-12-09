@@ -338,33 +338,57 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
         req.reject(&format!("'{peer}' is not one of your own devices")).await;
         return;
     }
-    let (frame, kind) = match &approval {
-        None => (json!({ "type": lr::CHALLENGE_REQ }), lr::CHALLENGE),
-        Some(a) => (json!({ "type": lr::OFF, "approval": a }), lr::OFF_RESULT),
+    let (kind, answer_kind) = match &approval {
+        None => (lr::CHALLENGE_REQ, lr::CHALLENGE),
+        Some(_) => (lr::OFF, lr::OFF_RESULT),
     };
+    // Each request has its own id; only the answer that echoes it, on this
+    // link, completes it.
+    let id = lr::new_id();
+    let frame = lr::request(kind, &id, approval.as_ref());
     // The key this link proved: a challenge must name it, so a sibling cannot
-    // relay another device's challenge for the owner to sign.
+    // relay another device's challenge for the owner to sign, and a result
+    // must name it with lockdown off, or it is no success.
     let proven = conn.link(&pid).and_then(|l| l.identity_device_pub);
-    let answer = lr::expect(&pid, kind);
+    let answer = lr::expect(&pid, answer_kind, &id);
     if t.send_control(&frame).await.is_err() {
+        lr::give_up(&pid, answer_kind, &id);
         req.reject(&format!("the link to '{peer}' closed")).await;
         return;
     }
     tokio::spawn(async move {
-        match tokio::time::timeout(Duration::from_secs(5), answer).await {
-            Ok(Ok(mut v)) => {
-                if kind == lr::CHALLENGE && v.get("refused").is_none() {
-                    if let Err(why) = lr::check_named(&v, proven) {
-                        v = json!({ "refused": why });
-                    }
-                    v["link_device"] = json!(proven.map(hex::encode));
-                }
-                v["ok"] = json!(v.get("refused").is_none());
-                req.reply(&v).await;
-            }
-            _ => req.reject(&format!("'{peer}' did not answer")).await,
-        }
+        let got = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        let Ok(Ok(v)) = got else {
+            lr::give_up(&pid, answer_kind, &id);
+            req.reject(&format!("'{peer}' did not answer")).await;
+            return;
+        };
+        req.reply(&remote_lockdown_reply(answer_kind, &v, proven)).await;
     });
+}
+
+/// The reply to the CLI for a sibling's answer `v`. `ok` is this daemon's
+/// own finding, never copied from the answer: a challenge that names the
+/// proven key, or a result that names it with lockdown off. Pure.
+pub fn remote_lockdown_reply(kind: &str, v: &Value, proven: Option<[u8; 32]>) -> Value {
+    use crate::lockdown_remote as lr;
+    let checked = if let Some(why) = v["refused"].as_str() {
+        Err(why.to_string())
+    } else if kind == lr::CHALLENGE {
+        lr::check_named(v, proven)
+    } else {
+        lr::check_off(v, proven)
+    };
+    match checked {
+        Err(why) => json!({ "ok": false, "refused": why }),
+        Ok(()) if kind == lr::CHALLENGE => json!({
+            "ok": true,
+            "nonce": v["nonce"],
+            "device": v["device"],
+            "link_device": proven.map(hex::encode),
+        }),
+        Ok(()) => json!({ "ok": true, "device": v["device"], "lockdown": false }),
+    }
 }
 
 /// The route word for a link, the same in every daemon reply that carries
@@ -453,6 +477,10 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         }
     }
     let refused = refused_json(&conn.refused, held.iter().filter_map(|(e, _)| e["name"].as_str()));
+    // Sibling states only over links that are still admitted siblings: what a
+    // link said goes with it.
+    let siblings: std::collections::HashSet<String> =
+        conn.links.iter().filter(|(_, l)| l.fleet_admitted()).map(|(pid, _)| pid.clone()).collect();
     // Read concurrently, so the reply waits one budget at most, not one per
     // link (the client gives up after a second).
     tokio::spawn(async move {
@@ -468,7 +496,7 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         }
         // What each of the owner's own devices last said of its lockdown:
         // information for `tunlion devices`, never an access decision.
-        let sibling_lockdown = crate::lockdown_remote::states();
+        let sibling_lockdown = crate::lockdown_remote::states(|pid| siblings.contains(pid));
         req.reply(&json!({ "ok": true, "links": links, "refused": refused, "sibling_lockdown": sibling_lockdown }))
             .await;
     });

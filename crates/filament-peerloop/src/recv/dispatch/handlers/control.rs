@@ -290,17 +290,27 @@ impl RecvLoop<'_> {
             Some(crate::lockdown_remote::CHALLENGE_REQ) | Some(crate::lockdown_remote::OFF) => {
                 let sibling = self.fleet.fleet_verified.contains(&pid)
                     && self.conn.link(&pid).is_some_and(|l| l.fleet_admitted());
-                let answer = if v["type"] == crate::lockdown_remote::CHALLENGE_REQ {
-                    crate::lockdown_remote::challenge_answer(sibling, self.host.device_pubkey_bytes(), &pid)
+                let device = self.host.device_pubkey_bytes();
+                let off = v["type"] == crate::lockdown_remote::OFF;
+                let answer = if !off {
+                    crate::lockdown_remote::challenge_answer(sibling, device, &pid, &v)
                 } else {
+                    // The challenge must be one issued to this link: a nonce
+                    // another link drew cannot be spent here.
                     let host = self.host.clone();
                     let approval = v.get("approval").cloned();
-                    crate::lockdown_remote::off_answer(sibling, || host.approve_lockdown_off(approval.as_ref()))
+                    crate::lockdown_remote::off_answer(
+                        sibling,
+                        device,
+                        &v,
+                        || host.approve_lockdown_off(approval.as_ref(), Some(&pid)),
+                        crate::access_gate::lockdown,
+                    )
                 };
                 if let Some(t) = self.conn.transport_of(&pid) {
                     let _ = t.send_control(&answer).await;
                 }
-                if answer["ok"] == true {
+                if off && answer.get("refused").is_none() {
                     self.log.say("lockdown off: approved by the owner from one of their own devices");
                     crate::lockdown_remote::send_state(&*self.conn, &self.fleet.fleet_verified).await;
                 }
@@ -314,9 +324,14 @@ impl RecvLoop<'_> {
                 crate::lockdown_remote::complete(&pid, crate::lockdown_remote::OFF_RESULT, v);
                 Step::Proceed
             }
-            Some(crate::lockdown_remote::STATE) if self.fleet.fleet_verified.contains(&pid) => {
+            // A state only from a proven same-owner sibling: a verified
+            // fleet-hello alone is not enough, the link must be admitted too.
+            Some(crate::lockdown_remote::STATE)
+                if self.fleet.fleet_verified.contains(&pid)
+                    && self.conn.link(&pid).is_some_and(|l| l.fleet_admitted()) =>
+            {
                 if let (Some(name), Some(locked)) = (self.conn.link_peer_name(&pid), v["lockdown"].as_bool()) {
-                    crate::lockdown_remote::note_state(&name, locked);
+                    crate::lockdown_remote::note_state(&pid, &name, locked);
                 }
                 Step::Proceed
             }
