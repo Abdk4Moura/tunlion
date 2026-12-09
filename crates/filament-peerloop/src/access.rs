@@ -1018,7 +1018,7 @@ impl AgreementEngine {
             let read_only=folder.mode==FolderMode::ReadOnly;
             if read_only { caps.max_write_size=0; }
             let task=crate::mount_proto::spawn_mount_server_with_admission(crate::mount_proto::MountServerConfig {
-                root:pinned_path,transport:mux.transport(),sid,stream:rx,protocol_version:caps.protocol_version,
+                root:pinned_path,transport:mux.transport(),sid,stream:rx,
                 read_only,device_pub:None,access:None,host:host.clone(),log:Arc::new(crate::host::NoLog),
             },Some(gate));
             struct OwnedTask(tokio::task::JoinHandle<()>);
@@ -1111,7 +1111,7 @@ impl AgreementEngine {
             let read_only=folder.mode==FolderMode::ReadOnly;
             if read_only { caps.max_write_size=0; }
             let task=crate::mount_proto::spawn_mount_server_windows_pinned(crate::mount_proto::MountServerConfig {
-                root:folder.path.clone(),transport:mux.transport(),sid,stream:rx,protocol_version:caps.protocol_version,
+                root:folder.path.clone(),transport:mux.transport(),sid,stream:rx,
                 read_only,device_pub:None,access:None,host:host.clone(),log:Arc::new(crate::host::NoLog),
             },root,Some(gate));
             struct OwnedTask(tokio::task::JoinHandle<()>);
@@ -1804,13 +1804,13 @@ mod tests {
             let (t,_controls,mut frames)=transport(Some((e.clone(),s.id.clone())));
             let (tx,rx)=mpsc::channel(4);
             let task=crate::mount_proto::spawn_mount_server_with_admission(crate::mount_proto::MountServerConfig{
-                root:fixture.0.clone(),transport:t,sid:crate::l2::L2_SID_BASE|44,stream:rx,protocol_version:1,
+                root:fixture.0.clone(),transport:t,sid:crate::l2::L2_SID_BASE|44,stream:rx,
                 read_only:false,device_pub:None,access:None,host:Arc::new(crate::host::NoHost),log:Arc::new(crate::host::NoLog),
             },Some(Arc::new(move||if cancel.is_cancelled(){Err("agreement ended".into())}else{Ok(())})));
             let first=MountRequest{id:1,bin:None,op:wire_op(MountOp::GetAttr{path:"keep".into()})};
             let second=MountRequest{id:2,bin:None,op:wire_op(MountOp::Truncate{path:"keep".into(),size:0})};
             let third=MountRequest{id:3,bin:None,op:wire_op(MountOp::GetAttr{path:"keep".into()})};
-            let mut batch=Vec::new();for req in [first,second,third]{batch.extend(serde_json::to_vec(&req).unwrap());batch.push(b'\n');}
+            let mut batch=Vec::new();for req in [first,second,third]{batch.extend(serde_json::to_vec(&req).unwrap());batch.push(b'\n');batch.extend_from_slice(&0u32.to_le_bytes());}
             tx.send(Some(bytes::Bytes::from(batch))).await.unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2),task).await.unwrap().unwrap();
             assert_eq!(std::fs::read(fixture.0.join("keep")).unwrap(),b"never truncate");

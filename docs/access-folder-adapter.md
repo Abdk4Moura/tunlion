@@ -118,7 +118,7 @@ Important current client limitations:
 - Call `set_read_only(true)` for accepted RO access. Do not infer RO solely from
   `max_write_size == 0`: `from_mux_v2` currently treats zero size as unspecified
   and replaces it with a default. The host remains the authoritative RO guard.
-- Existing `from_mux` bridge channels are unbounded. A downstream queue cap does
+- Existing `from_mux_v2` bridge channels are unbounded. A downstream queue cap does
   not make those bridges, or the transport's upstream legacy `Ev` queue, bounded.
   Own/bound the producer and receiver before claiming flood-safe client serving.
 - An acknowledgement is a protocol endpoint, not a local folder mount path.

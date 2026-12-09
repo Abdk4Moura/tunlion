@@ -1967,7 +1967,7 @@ async fn open_mount_stream(
         .transport()
         .send_control(&json!({
             "type": "mount-cap-ack", "sid": sid,
-            "binary_frames": caps.protocol_version >= 2
+            "binary_frames": true
         }))
         .await;
     Ok((sid, rx, caps))
