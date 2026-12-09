@@ -555,8 +555,9 @@ component PhoneWait inherits VerticalLayout {
                 wrap: word-wrap;
             }
         }
-        // The number is what the person matches on the phone.
-        if root.waiting: Rectangle {
+        // The number is what the person matches on the phone. 0: this
+        // window cannot be sure which ask is its own, so it shows none.
+        if root.waiting && root.number > 0: Rectangle {
             width: nb.preferred-width + 2 * Space.s12;
             height: nb.preferred-height + Space.s8;
             border-radius: Radius.card;

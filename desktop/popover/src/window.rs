@@ -104,9 +104,11 @@ pub struct State {
     asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
     phone_ok: bool,
     /// Where the asking row shows ("lock:NAME", "lock:" for this device,
-    /// "key"), and since when its ask counts.
+    /// "key").
     phone_for: String,
-    phone_since: u64,
+    /// The ask the running action announced (its id and number): the only
+    /// row this window shows a number for.
+    phone_ask: Option<bridge::owner_ask::Asked>,
     asks_reading: bool,
     pinned: Option<i32>,
     focus: Option<i32>,
@@ -237,7 +239,7 @@ impl State {
             asks_mine: vec![],
             phone_ok: false,
             phone_for: String::new(),
-            phone_since: 0,
+            phone_ask: None,
             asks_reading: false,
             pinned: None,
             focus: None,
@@ -1675,22 +1677,32 @@ fn lockdown_off(c: &Ctx, device: Option<String>) {
     start_proof(c, ProofFor::Lock(device), false);
 }
 
-/// The asking row: the newest of this device's own asks since the action
-/// started, in the core's words (10.5). The window composes none.
+/// The asking row: the ask the running action itself announced, in the
+/// core's words (10.5). Nothing shows before that announcement, and no
+/// number at all while another ask from this device is open (any process
+/// can start one, and its number must never pass for this one's).
 fn render_phone(ui: &AppWindow, s: &State) {
     ui.set_phone_ok(s.phone_ok);
-    let row = (!s.phone_for.is_empty()).then(|| bridge::owner_ask::current(&s.asks_mine, s.phone_since)).flatten();
+    let row = (!s.phone_for.is_empty()).then(|| bridge::owner_ask::mine(&s.asks_mine, s.phone_ask.as_ref())).flatten();
     let Some(r) = row else {
         ui.set_phone_for("".into());
         return;
     };
+    let unsure = r.open() && bridge::owner_ask::others_open(&s.asks_mine, s.phone_ask.as_ref());
     ui.set_phone_for(s.phone_for.clone().into());
     ui.set_phone_state(r.state.clone().into());
     ui.set_phone_reason(r.reason.clone().into());
     ui.set_phone_name(r.phone().into());
-    ui.set_phone_number(r.number as i32);
-    ui.set_phone_line(r.line.clone().into());
-    ui.set_phone_second(r.second_line.clone().into());
+    if unsure {
+        ui.set_phone_number(0);
+        ui.set_phone_line(bridge::owner_ask::NO_NUMBER_LINE.into());
+        ui.set_phone_second("".into());
+    } else {
+        // The number the run announced, never a file's.
+        ui.set_phone_number(s.phone_ask.as_ref().map_or(0, |a| a.number as i32));
+        ui.set_phone_line(r.line.clone().into());
+        ui.set_phone_second(r.second_line.clone().into());
+    }
     // While the run goes on (after an expiry it moves to the next proof by
     // itself), no other way is offered.
     ui.set_phone_running(s.proof.is_some());
@@ -1724,7 +1736,7 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
         let mut s = c.st.borrow_mut();
         // With Touch ID chosen, no asking row: the ask is withdrawn at once.
         s.phone_for = if skip_phone { String::new() } else { what.place() };
-        s.phone_since = common::now_secs();
+        s.phone_ask = None;
         s.last_proof = Some(what.clone());
         if let ProofFor::Lock(d) = &what {
             s.lock_busy = Some(d.clone());
@@ -1743,6 +1755,10 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
             return;
         }
         let ended = c2.st.borrow().proof.as_ref().and_then(|p| p.run.done());
+        let asked = c2.st.borrow().proof.as_ref().and_then(|p| p.run.asked());
+        if asked.is_some() {
+            c2.st.borrow_mut().phone_ask = asked;
+        }
         read_asks(&c2);
         if let Some(out) = ended {
             let p = c2.st.borrow_mut().proof.take();
@@ -1769,12 +1785,13 @@ fn read_asks(c: &Ctx) {
                 s.asks_mine = bridge::owner_ask::rows(&v);
                 s.phone_ok = bridge::owner_ask::phone_offered(&v);
             }
-            // Touch ID chosen: withdraw the run's ask once it shows; the run
-            // goes on to Touch ID.
-            let since = s.phone_since;
+            // Touch ID chosen: withdraw the run's own ask (the id it
+            // announced, nothing else) once it shows; the run goes on to
+            // Touch ID.
+            let own = s.phone_ask.as_ref().map(|a| a.ask_id.clone());
             let deny = match s.proof.as_mut() {
                 Some(p) if p.skip_phone && !p.withdrawn => {
-                    let id = bridge::owner_ask::current(&s.asks_mine, since).filter(|r| r.open()).map(|r| r.ask_id.clone());
+                    let id = own;
                     if let Some(p) = s.proof.as_mut()
                         && id.is_some()
                     {
@@ -1802,7 +1819,7 @@ fn read_asks(c: &Ctx) {
 /// asked, its row already says what became of the ask; only the outcome of
 /// the action itself is added.
 fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)) {
-    let asked = bridge::owner_ask::current(&c.st.borrow().asks_mine, c.st.borrow().phone_since).is_some();
+    let asked = c.st.borrow().phone_ask.is_some();
     match what {
         ProofFor::Lock(device) => {
             c.st.borrow_mut().lock_busy = None;
@@ -3060,7 +3077,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             let mut s = c.st.borrow_mut();
             s.phone_ok = true;
             s.asks_mine = row;
-            s.phone_since = now;
+            s.phone_ask = Some(bridge::owner_ask::Asked { ask_id: "f".repeat(64), number: 42 });
             match key {
                 "thisask" => {
                     s.sel = "this".into();

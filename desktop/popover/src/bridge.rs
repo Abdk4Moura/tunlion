@@ -261,11 +261,43 @@ pub mod owner_ask {
             .collect()
     }
 
-    /// The ask an owner action started at `since` waits on: the newest one
-    /// that ends after it could have started. Pure.
-    pub fn current(rows: &[OwnerAskRow], since: u64) -> Option<&OwnerAskRow> {
-        rows.iter().filter(|r| r.expires_at >= since).max_by_key(|r| r.expires_at)
+    /// The ask a run started, as the run itself announced it on stdout
+    /// (`{"event":"owner_ask","ask_id":..,"number":..}`) before it waited.
+    /// Only this, never a row read from a file another process could
+    /// write, says which ask is the window's own.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Asked {
+        pub ask_id: String,
+        pub number: u8,
     }
+
+    /// The run's announcement, from one stdout line. Pure.
+    pub fn asked_event(line: &str) -> Option<Asked> {
+        let v: Value = serde_json::from_str(line.trim()).ok()?;
+        (v["event"] == "owner_ask").then_some(())?;
+        let ask_id = v["ask_id"].as_str()?.to_string();
+        (ask_id.len() == 64 && ask_id.chars().all(|c| c.is_ascii_hexdigit())).then_some(())?;
+        let number = v["number"].as_u64().and_then(|n| u8::try_from(n).ok())?;
+        Some(Asked { ask_id, number })
+    }
+
+    /// This run's own row: the one with the announced id, nothing before
+    /// the announcement. Pure.
+    pub fn mine<'a>(rows: &'a [OwnerAskRow], asked: Option<&Asked>) -> Option<&'a OwnerAskRow> {
+        let asked = asked?;
+        rows.iter().find(|r| r.ask_id == asked.ask_id)
+    }
+
+    /// Another ask from this device is open besides the run's own: then the
+    /// window shows no number at all (the person reads it in the terminal or
+    /// declines on the phone). Pure.
+    pub fn others_open(rows: &[OwnerAskRow], asked: Option<&Asked>) -> bool {
+        rows.iter().any(|r| r.open() && asked.is_none_or(|a| r.ask_id != a.ask_id))
+    }
+
+    /// The window's words when it shows no number.
+    pub const NO_NUMBER_LINE: &str =
+        "Another request from this device is open on your phone, so no number is shown here. Decline on your phone, or use a terminal.";
 
     /// A phone can be asked here (v1.2 `phone_available`, true when the core
     /// has receivers, with or without a request waiting).
@@ -280,11 +312,15 @@ pub mod owner_ask {
     }
 
     /// An owner action that may wait on the phone: running, cancellable.
-    /// Cancel ends the CLI (SIGTERM on Unix, and its stdin closes), which
-    /// withdraws the ask before it exits (v1.2, 4).
+    /// Cancel closes the CLI's stdin first (on every OS the CLI then
+    /// withdraws its ask and exits, v1.2, 4), and ends it only if it is still
+    /// there after `common::STOP_GRACE`.
     pub struct ProofRun {
         child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
-        _stdin: Option<std::process::ChildStdin>,
+        /// Held open while the run waits; closing it is the Cancel every OS
+        /// carries (the CLI withdraws its ask, then exits).
+        stdin: std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Option<Asked>>>,
         rx: std::sync::mpsc::Receiver<(Option<i32>, String)>,
     }
 
@@ -296,12 +332,13 @@ pub mod owner_ask {
             let mut child = common::spawn_tied(cmd)?;
             let out = child.stdout.take();
             let err = child.stderr.take();
-            let stdin = child.stdin.take();
+            let stdin = std::sync::Arc::new(std::sync::Mutex::new(child.stdin.take()));
             let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(None));
             let (tx, rx) = std::sync::mpsc::channel();
-            let s2 = slot.clone();
+            let (s2, a2) = (slot.clone(), asked.clone());
             std::thread::spawn(move || {
-                use std::io::Read;
+                use std::io::{BufRead, Read};
                 let e = std::thread::spawn(move || {
                     let mut s = String::new();
                     if let Some(mut e) = err {
@@ -309,9 +346,22 @@ pub mod owner_ask {
                     }
                     s
                 });
+                // Line by line: the run's own ask is announced before it
+                // waits, and only the first announcement counts.
                 let mut said = String::new();
-                if let Some(mut o) = out {
-                    let _ = o.read_to_string(&mut said);
+                if let Some(o) = out {
+                    let mut r = std::io::BufReader::new(o);
+                    let mut line = String::new();
+                    while matches!(r.read_line(&mut line), Ok(n) if n > 0) {
+                        if let Some(a) = asked_event(&line) {
+                            let mut g = a2.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.is_none() {
+                                *g = Some(a);
+                            }
+                        }
+                        said.push_str(&line);
+                        line.clear();
+                    }
                 }
                 said.push_str(&e.join().unwrap_or_default());
                 let code = loop {
@@ -332,7 +382,12 @@ pub mod owner_ask {
                 };
                 let _ = tx.send((code, said));
             });
-            Ok(ProofRun { child: slot, _stdin: stdin, rx })
+            Ok(ProofRun { child: slot, stdin, asked, rx })
+        }
+
+        /// The ask this run announced, once it did.
+        pub fn asked(&self) -> Option<Asked> {
+            self.asked.lock().unwrap_or_else(|p| p.into_inner()).clone()
         }
 
         /// Its exit and everything it said, once it ended.
@@ -340,10 +395,24 @@ pub mod owner_ask {
             self.rx.try_recv().ok()
         }
 
+        /// Close the run's stdin first (the CLI withdraws its ask and exits,
+        /// on every OS), then, off this thread, end it if it is still there.
         pub fn cancel(&self) {
-            if let Some(c) = self.child.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
-                common::stop(c);
-            }
+            drop(self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take());
+            let child = self.child.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + common::STOP_GRACE;
+                while std::time::Instant::now() < until {
+                    let ended = child.lock().unwrap_or_else(|p| p.into_inner()).as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+                    if ended {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if let Some(c) = child.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                    common::stop(c);
+                }
+            });
         }
     }
 
@@ -358,6 +427,29 @@ pub mod owner_ask {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// F1: the window shows the number of its own run's ask only, as the run
+    /// announced it; another open ask from this device (any process can
+    /// start one) means no number at all.
+    #[test]
+    fn only_the_runs_own_ask_shows_a_number() {
+        let id = |c: char| c.to_string().repeat(64);
+        let line = format!(r#"{{"event":"owner_ask","ask_id":"{}","number":42,"phones":["Pixel"],"expires_at":1}}"#, id('a'));
+        let asked = owner_ask::asked_event(&line).unwrap();
+        assert_eq!(asked, owner_ask::Asked { ask_id: id('a'), number: 42 });
+        assert!(owner_ask::asked_event(r#"{"ok":true}"#).is_none());
+        assert!(owner_ask::asked_event(r#"{"event":"owner_ask","ask_id":"-x","number":42}"#).is_none());
+        let row = |i: char, n: u64, state: &str| json!({"ask_id": id(i), "number": n, "phones": ["Pixel"], "state": state, "line_ui": format!("Asking Pixel. Choose {n} on your phone."), "expires_at": 1});
+        // An attacker's ask, newer, its row written to the same file.
+        let rows = owner_ask::rows(&json!({"owner_asks": [row('a', 42, "waiting"), row('b', 77, "waiting")]}));
+        assert_eq!(owner_ask::mine(&rows, Some(&asked)).unwrap().number, 42, "never the other ask's number");
+        assert!(owner_ask::others_open(&rows, Some(&asked)), "two open: show no number");
+        assert!(owner_ask::mine(&rows, None).is_none(), "nothing before the announcement");
+        let alone = owner_ask::rows(&json!({"owner_asks": [row('a', 42, "seen"), row('b', 77, "withdrawn")]}));
+        assert!(!owner_ask::others_open(&alone, Some(&asked)));
+        assert!(owner_ask::NO_NUMBER_LINE.contains("no number is shown"));
+        assert!(!owner_ask::NO_NUMBER_LINE.chars().any(|c| c.is_ascii_digit()));
+    }
 
     #[test]
     fn the_adapters_speak_the_clis_json() {
@@ -394,12 +486,13 @@ mod tests {
         ], "phone_available": true});
         let rows = owner_ask::rows(&report);
         assert_eq!(rows.len(), 2);
-        let cur = owner_ask::current(&rows, 1000).unwrap();
+        let asked = owner_ask::Asked { ask_id: "a1".into(), number: 42 };
+        let cur = owner_ask::mine(&rows, Some(&asked)).unwrap();
         assert_eq!((cur.number, cur.open(), cur.second_line.as_str()), (42, true, ""));
         assert!(!cur.line.contains("Esc"), "the card's words, never the terminal's: {}", cur.line);
         assert_eq!(owner_ask::withdraw_argv(&"a".repeat(64)).unwrap(), ["requests", "deny", "--", &"a".repeat(64)]);
         assert!(owner_ask::withdraw_argv("-x").is_none());
-        assert!(owner_ask::current(&rows, 2000).is_none(), "an ask that ended before the action started is not its ask");
+        assert!(owner_ask::mine(&rows, None).is_none(), "no row before the run announced its ask");
         assert!(owner_ask::phone_offered(&report));
         assert!(!owner_ask::phone_offered(&json!({})));
         assert_eq!(join_key::argv("ci", true, true, "30d"), ["key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
