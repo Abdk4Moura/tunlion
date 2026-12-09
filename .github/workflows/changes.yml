@@ -68,10 +68,12 @@ jobs:
           fetch-depth: 0
       # ci_impact.py needs Python 3.11 (tomllib); the hosted image has it, a
       # self-hosted Mac may not.
-      # setup-python's macOS installer writes to /Users/runner/hostedtoolcache
-      # unless AGENT_TOOLSDIRECTORY names a directory the runner user owns.
+      # Hosted images ship Python 3.11+; a self-hosted runner (macOS today, a
+      # Linux box later) may not. setup-python's installer writes to
+      # /Users/runner or /opt/hostedtoolcache unless AGENT_TOOLSDIRECTORY
+      # names a directory the runner user owns, on either OS.
       - uses: actions/setup-python@v5
-        if: runner.os == 'macOS'
+        if: runner.environment == 'self-hosted'
         env:
           AGENT_TOOLSDIRECTORY: ${{ runner.tool_cache }}
         with:
