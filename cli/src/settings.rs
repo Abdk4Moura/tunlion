@@ -1649,7 +1649,7 @@ mod tests {
     /// remove either: `--unset --peer` is refused like `set --peer`.
     #[test]
     fn a_global_only_key_refuses_unset_per_peer() {
-        let e = unset("lockdown", Some("laptop")).expect_err("global-only");
+        let Err(e) = unset("lockdown", Some("laptop")) else { panic!("global-only, refused") };
         assert!(e.to_string().contains("global-only"), "{e}");
     }
 
