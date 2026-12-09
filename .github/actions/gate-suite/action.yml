@@ -105,6 +105,7 @@ runs:
         TUNLION_CORE_BIN: ${{ github.workspace }}/target/ci-test/receive-code
         TUNLION_CORE_SEND_BIN: ${{ github.workspace }}/target/ci-test/send-code
         TUNLION_CORE_JOIN_BIN: ${{ github.workspace }}/target/ci-test/join-invitation
+        FAIL_FAST_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
       shell: bash
       run: |
         set -uo pipefail
@@ -242,6 +243,27 @@ runs:
             exit 1
             ;;
         esac
+        # ORDER: on a pull request, the gates most likely to fail on THIS
+        # change run first (scripts/gate_risk.py order: a gate whose script
+        # changed, then one whose name shares a word with a changed module or
+        # crate, then the listed order). Only the order changes: the line
+        # below proves the set and the count are the same.
+        if [ "${{ github.event_name }}" = pull_request ]; then
+          base="${{ github.event.pull_request.base.sha }}"
+          paths="$RUNNER_TEMP/changed-paths.txt"
+          : > "$paths"
+          if git fetch -q --depth=1 origin "$base" 2>/dev/null; then
+            git diff --name-only --no-renames "$base" HEAD > "$paths" 2>/dev/null || : > "$paths"
+          fi
+          mapfile -t ORDERED < <(python3 scripts/gate_risk.py order --paths "$paths" "${SHARD_GATES[@]}")
+          if [ "$(printf '%s\n' "${ORDERED[@]}" | sort)" = "$(printf '%s\n' "${SHARD_GATES[@]}" | sort)" ]; then
+            echo "gate order: ${#SHARD_GATES[@]} gates listed, ${#ORDERED[@]} to run, same set: ${ORDERED[*]}"
+            SHARD_GATES=("${ORDERED[@]}")
+          else
+            echo "::warning::gate_risk.py returned a different set; running the listed order"
+          fi
+        fi
+        FAIL_FAST_DONE=0
         for g in "${SHARD_GATES[@]}"; do
           echo "::group::$g"
           [ -x "$g" ] || { echo "MISSING or not executable: $g"; rc=1; echo "::endgroup::"; continue; }
@@ -281,6 +303,14 @@ runs:
             echo "::error::$g passed $got gates but $want were expected; a gate did not run"; rc=1
           else
             echo "$g: $got/$want gates passed"
+          fi
+          # FAIL FAST: at this push's first red gate, cancel its other
+          # workflow runs (scripts/ci_fail_fast.sh says why that drops no gate
+          # from what a merge needs). This shard's own gates keep running.
+          if [ "$rc" -ne 0 ] && [ "$FAIL_FAST_DONE" = 0 ] && [ "${{ github.event_name }}" = pull_request ]; then
+            FAIL_FAST_DONE=1
+            GH_TOKEN="${{ github.token }}" HEAD_SHA="${{ github.event.pull_request.head.sha }}" \
+              PR_LABELS="$FAIL_FAST_LABELS" bash scripts/ci_fail_fast.sh || true
           fi
         done
         echo "Per-gate wall time (s), slowest first:"
