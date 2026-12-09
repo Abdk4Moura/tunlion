@@ -3764,7 +3764,13 @@ async fn only_an_exhausted_ladder_raises_the_retirement_level() {
     let g = answering_link(&mut conn, pid).await;
     conn.digest.retired_at.insert(pid.to_string(), (Instant::now(), 2));
     conn.stage_signal(&sdp_from(pid));
-    conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" }));
+    // The digest departure: `known-peer-left` clears the level itself (the
+    // sid is gone for good), which would hide what the stop does with it.
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "user@x", "channel": "ch-x" }));
+    let none = HashSet::new();
+    conn.prune_roster_absent(&none, &none);
+    conn.prune_roster_absent(&none, &none);
+    assert!(conn.builds.departed.contains(pid), "premise: the digest departure was noted");
     conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
     assert!(!conn.links.contains_key(pid), "premise: the departed stop ran");
     assert_eq!(conn.digest.retired_at[pid].1, 2, "a departed stop raised the level");
