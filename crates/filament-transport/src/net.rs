@@ -1454,6 +1454,10 @@ struct RealPeer {
     /// Set once the peer connection and its bridges were handed to
     /// [`teardown`], by [`Peer::close`] or by this peer's drop.
     torn_down: std::sync::atomic::AtomicBool,
+    /// The runtime the peer was built on. A drop can happen on any thread
+    /// (a blocking task, a plain thread, a runtime's own teardown), and the
+    /// close has to be spawned somewhere that is not this thread's context.
+    rt: tokio::runtime::Handle,
     /// Test seam: while held, the negotiation task cannot start an operation,
     /// standing in for a webrtc-rs lock held across an SCTP handshake.
     #[cfg(test)]
@@ -1475,29 +1479,24 @@ impl Drop for RealPeer {
         if self.torn_down.swap(true, Ordering::SeqCst) {
             return;
         }
-        let pc = self.pc.clone();
-        let bridges = self.turn_bridges.clone();
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => {
-                rt.spawn(teardown(pc, bridges));
-            }
-            // No runtime left to close on (process exit): the sockets go
-            // with the process. The bridges at least stop now.
-            Err(_) => {
-                if let Some(b) = bridges {
-                    b.shutdown();
-                }
-            }
-        }
+        // On the runtime the peer was built on, from whatever thread this
+        // drop runs on. A runtime already shut down cancels the task at once:
+        // then the process is ending and its sockets go with it (and the
+        // bridges stop when their last reference, here, drops).
+        self.rt.spawn(teardown(self.pc.clone(), self.turn_bridges.clone()));
     }
 }
 
 /// Once ICE settled on a pair that does not ride a TURN bridge, the bridges
-/// have nothing left to carry: stop them, and their loopback sockets, instead
-/// of holding one per TCP/TLS relay URL for the whole life of the link. A pair
+/// have nothing left to carry: their streams to the TURN servers close and
+/// they refuse further allocations at once ([`TurnBridges::settle`]). A pair
 /// whose local candidate IS a bridged relay keeps them (the relay runs through
-/// them). A later ICE restart then gathers without the TCP/TLS relays; a link
-/// that needs them again is rebuilt, which installs fresh bridges.
+/// them). The loopback listeners stay until the link ends: webrtc-ice keeps
+/// their URLs for every later gathering, so an ICE restart allocates through
+/// them again and must get its answer at once (see `settle`). A restart on a
+/// network that now needs a TCP/TLS relay therefore gets none on this link;
+/// the link is rebuilt when the C3 watchdog or the stall ladder gives up on
+/// it, and the rebuilt peer connection installs fresh bridges.
 async fn trim_settled_bridges(
     pc: std::sync::Weak<RTCPeerConnection>,
     bridges: std::sync::Weak<crate::turn_bridge::TurnBridges>,
@@ -1515,19 +1514,21 @@ async fn trim_settled_bridges(
     if pair.local.typ == RTCIceCandidateType::Relay && bridges.kind_for_port(pair.local.related_port).is_some() {
         return;
     }
-    crate::hooks::debug("tunlion: link settled off the TURN bridges; closing them");
-    bridges.shutdown();
+    crate::hooks::debug("tunlion: link settled off the TURN bridges; closing their streams");
+    bridges.settle();
 }
 
-/// A peer connection under construction: torn down if `connect` returns early.
-struct UnfinishedPc(Option<(Arc<RTCPeerConnection>, Option<Arc<crate::turn_bridge::TurnBridges>>)>);
+/// A peer connection under construction: torn down, on the runtime it was
+/// built on, if `connect` returns early or its future is dropped.
+struct UnfinishedPc(
+    tokio::runtime::Handle,
+    Option<(Arc<RTCPeerConnection>, Option<Arc<crate::turn_bridge::TurnBridges>>)>,
+);
 
 impl Drop for UnfinishedPc {
     fn drop(&mut self) {
-        if let Some((pc, bridges)) = self.0.take() {
-            if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(teardown(pc, bridges));
-            }
+        if let Some((pc, bridges)) = self.1.take() {
+            self.0.spawn(teardown(pc, bridges));
         }
     }
 }
@@ -1821,7 +1822,8 @@ impl Peer {
         );
         // Until the RealPeer below owns it, an early return (a failed offer)
         // must still stop this pc: it may already be gathering.
-        let mut unfinished = UnfinishedPc(Some((pc.clone(), turn_bridges.clone())));
+        let rt = tokio::runtime::Handle::current();
+        let mut unfinished = UnfinishedPc(rt.clone(), Some((pc.clone(), turn_bridges.clone())));
 
         // P2P ICE diagnostic: log gathering state changes to see when/if
         // complete fires vs stalls (used for CI capability-harness debugging).
@@ -1990,7 +1992,7 @@ impl Peer {
         };
         let ops_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ops = worker.clone().spawn(ops_busy.clone());
-        unfinished.0 = None;
+        unfinished.1 = None;
         let real = Box::new(RealPeer {
             id: peer_id.clone(),
             pc: pc.clone(),
@@ -2002,6 +2004,7 @@ impl Peer {
             ops_busy,
             turn_bridges,
             torn_down: std::sync::atomic::AtomicBool::new(false),
+            rt,
             #[cfg(test)]
             hold: worker.hold,
         });
@@ -3462,6 +3465,57 @@ mod direct_route_label_tests {
     fn a_same_host_direct_link_is_direct_over_lo() {
         assert_eq!(direct_route_label("127.0.0.1:52986".parse().unwrap()), "direct over lo");
         assert_eq!(direct_route_label("[::1]:4000".parse().unwrap()), "direct over lo");
+    }
+}
+
+/// An ICE restart after the bridges settled gathers at once. webrtc-ice keeps
+/// the bridged relay URLs for every gathering, so the restart allocates
+/// through the bridges again; a settled bridge must answer that at once. A
+/// closed bridge port instead left each allocation retransmitting for about
+/// 25 s, holding gathering-complete (and any offer waiting on it).
+#[cfg(test)]
+mod bridge_settle_tests {
+    use super::*;
+
+    async fn gathered(pc: &RTCPeerConnection, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if pc.ice_gathering_state() == RTCIceGatheringState::Complete {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn an_ice_restart_after_the_bridges_settle_gathers_at_once() {
+        let sio = Client::offline().await.expect("offline signaling client");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // A closed loopback port: the first allocations are refused fast.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let servers = vec![RTCIceServer {
+            urls: vec![
+                format!("turn:127.0.0.1:{dead}?transport=tcp"),
+                format!("turns:127.0.0.1:{dead}?transport=tcp"),
+            ],
+            username: "u".into(),
+            credential: "p".into(),
+        }];
+        let p = Peer::connect("sid-far".into(), "uid-far".into(), false, servers, false, sio, tx, 1)
+            .await
+            .expect("peer");
+        let pc = p.raw_pc().clone();
+        assert!(gathered(&pc, Duration::from_secs(20)).await, "the first gathering completes");
+        p.as_real().unwrap().turn_bridges.as_ref().expect("bridges installed").settle();
+        let t0 = std::time::Instant::now();
+        pc.restart_ice().await.expect("restart");
+        assert!(
+            gathered(&pc, Duration::from_secs(4)).await,
+            "the restart's gathering is still running after {:?}",
+            t0.elapsed()
+        );
+        p.close().await;
     }
 }
 
