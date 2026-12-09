@@ -122,8 +122,8 @@ pub struct DirEntry {
 }
 
 /// Protocol version this implementation speaks. The server advertises it in
-/// `mount-open-ack`; the client negotiates via `mount-cap-ack`. Both sides can
-/// speak v1 (base64 data) or v2 (binary data frames), selected at mount-open time.
+/// `mount-open-ack`; the client negotiates via `mount-cap-ack`. Both sides
+/// require v2 (binary data frames), selected at mount-open time.
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Default max read/write payload size advertised by the server. Kept well
@@ -156,12 +156,12 @@ pub struct MountCaps {
 }
 
 impl Default for MountCaps {
-    /// Sensible defaults for a v1-only, unix-like server that does not advertise
-    /// any specific capabilities. v2+ servers MUST provide real values from the
+    /// Sensible defaults for a unix-like server that does not advertise any
+    /// specific capabilities. Real servers MUST provide real values from the
     /// OS at mount-open time.
     fn default() -> Self {
         MountCaps {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             case_sensitive: true,
             max_path_len: 4096,
             max_component_len: 255,
@@ -259,8 +259,8 @@ fn forbidden_names_for_os() -> Vec<String> {
 
 // ----------------------------------------------------- binary frame helpers --
 // v2+ frames: JSON line + '\n' + optional 4-byte LE u32 length prefix + raw bytes.
-// Non-data ops omit the binary suffix. This preserves v1 JSON-only framing for ops
-// like GetAttr/ReadDir while letting Read/Write carry raw payloads.
+// Non-data ops omit the binary suffix. This lets Read/Write carry raw payloads
+// while ops like GetAttr/ReadDir stay JSON-only.
 
 /// Encode a frame: header bytes (JSON line + '\n'), optionally followed by a
 /// 4-byte LE u32 length prefix and raw data. Returns the complete frame payload.
@@ -316,9 +316,6 @@ pub struct MountClient {
     rx: mpsc::UnboundedReceiver<Bytes>,
     buf: Vec<u8>,
     next_id: u64,
-    /// True when the server advertised protocol_version >= 2 in mount-open-ack.
-    /// Read/Write payloads use binary frames instead of base64.
-    pub binary_frames: bool,
     /// Server capabilities advertised at mount-open time. Used by the FUSE
     /// adapters to honor transport limits and OS-specific restrictions.
     pub caps: MountCaps,
@@ -354,12 +351,14 @@ pub struct MountClient {
 const MOUNT_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 impl MountClient {
-    /// Create a MountClient that bridges over an L2 mux stream.
-    /// Spawns a background task to pump outgoing frames to the transport.
-    pub fn from_mux(
+    /// Create a MountClient over an L2 mux stream with binary frame support.
+    /// `caps` are the server's advertised MountCaps. Spawns a background task
+    /// to pump outgoing frames to the transport.
+    pub fn from_mux_v2(
         transport: Arc<dyn Transport>,
         sid: u32,
         mut rx: mpsc::Receiver<PipeItem>,
+        caps: MountCaps,
     ) -> Self {
         let (tx_bytes, mut rx_bytes) = mpsc::unbounded_channel::<Vec<u8>>();
         // Bridge: MountClient sends bytes → transport.send_frame
@@ -383,37 +382,22 @@ impl MountClient {
                 }
             }
         });
+        // A zero max-size cap means "unspecified"; fall back to the safe default.
+        let mut caps = caps;
+        if caps.max_read_size == 0 { caps.max_read_size = DEFAULT_MOUNT_MAX_SIZE; }
+        if caps.max_write_size == 0 { caps.max_write_size = DEFAULT_MOUNT_MAX_SIZE; }
         MountClient {
             tx: tx_bytes,
             rx: rx_in,
             buf: Vec::new(),
             next_id: 1,
-            binary_frames: false,
-            caps: MountCaps::default(),
+            caps,
             read_only: false,
             // Captured here because this constructor runs inside the runtime,
             // while call_sync_inner runs on a blocking FUSE thread where
             // Handle::current() is unavailable.
             rt: tokio::runtime::Handle::current(),
         }
-    }
-
-    /// Create a MountClient with binary frame support enabled (protocol v2+).
-    /// `caps` are the server's advertised MountCaps.
-    pub fn from_mux_v2(
-        transport: Arc<dyn Transport>,
-        sid: u32,
-        rx: mpsc::Receiver<PipeItem>,
-        caps: MountCaps,
-    ) -> Self {
-        let mut c = Self::from_mux(transport, sid, rx);
-        c.binary_frames = true;
-        // A zero max-size cap means "unspecified"; fall back to the safe default.
-        let mut caps = caps;
-        if caps.max_read_size == 0 { caps.max_read_size = DEFAULT_MOUNT_MAX_SIZE; }
-        if caps.max_write_size == 0 { caps.max_write_size = DEFAULT_MOUNT_MAX_SIZE; }
-        c.caps = caps;
-        c
     }
 
     /// Explicit local restriction from the authenticated accepted folder mode.
@@ -452,7 +436,6 @@ impl MountClient {
         }
         match (&op, data) {
             (MountOp::Write { size, .. }, Some(bytes)) => {
-                anyhow::ensure!(self.binary_frames, "binary mount write requires protocol v2");
                 anyhow::ensure!(bytes.len() == *size as usize && bytes.len() <= self.caps.max_write_size.min(DEFAULT_MOUNT_MAX_SIZE) as usize,
                     "mount write exceeds negotiated limit or size mismatch");
             }
@@ -483,7 +466,6 @@ impl MountClient {
     /// missing payload or fabricated success after a channel failure.
     pub async fn read_binary(&mut self, fh: u64, offset: u64, size: u32,
         timeout: std::time::Duration, cancel: &crate::driver::Cancellation) -> Result<Bytes> {
-        anyhow::ensure!(self.binary_frames, "binary mount read requires protocol v2");
         let (response, data) = self.call_binary_with_cancel(MountOp::Read { fh, offset, size }, None, timeout, cancel).await?;
         match response.result {
             MountResult::Err(error) => anyhow::bail!("mount read refused ({}): {}", error.code, error.msg),
@@ -501,7 +483,7 @@ impl MountClient {
             if let Some(nl) = self.buf.iter().position(|&byte| byte == b'\n') {
                 anyhow::ensure!(nl <= MAX_HEADER_LEN, "mount response header exceeds limit");
                 let response: MountResponse = serde_json::from_slice(&self.buf[..nl])?;
-                let parsed = if self.binary_frames && response.bin == Some(true) {
+                let parsed = if response.bin == Some(true) {
                     if self.buf.len() >= nl + 5 {
                         let len = u32::from_le_bytes(self.buf[nl+1..nl+5].try_into().expect("four bytes")) as usize;
                         anyhow::ensure!(len <= MAX_FRAME_DATA_LEN, "mount response data exceeds limit");
@@ -560,37 +542,24 @@ impl MountClient {
         let req = MountRequest { id, bin: if has_data { Some(true) } else { None }, op };
         let mut payload = serde_json::to_vec(&req)?;
         payload.push(b'\n');
-        if self.binary_frames {
-            if let Some(d) = data {
-                payload.extend_from_slice(&(d.len() as u32).to_le_bytes());
-                payload.extend_from_slice(d);
-            }
+        if let Some(d) = data {
+            payload.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            payload.extend_from_slice(d);
         }
         self.tx.send(payload).ok();
         loop {
-            if self.binary_frames {
-                let parsed = if let Some((hdr, bin, consumed)) = decode_frame_with_len(&self.buf) {
-                    let resp: MountResponse = serde_json::from_slice(hdr)?;
-                    let bin_data = bin.map(|b| Bytes::copy_from_slice(b));
-                    Some((resp, bin_data, consumed))
-                } else {
-                    None
-                };
-                if let Some((resp, bin_data, consumed)) = parsed {
-                    self.buf.drain(..consumed);
-                    if resp.id == id { return Ok((resp, bin_data)); }
-                    anyhow::ensure!(resp.id < id, "unsolicited future mount response");
-                    continue;
-                }
+            let parsed = if let Some((hdr, bin, consumed)) = decode_frame_with_len(&self.buf) {
+                let resp: MountResponse = serde_json::from_slice(hdr)?;
+                let bin_data = bin.map(|b| Bytes::copy_from_slice(b));
+                Some((resp, bin_data, consumed))
             } else {
-                if let Some(nl) = self.buf.iter().position(|&b| b == b'\n') {
-                    let line: Vec<u8> = self.buf.drain(..nl).collect();
-                    if !self.buf.is_empty() && self.buf[0] == b'\n' { self.buf.remove(0); }
-                    let resp: MountResponse = serde_json::from_slice(&line)?;
-                    if resp.id == id { return Ok((resp, None)); }
-                    anyhow::ensure!(resp.id < id, "unsolicited future mount response");
-                    continue;
-                }
+                None
+            };
+            if let Some((resp, bin_data, consumed)) = parsed {
+                self.buf.drain(..consumed);
+                if resp.id == id { return Ok((resp, bin_data)); }
+                anyhow::ensure!(resp.id < id, "unsolicited future mount response");
+                continue;
             }
             // Bounded wait. See MOUNT_CALL_TIMEOUT: an unbounded blocking_recv
             // here is what made a gone-away peer wedge the mountpoint forever.
@@ -860,10 +829,6 @@ pub struct MountServerConfig {
     pub transport: Arc<dyn Transport>,
     pub sid: u32,
     pub stream: mpsc::Receiver<PipeItem>,
-    /// The negotiated protocol version advertised in `mount-open-ack`.
-    /// v2+ uses binary data frames for Read/Write; v1 uses base64-inside-JSON
-    /// (legacy, no server speaks this by default).
-    pub protocol_version: u32,
     pub read_only: bool,
     /// The admitted peer's device key, for the live-session re-check. `None`
     /// means no resolved identity, which `live_session_cut` treats as
@@ -965,7 +930,6 @@ fn spawn_mount_server_root(
         transport,
         sid,
         stream: mut rx,
-        protocol_version: proto_version,
         read_only,
         device_pub: idev,
         access,
@@ -982,10 +946,9 @@ fn spawn_mount_server_root(
         let mut open_files: HashMap<u64, (std::fs::File, PathBuf)> = HashMap::new();
         let mut next_fh: u64 = 1;
         let mut buf = Vec::new();
-        let v2 = proto_version >= 2;
 
         loop {
-            // In v2, each frame is: JSON line + '\n' + optional (4-byte LE len + data).
+            // Each frame is: JSON line + '\n' + optional (4-byte LE len + data).
             // The JSON line's `\n` delimiter marks the header boundary; if `buf` has
             // enough bytes after it for a length prefix, the frame includes the binary
             // suffix. Drain the complete frame atomically so a raw `\n` byte inside
@@ -995,7 +958,7 @@ fn spawn_mount_server_root(
                     log.debug(&format!("mount: header over {MAX_HEADER_LEN} bytes, closing (sid {sid})"));
                     return;
                 }
-                let frame_end = if v2 && buf.len() >= nl + 1 + 4 {
+                let frame_end = if buf.len() >= nl + 1 + 4 {
                     let len = u32::from_le_bytes([buf[nl + 1], buf[nl + 2], buf[nl + 3], buf[nl + 4]]) as usize;
                     if len > MAX_FRAME_DATA_LEN {
                         // A declared length past anything the server advertised:
@@ -1014,12 +977,9 @@ fn spawn_mount_server_root(
                     nl + 1
                 };
                 let frame: Vec<u8> = buf.drain(..frame_end).collect();
-                let (hdr, bin) = if v2 {
+                let (hdr, bin) = {
                     let (h, b) = decode_frame(&frame);
                     (h, b.map(|d| d.to_vec()))
-                } else {
-                    let end = frame.iter().position(|&b| b == b'\n').unwrap_or(frame.len());
-                    (&frame[..end], None)
                 };
                 let req: MountRequest = match serde_json::from_slice(hdr) {
                     Ok(r) => r,
@@ -1038,7 +998,7 @@ fn spawn_mount_server_root(
                     };
                     let mut header = serde_json::to_vec(&resp).unwrap_or_default();
                     header.push(b'\n');
-                    let payload = if v2 { encode_frame(&header,None) } else { header };
+                    let payload = encode_frame(&header, None);
                     let _ = transport.send_frame(sid,0,&payload).await;
                     let _ = transport.send_control(&serde_json::json!({"type":"l2-close","sid":sid,"err":reason})).await;
                     return;
@@ -1091,7 +1051,7 @@ fn spawn_mount_server_root(
                     };
                     let mut p = serde_json::to_vec(&resp).unwrap_or_default();
                     p.push(b'\n');
-                    let payload = if v2 { encode_frame(&p, None) } else { p };
+                    let payload = encode_frame(&p, None);
                     let _ = transport.send_frame(sid, 0, &payload).await;
                     let _ = transport
                         .send_control(&serde_json::json!({
@@ -1105,20 +1065,16 @@ fn spawn_mount_server_root(
                 let (resp_body, resp_data) = match &root {
                     #[cfg(not(windows))]
                     MountRoot::Path(path) => {
-                        handle_mount_request(path, &mut open_files, &mut next_fh, &req, bin.as_deref(), v2, read_only).await
+                        handle_mount_request(path, &mut open_files, &mut next_fh, &req, bin.as_deref(), read_only).await
                     }
                     #[cfg(windows)]
                     MountRoot::Windows(win) => {
-                        win_at::handle_mount_request_windows(win, &mut open_files, &mut next_fh, &req, bin.as_deref(), v2, read_only)
+                        win_at::handle_mount_request_windows(win, &mut open_files, &mut next_fh, &req, bin.as_deref(), read_only)
                     }
                 };
                 let mut resp_json = serde_json::to_vec(&resp_body).unwrap_or_default();
                 resp_json.push(b'\n');
-                let payload = if v2 {
-                    encode_frame(&resp_json, resp_data.as_deref())
-                } else {
-                    resp_json
-                };
+                let payload = encode_frame(&resp_json, resp_data.as_deref());
                 if transport.send_frame(sid, 0, &payload).await.is_err() { return; }
             }
 
@@ -1151,17 +1107,15 @@ fn spawn_mount_server_root(
     })
 }
 
-/// Handle one mount request. Returns the JSON response body and (for Read ops
-/// under v2+) a binary data payload the server will attach as a frame suffix.
-/// `write_data` is the binary payload decoded from a v2 Write request frame;
-/// `v2` controls whether Read data is returned through the binary suffix.
+/// Handle one mount request. Returns the JSON response body and, for Read ops,
+/// a binary data payload the server attaches as a frame suffix.
+/// `write_data` is the binary payload decoded from a Write request frame.
 async fn handle_mount_request(
     root: &PathBuf,
     open_files: &mut HashMap<u64, (std::fs::File, PathBuf)>,
     next_fh: &mut u64,
     req: &MountRequest,
     write_data: Option<&[u8]>,
-    v2: bool,
     read_only: bool,
 ) -> (MountResponse, Option<Vec<u8>>) {
     // Read-only enforcement (fleet-auto-trusted share mounts): reject every
@@ -1201,7 +1155,7 @@ async fn handle_mount_request(
         MountOp::Open { path, flags } => (do_open(root, path, *flags, open_files, next_fh), None),
         MountOp::Read { fh, offset, size } => {
             match do_read(open_files, *fh, *offset, *size) {
-                Ok((v, bytes)) => (Ok(v), if v2 { Some(bytes) } else { None }),
+                Ok((v, bytes)) => (Ok(v), Some(bytes)),
                 Err(e) => (Err(e), None),
             }
         }
@@ -2915,7 +2869,6 @@ mod win_at {
         next_fh: &mut u64,
         req: &super::MountRequest,
         write_data: Option<&[u8]>,
-        v2: bool,
         read_only: bool,
     ) -> (super::MountResponse, Option<Vec<u8>>) {
         use super::{
@@ -2988,7 +2941,7 @@ mod win_at {
                 }
                 MountOp::Read { fh, offset, size } => match do_read(open_files, *fh, *offset, *size)
                 {
-                    Ok((value, bytes)) => Ok((value, if v2 { Some(bytes) } else { None })),
+                    Ok((value, bytes)) => Ok((value, Some(bytes))),
                     Err(error) => Err(error),
                 },
                 MountOp::Write { fh, offset, .. } => {
@@ -4011,13 +3964,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn mount_caps_default_is_v1() {
-        let caps = MountCaps::default();
-        assert_eq!(caps.protocol_version, 1);
-        assert!(!caps.supports_symlinks);
-    }
-
-    #[test]
     fn protocol_version_is_two() {
         assert_eq!(PROTOCOL_VERSION, 2);
     }
@@ -4032,21 +3978,6 @@ pub(crate) mod tests {
     fn parse_mount_caps_rejects_null() {
         let err = parse_mount_caps(serde_json::Value::Null).unwrap_err().to_string();
         assert!(err.contains("did not advertise"));
-    }
-
-    #[test]
-    fn parse_mount_caps_rejects_v1() {
-        let json = serde_json::json!({
-            "protocol_version": 1,
-            "case_sensitive": true,
-            "max_path_len": 4096,
-            "max_component_len": 255,
-            "supports_symlinks": true,
-            "supports_hardlinks": false,
-            "supports_fifo": false
-        });
-        let err = parse_mount_caps(json).unwrap_err().to_string();
-        assert!(err.contains("version 1 unsupported"));
     }
 
     #[test]
@@ -4325,7 +4256,6 @@ pub(crate) mod tests {
             transport: Arc::new(ChanTransport { frames: ftx, controls: ctx }),
             sid: 9,
             stream: rx,
-            protocol_version: 2,
             read_only: false,
             device_pub: Some(PEER),
             access: Some(crate::l2::StreamRecheck {
@@ -4420,7 +4350,6 @@ pub(crate) mod tests {
             transport: transport.clone(),
             sid: 9,
             stream: rx,
-            protocol_version: 2,
             read_only: false,
             device_pub: Some([7; 32]),
             access: None,

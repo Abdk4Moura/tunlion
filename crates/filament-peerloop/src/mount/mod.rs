@@ -111,7 +111,6 @@ pub async fn handle_mount_open(
         .await;
     let transport = t.clone();
     let spawn_sid = sid;
-    let proto_version = caps.protocol_version;
     // The authenticated key the engine admitted, for the live recheck: the
     // session cut and the engine's answer to the same folders question.
     let spawn_idev = conn.authenticated_device_key(pid);
@@ -125,7 +124,6 @@ pub async fn handle_mount_open(
         transport,
         sid: spawn_sid,
         stream: rx,
-        protocol_version: proto_version,
         read_only: false,
         device_pub: spawn_idev,
         access,
