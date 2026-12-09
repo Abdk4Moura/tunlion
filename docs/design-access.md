@@ -300,7 +300,9 @@ signs as a batch:
   but no user verification, from before that was required) do not stop its
   store from opening: those that only take authority away (revocations,
   removals, freezes, nevers, key revocations, departures) still count on
-  their signature; those that grant are ignored. New ones arriving by gossip
+  their signature, together with the key declarations their signer rests on;
+  those that grant are ignored. A credential removal that keeps keys counts
+  as a grant here. New ones arriving by gossip
   are refused, whatever they do.
 - A device marked "only accept decisions made on this device" (opt-in, for
   shared or family machines) refuses remote grants, exceptions and remote
