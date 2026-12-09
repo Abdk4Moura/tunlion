@@ -127,6 +127,9 @@ pub(crate) const KEY_REASON: &str = "make a join key";
 /// `key create` without a terminal, where this device holds no Touch ID key.
 pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID, which this device does not hold; run `tunlion key create` at its terminal, or pass --phrase-file -";
 
+/// `key create` from a served shell or exec.
+pub(crate) const KEY_SERVED: &str = "refused: a join key is made only by someone at this device, never from a remote session";
+
 /// No proof was named on the command line: without a terminal, Touch ID is
 /// then the only signer. Pure.
 pub(crate) fn touch_id_only(auth: &OwnerAuthArgs) -> bool {
@@ -144,6 +147,9 @@ pub(crate) async fn key_create_cmd(
     auth: OwnerAuthArgs,
     json_output: bool,
 ) -> Result<()> {
+    // A served shell or exec never makes a join key, on any path (an
+    // accident guard on the session marker; lockdown_off::refuse_served).
+    crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), KEY_SERVED)?;
     let groups = key_groups(&groups)?;
     let uses = key_uses(uses, reusable)?;
     let now = now_utc_secs();
@@ -181,7 +187,6 @@ pub(crate) async fn key_create_cmd(
     // served session is refused before any prompt; the phrase and the key
     // held in a file are never used here.
     let (signed, counter) = if !can_prompt && touch_id_only(&auth) {
-        crate::lockdown_off::refuse_served()?;
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
@@ -497,6 +502,8 @@ mod tests {
         assert_eq!(KEY_REASON, "make a join key");
         assert!(KEY_NEEDS_TOUCH_ID.starts_with("refused: without a terminal"));
         assert!(!KEY_NEEDS_TOUCH_ID.contains("tlk_"), "no secret in a hint");
+        let e = crate::lockdown_off::served_refusal(true, KEY_SERVED).unwrap_err().to_string();
+        assert!(e.contains("never from a remote session"), "{e}");
     }
 
     #[test]

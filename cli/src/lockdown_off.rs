@@ -140,23 +140,42 @@ pub(crate) fn approve_here(approval: Option<&Value>) -> Result<(), String> {
 /// started cannot pass for something else.
 fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str, at_terminal: bool) -> Result<(PublicKey, Vec<u8>)> {
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    let touch_id = touch_id_here(dir);
     let what = approves(target);
+    dispatch_approval(
+        at_terminal,
+        touch_id_here(dir),
+        || crate::touchid::sign_bytes(dir, message, &what, &verifier),
+        || {
+            let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
+            let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
+                .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+            let sk = phrase.signing_key();
+            Ok((sk.public_key(), sk.sign(message).to_vec()))
+        },
+    )
+}
+
+/// Run the one signer `approver` picks: without a terminal the phrase
+/// signer is never called, whatever else holds. Pure but for the signers.
+pub(crate) fn dispatch_approval<T>(
+    at_terminal: bool,
+    touch_id: bool,
+    touch: impl FnOnce() -> Result<T>,
+    phrase: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     match approver(at_terminal, touch_id) {
-        Approver::None => return Err(err(ExitKind::Denied, NEEDS_TOUCH_ID)),
+        Approver::None => Err(err(ExitKind::Denied, NEEDS_TOUCH_ID)),
         Approver::TouchId => {
             if at_terminal {
                 crate::ui::say(&format!("  {}", prompt_line(true)));
             }
-            return crate::touchid::sign_bytes(dir, message, &what, &verifier);
+            touch()
         }
-        Approver::Phrase => crate::ui::say(&format!("  {}", prompt_line(false))),
+        Approver::Phrase => {
+            crate::ui::say(&format!("  {}", prompt_line(false)));
+            phrase()
+        }
     }
-    let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
-    let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
-        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-    let sk = phrase.signing_key();
-    Ok((sk.public_key(), sk.sign(message).to_vec()))
 }
 
 /// Whether this Mac holds the Touch ID owner key, with the helper this build
@@ -203,14 +222,24 @@ pub(crate) fn prompt_name(device: &str) -> Option<&str> {
 
 /// A served shell or exec never turns lockdown off, nor raises the prompt
 /// that would: refused before anything is asked.
-pub(crate) fn refuse_served() -> Result<()> {
-    served_refusal(std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some())
+///
+/// An accident guard, not a boundary: it reads the served-session marker,
+/// which a process can drop (`env -u`, a `setsid` orphan). The boundary is
+/// the person's finger at every signature, and the prompt naming the action.
+fn refuse_served() -> Result<()> {
+    served_refusal(served_marked(), crate::settings::LOCKDOWN_REMOTE_OFF)
 }
 
-/// The refusal for a process a served session started (`marked`). Pure.
-pub(crate) fn served_refusal(marked: bool) -> Result<()> {
+/// This process carries the served-session marker.
+pub(crate) fn served_marked() -> bool {
+    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
+}
+
+/// The refusal `why` for a process a served session started (`marked`).
+/// Pure.
+pub(crate) fn served_refusal(marked: bool, why: &str) -> Result<()> {
     if marked {
-        return Err(err(ExitKind::Denied, crate::settings::LOCKDOWN_REMOTE_OFF));
+        return Err(err(ExitKind::Denied, why.to_string()));
     }
     Ok(())
 }
@@ -434,6 +463,30 @@ mod tests {
         assert!(crate::exit_codes::classify_text(NEEDS_TOUCH_ID) == ExitKind::Denied);
     }
 
+    /// The dispatch itself: without a terminal the phrase signer is never
+    /// called, with or without Touch ID; at a terminal it is called only
+    /// when there is no Touch ID key.
+    #[test]
+    fn without_a_terminal_the_phrase_prompt_is_never_reached() {
+        use std::cell::Cell;
+        for touch_id in [false, true] {
+            let (t, p) = (Cell::new(0), Cell::new(0));
+            let r = dispatch_approval(false, touch_id, || { t.set(t.get() + 1); Ok(1) }, || { p.set(p.get() + 1); Ok(2) });
+            assert_eq!(p.get(), 0, "no terminal, touch_id={touch_id}: the phrase signer ran");
+            assert_eq!(t.get(), usize::from(touch_id));
+            assert_eq!(r.is_ok(), touch_id);
+            if !touch_id {
+                assert!(r.unwrap_err().to_string().contains("only with Touch ID"));
+            }
+        }
+        let (t, p) = (Cell::new(0), Cell::new(0));
+        let _ = dispatch_approval(true, false, || { t.set(t.get() + 1); Ok(1) }, || { p.set(p.get() + 1); Ok(2) });
+        assert_eq!((t.get(), p.get()), (0, 1));
+        let (t, p) = (Cell::new(0), Cell::new(0));
+        let _ = dispatch_approval(true, true, || { t.set(t.get() + 1); Ok(1) }, || { p.set(p.get() + 1); Ok(2) });
+        assert_eq!((t.get(), p.get()), (1, 0));
+    }
+
     /// The prompt names the device by a plain name only; this device is
     /// "this Mac" (or this PC, this machine).
     #[test]
@@ -449,9 +502,9 @@ mod tests {
     /// A served session is refused before any prompt.
     #[test]
     fn a_served_session_is_refused_before_any_prompt() {
-        let e = served_refusal(true).unwrap_err().to_string();
+        let e = served_refusal(true, crate::settings::LOCKDOWN_REMOTE_OFF).unwrap_err().to_string();
         assert!(e.contains("never from a remote session"), "{e}");
-        assert!(served_refusal(false).is_ok());
+        assert!(served_refusal(false, crate::settings::LOCKDOWN_REMOTE_OFF).is_ok());
     }
 
     /// A replayed approval is refused: its challenge was used up the first
