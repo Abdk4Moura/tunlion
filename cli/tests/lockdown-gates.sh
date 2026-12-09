@@ -77,10 +77,11 @@ fi
 
 # A remote shell leaves a process behind in its own session and exits.
 fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
-  shell alpha -- "setsid sh -c 'echo \$\$ > $WORK/orphan.pid; exec sleep 1000' </dev/null >/dev/null 2>&1 &" </dev/null
+  shell alpha -- "setsid sh -c 'echo \$\$ > $WORK/orphan.pid; exec sleep 1000' </dev/null >/dev/null 2>&1 & sleep 2" </dev/null
+fs_out >"$WORK/orphan.out"
 for _ in $(seq 1 20); do [ -s "$WORK/orphan.pid" ] && break; sleep 0.5; done
 ORPHAN=$(cat "$WORK/orphan.pid" 2>/dev/null)
-echo "## left-behind process: ${ORPHAN:-none}"
+echo "## left-behind process: ${ORPHAN:-none} ($(tail -2 "$WORK/orphan.out" | tr '\n' ' '))"
 
 say B
 at_alpha set lockdown on >"$WORK/on.out" 2>&1; on_rc=$?
