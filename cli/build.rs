@@ -132,7 +132,7 @@ fn main() {
     // key support: it never runs an unchecked helper.
     println!("cargo:rerun-if-env-changed=TUNLION_FIDO_HELPER");
     if matches!(os.as_str(), "linux" | "macos") {
-        if let Ok(helper) = std::env::var("TUNLION_FIDO_HELPER").map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
+        if let Some(helper) = std::env::var("TUNLION_FIDO_HELPER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
             println!("cargo:rerun-if-changed={helper}");
             let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
             let covered = fido_digest::covered_bytes(&bytes).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
