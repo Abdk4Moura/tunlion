@@ -353,6 +353,9 @@ fn the_target_its_owner_and_the_asker_sign_answers() {
         interfaces: BTreeMap::new(),
         overlays: Vec::new(),
         seen: BTreeMap::new(),
+        me: None,
+        departure_window: 3,
+        first_sight: BTreeMap::new(),
         window: 10,
     };
     let local = BTreeMap::new();
