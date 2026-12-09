@@ -31,9 +31,17 @@ PINTOOL=$BASE/lwa/target/release/examples/change_pin_hid
 
 VK=$BASE/target-vk/release/virt-key; VKD=$J/vk
 start_key() {
+  # Exactly one software key: a leftover one (another run's, with its own PIN)
+  # would answer instead.
+  sudo -n pkill -f 'target-vk/release/virt-key' 2>/dev/null; sleep 1
   mkdir -p $VKD; sudo -n $VK $VKD >> $out/vk.log 2>&1 &
   sleep 2
-  for h in /sys/class/hidraw/hidraw*; do grep -q "tunlion virtual security key" $h/device/uevent 2>/dev/null && sudo -n chmod 0666 /dev/$(basename $h); done
+  n=0
+  for h in /sys/class/hidraw/hidraw*; do
+    grep -q "tunlion virtual security key" $h/device/uevent 2>/dev/null && { sudo -n chmod 0666 /dev/$(basename $h); n=$((n+1)); }
+  done
+  echo "software keys present: $n" >> $out/stages.log
+  [ "$n" = 1 ] || { echo "expected exactly one software key" >> $out/stages.log; exit 1; }
 }
 touch_key() { touch $VKD/touch; }
 
@@ -42,7 +50,8 @@ T="tmux -L rk"
 pane() { $T capture-pane -p -t rk; }
 waitfor() { for i in $(seq 1 ${2:-60}); do pane | grep -qF -- "$1" && return 0; sleep 1; done; echo "TIMEOUT waiting for: $1" >> $out/stages.log; return 1; }
 cap() { pane > $out/cap-$1.txt; }
-run() { $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }
+# Each step starts at a fresh shell prompt, whatever the last one left.
+run() { $T send-keys -t rk C-c; sleep 0.5; $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }
 
 stage setup
 $J/bin/tunlion setup --yes --posture files --phrase-out $J/phrase.txt > $out/setup.log 2>&1 < /dev/null; echo "exit $?" >> $out/setup.log
