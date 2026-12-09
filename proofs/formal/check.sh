@@ -41,12 +41,13 @@ echo "== 2. mutants of the fixed design (each must fail)"
 # Each mutant must (a) break the unbounded proof and (b) give a reachable
 # trace (BMC) violating the named headline property.
 mutants='self-left-counts|    require v ~= d;||no_self_evict
-no-own-evidence|    require win(heard(v,d), clk(v));||single_member_cannot_evict
+no-own-evidence|    require win(heard(v,d), clk(v));||no_eviction_without_own_silence
 future-left|    require le(t, clk(v)) & ~le(t, heard(v,d));|    require ~le(t, heard(v,d));|no_future_or_backdated_left
 backdated-left|    require le(t, clk(v)) & ~le(t, heard(v,d));|    require le(t, clk(v));|no_future_or_backdated_left
 watch-start-once|    watch(d) := t;||sleep_safe
 refusal-is-silence|    heard(v,d) := clk(v);|    if link_up(v,d) { heard(v,d) := clk(v); }|refusal_not_silence_sign
-floor-from-any-signer|    require honest(v) & time_obj(c,t) & cred_live(v,c) & le(clk(v), t);|    require honest(v) & le(clk(v), t);|no_time_warp'
+floor-from-any-signer|    require honest(v) & time_obj(c,t) & cred_live(v,c) & le(clk(v), t);|    require honest(v) & le(clk(v), t);|no_time_warp
+settle-by-recorder-at|# A9-FIRST-SIGHT: no action re-settles an admission after first sight.|action resettle(v:device, d:device, rd:device, td:time, e:device, re:device, te:time) = { require honest(v) & admitted(v,d) & e ~= d & holds_redeem(v,d,rd,td) & holds_redeem(v,e,re,te) & owner_enr(v,re) & le(te,td) & te ~= td; surplus(v,d) := true; } export resettle|no_displacement'
 while IFS='|' read -r name line repl prop; do
   python3 - "$here/membership.ivy" "$work/m.ivy" "$name" "$line" "$repl" <<'PY'
 import sys

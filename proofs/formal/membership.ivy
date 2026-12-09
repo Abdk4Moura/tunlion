@@ -85,6 +85,9 @@ relation owner_enr(V:device, S:device)  # V's rank engine: S owner-enrolled, unc
 relation cred_live(V:device, C:cred)    # V's rank engine: C live
 relation admitted(V:device, D:device)   # D admitted (Enrol, or a recorded redemption) in V's view
 relation recorded(V:device, D:device, R:device) # R recorded D's redemption, in V's view
+relation surplus(V:device, D:device)    # D's redemption is beyond the key's use count, in V's view
+relation redeem_obj(D:device, R:device, T:time) # Redeem of D recorded (signed) by R, claimed time T
+relation holds_redeem(V:device, D:device, R:device, T:time)
 relation evicted(V:device, D:device)    # membership ended by a peer departure record
 relation evicted_by(V:device, D:device, S:device, T:time) # ghost: which record did it
 relation self_departed(V:device, D:device) # ended by D's own departure (signed by D)
@@ -113,6 +116,9 @@ after init {
     cred_live(V,C) := false;
     admitted(V,D) := false;
     recorded(V,D,R) := false;
+    surplus(V,D) := false;
+    redeem_obj(D,R,T) := false;
+    holds_redeem(V,D,R,T) := false;
     evicted(V,D) := false;
     evicted_by(V,D,S,T) := false;
     self_departed(V,D) := false;
@@ -226,15 +232,49 @@ action set_cred_live(v:device, c:cred, b:bool) = {
     cred_live(v,c) := b;
 }
 
-# Enrolment with owner proof, or auth-key redemption recorded by an
-# owner-enrolled member (the adversary may record redemptions too). FIX (A9):
-# use counts are settled at first sight by the judge, so a later redemption
-# never displaces an admission.
-action admit(v:device, d:device, r:device) = {
-    require owner_enr(v,r);
-    admitted(v,d) := true;
+# Auth-key redemption. An honest recorder records at its own clock; a
+# recorder key the adversary holds records any device at any claimed time
+# (backdated included), for any token it holds.
+action honest_record(r:device, d:device) = {
+    require honest(r) & ~asleep(r);
+    redeem_obj(d,r,clk(r)) := true;
+}
+
+action adv_record(a:device, d:device, t:time) = {
+    require ~honest(a);
+    redeem_obj(d,a,t) := true;
+}
+
+action deliver_redeem(v:device, d:device, r:device, t:time) = {
+    require redeem_obj(d,r,t);
+    holds_redeem(v,d,r,t) := true;
+}
+
+# FIX (A9): the use count is settled at FIRST SIGHT by the judge. When V
+# first sees a valid redemption of D, it admits D, or (key used up: `full`,
+# any outcome) marks it surplus; that decision is never revisited by a later
+# or backdated redemption of another device.
+action admit(v:device, d:device, r:device, t:time, full:bool) = {
+    require honest(v) & holds_redeem(v,d,r,t) & owner_enr(v,r);
+    require ~admitted(v,d) & ~surplus(v,d);
+    if full { surplus(v,d) := true; } else { admitted(v,d) := true; }
     recorded(v,d,r) := true;
 }
+
+# Further recorders of an admitted device (each one's cut ends it, below).
+action record_more(v:device, d:device, r:device, t:time) = {
+    require honest(v) & admitted(v,d) & holds_redeem(v,d,r,t) & owner_enr(v,r);
+    recorded(v,d,r) := true;
+}
+
+# Enrolment with owner proof.
+action enrol(v:device, d:device, c:cred) = {
+    require honest(v) & cred_live(v,c);
+    admitted(v,d) := true;
+    surplus(v,d) := false;
+}
+
+# A9-FIRST-SIGHT: no action re-settles an admission after first sight.
 
 # ---------------------------------------------------------------------------
 # Gossip delivery and evaluation in an honest view
@@ -302,6 +342,11 @@ export cred_time
 export set_owner_enr
 export set_cred_live
 export admit
+export honest_record
+export adv_record
+export deliver_redeem
+export record_more
+export enrol
 export deliver_left
 export evict
 export self_depart
@@ -317,10 +362,16 @@ export time_floor
 # membership (hence its identity) in its own view.
 invariant [no_self_evict] honest(D) -> ~evicted(D,D)
 
-# SINGLE-MEMBER-CANNOT-EVICT: whatever any set of non-credential signers
-# signs, a peer departure counts in an honest view only when that view's own
-# liveness evidence agrees (D unheard by the viewer for the whole window).
-invariant [single_member_cannot_evict]
+# NO-EVICTION-WITHOUT-OWN-SILENCE (the precise form of "a single member
+# cannot evict"): whatever any set of non-credential signers signs, alone or
+# colluding, a peer departure about D counts in an honest view V only when V
+# is not D and V's OWN liveness evidence agrees (V has not heard D, live or
+# refused, for the whole window). A viewer that never links to D directly
+# has, legitimately, not heard it: counting D stale there is by design
+# ("claims are local"), affects only that viewer's own view, and is undone the
+# moment it hears D. D's OWN membership and identity can never be ended by
+# any peer (no_self_evict, identity_owner_only).
+invariant [no_eviction_without_own_silence]
     honest(V) & evicted(V,D) -> V ~= D & win(heard(V,D), clk(V))
 
 # Corollary, LIVE-LINK-NOT-LAPSED: a device heard right now is not evicted.
@@ -355,6 +406,10 @@ invariant [owner_only_destruction]
 invariant [identity_owner_only]
     honest(D) & (evicted(D,D) | self_departed(D,D) | cut(D,D) | expired(D,D))
     -> (exists C. cut_by(D,D,C) & signed_cut(C)) | le(expiry(D), clk(D)) | down(D)
+
+# NO-DISPLACEMENT (A9): an admitted device is never made a surplus use by a
+# later or backdated redemption, in any honest view, its own included.
+invariant [no_displacement] honest(V) & admitted(V,D) -> ~surplus(V,D)
 
 # NO-ROLLBACK: a departure record that counts is dated no later than the
 # viewer's clock (a future-dated record is inert) and strictly after the

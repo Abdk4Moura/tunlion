@@ -88,6 +88,9 @@ relation owner_enr(V:device, S:device)  # V's rank engine: S owner-enrolled, unc
 relation cred_live(V:device, C:cred)    # V's rank engine: C live
 relation admitted(V:device, D:device)   # D admitted (Enrol, or a recorded redemption) in V's view
 relation recorded(V:device, D:device, R:device) # R recorded D's redemption, in V's view
+relation surplus(V:device, D:device)    # D's redemption is beyond the key's use count, in V's view
+relation redeem_obj(D:device, R:device, T:time) # Redeem of D recorded (signed) by R, claimed time T
+relation holds_redeem(V:device, D:device, R:device, T:time)
 relation evicted(V:device, D:device)    # membership ended by a peer departure record
 relation evicted_by(V:device, D:device, S:device, T:time) # ghost: which record did it
 relation self_departed(V:device, D:device) # ended by D's own departure (signed by D)
@@ -116,6 +119,9 @@ after init {
     cred_live(V,C) := false;
     admitted(V,D) := false;
     recorded(V,D,R) := false;
+    surplus(V,D) := false;
+    redeem_obj(D,R,T) := false;
+    holds_redeem(V,D,R,T) := false;
     evicted(V,D) := false;
     evicted_by(V,D,S,T) := false;
     self_departed(V,D) := false;
@@ -151,7 +157,8 @@ action wake(d:device, t:time) = {
     asleep(d) := false;
     clk(d) := t;
     wake_at(d) := t;
-    # CURRENT: the watch start is set once at daemon start (dispatch.rs:1492).
+    # CURRENT: the watch start is set once at daemon start
+    # (crates/filament-peerloop/src/recv/dispatch.rs:1492).
 }
 
 # ---------------------------------------------------------------------------
@@ -233,15 +240,60 @@ action set_cred_live(v:device, c:cred, b:bool) = {
     cred_live(v,c) := b;
 }
 
-# Enrolment with owner proof, or auth-key redemption recorded by an
-# owner-enrolled member (the adversary may record redemptions too). FIX (A9):
-# use counts are settled at first sight by the judge, so a later redemption
-# never displaces an admission.
-action admit(v:device, d:device, r:device) = {
-    require owner_enr(v,r);
-    admitted(v,d) := true;
+# Auth-key redemption. An honest recorder records at its own clock; a
+# recorder key the adversary holds records any device at any claimed time
+# (backdated included), for any token it holds.
+action honest_record(r:device, d:device) = {
+    require honest(r) & ~asleep(r);
+    redeem_obj(d,r,clk(r)) := true;
+}
+
+action adv_record(a:device, d:device, t:time) = {
+    require ~honest(a);
+    redeem_obj(d,a,t) := true;
+}
+
+action deliver_redeem(v:device, d:device, r:device, t:time) = {
+    require redeem_obj(d,r,t);
+    holds_redeem(v,d,r,t) := true;
+}
+
+# FIX (A9): the use count is settled at FIRST SIGHT by the judge. When V
+# first sees a valid redemption of D, it admits D, or (key used up: `full`,
+# any outcome) marks it surplus; that decision is never revisited by a later
+# or backdated redemption of another device.
+action admit(v:device, d:device, r:device, t:time, full:bool) = {
+    require honest(v) & holds_redeem(v,d,r,t) & owner_enr(v,r);
+    require ~admitted(v,d) & ~surplus(v,d);
+    if full { surplus(v,d) := true; } else { admitted(v,d) := true; }
     recorded(v,d,r) := true;
 }
+
+# Further recorders of an admitted device (each one's cut ends it, below).
+action record_more(v:device, d:device, r:device, t:time) = {
+    require honest(v) & admitted(v,d) & holds_redeem(v,d,r,t) & owner_enr(v,r);
+    recorded(v,d,r) := true;
+}
+
+# Enrolment with owner proof.
+action enrol(v:device, d:device, c:cred) = {
+    require honest(v) & cred_live(v,c);
+    admitted(v,d) := true;
+    surplus(v,d) := false;
+}
+
+# CURRENT (engine.rs:658-690, 675-683): use counts are settled by the
+# recorder's `at`, recomputed on every evaluation. Shown for a single-use
+# key: a redemption of another device with an earlier `at`, recorded by any
+# owner-enrolled member (a stolen member key may backdate it), makes D surplus
+# (KEY_USED_UP), in every view including D's own (authkey_access.rs:1138-1156).
+action resettle(v:device, d:device, rd:device, td:time, e:device, re:device, te:time) = {
+    require honest(v) & admitted(v,d) & e ~= d;
+    require holds_redeem(v,d,rd,td) & holds_redeem(v,e,re,te) & owner_enr(v,re);
+    require le(te,td) & te ~= td;
+    surplus(v,d) := true;
+}
+export resettle
 
 # ---------------------------------------------------------------------------
 # Gossip delivery and evaluation in an honest view
@@ -317,6 +369,11 @@ export cred_time
 export set_owner_enr
 export set_cred_live
 export admit
+export honest_record
+export adv_record
+export deliver_redeem
+export record_more
+export enrol
 export deliver_left
 export evict
 export self_depart
@@ -330,11 +387,14 @@ export member_floor
 # ===========================================================================
 # The same safety properties as membership.ivy, one per line. Each must FAIL.
 invariant [no_self_evict] honest(D) -> ~evicted(D,D)
-invariant [single_member_cannot_evict] honest(V) & evicted(V,D) -> V ~= D & win(heard(V,D), clk(V))
+invariant [no_self_evict_by_honest_member] honest(D) & honest(S) -> ~evicted_by(D,D,S,T)
+invariant [no_eviction_without_own_silence] honest(V) & evicted(V,D) -> V ~= D & win(heard(V,D), clk(V))
 invariant [live_link_not_lapsed] honest(V) & heard(V,D) = clk(V) -> ~evicted(V,D)
 invariant [refusal_not_silence_sign] honest(M) & M ~= D & left_obj(M,D,T) & contact(M,D,T0) & le(T0,T) & T0 ~= T -> win(T0,T)
+invariant [refusal_not_silence_count] honest(V) & evicted(V,D) & contact(V,D,T0) -> win(T0, clk(V))
 invariant [sleep_safe] honest(M) & M ~= D & left_obj(M,D,T) & le(wake_at(M),T) -> win(wake_at(M),T)
+invariant [owner_only_destruction] honest(V) & honest(D) & (evicted(V,D) | self_departed(V,D) | cut(V,D) | expired(V,D)) -> (exists C. cut_by(V,D,C) & signed_cut(C)) | le(expiry(D), clk(V)) | down(D) | (V ~= D & win(heard(V,D), clk(V)))
 invariant [identity_owner_only] honest(D) & (evicted(D,D) | self_departed(D,D) | cut(D,D) | expired(D,D)) -> (exists C. cut_by(D,D,C) & signed_cut(C)) | le(expiry(D), clk(D)) | down(D)
+invariant [no_displacement] honest(V) & admitted(V,D) -> ~surplus(V,D)
 invariant [no_future_or_backdated_left] honest(V) & evicted_by(V,D,S,T) -> le(T, clk(V)) & ~le(T, heard(V,D))
 invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
-invariant [no_self_evict_by_honest_member] honest(D) & honest(S) -> ~evicted_by(D,D,S,T)
