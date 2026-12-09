@@ -119,6 +119,16 @@ pub fn bare_domain(mesh: &str) -> String {
 /// Characters in the mesh label: 50 bits.
 pub const MESH_LABEL_LEN: usize = 10;
 
+/// How native tools spell a device here: `<name>.<mesh name>`, or the bare
+/// name while no mesh name is set. Pure.
+pub fn device_host(name: &str, mesh: Option<&str>) -> String {
+    let name = name.to_ascii_lowercase();
+    match mesh {
+        Some(m) => format!("{name}.{m}"),
+        None => name,
+    }
+}
+
 /// The mesh label, for LOCAL resolution only (`<device>.<label>` on the
 /// mesh's own devices): the first 50 bits of the mesh root (the genesis
 /// credential's fingerprint, which every member holds as its mesh ID), in
