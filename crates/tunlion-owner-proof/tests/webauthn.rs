@@ -143,6 +143,11 @@ fn w3c_none_es256_without_uv_is_refused_by_the_default_owner_check() {
     let v = OwnerVerifier::new(example_org());
     assert_eq!(v.check, UserCheck::Verification);
     assert_eq!(verify(&v.rp, &w3c_none(), v.check), Err(Error::UserNotVerified));
+}
+
+#[test]
+fn a_uv_assertion_passes_the_default_owner_check_s_uv_rule() {
+    let v = OwnerVerifier::new(example_org());
     // A UV assertion (16.4's flags carry UV) passes the UV check itself; it
     // is refused for being cross-origin, which is a different check.
     assert_eq!(verify(&v.rp, &w3c_cross_origin(), v.check), Err(Error::CrossOrigin));
