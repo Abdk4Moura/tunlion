@@ -245,7 +245,7 @@ fn run_verified(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
     // No environment: nothing can be preloaded or injected into the process
     // the PIN passes through (LD_PRELOAD, DYLD_INSERT_LIBRARIES, ...). The
     // helper needs none of it (D-Bus and BlueZ have fixed system paths).
-    let child = std::process::Command::new(&verified.path)
+    let child = crate::platform::command(&verified.path)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
