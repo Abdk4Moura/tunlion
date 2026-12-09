@@ -23,7 +23,7 @@ class DemoAsks {
         CoreOwnerAskHistoryRow("Add nas to your devices", "Accepted", 0, "Tue 8 Dec 19:12"),
         CoreOwnerAskHistoryRow("Make a join key", "Declined", 0, "Tue 8 Dec 11:40"),
         CoreOwnerAskHistoryRow("Turn lockdown off on build-01", "Expired", 0, "Mon 7 Dec 22:05"),
-        CoreOwnerAskHistoryRow("Freeze nas", "Not shown: rate limited", 0, "Mon 7 Dec 09:31"),
+        CoreOwnerAskHistoryRow("Freeze nas", "Not shown: asked too often", 0, "Mon 7 Dec 09:31"),
     )
 
     private fun ask(id: String, asker: String, fp8: String, title: String, detail: List<String>, warn: String?,
@@ -51,11 +51,12 @@ class DemoAsks {
         val a = asks[i]
         val (state, result, line) = when {
             !accept -> Triple(CoreOwnerAskState.DECLINED, CoreOwnerAskResult.DECLINED, "Declined. Nothing was signed.")
-            number != a.right -> Triple(CoreOwnerAskState.DECLINED, CoreOwnerAskResult.WRONG_NUMBER, "Declined. Nothing was signed.")
+            number != a.right -> Triple(CoreOwnerAskState.DECLINED, CoreOwnerAskResult.WRONG_NUMBER, "That isn't the number on ${a.asker}. Nothing was signed.")
             else -> Triple(CoreOwnerAskState.ACCEPTED, CoreOwnerAskResult.ACCEPTED, "Accepted. Sent to ${a.asker}.")
         }
         asks[i] = a.copy(card = a.card.copy(state = state, stateLine = line))
-        history.add(0, CoreOwnerAskHistoryRow(a.card.title, if (state == CoreOwnerAskState.ACCEPTED) "Accepted" else "Declined", 0, "Today"))
+        history.add(0, CoreOwnerAskHistoryRow(a.card.title, if (state == CoreOwnerAskState.ACCEPTED) "Accepted" else "Declined", 0,
+            java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"))))
         generation++
         return CoreOwnerAskAnswer(result, line)
     }
@@ -65,6 +66,6 @@ class DemoAsks {
     @Synchronized fun freeze(deviceKey: String): String {
         flooded = false
         generation++
-        return "Demo mode: nothing is sent or changed."
+        return "old-desktop is frozen. Its sessions are closing now."
     }
 }

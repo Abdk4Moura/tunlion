@@ -72,8 +72,8 @@ interface TunlionCore {
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't add devices")
     /**
      * Ask my phone (frozen API v1, 10.3): asks from the owner's devices that this phone's
-     * owner key can approve. Every word comes from the core. Null when this build has no
-     * ask engine; the app then shows nothing for asks.
+     * owner key can approve. Every word comes from the core. Null when the core can't
+     * read them; the app then shows nothing for asks.
      */
     suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = null
     /** Moves whenever [ownerAsks] would change; cheap enough to poll every 2 s. */

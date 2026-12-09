@@ -159,6 +159,7 @@ class ChipSigner : OwnerSigner {
                 .setTitle(prompt.title)
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
                 .setNegativeButton("Cancel", executor) { _, _ -> answer.complete(Result.failure(OwnerSignException.Cancelled())) }
+            if (prompt.subtitle.isNotEmpty()) builder.setSubtitle(prompt.subtitle)
             if (prompt.detail.isNotEmpty()) builder.setDescription(prompt.detail)
             builder.build().authenticate(BiometricPrompt.CryptoObject(signature), cancel, executor,
                 object : BiometricPrompt.AuthenticationCallback() {

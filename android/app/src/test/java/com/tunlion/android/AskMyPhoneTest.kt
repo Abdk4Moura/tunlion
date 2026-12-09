@@ -63,6 +63,7 @@ class AskMyPhoneTest {
         val before = asks.generation()
         val a = asks.answer(c.askId, wrong, true)
         assertEquals(CoreOwnerAskResult.WRONG_NUMBER, a.result)
+        assertEquals("That isn't the number on laptop. Nothing was signed.", a.line)
         assertEquals(CoreOwnerAskState.DECLINED, asks.asks().cards.first().state)
         assertNotEquals(before, asks.generation())
         assertEquals(CoreOwnerAskResult.GONE, asks.answer(c.askId, c.choices[1], true).result)
