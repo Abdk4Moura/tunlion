@@ -353,14 +353,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 OutlinedButton(onClick = { perform({ core.stop() }) }, enabled = !busy) { Text("Confirm receiver is off") }
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
-                                SecondaryText("This phone is joined through stored device records. No local owner identity fingerprint is present.")
+                                SecondaryText("This phone joined through another device. It holds no owner key.")
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Eyebrow("DEVICES", Modifier.weight(1f))
-                                TextButton(onClick = { navigate(Screen.PAIR) }) { Text("Add device") }
+                                Eyebrow("Your devices", Modifier.weight(1f))
+                                TextButton(onClick = { navigate(Screen.PAIR) }) { Text("Connect a device") }
                             }
                             if (status.devices.isEmpty()) {
                                 Text("No other devices yet.", style = MaterialTheme.typography.titleMedium)
-                                SecondaryText("No stored device relationships. Fleet discovery and enrollment are not connected yet. File codes work without adding a device.")
+                                SecondaryText("Connect one, or use Files to send and receive with a one-time code.")
                             }
                             status.devices.forEach { device ->
                                 key(device.id) { DeviceRow(device) {
@@ -465,11 +465,11 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
                         Screen.SETTINGS -> {
-                            Eyebrow("THIS PHONE")
+                            Eyebrow("This phone")
                             DetailRow("Name", status.deviceName ?: android.os.Build.MODEL)
                             DetailRow("Identity", when (status.identityState) {
                                 CoreIdentityState.LOCAL -> status.fingerprint ?: "Local identity"
-                                CoreIdentityState.JOINED -> "Joined device; no local owner fingerprint"
+                                CoreIdentityState.JOINED -> "Joined; no owner key on this phone"
                                 CoreIdentityState.BLANK -> "Not set up"
                                 CoreIdentityState.LOADING -> "Not read yet"
                             })
@@ -481,7 +481,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }) { Text("Notification settings") }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
                             HorizontalDivider(color = colors.outline)
-                            Eyebrow("EXPERIMENTAL")
+                            Eyebrow("Experimental")
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text("Shake to give feedback", fontWeight = FontWeight.Medium)
@@ -493,11 +493,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             OutlinedButton(onClick = onFeedback, shape = RoundedCornerShape(7.dp)) { Text("Give feedback") }
                             HorizontalDivider(color = colors.outline)
-                            Eyebrow("ABOUT")
-                            SecondaryText("Tunlion for Android · Preview\nNo account. Your devices, your permissions.")
-                            SecondaryText(if (status.engineLinked) "Backend: shared native core (UniFFI). No CLI subprocess." else "Native core has not been opened yet.")
-                            SecondaryText("Availability uses a foreground notification. Android can still stop the app or enforce background limits. Transfers do not resume automatically after process death. Reopen Tunlion, inspect Files, then retry any unacknowledged transfer.")
-                            SecondaryText("Recovery phrase import is not connected yet. Do not uninstall or clear app storage to troubleshoot an existing identity.")
+                            Eyebrow("About")
+                            SecondaryText("tunlion for Android, preview\nNo account. Your devices, your permissions.")
+                            SecondaryText("Android can stop tunlion in the background. A transfer that stops isn't resumed: open Files and send it again.")
+                            SecondaryText("Restoring from the recovery phrase isn't available on this phone yet, so don't uninstall tunlion or clear its storage: that would lose this phone's identity.")
                         }
                     }
                 }
@@ -537,17 +536,17 @@ private fun Availability(status: CoreStatus, busy: Boolean, onChange: (Boolean) 
             colors = tunlionSwitchColors(),
             modifier = Modifier.semantics { contentDescription = "Make this phone available" })
     }
-    SecondaryText("Availability accepts inbox transfers only. This phone does not serve a terminal or expose folders. Turn it off before using a file code; the native core currently runs one engine at a time.")
+    SecondaryText("While on, your devices can send files to this phone. It never serves a shell or folders. Turn it off before using a one-time code.")
 }
 
 @Composable
 private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Title("Your files,\ndirect to this phone.", "Create an identity, then send or receive files with a transfer code. Native device enrollment is still being connected.")
-        PrimaryButton("Device enrollment options", onClick = onJoin)
+        Title("Your devices,\nwith no account.", "Set this phone up as your first device, or join with a code or an invitation.")
+        PrimaryButton("I have a code or an invitation", onClick = onJoin)
         OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            shape = RoundedCornerShape(7.dp), border = BorderStroke(1.dp, colors.outline)) { Text("Set up my first device", color = colors.onBackground) }
+            shape = RoundedCornerShape(7.dp), border = BorderStroke(1.dp, colors.outline)) { Text("Set up this phone as my first device", color = colors.onBackground) }
         SecondaryText("No account. Nothing uploaded to a cloud drive.")
     }
 }
@@ -573,64 +572,64 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
             }
         }
     }
-    var carrier by rememberSaveable { mutableStateOf("Spoken code") }
-    var relationship by rememberSaveable { mutableStateOf("My device") }
+    var carrier by rememberSaveable { mutableStateOf("A code") }
+    var relationship by rememberSaveable { mutableStateOf("One of my devices") }
     fun selectCarrier(next: String) {
         carrier = next
-        if (next != "Invitation file" && relationship == "Temporary worker") relationship = "My device"
+        if (next != "An invitation file" && relationship == "A temporary device") relationship = "One of my devices"
     }
-    Title("How are you\nconnecting?", "Carrier first. A spoken code, invitation file or nearby discovery carries the request; only a signed invitation or core acknowledgment can establish a relationship.")
-    Eyebrow("CARRIER")
+    Title("Join with a code\nor an invitation", "Nothing is joined until you see who invited this phone and choose Join.")
+    Eyebrow("What you have")
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(carrier == "Spoken code", { selectCarrier("Spoken code") },
-            label = { Text("Spoken code") }, enabled = !busy)
-        FilterChip(carrier == "Invitation file", { selectCarrier("Invitation file") },
-            label = { Text("Invitation file") }, enabled = !busy)
+        FilterChip(carrier == "A code", { selectCarrier("A code") },
+            label = { Text("A code") }, enabled = !busy)
+        FilterChip(carrier == "An invitation file", { selectCarrier("An invitation file") },
+            label = { Text("An invitation file") }, enabled = !busy)
     }
     SecondaryText(when (carrier) {
-        "Spoken code" -> "A spoken code is a carrier fact only. It cannot select or prove a relationship."
-        else -> if (supported) "The shared core reads and verifies the invitation file. You see its signed facts before anything is joined."
-            else "Invitation preview is not linked in this build. No file is read and nothing is joined."
+        "A code" -> "Type the code exactly as you were given it."
+        else -> if (supported) "Choose the file. You see who invited this phone, and what it may do, before anything is joined."
+            else "Invitations can't be opened in this version. Nothing is read or joined."
     })
-    if (carrier == "Spoken code") {
+    if (carrier == "A code") {
         OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            label = { Text("Device code") }, placeholder = { Text("brave-otter-3141") },
+            label = { Text("Code") }, placeholder = { Text("brave-otter-3141") },
             textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
             shape = RoundedCornerShape(7.dp), enabled = codeSupported && !busy,
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
-        SecondaryText("A spoken code never selects or proves a relationship. Temporary worker requires a signed invitation file.")
-        if (!codeSupported) SecondaryText("Spoken-code enrollment is not linked in this build. Use an invitation file, or Files for a one-time transfer code.")
+        SecondaryText("A code can't make this phone a temporary device: that needs an invitation file.")
+        if (!codeSupported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
     } else {
         InvitationReview(core, invitation, deviceName, busy, enabled = supported,
             onChooseFile = { invitationPicker.launch(arrayOf("*/*")) }, onJoin = onJoinInvitation)
         readError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
-    Eyebrow("INTENDED RELATIONSHIP")
-    SecondaryText("This choice is an intent only, not a signed fact. It records no relationship and grants no permission.")
-    listOf("My device", "Someone else's", "Temporary worker").forEach { choice ->
-        val optionEnabled = !busy && (choice != "Temporary worker" || carrier == "Invitation file")
+    Eyebrow("Who it's for")
+    SecondaryText("For your reference only: the invitation itself says what this phone becomes.")
+    listOf("One of my devices", "Someone else", "A temporary device").forEach { choice ->
+        val optionEnabled = !busy && (choice != "A temporary device" || carrier == "An invitation file")
         Row(Modifier.fillMaxWidth().clickable(enabled = optionEnabled) { relationship = choice }.padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
             RadioButton(relationship == choice, onClick = { relationship = choice }, enabled = optionEnabled)
             Text(choice, color = if (optionEnabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (choice == "Temporary worker" && carrier != "Invitation file") {
+            if (choice == "A temporary device" && carrier != "An invitation file") {
                 Spacer(Modifier.width(8.dp))
                 SecondaryText("invitation file only")
             }
         }
     }
     SecondaryText(when (relationship) {
-        "My device" -> "Fleet discovery and inbox transfers by default. No terminal or folder authority."
-        "Someone else's" -> "External pair with explicitly confirmed permissions, not fleet membership."
-        else -> "Temporary access must have a bounded expiry confirmed by the core. Invitation file only."
+        "One of my devices" -> "It finds your other devices and receives files from them. No shell or folders."
+        "Someone else" -> "You share only what you both confirm. It doesn't join your devices."
+        else -> "Its access ends at a time the invitation sets. Invitation file only."
     })
     if (!supported) {
-        SecondaryText("Enrollment review is unavailable until the shared core exposes enrollment facts. These choices do not record a relationship or grant permission. Use Files for a one-time transfer code.")
+        SecondaryText("Joining can't be reviewed in this version, so these choices record nothing. Use Files to receive with a one-time code.")
         // The core's own reason. Not a client guess about why invitations are off.
-        unsupportedReason?.let { SecondaryText("The core reports: $it") }
+        unsupportedReason?.let { SecondaryText("Reason: $it") }
     }
-    SecondaryText("The actual relationship is shown only after the core verifies signed enrollment facts. Nearby enrollment is not supported in this build.")
-    if (carrier == "Spoken code") PrimaryButton("Review enrollment", busy, enabled = codeSupported && code.isNotBlank(),
+    SecondaryText("What this phone becomes is shown from the signed invitation, before you join.")
+    if (carrier == "A code") PrimaryButton("Join with this code", busy, enabled = codeSupported && code.isNotBlank(),
         onClick = { onJoin(code.trim(), true) })
 }
 
@@ -671,52 +670,56 @@ internal fun InvitationReview(core: TunlionCore, invitation: ByteArray?, default
             "The invitation could not be previewed. Nothing was joined.")) }
     }
     OutlinedButton(onClick = onChooseFile, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text(if (invitation == null) "Choose invitation file" else "Choose another invitation file") }
+        shape = RoundedCornerShape(7.dp)) { Text(if (invitation == null) "Choose the invitation file" else "Choose another file") }
     // The carrier text above already explains an unlinked build.
     if (!enabled) return
     val preview = (result as? InvitationPreviewResult.Previewed)?.preview
     when (val current = result) {
-        null -> SecondaryText(if (invitation == null) "Nothing is joined until the core shows the invitation and you confirm."
-            else "The core is reading the invitation…")
+        null -> SecondaryText(if (invitation == null) "Nothing is joined until you see the invitation and choose Join."
+            else "Reading the invitation…")
         is InvitationPreviewResult.Failed -> {
-            Eyebrow("CORE COULD NOT PREVIEW")
+            Eyebrow("Couldn't open this invitation")
             Text(current.failure.message, color = MaterialTheme.colorScheme.error)
         }
         is InvitationPreviewResult.Previewed -> {
             val facts = current.preview
-            Eyebrow("INVITATION PREVIEW")
-            DetailRow("Owner", facts.ownerName)
-            DetailRow("Relationship", invitationRelationshipLabel(facts.relationship))
-            DetailRow("Requested capabilities",
-                if (facts.requestedCapabilities.isEmpty()) "None listed" else facts.requestedCapabilities.joinToString("\n"))
-            DetailRow("Expires", java.time.Instant.ofEpochSecond(facts.expires).toString())
-            DetailRow("Max offline", "${facts.maxOffline} seconds")
-            DetailRow("Uses", if (facts.reusable) "Reusable" else facts.maxUses?.toString() ?: "Not stated")
-            DetailRow("Ephemeral", if (facts.ephemeral) "Yes" else "No")
-            DetailRow("Expired", if (facts.expired) "Yes" else "No")
+            Eyebrow("The invitation")
+            DetailRow("From", facts.ownerName)
+            DetailRow("This phone becomes", invitationRelationshipLabel(facts.relationship))
+            DetailRow("Access asked for",
+                if (facts.requestedCapabilities.isEmpty()) "Nothing beyond joining" else facts.requestedCapabilities.joinToString("\n"))
+            DetailRow("Invitation ends", whenWords(facts.expires))
+            DetailRow("Can be offline for", spanWords(facts.maxOffline))
+            DetailRow("Can be used", when {
+                facts.reusable -> "More than once"
+                facts.maxUses == 1L -> "Once"
+                facts.maxUses != null -> "${facts.maxUses} times"
+                else -> "Not stated"
+            })
+            DetailRow("Temporary", if (facts.ephemeral) "Yes" else "No")
             if (facts.relationship == InvitationRelationship.TEMPORARY_WORKER)
-                SecondaryText("The core reports temporary-worker access. It is bounded by the signed expiry above.")
-            if (facts.expired) Text("The core reports this invitation has expired. It cannot be joined.",
+                SecondaryText("This phone would be a temporary device: its access ends when the invitation says.")
+            if (facts.expired) Text("This invitation has ended, so it can't be used. Ask its owner for a new one.",
                 color = MaterialTheme.colorScheme.error)
-            SecondaryText("These are the requested capabilities as signed, not a confirmation that any action will work. The intended relationship on this screen records nothing.")
+            SecondaryText("This is what the invitation asks for, as signed. Each device still decides what it allows.")
         }
     }
     OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        label = { Text("This device's name") }, shape = RoundedCornerShape(7.dp), enabled = !busy,
+        label = { Text("This phone's name") }, shape = RoundedCornerShape(7.dp), enabled = !busy,
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
     val joinable = preview != null && !preview.expired
-    PrimaryButton("Join with this invitation", busy, enabled = joinable, onClick = {
+    PrimaryButton("Join", busy, enabled = joinable, onClick = {
         val bytes = invitation
         if (bytes != null && preview != null && !preview.expired) onJoin(bytes, name)
     })
 }
 
 private fun invitationRelationshipLabel(relationship: InvitationRelationship) = when (relationship) {
-    InvitationRelationship.ORDINARY_PAIR -> "Ordinary pair"
-    InvitationRelationship.OWN_DEVICE -> "Own device"
-    InvitationRelationship.OTHER_PERSON -> "Other person"
-    InvitationRelationship.TEMPORARY_WORKER -> "Temporary worker"
-    InvitationRelationship.UNKNOWN -> "Not stated in the invitation"
+    InvitationRelationship.ORDINARY_PAIR -> "A paired device"
+    InvitationRelationship.OWN_DEVICE -> "One of their devices"
+    InvitationRelationship.OTHER_PERSON -> "A device they share access with"
+    InvitationRelationship.TEMPORARY_WORKER -> "A temporary device"
+    InvitationRelationship.UNKNOWN -> "Not stated"
 }
 
 private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) =
@@ -864,7 +867,7 @@ private fun DeviceDetails(
             "The native core could not read this device's local policy. Nothing was changed.")) }
     }
     SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
-    DetailRow("Relationship", relationshipLabel(device.relationship))
+    DetailRow("This phone becomes", relationshipLabel(device.relationship))
     device.expiry?.let { DetailRow("Expiry recorded by core", it) }
     if (device.revoked) SecondaryText("Revoked on this receiver. This does not acknowledge remote removal or termination of every active session.")
     Eyebrow("ACCESS FACTS")
