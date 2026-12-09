@@ -86,6 +86,8 @@ relation displayed(S:device, A:device, D:device) # S's screen shows the number o
 relation shown(C:cred, A:device, D:device)     # ghost: C's phone showed the card for A's ask to cut D
 relation accepted(C:cred, A:device, D:device)  # ghost: the person matched the number and accepted
 relation accepted_at(C:cred, S:device, A:device, D:device) # ghost: ... reading the number on S's screen
+relation signed_via(C:cred, A:device, D:device) # ghost: C signed the cut of D for A's ask
+relation ask_signed(C:cred, D:device)          # ghost: C signed the cut of D through some ask
 relation signed_cut(C:cred)                   # ghost: C signed some destructive object
 relation time_obj(C:cred, T:time)             # a credential-signed object carrying time T (floor source)
 
@@ -125,6 +127,8 @@ after init {
     ask_obj(A,D) := false;
     displayed(S,A,D) := false;
     accepted_at(C,S,A,D) := false;
+    signed_via(C,A,D) := false;
+    ask_signed(C,D) := false;
     shown(C,A,D) := false;
     accepted(C,A,D) := false;
     time_obj(C,T) := false;
@@ -271,6 +275,8 @@ action ask_sign(c:cred, a:device, d:device) = {
     require accepted(c,a,d);
     cut_obj(c,d) := true;
     signed_cut(c) := true;
+    signed_via(c,a,d) := true;
+    ask_signed(c,d) := true;
 }
 
 # A credential signs an object carrying a time. The owner's clock obeys A2;
@@ -500,7 +506,8 @@ invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
 
 # ONLY-SIGNS-WHAT-IT-SHOWED ("Ask my phone", ASK-SHOWN): an honest chip key
 # signs a cut only after its phone showed that cut and the person accepted it.
-invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> exists A. accepted(C,A,D) & shown(C,A,D) & ask_obj(A,D)
+invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> ask_signed(C,D)
+invariant [ask_signs_only_accepted] signed_via(C,A,D) -> accepted(C,A,D) & shown(C,A,D) & ask_obj(A,D)
 
 # NUMBER-MATCH: a person who accepts while reading an honest device's screen
 # accepts that device's own ask: another device's ask cannot pass for it.
