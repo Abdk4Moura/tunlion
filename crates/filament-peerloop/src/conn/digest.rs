@@ -376,10 +376,24 @@ impl Conn {
             self.roster.remove(pid);
             self.direct.webrtc_only.remove(pid);
             self.digest.roster_absent.remove(pid);
+            if self.links.contains_key(pid) {
+                self.builds.departed.insert(pid.clone());
+            }
             self.log.debug(&format!("roster: forgot {pid} (absent from two digests)"));
         }
         let roster = &self.roster;
         self.digest.roster_absent.retain(|pid, _| roster.contains_key(pid));
+        // The ladder's per-sid facts outlive no link: keep them bounded.
+        let links = &self.links;
+        let pending = &self.direct_pending;
+        self.builds.departed.retain(|pid| links.contains_key(pid));
+        self.builds.no_offer_once.retain(|pid| links.contains_key(pid));
+        self.builds
+            .detour_attempts
+            .retain(|pid, _| links.contains_key(pid) || pending.contains_key(pid));
+        self.builds
+            .sdp_heard
+            .retain(|pid| links.contains_key(pid) || roster.contains_key(pid));
         gone
     }
 
