@@ -240,7 +240,11 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -250,9 +254,35 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
 
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
