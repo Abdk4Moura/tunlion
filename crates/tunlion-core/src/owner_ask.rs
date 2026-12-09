@@ -72,6 +72,8 @@ pub enum OwnerAskResult {
     KeyNotCounting,
     KeyUnusable,
     AcceptedUndelivered,
+    /// The chip did not sign this time; the card stays open to try again.
+    ChipFailed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -107,6 +109,7 @@ pub mod lines {
     pub const GONE: &str = "No longer waiting";
     pub const KEY_NOT_COUNTING: &str = "This phone's owner key doesn't count now. Nothing was signed.";
     pub const KEY_UNUSABLE: &str = "This phone's owner key needs setting up again.";
+    pub const CHIP_FAILED: &str = "This phone's security chip didn't sign. Nothing was signed. Try again.";
     pub const REPLACED: &str = "Replaced by a newer request";
     pub const WITHDRAWN: &str = "Withdrawn";
     pub const EXPIRED: &str = "Expired";
@@ -175,13 +178,24 @@ fn at_text(at: u64, now: u64, utc_offset_minutes: i32) -> String {
 pub(crate) fn asks(dir: &Path, utc_offset_minutes: i32) -> Result<OwnerAsks, CoreError> {
     let (_, me) = me(dir)?;
     let now = filament_peerloop::access_store::now_utc_secs();
-    let b = book::update(dir, now, |_| ()).map(|_| book::load(dir)).map_err(|e| CoreError::Io(e.to_string()))?;
+    let b = book::update(dir, now, |b| {
+        if b.offset_minutes != Some(utc_offset_minutes) {
+            b.offset_minutes = Some(utc_offset_minutes);
+        }
+        b.clone()
+    })
+    .map_err(|e| CoreError::Io(e.to_string()))?;
     let mut cards = Vec::new();
     let mut notices = Vec::new();
     for t in &b.to_me {
         let (Some(asker), Ok(raw)) = (key_of(&t.asker), hex::decode(&t.ask)) else { continue };
         let Ok(ask) = Signed::decode(&raw) else { continue };
-        let Ok(card) = oa::phone_card(dir, &me, &ask, utc_offset_minutes) else { continue };
+        let card = if t.state == book::ToMeState::Open {
+            oa::phone_card(dir, &me, &ask, utc_offset_minutes)
+        } else {
+            oa::phone_card_closed(dir, &me, &ask, utc_offset_minutes)
+        };
+        let Ok(card) = card else { continue };
         let id = ask.hash();
         let who = name(dir, &asker);
         let (state, state_line) = match t.state {
@@ -305,10 +319,19 @@ pub(crate) fn answer(
         decline(dir, &id, DeclineReason::KeyNotCounting, now)?;
         return done(OwnerAskResult::KeyNotCounting, lines::KEY_NOT_COUNTING.into());
     };
+    // The asker must still be one of the owner's uncut devices, and this
+    // phone still its receiver, in this phone's own view at signing time.
+    if !still_routed(dir, &me, &asker) {
+        return done(OwnerAskResult::Gone, lines::GONE.into());
+    }
     let ask = Signed::decode(&hex::decode(&t.ask).map_err(|e| CoreError::Io(e.to_string()))?)
         .map_err(|_| CoreError::Io("the held ask does not decode".into()))?;
-    let card = oa::phone_card(dir, &me, &ask, 0).map_err(|_| CoreError::Refused("this phone can't show that change".into()))?;
-    let prompt = OwnerPrompt { title: card.title, detail: card.detail.join("\n"), subtitle: card.sub };
+    // The prompt is the card as shown: the same function and the same offset.
+    let offset = b.offset_minutes.unwrap_or(0);
+    let card = oa::phone_card(dir, &me, &ask, offset).map_err(|_| CoreError::Refused("this phone can't show that change".into()))?;
+    let prompt = OwnerPrompt { title: card.title, detail: oa::prompt_detail(&card.detail), subtitle: card.sub };
+    let signer = Recording { inner: signer, last: std::sync::Mutex::new(None) };
+    let signer = &signer;
     let key = PublicKey { alg: tunlion_objects::Alg::P256, key: public.to_vec() };
     let signed = match oa::payload(&ask) {
         Some(AskPayload::Object(o)) => owner_key::chip_sign(&public, (**o).clone(), signer, prompt).map(Approval::Object),
@@ -321,10 +344,13 @@ pub(crate) fn answer(
     let approval = match signed {
         Ok(a) => a,
         Err(CoreError::Cancelled) => return done(OwnerAskResult::Cancelled, lines::CANCELLED.into()),
-        Err(_) => {
+        // Only a key the platform says is gone ends the ask; anything else
+        // leaves the card open to try again.
+        Err(_) if signer.invalidated() => {
             decline(dir, &id, DeclineReason::KeyUnusable, now)?;
             return done(OwnerAskResult::KeyUnusable, lines::KEY_UNUSABLE.into());
         }
+        Err(_) => return done(OwnerAskResult::ChipFailed, lines::CHIP_FAILED.into()),
     };
     // ASK-BIND: what was signed is exactly what was asked.
     if let (Approval::Object(s), Some(AskPayload::Object(o))) = (&approval, oa::payload(&ask)) {
@@ -341,6 +367,36 @@ pub(crate) fn answer(
         // Closed while the prompt was up (withdrawn, replaced or expired):
         // the signature is dropped here, never sent.
         done(OwnerAskResult::AcceptedUndelivered, lines::undelivered(&who))
+    }
+}
+
+/// Whether `asker` still asks and this phone still receives, in this phone's
+/// own view now.
+fn still_routed(dir: &Path, me: &DeviceKey, asker: &DeviceKey) -> bool {
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return false };
+    let (b, now) = oa::bridged(ps.store(), Some(me), ps.local_state(), filament_peerloop::access_store::now_utc_secs());
+    let engine = oa::engine_of(&b, now);
+    oa::receivers_in(ps.store(), &engine, asker).iter().any(|(d, _)| d == me)
+}
+
+/// The app's signer, noting whether the platform said the key is gone.
+struct Recording<'a> {
+    inner: &'a dyn OwnerSigner,
+    last: std::sync::Mutex<Option<bool>>,
+}
+
+impl Recording<'_> {
+    fn invalidated(&self) -> bool {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) == Some(true)
+    }
+}
+
+impl OwnerSigner for Recording<'_> {
+    fn sign(&self, message: Vec<u8>, prompt: OwnerPrompt) -> Result<Vec<u8>, crate::owner_key::OwnerSignError> {
+        let r = self.inner.sign(message, prompt);
+        let gone = matches!(r, Err(crate::owner_key::OwnerSignError::KeyInvalidated));
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(gone);
+        r
     }
 }
 
@@ -395,12 +451,12 @@ mod tests {
     struct SoftChip {
         key: SigningKey,
         prompts: Mutex<Vec<OwnerPrompt>>,
-        cancel: Mutex<bool>,
+        fail: Mutex<Option<crate::owner_key::OwnerSignError>>,
     }
 
     impl SoftChip {
         fn new(seed: u8) -> SoftChip {
-            SoftChip { key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(), prompts: Mutex::new(Vec::new()), cancel: Mutex::new(false) }
+            SoftChip { key: SigningKey::from_bytes(&[seed; 32].into()).unwrap(), prompts: Mutex::new(Vec::new()), fail: Mutex::new(None) }
         }
         fn public(&self) -> [u8; 33] {
             self.key.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
@@ -410,8 +466,8 @@ mod tests {
     impl OwnerSigner for SoftChip {
         fn sign(&self, message: Vec<u8>, prompt: OwnerPrompt) -> Result<Vec<u8>, crate::owner_key::OwnerSignError> {
             self.prompts.lock().unwrap().push(prompt);
-            if std::mem::take(&mut *self.cancel.lock().unwrap()) {
-                return Err(crate::owner_key::OwnerSignError::Cancelled);
+            if let Some(e) = self.fail.lock().unwrap().take() {
+                return Err(e);
             }
             let sig: Signature = self.key.sign(&message);
             Ok(sig.to_der().as_bytes().to_vec())
@@ -499,9 +555,12 @@ mod tests {
         assert_eq!(deliver_ask(m, mac, p, phone), "card");
         assert_eq!(deliver_ask(m, mac, p, phone), "duplicate", "a re-push shows nothing new");
 
-        let asks = asks(p, 0).unwrap();
+        // The app's offset (UTC+2): the card, its notification and the
+        // prompt all render with it.
+        let asks = asks(p, 120).unwrap();
         let card = &asks.cards[0];
         assert_eq!(card.title, "Add a device (02020202) to your devices");
+        assert_eq!((asks.notices[0].title.as_str(), asks.notices[0].body.as_str()), (card.title.as_str(), card.sub.as_str()));
         assert!(card.choices.contains(&started.number) && card.choices.len() == 3);
         assert_eq!(asks.notices[0].public_text, PUBLIC_TEXT);
 
@@ -510,7 +569,7 @@ mod tests {
         let prompts = chip.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "one touch");
         assert_eq!((prompts[0].title.as_str(), prompts[0].subtitle.as_str()), (card.title.as_str(), card.sub.as_str()));
-        assert_eq!(prompts[0].detail, card.detail.join("\n"));
+        assert_eq!(prompts[0].detail, oa::prompt_detail(&card.detail));
 
         deliver_reply(p, phone, m, mac);
         match oa::poll_ask(m, &started.ask_id, now) {
@@ -560,7 +619,7 @@ mod tests {
         let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })), now).unwrap();
         deliver_ask(m, mac, p, phone);
         let id = asks(p, 0).unwrap().cards[0].ask_id.clone();
-        *chip.cancel.lock().unwrap() = true;
+        *chip.fail.lock().unwrap() = Some(crate::owner_key::OwnerSignError::Cancelled);
         assert_eq!(answer(p, &id, started.number, true, &chip).unwrap().result, OwnerAskResult::Cancelled);
         assert_eq!(asks(p, 0).unwrap().cards[0].state, OwnerAskState::Open);
         oa::withdraw_ask(m, &started.ask_id).unwrap();
@@ -596,6 +655,76 @@ mod tests {
             }
             e => panic!("{e:?}"),
         }
+    }
+
+    /// C1: an end on the card and in the prompt is the same local time.
+    #[test]
+    fn the_prompt_uses_the_cards_offset() {
+        let (phone_dir, phone, mac_dir, mac, chip) = pair();
+        let (p, m) = (phone_dir.path(), mac_dir.path());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        let until = now + 3 * 86_400;
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Enrol { device: [5; 32], until: Some(until) })), now).unwrap();
+        deliver_ask(m, mac, p, phone);
+        let card = asks(p, 330).unwrap().cards.remove(0);
+        answer(p, &card.ask_id, started.number, true, &chip).unwrap();
+        let prompt = chip.prompts.lock().unwrap()[0].clone();
+        assert_eq!(prompt.detail, oa::prompt_detail(&card.detail), "same words, same offset");
+        let utc = asks(p, 0).unwrap();
+        assert_ne!(utc.cards[0].detail, card.detail, "the offset is really applied");
+    }
+
+    /// A transient chip error leaves the card open; only an invalidated key
+    /// ends the ask with key_unusable.
+    #[test]
+    fn only_an_invalidated_key_ends_the_ask() {
+        let (phone_dir, phone, mac_dir, mac, chip) = pair();
+        let (p, m) = (phone_dir.path(), mac_dir.path());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })), now).unwrap();
+        deliver_ask(m, mac, p, phone);
+        let id = asks(p, 0).unwrap().cards[0].ask_id.clone();
+        *chip.fail.lock().unwrap() = Some(crate::owner_key::OwnerSignError::Failed { reason: "busy".into() });
+        assert_eq!(answer(p, &id, started.number, true, &chip).unwrap().result, OwnerAskResult::ChipFailed);
+        assert_eq!(asks(p, 0).unwrap().cards[0].state, OwnerAskState::Open, "try again");
+        *chip.fail.lock().unwrap() = Some(crate::owner_key::OwnerSignError::KeyInvalidated);
+        assert_eq!(answer(p, &id, started.number, true, &chip).unwrap().result, OwnerAskResult::KeyUnusable);
+        assert_eq!(asks(p, 0).unwrap().cards[0].state, OwnerAskState::Declined);
+        deliver_reply(p, phone, m, mac);
+        assert!(matches!(
+            oa::poll_ask(m, &started.ask_id, now),
+            oa::AskEvent::Declined { reason: oa::DeclineReason::KeyUnusable, .. }
+        ));
+    }
+
+    /// The asker cut after the card appeared: the phone signs nothing.
+    #[test]
+    fn a_cut_asker_gets_no_signature() {
+        let (phone_dir, phone, mac_dir, mac, chip) = pair();
+        let (p, m) = (phone_dir.path(), mac_dir.path());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })), now).unwrap();
+        deliver_ask(m, mac, p, phone);
+        let id = asks(p, 0).unwrap().cards[0].ask_id.clone();
+        // the owner freezes the Mac with the phone's own key, from the flood row
+        freeze_device(p, &hex::encode(mac), &chip).unwrap();
+        let before = chip.prompts.lock().unwrap().len();
+        assert_eq!(answer(p, &id, started.number, true, &chip).unwrap().result, OwnerAskResult::Gone);
+        assert_eq!(chip.prompts.lock().unwrap().len(), before, "no prompt");
+    }
+
+    /// An expired card stays, reading Expired, instead of vanishing.
+    #[test]
+    fn an_expired_card_reads_expired() {
+        let (phone_dir, phone, mac_dir, mac, _chip) = pair();
+        let (p, m) = (phone_dir.path(), mac_dir.path());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        oa::start_ask(m, AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })), now).unwrap();
+        deliver_ask(m, mac, p, phone);
+        book::update(p, now, |b| b.to_me[0].received -= oa::ASK_TTL as u64).unwrap();
+        let cards = asks(p, 0).unwrap().cards;
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].state, cards[0].state_line.as_deref()), (OwnerAskState::Expired, Some(lines::EXPIRED)));
     }
 
     /// Only the owner's devices ask: a device the phone's store does not hold

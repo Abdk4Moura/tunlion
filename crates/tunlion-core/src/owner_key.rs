@@ -69,10 +69,15 @@ pub enum OwnerSignError {
     /// The person cancelled the prompt, or the prompt was dismissed.
     #[error("cancelled")]
     Cancelled,
-    /// The key could not sign: no biometric enrolled, the key was
-    /// invalidated by a new enrolment, a hardware error.
+    /// The key could not sign this time: a hardware or platform error that
+    /// may pass. Nothing about the key itself is known to have changed.
     #[error("{reason}")]
     Failed { reason: String },
+    /// The key can never sign again: the platform invalidated it (a new
+    /// biometric was enrolled, or the lock screen was removed). Android:
+    /// `KeyPermanentlyInvalidatedException`.
+    #[error("the key was invalidated")]
+    KeyInvalidated,
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for OwnerSignError {
@@ -172,6 +177,9 @@ fn sign_error(e: OwnerSignError) -> CoreError {
     match e {
         OwnerSignError::Cancelled => CoreError::Cancelled,
         OwnerSignError::Failed { reason } => CoreError::Refused(format!("this phone's security chip did not sign: {reason}")),
+        OwnerSignError::KeyInvalidated => {
+            CoreError::Refused("this phone's security chip key was invalidated; set it up again".into())
+        }
     }
 }
 
