@@ -23,6 +23,11 @@ mod devices;
 mod enrollment;
 mod lifecycle;
 mod link;
+mod owner_key;
+pub use owner_key::{
+    OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
+    PHONE_CHIP_LABEL,
+};
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
     DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,

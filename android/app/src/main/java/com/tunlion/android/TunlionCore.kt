@@ -56,6 +56,20 @@ interface TunlionCore {
         CoreInviteResult.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this phone can't make codes yet"))
     /** Wait until the current code is used, or ends. */
     suspend fun waitInvite(): CoreInviteEnd = CoreInviteEnd.Expired
+    /** Where this phone's security chip stands as an owner key. The core decides; local read only. */
+    suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.UNAVAILABLE
+    /**
+     * Add the chip key (33-byte compressed P-256) as this phone's owner key, approved by the
+     * recovery words. The core checks the words first, then asks the chip signer for the one
+     * fingerprint. `INVALID_INPUT` is wrong words, `CANCELLED` a cancelled fingerprint.
+     */
+    suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult =
+        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't add an owner key")
+    /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
+    suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
+    /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
+    suspend fun answerRequest(id: String, accept: Boolean): CoreResult =
+        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "requests are not linked in this build")
 }
 
 enum class CoreInviteKind { OWN_DEVICE, PERSON, JOIN_KEY }
@@ -69,6 +83,21 @@ sealed interface CoreInviteEnd {
     data class Joined(val device: CoreDevice) : CoreInviteEnd
     data object Expired : CoreInviteEnd
 }
+
+/** Mirror of the core's `OwnerKeyState`, plus UNAVAILABLE for a build without the chip key. */
+enum class CoreOwnerKeyState { UNAVAILABLE, NO_MESH, NOT_SET_UP, READY, OTHER_KEY_HERE, NOT_COUNTING }
+
+/**
+ * Approving other devices' requests from this phone (spec 5.1, 21.5). Off until the
+ * requests engine (M2) gives the core a request list and an answer; the card data
+ * and the switch exist so the Home section is one flag away.
+ */
+object OwnerRequests {
+    const val ENABLED = false
+}
+
+/** One request card, as the core will word it. */
+data class CoreRequestCard(val id: String, val title: String, val sentence: String, val until: String?)
 
 /** One probe of a held link, as `tunlion reach` reads it. */
 sealed interface CoreProbe {
