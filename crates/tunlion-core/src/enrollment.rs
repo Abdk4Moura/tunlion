@@ -208,23 +208,34 @@ pub struct CoreJoinResult {
     pub ceiling: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
-    /// For a signed own-device invitation: the question the app must put to
+    /// For a signed own-device invitation: the question the app MUST show
     /// this device's person, word for word (the owner's name cleaned and
-    /// quoted). Only a yes, through [`Core::accept_owner`], lets this device
-    /// take that owner's mesh; `None` for a person's or a runner's.
+    /// quoted), with a No that is the default. Joining as one of that owner's
+    /// devices gives the owner full control of this device. Only the person's
+    /// explicit Yes, passed to [`Core::answer_owner`] with this result's
+    /// `device_pub`, lets this device take that owner's mesh; never answer it
+    /// on the person's behalf. `None` for a person's or a runner's invitation.
     pub owner_consent: Option<String>,
 }
 
 impl Core {
-    /// The person answered the join's `owner_consent` question. Yes records
-    /// the device it joined under as the one that may hand it its mesh; no
-    /// forgets it. Returns whether anything was recorded.
-    pub fn answer_owner(&self, yes: bool) -> Result<bool, CoreError> {
+    /// The person's answer to a join's `owner_consent` question, which the
+    /// app MUST have shown them. Call it only from the person's explicit
+    /// choice, never by default or on their behalf. `device_pub` is the join
+    /// result's: an answer counts only for the join it was asked about. Yes
+    /// records the device it joined under as the one that may hand it its
+    /// mesh; no forgets it. Returns whether anything was recorded.
+    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<bool, CoreError> {
+        let joined: [u8; 32] = hex::decode(device_pub.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| CoreError::Usage("device_pub is not a 32-byte hex key".into()))?;
         if !yes {
-            filament_peerloop::own_enrol::decline_pending_inviter(&self.dir);
+            filament_peerloop::own_enrol::decline_pending_inviter(&self.dir, &joined);
             return Ok(false);
         }
-        filament_peerloop::own_enrol::accept_pending_inviter(&self.dir).map_err(|e| CoreError::Config(format!("{e:#}")))
+        filament_peerloop::own_enrol::accept_pending_inviter(&self.dir, &joined)
+            .map_err(|e| CoreError::Refused(format!("{e:#}")))
     }
 
     /// Preview an invitation token. The bytes are the text file's contents
@@ -395,7 +406,7 @@ impl Core {
                     // Held, not recorded: only the person's yes (answer_owner)
                     // records it. A failed hold asks nothing.
                     let owner_consent = outcome.own_inviter.and_then(|inv| {
-                        filament_peerloop::own_enrol::hold_pending_inviter(&dir, inv).ok().map(|_| {
+                        filament_peerloop::own_enrol::hold_pending_inviter(&dir, inv, &outcome.device_pub).ok().map(|_| {
                             filament_peerloop::own_enrol::consent_question(
                                 &outcome.owner_name,
                                 &inv.fleet_user,
@@ -528,13 +539,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
         let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
-        assert!(!core.answer_owner(true).unwrap(), "no join held, nothing recorded");
-        hold_pending_inviter(root.path(), inv).unwrap();
-        assert!(!core.answer_owner(false).unwrap());
+        let me = hex::encode([7u8; 32]);
+        assert!(!core.answer_owner(me.clone(), true).unwrap(), "no join held, nothing recorded");
+        hold_pending_inviter(root.path(), inv, &[7u8; 32]).unwrap();
+        assert!(core.answer_owner(hex::encode([8u8; 32]), true).is_err(), "an answer for another join is refused");
+        assert!(core.answer_owner("not hex".into(), true).is_err());
+        assert!(!core.answer_owner(me.clone(), false).unwrap());
         assert_eq!(recorded_inviter(root.path()), None, "a no records nothing");
-        assert!(!core.answer_owner(true).unwrap(), "and forgets the held one");
-        hold_pending_inviter(root.path(), inv).unwrap();
-        assert!(core.answer_owner(true).unwrap());
+        assert!(!core.answer_owner(me.clone(), true).unwrap(), "and forgets the held one");
+        hold_pending_inviter(root.path(), inv, &[7u8; 32]).unwrap();
+        assert!(core.answer_owner(me, true).unwrap());
         assert_eq!(recorded_inviter(root.path()), Some(inv));
     }
 
