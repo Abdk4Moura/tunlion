@@ -200,11 +200,42 @@ fn verified_helper(helper: &std::path::Path) -> Result<Verified> {
     if digest != pinned {
         bail!("the security key helper is not the one this build was made with");
     }
-    if cfg!(target_os = "linux") {
+    #[cfg(target_os = "linux")]
+    {
+        // The checked bytes, in a sealed memory file that nothing can change
+        // between the hash and the start (the open file pins the inode, not
+        // its contents).
+        use std::os::fd::FromRawFd as _;
+        drop(file);
+        let name = std::ffi::CString::new(HELPER_NAME).expect("no NUL in the name");
+        // SAFETY: a NUL-terminated name and valid flags; the fd is owned below.
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+        if fd < 0 {
+            bail!("the security key helper could not be staged: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned a fresh fd that nothing else owns.
+        let mut mem = unsafe { std::fs::File::from_raw_fd(fd) };
+        mem.write_all(&bytes)?;
+        let seals = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        // SAFETY: fcntl on our own memfd.
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } != 0 {
+            bail!("the security key helper could not be sealed: {}", std::io::Error::last_os_error());
+        }
+        // Run it through a read-only descriptor with the writable one closed:
+        // a file open for writing cannot be executed (ETXTBSY).
         use std::os::fd::AsRawFd as _;
-        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
-        return Ok(Verified { path, _file: file, dir: None });
+        let ro = std::fs::File::open(format!("/proc/self/fd/{fd}"))?;
+        drop(mem);
+        let path = PathBuf::from(format!("/proc/self/fd/{}", ro.as_raw_fd()));
+        return Ok(Verified { path, _file: ro, dir: None });
     }
+    #[cfg(not(target_os = "linux"))]
+    verified_copy(file, &bytes)
+}
+
+/// macOS: a private copy of the checked bytes in a fresh 0700 directory.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn verified_copy(file: std::fs::File, bytes: &[u8]) -> Result<Verified> {
     use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
     let mut nonce = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).map_err(|_| anyhow!("no randomness"))?;
@@ -212,7 +243,7 @@ fn verified_helper(helper: &std::path::Path) -> Result<Verified> {
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let path = dir.join(HELPER_NAME);
     let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path)?;
-    copy.write_all(&bytes)?;
+    copy.write_all(bytes)?;
     drop(copy);
     Ok(Verified { path, _file: file, dir: Some(dir) })
 }
