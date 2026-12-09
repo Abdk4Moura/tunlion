@@ -262,6 +262,11 @@ mod tests {
         LineAnswer::Line(text.to_string())
     }
 
+    /// The word the check expects at a 1-based position.
+    fn word_at(position: usize) -> &'static str {
+        WORDS12[position - 1]
+    }
+
     /// Run the check with scripted answers; return the positions asked (in
     /// order, including repeats after a mismatch) and the lines it printed.
     fn drive(answers: Vec<LineAnswer>) -> (Vec<usize>, Vec<String>) {
@@ -310,11 +315,11 @@ mod tests {
     fn every_wrong_word_re_asks_its_own_position() {
         let (asked, said) = drive(vec![
             line("nope"),
-            line("WINNER"), // word 2, uppercase is fine
+            line(&word_at(2).to_uppercase()), // case is not what is checked
             line("nope"),
-            line("sausage"), // word 5
+            line(word_at(5)),
             line("nope"),
-            line("useful"), // word 8
+            line(word_at(8)),
         ]);
         assert_eq!(asked, vec![2, 2, 5, 5, 8, 8]);
         for position in [2usize, 5, 8] {
@@ -329,9 +334,9 @@ mod tests {
     fn esc_shows_the_words_and_returns_to_the_same_positions() {
         let mut answers = vec![
             LineAnswer::Cancelled,
-            line("winner"),
-            line("sausage"),
-            line("useful"),
+            line(word_at(2)),
+            line(word_at(5)),
+            line(word_at(8)),
         ]
         .into_iter();
         let mut asked = Vec::new();
