@@ -287,7 +287,14 @@ signs as a batch:
   installed, it performs the passkey ceremony itself through platform APIs.
 - The browser path depends on the `tunlion.autumated.com` origin page (or a
   self-hoster's domain); native apps and security keys do not. Open for the
-  owner: whether that origin moves to tunlion.com, the site (section 20).
+  owner: whether that origin moves to tunlion.com, the site (section 20). That
+  page is not built yet; when it is, it asks with `userVerification:
+  "required"`, because every device refuses a passkey signature that carries
+  a touch without user verification (a PIN, fingerprint or face).
+- A security key or a phone is a roaming key: a passkey held on no device,
+  added once with the phrase and usable from any device. A security key is
+  created with credProtect level 3 and its PIN; one that reports neither is
+  refused when it is added.
 - A device marked "only accept decisions made on this device" (opt-in, for
   shared or family machines) refuses remote grants, exceptions and remote
   nevers, but still honours freeze and removal.

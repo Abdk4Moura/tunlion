@@ -128,4 +128,10 @@ impl Verifier for OwnerVerifier {
             Alg::P256 => webauthn::verify_passkey(&self.rp, message, signature, &key.key, self.check).is_ok(),
         }
     }
+
+    /// A touch without verification is a policy refusal, not a broken
+    /// signature: the same relying party, presence only.
+    fn integrity_only(&self) -> Option<Box<dyn Verifier + Send + Sync>> {
+        Some(Box::new(OwnerVerifier { rp: self.rp.clone(), check: webauthn::UserCheck::Presence }))
+    }
 }

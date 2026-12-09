@@ -2737,16 +2737,12 @@ impl PersistentAccessStore {
             read_object_log_from(&objects_path, 0, true)?;
         let loaded_log_ino = file_ino(&objects_path);
         let mut store = Store::new(root);
-        if !raws.is_empty() {
-            let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
-            let refused = store.insert_many(&refs, verifier.as_ref());
-            if let Some((idx, reason)) = refused.first() {
-                bail!(
-                    "corrupt access object log {}: object {idx} refused ({})",
-                    objects_path.display(),
-                    reason.as_str()
-                );
-            }
+        if let Err((idx, reason)) = load_own_log(&mut store, &raws, verifier.as_ref()) {
+            bail!(
+                "corrupt access object log {}: object {idx} refused ({})",
+                objects_path.display(),
+                reason.as_str()
+            );
         }
         if dir.join(ACTIVE_MARKER).exists()
             && (store.of_kind(Kind::Genesis).next().is_none()
@@ -2820,16 +2816,12 @@ impl PersistentAccessStore {
             let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
             self.last_truncated_bytes = truncated;
             let mut store = Store::new(new_root);
-            if !raws.is_empty() {
-                let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
-                let refused = store.insert_many(&refs, self.verifier.as_ref());
-                if let Some((idx, reason)) = refused.first() {
-                    bail!(
-                        "corrupt access object log {}: object {idx} refused ({})",
-                        self.objects_path.display(),
-                        reason.as_str()
-                    );
-                }
+            if let Err((idx, reason)) = load_own_log(&mut store, &raws, self.verifier.as_ref()) {
+                bail!(
+                    "corrupt access object log {}: object {idx} refused ({})",
+                    self.objects_path.display(),
+                    reason.as_str()
+                );
             }
             self.store = store;
             self.cached_store = Arc::new(self.store.clone());
@@ -2891,15 +2883,8 @@ impl PersistentAccessStore {
         let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
         self.last_truncated_bytes = truncated;
         let mut store = Store::new(root);
-        if !raws.is_empty() {
-            let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
-            let refused = store.insert_many(&refs, self.verifier.as_ref());
-            if let Some((idx, reason)) = refused.first() {
-                bail!(
-                    "re-root access store failed at object {idx} ({})",
-                    reason.as_str()
-                );
-            }
+        if let Err((idx, reason)) = load_own_log(&mut store, &raws, self.verifier.as_ref()) {
+            bail!("re-root access store failed at object {idx} ({})", reason.as_str());
         }
         self.store = store;
         self.cached_store = Arc::new(self.store.clone());
@@ -3122,13 +3107,8 @@ impl PersistentAccessStore {
             .with_context(|| format!("compact {}", self.objects_path.display()))?;
         let next_gen = bump_log_gen(&self.log_gen_path, &self.dir)?;
         let mut new_store = Store::new(root);
-        let refs: Vec<&[u8]> = kept_frames.iter().map(|b| b.as_slice()).collect();
-        let refused = new_store.insert_many(&refs, self.verifier.as_ref());
-        if let Some((idx, reason)) = refused.first() {
-            bail!(
-                "history compaction reload failed at {idx} ({})",
-                reason.as_str()
-            );
+        if let Err((idx, reason)) = load_own_log(&mut new_store, &kept_frames, self.verifier.as_ref()) {
+            bail!("history compaction reload failed at {idx} ({})", reason.as_str());
         }
         self.store = new_store;
         self.cached_store = Arc::new(self.store.clone());
@@ -3498,6 +3478,42 @@ fn write_local_state(path: &Path, state: &LocalState) -> Result<()> {
     let raw = serde_json::to_string_pretty(state)?;
     SecretFile::write_str(path, &raw)
         .with_context(|| format!("write {}", path.display()))
+}
+
+/// Load a store's own log into `store`. A refusal is corruption (the
+/// caller bails), except where the policy changed under the log: an object
+/// whose signature is the signer's but that the verifier's policy no longer
+/// accepts (a passkey signature without user verification, from before that
+/// was required) is left in the log untouched, not loaded, and reported once
+/// on stderr, so a policy refusal never stops a store from opening. Returns
+/// how many objects were ignored.
+fn load_own_log<B: AsRef<[u8]>>(
+    store: &mut Store,
+    raws: &[B],
+    verifier: &(dyn Verifier + Send + Sync),
+) -> std::result::Result<usize, (usize, tunlion_objects::Refusal)> {
+    if raws.is_empty() {
+        return Ok(0);
+    }
+    let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
+    let refused = store.insert_many(&refs, verifier);
+    let Some(first) = refused.first().copied() else { return Ok(0) };
+    let Some(integrity) = verifier.integrity_only() else { return Err(first) };
+    // Every object must still load when only signatures are checked: then
+    // each refusal above is the policy's (or rests on an object that is).
+    let mut check = Store::new(*store.root());
+    if let Some(bad) = check.insert_many(&refs, integrity.as_ref()).first().copied() {
+        return Err(bad);
+    }
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "warning: {} owner object(s) in the access log were signed by a passkey without user verification (a PIN or \
+             fingerprint); they are ignored and kept in the log",
+            refused.len()
+        );
+    }
+    Ok(refused.len())
 }
 
 fn read_object_log_from(
@@ -4278,6 +4294,91 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// An owner object signed by a passkey with a touch alone (no user
+    /// verification), accepted before verification was required, does not
+    /// stop the store from opening: it is ignored and kept in the log, and
+    /// everything else loads. A broken signature is still corruption.
+    #[test]
+    fn a_touch_only_passkey_object_is_ignored_and_the_store_opens() {
+        use base64::Engine as _;
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        use sha2::{Digest as _, Sha256};
+        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let un = kp.public_key().as_ref();
+        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
+        compressed.extend_from_slice(&un[1..33]);
+        let passkey = PublicKey { alg: Alg::P256, key: compressed };
+        let by_passkey = |obj: Object, flags: u8| {
+            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
+            let cdj = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
+                "origin": format!("https://{TUNLION_RP_ID}"),
+                "crossOrigin": false,
+            }))
+            .unwrap();
+            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
+            ad.push(flags);
+            ad.extend_from_slice(&0u32.to_be_bytes());
+            let mut m = ad.clone();
+            m.extend_from_slice(&Sha256::digest(&cdj));
+            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
+            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
+            Signed { object: obj, signer: passkey.clone(), sig: enc }
+        };
+
+        let dir = TempDir::new("touch-only");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, dev) = gen_ed25519();
+        // Written under the old policy: a verifier that takes a touch alone.
+        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+        {
+            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
+            for o in [
+                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: dev, until: None },
+                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "verified".into() }, 0x05)).unwrap();
+        }
+        let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+
+        // The current policy (UV required) opens it, without the touch-only tag.
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        let groups: Vec<String> = ps
+            .store()
+            .of_kind(Kind::Tag)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Tag { group, .. } => Some(group.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups, ["verified"], "the touch-only tag is ignored, the verified one kept");
+        assert_eq!(ps.store().len(), 5, "genesis, mesh, enrol, the passkey and the verified tag");
+        drop(ps);
+        assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
+
+        // A broken signature is corruption, as before: flip a byte of the last
+        // frame's signature and the store refuses to open.
+        let mut broken = log_before.clone();
+        let n = broken.len();
+        broken[n - 3] ^= 1;
+        fs::write(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG), &broken).unwrap();
+        let e = PersistentAccessStore::open(dir.0.as_path()).err().expect("a broken signature does not load");
+        assert!(e.to_string().contains("corrupt access object log"), "{e}");
     }
 
     /// A device holding a hardware passkey (rank 2) is an owner device, like
