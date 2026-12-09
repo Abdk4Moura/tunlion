@@ -310,8 +310,9 @@ impl RecvLoop<'_> {
         // The fleet key the link proved the sender's certificate under; only
         // a verified fleet sibling has one.
         let sender_fleet_user = link.fleet_admitted().then_some(link.identity_user_pub).flatten();
-        // Consumed whatever happens next: an answer counts once.
-        let answers_ask = crate::own_enrol::take_answered(&sender, &v, std::time::Instant::now());
+        // The ask stays open until a bundle answering it is adopted: a refused
+        // (or forged) bundle does not use up the real answer.
+        let answers_ask = crate::own_enrol::answers_ask(&sender, &v, std::time::Instant::now());
         let config_dir = self.host.config_dir();
         let Some(self_key) = self.host.device_pubkey_bytes() else {
             return;
@@ -336,6 +337,7 @@ impl RecvLoop<'_> {
             let res = cache.with_store(&config_dir, |ps| {
                 let now = crate::access_store::now_utc_secs();
                 crate::own_enrol::adopt(ps, &self_key, &adoption, &v, now)?;
+                crate::own_enrol::close_ask(&sender);
                 Ok(crate::access_store::build_gossip_fingerprints(
                     ps,
                     Some(self_key),

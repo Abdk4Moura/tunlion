@@ -445,9 +445,6 @@ impl EnrollmentService {
                 ack["secret"] = json!(secret);
                 ack["device_pub"] = json!(hex::encode(device_pub));
                 ack["max_offline"] = json!(ak.max_offline);
-                if let Some(kind) = invited_kind.as_deref().filter(|_| persistent) {
-                    ack["invited_as"] = json!(kind);
-                }
                 let _ = t.send_control(&ack).await;
                 let kind = if persistent {
                     "device"
@@ -702,22 +699,6 @@ pub fn persist_join_ack(
         if let Some(rv) = ack["fleet_rv"].as_str() {
             let _ = store.store_fleet_rv(rv);
         }
-        // An own-device join, and only that, names the one device allowed to
-        // hand this device its mesh later (crate::own_enrol). A person's or a
-        // runner's join records none, so it never adopts a mesh.
-        // The signed invitation carries no kind: the inviter's ack says it.
-        // The inviter already issues this device's whole identity, so its
-        // word here adds no authority it lacks (crate::own_enrol: the
-        // accepted limit).
-        if ack["invited_as"].as_str() == Some("device")
-            && !inv.ephemeral
-            && owner_cert.user_pub == local_cert.user_pub
-        {
-            crate::own_enrol::record_inviter(
-                store.root(),
-                crate::own_enrol::Inviter { device: owner_cert.device_pub, fleet_user: owner_cert.user_pub },
-            )?;
-        }
         // The local name is presentation; write it before the certificate so a
         // joined device reports itself by the name the owner filed.
         store.set_device_name(assigned_name)?;
@@ -908,28 +889,6 @@ mod tests {
         assert!(!ask(tunlion_access::Verb::Shell).allowed);
         assert_eq!(std::fs::read(root.join("overlay.ed25519")).unwrap(), key_before, "the join keeps this device's key");
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Only an own-device join names the device allowed to hand this one its
-    /// mesh; a join the inviter did not mark as one (a person's) names none.
-    #[test]
-    fn only_an_own_device_join_records_its_inviter() {
-        for (label, invited_as, want) in [("own", Some("device"), true), ("person", Some("person"), false), ("unmarked", None, false)] {
-            let (joiner_pub, invitation, mut ack, owner_cert, owner_pub, root) = join_fixture(&format!("inviter-{label}"));
-            if let Some(k) = invited_as {
-                ack["invited_as"] = json!(k);
-            }
-            let store = DeviceStore::open(&root);
-            persist_join_ack(&store, &joiner_pub, &invitation, &ack).unwrap();
-            let got = crate::own_enrol::recorded_inviter(&root);
-            if want {
-                let inviter = DeviceCert::from_json(&owner_cert).unwrap().device_pub;
-                assert_eq!(got, Some(crate::own_enrol::Inviter { device: inviter, fleet_user: owner_pub }), "{label}");
-            } else {
-                assert_eq!(got, None, "{label}");
-            }
-            let _ = std::fs::remove_dir_all(&root);
-        }
     }
 
     #[test]

@@ -48,18 +48,6 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     cert.verify(identity::now_secs())
         .map_err(|e| anyhow!("the certificate does not verify: {e}"))?;
     let owner_name = grant["owner_name"].as_str().unwrap_or("owner");
-    // A code pairing that certified this device as the owner's own names the
-    // one device allowed to hand it its mesh later: the owner's device that
-    // certified it, under the same fleet key (filament_peerloop::own_enrol).
-    if let Some(owner_cert) = identity::DeviceCert::from_json(&grant["owner_cert"])
-        .filter(|_| grant["invited_as"].as_str() == Some("device"))
-        .filter(|c| c.user_pub == cert.user_pub && c.verify(identity::now_secs()).is_ok())
-    {
-        filament_peerloop::own_enrol::record_inviter(
-            &crate::settings::config_dir(),
-            filament_peerloop::own_enrol::Inviter { device: owner_cert.device_pub, fleet_user: owner_cert.user_pub },
-        )?;
-    }
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
         &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
@@ -71,6 +59,16 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The device that certified this one in a code pairing, as the inviter a
+/// consent may record: the grant's owner certificate, under the same fleet
+/// key as this device's new certificate, both verifying now. Pure.
+fn grant_inviter(grant: &Value, now: u64) -> Option<filament_peerloop::own_enrol::Inviter> {
+    let mine = identity::DeviceCert::from_json(&grant["device_cert"])?;
+    let owner = identity::DeviceCert::from_json(&grant["owner_cert"])?;
+    (owner.user_pub == mine.user_pub && owner.verify(now).is_ok() && mine.verify(now).is_ok())
+        .then_some(filament_peerloop::own_enrol::Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
 /// The one-line dim banner shown right before we open the guided entry on a
@@ -855,9 +853,6 @@ fn seal_enrol_grant(
     };
     grant["type"] = json!("enrol-grant");
     grant["owner_name"] = json!(display_name());
-    if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
-        grant["invited_as"] = json!("device");
-    }
     let sk = identity::sealing_key_from_k(k);
     let (gn, gs) = identity::seal_plaintext(&sk, grant.to_string().as_bytes()).ok()?;
     Some((
@@ -1435,6 +1430,9 @@ async fn pair_with_purpose(
     // The certificate this side ISSUED to a certless peer, held until the
     // ceremony completes so it can be stored together with the pair secret.
     let mut issued_cert: Option<(identity::DeviceCert, Vec<String>)> = None;
+    // The grant that certified THIS device, kept for the consent asked once
+    // the pairing is done (own_device::consent_and_record).
+    let mut joined_grant: Option<Value> = None;
     // Set once the owner's answer has been handled. A device that OFFERED its key
     // must not finish the ceremony before the answer lands: the owner sends the
     // grant only after seeing the offer, so completing on the pairing result alone
@@ -2038,6 +2036,19 @@ async fn pair_with_purpose(
                         }
                         if let Some(mut h) = lan_host.take() {
                             h.shutdown().await;
+                        }
+                        // This device was certified as someone's own device:
+                        // it may take that owner's mesh only if its person says
+                        // yes here (never in a pipe or for a program).
+                        if let Some(inv) = joined_grant
+                            .as_ref()
+                            .filter(|_| joined_mesh && !for_program && interactive_allowed())
+                            .and_then(|g| grant_inviter(g, identity::now_secs()))
+                        {
+                            let owner = joined_grant.as_ref().and_then(|g| g["owner_name"].as_str()).unwrap_or("the owner").to_string();
+                            if let Err(e) = crate::own_device::consent_and_record(&owner, inv) {
+                                ui::say(&format!("  {e:#}"));
+                            }
                         }
                         // The owner's own device, certified here: its Enrol
                         // needs owner proof, one touch now or the pending queue.
@@ -2657,6 +2668,7 @@ async fn pair_with_purpose(
                                             match persist_mesh_grant(&grant) {
                                                 Ok(()) => {
                                                     joined_mesh = true;
+                                                    joined_grant = Some(grant.clone());
                                                     // The owner asked a person first and
                                                     // records the certificate only once we
                                                     // say we stored it.

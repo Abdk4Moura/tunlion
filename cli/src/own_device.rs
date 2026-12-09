@@ -10,9 +10,9 @@
 //! - with no owner credential at hand, or nobody at the prompt: it waits in
 //!   the pending queue for `tunlion pending confirm` ([`backfill`]);
 //! - an own device without one, recorded as joined as yours: queued the
-//!   same way, once. A device not positively recorded as yours (a person's,
-//!   a record whose write failed, one that joined before the record existed)
-//!   is never offered; `tunlion enrol` enrols it.
+//!   same way, once. A device certified by you with no invited kind on record
+//!   (it joined before the record existed) is offered only after you say, at
+//!   the prompt, that it is yours. A person's is never offered.
 //!
 //! "Once" is a list of the devices already offered, beside the pending queue:
 //! an item the owner removed from the queue is not put back.
@@ -28,7 +28,8 @@ use tunlion_owner_proof::OwnerVerifier;
 
 use crate::cli_def::OwnerAuthArgs;
 use crate::freeze_cmd::{enrol_screen, EnrolFrom};
-use crate::owner_proof::{offered_owner_device_key, offered_touchid_key, open_initialized_store};
+use crate::owner_proof::{confirm_yes_no, offered_owner_device_key, offered_touchid_key, open_initialized_store};
+use filament_peerloop::own_enrol::Inviter;
 use crate::owner_sign;
 use crate::ui;
 
@@ -70,6 +71,9 @@ pub(crate) struct Candidate {
     /// is `device`). Nothing else is offered: a record without it (a person's,
     /// one whose write failed) fails closed.
     pub(crate) recorded_own: bool,
+    /// No invited kind recorded at all (a device that joined before the
+    /// record existed): offered only after the owner says it is his.
+    pub(crate) unmarked: bool,
     /// An ephemeral device (a runner): it leaves, it is never enrolled.
     pub(crate) ephemeral: bool,
     /// Owner-enrolled in this store already.
@@ -96,6 +100,17 @@ pub(crate) fn enrol_for(c: &Candidate) -> Object {
 /// not ephemeral, not this device. Pure.
 pub(crate) fn is_own(c: &Candidate, me: &DeviceKey) -> bool {
     c.own_cert && c.recorded_own && !c.ephemeral && c.key != *me
+}
+
+/// The devices to ask "is this yours?" about: certified by this owner, with
+/// no invited kind recorded, not ephemeral, not this device, not enrolled,
+/// never offered, access not ended. Pure.
+pub(crate) fn to_ask<'a>(cands: &'a [Candidate], me: &DeviceKey, offered: &BTreeSet<String>, now: u64) -> Vec<&'a Candidate> {
+    cands
+        .iter()
+        .filter(|c| c.own_cert && c.unmarked && !c.ephemeral && c.key != *me && !c.enrolled)
+        .filter(|c| c.access_end.is_none_or(|end| end > now) && !offered.contains(&device_id(&c.key)))
+        .collect()
 }
 
 /// The own devices to offer an `Enrol` for now: [`is_own`], not enrolled,
@@ -135,6 +150,7 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
                 key: cert.device_pub,
                 own_cert: cert.user_pub == owner,
                 recorded_own: r["invitedAs"].as_str() == Some("device"),
+                unmarked: r.get("invitedAs").is_none_or(Value::is_null),
                 ephemeral: filament_peerloop::recv::store::record_is_ephemeral(r),
                 enrolled: is_owner_enrolled(ps.store(), Some(me), ps.local_state(), &cert.device_pub, now),
                 access_end: r["principalExpires"].as_u64().filter(|e| *e > 0),
@@ -152,8 +168,25 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     }
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let ps = open_initialized_store(config_dir, OwnerVerifier::tunlion())?;
-    let cands = candidates(&ps, &me);
-    let offer = to_offer(&cands, &me, &load_offered(config_dir), now_utc_secs());
+    let mut cands = candidates(&ps, &me);
+    let offered = load_offered(config_dir);
+    let now = now_utc_secs();
+    // A device with no invited kind on record is someone's only if the owner
+    // says so, here, at the prompt; a no is remembered (offered once).
+    let asked: Vec<(String, DeviceKey)> =
+        to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key)).collect();
+    for (name, key) in asked {
+        if confirm_yes_no(&format!("  Is {name} one of your own devices? [y/N]: "), false)? {
+            crate::devices_store::store().devices_mark_invited_as(&name, "device")?;
+            if let Some(c) = cands.iter_mut().find(|c| c.key == key) {
+                c.recorded_own = true;
+            }
+        } else {
+            mark_offered(config_dir, &[key])?;
+        }
+    }
+    let offered = load_offered(config_dir);
+    let offer = to_offer(&cands, &me, &offered, now);
     if offer.is_empty() {
         return Ok(Vec::new());
     }
@@ -162,6 +195,26 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let keys: Vec<DeviceKey> = offer.iter().map(|c| c.key).collect();
     mark_offered(config_dir, &keys)?;
     Ok(offer.iter().map(|c| c.name.clone()).collect())
+}
+
+/// Ask this device's person whether it joins as one of `owner_name`'s
+/// devices, which gives that owner full control of it, and only on a yes
+/// record `inviter` as the one device that may hand it a mesh. Default no.
+/// Called only with a person at the prompt.
+pub(crate) fn consent_and_record(owner_name: &str, inviter: Inviter) -> Result<bool> {
+    let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user);
+    if !confirm_yes_no(&question, false)? {
+        ui::say(&format!(
+            "  This device stays outside {owner_name}'s mesh: {owner_name} can still grant it access, but never controls it."
+        ));
+        return Ok(false);
+    }
+    filament_peerloop::own_enrol::record_inviter(&crate::settings::config_dir(), inviter)?;
+    ui::say(&format!(
+        "{} this device takes {owner_name}'s mesh once {owner_name} enrols it with owner proof",
+        ui::paint(ui::Tone::Ok, "ok")
+    ));
+    Ok(true)
 }
 
 /// The owner's own device `name` (key `dev`) just joined with his invitation:
@@ -222,6 +275,7 @@ mod tests {
             key: [seed; 32],
             own_cert: true,
             recorded_own: true,
+            unmarked: false,
             ephemeral: false,
             enrolled: false,
             access_end: None,
@@ -263,6 +317,20 @@ mod tests {
         assert!(!backfill_runs(true, false, true), "--json");
         assert!(!backfill_runs(false, true, true), "--yes");
         assert!(!backfill_runs(false, false, false), "no terminal");
+    }
+
+    #[test]
+    fn a_device_with_no_recorded_kind_is_only_asked_about() {
+        let me = [9u8; 32];
+        let cands = vec![
+            Candidate { recorded_own: false, unmarked: true, ..cand(1) },
+            Candidate { recorded_own: false, unmarked: false, ..cand(2) },
+            Candidate { recorded_own: false, unmarked: true, enrolled: true, ..cand(3) },
+        ];
+        assert!(to_offer(&cands, &me, &BTreeSet::new(), 100).is_empty(), "nothing is offered without the owner's yes");
+        assert_eq!(names(to_ask(&cands, &me, &BTreeSet::new(), 100)), ["d1"], "only the unmarked, unenrolled one is asked about");
+        let said_no: BTreeSet<String> = [device_id(&[1u8; 32])].into_iter().collect();
+        assert!(to_ask(&cands, &me, &said_no, 100).is_empty(), "a no is asked once");
     }
 
     #[test]

@@ -140,9 +140,11 @@ Invariants:
   FIRST-SIGHT use counts are settled in the order this device first held
               the redemptions: one held later never displaces a device already
               admitted here
-  ADOPT       a rootless device adopts a root only from its own-device inviter,
-              under its own fleet key, in reply to its own ask, and only a mesh
-              that owner-enrols it and that inviter
+  ADOPT       a rootless device adopts a root only when its person consented to
+              join as one of the owner's devices, after a code pairing or an
+              invitation whose signed kind is the owner's own device, from that
+              inviter, under its own fleet key, in reply to its own ask, and
+              only a mesh that owner-enrols it and that inviter
   OWNADD      a device the owner adds as his own is owner-enrolled iff an owner
               credential signed its Enrol: one touch at the add, or the queued
               item confirmed later, ending with the device's access; the fleet
@@ -2769,21 +2771,31 @@ OWNADD_MUTANTS = [
     ("adopt-unsolicited", "a rootless device adopts a root it did not ask for"),
     ("adopt-from-other-fleet", "a rootless device adopts a root from a device of another fleet"),
     ("adopt-on-person-join", "a device that joined as a person adopts its inviter's root"),
+    ("kind-from-ack", "the joiner takes its kind from the inviter's unsigned acknowledgement"),
+    ("adopt-without-consent", "a rootless device adopts a root its person never agreed to"),
+    ("adopt-after-code-pairing", "a code pairing records its inviter without consent"),
 ]
 
 
 # --- ADOPT: a rootless own device adopts its mesh ------------------------------------
 # A device that joined as the owner's own device starts with a rootless store.
-# It records, at that join only, its inviter and the fleet key both
-# certificates chain to; it asks that inviter, with a nonce, for the mesh; and
-# it adopts a bundle only from that inviter, on a link verified under the same
-# fleet key, in reply to its own ask, when the bundle's mesh owner-enrols both.
+# The adversary chooses every label it can: the kind its acknowledgement
+# claims, the pairing it runs, the sender, the fleet key it shows, and when it
+# sends. The joiner records an inviter only for an invitation whose SIGNED kind
+# is the owner's own device, or a code pairing that certified it, and only
+# after its person consents at a prompt; it then adopts a bundle only from that
+# inviter, on a link verified under the same fleet key, in reply to its own
+# ask, when the bundle's mesh owner-enrols both.
 
-def adopt_ok(joined_as, owner_here, sender, sender_fleet, paired, asked, enrols, mutant=None):
-    """The joiner's decision (Rust: own_enrol::may_adopt, then adopt). The
-    joiner's fleet is "F"; its inviter, when it joined as the owner's own
-    device, is "mac"."""
-    inviter = "mac" if joined_as == "own" or (mutant == "adopt-on-person-join" and joined_as == "person") else None
+def adopt_ok(via, signed_kind, ack_kind, consent, owner_here, sender, sender_fleet, paired, asked, enrols,
+             mutant=None):
+    """The joiner's decision (Rust: own_enrol::inviter_of_join or grant_inviter,
+    own_device::consent_and_record, own_enrol::may_adopt, then adopt). The
+    joiner's fleet is "F"; the device it joined under is "mac"."""
+    kind = ack_kind if mutant == "kind-from-ack" else signed_kind
+    eligible = via == "code" or kind == "device" or (mutant == "adopt-on-person-join" and kind == "person")
+    agreed = consent or mutant == "adopt-without-consent" or (via == "code" and mutant == "adopt-after-code-pairing")
+    inviter = "mac" if eligible and agreed else None
     if owner_here or inviter is None:
         return False
     if not (sender == inviter or (mutant == "adopt-from-any-paired" and sender in paired)):
@@ -2796,32 +2808,37 @@ def adopt_ok(joined_as, owner_here, sender, sender_fleet, paired, asked, enrols,
 
 
 def adopt_check(mutant=None):
-    """ADOPT, exhaustive: a rootless device adopts a root only from its
-    own-device inviter, under its own fleet key, in reply to its own ask, and
-    only a mesh that owner-enrols it and the sender. A stranger it paired, a
-    sibling that is not its inviter, a link under another fleet key or none,
-    an unsolicited bundle, a person's, runner's or code-only join and an owner
-    device all adopt nothing."""
-    joins = ("own", "person", "runner", "code-only")
+    """ADOPT, exhaustive over every label the adversary picks: a rootless
+    device adopts a root only when its person consented to join as one of
+    the owner's devices, after a code pairing that certified it or an
+    invitation whose signed kind is the owner's own device (never the kind an
+    acknowledgement claims), from that inviter, under its own fleet key, in
+    reply to its own ask, and only a mesh that owner-enrols it and the
+    inviter."""
     senders = ("mac", "eve", "phone")       # the inviter, a paired stranger, a sibling
     paired = {"mac", "eve"}
+    joins = [("invite", k) for k in ("device", "person", "runner")] + [("code", None)]
     n = 0
-    for joined_as in joins:
-        for owner_here in (False, True):
-            for sender in senders:
-                for sender_fleet in ("F", "X", None):
-                    for asked in (True, False):
-                        for enrols in ("both", "joiner", "none"):
-                            n += 1
-                            got = adopt_ok(joined_as, owner_here, sender, sender_fleet, paired, asked, enrols, mutant)
-                            want = (joined_as == "own" and not owner_here and sender == "mac"
-                                    and sender_fleet == "F" and asked and enrols == "both")
-                            if got != want:
-                                label = {"own": "an own-device", "person": "a person's", "runner": "a runner's",
-                                         "code-only": "a code-only"}[joined_as]
-                                return (f"ADOPT violated: {label} join{' on an owner device' if owner_here else ''} "
-                                        f"{'adopted' if got else 'refused'} a mesh from {sender} (fleet {sender_fleet}, "
-                                        f"{'asked' if asked else 'unasked'}, enrolling {enrols})")
+    for via, signed in joins:
+        for ack_kind in ("device", "person"):
+            for consent in (True, False):
+                for owner_here in (False, True):
+                    for sender in senders:
+                        for sender_fleet in ("F", "X", None):
+                            for asked in (True, False):
+                                for enrols in ("both", "joiner", "none"):
+                                    n += 1
+                                    got = adopt_ok(via, signed, ack_kind, consent, owner_here, sender, sender_fleet,
+                                                   paired, asked, enrols, mutant)
+                                    want = (consent and (via == "code" or signed == "device") and not owner_here
+                                            and sender == "mac" and sender_fleet == "F" and asked and enrols == "both")
+                                    if got != want:
+                                        what = "a code pairing" if via == "code" else f"a signed {signed} invitation"
+                                        return (f"ADOPT violated: {what} (ack says {ack_kind}, "
+                                                f"{'consented' if consent else 'no consent'}"
+                                                f"{', on an owner device' if owner_here else ''}) "
+                                                f"{'adopted' if got else 'refused'} a mesh from {sender} (fleet {sender_fleet}, "
+                                                f"{'asked' if asked else 'unasked'}, enrolling {enrols})")
     return None
 
 

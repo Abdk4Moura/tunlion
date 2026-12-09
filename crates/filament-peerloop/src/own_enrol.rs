@@ -6,9 +6,12 @@
 //! only a message whose root is the store's own, so even once the owner signs
 //! the joiner's `Enrol`, the joiner never learns the mesh it is now in.
 //!
-//! At that join, and only at an own-device join, the joiner records the one
-//! device allowed to hand it a mesh: its inviter, under the owner's fleet key
-//! ([`record_inviter`]). Then, while its store is rootless, it asks that device
+//! After an own-device join (an invitation whose SIGNED kind is the owner's
+//! own device, or a code pairing that certified this device), and only once
+//! this device's person says yes to [`consent_question`] at a prompt, the
+//! joiner records the one device allowed to hand it a mesh: its inviter,
+//! under the owner's fleet key ([`record_inviter`]). No kind is ever taken
+//! from an acknowledgement, and nothing is recorded in a pipe. Then, while its store is rootless, it asks that device
 //! on the first gossip message from it ([`ASK_TYPE`], carrying a fresh nonce);
 //! that device answers only a peer owner-enrolled in its store, with the
 //! mesh's core objects and the nonce ([`BUNDLE_TYPE`]). The joiner adopts them
@@ -24,8 +27,8 @@
 //! - the bundle owner-enrols both the joiner and the sender (the engine's
 //!   count: a live credential of that mesh, not cut).
 //!
-//! A pairing by code, a person's or a runner's join, and a device set up as an
-//! owner record no inviter, so they never adopt. The accepted limit: a
+//! A person's or a runner's join, a pairing nobody consented to, and a device
+//! set up as an owner record no inviter, so they never adopt. The accepted limit: a
 //! compromised inviter (an owner device) can still hand a joiner its own mesh.
 //!
 //! Ordinary gossip carries everything else once the store is active.
@@ -85,13 +88,43 @@ pub struct Inviter {
     pub fleet_user: [u8; 32],
 }
 
-/// Record, at an own-device join only, the one device allowed to hand this
-/// device a mesh. Called by the joiner's write path for an invitation of kind
-/// device and for a code pairing that certified this device as the owner's.
+/// Record the one device allowed to hand this device a mesh. Called only
+/// after an own-device join (a signed own-device invitation, or a code
+/// pairing that certified this device), and only once this device's person
+/// said yes to [`consent_question`] at a prompt. Written whole or not at all.
 pub fn record_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
     let body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
-    std::fs::write(config_dir.join(INVITER_FILE), serde_json::to_vec(&body)?)?;
+    let path = config_dir.join(INVITER_FILE);
+    let tmp = config_dir.join(format!("{INVITER_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec(&body)?)?;
+    std::fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+/// The question a person answers before this device may ever take an
+/// owner's mesh. Names the owner and the start of its fleet key's
+/// fingerprint, so a stranger's name alone cannot pass as the owner's. Pure.
+pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32]) -> String {
+    let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(fleet_user));
+    let who = format!("{owner_name} (owner key {})", &fp[..8]);
+    format!("  Joining as one of {who}'s devices gives {owner_name} full control of this device. Continue? [y/N]: ")
+}
+
+/// The inviter an invitation join names, when the SIGNED invitation is for
+/// the owner's own device: the device that answered, under the fleet key
+/// both certificates chain to. Read from the acknowledgement only after
+/// [`crate::recv::enrollment::persist_join_ack`] verified it; a person's or
+/// a runner's invitation names none, whatever the acknowledgement says.
+pub fn inviter_of_join(invitation: &filament_cap::ephemeral::Invitation, ack: &Value) -> Option<Inviter> {
+    if !invitation.own_device() {
+        return None;
+    }
+    let owner = filament_id::DeviceCert::from_json(&ack["owner_cert"])?;
+    let mine = filament_id::DeviceCert::from_json(&ack["device_cert"])?;
+    if owner.user_pub != mine.user_pub || !invitation.verify_against_owner(&owner.user_pub) {
+        return None;
+    }
+    Some(Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
 /// The recorded inviter, if this device joined as the owner's own device.
@@ -129,20 +162,19 @@ pub fn ask(peer: &DeviceKey, now: Instant) -> Value {
     json!({ "type": ASK_TYPE, "nonce": hex::encode(nonce) })
 }
 
-/// Whether `v` answers this device's own unexpired ask to `peer`. Consumes
-/// the ask: one ask is answered at most once.
-pub fn take_answered(peer: &DeviceKey, v: &Value, now: Instant) -> bool {
+/// Whether `v` answers this device's own unexpired ask to `peer`. Does not
+/// consume the ask: a refused bundle leaves it open for the real answer.
+pub fn answers_ask(peer: &DeviceKey, v: &Value, now: Instant) -> bool {
     let Some(got) = v.get("nonce").and_then(Value::as_str).and_then(|h| hex::decode(h).ok()) else {
         return false;
     };
-    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-    match asked.get(peer) {
-        Some((n, at)) if now.saturating_duration_since(*at) < ASK_TTL && got.as_slice() == n.as_slice() => {
-            asked.remove(peer);
-            true
-        }
-        _ => false,
-    }
+    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(asked.get(peer), Some((n, at)) if now.saturating_duration_since(*at) < ASK_TTL && got.as_slice() == n.as_slice())
+}
+
+/// Close the ask to `peer`, once a bundle answering it was adopted.
+pub fn close_ask(peer: &DeviceKey) {
+    ASKED.lock().unwrap_or_else(|e| e.into_inner()).remove(peer);
 }
 
 /// Why a peer's ask gets no bundle.
@@ -499,14 +531,51 @@ mod tests {
         let t0 = Instant::now();
         let a = ask(&peer, t0);
         assert_eq!(ask(&peer, t0 + Duration::from_secs(1))["nonce"], a["nonce"], "an open ask is not replaced");
-        assert!(!take_answered(&peer, &json!({ "nonce": "00" }), t0), "a wrong nonce answers nothing");
-        assert!(!take_answered(&[42u8; 32], &a, t0), "another peer's answer answers nothing");
-        assert!(take_answered(&peer, &a, t0 + Duration::from_secs(2)));
-        assert!(!take_answered(&peer, &a, t0 + Duration::from_secs(3)), "once");
+        assert!(!answers_ask(&peer, &json!({ "nonce": "00" }), t0), "a wrong nonce answers nothing");
+        assert!(!answers_ask(&[42u8; 32], &a, t0), "another peer's answer answers nothing");
+        assert!(answers_ask(&peer, &a, t0 + Duration::from_secs(2)));
+        assert!(answers_ask(&peer, &a, t0 + Duration::from_secs(3)), "a refused bundle does not use the ask up");
+        close_ask(&peer);
+        assert!(!answers_ask(&peer, &a, t0 + Duration::from_secs(4)), "once adopted, the ask is closed");
         let late = [43u8; 32];
         let b = ask(&late, t0);
-        assert!(!take_answered(&late, &b, t0 + ASK_TTL), "an expired ask answers nothing");
-        assert!(!take_answered(&[44u8; 32], &json!({}), t0), "no ask, nothing answered");
+        assert!(!answers_ask(&late, &b, t0 + ASK_TTL), "an expired ask answers nothing");
+        assert!(!answers_ask(&[44u8; 32], &json!({}), t0), "no ask, nothing answered");
+    }
+
+    #[test]
+    fn the_consent_question_names_the_owner_and_its_key_and_defaults_to_no() {
+        let q = consent_question("alpha", &FLEET);
+        let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(&FLEET));
+        assert!(q.contains(&format!("alpha (owner key {})", &fp[..8])), "{q}");
+        assert!(q.contains("gives alpha full control of this device"), "{q}");
+        assert!(q.trim_end().ends_with("[y/N]:"), "{q}");
+    }
+
+    #[test]
+    fn only_a_signed_own_device_invitation_names_an_inviter() {
+        let dir = TempDir::new("uk");
+        let other_dir = TempDir::new("uk2");
+        let owner = filament_id::UserKey::generate(&crate::recv::store::DeviceStore::open(dir.path()).keystore()).unwrap();
+        let other = filament_id::UserKey::generate(&crate::recv::store::DeviceStore::open(other_dir.path()).keystore()).unwrap();
+        let mint = |signer: &filament_id::UserKey| {
+            filament_cap::ephemeral::Invitation::mint(
+                signer.keypair(), [9u8; 32], vec!["transfer".into()], NOW + 3600, 600,
+                filament_cap::ephemeral::Reuse::Once, false, "alpha".into(), Vec::new(),
+            )
+            .unwrap()
+        };
+        let owner_dev = [2u8; 32];
+        let ack = json!({
+            "owner_cert": filament_id::DeviceCert::certify(&owner, owner_dev, NOW, 3600).unwrap().to_json(),
+            "device_cert": filament_id::DeviceCert::certify(&owner, [1u8; 32], NOW, 3600).unwrap().to_json(),
+        });
+        let own = mint(&owner);
+        assert_eq!(inviter_of_join(&own, &ack), Some(Inviter { device: owner_dev, fleet_user: owner.public_key_bytes() }));
+        let person = mint(&owner).for_person(owner.keypair()).unwrap();
+        assert!(!person.own_device());
+        assert_eq!(inviter_of_join(&person, &ack), None, "a person's invitation names no inviter");
+        assert_eq!(inviter_of_join(&mint(&other), &ack), None, "an invitation another key signed names none");
     }
 
     #[test]
