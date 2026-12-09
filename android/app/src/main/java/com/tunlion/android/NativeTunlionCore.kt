@@ -274,6 +274,15 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         catch (error: CoreException) { coreFailure(error) }
     }
 
+    override suspend fun enrolDevice(deviceKey: String): CoreResult = withContext(Dispatchers.IO) {
+        try {
+            session.ownerEnrolDevice(deviceKey)
+            CoreResult.Success
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException.Cancelled) { CoreResult.Failure(CoreErrorKind.CANCELLED, "cancelled") }
+        catch (error: CoreException) { coreFailure(error) }
+    }
+
     /** Invitation errors carry the core's own text. Show it verbatim. */
     private fun coreFailure(error: CoreException): CoreResult.Failure {
         val text = when (error) {

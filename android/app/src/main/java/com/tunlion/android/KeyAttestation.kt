@@ -12,7 +12,18 @@ import java.security.cert.X509Certificate
  * attestation roots (pinned by public key), the leaf certifies exactly this
  * public key, the attestation and the key live in a TEE or StrongBox, the key
  * was generated inside it (not imported), it needs user authentication, and
- * the attestation carries the challenge this enrolment chose.
+ * the attestation carries the challenge this enrolment chose, the key needs a
+ * strong biometric (fingerprint) for each use with no time window, and the
+ * phone booted verified software with a locked bootloader.
+ *
+ * Boot state: a refused key is one whose RootOfTrust says the bootloader is
+ * unlocked, or the boot is Unverified or Failed. With an unlocked bootloader
+ * the attestation itself is still the TEE's, but the software that drives the
+ * prompt and decides what is signed can be anything, so the key would not be
+ * the chip-rank promise (the person sees what they sign). SelfSigned with a
+ * locked bootloader (an OS the owner installed and locked, such as
+ * GrapheneOS) is accepted: the chain of trust is intact, only its root is not
+ * Google's.
  *
  * Validity dates are not checked, as Google's attestation verifier does not:
  * a StrongBox batch certificate may have passed its notAfter while the chain
@@ -47,12 +58,21 @@ object KeyAttestation {
         val challenge: ByteArray,
         /** Tags present in the hardware-enforced list, with their integer value when they have one. */
         val hardware: Map<Int, Long?>,
+        /** The hardware list's RootOfTrust (tag 704), when present. */
+        val rootOfTrust: RootOfTrust? = null,
     )
+
+    /** deviceLocked and verifiedBootState (0 Verified, 1 SelfSigned, 2 Unverified, 3 Failed). */
+    data class RootOfTrust(val deviceLocked: Boolean, val bootState: Long)
 
     // Authorization list tags (KeyMint).
     private const val TAG_ALGORITHM = 2
     private const val TAG_NO_AUTH_REQUIRED = 503
+    private const val TAG_USER_AUTH_TYPE = 504
+    private const val TAG_AUTH_TIMEOUT = 505
     private const val TAG_ORIGIN = 702
+    private const val TAG_ROOT_OF_TRUST = 704
+    private const val AUTH_FINGERPRINT = 2L
     private const val ALGORITHM_EC = 3L
     private const val ORIGIN_GENERATED = 0L
 
@@ -88,6 +108,16 @@ object KeyAttestation {
         if (d.hardware[TAG_ORIGIN] != ORIGIN_GENERATED) return Verdict.Refused("the key was not generated in secure hardware")
         if (d.hardware[TAG_ALGORITHM] != ALGORITHM_EC) return Verdict.Refused("the key is not an EC key")
         if (d.hardware.containsKey(TAG_NO_AUTH_REQUIRED)) return Verdict.Refused("the key does not need your fingerprint")
+        // Strong biometric only (BIOMETRIC_STRONG is the fingerprint class);
+        // a key a PIN could unlock is not this key.
+        if (d.hardware[TAG_USER_AUTH_TYPE] != AUTH_FINGERPRINT) return Verdict.Refused("the key is not unlocked by your fingerprint alone")
+        // Per use: no timeout tag, or a zero one. A window would let one
+        // touch sign several things.
+        if (d.hardware.containsKey(TAG_AUTH_TIMEOUT) && d.hardware[TAG_AUTH_TIMEOUT] != 0L)
+            return Verdict.Refused("the key stays unlocked after a touch")
+        val root = d.rootOfTrust ?: return Verdict.Refused("the attestation does not say how the phone booted")
+        if (!root.deviceLocked) return Verdict.Refused("this phone's bootloader is unlocked")
+        if (root.bootState >= 2L) return Verdict.Refused("this phone did not boot verified software")
         return Verdict.Hardware(minOf(d.attestationLevel, d.keyLevel))
     }
 
@@ -104,6 +134,7 @@ object KeyAttestation {
             keyLevel = level(fields[3]),
             challenge = fields[4].value,
             hardware = authorizations(fields[7]),
+            rootOfTrust = rootOfTrust(fields[7]),
         )
     }
 
@@ -126,6 +157,14 @@ object KeyAttestation {
             out[tagged.number] = inner?.takeIf { it.tag == 0x02 || it.tag == 0x0a }?.integer()
         }
         return out
+    }
+
+    private fun rootOfTrust(list: Der.Element): RootOfTrust? {
+        val tagged = Der(list.value).all().firstOrNull { it.number == TAG_ROOT_OF_TRUST } ?: return null
+        val seq = Der(tagged.value).all().firstOrNull()?.takeIf { it.tag == 0x30 } ?: return null
+        val f = Der(seq.value).all()
+        if (f.size < 3 || f[1].tag != 0x01 || f[2].tag != 0x0a) return null
+        return RootOfTrust(deviceLocked = f[1].value.firstOrNull()?.toInt() != 0, bootState = f[2].integer())
     }
 
     private fun sha256Hex(bytes: ByteArray) =

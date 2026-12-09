@@ -344,20 +344,89 @@ pub(crate) fn enrol(
     })
 }
 
+/// The sentence the person confirms for `object`, built here from the object
+/// itself, never passed in by a caller: the prompt shows exactly what is
+/// signed. `label` names a device for a person (its name and short key).
+/// `None`: the core does not sign this kind from the phone.
+pub(crate) fn prompt_for(object: &Object, label: &dyn Fn(&DeviceKey) -> Option<String>) -> Option<OwnerPrompt> {
+    match object {
+        Object::Enrol { device, until: None } => Some(OwnerPrompt {
+            title: format!("Add {} as one of your devices", label(device)?),
+            detail: String::new(),
+        }),
+        _ => None,
+    }
+}
+
 /// Sign `object`, an owner action started on this phone, with the chip key
-/// held here. The prompt shows the action's sentence. Refused, before any
-/// prompt, when the chip key does not count now.
-// The request card's answer (M2, #1075) and other owner actions started on
-// this phone sign through this.
-#[allow(dead_code)]
+/// held here. The prompt is derived from the object ([`prompt_for`]); a kind
+/// with no sentence is refused. Refused, before any prompt, when the chip key
+/// does not count now.
 pub(crate) fn sign_owner_action(
     dir: &Path,
     object: Object,
     signer: &dyn OwnerSigner,
-    prompt: OwnerPrompt,
+    label: &dyn Fn(&DeviceKey) -> Option<String>,
 ) -> Result<Signed, CoreError> {
     let public = ready_key(dir)?;
+    let prompt = prompt_for(&object, label)
+        .ok_or_else(|| CoreError::Refused("this phone does not sign that kind of owner action".into()))?;
     chip_sign(&public, object, signer, prompt)
+}
+
+/// What an `Enrol` signed here recorded.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct EnrolReceipt {
+    /// The name the prompt showed.
+    pub name: String,
+    pub object_hash: String,
+}
+
+fn short(key: &DeviceKey) -> String {
+    device_id(key)[..8].to_string()
+}
+
+/// How the prompt names `key`: this phone's record name for it, cleaned, and
+/// its short key; "a device" when no record names it. From the core's own
+/// records, never from the caller.
+fn device_label(dir: &Path, key: &DeviceKey) -> String {
+    let named = filament_peerloop::recv::store::DeviceStore::open(dir)
+        .devices_snapshot()
+        .ok()
+        .and_then(|records| {
+            records.iter().find_map(|r| {
+                let cert = filament_id::DeviceCert::from_json(&r["deviceCert"])?;
+                (cert.device_pub == *key).then(|| r["name"].as_str().map(filament_peerloop::own_enrol::claimed_name))?
+            })
+        });
+    format!("{} ({})", named.unwrap_or_else(|| "a device".into()), short(key))
+}
+
+/// The signing engine for "add this device as one of your devices": the chip
+/// key signs `Enrol { device }` after the prompt the core builds from that
+/// object, and it is recorded here for gossip to carry. What asks for it (the
+/// requests engine's card, #1075) is the caller; nothing here discovers
+/// devices. Refused, before any prompt, when the chip key does not count, the
+/// mesh is not rooted here, the device is this phone, or the mesh already
+/// holds an `Enrol`, a freeze or a removal naming it.
+pub(crate) fn enrol_device(dir: &Path, key: &DeviceKey, signer: &dyn OwnerSigner) -> Result<EnrolReceipt, CoreError> {
+    let me = self_device(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
+    let mut ps = open_rooted(dir)
+        .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
+    if *key == me {
+        return Err(CoreError::Usage("this phone cannot add itself".into()));
+    }
+    let named = ps.store().iter().any(|(_, s)| {
+        matches!(&s.object, Object::Enrol { device, .. } | Object::Freeze { device } | Object::Remove { device } if device == key)
+    });
+    if named {
+        return Err(CoreError::Refused("that device is already added, frozen or removed in your mesh".into()));
+    }
+    let shown = device_label(dir, key);
+    let label = |d: &DeviceKey| (d == key).then(|| shown.clone());
+    let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None }, signer, &label)?;
+    ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
+    Ok(EnrolReceipt { name: shown, object_hash: filament_peerloop::access_store::hash_id(&signed.hash()) })
 }
 
 pub(crate) type SharedSigner = Arc<dyn OwnerSigner>;
@@ -491,10 +560,17 @@ mod tests {
         }
         assert!(adds.iter().any(|(s, _)| *s == phrase.signing_key().public_key()));
 
-        // An owner action started here signs with it, showing its sentence.
-        let prompt = OwnerPrompt { title: "Do the thing".into(), detail: String::new() };
-        let signed = sign_owner_action(dir.path(), Object::Mesh { window: 60, until: None }, &chip, prompt).unwrap();
+        // An owner action started here signs with it; the sentence comes
+        // from the object, and a kind with no sentence is refused unprompted.
+        let other: DeviceKey = [9; 32];
+        let label = |d: &DeviceKey| (*d == other).then(|| "laptop (09090909)".to_string());
+        let signed = sign_owner_action(dir.path(), Object::Enrol { device: other, until: None }, &chip, &label).unwrap();
         assert_eq!(signed.signer.key, chip.public().to_vec());
+        assert_eq!(chip.prompts.lock().unwrap().last().unwrap().title, "Add laptop (09090909) as one of your devices");
+        let n = chip.prompts.lock().unwrap().len();
+        assert!(sign_owner_action(dir.path(), Object::Mesh { window: 60, until: None }, &chip, &label).is_err());
+        assert!(sign_owner_action(dir.path(), Object::Enrol { device: [8; 32], until: None }, &chip, &label).is_err());
+        assert_eq!(chip.prompts.lock().unwrap().len(), n, "refused before any prompt");
     }
 
     #[test]
@@ -545,13 +621,52 @@ mod tests {
         let chip = SoftChip::new(7);
         let phrase = RecoveryPhrase::generate().unwrap();
         assert!(matches!(enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap_err(), CoreError::Refused(_)));
-        assert!(sign_owner_action(
-            dir.path(),
-            Object::Mesh { window: 60, until: None },
-            &chip,
-            OwnerPrompt { title: "t".into(), detail: String::new() }
-        )
-        .is_err());
+        assert!(sign_owner_action(dir.path(), Object::Enrol { device: [9; 32], until: None }, &chip, &|_| Some("x".into()))
+            .is_err());
         assert!(chip.prompts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enrol_device_signs_one_enrol_with_the_cores_sentence() {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(7);
+        let laptop: DeviceKey = [2; 32];
+        // Before the chip key counts: refused, no prompt.
+        assert!(enrol_device(dir.path(), &laptop, &chip).is_err());
+        assert!(chip.prompts.lock().unwrap().is_empty());
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+
+        // The name comes from this phone's own record for the key.
+        let owner = filament_id::UserKey::from_seed(&[1; 32]).unwrap();
+        let cert = filament_id::DeviceCert::certify(&owner, laptop, filament_id::now_secs(), 86_400).unwrap();
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::json!([{"name": "laptop\u{202E}", "deviceCert": cert.to_json()}]).to_string(),
+        )
+        .unwrap();
+        let before = chip.prompts.lock().unwrap().len();
+        let r = enrol_device(dir.path(), &laptop, &chip).unwrap();
+        assert_eq!(r.name, "laptop (02020202)", "cleaned of format characters");
+        let prompts = chip.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), before + 1, "one touch");
+        assert_eq!(prompts.last().unwrap().title, "Add laptop (02020202) as one of your devices");
+        drop(prompts);
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        let now = filament_id::now_secs();
+        assert!(filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &laptop, now));
+
+        // Again, itself, or a cancel: nothing more is signed or recorded.
+        let n = chip.prompts.lock().unwrap().len();
+        assert!(enrol_device(dir.path(), &laptop, &chip).is_err());
+        assert!(enrol_device(dir.path(), &me, &chip).is_err());
+        assert_eq!(chip.prompts.lock().unwrap().len(), n, "refused before any prompt");
+        let nas: DeviceKey = [3; 32];
+        *chip.answer.lock().unwrap() = Some(OwnerSignError::Cancelled);
+        assert_eq!(enrol_device(dir.path(), &nas, &chip).unwrap_err(), CoreError::Cancelled);
+        let ps = PersistentAccessStore::open(dir.path()).unwrap();
+        assert!(!ps.store().iter().any(|(_, s)| matches!(&s.object, Object::Enrol { device, .. } if *device == nas)));
+        // An unknown key is named by its key alone.
+        assert_eq!(device_label(dir.path(), &nas), "a device (03030303)");
     }
 }

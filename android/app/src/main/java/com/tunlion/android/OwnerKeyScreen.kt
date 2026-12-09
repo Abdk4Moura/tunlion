@@ -91,13 +91,15 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
     val secret = step is Step.Words
     DisposableEffect(secret) {
         val window = (context as? Activity)?.window
+        // Restore what was there: another screen may have set FLAG_SECURE.
+        val wasSecure = window?.attributes?.flags?.and(WindowManager.LayoutParams.FLAG_SECURE) != 0
         if (secret) {
             window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             onSensitiveScreen(true)
         }
         onDispose {
             if (secret) {
-                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                if (!wasSecure) window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 onSensitiveScreen(false)
             }
         }
@@ -121,6 +123,7 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
             Text(OwnerKeyStrings.WORDS_HEADING, style = TlType.heading, color = LocalTl.current.ink,
                 modifier = Modifier.semantics { heading() })
             SecondaryText(OwnerKeyStrings.WORDS_BODY)
+            NoLearningInput {
             OutlinedTextField(words, { words = it }, label = { Text(OwnerKeyStrings.WORDS_FIELD) },
                 minLines = 3, enabled = !busy,
                 // Hidden by default, also from accessibility dumps: the field
@@ -130,7 +133,10 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
                 trailingIcon = { TextButton(onClick = { shown = !shown }) { Text(if (shown) OwnerKeyStrings.HIDE else OwnerKeyStrings.SHOW) } },
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
                     keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth().testTag("owner-key-words"))
+                // A password for accessibility services too, shown or not:
+                // they must not read the words out or log them.
+                modifier = Modifier.fillMaxWidth().testTag("owner-key-words").semantics { password() })
+            }
             PrimaryButton(OwnerKeyStrings.ADD, busy, enabled = words.trim().split(Regex("\\s+")).size == 12) {
                 scope.launch {
                     busy = true
@@ -187,4 +193,26 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
             }
         }
     }
+}
+
+/**
+ * The keyboard must not learn the recovery words: every editor inside asks
+ * for IME_FLAG_NO_PERSONALIZED_LEARNING (and the field is a password field,
+ * which keyboards do not learn from either).
+ */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun NoLearningInput(content: @Composable () -> Unit) {
+    androidx.compose.ui.platform.InterceptPlatformTextInput(
+        interceptor = { request, next ->
+            next.startInputMethod(object : androidx.compose.ui.platform.PlatformTextInputMethodRequest {
+                override fun createInputConnection(outAttributes: android.view.inputmethod.EditorInfo): android.view.inputmethod.InputConnection {
+                    val connection = request.createInputConnection(outAttributes)
+                    outAttributes.imeOptions = outAttributes.imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+                    return connection
+                }
+            })
+        },
+        content = content,
+    )
 }

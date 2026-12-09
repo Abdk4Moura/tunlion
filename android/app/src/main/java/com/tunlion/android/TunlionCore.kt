@@ -65,6 +65,13 @@ interface TunlionCore {
      */
     suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult =
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't add an owner key")
+    /**
+     * Sign `Enrol` for [deviceKey] (64 hex) with this phone's chip key: the engine the request card
+     * ("ask my phone", #1075) calls to add a device as one of the owner's devices. The core words
+     * the fingerprint prompt from the object. No screen calls this yet.
+     */
+    suspend fun enrolDevice(deviceKey: String): CoreResult =
+        CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't add devices")
     /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
     suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
     /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
