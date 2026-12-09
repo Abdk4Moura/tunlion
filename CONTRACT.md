@@ -984,8 +984,10 @@ stream kinds are refused, never misinterpreted.
   and is non-conformant. LINK KIND: a link carries a warm exec only when this
   daemon holds it, its far end said it is the target device's daemon (its
   `caps` carry `"daemon": true`), and the target device's identity is proven
-  on that link's current transport (a pair proof, or a fleet hello verified
-  against that transport's channel binding; a transport adopted later is
+  on that link's current transport (a pair proof, a fleet hello verified
+  against that transport's channel binding, an exact authenticated LAN
+  reservation, or a key-name match on the device key that transport
+  authenticated; a transport adopted later is
   proven again before it carries one). The transport kind is not a
   criterion: a direct QUIC, LAN, WebRTC or relayed link that meets this
   carries the exec, so a device reached only over WebRTC is reached warm. A
