@@ -687,7 +687,9 @@ Answering it creates the grant.
   ask but files (shell and exec, folders and every sync, every connect, every
   route through it, temporary access), ends every served session before `tunlion
   set lockdown on` returns, and leaves files, relay transit and the device's own outbound asks
-  alone. Only someone at the device turns it off: `tunlion set lockdown off`.
+  alone. Turning it off takes the owner's approval from a person at the device
+  (a passkey or the recovery phrase over a fresh daemon challenge; never the
+  owner key held in a file): `tunlion set lockdown off`.
 - **Expiry and re-asking.** A request lives 24 h, 1 h for a shell ask, counted
   from when that request was made; a re-ask supersedes the old one and restarts
   the clock; an answer after its TTL counts for nothing.

@@ -349,8 +349,10 @@ jobs:
             # ends the open shell) + C1-C3 (a new
             # shell is refused by name, with the way off and the files line,
             # never naming the primary) + D (status) + E (files still arrive)
-            # + F (off: the granted shell runs again).
-            [cli/tests/lockdown-gates.sh]=11
+            # + H1-H3 (a file edit, a removed latch and a set without a
+            # terminal leave lockdown on) + F (off with the owner's approval:
+            # the granted shell runs again).
+            [cli/tests/lockdown-gates.sh]=14
           )
           rc=0
           case "${{ matrix.shard }}" in

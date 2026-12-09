@@ -35,6 +35,8 @@ mod lan_doctor;
 mod lan_send;
 /// Plain code pairing over the LAN, and the one-winner code state.
 mod lan_pair;
+/// Turning lockdown off: the owner's approval from a person at this device.
+mod lockdown_off;
 mod pair_code;
 mod subnet_forward;
 mod diag;

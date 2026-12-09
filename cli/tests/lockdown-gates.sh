@@ -23,7 +23,12 @@
 #      and never as "can't reach"
 #   D  alpha's status says it is locked down (text and --json)
 #   E  files still arrive at alpha while it is locked down
-#   F  `tunlion set lockdown off` at alpha: the granted shell runs again
+#   H1 a settings-file edit to off (any process as the user) leaves lockdown on
+#   H2 removing the latch as well leaves the running daemon in lockdown
+#   H3 without a terminal, `set lockdown off` is refused (exit 4): it needs a
+#      person at the device, and lockdown holds
+#   F  `tunlion set lockdown off` at alpha, approved with the recovery phrase
+#      at its terminal: the granted shell runs again
 set -uo pipefail
 # Run clean of a served-session marker: a gate itself run inside a served
 # exec would otherwise be among the processes lockdown ends.
@@ -139,12 +144,46 @@ sleep 1
 if [ "$rcE" = 0 ] && [ -f "$WORK/Adrop/while-locked.txt" ]; then ok "gateE: files still arrive while locked down"
 else bad "gateE: send rc=$rcE: $(tail -3 "$WORK/E.out" | tr '\n' ' ')"; fi
 
+# A shell from bravo: refused while lockdown holds, run once it is off.
+remote_refused() { # remote_refused TAG
+  fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
+    shell alpha -- echo "MARK-$1" </dev/null
+  ! fs_out | grep -q "MARK-$1" && fs_out | grep -q "in lockdown"
+}
+
+say H
+# Any process running as the user (a leftover of a served shell, say) edits
+# the settings file to off, then also removes the latch: lockdown holds.
+sed -i 's/^lockdown on$/lockdown off/' "$DA/config"
+sleep 3
+if remote_refused H1 && grep -q "^lockdown off$" "$DA/config"; then
+  ok "gateH1: a settings-file edit to off leaves lockdown on"
+else bad "gateH1: the file edit turned lockdown off: $(fs_out | tail -2 | tr '\n' ' ')"; fi
+rm -f "$DA/lockdown.latch"
+sleep 3
+if remote_refused H2; then ok "gateH2: removing the latch too leaves the running daemon in lockdown"
+else bad "gateH2: lockdown went off without the owner's approval"; fi
+sed -i 's/^lockdown off$/lockdown on/' "$DA/config"
+# Without a terminal, lockdown off needs a person: refused, and it holds.
+at_alpha set lockdown off >"$WORK/H3.out" 2>&1 </dev/null; rcH3=$?
+if [ "$rcH3" = 4 ] && grep -q "needs your approval from a person at this device" "$WORK/H3.out" && remote_refused H3; then
+  ok "gateH3: without a terminal, lockdown off is refused (exit 4) and lockdown holds"
+else bad "gateH3: rc=$rcH3: $(tail -2 "$WORK/H3.out" | tr '\n' ' ')"; fi
+
 say F
-at_alpha set lockdown off >"$WORK/off.out" 2>&1
+# The owner approves at alpha's terminal with the recovery phrase.
+T="tmux -L ldoff-$$"
+$T new-session -d -x 160 -y 20 "env TUNLION_CONFIG_DIR=$DA $BIN --server $SERVER set lockdown off; echo rc=\$? > $WORK/off.rc; sleep 5"
+for _ in $(seq 1 40); do $T capture-pane -p 2>/dev/null | grep -qi "recovery phrase" && break; sleep 0.5; done
+$T send-keys "$(tr -s ' \n' ' ' <"$(access_phrase "$DA")" | sed 's/^ *//; s/ *$//')" Enter
+for _ in $(seq 1 60); do [ -s "$WORK/off.rc" ] && break; sleep 0.5; done
+$T capture-pane -p >"$WORK/off.out" 2>/dev/null
+$T kill-server 2>/dev/null
+echo "## lockdown off: $(cat "$WORK/off.rc" 2>/dev/null) $(tail -2 "$WORK/off.out" 2>/dev/null | tr '\n' ' ')"
 sleep 2
 fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
   shell alpha -- echo SHELL-MARK-F </dev/null
-if [ "$(fs_rc)" = 0 ] && fs_out | grep -q SHELL-MARK-F; then ok "gateF: lockdown off, the granted shell runs again"
+if grep -q "rc=0" "$WORK/off.rc" 2>/dev/null && [ "$(fs_rc)" = 0 ] && fs_out | grep -q SHELL-MARK-F; then ok "gateF: lockdown off with the owner's approval, the granted shell runs again"
 else bad "gateF: rc=$(fs_rc): $(fs_out | tail -3 | tr '\n' ' ')"; fi
 
 echo

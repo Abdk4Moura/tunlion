@@ -114,9 +114,14 @@ pub fn set_relayed_ports(mut ports: Vec<u16>) {
 struct LockState {
     file: Option<std::path::PathBuf>,
     checked: Option<std::time::Instant>,
-    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    stamp: Option<(Option<(Option<std::time::SystemTime>, u64)>, bool)>,
     on: bool,
     generation: u64,
+    /// The owner approved turning lockdown off: the next read that finds it
+    /// off may clear it, once.
+    approved_off: bool,
+    /// An ignored "off" was already logged for the current stamp.
+    logged_ignored: bool,
 }
 
 impl LockState {
@@ -139,13 +144,42 @@ impl LockState {
             return;
         }
         self.checked = Some(now);
-        let stamp = std::fs::metadata(&file).ok().map(|m| (m.modified().ok(), m.len()));
-        if !force && stamp == self.stamp {
+        let latch = latch_path_for(&file);
+        let stamp = (
+            std::fs::metadata(&file).ok().map(|m| (m.modified().ok(), m.len())),
+            latch.exists(),
+        );
+        if !force && Some(stamp) == self.stamp {
             return;
         }
-        self.stamp = stamp;
-        self.put(read_lockdown_file(&file).0);
+        self.stamp = Some(stamp);
+        // On: the settings file says so, or the latch turning it on left is
+        // still there. Turning it on takes nothing; turning it off takes the
+        // owner's approval (`approve_lockdown_off`), so a process that only
+        // edits the file (or removes the latch) changes nothing.
+        let want = read_lockdown_file(&file).0 || stamp.1;
+        if want {
+            self.logged_ignored = false;
+            self.put(true);
+        } else if self.on {
+            if self.approved_off {
+                self.approved_off = false;
+                self.put(false);
+            } else if !self.logged_ignored {
+                self.logged_ignored = true;
+                filament_transport::hooks::say(
+                    "lockdown stays on: the settings say off, but turning it off needs the owner's approval at this device",
+                );
+            }
+        }
     }
+}
+
+/// The latch next to the settings file: present while lockdown is on, removed
+/// only with the owner's approval. A process restarted while it is there
+/// starts in lockdown, whatever the settings file says.
+pub fn latch_path_for(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_file_name("lockdown.latch")
 }
 
 #[cfg(not(test))]
@@ -155,6 +189,8 @@ static LOCK: std::sync::Mutex<LockState> = std::sync::Mutex::new(LockState {
     stamp: None,
     on: false,
     generation: 0,
+    approved_off: false,
+    logged_ignored: false,
 });
 // Unit tests run side by side in one process: each test thread keeps its own.
 #[cfg(test)]
@@ -282,9 +318,78 @@ pub fn refresh_lockdown() {
 }
 
 /// Record this device's lockdown directly, for a process with no settings
-/// file and for tests. A named file still wins at its next change.
+/// file and for tests. Turning it on also writes the latch next to a named
+/// settings file.
 pub fn set_lockdown(on: bool) {
-    with_lock(|l| l.put(on));
+    with_lock(|l| {
+        if on {
+            if let Some(file) = &l.file {
+                let _ = std::fs::write(latch_path_for(file), b"lockdown\n");
+            }
+        }
+        l.put(on)
+    });
+}
+
+/// Clear lockdown after the owner's approval was verified (the caller checked
+/// a person's signature over a fresh challenge, and already wrote "off" to
+/// the settings file): the latch goes, and the next read clears it.
+pub fn approve_lockdown_off() {
+    with_lock(|l| {
+        if let Some(file) = &l.file {
+            let _ = std::fs::remove_file(latch_path_for(file));
+        }
+        l.approved_off = true;
+        l.refresh(true);
+        if l.file.is_none() {
+            l.approved_off = false;
+            l.put(false);
+        }
+    });
+}
+
+/// The challenges this process issued for turning lockdown off, with when.
+static CHALLENGES: std::sync::Mutex<Vec<([u8; 32], std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// How long a challenge stays usable.
+const CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// A fresh challenge for turning lockdown off: single-use, for two minutes.
+pub fn new_lockdown_challenge() -> [u8; 32] {
+    use ring::rand::SecureRandom;
+    let mut nonce = [0u8; 32];
+    let _ = ring::rand::SystemRandom::new().fill(&mut nonce);
+    let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
+    c.retain(|(_, at)| at.elapsed() < CHALLENGE_TTL);
+    if c.len() >= 16 {
+        c.remove(0);
+    }
+    c.push((nonce, std::time::Instant::now()));
+    nonce
+}
+
+/// Use up `nonce`: true only for a challenge this process issued, still fresh
+/// and never used before. A replayed approval finds it gone.
+pub fn take_lockdown_challenge(nonce: &[u8; 32]) -> bool {
+    let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
+    let found = c.iter().position(|(n, at)| n == nonce && at.elapsed() < CHALLENGE_TTL);
+    match found {
+        Some(i) => {
+            c.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+/// What an owner credential signs to turn lockdown off on `device`: the
+/// purpose, the challenge and the device, so a signature is good for one
+/// device, once.
+pub fn lockdown_off_message(nonce: &[u8; 32], device: &[u8; 32]) -> Vec<u8> {
+    let mut m = b"tunlion lockdown-off v1\0".to_vec();
+    m.extend_from_slice(nonce);
+    m.extend_from_slice(device);
+    m
 }
 
 /// Whether this device is in lockdown now.
@@ -1153,6 +1258,36 @@ mod tests {
         assert!(got[3].allowed, "files still allowed: {:?}", got[3]);
         assert_eq!(Verdict::refused(Reason::Lockdown).text("shell"), "shell refused: this device is in lockdown");
         assert!(m.ask(&use_ask(Verb::Shell)).allowed, "lockdown off: the grant counts again");
+    }
+
+    /// Lockdown off takes the owner's approval: a settings-file edit to off
+    /// (or removing the latch) is ignored; after the approval it clears. A
+    /// challenge is good once (a replayed approval finds it gone) and only
+    /// if this process issued it.
+    #[test]
+    fn lockdown_off_takes_an_approval_and_a_challenge_is_single_use() {
+        let dir = std::env::temp_dir().join(format!("ld-approve-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("config");
+        std::fs::write(&config, "lockdown on\n").unwrap();
+        set_lockdown_file(config.clone());
+        set_lockdown(true);
+        assert!(latch_path_for(&config).exists(), "turning it on leaves the latch");
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        let _ = std::fs::remove_file(latch_path_for(&config));
+        refresh_lockdown();
+        let after_edit = lockdown();
+        approve_lockdown_off();
+        let after_approval = lockdown();
+        let nonce = new_lockdown_challenge();
+        let first = take_lockdown_challenge(&nonce);
+        let replay = take_lockdown_challenge(&nonce);
+        let foreign = take_lockdown_challenge(&[7; 32]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(after_edit, "a file edit and a removed latch leave lockdown on");
+        assert!(!after_approval, "the approval clears it");
+        assert!(first && !replay && !foreign, "single use, and only what this process issued");
+        assert_ne!(lockdown_off_message(&nonce, &[1; 32]), lockdown_off_message(&nonce, &[2; 32]));
     }
 
     /// A lockdown that begins while a served session is busy in another

@@ -2321,9 +2321,14 @@ mod tests {
         crate::access_gate::refresh_lockdown();
         let (_, mut stream) = tokio::io::duplex(64);
         let got = e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await;
+        // Editing the file back to off changes nothing: turning lockdown off
+        // takes the owner's approval.
         std::fs::write(&config, "relay auto\nlockdown off\n").unwrap();
         crate::access_gate::refresh_lockdown();
+        let still = crate::access_gate::lockdown();
+        crate::access_gate::approve_lockdown_off();
         assert_eq!(got, Err(AccessError::Refused), "claimed under lockdown");
+        assert!(still, "a settings-file edit to off is ignored without the owner's approval");
         let (_, mut stream) = tokio::io::duplex(64);
         assert_ne!(
             e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await,

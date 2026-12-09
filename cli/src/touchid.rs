@@ -186,6 +186,20 @@ pub(crate) fn create_key(config_dir: &Path) -> Result<[u8; 33]> {
     Ok(public)
 }
 
+/// Sign `message` (not an object: the lockdown-off approval) with the key
+/// stored here, after self-verifying the assertion. Returns the signer and
+/// the encoded assertion the verifier reads.
+pub(crate) fn sign_bytes(config_dir: &Path, message: &[u8], verifier: &OwnerVerifier) -> Result<(PublicKey, Vec<u8>)> {
+    let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
+    let sealed = paths(config_dir).sealed;
+    let input = assertion(&public, message, &mut |m| crate::platform::touchid::sign_message(&sealed, m))?;
+    let (checked, encoded, _counter) = crate::owner_proof::verify_and_encode_assertion(verifier, message, &input, 0)?;
+    if checked.key.as_slice() != public.as_slice() {
+        bail!("the Touch ID signature verified for a different key");
+    }
+    Ok((checked, encoded))
+}
+
 /// Sign `object` with the key stored here, after self-verifying the assertion.
 pub(crate) fn sign_object(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;

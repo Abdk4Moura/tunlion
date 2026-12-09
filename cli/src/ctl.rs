@@ -91,7 +91,7 @@ pub use imp::{
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
     try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason,
-    try_reconfigure_to, try_reload, try_reload_expose, try_resize, try_revocation_sync,
+    try_reconfigure_to, try_reconfigure_with, try_reload, try_reload_expose, try_resize, try_revocation_sync,
     try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
 
@@ -100,7 +100,7 @@ pub use imp::{
 pub use stub::{
     daemon_present, daemon_responds, forward_probe, try_access_sync, try_approve_request,
     try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm,
-    try_ping, try_ping_verdict, try_reconfigure_to, try_reload, try_revocation_sync, try_wake,
+    try_ping, try_ping_verdict, try_reconfigure_to, try_reconfigure_with, try_reload, try_revocation_sync, try_wake,
     try_depart,
 };
 
@@ -442,8 +442,14 @@ mod imp {
     /// hang `tunlion set`. `value` is carried for a change the daemon acts on
     /// as sent (`lockdown`: it ends every served session before it answers).
     pub async fn try_reconfigure_to(key: &str, value: Option<&str>) -> Option<Value> {
+        try_reconfigure_with(key, value, None).await
+    }
+
+    /// [`try_reconfigure_to`] with the owner's approval for turning lockdown
+    /// off.
+    pub async fn try_reconfigure_with(key: &str, value: Option<&str>, approval: Option<&Value>) -> Option<Value> {
         let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
-        let req = json!({ "op": "reconfigure", "key": key, "value": value });
+        let req = json!({ "op": "reconfigure", "key": key, "value": value, "approval": approval });
         let mut line = serde_json::to_vec(&req).ok()?;
         line.push(b'\n');
         s.write_all(&line).await.ok()?;
@@ -1001,7 +1007,8 @@ mod imp {
                     Some("reconfigure") => {
                         let Some(key) = v["key"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).map(str::to_string) else { return };
                         let value = v["value"].as_str().filter(|s| s.len() <= 64).map(str::to_string);
-                        ReqKind::Reconfigure { key, value }
+                        let approval = v.get("approval").filter(|a| a.is_object()).cloned();
+                        ReqKind::Reconfigure { key, value, approval }
                     }
                     Some("reload-expose") => ReqKind::ReloadExpose,
                     Some("l3-state") => ReqKind::L3State,
@@ -1370,6 +1377,14 @@ mod stub {
     /// `live: false` reply says.
     pub async fn try_reconfigure_to(_key: &str, _value: Option<&str>) -> Option<Value> {
         Some(serde_json::json!({ "ok": true, "live": false }))
+    }
+
+    pub async fn try_reconfigure_with(
+        _key: &str,
+        _value: Option<&str>,
+        _approval: Option<&serde_json::Value>,
+    ) -> Option<Value> {
+        None
     }
 
     /// No control socket here, so no daemon can broker a rendezvous. `None`

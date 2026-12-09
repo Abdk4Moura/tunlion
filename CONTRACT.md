@@ -1543,14 +1543,25 @@ device, how long, and a note.
   through it cannot know its lockdown). Temporary access is refused too, with or
   without an access store. `tunlion set lockdown on` ends every served
   session (shells attached or detached, exec, forwarded streams, syncs,
-  temporary access) before it returns, and every process those sessions
-  started, including ones that left their session (`setsid`, `nohup`): every
-  process in a session or process group recorded at spawn, and their
-  descendants (Linux and macOS; on Linux also a process that started with the
-  served-session marker), so nothing from before lockdown is left to turn it
-  off.
-  Temporary access served outside the daemon ends within about a second. Files to it, relay transit and its own outbound asks are
-  unaffected. It is turned off only at the device: `tunlion set lockdown off`.
+  temporary access) before it returns, and, best effort, every process those
+  sessions started, including ones that left their session (`setsid`,
+  `nohup`): every process in a session or process group recorded at spawn,
+  and their descendants (Linux and macOS; on Linux also a process that started
+  with the served-session marker). Temporary access served outside the daemon
+  ends within about a second. Files to it, relay transit and its own outbound
+  asks are unaffected.
+- **Lockdown off takes the owner's approval** (the guarantee; the sweep above
+  is best effort). Turning it on takes nothing. Turning it off takes a person
+  at the device: `tunlion set lockdown off` signs a fresh, single-use
+  challenge the daemon issued (purpose, challenge, device key) with an owner
+  credential that needs a person (a passkey: Touch ID, Windows Hello, a
+  security key or a phone; or the recovery phrase), and the daemon verifies it
+  before it clears lockdown. The owner key held in a file does not count: any
+  process running as the user can read it. A settings-file edit to off, or a
+  removed latch, is ignored and logged; a replayed approval is refused.
+  Without a terminal it is refused with prose. Limit: a process running as the
+  user that stops the daemon and removes its state before a restart is not
+  stopped by this; the daemon would need its own account for that.
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
   that can be accepted later, and an answer to it counts for nothing. The client
   sends Esc as a withdraw; an asker's own decline is not an answer (the model

@@ -92,10 +92,16 @@ impl RecvLoop<'_> {
                 // into this loop's live state, then report whether it took
                 // without a restart. Handled here (we own dir/policy/sess).
                 let lockdown_value = match &req.kind {
-                    ReqKind::Reconfigure { key, value: Some(v) } if key == "lockdown" => Some(v.clone()),
+                    ReqKind::Reconfigure { key, value: Some(v), .. } if key == "lockdown" => Some(v.clone()),
                     _ => None,
                 };
-                if let Some(value) = lockdown_value {
+                if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge") {
+                    // A fresh, single-use challenge for the owner's approval
+                    // to turn lockdown off, bound to this device.
+                    let nonce = crate::access_gate::new_lockdown_challenge();
+                    let device = host.device_pubkey_bytes().map(hex::encode);
+                    req.reply(&json!({ "ok": true, "live": true, "nonce": hex::encode(nonce), "device": device })).await;
+                } else if let Some(value) = lockdown_value {
                     // Act on the value sent, never on a re-read of the file a
                     // session could still edit: on, every served session ends
                     // before this answers, so none from before lockdown is
@@ -103,7 +109,6 @@ impl RecvLoop<'_> {
                     // Every served session (shells attached or detached, exec,
                     // forwarded streams, temporary access) wakes and closes
                     // itself with the lockdown reason; syncs are stopped here.
-                    let mut left = 0usize;
                     if value == "on" {
                         crate::access_gate::set_lockdown(true);
                         // Every process a served session started, found while
@@ -111,15 +116,30 @@ impl RecvLoop<'_> {
                         // have closed with the lockdown reason (served_procs).
                         let tree = crate::served_procs::sweep_targets();
                         sync_tasks.stop_sync_tasks(log.as_ref()).await;
-                        left = crate::access_gate::lock_down_now(std::time::Duration::from_millis(2500)).await;
+                        let left = crate::access_gate::lock_down_now(std::time::Duration::from_millis(2500)).await;
                         let killed = crate::served_procs::kill(&tree);
                         log.say(&format!(
                             "lockdown on: {left} served session(s) still closing; ended {killed} process(es) they started"
                         ));
+                        req.reply(&json!({ "ok": true, "live": true, "left": left })).await;
                     } else {
-                        crate::access_gate::set_lockdown(false);
+                        // Off only with the owner's approval: a person's
+                        // signature over a challenge this daemon issued.
+                        let approval = match &req.kind {
+                            ReqKind::Reconfigure { approval, .. } => approval.clone(),
+                            _ => None,
+                        };
+                        match host.approve_lockdown_off(approval.as_ref()) {
+                            Ok(()) => {
+                                log.say("lockdown off: approved by the owner");
+                                req.reply(&json!({ "ok": true, "live": true })).await;
+                            }
+                            Err(why) => {
+                                log.say(&format!("lockdown stays on: {why}"));
+                                req.reply(&json!({ "ok": true, "live": true, "refused": why })).await;
+                            }
+                        }
                     }
-                    req.reply(&json!({ "ok": true, "live": true, "left": left })).await;
                 } else if let ReqKind::Reconfigure { key, .. } = &req.kind {
                     let key = key.clone();
                     let live = ports.servers.apply_reconfigure(

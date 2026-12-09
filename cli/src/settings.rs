@@ -671,7 +671,15 @@ pub(crate) fn raw_membership_at(root: &Path, peer: Option<&str>) -> String {
 /// Whether this device is in lockdown (`tunlion set lockdown on`), read the
 /// way the gates read it.
 pub(crate) fn lockdown_on() -> bool {
-    filament_peerloop::access_gate::read_lockdown_file(&global_path()).0
+    let file = global_path();
+    filament_peerloop::access_gate::read_lockdown_file(&file).0
+        || filament_peerloop::access_gate::latch_path_for(&file).exists()
+}
+
+/// Write "lockdown off" to the settings file: only after the owner's approval
+/// was verified (lockdown_off::approve_here).
+pub(crate) fn write_lockdown_off() -> Result<()> {
+    global_put("lockdown", "off")
 }
 
 /// Why this device's lockdown setting cannot be trusted (an unreadable
@@ -951,6 +959,11 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
     if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
         bail!("{no}");
     }
+    if s.key == "lockdown" && new == "on" {
+        // The latch keeps lockdown on whatever the file later says, until the
+        // owner approves turning it off.
+        let _ = std::fs::write(filament_peerloop::access_gate::latch_path_for(&global_path()), b"lockdown\n");
+    }
     let stored = encode_for_store(s, &new, hard);
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
     let old = resolve(s, peer).0;
@@ -1084,6 +1097,12 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
 /// one or more = remove each device's per-peer override.
 pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
     let s = lookup(key)?;
+    if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
+        if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+            bail!("{no}");
+        }
+        return crate::lockdown_off::run(false).await;
+    }
     let color = ui::stdout_color();
     let targets: Vec<Option<&str>> = if peers.is_empty() {
         vec![None]
@@ -1196,6 +1215,13 @@ pub async fn run_set(
             // every target device, so a typo in peer 2 never half-applies peer 1.
             // What is STORED is decided by `encode_for_store` inside `set_with`.
             let new = canonicalize(s, v)?;
+            // Lockdown off takes the owner's approval at this device.
+            if s.key == "lockdown" && new == "off" && !dry_run && lockdown_on() {
+                if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+                    bail!("{no}");
+                }
+                return crate::lockdown_off::run(json_out).await;
+            }
             let strength_note = if s.key == "prefer" && hard { " (hard)" } else { "" };
             for p in peers {
                 require_peer_known(p)?;
