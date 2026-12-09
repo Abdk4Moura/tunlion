@@ -27,3 +27,7 @@ watch job="check":
 # rust-analyzer diagnostics for files, from a warm background server
 diag +files:
     python3 scripts/ra_diag.py {{files}}
+
+# Warm what the current change will need, in the background
+prefetch *args:
+    python3 scripts/dev_prefetch.py --run {{args}}

@@ -23,6 +23,7 @@ remote builds.
     scripts/dev.sh check peerloop            # cargo check, short messages
     python3 scripts/ra_diag.py cli/src/main.rs   # rust-analyzer errors, no build
     bacon                                    # re-check on every save
+    python3 scripts/dev_prefetch.py --run    # warm what this branch needs
     scripts/dev_bench.sh                     # re-measure the edit-to-run times
 
 With [just](https://just.systems) installed, `just` lists the same commands.
@@ -184,6 +185,78 @@ and styling with default property values; callbacks do nothing unless given
 real app, Slint's `live-preview` crate feature with `SLINT_LIVE_PREVIEW=1`
 works, but it adds the Slint interpreter to `desktop/Cargo.lock`. That is an
 owner decision, so it is not wired here.
+
+## 2. A warm cache before you need it
+
+### sccache
+
+sccache caches compiled third-party crates. It does not cache incremental
+workspace crates, binaries, proc-macros or test harnesses, the same limit CI
+hits (`docs/fast-test-loop.md`, section 5.1). sccache 0.20 also refuses to
+run under incremental compilation unless told to: set
+`SCCACHE_ALLOW_INCREMENTAL=1` and it caches the dependencies and passes the
+workspace crates through. `scripts/dev.sh` sets it when `RUSTC_WRAPPER` is
+sccache.
+
+A fast-dev build of the CLI, `tunlion-access` and `tunlion-peerloop` (lib
+and tests) from an empty target dir. On build-1 it uses the box's shared
+local sccache; build-1 holds no R2 keys. No cache and the warm cache were
+alternated so they saw the same load:
+
+| build-1 | no cache | local sccache, warm | load |
+|---|---:|---:|---:|
+| run 1 | 185 s | 109 s | 17 to 20 |
+| run 2 | 91 s | 58 s | 11 to 17 |
+
+The warm runs hit 364 of 365 cacheable compiles (99.7 percent). What is
+left is the 119 calls sccache cannot cache: the workspace crates
+(incremental), the test harnesses, the CLI binary, proc-macros and build
+scripts. Run 1 shows the cache matters most when the box is busy.
+
+On the Mac, against the R2 bucket under a `tunlion/dev/` prefix, the same
+build took 152 s without a cache, 174 s while filling it, and 166 s on the
+next run from an empty target dir, at a load average of 10 to 19. The hit
+count of that run was lost to a script error, so this is not a verdict. It
+does show the cost of a remote cache from a home connection: sccache
+averaged 0.87 s per cache write to R2. For one developer, a laptop's own
+target dir (kept across branches) beats R2. R2 pays off for a fresh clone
+or worktree, or a dependency bump, when another machine with the same
+toolchain and target already built those crates. Re-measure with the hit
+count before relying on it.
+
+### Prefetch: `scripts/dev_prefetch.py`
+
+It maps changed paths (against a base, by default the merge base with
+`origin/main`) to the workspace packages that own them. It adds the
+packages downstream of each in the workspace graph, and any workspace
+package that reaches a third-party crate whose version moved in
+`Cargo.lock`. Then, in the background at low priority, it runs
+`cargo check --tests` and `scripts/dev.sh build` for that set. With
+`--install-hooks` it runs after every checkout and merge (it never replaces
+an existing hook).
+
+    $ python3 scripts/dev_prefetch.py      # an edit in tunlion-access
+      tunlion-access: changed; dependents tunlion, tunlion-peerloop
+    tunlion tunlion-access tunlion-core tunlion-peerloop
+
+Measured as a pull of 20 commits on `main` (229 files and `Cargo.lock`
+changed; 11 packages planned), from a target dir built for the old commit
+until `scripts/dev.sh test peerloop refusal::` returned:
+
+| | no prefetch | prefetch | the warm (background) | load |
+|---|---:|---:|---:|---:|
+| Mac | 90.7 s | **11.1 s** | 135.6 s | 22 to 26 |
+| build-1 (local sccache) | 97.9 s | **9.4 s** | 206.8 s | 19 to 22 |
+
+"prefetch" is the same command, run once the background warm had finished.
+The warm takes longer than the cold command because it checks and builds
+everything the change can reach (here 11 packages and their tests), not
+only peerloop.
+
+The prefetch does not make the build faster; it moves the build before the
+moment you ask. It pays off when the time between `git pull` and the first
+run is longer than the warm, which is usually true for a human reading the
+diff. An agent that tests right after a checkout gains nothing from it.
 
 ## 4. Errors before a build
 
