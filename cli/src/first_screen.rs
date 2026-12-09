@@ -85,9 +85,11 @@ fn rarer_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
             ("Open files on another device", "mount"),
             ("See my devices", "devices"),
             ("Invite with a file they claim later", "add --for"),
-            // An unattended runner is a THIRD thing, not pairing: nobody is there
-            // to consent live, so it gets a temporary key.
-            ("Key for a CI runner or borrowed machine", "add --for runner"),
+            // A join key is a THIRD thing, not pairing: nobody is there to
+            // consent live, so it is a key any device can join with (a
+            // runner, a server, a laptop alike). Named for that, never as if
+            // it were for CI alone.
+            ("Make a join key", "add --for runner"),
             // The way back from the two entries above: an invitation file that
             // leaked stays claimable until it runs out, unless withdrawn.
             ("Withdraw an invitation", "add --withdraw"),
