@@ -3784,6 +3784,87 @@ async fn only_an_exhausted_ladder_raises_the_retirement_level() {
     assert_eq!(conn.digest.retired_at[other].1, 3, "exhaustion did not raise the level");
 }
 
+/// A direct attempt pending beside a stuck WebRTC link (a sibling's
+/// re-dial re-arms one every few seconds) must not decline the ladder's
+/// rebuild. Before the fix `prepare_build` refused it, the stuck link kept
+/// its spent watchdog, and the ladder stopped until the direct budget ran
+/// out; where direct never works the link never came up.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pending_direct_attempt_does_not_wedge_the_stuck_ladder() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-direct-beside";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(pid), "premise: a rebuild is due");
+    // During the backoff, the peer's transport-offer armed a direct attempt.
+    conn.direct_pending
+        .insert(pid.to_string(), direct_pending_with(net::AttemptId::next(), ("nodeb", "00")));
+    let g2 = rebuild_rung(&mut conn, pid, g).await;
+    assert!(g2 > g, "the rebuild was declined beside the pending direct attempt");
+    assert_eq!(conn.links[pid].attempts, 1, "the rebuild lost the ladder count");
+    assert!(conn.direct_pending.contains_key(pid), "the direct attempt was disturbed");
+}
+
+/// A first establish still yields to a pending direct attempt: the attempt
+/// owns the peer and builds WebRTC itself when it runs out.
+#[tokio::test(flavor = "current_thread")]
+async fn a_first_establish_still_yields_to_a_pending_direct_attempt() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-direct-owner";
+    conn.direct_pending
+        .insert(pid.to_string(), direct_pending_with(net::AttemptId::next(), ("nodeb", "00")));
+    conn.establish_as(
+        json!({ "id": pid, "name": "user@x", "uid": format!("uid-{pid}") }),
+        Some(true),
+    )
+    .await
+    .unwrap();
+    assert!(!conn.links.contains_key(pid), "a first establish raced the direct attempt");
+}
+
+/// The ladder's marks end with the link that earned them, so a later link
+/// for the same sid starts its own ladder: no inherited no-offer count, no
+/// higher start rung. A direct detour still pending keeps its rung.
+#[tokio::test(flavor = "current_thread")]
+async fn ladder_marks_end_with_their_link() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-marks";
+    answering_link(&mut conn, pid).await;
+    conn.builds.no_offer_once.insert(pid.to_string());
+    conn.builds.detour_attempts.insert(pid.to_string(), 3);
+    conn.drop_link(pid);
+    assert!(!conn.builds.no_offer_once.contains(pid), "the no-offer count outlived its link");
+    assert!(!conn.builds.detour_attempts.contains_key(pid), "the start rung outlived its link");
+    answering_link(&mut conn, pid).await;
+    assert_eq!(conn.links[pid].attempts, 0, "a new link inherited a higher start rung");
+
+    // A detour in flight: its rung waits for the link the attempt yields.
+    conn.builds.detour_attempts.insert(pid.to_string(), 2);
+    conn.direct_pending
+        .insert(pid.to_string(), direct_pending_with(net::AttemptId::next(), ("nodeb", "00")));
+    conn.drop_link(pid);
+    assert_eq!(conn.builds.detour_attempts.get(pid), Some(&2), "a pending detour lost its rung");
+}
+
+/// Contact from a sid mid-ladder (a dialer re-sends transport-offers every
+/// few seconds) keeps the ladder's counts; contact that lifts a retirement
+/// starts a fresh ladder and clears them.
+#[tokio::test(flavor = "current_thread")]
+async fn only_contact_that_lifts_a_retirement_resets_the_ladder_marks() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-contact";
+    conn.builds.no_offer_once.insert(pid.to_string());
+    conn.builds.detour_attempts.insert(pid.to_string(), 2);
+    conn.note_sid_contact(pid);
+    assert!(conn.builds.no_offer_once.contains(pid), "mid-ladder contact reset the count");
+    assert_eq!(conn.builds.detour_attempts.get(pid), Some(&2));
+    conn.retire_sid(pid);
+    conn.note_sid_contact(pid);
+    assert!(!conn.builds.no_offer_once.contains(pid), "a lifted retirement kept the count");
+    assert!(!conn.builds.detour_attempts.contains_key(pid));
+}
+
 /// The offering (impolite) end is unaffected: its rebuild sends a new offer
 /// itself, so it climbs without having heard anything.
 #[tokio::test(flavor = "current_thread")]
