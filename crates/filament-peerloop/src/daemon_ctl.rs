@@ -342,6 +342,9 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
         None => (json!({ "type": lr::CHALLENGE_REQ }), lr::CHALLENGE),
         Some(a) => (json!({ "type": lr::OFF, "approval": a }), lr::OFF_RESULT),
     };
+    // The key this link proved: a challenge must name it, so a sibling cannot
+    // relay another device's challenge for the owner to sign.
+    let proven = conn.link(&pid).and_then(|l| l.identity_device_pub);
     let answer = lr::expect(&pid, kind);
     if t.send_control(&frame).await.is_err() {
         req.reject(&format!("the link to '{peer}' closed")).await;
@@ -350,6 +353,12 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
     tokio::spawn(async move {
         match tokio::time::timeout(Duration::from_secs(5), answer).await {
             Ok(Ok(mut v)) => {
+                if kind == lr::CHALLENGE && v.get("refused").is_none() {
+                    if let Err(why) = lr::check_named(&v, proven) {
+                        v = json!({ "refused": why });
+                    }
+                    v["link_device"] = json!(proven.map(hex::encode));
+                }
                 v["ok"] = json!(v.get("refused").is_none());
                 req.reply(&v).await;
             }

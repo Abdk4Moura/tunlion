@@ -173,6 +173,13 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         .ok()
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| err(ExitKind::Denied, format!("{device} did not name its key")))?;
+    // Sign only for the device named: its key must be the one the link to it
+    // proved and, where this device has a record of it, that record's key. A
+    // sibling relaying another device's challenge is refused here too.
+    let recorded = crate::owner_proof::resolve_expose_peer_device_key(device);
+    if let Err(why) = challenge_names(&asked, &target, recorded.as_ref()) {
+        return Err(err(ExitKind::Denied, format!("refused: nothing was signed: {why}")));
+    }
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &target);
     let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, device)?;
     let approval = approval_json(&signer, &sig, &nonce);
@@ -188,6 +195,19 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
         crate::ui::glyph_arrow()
     ));
+    Ok(())
+}
+
+/// Whether a challenge from `device` names it: `target` (the key in the
+/// answer) is the key the link to it proved, and the key this device has on
+/// record for it, when it has one. Pure.
+pub(crate) fn challenge_names(asked: &Value, target: &[u8; 32], recorded: Option<&[u8; 32]>) -> Result<(), String> {
+    if asked["link_device"].as_str() != Some(hex::encode(target).as_str()) {
+        return Err("the answer names another device than the one the link reached".into());
+    }
+    if recorded.is_some_and(|r| r != target) {
+        return Err("the answer names another device than the one on record for that name".into());
+    }
     Ok(())
 }
 
@@ -289,6 +309,20 @@ mod tests {
         assert!(check_approval(&creds, &v, &other, &by_phrase).is_err(), "another device's message");
         assert!(check_approval(&creds[1..], &v, &msg, &by_phrase).is_err(), "a key this mesh does not hold");
         assert_eq!(approval_nonce(&by_phrase), Some(nonce));
+    }
+
+    /// A challenge relayed from another device (its key is not the one the
+    /// link proved, or not the one on record) is never signed.
+    #[test]
+    fn a_relayed_challenge_is_never_signed() {
+        let x = [1u8; 32];
+        let t = [2u8; 32];
+        let own = json!({ "device": hex::encode(x), "link_device": hex::encode(x) });
+        let relayed = json!({ "device": hex::encode(t), "link_device": hex::encode(x) });
+        assert_eq!(challenge_names(&own, &x, Some(&x)), Ok(()));
+        assert_eq!(challenge_names(&own, &x, None), Ok(()));
+        assert!(challenge_names(&relayed, &t, None).is_err());
+        assert!(challenge_names(&own, &x, Some(&t)).is_err());
     }
 
     /// A replayed approval is refused: its challenge was used up the first

@@ -402,32 +402,53 @@ pub fn approve_lockdown_off() {
     });
 }
 
-/// The challenges this process issued for turning lockdown off, with when.
-static CHALLENGES: std::sync::Mutex<Vec<([u8; 32], std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+/// One issued challenge: the nonce, when, and who asked (`None`: a process on
+/// this device; `Some(pid)`: a sibling over that link).
+type Challenge = ([u8; 32], std::time::Instant, Option<String>);
+
+/// The challenges this process issued for turning lockdown off.
+static CHALLENGES: std::sync::Mutex<Vec<Challenge>> = std::sync::Mutex::new(Vec::new());
 
 /// How long a challenge stays usable.
 const CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// At most this many challenges are pending at once.
+/// At most this many challenges are pending at once, half of them kept for
+/// this device's own use, and at most two for any one sibling: no sibling can
+/// fill the table and block an unlock here or from another device.
 const MAX_CHALLENGES: usize = 64;
+const MAX_REMOTE: usize = MAX_CHALLENGES / 2;
+const MAX_PER_SIBLING: usize = 2;
 
-/// A fresh challenge for turning lockdown off: single-use, for two minutes.
-/// A pending one is never evicted, so a burst of requests cannot take the
-/// owner's from under them; while the table is full of live ones, none is
-/// issued (`None`) until one is used or expires.
+/// A fresh challenge for turning lockdown off at this device: single-use, for
+/// two minutes. A pending one is never evicted; a full share is refused
+/// (`None`) until one is used or expires.
 pub fn new_lockdown_challenge() -> Option<[u8; 32]> {
-    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()))
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), None)
 }
 
-fn issue_challenge(c: &mut Vec<([u8; 32], std::time::Instant)>) -> Option<[u8; 32]> {
+/// [`new_lockdown_challenge`] for the sibling on link `pid`.
+pub fn new_lockdown_challenge_for(pid: &str) -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some(pid))
+}
+
+fn issue_challenge(c: &mut Vec<Challenge>, requester: Option<&str>) -> Option<[u8; 32]> {
     use ring::rand::SecureRandom;
-    c.retain(|(_, at)| at.elapsed() < CHALLENGE_TTL);
-    if c.len() >= MAX_CHALLENGES {
+    c.retain(|(_, at, _)| at.elapsed() < CHALLENGE_TTL);
+    let local = c.iter().filter(|(_, _, r)| r.is_none()).count();
+    let remote = c.len() - local;
+    let allowed = match requester {
+        None => local < MAX_CHALLENGES - MAX_REMOTE,
+        Some(pid) => {
+            remote < MAX_REMOTE
+                && c.iter().filter(|(_, _, r)| r.as_deref() == Some(pid)).count() < MAX_PER_SIBLING
+        }
+    };
+    if !allowed {
         return None;
     }
     let mut nonce = [0u8; 32];
     ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
-    c.push((nonce, std::time::Instant::now()));
+    c.push((nonce, std::time::Instant::now(), requester.map(str::to_string)));
     Some(nonce)
 }
 
@@ -435,7 +456,7 @@ fn issue_challenge(c: &mut Vec<([u8; 32], std::time::Instant)>) -> Option<[u8; 3
 /// and never used before. A replayed approval finds it gone.
 pub fn take_lockdown_challenge(nonce: &[u8; 32]) -> bool {
     let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
-    let found = c.iter().position(|(n, at)| n == nonce && at.elapsed() < CHALLENGE_TTL);
+    let found = c.iter().position(|(n, at, _)| n == nonce && at.elapsed() < CHALLENGE_TTL);
     match found {
         Some(i) => {
             c.remove(i);
@@ -1388,19 +1409,30 @@ mod tests {
         assert!(after_edit, "a later edit to off finds no approval left");
     }
 
-    /// Pending challenges are never evicted: a burst fills the table and is
-    /// refused, and the first one is still good.
+    /// Pending challenges are never evicted. A sibling gets at most two at
+    /// once; siblings together at most half the table; this device keeps the
+    /// other half, so no sibling can block an unlock here or elsewhere.
     #[test]
     fn a_burst_of_challenges_never_evicts_a_pending_one() {
         let mut table = Vec::new();
-        let first = issue_challenge(&mut table).expect("a challenge");
-        let mut issued = 1;
-        while issue_challenge(&mut table).is_some() {
-            issued += 1;
-            assert!(issued <= MAX_CHALLENGES, "the table is bounded");
+        let first = issue_challenge(&mut table, None).expect("a local challenge");
+        assert!(issue_challenge(&mut table, Some("sib")).is_some());
+        assert!(issue_challenge(&mut table, Some("sib")).is_some());
+        assert!(issue_challenge(&mut table, Some("sib")).is_none(), "two per sibling");
+        let mut siblings = 2;
+        let mut n = 0;
+        while issue_challenge(&mut table, Some(&format!("other-{n}"))).is_some() {
+            siblings += 1;
+            n += 1;
         }
-        assert_eq!(issued, MAX_CHALLENGES);
-        assert!(table.iter().any(|(n, _)| *n == first), "the owner's pending challenge survived the burst");
+        assert_eq!(siblings, MAX_REMOTE, "siblings share half the table");
+        assert!(issue_challenge(&mut table, None).is_some(), "this device still gets its own");
+        let mut local = 2;
+        while issue_challenge(&mut table, None).is_some() {
+            local += 1;
+        }
+        assert_eq!(local, MAX_CHALLENGES - MAX_REMOTE);
+        assert!(table.iter().any(|(c, _, _)| *c == first), "the owner's pending challenge survived the burst");
     }
 
     /// A restart after the latch and the settings line were both removed, with

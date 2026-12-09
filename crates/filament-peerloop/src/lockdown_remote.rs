@@ -58,14 +58,28 @@ pub fn complete(pid: &str, kind: &'static str, v: Value) -> bool {
 
 /// The frame a target answers a challenge request with. Pure but for issuing
 /// the challenge.
-pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>) -> Value {
+pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>, pid: &str) -> Value {
     if !sibling {
         return json!({ "type": CHALLENGE, "refused": NOT_A_SIBLING });
     }
-    match crate::access_gate::new_lockdown_challenge() {
+    match crate::access_gate::new_lockdown_challenge_for(pid) {
         Some(nonce) => json!({ "type": CHALLENGE, "nonce": hex::encode(nonce), "device": device.map(hex::encode) }),
         None => json!({ "type": CHALLENGE, "refused": "too many approvals are pending; try again in two minutes" }),
     }
+}
+
+/// Whether a challenge answer names the device the link to it proved
+/// (`proven`): a sibling that answers with another device's challenge (one it
+/// fetched from a locked-down device to relay the owner's approval there) is
+/// refused. Pure.
+pub fn check_named(answer: &Value, proven: Option<[u8; 32]>) -> Result<(), String> {
+    let Some(proven) = proven else {
+        return Err("the link to that device has no proven key".into());
+    };
+    if answer["device"].as_str() != Some(hex::encode(proven).as_str()) {
+        return Err("the device answered with another device's challenge; nothing was signed".into());
+    }
+    Ok(())
 }
 
 /// The frame a target answers an approval with, after `approve` checked it.
@@ -121,7 +135,7 @@ mod tests {
     /// (so it cannot fill the table) and its approval is not even checked.
     #[test]
     fn a_non_sibling_gets_no_challenge_and_no_hearing() {
-        assert_eq!(challenge_answer(false, Some([1; 32]))["refused"], NOT_A_SIBLING);
+        assert_eq!(challenge_answer(false, Some([1; 32]), "p")["refused"], NOT_A_SIBLING);
         let mut checked = false;
         let a = off_answer(false, || {
             checked = true;
@@ -129,10 +143,24 @@ mod tests {
         });
         assert_eq!(a["refused"], NOT_A_SIBLING);
         assert!(!checked);
-        let c = challenge_answer(true, Some([1; 32]));
+        let c = challenge_answer(true, Some([1; 32]), "p");
         assert_eq!(c["nonce"].as_str().map(str::len), Some(64));
         assert_eq!(off_answer(true, || Err("no".into()))["refused"], "no");
         assert_eq!(off_answer(true, || Ok(()))["ok"], true);
+    }
+
+    /// A sibling that relays another device's challenge (its nonce and key)
+    /// for the owner to sign is refused: the answer must name the device the
+    /// link proved.
+    #[test]
+    fn a_relayed_challenge_is_refused() {
+        let x = [1; 32];
+        let t = [2; 32];
+        let own = json!({ "nonce": "00", "device": hex::encode(x) });
+        let relayed = json!({ "nonce": "00", "device": hex::encode(t) });
+        assert_eq!(check_named(&own, Some(x)), Ok(()));
+        assert!(check_named(&relayed, Some(x)).unwrap_err().contains("another device's challenge"));
+        assert!(check_named(&own, None).is_err());
     }
 
     /// The state goes to siblings only, never to another peer.

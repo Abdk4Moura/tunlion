@@ -283,7 +283,7 @@ impl RecvLoop<'_> {
                 let sibling = self.fleet.fleet_verified.contains(&pid)
                     && self.conn.link(&pid).is_some_and(|l| l.fleet_admitted());
                 let answer = if v["type"] == crate::lockdown_remote::CHALLENGE_REQ {
-                    crate::lockdown_remote::challenge_answer(sibling, self.host.device_pubkey_bytes())
+                    crate::lockdown_remote::challenge_answer(sibling, self.host.device_pubkey_bytes(), &pid)
                 } else {
                     let host = self.host.clone();
                     let approval = v.get("approval").cloned();
