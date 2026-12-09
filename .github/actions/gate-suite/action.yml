@@ -192,6 +192,7 @@ runs:
         # 0644 and work fine, because their entrypoints name the interpreter
         # (`bash x`, `python3 x`) -- this precheck is stricter than the registry.
         rc=0
+        TIMES=()
         case "${{ inputs.shard }}" in
           lan-discovery)
             SHARD_GATES=(
@@ -257,9 +258,19 @@ runs:
           # Note that this capture is also why a running gate prints nothing until it returns:
           # silence in this log means "still running", not "nothing happened yet".
           bound=${BOUND[$g]:-300}
-          out="$(timeout "$bound" bash "$g" 2>&1)" || code=$?
-          echo "$out"
+          # The output STREAMS (tee) instead of being captured and printed at
+          # the end, so every line carries its own runner timestamp and a slow
+          # gate shows where its time goes. The verdict reads the same text
+          # back from the log file, so the counts below are unchanged. The
+          # brace group on the left of `|| true` keeps errexit off for the
+          # pipeline while PIPESTATUS still names the gate's own exit status.
+          glog="$RUNNER_TEMP/gate-output.log"
+          t0=$SECONDS
+          { timeout "$bound" bash "$g" 2>&1 | tee "$glog"; code=${PIPESTATUS[0]}; } || true
+          secs=$((SECONDS - t0))
+          out="$(cat "$glog")"
           echo "::endgroup::"
+          TIMES+=("$secs $g")
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           want=${EXPECT[$g]}
           if [ "$code" -eq 124 ]; then
@@ -272,4 +283,6 @@ runs:
             echo "$g: $got/$want gates passed"
           fi
         done
+        echo "Per-gate wall time (s), slowest first:"
+        printf '%s\n' "${TIMES[@]}" | sort -rn
         exit $rc

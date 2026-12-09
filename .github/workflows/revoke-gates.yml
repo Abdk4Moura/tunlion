@@ -361,6 +361,7 @@ jobs:
             [cli/tests/lockdown-remote-gates.sh]=5
           )
           rc=0
+          TIMES=()
           case "${{ matrix.shard }}" in
             core-a)
               SHARD_GATES=(
@@ -418,9 +419,15 @@ jobs:
             # timeout naming nothing. The slowest script here (fleet-cert) runs
             # in about 90s, so 300s is generous and still leaves the later
             # gates time to run after a hang.
-            out="$(timeout 300 bash "$g" 2>&1)" || code=$?
-            echo "$out"
+            # Streamed (tee), not captured: every line keeps its own runner
+            # timestamp. The verdict reads the same text back from the file.
+            glog="$RUNNER_TEMP/gate-output.log"
+            t0=$SECONDS
+            { timeout 300 bash "$g" 2>&1 | tee "$glog"; code=${PIPESTATUS[0]}; } || true
+            secs=$((SECONDS - t0))
+            out="$(cat "$glog")"
             echo "::endgroup::"
+            TIMES+=("$secs $g")
             got=$(printf '%s\n' "$out" | grep -cE '^(PASS|KNOWN-RED):' || true)
             want=${EXPECT[$g]}
             # NOT-EXERCISED: a scenario that never reached the code under test.
@@ -443,6 +450,8 @@ jobs:
               echo "$g: $got/$want gates passed"
             fi
           done
+          echo "Per-gate wall time (s), slowest first:"
+          printf '%s\n' "${TIMES[@]}" | sort -rn
           exit $rc
 
       # Fleet auto-mesh: three daemons under one owner key plus an uncertified
