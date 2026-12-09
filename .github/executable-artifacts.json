@@ -1035,6 +1035,17 @@
       ]
     },
     {
+      "path": "proofs/formal/check.sh",
+      "disposition": "required",
+      "entrypoint": "bash proofs/formal/check.sh <out-dir>",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/card_vectors.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/card_vectors.py --check",
