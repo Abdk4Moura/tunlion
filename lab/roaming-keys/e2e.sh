@@ -51,7 +51,7 @@ pane() { $T capture-pane -p -t rk; }
 waitfor() { for i in $(seq 1 ${2:-60}); do pane | grep -qF -- "$1" && return 0; sleep 1; done; echo "TIMEOUT waiting for: $1" >> $out/stages.log; return 1; }
 cap() { pane > $out/cap-$1.txt; }
 # Each step starts at a fresh shell prompt, whatever the last one left.
-run() { $T send-keys -t rk C-c; sleep 0.5; $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }
+run() { rm -f $VKD/touch; $T send-keys -t rk C-c; sleep 0.5; $T send-keys -t rk "clear" Enter; sleep 0.3; $T send-keys -t rk "$1" Enter; }
 
 stage setup
 $J/bin/tunlion setup --yes --posture files --phrase-out $J/phrase.txt > $out/setup.log 2>&1 < /dev/null; echo "exit $?" >> $out/setup.log
@@ -69,7 +69,7 @@ waitfor "Nothing was added" 30; sleep 0.5; cap e1-result
 
 stage set-pin
 echo 123456 | timeout 30 $PINTOOL > $out/pin-tool-run.log 2>&1 & pinpid=$!
-sleep 2; touch_key; sleep 2; touch_key; wait $pinpid
+wait $pinpid
 
 stage e2-enrol
 run "tunlion owner add-passkey"
@@ -88,7 +88,8 @@ waitfor "Touch your security key to approve" 30 && { cap e4-touch; touch_key; }
 sleep 6; cap e4-result
 
 stage e5-esc
-run "tunlion owner add-device --label second"
+# An owner action that the file key may also sign: a join key.
+run "tunlion key create"
 waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30 && { cap e5-touch; $T send-keys -t rk Escape; }
 waitfor "Skipped the security key" 15; sleep 1; cap e5-after-esc
@@ -96,7 +97,7 @@ $T send-keys -t rk Enter; sleep 2; cap e5-default-no
 $T send-keys -t rk C-c; sleep 1; cap e5-end
 
 stage e6-timeout
-run "tunlion owner add-device --label third"
+run "tunlion key create"
 waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30
 waitfor "Nothing was signed" 90; sleep 1; cap e6-timeout
