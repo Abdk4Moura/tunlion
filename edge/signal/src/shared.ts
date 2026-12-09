@@ -36,7 +36,6 @@ export interface Env {
   FIL_CLAIM_LIMIT?: string;
   FIL_PAIR_CREATE_LIMIT?: string;
   FIL_CLOSE_LIMIT?: string;
-  FIL_FORCE_V1?: string;
   FIL_POLL_HOLD_S?: string;
   FIL_POLL_GRACE_S?: string;
   FIL_POLL_TICK_S?: string;

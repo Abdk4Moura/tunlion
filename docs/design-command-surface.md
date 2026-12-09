@@ -9,9 +9,9 @@ Status: design (UX pass). Companion to `design-pairing-ux.md` (the model) and
 receive / shell / forward), **six named everyday verbs** carry the rest (`pair`,
 `devices`, `up`, `mint`, `requests`, `doctor`), the **reach cluster collapses 8→4** and
 **config 5→1** via `--off`/param folding, identity-admin hides behind one `identity`
-noun, **`revoke` and the direction-carrying verbs stay first-class**, and **everything
-renamed lives on as a hidden deprecated alias** that still runs and teaches its
-replacement in one stderr line.
+noun, **`revoke` and the direction-carrying verbs stay first-class**, and **a renamed
+verb is removed at once**: the old spelling errors with a did-you-mean, and no hidden
+compatibility alias runs it.
 
 ## Current inventory (32 top-level variants; `pty`/`ping` already hidden)
 
@@ -127,23 +127,20 @@ New user meets: 4 positional forms + 6 everyday verbs = **~6–8, not 24**.
 
 ## Backward-compat / deprecation
 
-Nothing is deleted. Every renamed verb becomes a `#[command(hide = true)]` alias that
-still runs, prints one dim stderr line teaching the new form (reusing the `↳` token),
-and exits with the same status it always did:
+None. The product has not launched, so a rename takes effect at once: the old
+spelling is not a hidden alias and does not run. An unknown token goes through the
+bare-argument router's unknown path, which prints the closest command or device name
+(clap's own suggestion handles near misses); there is deliberately no hand-written
+map for names like `recv`, `pair`, `identity` or `invite`, because there is no
+installed base to teach.
 
-```
-note: `tunlion netcat` is now `tunlion reach`. Same behavior.
-↳ tunlion reach laptop:5432
-```
+No hidden command keeps an old name working. The hidden commands that remain are
+current features kept off the everyday surface: `depart` is the live advisory
+end-of-life verb, not a deprecated name. There is no `TUNLION_NO_DEPRECATION`
+switch, because nothing prints a deprecation note.
 
-Rules: **stderr only** (stdout stays script-clean), **once per invocation**,
-suppressible with `TUNLION_NO_DEPRECATION=1`, **never changes exit code or output**,
-`--json` consumers never see it. Aliases live the whole 0.x line; earliest removal is a
-1.0 major with a migration note.
-
-Alias map: `ssh→shell`, `pty→shell`, `netcat→reach`, `dial→reach`, `proxy→reach --socks`,
-`unexpose→expose --off`, `unmount→mount --off`, `get→set`, `unset→set --unset`,
-`ping→status`, `introduce→devices vouch`, `serve-tun→net serve-tun`.
+The alias column in the tables above records the original plan; it is not the
+shipped surface.
 
 ## What must NOT be simplified (guard against over-merging)
 

@@ -344,9 +344,6 @@ pub(crate) enum Cmd {
         /// shows no presence at all fails sooner, with exit 6 (offline).
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
-        /// Enroll as delegated principal using an auth key file before sending
-        #[arg(long, hide = true)]
-        auth_key: Option<PathBuf>,
     },
     /// Receive files from a peer (browser or CLI).
     ///
@@ -389,9 +386,6 @@ pub(crate) enum Cmd {
         /// Rename the (single) received file; '-' streams it to stdout
         #[arg(long, short = 'o')]
         output: Option<String>,
-        /// Install the always-on receive service instead of listening once.
-        #[arg(long)]
-        background: bool,
     },
     /// Add a device or person with consent on both ends.
     ///
@@ -819,14 +813,6 @@ pub(crate) enum Cmd {
         #[arg(long, default_value = "owner-equivalent")]
         mode: String,
     },
-    /// (hidden for one release) The netcat shape moved into `forward --stdio`.
-    #[command(hide = true)]
-    Netcat {
-        /// Known device (petname) whose port to reach
-        peer: String,
-        /// Remote port on the peer's localhost
-        rport: u16,
-    },
     /// Publish a local port on this device's mesh address (peers reach it at
     /// <this-device>:<port>), like a Tailscale-served port.
     ///
@@ -871,9 +857,6 @@ pub(crate) enum Cmd {
         /// Machine-readable JSON output
         #[arg(long)]
         json: bool,
-        /// Moved to `forward --socks`. Kept hidden so the old form teaches.
-        #[arg(long, hide = true)]
-        socks: bool,
     },
     /// Diagnose connect health: where SSH/L2 establishment is slow or stalls.
     ///

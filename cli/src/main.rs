@@ -328,8 +328,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use zeroize::Zeroizing;
-
 /// Positional write at an absolute offset, used by concurrent spawn_blocking
 /// writer tasks for out-of-order multi-stream reassembly (no seek, atomic per
 /// call). Cross-platform: `FileExt::write_at` on Unix, `seek_write` on Windows —
@@ -1617,53 +1615,6 @@ fn joined_owner_record() -> Option<(String, String)> {
 
 
 
-/// Enroll as delegated + send files in one session.
-/// Read a delegation credential from an owner-only file.
-///
-/// ONE LOADER. This was written twice, byte for byte, in enroll_and_send_cmd and
-/// enroll_and_netcat_cmd (the second even said "same as enroll_and_send_cmd" and
-/// then repeated it), and it read a bundle format that only `ephemeral mint`
-/// produced. Both callers need exactly two things out of it: the capability list
-/// to show, and the issuer fingerprint to derive the enrolment channel from.
-///
-/// Both are in the ordinary invitation, so there is no second format to keep.
-/// `enroll_channel(full_key)` IS `enroll_channel_fp(fingerprint(full_key))`, so
-/// the 8-byte fingerprint an invitation carries reaches the same rendezvous the
-/// daemon derives from its full key.
-fn load_delegation(path: &std::path::Path) -> Result<crate::ephemeral::Invitation> {
-    let raw = Zeroizing::new(read_owner_only_file(path)?);
-    let inv = parse_invitation(raw.as_str())?;
-    if inv.expires <= identity::now_secs() {
-        bail!("this key has expired");
-    }
-    Ok(inv)
-}
-
-
-// enroll_and_netcat_cmd lived here: 178 lines that enrolled with a delegated
-// credential and then opened an l2 shell. It had NO caller, and the verb it
-// served was removed earlier (see the note about the dead netcat verb and its
-// ProxyCommand call sites). It shared 138 of 169 normalised lines with
-// enroll_and_send_cmd and had already drifted from it.
-//
-// Deleted rather than deduplicated. The first move here was to lift the shared
-// prologue and loop into one driver with a tail enum, which built and passed,
-// and was the wrong answer: it was abstracting a branch nothing could reach.
-// With one live caller there is nothing to share, and a plain function is
-// simpler than an enum that exists to serve a dead arm.
-
-
-/// Respond to an identity-auth-key-enroll-request with a nonce challenge.
-/// Step 1: rate-limit BEFORE expensive ops (anti-flood).
-/// Step 2: verify auth key against owner.
-/// Step 3: generate CSPRNG nonce, store, send challenge.
-/// The requesting device's standing, lifted from its stored record.
-///
-/// Keyed by DEVICE KEY, not by name: names are re-usable and renewal must
-/// follow the identity, not the label.
-
-
-
 /// The refusal for a `kill` that did not succeed, or None when it did.
 fn kill_failure(pid: u32, status: &std::process::ExitStatus) -> Option<String> {
     if status.success() {
@@ -1923,8 +1874,6 @@ enum BareTarget {
     Send,
     /// A 4-digit nameplate looks like a pairing code (preserved muscle memory).
     Add,
-    /// A 2-3 digit nameplate looks like a legacy transfer code.
-    Receive,
     /// `device:port` -> forward local-port device remote-port.
     Forward { lport: String, peer: String, rport: String },
     /// `<device>.<mesh name>` or `<device>.<mesh name>:port` -> reach.

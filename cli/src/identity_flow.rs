@@ -994,11 +994,8 @@ pub(crate) async fn open_enrollment(
     ak: &filament_cap::ephemeral::Invitation,
 ) {
     // SAME THREE STEPS the invitation path already performs (mark ready,
-    // register pending, send the request), and now the same credential on the
-    // wire. This branch used to send `auth_key` (an AuthKey JSON) and register
-    // through `register_enrollment_legacy`, purely because `ephemeral mint`
-    // wrote a different artifact than `add --for` did. The daemon carried a
-    // reader for each. One credential means one of everything.
+    // register pending, send the request). One credential means one of
+    // everything: there is no second enrollment format.
     conn.mark_ready(pid, t, true);
     crate::ephemeral::register_enrollment(pid.to_string(), enroll_seed, device_pub, ak.clone());
     let payload = {

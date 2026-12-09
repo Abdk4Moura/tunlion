@@ -3994,10 +3994,11 @@ fn code_shaped_existing_path_stays_send() {
     );
 }
 
-/// 4-digit nameplates stay add codes; 2-3 digit nameplates stay transfer
-/// codes. Collapsing both to `receive` would break this test.
+/// 4-digit nameplates are pairing codes. The retired 2-3 digit transfer-code
+/// shape is no longer routed anywhere: a bare token of that shape falls through
+/// to the unknown-token path, which teaches instead of guessing.
 #[test]
-fn bare_code_width_decides_pair_vs_recv() {
+fn bare_code_width_decides_pair_vs_unknown() {
     let known: std::collections::HashSet<String> = std::collections::HashSet::new();
     assert_eq!(
         classify_bare_token("clever-lynx-1234", &|_| false, &|t| known.contains(t), None),
@@ -4005,11 +4006,11 @@ fn bare_code_width_decides_pair_vs_recv() {
     );
     assert_eq!(
         classify_bare_token("clever-lynx-123", &|_| false, &|t| known.contains(t), None),
-        BareTarget::Receive
+        BareTarget::Unknown
     );
     assert_eq!(
         classify_bare_token("clever-lynx-12", &|_| false, &|t| known.contains(t), None),
-        BareTarget::Receive
+        BareTarget::Unknown
     );
 }
 

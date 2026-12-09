@@ -25,45 +25,19 @@ use zeroize::Zeroize;
 // Pending enrollment state (enroller side)
 // ---------------------------------------------------------------------------
 
-enum PendingEnroll {
-    /// #186 compact-invitation join: the full invitation (carries the 8-byte
-    /// owner fingerprint + the compact signature); the daemon reconstructs the
-    /// full issuer after the fingerprint matches.
-    Compact {
-        enroll_seed: [u8; 32],
-        device_pub: [u8; 32],
-        inv: Invitation,
-    },
-    /// Legacy mint/enroll path (hidden): a full AuthKey with its own issuer.
-    Legacy {
-        enroll_seed: [u8; 32],
-        device_pub: [u8; 32],
-        auth_key: AuthKey,
-    },
-}
-
-impl PendingEnroll {
-    fn enroll_seed(&self) -> [u8; 32] {
-        match self {
-            PendingEnroll::Compact { enroll_seed, .. } | PendingEnroll::Legacy { enroll_seed, .. } => *enroll_seed,
-        }
-    }
-    fn device_pub(&self) -> [u8; 32] {
-        match self {
-            PendingEnroll::Compact { device_pub, .. } | PendingEnroll::Legacy { device_pub, .. } => *device_pub,
-        }
-    }
-    fn zeroize_seed(&mut self) {
-        match self {
-            PendingEnroll::Compact { enroll_seed, .. } => enroll_seed.zeroize(),
-            PendingEnroll::Legacy { enroll_seed, .. } => enroll_seed.zeroize(),
-        }
-    }
+/// A pending enrollment attempt: the seed this device proves possession of, its
+/// device key, and the invitation the daemon checks. #186: the invitation
+/// carries the 8-byte owner fingerprint + compact signature; the daemon
+/// reconstructs the full issuer after the fingerprint matches.
+struct PendingEnroll {
+    enroll_seed: [u8; 32],
+    device_pub: [u8; 32],
+    inv: Invitation,
 }
 
 impl Drop for PendingEnroll {
     fn drop(&mut self) {
-        self.zeroize_seed();
+        self.enroll_seed.zeroize();
     }
 }
 
@@ -78,19 +52,7 @@ pub fn register_enrollment(
     inv: Invitation,
 ) {
     let mut store = PENDING_ENROLLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    store.insert(peer_id, PendingEnroll::Compact { enroll_seed, device_pub, inv });
-}
-
-/// Register a pending enrollment attempt for the LEGACY mint/enroll path,
-/// which carries a full AuthKey.
-pub fn register_enrollment_legacy(
-    peer_id: String,
-    enroll_seed: [u8; 32],
-    device_pub: [u8; 32],
-    auth_key: AuthKey,
-) {
-    let mut store = PENDING_ENROLLS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-    store.insert(peer_id, PendingEnroll::Legacy { enroll_seed, device_pub, auth_key });
+    store.insert(peer_id, PendingEnroll { enroll_seed, device_pub, inv });
 }
 
 /// Take a pending enrollment and build the response to the daemon's challenge.
@@ -116,42 +78,30 @@ pub fn build_enrollment_response(
         Some(p) => p,
         None => return None,
     };
-    // Mutual authentication: daemon's cert MUST belong to the invitation's
-    // owner. Compact: an 8-byte fingerprint check. Legacy: full-issuer equality.
-    // Cert is MANDATORY — no if-let bypass for a missing field.
+    // Mutual authentication: the daemon's cert MUST belong to the invitation's
+    // owner, checked by the 8-byte fingerprint. Cert is MANDATORY — no if-let
+    // bypass for a missing field.
     let cert = crate::identity::DeviceCert::from_json(device_cert)?;
     if cert.verify(now_secs()).is_err() || cert.device_pub != verifier_pub {
         return None;
     }
-    let owner_ok = match pe {
-        PendingEnroll::Compact { inv, .. } => {
-            filament_cap::ephemeral::issuer_fingerprint(&cert.user_pub) == inv.issuer_fp
-        }
-        PendingEnroll::Legacy { auth_key, .. } => cert.user_pub == auth_key.issuer,
-    };
+    let owner_ok = filament_cap::ephemeral::issuer_fingerprint(&cert.user_pub) == pe.inv.issuer_fp;
     if !owner_ok {
         return None;
     }
 
     // ALL checks passed — now remove from store and build.
     let pe = store.remove(peer_id)?;
-    let enroll_kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&pe.enroll_seed()).ok()?;
-    let message = enrollment_possession_msg(&nonce, &pe.device_pub(), &verifier_pub);
+    let enroll_kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&pe.enroll_seed).ok()?;
+    let message = enrollment_possession_msg(&nonce, &pe.device_pub, &verifier_pub);
     let enroll_signature = enroll_kp.sign(&message);
     let mut enroll_possession_sig = [0u8; 64];
     enroll_possession_sig.copy_from_slice(enroll_signature.as_ref());
     let device_possession_sig = crate::overlay::overlay_sign_possession(&message).ok()?;
-    let principal = match &pe {
-        PendingEnroll::Compact { inv, .. } => {
-            crate::ephemeral::EnrollmentPrincipal::Compact(inv.clone())
-        }
-        PendingEnroll::Legacy { auth_key, .. } => {
-            crate::ephemeral::EnrollmentPrincipal::Legacy(auth_key.clone())
-        }
-    };
+    let principal = crate::ephemeral::EnrollmentPrincipal::Compact(pe.inv.clone());
     let payload = crate::ephemeral::EnrollmentPayload {
         principal,
-        device_pub: pe.device_pub(),
+        device_pub: pe.device_pub,
         enroll_possession_sig,
         device_possession_sig,
     };
