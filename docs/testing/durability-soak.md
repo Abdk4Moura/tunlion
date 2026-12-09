@@ -23,6 +23,14 @@ One process-level, single-host (loopback) scenario per `run`:
 | signaling flap | existing `runner/sim/flaky_proxy.py` severs every client<->backend TCP for ~8s, then heals; shells are probed every second | the daemons log a real `signaling reconnected`; both shells answer across the outage; no reattach/drop; the post-heal 12s idle window must not reap the link |
 | intentional drop | the reverse shell is closed; the **initiator** daemon is SIGKILL'd and restarted (the peer hosting the PTY stays up) | peer logs `pty REATTACHED`; **same remote shell PID**, same shell variable state, `/proc/<pid>` alive, and a fresh command works |
 
+Every `run` covers each topology (`--topology`, default `fleet,person`) in
+both daemon uid orders (`--uid-order`, default `a-high,a-low`). The two ends of
+a link split the L2 stream-id space by a role elected from the daemons'
+signaling uids, so with random uids a run only ever exercised one side of that
+election. The harness pins each daemon's uid with `TUNLION_UID` (a fresh value
+per daemon start; clients keep their real uids) so soak-a is the answerer in
+one run and soak-b in the other. One `--runs 1` is therefore four scenarios.
+
 The intentional drop is a hard daemon kill + restart rather than a packet filter
 because it is deterministic and exercises the real client reconnect/reattach
 loop; SIGKILL avoids a graceful shutdown sending stream-close frames that a
@@ -53,8 +61,9 @@ TUNLION_BIN=$PWD/target/release/tunlion \
 ```
 
 Bound the runtime: one run is roughly `stable_secs + 2.5 minutes` of setup,
-concurrency, flap, drop, and teardown. `--runs 2 --stable-secs 150` is about
-10-12 minutes on a stock Linux runner. CI's manual workflow uses a 30 minute
+concurrency, flap, drop, and teardown, and `--runs 1` runs four of them
+(two topologies, two uid orders): about 15 minutes with `--stable-secs 150` on
+a stock Linux runner. CI's manual workflow uses a 30 minute
 ceiling.
 
 `stable_secs` must exceed the reported churn period (about 120s) or the window

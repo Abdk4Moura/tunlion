@@ -25,9 +25,9 @@ on:
   workflow_dispatch:
     inputs:
       runs:
-        description: "Repeat the whole scenario N times"
+        description: "Repeat the whole matrix N times (each covers 2 topologies x 2 uid orders)"
         required: true
-        default: 2
+        default: 1
         type: number
       stable_secs:
         description: "Stable idle+active window, seconds (must exceed the reported ~120s churn period)"
@@ -60,7 +60,7 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     name: shell/link soak (linux, loopback)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -107,14 +107,14 @@ jobs:
           free -m
 
       - name: Run the durability soak
-        timeout-minutes: 22
+        timeout-minutes: 42
         env:
           DURABILITY_WORK_ROOT: /tmp/tunlion-durability-soak
         run: |
           set -euo pipefail
           python3 cli/tests/durability_soak.py \
             --bin "$PWD/target/release/tunlion" \
-            --runs "${{ github.event.inputs.runs || 2 }}" \
+            --runs "${{ github.event.inputs.runs || 1 }}" \
             --stable-secs "${{ github.event.inputs.stable_secs || 150 }}"
 
       # Every run dir carries daemon/client transcripts, summary.json, and the

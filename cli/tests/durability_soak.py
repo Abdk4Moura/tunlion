@@ -78,6 +78,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CLI_DIR = ROOT / "cli"
 BACKEND_DIR = ROOT / "backend"
 PROXY = ROOT / "runner" / "sim" / "flaky_proxy.py"
+ACCESS_LIB = CLI_DIR / "tests" / "lib" / "access.sh"
 # Workspace builds land at <root>/target; the pre-workspace layout had
 # cli/target. Prefer the current one, keep the old as a fallback for local
 # checkouts that still use it.
@@ -234,8 +235,12 @@ class Daemon:
         self.log_path = run.dir / f"daemon-{name}.log"
         self.proc: subprocess.Popen | None = None
         self._fh = None
+        # Each start gets a fresh pinned uid (see Run.daemon_env), the way a
+        # real restart gets a fresh pid/nanos uid.
+        self.starts = 0
 
     def start(self) -> None:
+        self.starts += 1
         self.cfg.mkdir(parents=True, exist_ok=True)
         self.drop.mkdir(parents=True, exist_ok=True)
         self._fh = self.log_path.open("ab", buffering=0)
@@ -599,13 +604,24 @@ class EchoServer:
 
 
 class Run:
-    def __init__(self, base: Path, bin_path: Path, args: argparse.Namespace, index: int):
+    def __init__(
+        self,
+        base: Path,
+        bin_path: Path,
+        args: argparse.Namespace,
+        index: int,
+        topology: str = "fleet",
+        uid_order: str = "a-high",
+    ):
         self.base = base
         self.bin = bin_path
         self.args = args
         self.index = index
+        self.topology = topology
+        self.uid_order = uid_order
+        self.uid_token = secrets.token_hex(4)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.dir = base / f"run-{index}-{stamp}-{os.getpid()}"
+        self.dir = base / f"run-{index}-{topology}-{uid_order}-{stamp}-{os.getpid()}"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.checks: list[dict] = []
         self.evidence: dict = {}
@@ -672,6 +688,21 @@ class Run:
             env.pop(key, None)
         return env
 
+    def daemon_uid(self, d: Daemon) -> str:
+        """The pinned uid suffix for this daemon start.
+
+        The two ends of a link split the L2 sid space by a role elected from
+        the daemons' signaling uids (lexicographic). Left to the random
+        install id, each run exercised only ONE of the two orders, so a bug
+        on the non-answerer side showed up in about half the runs. Pinning
+        the rank makes every run say which side is the answerer, and the run
+        list covers both. Only the daemons are pinned: clients keep their real
+        uids, so concurrent `exec`/`forward` clients never share one.
+        """
+        high = (d.name == "a") == (self.uid_order == "a-high")
+        rank = "2" if high else "1"
+        return f"{rank}-{self.uid_token}-{d.name}{d.starts}"
+
     def daemon_env(self, d: Daemon) -> dict[str, str]:
         env = self.base_env(d.cfg, d.display_name)
         env.update(
@@ -679,6 +710,7 @@ class Run:
                 "TUNLION_L2": "1",
                 "TUNLION_SHELL": "/bin/bash",
                 "TERM": "dumb",
+                "TUNLION_UID": self.daemon_uid(d),
             }
         )
         return env
@@ -692,6 +724,92 @@ class Run:
         # per-frame, so this does not turn the soak into a firehose.
         env["TUNLION_LOG"] = "trace"
         return env
+
+    def access_fixture(self) -> None:
+        """Pair soak-a and soak-b and grant each shell on the other (lib/access.sh)."""
+        script = (
+            "set -uo pipefail\n"
+            f'. "{ACCESS_LIB}"\n'
+            'access_pair "$DA" soak-a "$DB" soak-b || exit 1\n'
+            'HOME="$DA" access_allow "$DA" "$DB" shell || exit 1\n'
+            'HOME="$DB" access_allow "$DB" "$DA" shell || exit 1\n'
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "BIN": str(self.bin),
+                "SERVER": self.server,
+                "DA": str(self.cfg_a),
+                "DB": str(self.cfg_b),
+                # Never the operator's real home (see base_env).
+                "HOME": str(self.dir),
+                "NO_COLOR": "1",
+            }
+        )
+        self.note("access fixture (person): pair soak-a/soak-b, each grants the other shell")
+        self.fixture_script(script, env)
+
+    def fleet_fixture(self) -> None:
+        """soak-a is the owner; soak-b joins its fleet; each grants the other shell."""
+        inv = self.dir / "soak-b-invitation.txt"
+        env = os.environ.copy()
+        env.update(
+            {
+                "BIN": str(self.bin),
+                "SERVER": self.server,
+                "DA": str(self.cfg_a),
+                "DB": str(self.cfg_b),
+                "INV": str(inv),
+                "HOME": str(self.dir),
+                "NO_COLOR": "1",
+            }
+        )
+        enrol = (
+            "set -uo pipefail\n"
+            'HOME="$DA" TUNLION_CONFIG_DIR="$DA" "$BIN" init --name soak-a --recovery-file "$DA/rec.txt" --yes || exit 1\n'
+            'HOME="$DA" TUNLION_CONFIG_DIR="$DA" timeout 45 "$BIN" --server "$SERVER" add --for soak-b --allow shell --out "$INV" --yes || exit 1\n'
+        )
+        self.note("fleet fixture: soak-a is the owner and invites its own device soak-b")
+        self.fixture_script(enrol, env)
+        # The owner's daemon is up for the join, as it is for a real owner.
+        self.daemon_a.start()
+        join = (
+            "set -uo pipefail\n"
+            f'. "{ACCESS_LIB}"\n'
+            'HOME="$DB" TUNLION_CONFIG_DIR="$DB" timeout 45 "$BIN" --server "$SERVER" join --invite-file "$INV" --name soak-b --no-interactive || exit 1\n'
+            # The owner's store lets its own device soak-b open a shell on soak-a;
+            # soak-b's store lets the owner's soak-a open one on soak-b.
+            'HOME="$DA" access_allow "$DA" "$DB" shell || exit 1\n'
+            'HOME="$DB" access_allow "$DB" "$DA" shell || exit 1\n'
+        )
+        self.note("fleet fixture: soak-b joins the owner's fleet; each grants the other shell")
+        self.fixture_script(join, env)
+        # Identity, not reachability: the owner holds a certificate for soak-b
+        # chained to its user key, so this is a fleet link and not a pairing.
+        out = self.run_cli(self.cfg_a, "a", ["id", "--json"], timeout=30).stdout
+        try:
+            ident = json.loads(out)
+        except ValueError as e:
+            raise Failure(f"owner id --json is not JSON ({e}):\n{out}") from e
+        certified = ident.get("role") == "owner" and any(
+            d.get("name") == "soak-b" and d.get("devicePub") for d in ident.get("devices", [])
+        )
+        self.check("fleet: the owner soak-a certified its own device soak-b", certified, out[-400:])
+        if not certified:
+            raise Failure(f"soak-b is not a certified device of owner soak-a:\n{out}")
+
+    def fixture_script(self, script: str, env: dict[str, str]) -> None:
+        cp = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=300,
+        )
+        if cp.returncode != 0:
+            raise Failure(f"access fixture failed rc={cp.returncode}\n{cp.stdout}")
 
     def run_cli(self, cfg: Path, name: str, argv: list[str], timeout: float = 45.0) -> subprocess.CompletedProcess:
         cmd = [str(self.bin), "--server", self.server] + argv
@@ -792,30 +910,38 @@ class Run:
         self.cfg_b = self.dir / "cfg-b"
         self.cfg_a.mkdir()
         self.cfg_b.mkdir()
-        secret = secrets.token_hex(32)
-        (self.cfg_a / "devices.json").write_text(
-            json.dumps([{"name": "soak-b", "secret": secret}]) + "\n"
-        )
-        (self.cfg_b / "devices.json").write_text(
-            json.dumps([{"name": "soak-a", "secret": secret}]) + "\n"
-        )
-        # Same-owner fleet pair: a reciprocal pair secret, no invitation/cert
-        # ceremony. This is the existing shell-gates/exec-gates topology.
-
+        # Authority comes from the access engine (docs/design-access.md), the
+        # same fixture the shell and exec gates use (cli/tests/lib/access.sh):
+        # soak-a and soak-b are paired with a code (the link and its identity),
+        # each device has its own access store, and each grants the other
+        # shell. Before efa4e5561 (2026-12-03) this wrote a reciprocal pair
+        # secret into devices.json and ran a bare `grant`, which the CLI now
+        # refuses ("access store is not initialized yet; run `tunlion setup`
+        # first"), so the soak failed at setup and covered nothing.
         self.daemon_a = Daemon(self, "a", self.cfg_a, self.dir / "drop-a")
         self.daemon_b = Daemon(self, "b", self.cfg_b, self.dir / "drop-b")
         self.daemons = [self.daemon_a, self.daemon_b]
-        self.daemon_a.start()
-        self.daemon_b.start()
+        if self.topology == "fleet":
+            # The owner's own two devices: soak-a is the owner, soak-b joins
+            # its fleet from an invitation (own-device enrolment, a fleet
+            # certificate chained to the owner key), as the fleet gates do.
+            self.fleet_fixture()
+            self.daemon_b.start()
+        else:
+            # Two people's devices: paired with a code, each grants the other.
+            self.access_fixture()
+            self.daemon_a.start()
+            self.daemon_b.start()
 
-        # Grant both directions explicitly. This is offline local state; it does
-        # not require an owner identity and is exactly what shell-gates does.
-        self.run_cli(self.cfg_b, "b", ["grant", "soak-a", "shell"], timeout=30)
-        self.run_cli(self.cfg_a, "a", ["grant", "soak-b", "shell"], timeout=30)
+        # Both grants must be in force before the soak relies on them.
         for label, cfg, peer in (("a", self.cfg_a, "soak-b"), ("b", self.cfg_b, "soak-a")):
-            raw = (cfg / "devices.json").read_text()
-            if '"shell"' not in raw:
-                raise Failure(f"grant did not persist shell for {peer}: {raw}")
+            out = self.run_cli(cfg, label, ["grants", "--json"], timeout=30).stdout
+            try:
+                rows = json.loads(out).get("grants", [])
+            except ValueError as e:
+                raise Failure(f"{label}: grants --json is not JSON ({e}):\n{out}") from e
+            if not any(r.get("counts") and "shell" in str(r.get("summary", "")) for r in rows):
+                raise Failure(f"{label}'s store holds no shell grant in force for {peer}:\n{out}")
         self.note("both directions granted shell")
         self.wait_warm_links()
 
@@ -937,11 +1063,19 @@ class Run:
     ) -> list[str]:
         out: list[str] = []
         allowed_rx = [re.compile(p) for p in allowed]
+        enrollers = self.enrollment_pids()
         for d in self.daemons:
             start = daemon_start.get(d.name, 0)
             text = read_from(d.log_path, start)
             for line in text.splitlines():
                 if any(rx.search(line) for rx in allowed_rx):
+                    continue
+                m = re.search(r"drop_link\(([^)]*)\)", line)
+                if m and m.group(1) in enrollers:
+                    # The fleet fixture's `join` process enrolls soak-b over a
+                    # link of its own and then exits; the owner's daemon reaps
+                    # that dead link a few seconds later, which can land inside
+                    # a measured window. It never carried a shell.
                     continue
                 for pat, why in daemon_patterns:
                     if re.search(pat, line):
@@ -955,6 +1089,24 @@ class Run:
                         if re.search(pat, line):
                             out.append(f"{why}: shell-{s.label}.log: {line.strip()}")
         return out
+
+    def enrollment_pids(self) -> set[str]:
+        """Signaling ids of the fixture's short-lived enrollment (`join`) clients.
+
+        The backend logs every join as a `TEL {...}` line with the peer's sid
+        and uid; an enrolling device joins with a `cli-e-` uid.
+        """
+        pids: set[str] = set()
+        path = self.dir / "backend.log"
+        if not path.is_file():
+            return pids
+        for line in path.read_text(errors="replace").splitlines():
+            if '"ev":"join"' not in line or '"uid":"cli-e-' not in line:
+                continue
+            m = re.search(r'"sid":"([^"]+)"', line)
+            if m:
+                pids.add(m.group(1))
+        return pids
 
     def check_quiet(
         self,
@@ -1307,13 +1459,25 @@ class Run:
         }
 
 
-def run_once(base: Path, bin_path: Path, args: argparse.Namespace, index: int) -> bool:
-    run = Run(base, bin_path, args, index)
+def run_once(
+    base: Path,
+    bin_path: Path,
+    args: argparse.Namespace,
+    index: int,
+    topology: str = "fleet",
+    uid_order: str = "a-high",
+) -> bool:
+    run = Run(base, bin_path, args, index, topology, uid_order)
     result = "fail"
     error = ""
     try:
         run.note(f"run {index}: binary {bin_path} sha256 {sha256(bin_path)}")
         run.note(f"run {index}: work dir {run.dir}")
+        run.note(f"run {index}: topology {topology}")
+        run.note(
+            f"run {index}: uid order {uid_order} "
+            f"(soak-{'a' if uid_order == 'a-high' else 'b'} is the sid answerer)"
+        )
         run.start_fixture()
         state1 = f"s1{secrets.token_hex(4)}"
         state2 = f"s2{secrets.token_hex(4)}"
@@ -1387,6 +1551,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", default=default_bin())
     parser.add_argument("--runs", type=int, default=1, help="repeat the whole scenario N times")
+    parser.add_argument(
+        "--topology",
+        default="fleet,person",
+        help="comma list: fleet (the owner's own two devices, the launch case) and/or "
+        "person (two people's devices paired with a code); every run covers each",
+    )
+    parser.add_argument(
+        "--uid-order",
+        default="a-high,a-low",
+        help="comma list: a-high (soak-a's daemon uid sorts above soak-b's, so soak-a is "
+        "the sid answerer) and/or a-low (the reverse); every run covers each, so both "
+        "sides of the role election are exercised every time",
+    )
     parser.add_argument("--stable-secs", type=int, default=150, help="idle+active stable window")
     parser.add_argument("--probe-interval", type=float, default=5.0)
     parser.add_argument("--connect-timeout", type=float, default=60.0)
@@ -1432,20 +1609,42 @@ def main() -> int:
     log(f"work root: {base}")
     log(f"binary: {bin_path} (sha256 {sha256(bin_path)})")
 
-    failures = 0
-    for i in range(1, max(1, args.runs) + 1):
-        log(f"=== run {i}/{args.runs} ===")
-        try:
-            if not run_once(base, bin_path, args, i):
-                failures += 1
-        except PrereqError as e:
-            print(f"PREREQUISITE FAILURE: {e}", file=sys.stderr)
-            return 2
+    topologies = [t.strip() for t in args.topology.split(",") if t.strip()]
+    bad = [t for t in topologies if t not in ("fleet", "person")]
+    if not topologies or bad:
+        print(f"PREREQUISITE: unknown --topology {args.topology!r} (fleet, person)", file=sys.stderr)
+        return 2
 
+    orders = [o.strip() for o in args.uid_order.split(",") if o.strip()]
+    bad = [o for o in orders if o not in ("a-high", "a-low")]
+    if not orders or bad:
+        print(f"PREREQUISITE: unknown --uid-order {args.uid_order!r} (a-high, a-low)", file=sys.stderr)
+        return 2
+
+    failures = 0
+    total = 0
+    failed: list[str] = []
+    for i in range(1, max(1, args.runs) + 1):
+        for topo in topologies:
+            for order in orders:
+                total += 1
+                log(f"=== run {i}/{args.runs}, topology {topo}, uid order {order} ===")
+                try:
+                    if not run_once(base, bin_path, args, i, topo, order):
+                        failures += 1
+                        failed.append(f"run-{i}-{topo}-{order}")
+                except PrereqError as e:
+                    print(f"PREREQUISITE FAILURE: {e}", file=sys.stderr)
+                    return 2
+
+    matrix = f"{', '.join(topologies)} x {', '.join(orders)}"
     if failures:
-        print(f"SOAK FAILED: {failures}/{args.runs} run(s) failed", file=sys.stderr)
+        print(
+            f"SOAK FAILED: {failures}/{total} run(s) failed ({matrix}): {', '.join(failed)}",
+            file=sys.stderr,
+        )
         return 1
-    print(f"SOAK PASSED: {args.runs}/{args.runs} run(s)")
+    print(f"SOAK PASSED: {total}/{total} run(s) ({matrix})")
     return 0
 
 
