@@ -709,10 +709,10 @@ pub(crate) fn lockdown_left_line(sent: Option<&str>, left: u64) -> Option<String
 /// settings file.
 fn lockdown_outside_note(key: &str, value: &str, color: bool) {
     if key == "lockdown" && value == "on" {
-        eprintln!(
+        ui::say(&format!(
             "  {}",
             ui::paint_when(color, ui::Tone::Dim, "Temporary sessions served outside the daemon end within about a second.")
-        );
+        ));
     }
 }
 
@@ -1064,7 +1064,7 @@ async fn announce_to_daemon(key: &str, value: &str, color: bool) {
     let (tone, msg) = match crate::ctl::try_reconfigure_to(key, sent).await {
         Some(v) if v["live"].as_bool() == Some(true) => {
             if let Some(line) = lockdown_left_line(sent, v["left"].as_u64().unwrap_or(0)) {
-                eprintln!("  {}", ui::paint_when(color, ui::Tone::Warn, &line));
+                ui::say(&format!("  {}", ui::paint_when(color, ui::Tone::Warn, &line)));
             }
             (ui::Tone::Ok, "applied to the running daemon".to_string())
         }

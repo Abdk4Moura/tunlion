@@ -301,7 +301,8 @@ mod tests {
     }
 
     /// The real process table, on Linux and macOS (CI's macOS test is the
-    /// witness there): a session root started with setsid, and a child it
+    /// witness there). These spawns are test processes on Unix only, where no
+    /// console exists, so CREATE_NO_WINDOW does not apply: a session root started with setsid, and a child it
     /// left running, are both found from the recorded root; a process outside
     /// it is not.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
