@@ -539,7 +539,7 @@ impl RecvLoop<'_> {
                 // L3-verified key it accepts, immediately before applying a
                 // departure; the two views can differ on an L3-only link. It
                 // covers key-joined members, which never gossip with us.
-                let _ = ps.record_seen(&last_seen_snap, raw_now);
+                let _ = ps.record_seen(self_key.as_ref(), &last_seen_snap, raw_now);
                 if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),

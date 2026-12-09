@@ -158,6 +158,10 @@ Invariants:
               certificate and the introduction enrol nothing, a person or
               runner is never enrolled by the add, and a device recorded as an
               own-device join is offered once
+  NO-COLLATERAL a device's departure ends only its own membership and what
+              rests on it: in every view, no departure record about another
+              device (one admitted by the same key included) changes any
+              decision about a device it does not name
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -780,7 +784,7 @@ class Engine:
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or when a member's departure record
                 # counts in this view (DEPARTURE)
-                end = self.departure_end(d, firsts[d])
+                end = self.departure_end(d, firsts[d], firsts)
                 if end is not None:
                     until = min(until, end)
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
@@ -795,7 +799,7 @@ class Engine:
             best = (until, set(groups))
         return best
 
-    def departure_end(self, d, first):
+    def departure_end(self, d, first, peers=()):
         """When the members' departure records end d's ephemeral membership in
         this view, or None. A record is a member's claim about another device,
         so it is advisory (DEPARTURE): it never counts in d's own view
@@ -805,13 +809,16 @@ class Engine:
         never heard d has been silent since 0), and never before its own time.
         As an end: max(at, seen + DEPART_WINDOW), which is a lapse at `now`
         exactly when seen < at <= now and now - seen >= DEPART_WINDOW, and
-        stays monotone in time (GRANTUNTIL)."""
+        stays monotone in time (GRANTUNTIL). Only records about d itself
+        count: a departure of another device admitted by the same key (in
+        `peers`) changes nothing about d (NO-COLLATERAL)."""
         if d == self.me and MUTANT != "self-left-counts":
             return None
         seen = self.seen.get(d, 0)              # never heard here: silent since the start
         ends = []
         for x in self.of("left"):
-            if x[1] != d or x[2] < first or not self.owner_enrolled(x[-1]):
+            if (x[1] != d and not (MUTANT == "left-ends-key" and x[1] in peers)) \
+                    or x[2] < first or not self.owner_enrolled(x[-1]):
                 continue
             at = x[2]
             if MUTANT == "departure-after-heard":
@@ -2523,6 +2530,49 @@ def lease_world(variant="passkeys"):
     key = ("authkey", "k1", ("ci",), None, FOREVER, True, "pub-k1", "phrase")
     red = ("redeem", "k1", "ci1", 1, 2, "sig:pub-k1", "dvps")
     return objs + [key, red], local
+
+
+def collateral_check():
+    """NO-COLLATERAL: two runners, ci1 and x1, admitted by one ephemeral key,
+    with a standing owner grant to the key's group. Every subset of departure
+    records about x1 (past, now, future; by an enrolled member and by the
+    recorder), in every view (the fleet's, each runner's own, a judge that
+    hears ci1 and one that heard nothing), leaves ci1's membership and every
+    decision about ci1 that does not also name x1 as it was without them."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), None, FOREVER, True, "pub-k1", "phrase")
+    base = objs + [key,
+                   ("redeem", "k1", "ci1", 1, 2, "sig:pub-k1", "dvps"),
+                   ("redeem", "k1", "x1", 2, 2, "sig:pub-k1", "dvps"),
+                   ("grant", ("dev", "mac"), "shell", ("group", "ci"), FOREVER, "phrase"),
+                   ("grant", ("group", "ci"), "files", ("dev", "pop"), FOREVER, "phrase")]
+    now = 10
+    lefts = [("left", "x1", 3, "mac"), ("left", "x1", now, "dvps"), ("left", "x1", now + 5, "mac"),
+             ("left", "x1", 2, "dvps")]
+    views = [dict(), dict(me="ci1"), dict(me="x1"), dict(me="pop", seen={"ci1": now}), dict(me="pop")]
+    # every decision about ci1 that does not also name x1 (what names x1 may
+    # end with x1's membership: that is x1's own departure, not collateral)
+    qs = [q for q in QUERIES if "ci1" in q[:2] and "x1" not in q[:2]] + \
+        [("ci1", "mac", "shell", None), ("pop", "ci1", "files", None)]
+    n = 0
+    for view in views:
+        clean = Engine(base, local, now, **view)
+        want = (clean.member_until("ci1"), clean.key_join("ci1"), [clean.decide(*q) for q in qs])
+        if want[0] <= now:
+            return n, f"NO-COLLATERAL setup: ci1 is not a member in view {view}"
+        for m in range(1, len(lefts) + 1):
+            for subset in itertools.combinations(lefts, m):
+                n += 1
+                e = Engine(base + list(subset), local, now, **view)
+                got = (e.member_until("ci1"), e.key_join("ci1"), [e.decide(*q) for q in qs])
+                if got != want:
+                    return n, (f"NO-COLLATERAL violated: departure records about x1 {subset} changed what "
+                               f"view {view} decides about ci1")
+    # the records do end x1 where they should: the control
+    n += 1
+    if Engine(base + lefts, local, now).member_until("x1") > now:
+        return n, "NO-COLLATERAL setup: the records about x1 do not end x1 in the fleet view"
+    return n, None
 
 
 def member_lefts_check():
@@ -4260,6 +4310,7 @@ DEPARTURE_MUTANTS = [
     ("watch-start-once", "SLEEP-SAFE", "the watch starts once, not again on waking or coming back online"),
     ("floor-from-member", "NO-TIME-WARP", "a device's record (a member's or its own) moves the trusted time floor"),
     ("uses-by-recorder-time", "FIRST-SIGHT", "use counts are settled by recorder time, so a later redemption displaces"),
+    ("left-ends-key", "NO-COLLATERAL", "a departure record ends every membership by the departed device's key"),
 ]
 
 
@@ -4282,6 +4333,7 @@ DEPARTURE_CHECKS = {
     "SLEEP-SAFE": lambda m: liveness_check(m)[1],
     "NO-TIME-WARP": lambda m: time_floor_check(m)[1],
     "FIRST-SIGHT": _engine_mutant(first_sight_check),
+    "NO-COLLATERAL": _engine_mutant(collateral_check),
 }
 REQUEST_MUTANTS = [
     ("answer-stale", "an answer to a replaced request applies"),
@@ -4846,7 +4898,7 @@ def main(argv):
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("departure", departure_check),
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
-              ("firstsight", first_sight_check),
+              ("firstsight", first_sight_check), ("collateral", collateral_check),
               ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),

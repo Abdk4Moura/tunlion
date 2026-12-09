@@ -1954,7 +1954,7 @@ mod tests {
         ps.insert_signed(&sign_ed(&a_kp, Object::Left { device: j, at: t1 })).unwrap();
         // a hears j again at t2: the record no longer counts in a's view.
         let t2 = t1 + 60;
-        ps.record_seen(&BTreeMap::from([(j, t2)]), t2).unwrap();
+        ps.record_seen(Some(&a), &BTreeMap::from([(j, t2)]), t2).unwrap();
         // j says it is leaving at t3 (the link proves its key: heard now).
         let t3 = t2 + 30;
         assert!(should_record_departure(ps.store(), &a, ps.local_state(), &j, t3, t3), "its `down` must be recorded");
@@ -2097,8 +2097,7 @@ mod tests {
     /// A lost sight fails safe. A stamp lost between the append and its write
     /// reads as latest and displaces nobody, and reopening stamps it after
     /// every kept one. A salvaged local.json with no sights at all is
-    /// restamped on open, everything seen together, and recorder time
-    /// decides, as before sights were kept.
+    /// restamped on open one by one in object hash order.
     #[test]
     fn a_missing_sight_never_displaces_an_admitted_device() {
         let (a_kp, a) = gen_ed25519();
@@ -2127,14 +2126,109 @@ mod tests {
         let ps = PersistentAccessStore::open(&d.0).unwrap();
         assert_eq!(ps.local_state().redeem_sight.len(), 2, "reopening stamps the missing sight");
         assert_eq!(lapsed(&ps), vec![(j2, KEY_USED_UP)]);
-        // A salvaged local.json with no sights: restamped together on open.
+        // A salvaged local.json with no sights: restamped one by one on open,
+        // in object hash order, never by the recorders' (signer-chosen) times.
         let mut ps = ps;
         ps.update_local_settings(|l| l.redeem_sight.clear()).unwrap();
         drop(ps);
         let ps = PersistentAccessStore::open(&d.0).unwrap();
         let sights: BTreeSet<u64> = ps.local_state().redeem_sight.values().copied().collect();
-        assert_eq!(sights.len(), 1, "seen together");
-        assert_eq!(lapsed(&ps), vec![(j1, KEY_USED_UP)], "with the order lost, recorder time decides");
+        assert_eq!(sights.len(), 2, "no ties");
+        let hash_of = |dev: DeviceKey| {
+            ps.store()
+                .of_kind(Kind::Redeem)
+                .find_map(|(h, s)| matches!(&s.object, Object::Redeem { device, .. } if *device == dev).then_some(*h))
+                .unwrap()
+        };
+        let surplus = if hash_of(j1) < hash_of(j2) { j2 } else { j1 };
+        assert_eq!(lapsed(&ps), vec![(surplus, KEY_USED_UP)], "with the order lost, the object hash decides");
+    }
+
+    /// A floor jump (a device without a working clock learns a later
+    /// credential-signed time) moves the kept `seen` stamps with it, so a
+    /// device heard moments ago does not look silent for the whole jump.
+    #[test]
+    fn kept_seen_stamps_move_with_a_floor_jump() {
+        let (a_kp, a) = gen_ed25519();
+        let (_, j) = gen_ed25519();
+        let mesh = Mesh::new(&[a]);
+        let (tok, rec) = mesh.key(None, 2_000_000_000, true);
+        let d = TempDir::new("floor-jump");
+        let mut ps = mesh.store(&d.0);
+        ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&sign_ed(
+            &a_kp,
+            Object::Redeem { key_id: tok.key_id, device: j, nonce: 1, at: 1000, proof: tok.sign_redemption(&j, 1, 1000).unwrap() },
+        ))
+        .unwrap();
+        // No working clock and no floor yet: j heard at raw 5000.
+        ps.record_seen(Some(&a), &BTreeMap::from([(j, 5_000)]), 5_000).unwrap();
+        assert_eq!(ps.local_state().seen.get(&device_id(&j)), Some(&5_000));
+        // A credential-signed time arrives: the effective clock jumps to it.
+        let floor = 1_750_000_000u64;
+        ps.insert_signed(&sign_phrase(&mesh.phrase, Object::KeyRevoke { key_id: [9u8; 8], at: floor })).unwrap();
+        ps.record_seen(Some(&a), &BTreeMap::new(), 5_010).unwrap();
+        // j was heard 10 s ago on either clock.
+        assert_eq!(ps.local_state().seen.get(&device_id(&j)), Some(&(floor - 10)));
+        // A member's record about j dated just after the jump does not count.
+        ps.insert_signed(&sign_ed(&a_kp, Object::Left { device: j, at: floor - 5 })).unwrap();
+        assert!(lapsed_key_joined_devices(ps.store(), Some(&a), ps.local_state(), &[j], 5_010).is_empty());
+    }
+
+    /// NO-COLLATERAL, through the real ingest path: a runner holds an owner
+    /// shell grant to its key's group. A member's departure records about
+    /// another runner of the same key reach it by gossip. Its own membership
+    /// and the owner device's shell on it stay exactly as they were.
+    #[test]
+    fn another_runner_s_departure_changes_nothing_here() {
+        let (o_kp, o) = gen_ed25519();
+        let (m_kp, m) = gen_ed25519();
+        let (_, y) = gen_ed25519();
+        let (_, x) = gen_ed25519();
+        let mesh = Mesh::new(&[o, m]);
+        let (tok, key_rec) = mesh.key(None, 2_000_000_000, true);
+        let d = TempDir::new("no-collateral");
+        let mut ps = mesh.store(&d.0);
+        ps.insert_signed(&key_rec).unwrap();
+        let t0 = 1_800_000_000u64;
+        for (dev, nonce) in [(y, 1u64), (x, 2)] {
+            ps.insert_signed(&sign_ed(
+                &o_kp,
+                Object::Redeem { key_id: tok.key_id, device: dev, nonce, at: t0, proof: tok.sign_redemption(&dev, nonce, t0).unwrap() },
+            ))
+            .unwrap();
+        }
+        ps.insert_signed(&sign_phrase(
+            &mesh.phrase,
+            Object::Grant(tunlion_objects::Grant {
+                from: tunlion_objects::Grantee::Device(o),
+                verb: tunlion_objects::GrantVerb::Use(tunlion_objects::Verb::Shell),
+                target: tunlion_objects::Target::Group("ci".into()),
+                until: None,
+                intro: None,
+            }),
+        ))
+        .unwrap();
+        let now = t0 + 10 * EPHEMERAL_UNHEARD_SECS;
+        let shell = tunlion_access::Ask::Use(tunlion_access::Verb::Shell);
+        let view = |ps: &PersistentAccessStore| {
+            let member = self_membership(ps.store(), &y, ps.local_state(), now).map(|m| matches!(m, SelfMembership::Key(_)));
+            let v = crate::access_gate::decide_in(ps.store(), ps.local_state(), &y, &o, &shell, now);
+            (member, v.allowed, v.reason)
+        };
+        let before = view(&ps);
+        assert_eq!(before, (Some(true), true, tunlion_access::Reason::Grant));
+        // Departure records about x: past, now, and a second signer.
+        let lefts = [(&m_kp, t0 + 1), (&m_kp, now - 5), (&o_kp, now - 1)]
+            .iter()
+            .map(|(kp, at)| sign_ed(kp, Object::Left { device: x, at: *at }).encode())
+            .collect();
+        let msg = crate::access_store::GossipMsg::Objects { root: mesh.root, objects: lefts };
+        ps.apply_gossip_with_live_seen(Some(&y), &m, msg, &BTreeMap::new(), now).unwrap();
+        assert_eq!(ps.store().of_kind(Kind::Left).count(), 3);
+        assert_eq!(view(&ps), before, "a departure of another runner changed this runner's access");
+        // The control: x itself has left in this view.
+        assert!(!lapsed_key_joined_devices(ps.store(), Some(&y), ps.local_state(), &[x], now).is_empty());
     }
 
     /// A departure record dated ahead of this device's clock is refused at

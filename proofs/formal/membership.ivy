@@ -417,6 +417,12 @@ invariant [no_displacement] honest(V) & admitted(V,D) -> ~surplus(V,D)
 invariant [no_future_or_backdated_left]
     honest(V) & evicted_by(V,D,S,T) -> le(T, clk(V)) & ~le(T, heard(V,D)) & holds_left(V,S,D,T)
 
+# NO-COLLATERAL: a peer departure record ends, in an honest view, only the
+# membership of the device it names. One device's departure (another runner
+# of the same key included) never ends another device's membership, nor what
+# rests on it.
+invariant [no_collateral] honest(V) & evicted_by(V,D,S,T) -> holds_left(V,S,D,T) & left_obj(S,D,T)
+
 # NO-TIME-WARP: nothing a device signs moves an honest view's clock beyond
 # real time plus the skew bound; only a compromised credential could.
 invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)

@@ -914,7 +914,7 @@ verify path.
 | `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
-| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view) | departed device's key, time (refused when ahead of the receiver's clock) |
+| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view; ends only the device it names) | departed device's key, time (refused when ahead of the receiver's clock) |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
