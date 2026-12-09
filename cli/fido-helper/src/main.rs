@@ -179,10 +179,11 @@ macro_rules! ceremony {
                 Ok(r) => {
                     let ad = &r.authenticator_data;
                     let Some(cred) = &ad.attested_credential else { fail("failed", "no new credential") };
-                    let (x, y) = cose_xy(&cred.credential_public_key).unwrap_or_else(|e| fail("unsupported", e));
+                    // Refuse early what the CLI would refuse; the CLI reads the
+                    // key from the authenticator data itself.
+                    cose_xy(&cred.credential_public_key).unwrap_or_else(|e| fail("unsupported", e));
                     let raw = ad.raw.clone().unwrap_or_default();
-                    say(json!({"ok": true, "transport": $transport, "auth_data": b64(&raw),
-                        "x": b64(&x), "y": b64(&y), "credential_id": b64(&cred.credential_id)}));
+                    say(json!({"ok": true, "transport": $transport, "auth_data": b64(&raw)}));
                 }
                 Err(e) => fail(reason_of(&e), &e.to_string()),
             }
@@ -223,13 +224,24 @@ async fn main() {
     }
     let req: Request = serde_json::from_str(&first).unwrap_or_else(|e| fail("bad_request", &e.to_string()));
     let (pin_tx, pin_rx) = mpsc::unbounded_channel();
+    // Stdin closing is the CLI's Esc: the ceremony is cancelled on the key.
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if pin_tx.send(line).is_err() {
                 break;
             }
         }
+        let _ = eof_tx.send(());
     });
+    let cancelled = async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .unwrap_or_else(|_| fail("failed", "no signal handler"));
+        tokio::select! {
+            _ = eof_rx => {}
+            _ = term.recv() => {}
+        }
+    };
     let pins: Pins = std::sync::Arc::new(Mutex::new(pin_rx));
     let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
 
@@ -258,7 +270,20 @@ async fn main() {
                     on_uv(u, &p).await;
                 }
             });
-            ceremony!(channel, &req, "usb");
+            let handle = channel.get_handle();
+            let mut was_cancelled = false;
+            tokio::select! {
+                _ = async { ceremony!(channel, &req, "usb"); } => {}
+                _ = cancelled => { was_cancelled = true; }
+            }
+            if was_cancelled {
+                // CTAPHID_CANCEL, so the key stops waiting for a touch now
+                // rather than at the end of its own window; dropping the
+                // channel sends it again.
+                handle.cancel_ongoing_operation().await;
+                drop(channel);
+                fail("cancelled", "cancelled here");
+            }
         }
         "phone" => {
             if !is_available().await {
@@ -284,8 +309,15 @@ async fn main() {
                     }
                 }
             });
-            ceremony!(channel, &req, "phone");
+            let mut was_cancelled = false;
+            tokio::select! {
+                _ = async { ceremony!(channel, &req, "phone"); } => {}
+                _ = cancelled => { was_cancelled = true; }
+            }
             channel.close().await;
+            if was_cancelled {
+                fail("cancelled", "cancelled here");
+            }
         }
         other => fail("bad_request", other),
     }

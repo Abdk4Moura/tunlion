@@ -79,9 +79,23 @@ pub(crate) fn compressed_from_xy(x: &[u8; 32], y: &[u8; 32]) -> Result<[u8; 33]>
     point.as_bytes().try_into().map_err(|_| anyhow!("the new key did not compress to 33 bytes"))
 }
 
-/// Check a new credential's authenticator data before anything is recorded:
-/// it is for `rp_id` and the person was present. Pure.
-pub(crate) fn check_created(rp_id: &str, auth_data: &[u8]) -> Result<()> {
+/// What a new credential's authenticator data says, once checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Created {
+    pub(crate) x: [u8; 32],
+    pub(crate) y: [u8; 32],
+    /// The credProtect level the authenticator reports applying, if any.
+    pub(crate) cred_protect: Option<u64>,
+}
+
+/// Check a new credential's authenticator data before anything is recorded,
+/// and read its key from it (never from anything else the helper or the
+/// system printed): it is for `rp_id`; the person was present and verified
+/// (the key's PIN or fingerprint); and a security key reports credProtect
+/// level 3, so it will refuse to sign without that verification on any
+/// device. A key that skipped verification or ignored credProtect is refused
+/// here, before the phrase is asked for. Pure.
+pub(crate) fn check_created(rp_id: &str, auth_data: &[u8], transport: Transport) -> Result<Created> {
     if auth_data.len() < 37 {
         bail!("the new key's data is too short");
     }
@@ -91,14 +105,22 @@ pub(crate) fn check_created(rp_id: &str, auth_data: &[u8]) -> Result<()> {
     if auth_data[32] & 0x01 == 0 {
         bail!("the new key was made without a touch");
     }
-    Ok(())
+    if auth_data[32] & 0x04 == 0 {
+        bail!("the security key did not ask for its PIN");
+    }
+    let created = parse_created(auth_data)?;
+    if transport == Transport::SecurityKey && created.cred_protect != Some(3) {
+        bail!("the security key did not promise to require its PIN for every signature");
+    }
+    Ok(created)
 }
 
-/// The x and y of the ES256 P-256 key in a new credential's authenticator
-/// data (attested credential data: AAGUID, credential id, then the COSE key).
-/// Only the COSE EC2 shape the WebAuthn spec fixes for ES256 is accepted:
-/// kty 2, alg -7, crv 1, x and y of 32 bytes. Pure.
-pub(crate) fn cose_xy_from_auth_data(auth_data: &[u8]) -> Result<([u8; 32], [u8; 32])> {
+/// The attested credential data (AAGUID, credential id, the COSE key) and
+/// the extension outputs after it. Only the COSE EC2 shape the WebAuthn spec
+/// fixes for ES256 is accepted: kty 2, alg -7, crv 1, x and y of 32 bytes.
+/// Extensions are a CBOR map of text keys to small unsigned integers or
+/// booleans; anything else is refused. Pure.
+pub(crate) fn parse_created(auth_data: &[u8]) -> Result<Created> {
     if auth_data.len() < 55 || auth_data[32] & 0x40 == 0 {
         bail!("the new key's data holds no credential");
     }
@@ -149,10 +171,38 @@ pub(crate) fn cose_xy_from_auth_data(auth_data: &[u8]) -> Result<([u8; 32], [u8;
             _ => {}
         }
     }
-    match (kty, alg, crv, x, y) {
-        (Some(2), Some(-7), Some(1), Some(x), Some(y)) => Ok((x, y)),
+    let (x, y) = match (kty, alg, crv, x, y) {
+        (Some(2), Some(-7), Some(1), Some(x), Some(y)) => (x, y),
         _ => bail!("the new key is not an ES256 P-256 key"),
+    };
+    let mut cred_protect = None;
+    if auth_data[32] & 0x80 != 0 {
+        let head = take(1)?[0];
+        if !(0xa0..=0xb7).contains(&head) {
+            bail!("the new key's extensions are not a map");
+        }
+        for _ in 0..(head - 0xa0) {
+            let b = take(1)?[0];
+            if !(0x60..=0x77).contains(&b) {
+                bail!("the new key has an unexpected extension");
+            }
+            let name = take((b - 0x60) as usize)?.to_vec();
+            let v = take(1)?[0];
+            let value = match v {
+                0x00..=0x17 => v as u64,
+                0x18 => take(1)?[0] as u64,
+                0xf4 | 0xf5 => continue,
+                _ => bail!("the new key has an unexpected extension value"),
+            };
+            if name == b"credProtect" {
+                cred_protect = Some(value);
+            }
+        }
     }
+    if !r.is_empty() {
+        bail!("the new key's data runs on after its extensions");
+    }
+    Ok(Created { x, y, cred_protect })
 }
 
 /// The verifier's input for an assertion by the key `public`. Pure.
@@ -361,17 +411,18 @@ pub(crate) async fn add_cmd(
         Outcome::Refused(reason) => return Err(err(ExitKind::Denied, refusal_text(Purpose::Add, &reason))),
         Outcome::Cancelled { .. } => return Err(err(ExitKind::Denied, "Cancelled. Nothing was added.")),
     };
-    let auth_data = b64d(&created, "auth_data")?;
-    check_created(&rp_id, &auth_data)?;
-    let xy = |k| -> Result<[u8; 32]> { b64d(&created, k)?.try_into().map_err(|_| anyhow!("the new key has a malformed {k}")) };
-    let public = compressed_from_xy(&xy("x")?, &xy("y")?)?;
-    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
-    let creds = crate::owner_proof::collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
     let transport = if created.get("transport").and_then(Value::as_str) == Some("phone") {
         Transport::Phone
     } else {
         Transport::SecurityKey
     };
+    // The key comes from the authenticator data itself, after its checks.
+    let auth_data = b64d(&created, "auth_data")?;
+    let checked = check_created(&rp_id, &auth_data, transport)
+        .map_err(|e| err(ExitKind::Denied, format!("Not added: {e}.")))?;
+    let public = compressed_from_xy(&checked.x, &checked.y)?;
+    let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+    let creds = crate::owner_proof::collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
     let label = label.map(str::to_string).unwrap_or_else(|| new_label(transport, &creds));
     let kind_word = match transport {
         Transport::SecurityKey => "security key",
@@ -658,13 +709,54 @@ mod tests {
             a.extend_from_slice(&cose);
             a
         };
-        let (gx, gy) = cose_xy_from_auth_data(&auth(cose(0x26))).unwrap();
-        assert_eq!((gx.to_vec(), gy.to_vec()), (x.clone(), y.clone()));
-        assert!(cose_xy_from_auth_data(&auth(cose(0x27))).is_err(), "EdDSA (-8) is not ES256");
-        assert!(cose_xy_from_auth_data(&ctap_auth_data(TUNLION_RP_ID, 0x05, 0)).is_err(), "no attested data");
+        let c = parse_created(&auth(cose(0x26))).unwrap();
+        assert_eq!((c.x.to_vec(), c.y.to_vec(), c.cred_protect), (x.clone(), y.clone(), None));
+        assert!(parse_created(&auth(cose(0x27))).is_err(), "EdDSA (-8) is not ES256");
+        assert!(parse_created(&ctap_auth_data(TUNLION_RP_ID, 0x05, 0)).is_err(), "no attested data");
         let mut short = auth(cose(0x26));
         short.truncate(short.len() - 5);
-        assert!(cose_xy_from_auth_data(&short).is_err());
+        assert!(parse_created(&short).is_err());
+    }
+
+    /// A new security key must have checked its PIN (UV) and report
+    /// credProtect 3; a key that skipped the PIN, or ignored credProtect, is
+    /// refused before anything is recorded. The site and the touch are
+    /// checked too.
+    #[test]
+    fn a_new_key_without_its_pin_or_credprotect_is_refused() {
+        let (sk, _) = key(9);
+        let point = sk.verifying_key().to_encoded_point(false);
+        let (x, y) = (point.x().unwrap().to_vec(), point.y().unwrap().to_vec());
+        let made = |rp: &str, flags: u8, ext: Option<u8>| {
+            let mut a = ctap_auth_data(rp, flags | 0x40 | if ext.is_some() { 0x80 } else { 0 }, 0);
+            a.extend_from_slice(&[7; 16]);
+            a.extend_from_slice(&1u16.to_be_bytes());
+            a.push(9);
+            a.extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+            a.extend_from_slice(&x);
+            a.extend_from_slice(&[0x22, 0x58, 0x20]);
+            a.extend_from_slice(&y);
+            if let Some(level) = ext {
+                a.push(0xa1);
+                a.push(0x6b);
+                a.extend_from_slice(b"credProtect");
+                a.push(level);
+            }
+            a
+        };
+        let sk_t = Transport::SecurityKey;
+        let ok = check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x05, Some(3)), sk_t).unwrap();
+        assert_eq!(ok.cred_protect, Some(3));
+        let e = check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x01, Some(3)), sk_t).unwrap_err();
+        assert!(e.to_string().contains("did not ask for its PIN"), "{e}");
+        let e = check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x05, None), sk_t).unwrap_err();
+        assert!(e.to_string().contains("did not promise"), "{e}");
+        assert!(check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x05, Some(1)), sk_t).is_err(), "credProtect 1");
+        assert!(check_created(TUNLION_RP_ID, &made("example.com", 0x05, Some(3)), sk_t).is_err(), "another site");
+        assert!(check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x04, Some(3)), sk_t).is_err(), "no touch");
+        // A phone verifies the person itself; credProtect is a security key's.
+        check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x05, None), Transport::Phone).unwrap();
+        assert!(check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x01, None), Transport::Phone).is_err());
     }
 
     #[test]
@@ -675,9 +767,6 @@ mod tests {
         let y: [u8; 32] = point.y().unwrap().as_slice().try_into().unwrap();
         assert_eq!(compressed_from_xy(&x, &y).unwrap(), public);
         assert!(compressed_from_xy(&x, &[0; 32]).is_err(), "not on the curve");
-        check_created(TUNLION_RP_ID, &ctap_auth_data(TUNLION_RP_ID, 0x45, 0)).unwrap();
-        assert!(check_created(TUNLION_RP_ID, &ctap_auth_data("example.com", 0x45, 0)).is_err());
-        assert!(check_created(TUNLION_RP_ID, &ctap_auth_data(TUNLION_RP_ID, 0x44, 0)).is_err());
-        assert!(check_created(TUNLION_RP_ID, &[0; 10]).is_err());
+        assert!(check_created(TUNLION_RP_ID, &[0; 10], Transport::SecurityKey).is_err());
     }
 }

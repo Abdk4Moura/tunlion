@@ -14,7 +14,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::Value;
 
 /// The helper beside the tunlion binary.
@@ -140,13 +140,81 @@ pub(crate) trait Screen {
     fn done(&mut self);
 }
 
+/// The running helper. Ending it asks first (its stdin is already closed,
+/// then SIGTERM), so it can cancel the ceremony on the key and the key stops
+/// waiting for a touch; only one that does not exit soon is killed.
 struct Kill(Child);
 
 impl Drop for Kill {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            if let Ok(None) = self.0.try_wait() {
+                // SAFETY: signals our own child, which has not been reaped.
+                unsafe {
+                    libc::kill(self.0.id() as libc::pid_t, libc::SIGTERM);
+                }
+                for _ in 0..20 {
+                    if !matches!(self.0.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+/// The helper, read once and checked against the pin, and the path to run
+/// those same bytes from, so the file cannot change between the check and
+/// the start. Linux runs the checked open file itself (/proc/self/fd);
+/// macOS runs a private copy of the checked bytes in a fresh 0700
+/// directory. The guard keeps either alive until the helper has started,
+/// and removes the copy.
+#[cfg(unix)]
+struct Verified {
+    path: PathBuf,
+    _file: std::fs::File,
+    dir: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+impl Drop for Verified {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verified_helper(helper: &std::path::Path) -> Result<Verified> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(helper).map_err(|_| anyhow!("the security key helper could not be read"))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|_| anyhow!("the security key helper could not be read"))?;
+    let pinned = pinned_digest().ok_or_else(|| anyhow!("this build carries no security key helper"))?;
+    let digest = helper_digest(&bytes).map_err(|why| anyhow!("the security key helper is unusable ({why})"))?;
+    if digest != pinned {
+        bail!("the security key helper is not the one this build was made with");
+    }
+    if cfg!(target_os = "linux") {
+        use std::os::fd::AsRawFd as _;
+        let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        return Ok(Verified { path, _file: file, dir: None });
+    }
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    let mut nonce = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce).map_err(|_| anyhow!("no randomness"))?;
+    let dir = std::env::temp_dir().join(format!("tunlion-fido-{}", hex::encode(nonce)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let path = dir.join(HELPER_NAME);
+    let mut copy = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&path)?;
+    copy.write_all(&bytes)?;
+    drop(copy);
+    Ok(Verified { path, _file: file, dir: Some(dir) })
 }
 
 /// Run one ceremony: through the system API on Windows, else the helper.
@@ -161,14 +229,30 @@ pub(crate) fn run(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
 }
 
 fn run_helper(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
+    #[cfg(not(unix))]
+    {
+        let _ = (req, screen);
+        bail!("the security key helper runs on Linux and macOS only");
+    }
+    #[cfg(unix)]
+    run_verified(req, screen)
+}
+
+#[cfg(unix)]
+fn run_verified(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
     let helper = helper_path().ok_or_else(|| anyhow!("the security key helper ({HELPER_NAME}) is not installed beside tunlion"))?;
-    check_helper(&helper).map_err(|why| anyhow!("{why}"))?;
-    let child = crate::platform::command(&helper)
+    let verified = verified_helper(&helper)?;
+    // No environment: nothing can be preloaded or injected into the process
+    // the PIN passes through (LD_PRELOAD, DYLD_INSERT_LIBRARIES, ...). The
+    // helper needs none of it (D-Bus and BlueZ have fixed system paths).
+    let child = std::process::Command::new(&verified.path)
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("run {}", helper.display()))?;
+    drop(verified);
     let mut child = Kill(child);
     let mut stdin = child.0.stdin.take().expect("piped");
     writeln!(stdin, "{}", serde_json::to_string(req)?)?;
@@ -233,9 +317,7 @@ pub(crate) fn result_value(req: &Request, auth_data: &[u8], signature: &[u8], ph
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     let transport = if phone { "phone" } else { "usb" };
     Ok(if req.op == "create" {
-        let (x, y) = crate::roaming::cose_xy_from_auth_data(auth_data)?;
-        serde_json::json!({"ok": true, "transport": transport, "auth_data": B64.encode(auth_data),
-            "x": B64.encode(x), "y": B64.encode(y)})
+        serde_json::json!({"ok": true, "transport": transport, "auth_data": B64.encode(auth_data)})
     } else {
         serde_json::json!({"ok": true, "transport": transport,
             "client_data_json": B64.encode(client_data_json(req)),

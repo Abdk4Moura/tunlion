@@ -72,7 +72,7 @@ jobs:
           h=cli/fido-helper/target/release/tunlion-fido
           create='{"op":"create","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","transport":"usb","uv":"discouraged","timeout_ms":20000,"user_id":"AAAAAAAAAAAAAAAAAAAAAA"}'
           echo "$create" | "$h" | tee create.json
-          grep -q '"ok":true' create.json; grep -q '"x":"' create.json; grep -q '"y":"' create.json
+          grep -q '"ok":true' create.json; grep -q '"auth_data":"' create.json
           assert='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","transport":"usb","uv":"discouraged","timeout_ms":20000}'
           echo "$assert" | "$h" | tee assert.json
           grep -q '"ok":true' assert.json; grep -q '"signature":"' assert.json
