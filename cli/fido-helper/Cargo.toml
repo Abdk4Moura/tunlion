@@ -1,0 +1,30 @@
+# tunlion-fido: the roaming owner key helper (Linux and macOS), installed
+# beside the tunlion binary like tunlion-touchid. A separate executable keeps
+# libwebauthn (LGPL-2.1-or-later) out of the MIT tunlion binary, and its C
+# dependencies (libudev, libdbus) out of the static musl build.
+[package]
+name = "tunlion-fido"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+# Its own workspace: built by its own job, not by the product workspace.
+[workspace]
+
+[[bin]]
+name = "tunlion-fido"
+path = "src/main.rs"
+
+[dependencies]
+# The fork pinned by commit: two small patches on upstream 9d7d92f7 so hybrid
+# builds on macOS (BlueZ-only pieces gated to Linux).
+libwebauthn = { git = "https://github.com/Abdk4Moura/libwebauthn.git", rev = "bc6b797a69d7b16dddc522f05b60defbbe68d5df" }
+base64 = "0.22"
+# The same btleplug libwebauthn uses (locked to one version): only to read
+# whether Bluetooth is usable before a phone is offered.
+btleplug = "0.11.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_cbor_2 = "0.13"
+tokio = { version = "1.45", features = ["full"] }

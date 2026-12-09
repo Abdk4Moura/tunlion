@@ -1342,9 +1342,6 @@ pub(crate) struct OwnerAuthArgs {
     /// Additional allowed WebAuthn origin URL.
     #[arg(long, value_name = "URL")]
     pub(crate) origin: Option<String>,
-    /// Require WebAuthn user verification (PIN/biometric) in addition to touch.
-    #[arg(long)]
-    pub(crate) require_uv: bool,
     /// Print the WebAuthn challenge for this action without modifying the store.
     #[arg(long)]
     pub(crate) challenge: bool,
@@ -1404,7 +1401,7 @@ pub(crate) enum OwnerAction {
         /// 33-byte SEC1 compressed P-256 public key in hex (66 hex chars). On macOS, leave it out to create and add this Mac's Touch ID key.
         #[arg(value_name = "HEX")]
         public_key: Option<String>,
-        /// Human label for this passkey or security key (defaults to "passkey", or "Touch ID" for this Mac's key).
+        /// Human label for this passkey or security key (defaults to "Security key", "Phone" or "Synced passkey" for one added here, "Touch ID" for this Mac's key, "passkey" for a given public key).
         #[arg(long)]
         label: Option<String>,
         #[command(flatten)]

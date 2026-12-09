@@ -4144,6 +4144,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "libc",
+ "p256",
  "portable-pty",
  "qrcode",
  "quinn",
