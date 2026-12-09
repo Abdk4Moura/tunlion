@@ -97,10 +97,17 @@ impl RecvLoop<'_> {
                     ReqKind::Reconfigure { key, value: Some(v), .. } if key == "lockdown" => Some(v.clone()),
                     _ => None,
                 };
-                if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge") {
+                if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge" || key == "lockdown-challenge-ask") {
                     // A fresh, single-use challenge for the owner's approval
-                    // to turn lockdown off, bound to this device.
-                    let nonce = crate::access_gate::new_lockdown_challenge().map(hex::encode);
+                    // to turn lockdown off, bound to this device. One asked
+                    // of the owner's phone lives as long as the ask (D4).
+                    let for_ask = matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge-ask");
+                    let nonce = if for_ask {
+                        crate::access_gate::new_lockdown_challenge_for_ask()
+                    } else {
+                        crate::access_gate::new_lockdown_challenge()
+                    }
+                    .map(hex::encode);
                     let device = host.device_pubkey_bytes().map(hex::encode);
                     req.reply(&json!({ "ok": true, "live": true, "nonce": nonce, "device": device })).await;
                 } else if let Some(value) = lockdown_value {

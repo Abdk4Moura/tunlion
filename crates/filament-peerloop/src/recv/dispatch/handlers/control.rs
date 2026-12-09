@@ -306,6 +306,49 @@ impl RecvLoop<'_> {
                 }
                 Step::Proceed
             }
+            // "Ask my phone": owner asks and their replies, between proven
+            // same-owner siblings only, each checked against the link's
+            // proven device key (owner_ask/link.rs). They open nothing.
+            Some(crate::owner_ask::link::ASK)
+            | Some(crate::owner_ask::link::WITHDRAW)
+            | Some(crate::owner_ask::link::REPLY)
+            | Some(crate::owner_ask::link::ACK) => {
+                let sibling = self.fleet.fleet_verified.contains(&pid)
+                    && self.conn.link(&pid).is_some_and(|l| l.fleet_admitted());
+                let peer = self.conn.link(&pid).and_then(crate::access_gate::peer_device_key);
+                let (Some(peer), Some(me), true) = (peer, self.host.device_pubkey_bytes(), sibling) else {
+                    return Ok(Step::Proceed);
+                };
+                let dir = self.host.config_dir();
+                let back = match v["type"].as_str() {
+                    Some(crate::owner_ask::link::ASK) => {
+                        let host = self.host.clone();
+                        let sign = move |m: &[u8]| host.device_sign_bytes(m).ok();
+                        let title = |a: &tunlion_objects::Signed| {
+                            crate::owner_ask::phone_card(&dir, &me, a, 0).ok().map(|c| c.title)
+                        };
+                        let (back, outcome) = crate::owner_ask::link::on_ask(&dir, &me, &peer, &v, &sign, &title);
+                        if outcome != "duplicate" {
+                            let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
+                            self.log.say(&format!("owner ask from {who}: {outcome}"));
+                        }
+                        back
+                    }
+                    Some(crate::owner_ask::link::WITHDRAW) => {
+                        crate::owner_ask::link::on_withdraw(&dir, &peer, &v);
+                        None
+                    }
+                    Some(crate::owner_ask::link::REPLY) => crate::owner_ask::link::on_reply(&dir, &me, &peer, &v),
+                    _ => {
+                        crate::owner_ask::link::on_ack(&dir, &peer, &v);
+                        None
+                    }
+                };
+                if let (Some(frame), Some(t)) = (back, self.conn.transport_of(&pid)) {
+                    let _ = t.send_control(&frame).await;
+                }
+                Step::Proceed
+            }
             Some(crate::lockdown_remote::CHALLENGE) => {
                 crate::lockdown_remote::complete(&pid, crate::lockdown_remote::CHALLENGE, v);
                 Step::Proceed
