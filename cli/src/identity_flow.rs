@@ -1014,18 +1014,10 @@ pub(crate) async fn open_enrollment(
         .await;
 }
 
-/// PROTOCOL LITERAL: frozen, do not rename. The prefix of the recovery QR
-/// export; released builds printed QRs with exactly this text, and restore
-/// must keep reading them for as long as anyone holds one.
-pub(crate) const RECOVERY_QR_PREFIX: &str = "filament-recovery:v1:";
-
-/// The recovery words inside whatever the user supplied: the bare 12 words,
-/// or the full text of the recovery QR (`filament-recovery:v1:<words>`), which
-/// is what a phone's QR scanner hands back.
-pub(crate) fn recovery_words(input: &str) -> &str {
-    let t = input.trim();
-    t.strip_prefix(RECOVERY_QR_PREFIX).map(str::trim).unwrap_or(t)
-}
+/// The recovery QR prefix and the reading of typed or scanned words live in
+/// `filament-id`, so the library's restore reads a sheet exactly as `id
+/// recover` does.
+pub(crate) use crate::identity::{recovery_words, RECOVERY_QR_PREFIX};
 
 #[cfg(test)]
 mod recovery_qr_tests {

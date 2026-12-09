@@ -313,11 +313,119 @@ Identity bytes are `filament-id`'s format: `filament-id-seed-v1\0` plus the
 second file. Do not call `UserKey::generate`. That path writes a PKCS8 key and
 no recovery phrase. The phone uses `PendingIdentity`.
 
+### Bringing a device or a person in
+
+`make_join_code(kind, request) -> JoinCode`
+
+Makes the CLI's signed invitation for `kind`, through the same shared policy
+(`filament_peerloop::invitation::mint_armed`) and with the CLI's defaults.
+Needs the owner identity (`Identity` otherwise, nothing made). Every refusal of
+the request (a lifetime outside 1 second to 30 days, `shell` or `all-ports`
+without `confirm_remote_authority`, `route` without prefixes) comes first;
+then, if this Core's receiver is off, it is started (`start`), because a code
+nothing can claim is not offered. Another engine holding the root (a CLI
+daemon) serves the claim itself. Blocking; call it off the UI thread.
+
+| `JoinCodeKind` | CLI | default length | the token |
+|---|---|---|---|
+| `OwnDevice` | `add --for device` (#1082) | 30 days | the owner's own device: the joiner is asked, in the core's words, whether it joins as one of the owner's devices (`JoinResult.owner_consent` on a Core joiner) |
+| `Person` | `add --for person` | 1 hour | kind `person` is signed in: the joiner is never asked to hand over control |
+| `JoinKey` | main menu `Make a join key` (`add --for runner`) | 1 hour | ephemeral, for any device; one box unless `reuse` says more |
+
+```text
+JoinCodeRequest { length_secs: Option<u64>, name: Option<String>,
+                  capabilities: Vec<String>, confirm_remote_authority: bool,
+                  reuse: Option<CoreInvitationReuse> }
+JoinCode { id, kind, code, qr, expires_at, capabilities, max_uses: Option<u32>, reusable }
+```
+
+Empty `capabilities` is send files only. `route:<cidr>[,<cidr>]` entries are
+split into the signed `route` ability and its prefixes, as the CLI's
+`--allow` does. `reuse` is for join keys; a code for one device or one person
+is used once (`Usage` otherwise). `code` and `qr` are the same text: the
+invitation another device joins with (`tunlion join` takes it pasted, or as a
+file; a Core joins with `join_invitation`). It is a credential: never log it,
+never put it in a notification.
+
+`join_code_status(id) -> JoinCodeStatus` and
+`wait_join_code(id, timeout_secs) -> JoinCodeStatus`
+
+```text
+JoinCodeStatus { id, kind, state, joined: Vec<JoinedDevice>, uses, expires_at }
+JoinCodeState  = Waiting | NotListening | Joined | Expired | Withdrawn | Failed { reason }
+JoinedDevice   { name, device_pub, capabilities, access_ends: Option<u64>, owner_proof }
+OwnerProofStep = NotNeeded | NoMesh | NeedsOwnerProof | Enrolled
+```
+
+The state is read from the files the CLI reads: the durable invitation use
+count and the device record the claim wrote (an own device or a person carries
+the invitation's end as its access end, the rule `add` reports uptake by; a
+join key's box is a new ephemeral record). `Waiting`: claimable and this
+device listens. `NotListening`: claimable, but no receiver runs here, so nobody
+can join until it is on. `Joined`: every join it allows happened. `Expired`:
+its time ran out (a reusable join key still lists who joined). `Withdrawn`:
+taken back. `Failed { reason }`: it was counted, but no device record followed
+(the claim was refused after the count, for example a revoked device key).
+
+`wait_join_code` blocks until the state leaves `Waiting`, or someone joins (a
+reusable join key stays `Waiting` with a longer `joined`), or `timeout_secs`
+(at most 3600) passes, which returns the current status. Call it again to keep
+following the code; it is the live stream as repeated calls, like `wait_send`.
+A code made by another process, or before a restart, is still found by its id
+in `armed.json`; a join key's boxes can then not be attributed.
+
+`owner_proof` is for an own device: `NoMesh` when this device keeps no owner
+mesh (no access store; the join made it one of the owner's devices),
+`Enrolled` when its `Enrol` is signed, `NeedsOwnerProof` when its mesh
+enrolment waits for owner proof. The CLI signs that `Enrol` with a key at hand
+(Touch ID, an owner-device key) or queues it for `tunlion pending confirm`.
+This build does not sign it: the phone's chip-key signer (`OwnerSigner`) is
+not in this build, and it reports `NeedsOwnerProof` instead of claiming it.
+
+`end_join_code(id) -> JoinCodeStatus`
+
+Withdraws the code, as the CLI does when its code screen is cancelled. Who
+already joined keeps their access. Same durable withdrawal as
+`withdraw_invitation`.
+
+### Restore from the recovery phrase
+
+`check_recovery_phrase(words) -> RecoveryPhraseCheck`
+
+```text
+RecoveryPhraseCheck   { problem: Option<RecoveryPhraseProblem>, message: Option<String> }
+RecoveryPhraseProblem = WordCount { count } | UnknownWord { position } | Checksum
+```
+
+The full check, writing nothing: 12 words, each on the word list, and the
+phrase's own checksum, by `filament-id` (the parse `restore` runs). `words` is
+what was typed or what the sheet's QR holds: the bare words (the sheet), or
+the CLI's export text `filament-recovery:v1:<words>`. Case and extra spaces do
+not matter. `message` is the sentence to show, for example `Word 4 is not a
+recovery word. Check it against your paper. Nothing was restored.` It never
+repeats a word.
+
+`restore_identity(words) -> RestoreReceipt { fingerprint, device_name }`
+
+The same check, then the CLI's `id recover`: the owner key from the words
+(`UserKey::restore`, written by `secret-write`), then this device certified
+under it, all under the identity lock. Refusals write nothing: a phrase
+problem is `Usage` with the check's sentence; an identity already here is
+`AlreadyExists`; a device that holds a different owner's certificate is
+`Refused` (`This device already belongs to another owner's mesh, and these
+words are a different owner's. Nothing was restored.`). A device that joined
+the same owner's mesh is restored and re-certified, as the CLI does. Like the
+CLI, recovery does not revoke a stolen device or a key it holds.
+
 ## Calls that do not exist yet
 
 These are the rest of issue #465. Do not stub them as success.
 
-- pairing: create a pairing code, join a code, remember.
+- the spoken pairing code (`add --for device` shown as words, the CLI's
+  SPAKE2 enrol-offer/grant ceremony in `cli/src/pair_cmd.rs`), joining a
+  code, and remember. Bringing a device in is `make_join_code` above.
+- signing a joined own device's `Enrol` on the phone (it needs the chip-key
+  signer).
 - directories, stdin, and send resume.
 - an app-facing receive/incoming-transfer **stream**. `receive_code` is one
   blocking call with a final summary; there is no progress/event/callback

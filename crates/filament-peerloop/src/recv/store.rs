@@ -1834,6 +1834,34 @@ impl DeviceStore {
         pending.commit(&self.keystore())
     }
 
+    /// Restore the owner identity from its recovery `phrase` and certify this
+    /// device under it, as `tunlion id recover` does (`UserKey::restore`, then
+    /// a device certificate for `device_pub` named `name`). Under the identity
+    /// lock, like the other two identity writers. Refused when an identity is
+    /// already here, or when this device holds a certificate from a different
+    /// owner: recovery never takes a device over from another owner's mesh.
+    pub fn restore_identity(&self, phrase: &str, name: &str, device_pub: [u8; 32]) -> Result<UserKey> {
+        let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
+            .context("lock identity restore")?;
+        anyhow::ensure!(UserKey::load(&self.keystore())?.is_none(), "a user identity already exists");
+        let restored = UserKey::public_key_for_phrase(phrase)?;
+        if let Some(owner) = self.local_cert_owner() {
+            anyhow::ensure!(owner == restored, "this device holds another owner's certificate");
+        }
+        let user = UserKey::restore(&self.keystore(), phrase)?;
+        let cert = DeviceCert::certify(&user, device_pub, filament_id::now_secs(), filament_id::CERT_TTL_SECS)?;
+        self.write_local_device_cert_record(&serde_json::json!({ "name": name, "cert": cert.to_json() }))?;
+        Ok(user)
+    }
+
+    /// The owner key that signed this device's local certificate, if one is
+    /// recorded. Read only.
+    pub fn local_cert_owner(&self) -> Option<[u8; 32]> {
+        let raw = read_store_text(&self.local_device_cert_path()).ok()?;
+        let record: Value = serde_json::from_str(&raw).ok()?;
+        DeviceCert::from_json(&record["cert"]).map(|cert| cert.user_pub)
+    }
+
     /// One `key value` per line, matching the CLI's long-standing config
     /// format. The read/modify/write runs under `config.lock` so a name set by
     /// a join cannot be lost to another setting written at the same time.
