@@ -251,8 +251,10 @@ pub mod owner_ask {
                     phones: r["phones"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect(),
                     state: r["state"].as_str()?.to_string(),
                     reason: r["reason"].as_str().unwrap_or_default().to_string(),
-                    line: r["line"].as_str().unwrap_or_default().to_string(),
-                    second_line: r["second_line"].as_str().unwrap_or_default().to_string(),
+                    // The card's words (v1.2 `_ui`: no keyboard hint); `line`
+                    // is the terminal's and is never shown here.
+                    line: r["line_ui"].as_str().unwrap_or_default().to_string(),
+                    second_line: r["second_line_ui"].as_str().unwrap_or_default().to_string(),
                     expires_at: r["expires_at"].as_u64().unwrap_or(0),
                 })
             })
@@ -265,16 +267,21 @@ pub mod owner_ask {
         rows.iter().filter(|r| r.expires_at >= since).max_by_key(|r| r.expires_at)
     }
 
-    /// A phone can be asked here: `proofs` lists `phone` first when the
-    /// core has receivers (10.5). Read from any signed request's proofs; with
-    /// none, unknown (false), and the CLI still asks the phone when it can.
+    /// A phone can be asked here (v1.2 `phone_available`, true when the core
+    /// has receivers, with or without a request waiting).
     pub fn phone_offered(report: &Value) -> bool {
-        report["access_requests"].as_array().into_iter().flatten().any(|r| r["proofs"].as_array().is_some_and(|p| p.iter().any(|x| x == "phone")))
+        report["phone_available"].as_bool() == Some(true)
+    }
+
+    /// Withdraw an ask as its asker (v1.2): the same `--json` run then goes
+    /// on to the next proof (Touch ID or Windows Hello, then a security key).
+    pub fn withdraw_argv(ask_id: &str) -> Option<Vec<String>> {
+        (ask_id.len() == 64 && ask_id.chars().all(|c| c.is_ascii_hexdigit())).then(|| vec!["requests".into(), "deny".into(), "--".into(), ask_id.into()])
     }
 
     /// An owner action that may wait on the phone: running, cancellable.
     /// Cancel ends the CLI (SIGTERM on Unix, and its stdin closes), which
-    /// withdraws the ask (withdraw_ask, 10.4).
+    /// withdraws the ask before it exits (v1.2, 4).
     pub struct ProofRun {
         child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
         _stdin: Option<std::process::ChildStdin>,
@@ -382,13 +389,16 @@ mod tests {
         let e = join_key::parse(r#"{"ok":false,"error":"refused: without a terminal, a join key is made only with Touch ID"}"#).unwrap_err();
         assert!(e.contains("only with Touch ID"));
         let report = json!({"owner_asks": [
-            {"ask_id": "a1", "number": 42, "phones": ["phone"], "state": "seen", "reason": null, "line": "phone is showing it. Choose 42 on your phone.", "second_line": null, "expires_at": 1600},
-            {"ask_id": "a0", "number": 17, "phones": ["phone"], "state": "withdrawn", "reason": null, "line": "Withdrawn. Nothing was signed.", "second_line": null, "expires_at": 900}
-        ], "access_requests": [{"proofs": ["phone", "owner_key_touchid"]}]});
+            {"ask_id": "a1", "number": 42, "phones": ["phone"], "state": "seen", "reason": null, "line": "phone is showing it. Choose 42 on your phone. Esc for other ways.", "line_ui": "phone is showing it. Choose 42 on your phone.", "second_line": null, "second_line_ui": null, "expires_at": 1600},
+            {"ask_id": "a0", "number": 17, "phones": ["phone"], "state": "withdrawn", "reason": null, "line_ui": "Withdrawn. Nothing was signed.", "expires_at": 900}
+        ], "phone_available": true});
         let rows = owner_ask::rows(&report);
         assert_eq!(rows.len(), 2);
         let cur = owner_ask::current(&rows, 1000).unwrap();
         assert_eq!((cur.number, cur.open(), cur.second_line.as_str()), (42, true, ""));
+        assert!(!cur.line.contains("Esc"), "the card's words, never the terminal's: {}", cur.line);
+        assert_eq!(owner_ask::withdraw_argv(&"a".repeat(64)).unwrap(), ["requests", "deny", "--", &"a".repeat(64)]);
+        assert!(owner_ask::withdraw_argv("-x").is_none());
         assert!(owner_ask::current(&rows, 2000).is_none(), "an ask that ended before the action started is not its ask");
         assert!(owner_ask::phone_offered(&report));
         assert!(!owner_ask::phone_offered(&json!({})));

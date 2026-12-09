@@ -199,6 +199,10 @@ impl ProofFor {
 struct Proof {
     run: bridge::owner_ask::ProofRun,
     what: ProofFor,
+    /// Touch ID chosen over the phone: its ask is withdrawn as soon as the
+    /// run reports it, and the same run goes on to Touch ID (v1.2, 2).
+    skip_phone: bool,
+    withdrawn: bool,
 }
 
 impl State {
@@ -1634,7 +1638,7 @@ fn make_key(c: &Ctx) {
     }
     ui.set_key_error("".into());
     ui.set_sheet("keymaking".into());
-    start_proof(c, ProofFor::Key { argv, group, many });
+    start_proof(c, ProofFor::Key { argv, group, many }, false);
 }
 
 /// Empty the clipboard if it still holds the join key this window copied.
@@ -1668,7 +1672,7 @@ fn lockdown_off(c: &Ctx, device: Option<String>) {
     if c.st.borrow().lock_busy.is_some() || c.st.borrow().proof.is_some() {
         return;
     }
-    start_proof(c, ProofFor::Lock(device));
+    start_proof(c, ProofFor::Lock(device), false);
 }
 
 /// The asking row: the newest of this device's own asks since the action
@@ -1687,20 +1691,24 @@ fn render_phone(ui: &AppWindow, s: &State) {
     ui.set_phone_number(r.number as i32);
     ui.set_phone_line(r.line.clone().into());
     ui.set_phone_second(r.second_line.clone().into());
-    // The other ways, after a withdraw, an expiry or a phone that cannot
-    // answer: here, the terminal, where the CLI offers every way this
-    // device has (Touch ID, a security key, the recovery phrase).
-    ui.set_phone_ways(list(vec![ProofWay {
-        key: "terminal".into(),
-        label: "Approve in a terminal".into(),
-        sub: "Touch ID, a security key or your recovery phrase, as this device offers them.".into(),
-    }]));
+    // While the run goes on (after an expiry it moves to the next proof by
+    // itself), no other way is offered.
+    ui.set_phone_running(s.proof.is_some());
+    // The other ways, after Cancel or a phone that cannot answer: this
+    // device's own prompt (the same run, the ask withdrawn at once), then
+    // a terminal for the recovery phrase.
+    let mut ways = vec![];
+    if cfg!(any(target_os = "macos", windows)) {
+        ways.push(ProofWay { key: "touchid".into(), label: wm::proof_word().into(), sub: format!("Approve here with {}, or a security key.", wm::proof_word()).into() });
+    }
+    ways.push(ProofWay { key: "terminal".into(), label: "Recovery phrase".into(), sub: "In a terminal, where you type it.".into() });
+    ui.set_phone_ways(list(ways));
 }
 
 /// Run an owner action that may ask the phone (D9: `--json`, no proof): the
 /// CLI sends the ask and waits; the window reads the ask's state from
 /// `requests --json` every second until it ends.
-fn start_proof(c: &Ctx, what: ProofFor) {
+fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
     let argv = match &what {
         ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
         ProofFor::Key { argv, .. } => argv.clone(),
@@ -1714,13 +1722,14 @@ fn start_proof(c: &Ctx, what: ProofFor) {
     };
     {
         let mut s = c.st.borrow_mut();
-        s.phone_for = what.place();
+        // With Touch ID chosen, no asking row: the ask is withdrawn at once.
+        s.phone_for = if skip_phone { String::new() } else { what.place() };
         s.phone_since = common::now_secs();
         s.last_proof = Some(what.clone());
         if let ProofFor::Lock(d) = &what {
             s.lock_busy = Some(d.clone());
         }
-        s.proof = Some(Proof { run, what });
+        s.proof = Some(Proof { run, what, skip_phone, withdrawn: false });
     }
     if let Some(ui) = c.ui.upgrade() {
         render(&ui, &c.st.borrow());
@@ -1758,9 +1767,30 @@ fn read_asks(c: &Ctx) {
             s.asks_reading = false;
             if let Some(Some(v)) = v {
                 s.asks_mine = bridge::owner_ask::rows(&v);
-                s.phone_ok = s.phone_ok || bridge::owner_ask::phone_offered(&v);
+                s.phone_ok = bridge::owner_ask::phone_offered(&v);
             }
+            // Touch ID chosen: withdraw the run's ask once it shows; the run
+            // goes on to Touch ID.
+            let since = s.phone_since;
+            let deny = match s.proof.as_mut() {
+                Some(p) if p.skip_phone && !p.withdrawn => {
+                    let id = bridge::owner_ask::current(&s.asks_mine, since).filter(|r| r.open()).map(|r| r.ask_id.clone());
+                    if let Some(p) = s.proof.as_mut()
+                        && id.is_some()
+                    {
+                        p.withdrawn = true;
+                    }
+                    id.and_then(|i| bridge::owner_ask::withdraw_argv(&i))
+                }
+                _ => None,
+            };
             drop(s);
+            if let Some(argv) = deny {
+                std::thread::spawn(move || {
+                    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    let _ = common::run_cli(&a, Duration::from_secs(10));
+                });
+            }
             if let Some(ui) = c2.ui.upgrade() {
                 render_phone(&ui, &c2.st.borrow());
             }
@@ -2037,7 +2067,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                     if let Some(ui) = c.ui.upgrade() {
                         ui.set_sheet("keymaking".into());
                     }
-                    start_proof(&c, w);
+                    start_proof(&c, w, false);
                 }
                 None => {}
             }
@@ -2045,9 +2075,18 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
-        ui.on_phone_other(move |_way| {
+        ui.on_phone_other(move |way| {
             let what = c.st.borrow().last_proof.clone();
-            if let Some(w) = what {
+            let Some(w) = what else { return };
+            if way == "touchid" {
+                if c.st.borrow().proof.is_some() {
+                    return;
+                }
+                if let (ProofFor::Key { .. }, Some(ui)) = (&w, c.ui.upgrade()) {
+                    ui.set_sheet("keymaking".into());
+                }
+                start_proof(&c, w, true);
+            } else {
                 proof_in_terminal(&c, &w);
             }
         });
@@ -3003,7 +3042,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             let fake = |state: &str, reason: Option<&str>, line: &str, second: Option<&str>| {
                 bridge::owner_ask::rows(&serde_json::json!({"owner_asks": [{
                     "ask_id": "f".repeat(64), "number": 42, "phones": ["phone"], "state": state, "reason": reason,
-                    "line": line, "second_line": second, "expires_at": now + 540
+                    "line_ui": line, "second_line_ui": second, "expires_at": now + 540
                 }]}))
             };
             let row = match key {

@@ -506,6 +506,9 @@ component PhoneWait inherits VerticalLayout {
     in property <string> line;
     in property <string> second;
     in property <[ProofWay]> ways;
+    // The run goes on by itself (an expired ask moves to the next proof):
+    // no other way is offered meanwhile.
+    in property <bool> running;
     // Its own Ask your phone after a decline (off where the sheet's footer
     // already has it).
     in property <bool> again-button: true;
@@ -592,7 +595,13 @@ component PhoneWait inherits VerticalLayout {
             }
         }
     }
-    if root.fallback && root.ways.length > 0: VerticalLayout {
+    if root.fallback && root.running && root.state == "expired": Text {
+        text: "Approve with " + Words.proof + " now, or a security key.";
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        wrap: word-wrap;
+    }
+    if root.fallback && !root.running && root.ways.length > 0: VerticalLayout {
         spacing: Space.s2;
         Text {
             text: "Other ways".to-uppercase();
@@ -1150,6 +1159,8 @@ export component AppWindow inherits Window {
     in property <string> phone-line;
     in property <string> phone-second;
     in property <[ProofWay]> phone-ways;
+    // The run still goes on (after an expiry it moves to Touch ID itself).
+    in property <bool> phone-running;
     // Turn on asks once (the owner's decision), and waits while it runs.
     in-out property <bool> lock-confirm;
     in property <bool> me-lock-on-busy;
@@ -2062,6 +2073,7 @@ export component AppWindow inherits Window {
                                             line: root.phone-line;
                                             second: root.phone-second;
                                             ways: root.phone-ways;
+                                            running: root.phone-running;
                                             cancel => {
                                                 root.phone-cancel();
                                             }
@@ -2212,6 +2224,7 @@ export component AppWindow inherits Window {
                                         line: root.phone-line;
                                         second: root.phone-second;
                                         ways: root.phone-ways;
+                                        running: root.phone-running;
                                         cancel => {
                                             root.phone-cancel();
                                         }
@@ -3356,6 +3369,7 @@ export component AppWindow inherits Window {
                         line: root.phone-line;
                         second: root.phone-second;
                         ways: root.phone-ways;
+                        running: root.phone-running;
                         cancel => {
                             root.phone-cancel();
                         }
