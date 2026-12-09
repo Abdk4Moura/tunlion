@@ -59,8 +59,8 @@ run "tunlion owner add-passkey"
 waitfor "Nothing was added" 30; sleep 0.5; cap e1-result
 
 stage set-pin
-echo 123456 | timeout 30 $PINTOOL > $out/pin-tool-run.log 2>&1 &
-sleep 2; touch_key; sleep 2; touch_key; wait
+echo 123456 | timeout 30 $PINTOOL > $out/pin-tool-run.log 2>&1 & pinpid=$!
+sleep 2; touch_key; sleep 2; touch_key; wait $pinpid
 
 stage e2-enrol
 run "tunlion owner add-passkey"
