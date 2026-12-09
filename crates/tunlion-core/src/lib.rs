@@ -22,6 +22,7 @@ mod host;
 mod devices;
 mod enrollment;
 mod lifecycle;
+mod link;
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
     DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
@@ -31,6 +32,7 @@ pub use enrollment::{
     CoreInvitationInput, CoreInvitationKind, CoreInvitationPreview, CoreInvitationReuse,
     CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship, OwnerAnswer,
 };
+pub use link::{DeviceFacts, LinkProbe};
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,
     RemovalMode, RemovalReceipt, SessionsSummary,
@@ -62,7 +64,9 @@ use filament_peerloop::send::engine::{
     CodeInfo, SendFailure, SendFailureKind, SendMode, SendPorts, SendRequest, SendSummary,
 };
 use filament_transport::TransportContext;
-use host::{CoreDaemon, CoreHost, CoreIdentity, CorePrompt, CoreServers, CoreSettings};
+use host::{
+    ControlSlot, CoreDaemon, CoreHost, CoreIdentity, CorePrompt, CoreServers, CoreSettings,
+};
 use secret_write::SecretFile;
 
 /// Build proof for the Android cdylib job. Not the app API.
@@ -466,6 +470,8 @@ pub struct Core {
     /// Monotonic id for the engine task. Incremented whenever this Core spawns
     /// an engine; a send job carries the id it belongs to.
     engine_seq: AtomicU64,
+    /// The running daemon engine's in-process control channel (`probe`).
+    control: ControlSlot,
 }
 
 /// The live completion handle for one `create_code` call.
@@ -691,6 +697,7 @@ impl Core {
             runtime: Mutex::new(None),
             send_job: Mutex::new(None),
             engine_seq: AtomicU64::new(0),
+            control: ControlSlot::default(),
         })
     }
 
@@ -1271,12 +1278,12 @@ impl Core {
             settle_ms,
             log.clone(),
         ));
-        let host = Arc::new(CoreHost::new(
-            self.dir.clone(),
-            store.clone(),
-            settings.clone(),
-            overlay.clone(),
-        ));
+        // A daemon engine hands its control channel to this Core (no socket);
+        // a one-shot receive never serves one.
+        let host = Arc::new(
+            CoreHost::new(self.dir.clone(), store.clone(), settings.clone(), overlay.clone())
+                .with_control(self.control.clone()),
+        );
         let env = core_recv_env(
             display_name.clone(),
             uid,

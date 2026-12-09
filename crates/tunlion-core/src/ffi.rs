@@ -9,8 +9,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    ActionKind, CapabilityReceipt, Core, CoreError, CreatedCode, DevicePolicy, EnrollmentStatus,
-    ReceiveSummary, RemovalReceipt, SendResult, Status, UncommittedIdentity,
+    ActionKind, CapabilityReceipt, Core, CoreError, CreatedCode, DeviceFacts, DevicePolicy,
+    EnrollmentStatus, LinkProbe, ReceiveSummary, RemovalReceipt, SendResult, Status,
+    UncommittedIdentity,
 };
 
 /// A core opened on a directory the caller owns.
@@ -79,6 +80,22 @@ impl CoreSession {
     /// empty policy.
     pub fn device_policy(&self, name: String) -> Result<DevicePolicy, CoreError> {
         self.inner.device_policy(&name)
+    }
+
+    /// The link the running engine already holds to `name`, read the way
+    /// `tunlion reach` reads a daemon's held link. Never dials: no held link,
+    /// or one that does not answer a liveness round trip, is `NoLink`, and a
+    /// Core whose engine is not running is `NotRunning`. Blocks for up to a
+    /// few seconds; call it off the UI thread.
+    pub fn probe(&self, name: String) -> Result<LinkProbe, CoreError> {
+        self.inner.probe(&name)
+    }
+
+    /// What this device's stores already say about the known device `name`:
+    /// overlay addresses, mesh name, last seen and public key. `None` when no
+    /// device by that name is stored here. Local and read-only.
+    pub fn device_facts(&self, name: String) -> Result<Option<DeviceFacts>, CoreError> {
+        self.inner.device_facts(&name)
     }
 
     /// Forget one device on this phone: the key block is written first, its
@@ -401,6 +418,8 @@ mod tests {
             core.revoke_capability("ghost".to_string(), crate::ActionKind::Send),
             Err(CoreError::Usage(_))
         ));
+        assert_eq!(core.probe("ghost".to_string()).unwrap(), LinkProbe::NotRunning);
+        assert_eq!(core.device_facts("ghost".to_string()).unwrap(), None);
         assert_eq!(core.status().unwrap().engine, crate::EngineState::NotLinked);
         assert!(!core.inner.config_dir().join("devices.json").exists());
     }
