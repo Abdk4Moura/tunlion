@@ -39,33 +39,33 @@ class DeviceAuthorityUiTest {
 
     @Test fun enrollmentCannotSilentlyUseLegacyPairing() {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true))
-        compose.onNodeWithText("Add device").performClick()
-        compose.onNodeWithText("Spoken code").assertExists()
-        compose.onNodeWithText("Temporary worker").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Invitation file").performScrollTo().performClick()
-        compose.onNodeWithText("Invitation preview is not linked in this build. No file is read and nothing is joined.").assertExists()
-        compose.onNodeWithText("Temporary worker").performScrollTo().performClick()
-        compose.onNodeWithText("Temporary access must have a bounded expiry confirmed by the core. Invitation file only.").assertExists()
-        compose.onNodeWithText("Choose invitation file").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Join with this invitation").assertDoesNotExist()
-        compose.onNodeWithText("Someone else's").performScrollTo().performClick()
-        compose.onNodeWithText("External pair with explicitly confirmed permissions, not fleet membership.").assertExists()
-        compose.onNodeWithText("Spoken code").performScrollTo().performClick()
-        compose.onNodeWithText("Review enrollment").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Enrollment review is unavailable until the shared core exposes enrollment facts. These choices do not record a relationship or grant permission. Use Files for a one-time transfer code.").assertExists()
+        compose.onNodeWithText("Connect a device").performClick()
+        compose.onNodeWithText("A code").assertExists()
+        compose.onNodeWithText("A temporary device").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("An invitation file").performScrollTo().performClick()
+        compose.onNodeWithText("Invitations can't be opened in this version. Nothing is read or joined.").assertExists()
+        compose.onNodeWithText("A temporary device").performScrollTo().performClick()
+        compose.onNodeWithText("Its access ends at a time the invitation sets. Invitation file only.").assertExists()
+        compose.onNodeWithText("Choose the invitation file").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Join").assertDoesNotExist()
+        compose.onNodeWithText("Someone else").performScrollTo().performClick()
+        compose.onNodeWithText("You share only what you both confirm. It doesn't join your devices.").assertExists()
+        compose.onNodeWithText("A code").performScrollTo().performClick()
+        compose.onNodeWithText("Join with this code").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Joining can't be reviewed in this version, so these choices record nothing. Use Files to receive with a one-time code.").assertExists()
     }
 
     @Test fun linkedInvitationSurfaceOffersPickerButNotSpokenCodeEnrollment() {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, enrollmentSupported = true))
-        compose.onNodeWithText("Add device").performClick()
-        compose.onNodeWithText("Review enrollment").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Spoken-code enrollment is not linked in this build. Use an invitation file, or Files for a one-time transfer code.").assertExists()
-        compose.onNodeWithText("Invitation file").performScrollTo().performClick()
-        compose.onNodeWithText("The shared core reads and verifies the invitation file. You see its signed facts before anything is joined.").assertExists()
-        compose.onNodeWithText("Choose invitation file").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText("Connect a device").performClick()
+        compose.onNodeWithText("Join with this code").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.").assertExists()
+        compose.onNodeWithText("An invitation file").performScrollTo().performClick()
+        compose.onNodeWithText("Choose the file. You see who invited this phone, and what it may do, before anything is joined.").assertExists()
+        compose.onNodeWithText("Choose the invitation file").performScrollTo().assertIsEnabled()
         // No bytes have been previewed, so nothing can be joined.
-        compose.onNodeWithText("Join with this invitation").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("INVITATION PREVIEW").assertDoesNotExist()
+        compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("The invitation").assertDoesNotExist()
     }
 
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
@@ -95,18 +95,18 @@ class DeviceAuthorityUiTest {
         val invitation = "filament-invite:v2:opaque-to-kotlin".toByteArray()
         val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("INVITATION PREVIEW").performScrollTo().assertExists()
+        compose.onNodeWithText("The invitation").performScrollTo().assertExists()
         compose.onNodeWithText("Ada's laptop").performScrollTo().assertExists()
-        compose.onNodeWithText("Temporary worker").performScrollTo().assertExists()
+        compose.onNodeWithText("A temporary device").performScrollTo().assertExists()
         compose.onNodeWithText("inbox\nroute:10.0.0.0/8").performScrollTo().assertExists()
-        compose.onNodeWithText("2030-01-01T00:00:00Z").performScrollTo().assertExists()
-        compose.onNodeWithText("86400 seconds").performScrollTo().assertExists()
-        compose.onNodeWithText("The core reports temporary-worker access. It is bounded by the signed expiry above.").performScrollTo().assertExists()
-        compose.onNodeWithText("The core reports this invitation has expired. It cannot be joined.").assertDoesNotExist()
+        compose.onNodeWithText(whenWords(1_893_456_000L)).performScrollTo().assertExists()
+        compose.onNodeWithText("1 day").performScrollTo().assertExists()
+        compose.onNodeWithText("This phone would be a temporary device: its access ends when the invitation says.").performScrollTo().assertExists()
+        compose.onNodeWithText("This invitation has ended, so it can't be used. Ask its owner for a new one.").assertDoesNotExist()
         assertEquals(1, core.previewCalls)
         assertSame(invitation, core.previewed)
         assertNull(core.joined)
-        compose.onNodeWithText("Join with this invitation").performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText("Join").performScrollTo().assertIsEnabled().performClick()
         compose.waitForIdle()
         val joined = checkNotNull(core.joined) { "Join did not reach the core" }
         // The same array instance the core previewed: never re-read, copied or rebuilt.
@@ -121,9 +121,9 @@ class DeviceAuthorityUiTest {
         val invitation = "filament-invite:v2:expired".toByteArray()
         val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = true)))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("INVITATION PREVIEW").performScrollTo().assertExists()
-        compose.onNodeWithText("The core reports this invitation has expired. It cannot be joined.").performScrollTo().assertExists()
-        compose.onNodeWithText("Join with this invitation").performScrollTo().assertIsNotEnabled().performClick()
+        compose.onNodeWithText("The invitation").performScrollTo().assertExists()
+        compose.onNodeWithText("This invitation has ended, so it can't be used. Ask its owner for a new one.").performScrollTo().assertExists()
+        compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled().performClick()
         compose.waitForIdle()
         assertSame(invitation, core.previewed)
         assertNull(core.joined)
@@ -135,10 +135,10 @@ class DeviceAuthorityUiTest {
         val core = InvitationCore(InvitationPreviewResult.Failed(
             CoreResult.Failure(CoreErrorKind.INVALID_INPUT, "invitation: unrecognised prefix")))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("CORE COULD NOT PREVIEW").performScrollTo().assertExists()
+        compose.onNodeWithText("Couldn't open this invitation").performScrollTo().assertExists()
         compose.onNodeWithText("invitation: unrecognised prefix").performScrollTo().assertExists()
-        compose.onNodeWithText("INVITATION PREVIEW").assertDoesNotExist()
-        compose.onNodeWithText("Join with this invitation").performScrollTo().assertIsNotEnabled().performClick()
+        compose.onNodeWithText("The invitation").assertDoesNotExist()
+        compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled().performClick()
         compose.waitForIdle()
         assertSame(invitation, core.previewed)
         assertNull(core.joined)
@@ -147,9 +147,9 @@ class DeviceAuthorityUiTest {
 
     @Test fun blankIdentityOffersSetupInsteadOfDevices() {
         open(CoreStatus(identityLoaded = false))
-        compose.onNodeWithText("Your files,\ndirect to this phone.").assertExists()
-        compose.onNodeWithText("Set up my first device").assertExists()
-        compose.onNodeWithText("DEVICES").assertDoesNotExist()
+        compose.onNodeWithText("Your devices,\nwith no account.").assertExists()
+        compose.onNodeWithText("Set up this phone as my first device").assertExists()
+        compose.onNodeWithText("Your devices").assertDoesNotExist()
     }
 
     @Test fun joinedDeviceWithoutOwnerFingerprintIsDistinct() {
@@ -157,9 +157,9 @@ class DeviceAuthorityUiTest {
             "Stored facts only, not remote acknowledgment.", false, false,
             relationship = CoreRelationship.PAIRED)
         open(CoreStatus(identityLoaded = true, fingerprint = null, engineLinked = true, devices = listOf(peer)))
-        compose.onNodeWithText("This phone is joined through stored device records. No local owner identity fingerprint is present.").assertExists()
+        compose.onNodeWithText("This phone joined through another device. It holds no owner key.").assertExists()
         compose.onNodeWithContentDescription("Settings").performClick()
-        compose.onNodeWithText("Joined device; no local owner fingerprint").assertExists()
+        compose.onNodeWithText("Joined; no owner key on this phone").assertExists()
     }
 
     @Test fun unknownRemotePermissionDoesNotBecomeSendAuthority() {
