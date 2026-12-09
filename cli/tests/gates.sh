@@ -1229,7 +1229,11 @@ modeb_depart_after_delivery() {
   done
   kill -9 "$sender" 2>/dev/null
 }
+# The ladder's own stops (a departed sid, an answering link that heard no
+# offer) would also end this flap; the baseline turns them off too, so it
+# keeps the reconnect-always ladder the bug needs.
 TUNLION_TEST_DISABLE_MODEB_DROP=1 TUNLION_TEST_CHURN_AFTER_COMPLETE=1 \
+  TUNLION_TEST_DISABLE_DEPARTED_STOP=1 TUNLION_TEST_DISABLE_NO_OFFER_STOP=1 \
   TUNLION_TEST_DROP_PEER_LEFT=1 TUNLION_QUIET_EXIT_SECS=2 \
   timeout 30 "$BIN" -v receive "$WA" -y --dir "$DA" --server "$SERVER" </dev/null >"$WORK/g18ba-recv.log" 2>&1 &
 R18A=$!; pids+=($R18A)

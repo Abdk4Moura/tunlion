@@ -2029,6 +2029,8 @@ async fn the_retry_ladder_never_blocks_a_control_request() {
         tokio::select! {
             Some(ev) = rx.recv() => match ev {
                 Ev::Stuck(p, g) => {
+                    // The peer keeps negotiating, so every rung may rebuild.
+                    conn.stage_signal(&sdp_from(&p));
                     conn.on_stuck(&p, g, "stuck").await.unwrap();
                 }
                 Ev::RetryLink(p, g) => {
@@ -2070,6 +2072,7 @@ async fn a_stale_retry_is_ignored() {
     .await
     .unwrap();
     let g = conn.links[pid].generation;
+    conn.stage_signal(&sdp_from(pid));
     assert!(!conn.on_stuck(pid, g, "stuck").await.unwrap());
     assert!(conn.builds.stuck_retry.contains_key(pid));
     // A second watchdog for the same attempt does not count again.
@@ -3516,6 +3519,8 @@ async fn shipping_stuck_rebuilds_keep_the_episode_and_exhaust() {
             rebuilds < MAX_ATTEMPTS + 1,
             "the ladder never exhausted ({rebuilds} rebuilds)"
         );
+        // A peer that keeps negotiating: each rung has an offer to answer.
+        conn.stage_signal(&sdp_from(pid));
         conn.on_stuck(pid, g, "stuck").await.unwrap();
         if !conn.links.contains_key(pid) {
             break;
@@ -3540,6 +3545,185 @@ async fn shipping_stuck_rebuilds_keep_the_episode_and_exhaust() {
     }
     assert!(!conn.links.contains_key(pid), "the dead peer is still linked");
     assert_eq!(rebuilds, MAX_ATTEMPTS - 1);
+}
+
+/// A WebRTC SDP signal from `pid`, as the server stamps it.
+fn sdp_from(pid: &str) -> Value {
+    json!({ "from": pid, "data": { "type": "candidate", "candidate": "" } })
+}
+
+/// Build an answering (polite) WebRTC link to `pid` that will never connect.
+async fn answering_link(conn: &mut Conn, pid: &str) -> u32 {
+    conn.establish_as(
+        json!({ "id": pid, "name": "user@x", "uid": format!("uid-{pid}") }),
+        Some(true),
+    )
+    .await
+    .expect("a WebRTC link that will never connect");
+    conn.links[pid].generation
+}
+
+/// Rebuild the stuck attempt `g` the way the ladder does and return the new
+/// generation.
+async fn rebuild_rung(conn: &mut Conn, pid: &str, g: u32) -> u32 {
+    test_inline::set(false);
+    let due = conn.on_retry_due(pid, g).await;
+    test_inline::set(true);
+    due.unwrap();
+    for _ in 0..200 {
+        conn.pump_builds();
+        if conn.links.get(pid).is_some_and(|l| l.generation != g) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let l = conn.links.get(pid).expect("the rebuild installed");
+    assert_ne!(l.generation, g, "the off-loop rebuild never installed");
+    l.generation
+}
+
+/// Mode A: signaling reported the sid gone while its attempt was stuck.
+/// The ladder ends at that verdict (link dropped, sid retired) instead of
+/// rebuilding toward a peer that left. Before the fix it rebuilt the
+/// departed sid every 15-20 s until the five attempts ran out.
+#[tokio::test(flavor = "current_thread")]
+async fn a_departed_sid_is_not_rebuilt_by_the_stuck_ladder() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-left";
+    let g = answering_link(&mut conn, pid).await;
+    // It was negotiating, so only the departure can end the ladder here.
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" }));
+    assert!(conn.builds.departed.contains(pid), "the departure was not noted");
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(!conn.links.contains_key(pid), "the departed sid's link was kept");
+    assert!(
+        !conn.builds.stuck_retry.contains_key(pid),
+        "a rebuild was scheduled for a sid that left"
+    );
+    assert!(conn.sid_retired(pid), "the departed sid was not retired");
+    assert!(!conn.builds.departed.contains(pid));
+}
+
+/// Mode A, the common timing: the sid leaves during the backoff. The due
+/// retry ends the ladder instead of rebuilding.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sid_that_leaves_during_the_backoff_is_not_rebuilt() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-left-later";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(pid), "premise: a retry is scheduled");
+    // A digest that no longer lists it, twice, is the other departure path.
+    conn.roster.insert(pid.to_string(), json!({ "id": pid, "name": "user@x", "channel": "ch-x" }));
+    let none = HashSet::new();
+    conn.prune_roster_absent(&none, &none);
+    conn.prune_roster_absent(&none, &none);
+    assert!(conn.builds.departed.contains(pid), "the digest departure was not noted");
+    conn.on_retry_due(pid, g).await.unwrap();
+    assert!(!conn.links.contains_key(pid), "the departed sid was rebuilt");
+    assert!(!conn.builds.builds.contains_key(pid), "a rebuild is in flight for it");
+    assert!(conn.sid_retired(pid));
+}
+
+/// Mode A is lifted by the sid itself: a signal from it means it is there,
+/// and the ladder climbs as before.
+#[tokio::test(flavor = "current_thread")]
+async fn contact_from_a_departed_sid_lets_its_ladder_climb() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-back";
+    let g = answering_link(&mut conn, pid).await;
+    conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" }));
+    conn.note_sid_contact(pid);
+    conn.stage_signal(&sdp_from(pid));
+    assert!(!conn.builds.departed.contains(pid));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.links.contains_key(pid), "a present sid's link was dropped");
+    assert!(conn.builds.stuck_retry.contains_key(pid), "the ladder did not climb");
+}
+
+/// Mode B: an answering link whose peer never sent SDP. Rebuilding it only
+/// builds another answering link waiting for the same missing offer, so the
+/// ladder stops at the first verdict instead of five rebuilds later.
+#[tokio::test(flavor = "current_thread")]
+async fn an_answering_link_that_heard_no_offer_is_not_rebuilt() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-silent";
+    let g = answering_link(&mut conn, pid).await;
+    let was_active = conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(!was_active);
+    assert!(!conn.links.contains_key(pid), "the unanswered link was kept");
+    assert!(
+        !conn.builds.stuck_retry.contains_key(pid),
+        "an answering link with no offer to answer was scheduled for a rebuild"
+    );
+    // Retired as an exhausted ladder is: a roster re-push does not restart
+    // it, but the sid signalling us does (#892).
+    assert!(conn.sid_retired(pid));
+    conn.note_sid_contact(pid);
+    assert!(!conn.sid_retired(pid));
+}
+
+/// Mode B is per rung: an offer earns the next rebuild, and a rung whose
+/// peer went quiet afterwards is the last one.
+#[tokio::test(flavor = "current_thread")]
+async fn each_rung_of_an_answering_link_needs_a_fresh_offer() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-quieted";
+    let g = answering_link(&mut conn, pid).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(pid), "an offered rung did not climb");
+    assert!(!conn.builds.sdp_heard.contains(pid), "the verdict kept the old offer");
+    let g2 = rebuild_rung(&mut conn, pid, g).await;
+    conn.on_stuck(pid, g2, "stuck while connecting").await.unwrap();
+    assert!(!conn.links.contains_key(pid), "a rung with no new offer was rebuilt");
+    assert!(!conn.builds.stuck_retry.contains_key(pid));
+}
+
+/// Mode B with the peer's own dial in hand: it sent a direct transport-offer
+/// (buffered, no pending to take it) instead of SDP. The verdict answers
+/// that offer with a direct attempt, keeping the offer for the pending to
+/// replay, rather than rebuilding WebRTC blind or retiring the sid.
+#[tokio::test(flavor = "current_thread")]
+async fn an_answering_link_with_a_buffered_direct_offer_dials_direct() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    conn.direct_ok = true;
+    let pid = "sid-direct-dialer";
+    let g = answering_link(&mut conn, pid).await;
+    let secret = "ab".repeat(32);
+    conn.links.get_mut(pid).unwrap().expected_secret = Some(("mac".into(), secret));
+    conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.direct_pending.contains_key(pid), "no direct attempt took the offer");
+    // Gathering reports through `pump_builds`, which replays the offer into
+    // the pending; until then it must still be buffered for it.
+    assert_eq!(
+        conn.direct.buffered_offers.get(pid).map(|s| s.offer.0.clone()),
+        Some(vec!["10.0.0.2:4433".to_string()]),
+        "the peer's offer was lost on the way to the direct attempt"
+    );
+    assert!(!conn.builds.stuck_retry.contains_key(pid), "WebRTC was rebuilt as well");
+    assert!(!conn.sid_retired(pid), "a sid that is dialling us was retired");
+}
+
+/// The offering (impolite) end is unaffected: its rebuild sends a new offer
+/// itself, so it climbs without having heard anything.
+#[tokio::test(flavor = "current_thread")]
+async fn an_offering_link_climbs_without_hearing_an_offer() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-we-offer";
+    conn.establish_as(
+        json!({ "id": pid, "name": "user@x", "uid": "uid-we-offer" }),
+        Some(false),
+    )
+    .await
+    .expect("an offering WebRTC link");
+    let g = conn.links[pid].generation;
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(conn.links.contains_key(pid), "the offering link was dropped");
+    assert!(conn.builds.stuck_retry.contains_key(pid), "the offering link did not climb");
 }
 
 /// At the link cap a new contact (an enrolling device) displaces a link

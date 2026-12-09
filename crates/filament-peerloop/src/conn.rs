@@ -1900,6 +1900,7 @@ impl Conn {
         // KnownPeer call sites, NOT here, room discovery must keep working
         // between two processes of one machine (loopback self-send is the
         // first thing every new user tries).
+        self.builds.departed.remove(&peer_id);
         self.roster.insert(peer_id.clone(), v.clone());
         self.log.debug(&format!(
             "tunlion: ADOPT peer={peer_id} source={source:?} want_active={want_active}"
@@ -2143,11 +2144,13 @@ impl Conn {
         let Some(pid) = v["id"].as_str().filter(|p| !p.is_empty() && *p != self.my_id) else {
             return;
         };
+        self.builds.departed.remove(pid);
         self.roster.insert(pid.to_string(), v.clone());
     }
 
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.
     pub fn note_sid_contact(&mut self, pid: &str) {
+        self.builds.departed.remove(pid);
         self.digest.retired_at.remove(pid);
         if self.digest.suppressed_digest_adoptions.remove(pid) {
             self.log.debug(&format!("tunlion: retired sid {pid} signalled, adoptable again"));
@@ -2712,6 +2715,11 @@ impl Conn {
         // warm-hold re-dial a departed visitor from that entry forever.
         if self.link_carries(pid) {
             return false;
+        }
+        // An attempt toward it is still standing: its retry ladder ends at the
+        // next rung instead of rebuilding toward a sid that left.
+        if self.links.contains_key(pid) {
+            self.builds.departed.insert(pid.to_string());
         }
         self.direct.webrtc_only.remove(pid);
         self.direct.cooldown_hinted.remove(pid);
