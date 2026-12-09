@@ -16,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -582,13 +583,22 @@ private fun Availability(status: CoreStatus, busy: Boolean, onChange: (Boolean) 
 
 @Composable
 private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Title("Your devices,\nwith no account.", "Set this phone up as your first device, or join with a code or an invitation.")
+    val tl = LocalTl.current
+    // The mark settles in once, then stays still (the desktop's one pulse is for waiting only).
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val rise by animateFloatAsState(if (shown) 1f else 0f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow), label = "rise")
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.fillMaxWidth().panel().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            TunlionMark(Modifier.size(44.dp).graphicsLayer { alpha = rise; scaleX = 0.85f + 0.15f * rise; scaleY = scaleX })
+            Text("Your devices,\nwith no account.", style = TlType.display, color = tl.ink)
+            Text("Set this phone up as your first device, or join with a code or an invitation.", style = TlType.body, color = tl.sub)
+        }
         PrimaryButton("I have a code or an invitation", onClick = onJoin)
-        OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            shape = RoundedCornerShape(7.dp), border = BorderStroke(1.dp, colors.outline)) { Text("Set up this phone as my first device", color = colors.onBackground) }
-        SecondaryText("No account. Nothing uploaded to a cloud drive.")
+        OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Set up this phone as my first device", color = tl.ink) }
+        Text("No account. Nothing uploaded to a cloud drive.", style = TlType.small, color = tl.sub,
+            modifier = Modifier.padding(horizontal = 4.dp))
     }
 }
 
@@ -1180,7 +1190,7 @@ private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transpar
     val showProgress = delayedBusy(busy)
     Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
         .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier),
-        shape = RoundedCornerShape(7.dp), colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
+        shape = Radii.control, colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
         if (showProgress) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
             Spacer(Modifier.width(9.dp))

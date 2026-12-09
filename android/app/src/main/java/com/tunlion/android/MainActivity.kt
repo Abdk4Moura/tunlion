@@ -3,6 +3,7 @@ package com.tunlion.android
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 
@@ -15,11 +16,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var shake: FeedbackShake
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Draw behind the system bars; each screen pads by the insets it needs.
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         feedbackEnabled = getPreferences(MODE_PRIVATE).getBoolean("shake_feedback", true)
         shake = FeedbackShake(this) { openFeedback() }
         setContent {
-            val core = remember { NativeTunlionCore.get(this.applicationContext) }
+            val core = remember { demoCore() ?: NativeTunlionCore.get(this.applicationContext) }
             TunlionTheme {
                 TunlionApp(core, feedbackEnabled,
                     onFeedbackEnabled = { enabled ->
@@ -34,6 +37,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * The design-loop demo: only in a debuggable build, only when asked for
+     * (`--ez tl.demo true`), and only if the debug-only class is compiled in.
+     */
+    private fun demoCore(): TunlionCore? {
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable || !intent.getBooleanExtra("tl.demo", false)) return null
+        return try { Class.forName("com.tunlion.android.DemoCore").getDeclaredConstructor().newInstance() as TunlionCore }
+            catch (_: ReflectiveOperationException) { null }
     }
 
     override fun onResume() {
