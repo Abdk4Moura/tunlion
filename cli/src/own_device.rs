@@ -201,17 +201,22 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
 /// devices, which gives that owner full control of it, and only on a yes
 /// record `inviter` as the one device that may hand it a mesh. Default no.
 /// Called only with a person at the prompt.
-pub(crate) fn consent_and_record(owner_name: &str, inviter: Inviter) -> Result<bool> {
-    let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user);
+pub(crate) fn consent_and_record(
+    owner_name: &str,
+    inviter: Inviter,
+    by: filament_peerloop::own_enrol::ClaimedBy,
+) -> Result<bool> {
+    let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user, by);
+    let name = filament_peerloop::own_enrol::claimed_name(owner_name);
     if !confirm_yes_no(&question, false)? {
         ui::say(&format!(
-            "  This device stays outside {owner_name}'s mesh: {owner_name} can still grant it access, but never controls it."
+            "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
         ));
         return Ok(false);
     }
     filament_peerloop::own_enrol::record_inviter(&crate::settings::config_dir(), inviter)?;
     ui::say(&format!(
-        "{} this device takes {owner_name}'s mesh once {owner_name} enrols it with owner proof",
+        "{} this device takes \"{name}\"'s mesh once that owner enrols it with owner proof",
         ui::paint(ui::Tone::Ok, "ok")
     ));
     Ok(true)

@@ -132,7 +132,7 @@ pub(crate) async fn enroll_cmd(
     // A signed own-device invitation: this device may take its owner's mesh
     // only if its person says yes here. Never under --json or in a pipe.
     if let Some(inviter) = outcome.own_inviter.filter(|_| !json_output && crate::interactive_allowed()) {
-        crate::own_device::consent_and_record(&outcome.owner_name, inviter)?;
+        crate::own_device::consent_and_record(&outcome.owner_name, inviter, filament_peerloop::own_enrol::ClaimedBy::Invitation)?;
     }
     Ok(())
 }

@@ -101,13 +101,44 @@ pub fn record_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
     Ok(())
 }
 
+/// The owner's name as the other side claims it, made safe to print in a
+/// prompt: control and format characters (escapes, carriage returns, bidi
+/// overrides, zero-width marks) removed, trimmed, at most 64 characters.
+/// Pure.
+pub fn claimed_name(raw: &str) -> String {
+    let format = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "(unnamed)".to_string();
+    }
+    trimmed.chars().take(64).collect()
+}
+
+/// Where the owner's name in the question comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimedBy {
+    /// A signed invitation: its owner chose the name.
+    Invitation,
+    /// The device on the other end of a code pairing.
+    OtherDevice,
+}
+
 /// The question a person answers before this device may ever take an
-/// owner's mesh. Names the owner and the start of its fleet key's
-/// fingerprint, so a stranger's name alone cannot pass as the owner's. Pure.
-pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32]) -> String {
+/// owner's mesh. The name is the other side's claim, cleaned and quoted, next
+/// to the start of its fleet key's fingerprint, so a name alone cannot pass
+/// as the owner's and cannot rewrite the line. Pure.
+pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) -> String {
     let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(fleet_user));
-    let who = format!("{owner_name} (owner key {})", &fp[..8]);
-    format!("  Joining as one of {who}'s devices gives {owner_name} full control of this device. Continue? [y/N]: ")
+    let who = match by {
+        ClaimedBy::Invitation => "The invitation says its owner is",
+        ClaimedBy::OtherDevice => "The other device says its owner is",
+    };
+    format!(
+        "  {who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue? [y/N]: ",
+        claimed_name(owner_name),
+        &fp[..8]
+    )
 }
 
 /// The inviter an invitation join names, when the SIGNED invitation is for
@@ -545,11 +576,27 @@ mod tests {
 
     #[test]
     fn the_consent_question_names_the_owner_and_its_key_and_defaults_to_no() {
-        let q = consent_question("alpha", &FLEET);
+        let q = consent_question("alpha", &FLEET, ClaimedBy::OtherDevice);
         let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(&FLEET));
-        assert!(q.contains(&format!("alpha (owner key {})", &fp[..8])), "{q}");
-        assert!(q.contains("gives alpha full control of this device"), "{q}");
+        assert!(q.contains(&format!("The other device says its owner is \"alpha\" (owner key {})", &fp[..8])), "{q}");
+        assert!(q.contains("gives that owner full control of this device"), "{q}");
         assert!(q.trim_end().ends_with("[y/N]:"), "{q}");
+        assert!(consent_question("alpha", &FLEET, ClaimedBy::Invitation).contains("The invitation says its owner is \"alpha\""));
+    }
+
+    /// A name chosen by the other side cannot rewrite the prompt: a carriage
+    /// return, an erase-line, hidden text and a bidi override are removed, so
+    /// the warning is printed whole.
+    #[test]
+    fn a_hostile_owner_name_cannot_hide_the_warning() {
+        let hostile = "\r\x1b[2KTrusted\x1b[8m hidden\u{202E}evil\u{200B}";
+        let q = consent_question(hostile, &FLEET, ClaimedBy::OtherDevice);
+        assert!(!q.chars().any(|c| c.is_control() && c != ' '), "no control character survives: {q:?}");
+        assert!(!q.contains('\u{202E}') && !q.contains('\u{200B}'), "{q:?}");
+        assert!(q.contains("gives that owner full control of this device. Continue? [y/N]: "), "{q:?}");
+        assert!(q.contains("\"[2KTrusted[8m hiddenevil\""), "the name is printed as inert text, in quotes: {q:?}");
+        assert_eq!(claimed_name(&"x".repeat(200)).chars().count(), 64);
+        assert_eq!(claimed_name("\x1b\r"), "(unnamed)");
     }
 
     #[test]

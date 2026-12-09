@@ -392,7 +392,11 @@ pub struct Invitation {
 /// parser: an invitation is a short-lived credential (minutes to days), so the
 /// cost of carrying a second encoding forever is real and the benefit is not.
 /// A byte that does not match is refused rather than guessed at.
-const INV_FORMAT: u8 = 0x03;
+///
+/// 0x04: the byte after reuse carries the signed kind (0 the owner's own
+/// device, 1 ephemeral, 2 a person's). A 0x03 token, where a person's
+/// invitation also read 0, is refused rather than read as the owner's own.
+const INV_FORMAT: u8 = 0x04;
 
 /// Invitation token prefixes. These are PROTOCOL LITERALS: released builds
 /// mint and parse exactly these bytes, and a find-and-replace must not move
@@ -2576,5 +2580,9 @@ mod kind_tests {
         assert!(!relabelled.verify_against_owner(&pubkey), "relabelling the kind breaks the signature");
         payload[19] = 3;
         assert!(Invitation::from_payload(&payload).is_none(), "an unknown kind is refused");
+        let mut old = person.to_token();
+        old[0] = 0x03;
+        old[19] = 0;
+        assert!(Invitation::from_token(&old).is_none(), "an old-format token is refused, never read as the owner's own");
     }
 }

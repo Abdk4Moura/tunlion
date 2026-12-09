@@ -2046,7 +2046,7 @@ async fn pair_with_purpose(
                             .and_then(|g| grant_inviter(g, identity::now_secs()))
                         {
                             let owner = joined_grant.as_ref().and_then(|g| g["owner_name"].as_str()).unwrap_or("the owner").to_string();
-                            if let Err(e) = crate::own_device::consent_and_record(&owner, inv) {
+                            if let Err(e) = crate::own_device::consent_and_record(&owner, inv, filament_peerloop::own_enrol::ClaimedBy::OtherDevice) {
                                 ui::say(&format!("  {e:#}"));
                             }
                         }
