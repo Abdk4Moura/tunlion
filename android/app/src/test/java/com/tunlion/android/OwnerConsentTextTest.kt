@@ -19,7 +19,7 @@ class OwnerConsentTextTest {
             ConsentStrings.NO_SPOKEN, ConsentStrings.YES_SPOKEN, ConsentStrings.ACCEPTED, ConsentStrings.DECLINED,
             ConsentStrings.NOT_WAITING, ConsentStrings.FAILED, ConsentStrings.NOTHING, ConsentStrings.DONE)
         for (s in all) {
-            assertFalse(s, s.contains('—'))
+            assertFalse(s, s.contains('\u2014'))
             assertFalse(s, Regex("""\b[A-Z]{3,}\b""").containsMatchIn(s))
             assertFalse(s, Regex("""\b[0-9a-f]{6,}\b""").containsMatchIn(s))
         }
