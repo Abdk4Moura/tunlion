@@ -15,6 +15,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
@@ -295,13 +296,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             }
         }
     }
+    val pageScroll = rememberScrollState()
     Scaffold(containerColor = colors.background, floatingActionButton = {
         if (destination == Screen.HOME && status.identityLoaded) {
             val tl = LocalTl.current
+            // Extended at the top of the page; a round button once the list scrolls.
             ExtendedFloatingActionButton(onClick = { selectedDevice = null; navigate(Screen.SEND) },
+                expanded = pageScroll.value < 24,
                 containerColor = tl.ink, contentColor = tl.inv, shape = Radii.card,
                 icon = { Icon(SendIcon, null) }, text = { Text("Send", fontWeight = FontWeight.SemiBold) },
-                modifier = Modifier.navigationBarsPadding())
+                modifier = Modifier.navigationBarsPadding().semantics { contentDescription = "Send files" })
         }
     }, topBar = {
         Column {
@@ -313,10 +317,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
                 IconButton(onClick = { showActions = true }) {
-                    Icon(Icons.Outlined.Apps, "Actions")
-                }
-                IconButton(onClick = { navigate(Screen.SETTINGS) }) {
-                    Icon(Icons.Outlined.Settings, "Settings")
+                    Icon(Icons.Outlined.Menu, "Actions")
                 }
             } else {
                 IconButton(onClick = {
@@ -354,9 +355,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 operation?.cancel()
                 notice = "Cancelled."
             }) { Text("Cancel action") }
-                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
+                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
                     .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
-                    .padding(bottom = if (destination == Screen.HOME) 72.dp else 0.dp),
+                    .padding(bottom = if (destination == Screen.HOME) 88.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
                         Screen.HOME -> {
@@ -391,12 +392,6 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                val online = status.devices.count { it.online == true }
-                                SectionLabel("Your devices", Modifier.weight(1f).padding(start = 4.dp),
-                                    trailing = if (status.devices.isNotEmpty()) "${status.devices.size}" else null)
-                                TextButton(onClick = { navigate(Screen.PAIR) }) { Text("Connect a device", color = LocalTl.current.ink) }
-                            }
                             if (status.devices.isEmpty()) NoDevices()
                             else DevicesPanel(status.devices) { device ->
                                 selectedDevice = device
@@ -503,38 +498,41 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
                         Screen.SETTINGS -> {
-                            Eyebrow("This phone")
-                            DetailRow("Name", status.deviceName ?: android.os.Build.MODEL)
-                            DetailRow("Identity", when (status.identityState) {
-                                CoreIdentityState.LOCAL -> status.fingerprint ?: "Local identity"
-                                CoreIdentityState.JOINED -> "Joined; no owner key on this phone"
-                                CoreIdentityState.BLANK -> "Not set up"
-                                CoreIdentityState.LOADING -> "Not read yet"
-                            })
-                            DetailRow("Notifications", if (notificationsEnabled) "Allowed" else "Off in Android settings")
-                            if (!notificationsEnabled) SecondaryText("Transfer and availability notices may not appear in the notification drawer. Android 13+ still lists foreground services in Task Manager.")
-                            OutlinedButton(onClick = {
+                            val openNotifications = {
                                 context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                                     .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
-                            }) { Text("Notification settings") }
-                            if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
-                            HorizontalDivider(color = colors.outline)
-                            Eyebrow("Experimental")
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Shake to give feedback", fontWeight = FontWeight.Medium)
-                                    SecondaryText("Select a section and tell us what should change.")
-                                }
-                                Switch(feedbackEnabled, onFeedbackEnabled,
-                                    colors = tunlionSwitchColors(),
-                                    modifier = Modifier.semantics { contentDescription = "Shake to give feedback" })
                             }
-                            OutlinedButton(onClick = onFeedback, shape = RoundedCornerShape(7.dp)) { Text("Give feedback") }
-                            HorizontalDivider(color = colors.outline)
-                            Eyebrow("About")
-                            SecondaryText("tunlion for Android, preview\nNo account. Your devices, your permissions.")
-                            SecondaryText("Android can stop tunlion in the background. A transfer that stops isn't resumed: open Files and send it again.")
-                            SecondaryText("Restoring from the recovery phrase isn't available on this phone yet, so don't uninstall tunlion or clear its storage: that would lose this phone's identity.")
+                            SettingGroup("This phone") {
+                                SettingRow("Name", status.deviceName ?: android.os.Build.MODEL)
+                                Hairline()
+                                SettingRow("Identity", when (status.identityState) {
+                                    CoreIdentityState.LOCAL -> "Owner key on this phone"
+                                    CoreIdentityState.JOINED -> "Joined; no owner key on this phone"
+                                    CoreIdentityState.BLANK -> "Not set up"
+                                    CoreIdentityState.LOADING -> "Not read yet"
+                                })
+                                Hairline()
+                                SettingRow("Notifications", if (notificationsEnabled) "Allowed" else "Off",
+                                    detail = if (notificationsEnabled) null else "Files and requests can't reach you while they're off.",
+                                    onClick = openNotifications)
+                            }
+                            if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
+                            SettingGroup("Experimental") {
+                                SettingRow("Shake to give feedback", detail = "Select a section and tell us what should change.",
+                                    onClick = { onFeedbackEnabled(!feedbackEnabled) }) {
+                                    Switch(feedbackEnabled, onFeedbackEnabled, colors = tunlionSwitchColors(),
+                                        modifier = Modifier.semantics { contentDescription = "Shake to give feedback" })
+                                }
+                                Hairline()
+                                SettingRow("Give feedback", onClick = onFeedback)
+                            }
+                            SettingGroup("About") {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SecondaryText("tunlion for Android, preview\nNo account. Your devices, your permissions.")
+                                    SecondaryText("Android can stop tunlion in the background. A transfer that stops isn't resumed: open Files and send it again.")
+                                    SecondaryText("Restoring from the recovery phrase isn't available on this phone yet, so don't uninstall tunlion or clear its storage: that would lose this phone's identity.")
+                                }
+                            }
                         }
                     }
                 }
@@ -552,34 +550,6 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     BackHandler(enabled = busy) { }
 }
 
-@Composable
-private fun Availability(status: CoreStatus, busy: Boolean, onChange: (Boolean) -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val phase by EngineState.phase.collectAsState()
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(42.dp).background(colors.surfaceVariant, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-            Icon(Icons.Outlined.Smartphone, null, Modifier.size(22.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(status.deviceName ?: android.os.Build.MODEL, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            val label = when (phase) {
-                EnginePhase.STARTING -> "Starting…"
-                EnginePhase.STOPPING -> "Stopping…"
-                EnginePhase.FAILED -> "Needs attention"
-                else -> if (status.engineRunning) "Available" else "Off"
-            }
-            AnimatedContent(label, label = "availability") { text ->
-                Text(text, color = if (status.engineRunning) colors.primary else colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-        Switch(status.engineRunning, onChange, enabled = !busy,
-            colors = tunlionSwitchColors(),
-            modifier = Modifier.semantics { contentDescription = "Make this phone available" })
-    }
-    SecondaryText("While on, your devices can send files to this phone. It never serves a shell or folders. Turn it off before using a one-time code.")
-}
 
 @Composable
 private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
@@ -646,7 +616,7 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text("Code") }, placeholder = { Text("brave-otter-3141") },
             textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-            shape = RoundedCornerShape(7.dp), enabled = codeSupported && !busy,
+            shape = Radii.control, enabled = codeSupported && !busy,
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
         SecondaryText("A code can't make this phone a temporary device: that needs an invitation file.")
         if (!codeSupported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
@@ -721,7 +691,7 @@ internal fun InvitationReview(core: TunlionCore, invitation: ByteArray?, default
             "The invitation could not be previewed. Nothing was joined.")) }
     }
     OutlinedButton(onClick = onChooseFile, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text(if (invitation == null) "Choose the invitation file" else "Choose another file") }
+        shape = Radii.control) { Text(if (invitation == null) "Choose the invitation file" else "Choose another file") }
     // The carrier text above already explains an unlinked build.
     if (!enabled) return
     val preview = (result as? InvitationPreviewResult.Previewed)?.preview
@@ -756,7 +726,7 @@ internal fun InvitationReview(core: TunlionCore, invitation: ByteArray?, default
         }
     }
     OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        label = { Text("This phone's name") }, shape = RoundedCornerShape(7.dp), enabled = !busy,
+        label = { Text("This phone's name") }, shape = Radii.control, enabled = !busy,
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
     val joinable = preview != null && !preview.expired
     PrimaryButton("Join", busy, enabled = joinable, onClick = {
@@ -781,7 +751,7 @@ private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, o
 private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit) {
     var saved by remember { mutableStateOf(false) }
     Title("Keep these words\nsomewhere safe.", "They recover your identity. They are shown only during setup and are never included in feedback captures.")
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp))
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
         .padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         phrase.split(" ").chunked(2).forEachIndexed { row, pair ->
             Row(Modifier.fillMaxWidth()) {
@@ -805,21 +775,27 @@ private fun FilesScreen(status: CoreStatus, busy: Boolean, onReceive: (String) -
     onConnect: () -> Unit, onPickDevice: (CoreDevice) -> Unit) {
     var receiveExpanded by rememberSaveable { mutableStateOf(false) }
     var code by rememberSaveable { mutableStateOf("") }
-    Title("Files, straight\nto your device.", "Choose a stored device to attempt a send, or use a file code. The real receiver checks permission and reachability.")
-    Eyebrow("SEND TO")
+    val tl = LocalTl.current
+    Text("Send to a device, or with a one-time code anyone can use.", style = TlType.body, color = tl.sub)
     val recipients = status.devices.filter { it.canSendFiles || it.canAttemptSend }
     if (recipients.isEmpty()) {
-        SecondaryText("Connect another device to send your first file.")
-        OutlinedButton(onClick = onConnect, shape = RoundedCornerShape(7.dp)) { Text("Connect a device") }
-    } else recipients.forEach { device -> DeviceRow(device) { onPickDevice(device) } }
-    OutlinedButton(onClick = onMakeCode, enabled = !busy, shape = RoundedCornerShape(7.dp)) { Text("Send with a code") }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-    ActionRow(Icons.Outlined.Download, "Receive with a code", "Someone shared a file with you") { receiveExpanded = !receiveExpanded }
-    AnimatedVisibility(receiveExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("File code") }, shape = RoundedCornerShape(7.dp), enabled = !busy)
-            PrimaryButton("Receive file", busy, code.isNotBlank()) { onReceive(code.trim()) }
+        Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SecondaryText("Connect another device to send your first file.")
+            OutlinedButton(onClick = onConnect, shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Connect a device", color = tl.ink) }
+        }
+    } else DeviceGroup("Send to", recipients) { device -> onPickDevice(device) }
+    Column(Modifier.fillMaxWidth().panel()) {
+        SettingRow("Send with a code", detail = "For a device that isn't yours yet", onClick = if (busy) null else onMakeCode)
+        Hairline()
+        SettingRow("Receive with a code", detail = "Someone shared a file with you", onClick = { receiveExpanded = !receiveExpanded })
+        AnimatedVisibility(receiveExpanded, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("File code") }, shape = Radii.control, enabled = !busy,
+                    textStyle = TlType.mono.copy(fontSize = 17.sp))
+                PrimaryButton("Receive file", busy, code.isNotBlank()) { onReceive(code.trim()) }
+            }
         }
     }
     SecondaryText(if (android.os.Build.VERSION.SDK_INT >= 29) "Received files are saved to Download/Tunlion after verification." else "Choose a receiving folder in Settings. Files remain in the private inbox until a folder is chosen.")
@@ -871,30 +847,6 @@ private fun ReceiveFolderSetting() {
     message?.let { SecondaryText(it) }
 }
 
-@Composable
-private fun DeviceRow(device: CoreDevice, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().clipForRow().clickable(onClick = onClick).padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(8.dp).background(if (device.online == true) Color(0xFF137738) else colors.onSurfaceVariant,
-            androidx.compose.foundation.shape.CircleShape))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(device.name, fontWeight = FontWeight.Medium,
-                color = if (device.online == true) colors.onBackground else colors.onSurfaceVariant)
-            SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
-            SecondaryText(relationshipLabel(device.relationship) + if (device.revoked) " · revoked locally" else "")
-            if (device.actions.isNotEmpty()) SecondaryText(actionSummary(device.actions))
-        }
-        if (device.online == true && device.route != null) {
-            Text(if (device.route == "relayed") "RELAYED" else if (device.route == "direct") "DIRECT" else "",
-                fontSize = 10.sp, fontFamily = FontFamily.Monospace,
-                color = if (device.route == "relayed") {
-                    if (isSystemInDarkTheme()) Color(0xFFFFC857) else Color(0xFF9A6B00)
-                } else colors.onSurfaceVariant)
-        }
-        Icon(Icons.Outlined.ChevronRight, null, tint = colors.onSurfaceVariant)
-    }
-}
 
 @Composable
 private fun DeviceDetails(
@@ -958,7 +910,7 @@ private fun DeviceDetails(
                         SecondaryText(accessStateChip(action.state) + " · " + policySourceLabel(action.source).lowercase())
                     }
                     OutlinedButton(onClick = { pendingRevoke = action.kind }, enabled = !busy,
-                        shape = RoundedCornerShape(7.dp)) { Text("Revoke") }
+                        shape = Radii.control) { Text("Revoke") }
                 }
             }
         }
@@ -967,15 +919,15 @@ private fun DeviceDetails(
     if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
     else if (device.canAttemptSend) {
         SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
-        OutlinedButton(onClick = onSend, shape = RoundedCornerShape(7.dp)) { Text("Try sending a file") }
+        OutlinedButton(onClick = onSend, shape = Radii.control) { Text("Try sending a file") }
     } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
     if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
     Eyebrow("REMOVAL")
     SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
     OutlinedButton(onClick = onRequestCutOff, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text("Cut this device off") }
+        shape = Radii.control) { Text("Cut this device off") }
     OutlinedButton(onClick = onRequestForget, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text("Forget this device") }
+        shape = Radii.control) { Text("Forget this device") }
     SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
     pendingRevoke?.let { kind ->
         AlertDialog(onDismissRequest = { pendingRevoke = null },
@@ -989,13 +941,13 @@ private fun DeviceDetails(
 /** The receipt the core returned, in the core's own terms. Never a success line for a refusal. */
 @Composable
 private fun RemovalOutcome(notice: CoreRemovalNotice, busy: Boolean, onRestore: (String) -> Unit, onDismiss: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp))
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Eyebrow("RESULT")
         Text(notice.title, fontWeight = FontWeight.SemiBold)
         notice.lines.forEach { SecondaryText(it) }
         notice.forgottenName?.let { name ->
-            OutlinedButton(onClick = { onRestore(name) }, enabled = !busy, shape = RoundedCornerShape(7.dp)) {
+            OutlinedButton(onClick = { onRestore(name) }, enabled = !busy, shape = Radii.control) {
                 Text("Lift the key block for $name")
             }
             SecondaryText("A restore lifts this phone's refusal. It does not recreate the record that was removed.")
@@ -1007,14 +959,14 @@ private fun RemovalOutcome(notice: CoreRemovalNotice, busy: Boolean, onRestore: 
 /** One capability edit's outcome. A ceiling refusal offers cut off instead of success. */
 @Composable
 private fun CapabilityOutcomeCard(notice: CoreCapabilityNotice, busy: Boolean, onCutOff: () -> Unit, onDismiss: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp))
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Eyebrow(if (notice.applied) "CAPABILITY RESULT" else "CAPABILITY REFUSED")
         Text(notice.title, fontWeight = FontWeight.SemiBold,
             color = if (notice.applied) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error)
         notice.lines.forEach { SecondaryText(it) }
         if (notice.offerCutOff) {
-            OutlinedButton(onClick = onCutOff, enabled = !busy, shape = RoundedCornerShape(7.dp)) {
+            OutlinedButton(onClick = onCutOff, enabled = !busy, shape = Radii.control) {
                 Text("Cut this device off")
             }
         }
@@ -1124,7 +1076,7 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
             }
         }
     }
-    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = RoundedCornerShape(7.dp)) { Text(if (names.isEmpty()) "Choose files" else "Choose different files") }
+    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = Radii.control) { Text(if (names.isEmpty()) "Choose files" else "Choose different files") }
     val sendLabel = when {
         !sendable -> "Sending unavailable"
         device == null -> "Make a file code"
@@ -1138,51 +1090,55 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
 }
 
 @Composable private fun Step(number: String, title: String, detail: String) {
+    val tl = LocalTl.current
     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(number, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
+        Text(number, style = TlType.mono, color = tl.accText)
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, fontWeight = FontWeight.SemiBold)
+            Text(title, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink)
             SecondaryText(detail)
         }
     }
 }
 
 @Composable private fun Title(title: String, subtitle: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title, fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.7).sp)
+    val tl = LocalTl.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(title, style = TlType.display, color = tl.ink)
         SecondaryText(subtitle)
     }
 }
 
 @Composable internal fun SecondaryText(text: String) {
-    Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 21.sp)
+    Text(text, color = LocalTl.current.sub, fontSize = 14.sp, lineHeight = 20.sp)
 }
 
+/** A section label: the desktop's small spaced capitals, drawn from a sentence-case string. */
 @Composable private fun Eyebrow(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp,
-        letterSpacing = 1.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+    Text(text.uppercase(), modifier.padding(top = 4.dp), style = TlType.label, color = LocalTl.current.sub)
 }
 
 @Composable private fun DetailRow(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        SecondaryText(label)
-        Text(value, fontWeight = FontWeight.Medium)
+    val tl = LocalTl.current
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = TlType.small, color = tl.sub)
+        Text(value, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
     }
 }
 
 @Composable private fun ActionRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clipForRow().clickable(onClick = onClick).padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(icon, null, Modifier.size(23.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontWeight = FontWeight.Medium)
-            SecondaryText(subtitle)
+    val tl = LocalTl.current
+    Row(Modifier.fillMaxWidth().clip(Radii.control).clickable(onClick = onClick).padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Icon(icon, null, Modifier.size(22.dp), tint = tl.sub)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
+            Text(subtitle, style = TlType.small, color = tl.sub)
         }
-        Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(Icons.Outlined.ChevronRight, null, tint = tl.sub)
     }
 }
 
-private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, RoundedCornerShape(7.dp)))
+private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, Radii.control))
 
 @Composable internal fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, spoken: String? = null,
     onClick: () -> Unit) {
@@ -1209,7 +1165,7 @@ private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transpar
 }
 
 @Composable private fun tunlionSwitchColors() = SwitchDefaults.colors(
-    checkedTrackColor = MaterialTheme.colorScheme.primary,
+    checkedTrackColor = MaterialTheme.colorScheme.onBackground,
     checkedThumbColor = MaterialTheme.colorScheme.background,
     uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
     uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
