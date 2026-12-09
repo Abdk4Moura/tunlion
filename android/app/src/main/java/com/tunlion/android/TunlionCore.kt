@@ -23,10 +23,11 @@ interface TunlionCore {
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
     /**
-     * The person's answer to the join's consent question. Only an explicit yes lets this
-     * phone take that owner's mesh; anything else, including leaving the screen, is a no.
+     * The person's answer to the join's consent question, bound to that join by its
+     * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything
+     * else, including leaving the screen, is a no.
      */
-    suspend fun answerOwner(yes: Boolean): CoreOwnerAnswer
+    suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer
     /** One device's typed local policy. Local read only; no network work. */
     suspend fun devicePolicy(name: String): CoreDevicePolicyResult
     /** Remove one device record on this phone. The core writes the key block first. Local only. */
@@ -229,9 +230,12 @@ sealed interface InvitationPreviewResult {
     data class Failed(val failure: CoreResult.Failure) : InvitationPreviewResult
 }
 
-/** One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none is due. */
+/**
+ * One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none
+ * is due. `devicePub` binds the answer to this join (the core's hex public key, never a secret).
+ */
 sealed interface CoreJoinOutcome {
-    data class Joined(val ownerConsent: String?) : CoreJoinOutcome
+    data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
 }
 

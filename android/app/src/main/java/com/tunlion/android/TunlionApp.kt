@@ -75,6 +75,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var capabilityOutcome by remember { mutableStateOf<CoreCapabilityNotice?>(null) }
     // The core's consent question after an own-device join, and the person's answer.
     var ownerQuestion by rememberSaveable { mutableStateOf<String?>(null) }
+    // The join the question belongs to: the answer counts only for it.
+    var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
     var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
@@ -149,6 +151,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         val question = result.ownerConsent
                         if (question == null) navigate(Screen.HOME) else {
                             ownerQuestion = question
+                            ownerJoin = result.devicePub
                             consentOutcome = null
                             navigate(Screen.CONSENT)
                         }
@@ -165,11 +168,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
 
     // Only the Yes button sends yes. A failed answer keeps the question.
     fun answerOwner(yes: Boolean) {
-        if (busy || ownerQuestion == null) return
+        val join = ownerJoin
+        if (busy || ownerQuestion == null || join == null) return
         busy = true
         scope.launch {
             consentOutcome = try {
-                when (val answer = core.answerOwner(yes)) {
+                when (val answer = core.answerOwner(join, yes)) {
                     is CoreOwnerAnswer.Answered -> when {
                         !yes -> ConsentOutcome.DECLINED
                         answer.recorded -> ConsentOutcome.ACCEPTED
@@ -181,7 +185,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 throw cancelled
             } catch (_: Exception) { ConsentOutcome.FAILED }
             finally { busy = false }
-            if (consentOutcome != ConsentOutcome.FAILED) ownerQuestion = null
+            if (consentOutcome != ConsentOutcome.FAILED) { ownerQuestion = null; ownerJoin = null }
         }
     }
 
@@ -189,7 +193,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     // answer, Back goes home rather than to the join screen.
     fun leaveConsent() {
         if (busy) return
-        if (ownerQuestion != null) answerOwner(false) else {
+        if (ownerQuestion != null && ownerJoin != null) answerOwner(false) else {
+            ownerQuestion = null
+            ownerJoin = null
             consentOutcome = null
             navigate(Screen.HOME)
         }
@@ -408,7 +414,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                         Screen.CONSENT -> {
                             BackHandler(enabled = !busy) { leaveConsent() }
-                            OwnerConsentScreen(ownerQuestion, consentOutcome, busy,
+                            OwnerConsentScreen(ownerQuestion.takeIf { ownerJoin != null }, consentOutcome, busy,
                                 onAnswer = { yes -> answerOwner(yes) },
                                 onDone = { consentOutcome = null; navigate(Screen.HOME) })
                         }

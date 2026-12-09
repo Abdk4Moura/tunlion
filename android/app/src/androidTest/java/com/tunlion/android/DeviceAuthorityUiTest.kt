@@ -326,7 +326,7 @@ private abstract class FakeCore : TunlionCore {
     override suspend fun receiveCode(code: String): CoreResult = unsupported()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = unsupported()
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = unsupported()
-    override suspend fun answerOwner(yes: Boolean): CoreOwnerAnswer = unsupported()
+    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = unsupported()
     override suspend fun devicePolicy(name: String): CoreDevicePolicyResult = unsupported()
     override suspend fun forgetDevice(name: String): CoreRemovalResult = unsupported()
     override suspend fun cutOffDevice(name: String): CoreRemovalResult = unsupported()
@@ -416,6 +416,6 @@ private class InvitationCore(private val result: InvitationPreviewResult) : Fake
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome {
         joinCalls += 1
         joined = bytes to name
-        return CoreJoinOutcome.Joined(ownerConsent = null)
+        return CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "00".repeat(32))
     }
 }

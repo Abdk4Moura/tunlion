@@ -278,9 +278,10 @@ For a signed own-device invitation, `JoinResult.owner_consent` carries the
 question the app must put to this device's person, word for word; `None`
 otherwise. The join holds the inviter without recording it.
 
-`answer_owner(yes) -> bool`
+`answer_owner(device_pub, yes) -> bool`
 
-The person's answer to `owner_consent`. Yes records the held inviter, so the
+The person's answer to `owner_consent`, bound to the join it was asked about
+by that join result's `device_pub`. Yes records the held inviter, so the
 device may take that owner's mesh once the owner enrols it; no forgets it.
 Returns whether anything was recorded. The app defaults to no: leaving the
 question unanswered answers no.
