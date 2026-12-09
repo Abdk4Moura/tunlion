@@ -1392,7 +1392,7 @@ mod tests {
     /// phone can carry either (ASK-BIND), so the phone's one key signs both.
     #[test]
     fn the_lockdown_and_object_domains_never_collide() {
-        use tunlion_objects::{AskPayload, Object, PublicKey, Signed, OBJECT_DOMAIN};
+        use tunlion_objects::{AskPayload, OBJECT_DOMAIN};
         let lock = lockdown_off_message(&[0; 32], &[0; 32]);
         let purpose = &lock[..lock.len() - 64];
         let n = purpose.len().min(OBJECT_DOMAIN.len());
