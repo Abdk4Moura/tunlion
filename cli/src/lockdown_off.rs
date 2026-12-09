@@ -30,6 +30,11 @@ use crate::owner_proof::CredentialSummary;
 /// carries a secret).
 pub(crate) const NEEDS_A_PERSON: &str = "refused: turning lockdown off needs your approval from a person at this device (Touch ID, Windows Hello, a security key or your recovery phrase); run `tunlion set lockdown off` at its terminal";
 
+/// After an approved off: a `pair` already serving in the foreground keeps
+/// its own lockdown until it restarts.
+pub(crate) const STILL_LOCKED_NOTE: &str =
+    "A tunlion pair already running in another terminal stays locked until it restarts.";
+
 /// The prompt, by the credential that will be asked.
 pub(crate) fn prompt_line(touch_id: bool) -> &'static str {
     if touch_id {
@@ -37,6 +42,12 @@ pub(crate) fn prompt_line(touch_id: bool) -> &'static str {
     } else {
         "Turning lockdown off needs your approval. Enter your recovery phrase to continue, Esc to cancel."
     }
+}
+
+/// What the approval approves, as the Touch ID prompt and the phrase prompt
+/// name it. Pure.
+pub(crate) fn approves(device: &str) -> String {
+    format!("turn lockdown off on {device}")
 }
 
 /// An approval as sent to the daemon: the signer's key, its signature over
@@ -131,7 +142,7 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         let nonce: [u8; 32] = hex::decode(v["nonce"].as_str().unwrap_or_default())
             .ok()
             .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| err(ExitKind::Denied, "the daemon gave no challenge to approve"))?;
+            .ok_or_else(|| err(ExitKind::Denied, "the daemon gave no challenge to approve (too many may be pending; try again in two minutes)"))?;
         let device: [u8; 32] = hex::decode(v["device"].as_str().unwrap_or_default())
             .ok()
             .and_then(|b| b.try_into().ok())
@@ -139,17 +150,22 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         (nonce, device)
     } else {
         let device = crate::overlay::overlay_pubkey_bytes()?;
-        (filament_peerloop::access_gate::new_lockdown_challenge(), device)
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge()
+            .ok_or_else(|| err(ExitKind::Denied, "too many approvals are pending; try again in two minutes"))?;
+        (nonce, device)
     };
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &device);
     let dir = crate::settings::config_dir();
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
     let touch_id = crate::touchid::available() && crate::touchid::stored_public_key(&dir).is_some();
+    // What the touch or the phrase approves, named in the prompt itself, so a
+    // prompt started by another process cannot pass for something else.
+    let what = approves(&crate::display_name());
     crate::ui::say(&format!("  {}", prompt_line(touch_id)));
     let (signer, sig) = if touch_id {
-        crate::touchid::sign_bytes(&dir, &message, &verifier)?
+        crate::touchid::sign_bytes(&dir, &message, &what, &verifier)?
     } else {
-        let words = zeroize::Zeroizing::new(crate::prompt_secret("  Recovery phrase: ")?);
+        let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
         let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
             .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
         let sk = phrase.signing_key();
@@ -172,6 +188,7 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
         crate::ui::glyph_arrow()
     ));
+    crate::ui::say(&format!("  {}", crate::ui::paint(crate::ui::Tone::Dim, STILL_LOCKED_NOTE)));
     Ok(())
 }
 
@@ -224,7 +241,7 @@ mod tests {
     /// time, and one this process never issued is unknown.
     #[test]
     fn a_replayed_approval_is_refused() {
-        let nonce = filament_peerloop::access_gate::new_lockdown_challenge();
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
         let approval = json!({ "alg": "ed25519", "key": "00", "sig": "00", "nonce": hex::encode(nonce) });
         assert!(filament_peerloop::access_gate::take_lockdown_challenge(&nonce));
         let e = approve_here(Some(&approval)).unwrap_err();
@@ -241,5 +258,6 @@ mod tests {
             prompt_line(true),
             "Turning lockdown off needs your approval. Touch ID to continue, Esc to cancel."
         );
+        assert_eq!(approves("desk"), "turn lockdown off on desk");
     }
 }

@@ -23,7 +23,7 @@ import Foundation
 import LocalAuthentication
 import Security
 
-let usageText = "usage: tunlion-touchid create <file> | sign <file> <message-hex> | pubkey <file>"
+let usageText = "usage: tunlion-touchid create <file> | sign <file> <message-hex> [<reason>] | pubkey <file>"
 
 /// What the system prompt says it is approving.
 let touchIDReason = "confirm this owner action with Touch ID"
@@ -140,10 +140,21 @@ func sealedBytes(_ path: String) throws -> Data {
     return try Data(contentsOf: URL(fileURLWithPath: path))
 }
 
-func sign(file path: String, messageHex: String, backend: KeyBackend) throws -> [String: Any] {
+/// The prompt's reason: the caller names what the touch approves (for example
+/// "turn lockdown off on desk"), bounded and printable; otherwise the generic
+/// owner action.
+func signReason(_ given: String?) -> String {
+    guard let given = given, !given.isEmpty, given.count <= 120,
+          given.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+        return touchIDReason
+    }
+    return given
+}
+
+func sign(file path: String, messageHex: String, reason: String? = nil, backend: KeyBackend) throws -> [String: Any] {
     let sealed = try sealedBytes(path)
     let message = try bytes(hex: messageHex)
-    let signature = try backend.sign(sealed: sealed, message: message, reason: touchIDReason)
+    let signature = try backend.sign(sealed: sealed, message: message, reason: signReason(reason))
     return ["ok": true, "signature": hex(signature)]
 }
 
@@ -161,6 +172,8 @@ func run(arguments: [String], backend: KeyBackend) -> RunResult {
             return RunResult(code: 0, stdout: jsonLine(try create(file: args[1], backend: backend)))
         case 3 where args[0] == "sign":
             return RunResult(code: 0, stdout: jsonLine(try sign(file: args[1], messageHex: args[2], backend: backend)))
+        case 4 where args[0] == "sign":
+            return RunResult(code: 0, stdout: jsonLine(try sign(file: args[1], messageHex: args[2], reason: args[3], backend: backend)))
         case 2 where args[0] == "pubkey":
             return RunResult(code: 0, stdout: jsonLine(try publicKey(file: args[1], backend: backend)))
         default:

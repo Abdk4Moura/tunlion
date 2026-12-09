@@ -159,6 +159,9 @@ impl LockState {
         // edits the file (or removes the latch) changes nothing.
         let want = read_lockdown_file(&file).0 || stamp.1;
         if want {
+            // Lockdown (re)applied: an approval that raced it is spent, so a
+            // later edit to off cannot use it.
+            self.approved_off = false;
             self.logged_ignored = false;
             self.put(true);
         } else if self.on {
@@ -368,6 +371,8 @@ pub fn refresh_lockdown() {
 pub fn set_lockdown(on: bool) {
     with_lock(|l| {
         if on {
+            // An approval that raced this is spent.
+            l.approved_off = false;
             if let Some(file) = &l.file {
                 let _ = std::fs::write(latch_path_for(file), b"lockdown\n");
                 if !l.on {
@@ -403,18 +408,27 @@ static CHALLENGES: std::sync::Mutex<Vec<([u8; 32], std::time::Instant)>> = std::
 /// How long a challenge stays usable.
 const CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// At most this many challenges are pending at once.
+const MAX_CHALLENGES: usize = 64;
+
 /// A fresh challenge for turning lockdown off: single-use, for two minutes.
-pub fn new_lockdown_challenge() -> [u8; 32] {
+/// A pending one is never evicted, so a burst of requests cannot take the
+/// owner's from under them; while the table is full of live ones, none is
+/// issued (`None`) until one is used or expires.
+pub fn new_lockdown_challenge() -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()))
+}
+
+fn issue_challenge(c: &mut Vec<([u8; 32], std::time::Instant)>) -> Option<[u8; 32]> {
     use ring::rand::SecureRandom;
-    let mut nonce = [0u8; 32];
-    let _ = ring::rand::SystemRandom::new().fill(&mut nonce);
-    let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
     c.retain(|(_, at)| at.elapsed() < CHALLENGE_TTL);
-    if c.len() >= 16 {
-        c.remove(0);
+    if c.len() >= MAX_CHALLENGES {
+        return None;
     }
+    let mut nonce = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
     c.push((nonce, std::time::Instant::now()));
-    nonce
+    Some(nonce)
 }
 
 /// Use up `nonce`: true only for a challenge this process issued, still fresh
@@ -1328,7 +1342,7 @@ mod tests {
         let after_edit = lockdown();
         approve_lockdown_off();
         let after_approval = lockdown();
-        let nonce = new_lockdown_challenge();
+        let nonce = new_lockdown_challenge().expect("a challenge");
         let first = take_lockdown_challenge(&nonce);
         let replay = take_lockdown_challenge(&nonce);
         let foreign = take_lockdown_challenge(&[7; 32]);
@@ -1337,6 +1351,44 @@ mod tests {
         assert!(!after_approval, "the approval clears it");
         assert!(first && !replay && !foreign, "single use, and only what this process issued");
         assert_ne!(lockdown_off_message(&nonce, &[1; 32]), lockdown_off_message(&nonce, &[2; 32]));
+    }
+
+    /// An approval that races `set lockdown on` is spent when lockdown is
+    /// (re)applied: a later edit to off does not use it.
+    #[test]
+    fn an_approval_racing_lockdown_on_is_spent() {
+        let dir = std::env::temp_dir().join(format!("ld-race-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("config");
+        std::fs::write(&config, "lockdown on\n").unwrap();
+        set_lockdown_file(config.clone());
+        set_lockdown(true);
+        // The approval lands while the file still says on (the race): the
+        // read that follows reapplies lockdown and spends the approval.
+        approve_lockdown_off();
+        let still_on = lockdown();
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        let _ = std::fs::remove_file(latch_path_for(&config));
+        refresh_lockdown();
+        let after_edit = lockdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(still_on, "the file still said on");
+        assert!(after_edit, "a later edit to off finds no approval left");
+    }
+
+    /// Pending challenges are never evicted: a burst fills the table and is
+    /// refused, and the first one is still good.
+    #[test]
+    fn a_burst_of_challenges_never_evicts_a_pending_one() {
+        let mut table = Vec::new();
+        let first = issue_challenge(&mut table).expect("a challenge");
+        let mut issued = 1;
+        while issue_challenge(&mut table).is_some() {
+            issued += 1;
+            assert!(issued <= MAX_CHALLENGES, "the table is bounded");
+        }
+        assert_eq!(issued, MAX_CHALLENGES);
+        assert!(table.iter().any(|(n, _)| *n == first), "the owner's pending challenge survived the burst");
     }
 
     /// A restart after the latch and the settings line were both removed, with

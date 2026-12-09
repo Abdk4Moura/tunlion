@@ -98,9 +98,9 @@ impl RecvLoop<'_> {
                 if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge") {
                     // A fresh, single-use challenge for the owner's approval
                     // to turn lockdown off, bound to this device.
-                    let nonce = crate::access_gate::new_lockdown_challenge();
+                    let nonce = crate::access_gate::new_lockdown_challenge().map(hex::encode);
                     let device = host.device_pubkey_bytes().map(hex::encode);
-                    req.reply(&json!({ "ok": true, "live": true, "nonce": hex::encode(nonce), "device": device })).await;
+                    req.reply(&json!({ "ok": true, "live": true, "nonce": nonce, "device": device })).await;
                 } else if let Some(value) = lockdown_value {
                     // Act on the value sent, never on a re-read of the file a
                     // session could still edit: on, every served session ends
