@@ -400,6 +400,38 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// Refusal is not silence: stamp, on every pass, the contact this
+    /// member's link entries show (live or not: an attempt in flight, a
+    /// refused or failed handshake, a proof that did not complete). The
+    /// stamps outlive the entries, so retiring a link sooner never makes a
+    /// device that was there look silent. Once per second at most.
+    pub(in crate::recv::dispatch) fn note_link_attempts(&mut self) {
+        let now = crate::access_store::now_utc_secs();
+        let RecvLoop {
+            ref conn,
+            reads: StoreReads {
+                ref mut ephemeral_last_seen,
+                ref mut ephemeral_attempted,
+                ref mut ephemeral_attempt_tick,
+                ..
+            },
+            ..
+        } = *self;
+        if *ephemeral_attempt_tick == now {
+            return;
+        }
+        *ephemeral_attempt_tick = now;
+        crate::authkey_access::note_attempts(
+            conn.links
+                .values()
+                .map(|l| (crate::access_gate::link_named_keys(l).collect(), l.name.clone())),
+            now,
+            crate::test_hooks::ephemeral_unheard_secs(),
+            ephemeral_last_seen,
+            ephemeral_attempted,
+        );
+    }
+
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
     pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
         let RecvLoop {
@@ -415,6 +447,7 @@ impl RecvLoop<'_> {
                 ref mut ephemeral_watch_start,
                 ref mut ephemeral_watch_tick,
                 ref mut ephemeral_linkless,
+                ref ephemeral_attempted,
                 ref mut mesh_backoff,
                 ..
             },
@@ -466,18 +499,9 @@ impl RecvLoop<'_> {
                 }
             }
         }
-        // Refusal is not silence: a device with a link entry here, live or
-        // not (an attempt in flight, a refused or failed handshake, a proof
-        // that did not complete), is trying to reach this member. Every key
-        // the entry names, and its presence name, counts as heard for
-        // departure. This only ever delays a departure record.
-        let mut attempted_names: Vec<String> = Vec::new();
-        for l in conn.links.values() {
-            for dk in crate::access_gate::link_named_keys(l) {
-                ephemeral_last_seen.insert(dk, now_sec);
-            }
-            attempted_names.push(l.name.clone());
-        }
+        // Refusal is not silence: the attempts `note_link_attempts` stamped
+        // (every pass) count as heard for departure.
+        let attempted_names = ephemeral_attempted.clone();
         // A member that slept, whose signaling is down, or that has just
         // regained links after having none, has heard nobody: it watches
         // again from now, and signs nothing while it cannot hear (SLEEP-SAFE).

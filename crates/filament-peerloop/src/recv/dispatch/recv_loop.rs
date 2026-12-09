@@ -167,6 +167,11 @@ pub(super) struct StoreReads {
     /// Whether the last watch tick had no live, proved link: links regained
     /// restart the watch.
     pub(super) ephemeral_linkless: bool,
+    /// When a link entry here last showed each presence name attempting to
+    /// reach this member (`note_link_attempts`): kept after the entry goes.
+    pub(super) ephemeral_attempted: std::collections::BTreeMap<String, u64>,
+    /// The second `note_link_attempts` last ran.
+    pub(super) ephemeral_attempt_tick: u64,
     pub(super) authkey_rate: HashMap<String, (Instant, u32)>,
     /// Access-channel presences (by uid) whose link was ended for lost
     /// membership: not adopted again until the backoff passes.
@@ -332,6 +337,7 @@ impl RecvLoop<'_> {
         self.route_reconcile().await;
         self.cert_renewal().await;
         self.roster_push();
+        self.note_link_attempts();
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;

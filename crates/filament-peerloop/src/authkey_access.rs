@@ -1075,18 +1075,45 @@ pub fn next_watch_start(watch_start: u64, last_tick: Option<u64>, now: u64, cann
     }
 }
 
+/// Record, at `now`, the contact that link entries here show: an entry
+/// exists while a device attempts to reach this member, live or not (an
+/// attempt in flight, a refused or failed handshake, a proof that did not
+/// complete, a backoff). Each `(keys, name)` is one entry: the device keys it
+/// names go to `last_seen`, its presence name to `attempted`. These are
+/// timestamps, kept after the entry is retired: retiring a link never erases
+/// the evidence that the device was there (REFUSAL is not silence). Names
+/// older than twice `window` are dropped. Pure.
+pub fn note_attempts(
+    entries: impl IntoIterator<Item = (Vec<DeviceKey>, String)>,
+    now: u64,
+    window: u64,
+    last_seen: &mut BTreeMap<DeviceKey, u64>,
+    attempted: &mut BTreeMap<String, u64>,
+) {
+    for (keys, name) in entries {
+        for dk in keys {
+            let t = last_seen.entry(dk).or_insert(now);
+            *t = (*t).max(now);
+        }
+        let t = attempted.entry(name).or_insert(now);
+        *t = (*t).max(now);
+    }
+    attempted.retain(|_, t| now.saturating_sub(*t) < window.saturating_mul(2));
+}
+
 /// Ephemeral key-joined devices this member has not heard from for
 /// `EPHEMERAL_UNHEARD_SECS`. "Heard" counts from when this member started
 /// watching (`watch_start`), so a member that just came up never declares a
-/// device gone that it has had no chance to hear. A device whose key name is
-/// among `attempted` (the presence names of link entries here, live or not:
-/// a refused or unfinished attempt is not silence) is heard now.
+/// device gone that it has had no chance to hear. `attempted` holds, by
+/// presence name, when a link entry here last showed a device attempting to
+/// reach this member ([`note_attempts`]): a name that is the device's key
+/// name counts as hearing it then.
 pub fn due_ephemeral_departures(
     store: &Store,
     self_key: &DeviceKey,
     local_state: &LocalState,
     last_seen: &BTreeMap<DeviceKey, u64>,
-    attempted: &[String],
+    attempted: &BTreeMap<String, u64>,
     watch_start: u64,
     clock_now: u64,
 ) -> Vec<DeviceKey> {
@@ -1103,14 +1130,20 @@ pub fn due_ephemeral_departures(
                     || due.contains(&dk)
                     || !ephemeral_member(e, store, &dk, now)
                     || departure_recorded(e, store, self_key, &dk)
-                    || attempted.iter().any(|n| crate::petname::key_name_matches(n, &dk))
                 {
                     continue;
                 }
+                let attempt = attempted
+                    .iter()
+                    .filter(|(n, _)| crate::petname::key_name_matches(n, &dk))
+                    .map(|(_, t)| *t)
+                    .max()
+                    .unwrap_or(0);
                 let heard = last_seen
                     .get(&dk)
                     .copied()
                     .unwrap_or(0)
+                    .max(attempt)
                     .max(watch_start)
                     .max(first.max(0) as u64);
                 if now.saturating_sub(heard) >= crate::test_hooks::ephemeral_unheard_secs() {
@@ -1883,16 +1916,16 @@ mod tests {
         let none = BTreeMap::new();
         let later = 1000 + 10 * EPHEMERAL_UNHEARD_SECS;
         // A member that started watching just now declares nobody gone.
-        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], later - 5, later).is_empty());
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &BTreeMap::new(), later - 5, later).is_empty());
         // Watching for the whole window without hearing it: due.
         let start = later - EPHEMERAL_UNHEARD_SECS;
-        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], start, later), vec![j]);
+        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &BTreeMap::new(), start, later), vec![j]);
         // Heard recently: not due.
         let seen = BTreeMap::from([(j, later - 60)]);
-        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, &[], start, later).is_empty());
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, &BTreeMap::new(), start, later).is_empty());
         // Once recorded, never signed again for the same admission.
         ps.insert_signed(&sign_ed(&a_kp, Object::Left { device: j, at: later })).unwrap();
-        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], start, later + 60).is_empty());
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &BTreeMap::new(), start, later + 60).is_empty());
         assert!(!should_record_departure(ps.store(), &a, ps.local_state(), &j, later + 60));
     }
 
@@ -2045,11 +2078,25 @@ mod tests {
         let later = 1000 + 10 * EPHEMERAL_UNHEARD_SECS;
         let start = later - EPHEMERAL_UNHEARD_SECS;
         let none = BTreeMap::new();
-        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], start, later), vec![j]);
-        let named = [crate::petname::key_name(&j)];
-        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &named, start, later).is_empty());
+        assert_eq!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &BTreeMap::new(), start, later), vec![j]);
+        // An attempt from j, its link retired 15 s later: j still counts as
+        // heard for the whole window from the attempt time.
+        let window = EPHEMERAL_UNHEARD_SECS;
+        let (mut seen, mut attempted) = (BTreeMap::new(), BTreeMap::new());
+        note_attempts([(vec![], crate::petname::key_name(&j))], later, window, &mut seen, &mut attempted);
+        note_attempts(Vec::<(Vec<DeviceKey>, String)>::new(), later + 15, window, &mut seen, &mut attempted);
+        let due_at = |now: u64| due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, &attempted, start, now);
+        assert!(due_at(later + 15).is_empty(), "retiring the link erased the attempt");
+        assert!(due_at(later + window - 1).is_empty(), "heard for the whole window from the attempt");
+        assert_eq!(due_at(later + window), vec![j], "and due once the window from the attempt has passed");
+        // A key the entry named is kept the same way.
+        let (mut seen, mut attempted) = (BTreeMap::new(), BTreeMap::new());
+        note_attempts([(vec![j], "laptop".to_string())], later, window, &mut seen, &mut attempted);
+        note_attempts(Vec::<(Vec<DeviceKey>, String)>::new(), later + 15, window, &mut seen, &mut attempted);
+        assert_eq!(seen.get(&j), Some(&later));
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, &attempted, start, later + 15).is_empty());
         // A member never records its own departure.
-        assert!(due_ephemeral_departures(ps.store(), &j, ps.local_state(), &none, &[], start, later).is_empty());
+        assert!(due_ephemeral_departures(ps.store(), &j, ps.local_state(), &none, &BTreeMap::new(), start, later).is_empty());
     }
 
     #[test]
