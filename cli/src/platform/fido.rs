@@ -307,7 +307,12 @@ fn run_verified(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("run {}", helper.display()))?;
-    drop(verified);
+    // The staged copy stays on disk until the helper has exited (`child` is
+    // dropped first: locals drop in reverse order). macOS identifies the
+    // process asking for Bluetooth by its executable: with the file already
+    // removed, tccd cannot build the attribution chain and refuses
+    // Bluetooth without a prompt ("Failed to create Attribution Chain").
+    let _staged = verified;
     let mut child = Kill(child);
     let mut stdin = child.0.stdin.take().expect("piped");
     writeln!(stdin, "{}", serde_json::to_string(req)?)?;
