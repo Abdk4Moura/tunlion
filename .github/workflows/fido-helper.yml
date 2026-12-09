@@ -40,14 +40,10 @@ jobs:
       - name: Build the helper and the software key
         run: |
           set -euo pipefail
-          (cd cli/fido-helper && cargo build --release)
+          (cd cli/fido-helper && cargo build --release --locked)
           (cd lab/roaming-keys/virt-key && cargo build --release --locked)
           ldd cli/fido-helper/target/release/tunlion-fido
           objdump -T cli/fido-helper/target/release/tunlion-fido | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fido-helper-lock
-          path: cli/fido-helper/Cargo.lock
       - name: A malformed request is refused; with no key, it times out
         run: |
           set -euo pipefail
@@ -98,7 +94,7 @@ jobs:
         run: |
           set -euo pipefail
           rustup target add x86_64-apple-darwin
-          (cd cli/fido-helper && cargo build --release --target aarch64-apple-darwin && cargo build --release --target x86_64-apple-darwin)
+          (cd cli/fido-helper && cargo build --release --locked --target aarch64-apple-darwin && cargo build --release --locked --target x86_64-apple-darwin)
           file cli/fido-helper/target/*/release/tunlion-fido
           otool -L cli/fido-helper/target/aarch64-apple-darwin/release/tunlion-fido
           if otool -L cli/fido-helper/target/aarch64-apple-darwin/release/tunlion-fido | grep -q dbus; then echo "D-Bus linked on macOS"; exit 1; fi
