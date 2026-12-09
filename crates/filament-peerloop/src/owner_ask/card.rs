@@ -138,7 +138,8 @@ pub fn asker_line(
 ) -> AskerLine {
     let esc = if interactive { " Esc for other ways." } else { "" };
     let nn = format!("{number:02}");
-    let names: Vec<&str> = receivers.iter().map(|r| r.name.as_str()).collect();
+    let isolated: Vec<String> = receivers.iter().map(|r| isolate(&r.name)).collect();
+    let names: Vec<&str> = isolated.iter().map(String::as_str).collect();
     let all = phones(&names);
     let line = |main: String| AskerLine { main, second: None };
     match ev {
@@ -148,7 +149,12 @@ pub fn asker_line(
             } else {
                 receivers.iter().all(|r| offline.contains(&r.name))
             };
-            let who = if receivers.is_empty() { phones(&offline.iter().map(String::as_str).collect::<Vec<_>>()) } else { all };
+            let who = if receivers.is_empty() {
+                let off: Vec<String> = offline.iter().map(|n| isolate(n)).collect();
+                phones(&off.iter().map(String::as_str).collect::<Vec<_>>())
+            } else {
+                all
+            };
             // The ask started TTL before it ends; "today" is that day.
             let end = local_time(expires_at, expires_at.saturating_sub(ASK_TTL), utc_offset_minutes);
             let second = match (every, end) {
@@ -160,20 +166,35 @@ pub fn asker_line(
             };
             AskerLine { main: format!("Asking {who}. Choose {nn} on your phone.{esc}"), second }
         }
-        AskEvent::Seen { phone } => line(format!("{} is showing it. Choose {nn} on your phone.{esc}", cap(phone))),
-        AskEvent::Accepted { phone, .. } => line(format!("Accepted on {phone}.")),
-        AskEvent::Declined { phone, reason } => line(match reason {
+        AskEvent::Seen { phone } => {
+            line(format!("{} is showing it. Choose {nn} on your phone.{esc}", cap(&isolate(phone))))
+        }
+        AskEvent::Accepted { phone, .. } => line(format!("Accepted on {}.", isolate(phone))),
+        AskEvent::Declined { phone, reason } => line({
+            let phone = &isolate(phone);
+            match reason {
             DeclineReason::WrongNumber => format!("The number chosen on {phone} didn't match. Nothing was signed."),
             DeclineReason::CannotShow => format!("{} can't show this change, so it can't approve it.", cap(phone)),
-            DeclineReason::KeyNotCounting => format!("{}'s owner key doesn't count now. Nothing was used.", cap(phone)),
-            // No asker words for an unusable key: the plain decline (section 9).
-            DeclineReason::Declined | DeclineReason::KeyUnusable => {
-                format!("Declined on {phone}. Nothing was signed.")
+            // An unusable key reads as one that does not count (v1.3).
+            DeclineReason::KeyNotCounting | DeclineReason::KeyUnusable => {
+                format!("{}'s owner key doesn't count now. Nothing was used.", cap(phone))
+            }
+            DeclineReason::Declined => format!("Declined on {phone}. Nothing was signed."),
             }
         }),
         AskEvent::Expired => line(format!("{} didn't answer within 10 minutes. Nothing was signed.", cap(&all))),
         AskEvent::Withdrawn => line("Withdrawn. Nothing was signed.".to_string()),
     }
+}
+
+/// A device's own name set inside our sentence between first-strong
+/// isolates (FSI ... PDI), so its direction cannot reorder the words around
+/// it. Our own fallbacks (`a device`, `your phone`) are not isolated.
+pub fn isolate(name: &str) -> String {
+    if name == "a device" || name.is_empty() {
+        return name.to_string();
+    }
+    format!("\u{2068}{name}\u{2069}")
 }
 
 /// One phone's name, or `your phones ({a}, {b})`.
@@ -263,10 +284,10 @@ impl Words<'_, '_> {
     /// key; else `a device ({fp8})`. Never bare hex.
     fn name(&self, key: &DeviceKey) -> String {
         if let Some(n) = (self.view.names)(key).as_deref().and_then(clean) {
-            return n;
+            return isolate(&n);
         }
         match (self.view.claimed)(key).map(|c| c.replace('"', "")).as_deref().and_then(clean) {
-            Some(c) => format!("\"{c}\" ({})", fp8(key)),
+            Some(c) => format!("\"{}\" ({})", isolate(&c), fp8(key)),
             None => format!("a device ({})", fp8(key)),
         }
     }
@@ -470,6 +491,43 @@ mod tests {
     fn ask(o: Object) -> Signed {
         ask_from(ASKER, NOW - 120, AskPayload::Object(Box::new(o)))
     }
+    /// The goldens are written without the isolates around names; one test
+    /// checks the isolates themselves.
+    fn bare(t: &str) -> String {
+        t.replace(['\u{2068}', '\u{2069}'], "")
+    }
+
+    fn bare_card(c: AskCardText) -> AskCardText {
+        AskCardText {
+            title: bare(&c.title),
+            sub: bare(&c.sub),
+            detail: c.detail.iter().map(|d| bare(d)).collect(),
+            warn: c.warn.as_deref().map(bare),
+            caution: bare(&c.caution),
+            question: bare(&c.question),
+        }
+    }
+
+    fn card_text(v: &AskView, s: &Signed, off: i32) -> Result<AskCardText, NotShown> {
+        super::card_text(v, s, off).map(bare_card)
+    }
+
+    fn asker_line(ev: &AskEvent, r: &[AskReceiver], n: u8, e: u64, off: i32, i: bool) -> AskerLine {
+        let l = super::asker_line(ev, r, n, e, off, i);
+        AskerLine { main: bare(&l.main), second: l.second.as_deref().map(bare) }
+    }
+
+    #[test]
+    fn a_name_sits_between_isolates() {
+        let c = with_view(NOW, |v| super::card_text(v, &ask(Object::Freeze { device: DVPS }), 0)).unwrap();
+        assert!(c.title.contains("\u{2068}dvps\u{2069}"), "{:?}", c.title);
+        assert!(c.sub.contains("\u{2068}work-laptop\u{2069}"), "{:?}", c.sub);
+        let r = [AskReceiver { device: PHONE, name: "Pixel".into(), online: true }];
+        let l = super::asker_line(&AskEvent::Expired, &r, 7, TODAY_1535, 0, true);
+        assert_eq!(l.main, "\u{2068}Pixel\u{2069} didn't answer within 10 minutes. Nothing was signed.");
+        assert_eq!(isolate("a device"), "a device");
+    }
+
     fn card(s: &Signed) -> Result<AskCardText, NotShown> {
         with_view(NOW, |v| card_text(v, s, 0))
     }
@@ -793,7 +851,7 @@ mod tests {
                 l("Withdrawn. Nothing was signed.", None),
                 l("Pixel's owner key doesn't count now. Nothing was used.", None),
                 l("Pixel can't show this change, so it can't approve it.", None),
-                l("Declined on Pixel. Nothing was signed.", None),
+                l("Pixel's owner key doesn't count now. Nothing was used.", None),
             ]
         );
         let quiet = lines(&one, false);
@@ -819,7 +877,7 @@ mod tests {
                 l("Withdrawn. Nothing was signed.", None),
                 l("Pixel's owner key doesn't count now. Nothing was used.", None),
                 l("Pixel can't show this change, so it can't approve it.", None),
-                l("Declined on Pixel. Nothing was signed.", None),
+                l("Pixel's owner key doesn't count now. Nothing was used.", None),
             ]
         );
         // One of two offline: the other can still answer, so no second line.

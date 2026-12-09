@@ -140,7 +140,13 @@ pub const MAX_MARKS: usize = 2;
 fn visible(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut marks = 0;
-    for c in raw.chars().filter(|c| !hidden_char(*c)) {
+    // Wide and blank-looking spaces read as one space, and a run of spaces
+    // as one, so a name cannot push the words after it out of sight.
+    let wide = |c: char| matches!(c as u32, 0x2000..=0x200A | 0x3000 | 0x2800);
+    for c in raw.chars().filter(|c| !hidden_char(*c)).map(|c| if wide(c) { ' ' } else { c }) {
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
         if unicode_normalization::char::is_combining_mark(c) {
             marks += 1;
             if marks > MAX_MARKS {
@@ -674,6 +680,10 @@ mod tests {
             assert_eq!(claimed_name(ok), ok);
         }
         assert!(!shows_as_signed(" padded"));
+        // Wide spaces and runs of spaces read as one space.
+        assert_eq!(claimed_name("Mac\u{3000}\u{2003}\u{2800}  book"), "Mac book");
+        assert!(!shows_as_signed("Touch\u{2003}ID"));
+        assert!(!shows_as_signed("Touch  ID"));
         assert!(!shows_as_signed(""));
     }
 

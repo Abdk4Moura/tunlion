@@ -323,14 +323,15 @@ impl RecvLoop<'_> {
                 // A per-link budget, and repeats and floods settled in
                 // memory, before any store work; the store work itself runs
                 // off this loop.
-                if !link::admit_frame(&pid) {
+                if !link::admit_frame(&peer) {
                     return Ok(Step::Proceed);
                 }
                 let dir = self.host.config_dir();
                 let kind = v["type"].as_str().unwrap_or_default().to_string();
+                let mut ask_id = None;
                 if kind == link::ASK {
                     match link::admit_ask(&peer, &v) {
-                        link::Admit::Go => {}
+                        link::Admit::Go(id) => ask_id = Some(id),
                         link::Admit::Drop(_) => return Ok(Step::Proceed),
                         link::Admit::Flood(n) => {
                             let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
@@ -364,6 +365,9 @@ impl RecvLoop<'_> {
                     }
                 });
                 let Ok((back, outcome)) = work.await else { return Ok(Step::Proceed) };
+                if let (Some(id), Some(o)) = (ask_id, outcome) {
+                    link::settle_ask(&peer, &id, o);
+                }
                 if let Some(outcome) = outcome.filter(|o| *o != "duplicate") {
                     let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
                     self.log.say(&format!("owner ask from {who}: {outcome}"));

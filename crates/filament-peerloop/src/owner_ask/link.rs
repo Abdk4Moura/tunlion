@@ -110,9 +110,10 @@ pub fn on_ask(
     let shown = payload(&ask).is_some_and(|p| payload_offered(p, peer)).then(|| title(&ask)).flatten();
     let Some(shown) = shown else {
         // The phone never signs what it cannot show: a signed decline, once.
-        let fresh = book::update(dir, now, |b| b.receive(&id, &raw, peer, "", now)).ok() == Some(Received::Card);
-        if !fresh {
-            return (None, "duplicate");
+        match book::update(dir, now, |b| b.receive(&id, &raw, peer, "", now)) {
+            Ok(Received::Card) => {}
+            Ok(_) => return (None, "duplicate"),
+            Err(_) => return (None, "not_recorded"),
         }
         let reply = sign_decline(&id, me, sign).map(|d| decline_frame(&id, &d, super::DeclineReason::CannotShow));
         if let Some(r) = &reply {
@@ -237,9 +238,9 @@ const GATE_MAX: usize = 4096;
 
 #[derive(Default)]
 struct Gate {
-    buckets: HashMap<String, (f64, Instant)>,
+    buckets: HashMap<DeviceKey, (f64, Instant)>,
     seen: HashMap<(DeviceKey, Hash), Instant>,
-    recent: HashMap<DeviceKey, Vec<Instant>>,
+    recent: HashMap<DeviceKey, Vec<(Instant, Hash)>>,
     flood: HashMap<DeviceKey, (usize, Option<Instant>)>,
 }
 
@@ -248,13 +249,17 @@ fn gate() -> &'static Mutex<Gate> {
     G.get_or_init(|| Mutex::new(Gate::default()))
 }
 
-/// The per-link token bucket for every owner-ask frame. False: drop it.
-pub fn admit_frame(link: &str) -> bool {
+/// The token bucket for every owner-ask frame, kept per authenticated peer
+/// key (so a reconnect gets no fresh burst). False: drop it.
+pub fn admit_frame(peer: &DeviceKey) -> bool {
     let mut g = gate().lock().unwrap_or_else(|e| e.into_inner());
-    if g.buckets.len() > GATE_MAX {
-        g.buckets.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+    // A bucket idle long enough to have refilled is the same as none.
+    let full = REFILL.mul_f64(BURST);
+    g.buckets.retain(|_, (_, at)| at.elapsed() < full);
+    if g.buckets.len() >= GATE_MAX && !g.buckets.contains_key(peer) {
+        return false;
     }
-    let (tokens, at) = g.buckets.entry(link.to_string()).or_insert((BURST, Instant::now()));
+    let (tokens, at) = g.buckets.entry(*peer).or_insert((BURST, Instant::now()));
     *tokens = (*tokens + at.elapsed().as_secs_f64() / REFILL.as_secs_f64()).min(BURST);
     *at = Instant::now();
     if *tokens < 1.0 {
@@ -267,8 +272,8 @@ pub fn admit_frame(link: &str) -> bool {
 /// What the receive loop does with an `owner-ask` frame, decided in memory.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admit {
-    /// New: take it (off the receive loop).
-    Go,
+    /// New: take it (off the receive loop), then [`settle_ask`] its outcome.
+    Go(Hash),
     /// Drop it: a repeat, malformed, or counted in the flood row.
     Drop(&'static str),
     /// Over the per-asker bound: write these many more to the flood row.
@@ -295,9 +300,11 @@ pub fn admit_ask(peer: &DeviceKey, frame: &Value) -> Admit {
     if g.seen.len() >= GATE_MAX {
         return Admit::Drop("rate_limited");
     }
+    g.recent.retain(|_, v| v.iter().any(|(at, _)| at.elapsed() < window));
     let recent = g.recent.entry(*peer).or_default();
-    recent.retain(|at| at.elapsed() < window);
-    if recent.len() >= super::MAX_SHOWN_PER_WINDOW {
+    recent.retain(|(at, _)| at.elapsed() < window);
+    let known = recent.iter().any(|(_, h)| *h == id);
+    if !known && recent.len() >= super::MAX_SHOWN_PER_WINDOW {
         let (count, flushed) = g.flood.entry(*peer).or_insert((0, None));
         *count += 1;
         if flushed.is_none_or(|at| at.elapsed() >= FLOOD_FLUSH) {
@@ -307,9 +314,24 @@ pub fn admit_ask(peer: &DeviceKey, frame: &Value) -> Admit {
         }
         return Admit::Drop("rate_limited");
     }
-    recent.push(now);
-    g.seen.insert((*peer, id), now);
-    Admit::Go
+    if !known {
+        recent.push((now, id));
+    }
+    Admit::Go(id)
+}
+
+/// Remember the ask `id` from `peer` as settled once `on_ask` reached a
+/// definitive outcome, so its re-pushes are dropped in memory. A transient
+/// failure (no store, the book not written) is not remembered: the next
+/// re-push tries again.
+pub fn settle_ask(peer: &DeviceKey, id: &Hash, outcome: &str) {
+    if matches!(outcome, "no_mesh" | "not_recorded") {
+        return;
+    }
+    let mut g = gate().lock().unwrap_or_else(|e| e.into_inner());
+    if g.seen.len() < GATE_MAX {
+        g.seen.insert((*peer, *id), Instant::now());
+    }
 }
 
 /// Write `n` more rate-limited asks from `asker` to the flood row. Blocking.
@@ -454,10 +476,13 @@ mod tests {
     #[test]
     fn a_flood_is_counted_in_memory_before_any_store_work() {
         let (me, first) = ask_frame(40, 0);
-        assert_eq!(admit_ask(&me, &first), Admit::Go);
+        let Admit::Go(id) = admit_ask(&me, &first) else { panic!("a new ask") };
+        // Not settled (a transient failure): the re-push is taken again.
+        assert!(matches!(admit_ask(&me, &first), Admit::Go(_)));
+        settle_ask(&me, &id, "card");
         assert_eq!(admit_ask(&me, &first), Admit::Drop("duplicate"));
         for n in 1..super::super::MAX_SHOWN_PER_WINDOW as u8 {
-            assert_eq!(admit_ask(&me, &ask_frame(40, n).1), Admit::Go);
+            assert!(matches!(admit_ask(&me, &ask_frame(40, n).1), Admit::Go(_)));
         }
         assert_eq!(admit_ask(&me, &ask_frame(40, 50).1), Admit::Flood(1), "the first over the bound is written");
         for n in 51..80 {
@@ -466,14 +491,28 @@ mod tests {
         assert_eq!(admit_ask(&me, &json!({ "ask": "zz" })), Admit::Drop("malformed"));
         // another asker is not held back
         let (other, f) = ask_frame(41, 0);
-        assert_eq!(admit_ask(&other, &f), Admit::Go);
+        assert!(matches!(admit_ask(&other, &f), Admit::Go(_)));
     }
 
     #[test]
-    fn a_link_gets_a_burst_then_a_trickle() {
-        let n = (0..100).filter(|_| admit_frame("bucket-test")).count();
+    fn a_transient_failure_is_not_remembered() {
+        let (me, f) = ask_frame(42, 0);
+        let Admit::Go(id) = admit_ask(&me, &f) else { panic!() };
+        settle_ask(&me, &id, "no_mesh");
+        assert!(matches!(admit_ask(&me, &f), Admit::Go(_)), "tried again");
+        settle_ask(&me, &id, "unknown_asker");
+        assert_eq!(admit_ask(&me, &f), Admit::Drop("duplicate"));
+    }
+
+    /// The budget follows the peer's key, not the link: a reconnect starts
+    /// with what is left.
+    #[test]
+    fn a_peer_gets_a_burst_then_a_trickle_across_reconnects() {
+        let peer = [0x5a; 32];
+        let n = (0..100).filter(|_| admit_frame(&peer)).count();
         assert_eq!(n, BURST as usize);
-        assert!(admit_frame("bucket-other"));
+        assert!(!admit_frame(&peer), "a new link for the same key gets nothing new");
+        assert!(admit_frame(&[0x5b; 32]));
     }
 
     #[test]
