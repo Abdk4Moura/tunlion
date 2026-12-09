@@ -224,12 +224,44 @@ pub fn inviter_of_join(invitation: &filament_cap::ephemeral::Invitation, ack: &V
     Some(Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
-/// The recorded inviter, if this device joined as the owner's own device.
-pub fn recorded_inviter(config_dir: &Path) -> Option<Inviter> {
-    let raw = std::fs::read(config_dir.join(INVITER_FILE)).ok()?;
+const PENDING_FILE: &str = "own-inviter.pending.json";
+
+/// Keep `inviter` until this device's person answers [`consent_question`] in
+/// a UI that asks later than the join returns (the app). Nothing reads it but
+/// [`accept_pending_inviter`]; adoption reads only the recorded inviter.
+pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
+    let body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
+    let tmp = config_dir.join(format!("{PENDING_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec(&body)?)?;
+    std::fs::rename(&tmp, config_dir.join(PENDING_FILE))?;
+    Ok(())
+}
+
+/// The person said yes: record the held inviter. `false` when none is held.
+pub fn accept_pending_inviter(config_dir: &Path) -> Result<bool> {
+    let Some(inviter) = read_inviter(&config_dir.join(PENDING_FILE)) else {
+        return Ok(false);
+    };
+    record_inviter(config_dir, inviter)?;
+    let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+    Ok(true)
+}
+
+/// The person said no: forget the held inviter.
+pub fn decline_pending_inviter(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+}
+
+fn read_inviter(path: &Path) -> Option<Inviter> {
+    let raw = std::fs::read(path).ok()?;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     let key = |k: &str| -> Option<[u8; 32]> { hex::decode(v.get(k)?.as_str()?).ok()?.try_into().ok() };
     Some(Inviter { device: key("device")?, fleet_user: key("fleet_user")? })
+}
+
+/// The recorded inviter, if this device joined as the owner's own device.
+pub fn recorded_inviter(config_dir: &Path) -> Option<Inviter> {
+    read_inviter(&config_dir.join(INVITER_FILE))
 }
 
 /// Whether the store at `ps` is rootless: never set up and holding no root.
@@ -711,6 +743,21 @@ mod tests {
         assert!(!person.own_device());
         assert_eq!(inviter_of_join(&person, &ack), None, "a person's invitation names no inviter");
         assert_eq!(inviter_of_join(&mint(&other), &ack), None, "an invitation another key signed names none");
+    }
+
+    #[test]
+    fn a_held_inviter_counts_only_once_accepted() {
+        let dir = TempDir::new("pending");
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        assert!(!accept_pending_inviter(dir.path()).unwrap(), "nothing held, nothing recorded");
+        hold_pending_inviter(dir.path(), inv).unwrap();
+        assert_eq!(recorded_inviter(dir.path()), None, "held is not recorded");
+        decline_pending_inviter(dir.path());
+        assert!(!accept_pending_inviter(dir.path()).unwrap(), "a no forgets it");
+        hold_pending_inviter(dir.path(), inv).unwrap();
+        assert!(accept_pending_inviter(dir.path()).unwrap());
+        assert_eq!(recorded_inviter(dir.path()), Some(inv));
+        assert!(!accept_pending_inviter(dir.path()).unwrap(), "accepted once");
     }
 
     #[test]

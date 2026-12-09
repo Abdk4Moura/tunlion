@@ -244,6 +244,12 @@ impl CoreSession {
         self.inner.join_invitation(bytes, name, timeout)
     }
 
+    /// The person's answer to a join's `owner_consent` question. Yes lets
+    /// this device take that owner's mesh once it is enrolled; no forgets it.
+    pub fn answer_owner(&self, yes: bool) -> Result<bool, CoreError> {
+        self.inner.answer_owner(yes)
+    }
+
     pub fn invitations(&self) -> Result<Vec<crate::CoreOutstandingInvitation>, CoreError> {
         self.inner.invitations()
     }

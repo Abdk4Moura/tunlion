@@ -47,7 +47,9 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     }
     cert.verify(identity::now_secs())
         .map_err(|e| anyhow!("the certificate does not verify: {e}"))?;
-    let owner_name = grant["owner_name"].as_str().unwrap_or("owner");
+    // The other device's claim, stored cleaned: every later line that prints
+    // it (device lists, status, prompts) gets a name with no escapes.
+    let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
         &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
