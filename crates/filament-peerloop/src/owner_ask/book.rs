@@ -116,6 +116,9 @@ pub struct ToMe {
     pub received: u64,
     #[serde(default)]
     pub shown: bool,
+    /// When the card was first on screen, UTC milliseconds.
+    #[serde(default)]
+    pub shown_at_ms: u64,
     pub state: ToMeState,
     /// The reply frame still to deliver to the asker, until it acks or the
     /// ask closes. Holds the approval only until then.
@@ -182,6 +185,15 @@ pub enum Received {
     /// Beyond the per-phone bound.
     Full,
 }
+
+/// UTC milliseconds now.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A pick within this long of a card replacing another from the same asker
+/// is refused: it may have been meant for the card it replaced.
+pub const REPLACED_GRACE_MS: u64 = 2_000;
 
 fn hx(b: &[u8]) -> String {
     hex::encode(b)
@@ -293,6 +305,7 @@ impl Book {
             asker,
             received: now,
             shown: false,
+            shown_at_ms: 0,
             state: ToMeState::Open,
             outbox: None,
             delivered: false,
@@ -334,6 +347,15 @@ impl Book {
         true
     }
 
+    /// Whether a pick now on the ask `id` comes too soon after its card
+    /// replaced an open one from the same asker.
+    pub fn just_replaced(&self, id: &Hash, now_ms: u64) -> bool {
+        let id = hx(id);
+        let Some(t) = self.to_me.iter().find(|t| t.id == id) else { return false };
+        let replaced = self.to_me.iter().any(|o| o.asker == t.asker && o.state == ToMeState::Replaced);
+        replaced && now_ms.saturating_sub(t.shown_at_ms) < REPLACED_GRACE_MS
+    }
+
     /// Whether the ask `id` is open on this phone now (it may still be answered).
     pub fn open_to_me(&self, id: &Hash, now: u64) -> bool {
         let id = hx(id);
@@ -373,6 +395,7 @@ impl Book {
         match self.to_me.iter_mut().find(|t| t.id == id && !t.shown) {
             Some(t) => {
                 t.shown = true;
+                t.shown_at_ms = now_ms();
                 true
             }
             None => false,
@@ -506,6 +529,18 @@ mod tests {
         let open: Vec<_> = b.to_me.iter().filter(|t| t.state == ToMeState::Open).map(|t| t.id.clone()).collect();
         assert_eq!(open, vec![hx(&h(2)), hx(&h(3))]);
         assert!(!b.answer(&h(1), true, serde_json::json!({}), 111), "a replaced ask is not answered");
+    }
+
+    #[test]
+    fn a_pick_right_after_a_replacement_is_too_soon() {
+        let mut b = Book::default();
+        b.receive(&h(1), b"x", &A, "t", 100);
+        b.mark_shown(&h(1));
+        assert!(!b.just_replaced(&h(1), now_ms()), "nothing was replaced");
+        b.receive(&h(2), b"y", &A, "t", 110);
+        b.mark_shown(&h(2));
+        assert!(b.just_replaced(&h(2), now_ms()));
+        assert!(!b.just_replaced(&h(2), now_ms() + REPLACED_GRACE_MS));
     }
 
     #[test]
