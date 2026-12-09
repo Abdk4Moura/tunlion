@@ -130,9 +130,11 @@ jobs:
           req='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","transport":"any","uv":"required","timeout_ms":5000}'
           rc=0; { echo "$req"; sleep 10; } | "$h" >any.json || rc=$?
           cat any.json; echo "exit $rc"
-          # A runner may or may not have Bluetooth; either way, no result and
-          # a clean refusal, never a crash.
-          test "$rc" = 1; grep -q '"ok":false' any.json
+          # A runner may or may not have Bluetooth; either way, no result, and
+          # the wait ends at its deadline (before stdin closes), never a crash.
+          # The phone's channel connects lazily, so a code on screen is not
+          # yet a connected phone.
+          test "$rc" = 1; grep -q '"reason":"timeout"' any.json
           if grep -q '"ok":true' any.json; then echo "a result with no key"; exit 1; fi
 
   # A session build for the owner's hardware check (a real security key and

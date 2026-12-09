@@ -313,7 +313,7 @@ enum PhoneOut {
 /// the CLI draws it), wait for the phone's proximity advert and tunnel, then
 /// run the ceremony on it. `required`: the request asked for the phone only,
 /// so a phone that cannot be offered is the result.
-async fn phone_side(req: &Request, required: bool, engaged: &AtomicBool) -> PhoneOut {
+async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) -> PhoneOut {
     // Said before Bluetooth is touched: on macOS a terminal app that may not
     // ask for Bluetooth gets this process killed right here, and the CLI,
     // seeing the probe never end, runs the security key alone.
@@ -354,28 +354,33 @@ async fn phone_side(req: &Request, required: bool, engaged: &AtomicBool) -> Phon
         }
     };
     say(json!({"event": "qr", "url": device.qr_code.to_string()}));
+    // The channel connects lazily: the scan for the phone's advert and the
+    // tunnel run inside the ceremony below, and `Connected` says they are up.
     let mut channel = match device.channel(ChannelSettings::default()).await {
         Ok(c) => c,
         Err(e) => {
             if required {
                 return PhoneOut::Done(Err(("phone_failed", format!("{e:?}"))));
             }
-            // The scan or the tunnel failed: the security key is still
-            // offered; the phone is not.
             say(json!({"event": "phone_error", "detail": format!("{e:?}")}));
             return PhoneOut::Unavailable;
         }
     };
-    // The phone is connected: from now on it keeps its own window.
-    engaged.store(true, Ordering::SeqCst);
+    let connected = Arc::new(AtomicBool::new(false));
     let mut ux = channel.get_ux_update_receiver();
+    let (on_connect, waiting) = (connected.clone(), engaged.clone());
     tokio::spawn(async move {
         while let Ok(u) = ux.recv().await {
             match u {
                 // The phone verifies the person on its own screen; no PIN
                 // or touch is asked for here.
                 HybridUxUpdate::UvUpdate(_) => {}
-                HybridUxUpdate::PxpUpdate(PxpUpdate::Connected) => say(json!({"event": "phone_connected"})),
+                HybridUxUpdate::PxpUpdate(PxpUpdate::Connected) => {
+                    // From now on the phone keeps its own window.
+                    on_connect.store(true, Ordering::SeqCst);
+                    waiting.store(true, Ordering::SeqCst);
+                    say(json!({"event": "phone_connected"}))
+                }
                 HybridUxUpdate::PxpUpdate(PxpUpdate::Error(e)) => say(json!({"event": "phone_error", "detail": e.to_string()})),
                 HybridUxUpdate::PxpUpdate(_) => {}
             }
@@ -383,6 +388,13 @@ async fn phone_side(req: &Request, required: bool, engaged: &AtomicBool) -> Phon
     });
     let res = ceremony!(channel, req, "phone").map_err(|(r, d)| (from_phone(r), d));
     channel.close().await;
+    // A phone that never connected (the scan or the tunnel failed) ends
+    // nothing: the security key is still offered. Once connected, what the
+    // phone answers is the result.
+    if res.is_err() && !required && !connected.load(Ordering::SeqCst) {
+        say(json!({"event": "phone_error", "detail": res.err().map(|(_, d)| d).unwrap_or_default()}));
+        return PhoneOut::Unavailable;
+    }
     PhoneOut::Done(res)
 }
 
@@ -401,7 +413,7 @@ fn sides(transport: &str) -> Option<(bool, bool)> {
 /// Run the sides of a request until one answers. A phone side that cannot be
 /// offered leaves the security key alone; the security key side never ends
 /// on its own except with a ceremony's result.
-async fn race(req: &Request, pins: Pins, engaged: &AtomicBool) -> Res {
+async fn race(req: &Request, pins: Pins, engaged: &Arc<AtomicBool>) -> Res {
     let Some((usb, phone)) = sides(&req.transport) else {
         return Err(("bad_request", req.transport.clone()));
     };
