@@ -88,9 +88,22 @@ for _ in $(seq 1 20); do [ -s "$WORK/orphan.pid" ] && break; sleep 0.5; done
 ORPHAN=$(cat "$WORK/orphan.pid" 2>/dev/null)
 echo "## left-behind process: ${ORPHAN:-none} ($(tail -2 "$WORK/orphan.out" | tr '\n' ' '))"
 
+# Whether PID is still running. `kill -0` also succeeds on a zombie: a
+# process already killed whose parent has not reaped it yet, which made B1
+# flake. Gone means no such process, or state Z (zombie).
+running() { # running PID
+  local st
+  if [ -r "/proc/$1/stat" ]; then
+    st=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1)
+  else
+    st=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')
+  fi
+  [ -n "$st" ] && [ "${st#Z}" = "$st" ]
+}
+
 say B
 at_alpha set lockdown on >"$WORK/on.out" 2>&1; on_rc=$?
-orphan_alive=0; [ -n "$ORPHAN" ] && kill -0 "$ORPHAN" 2>/dev/null && orphan_alive=1
+orphan_alive=0; [ -n "$ORPHAN" ] && running "$ORPHAN" && orphan_alive=1
 n_at_return=$(ticks)
 cat "$WORK/on.out"
 sleep 3
