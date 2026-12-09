@@ -258,3 +258,34 @@ Shared hooks:
 - **An earlier, unmerged request branch** (`posture-groups`) has its own
   `tunlion_access::requests` and a `tunlion ask` verb. This contract does not
   build on it; whichever lands second merges into this module.
+
+## 7. Owner asks ("Ask my phone")
+
+One of the owner's devices that needs owner proof asks the owner's phone to
+sign. The ask is its own signed object, `OwnerAsk { at, nonce, ask }`
+(kind `owner_ask`, device-signed by the asker), because a `Request` carries
+only a grant to the asker and cannot hold an enrolment or turning lockdown
+off.
+
+- `ask` is exactly one of: the owner-proof object the asker will publish
+  (`object: [kind, body]`, a kind an owner credential signs; never an ask, a
+  genesis or a device-signed kind), or `lockdown_off: {challenge, device}`,
+  from which the phone builds the lockdown-off message itself. The ask
+  carries no display text: the phone's card is built from the object and the
+  phone's own store.
+- `nonce` (16 bytes) makes every ask a new object; `at` is the asker's clock.
+- A decline is the receiver's `Answer { request: <ask hash>, scope: None }`,
+  signed by its device key. An approval is the signed object itself, sent only
+  to the asker over a direct link; the asker verifies it and publishes it only
+  while its ask is open. The phone never publishes it.
+- The number the person matches is `tunlion_access::owner_ask::number` of the
+  ask's hash (10 to 99); the phone offers `choices` (three distinct numbers,
+  that one among them). A wrong pick declines.
+- An ask lives `ASK_TTL` (10 minutes) from each side's own receipt. It grants
+  nothing and counts for nothing in any decision. Until the routing lands, no
+  gossip carries one (the bridge refuses and hides it).
+
+The model is `proofs/access_model.py` ASK-BIND, ASK-SHOWN, ASK-RANK,
+ASK-ROUTE, ASK-CLOSE, ASK-SILENCE, ASK-ONCE and ASK-FLOOD, each with a mutant
+its check must catch, and `proofs/formal/membership.ivy`
+`held_signs_only_shown` (mutant `sign-unshown`).
