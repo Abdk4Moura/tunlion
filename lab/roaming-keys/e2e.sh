@@ -103,7 +103,7 @@ sleep 35
 run "tunlion key create --group ci"
 waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30
-waitfor "Nothing was signed" 90; sleep 1; cap e6-timeout
+waitfor "not touched in time" 90; sleep 1; cap e6-timeout
 $T send-keys -t rk C-c; sleep 1
 
 stage e7-piped

@@ -236,7 +236,7 @@ pub(crate) fn refusal_text(purpose: Purpose, reason: &str) -> String {
         Purpose::Approve => "Nothing was signed.",
     };
     let what = match reason {
-        "timeout" => "No touch within 1 minute.",
+        "timeout" => "The security key was not touched in time.",
         "cancelled" | "declined" => "Cancelled on your security key.",
         "no_credentials" => "That security key is not one of your owner keys.",
         "no_room" => "Your security key has no room for another key.",
