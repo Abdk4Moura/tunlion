@@ -15,6 +15,9 @@ on:
       - "lab/roaming-keys/**"
       - "cli/src/roaming.rs"
       - "cli/src/platform/fido.rs"
+      - "cli/src/fido_digest.rs"
+      - "cli/build.rs"
+      - ".github/workflows/cli-release.yml"
       - ".github/workflows/fido-helper.yml"
   workflow_dispatch:
 
@@ -41,6 +44,10 @@ jobs:
           (cd lab/roaming-keys/virt-key && cargo build --release --locked)
           ldd cli/fido-helper/target/release/tunlion-fido
           objdump -T cli/fido-helper/target/release/tunlion-fido | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fido-helper-lock
+          path: cli/fido-helper/Cargo.lock
       - name: A malformed request is refused; with no key, it times out
         run: |
           set -euo pipefail
