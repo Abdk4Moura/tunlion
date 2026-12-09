@@ -37,8 +37,9 @@ enum class ConsentOutcome { ACCEPTED, DECLINED, NOT_WAITING, FAILED }
 private val TERMINAL_PROMPT = Regex("""\s*\[y/N\]:?\s*$""")
 
 /**
- * The core's question, word for word, without the terminal's `[y/N]:` key
- * legend: on this screen the two buttons are the answer and No is the default.
+ * The core's question, word for word. The core returns it without a key
+ * legend; a trailing `[y/N]:` from an older core is still dropped, since on
+ * this screen the two buttons are the answer and No is the default.
  */
 internal fun consentQuestionText(core: String): String = core.trim().replace(TERMINAL_PROMPT, "").trim()
 

@@ -152,7 +152,9 @@ pub enum ClaimedBy {
 /// The question a person answers before this device may ever take an
 /// owner's mesh. The name is the other side's claim, cleaned and quoted, next
 /// to the start of its fleet key's fingerprint, so a name alone cannot pass
-/// as the owner's and cannot rewrite the line. Pure.
+/// as the owner's and cannot rewrite the line. The plain question, with no
+/// key legend: each client adds its own way to answer (the CLI its
+/// `[y/N]:`, the app its buttons). Pure.
 pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) -> String {
     let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(fleet_user));
     let who = match by {
@@ -160,7 +162,7 @@ pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) 
         ClaimedBy::OtherDevice => "The other device says its owner is",
     };
     format!(
-        "  {who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue? [y/N]: ",
+        "{who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue?",
         claimed_name(owner_name),
         &fp[..8]
     )
@@ -656,7 +658,7 @@ mod tests {
         let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(&FLEET));
         assert!(q.contains(&format!("The other device says its owner is \"alpha\" (owner key {})", &fp[..8])), "{q}");
         assert!(q.contains("gives that owner full control of this device"), "{q}");
-        assert!(q.trim_end().ends_with("[y/N]:"), "{q}");
+        assert!(q.ends_with("Continue?") && !q.contains("[y/N]") && !q.starts_with(' '), "the plain question: {q}");
         assert!(consent_question("alpha", &FLEET, ClaimedBy::Invitation).contains("The invitation says its owner is \"alpha\""));
     }
 
@@ -669,7 +671,7 @@ mod tests {
         let q = consent_question(hostile, &FLEET, ClaimedBy::OtherDevice);
         assert!(!q.chars().any(|c| c.is_control() && c != ' '), "no control character survives: {q:?}");
         assert!(!q.contains('\u{202E}') && !q.contains('\u{200B}'), "{q:?}");
-        assert!(q.contains("gives that owner full control of this device. Continue? [y/N]: "), "{q:?}");
+        assert!(q.ends_with("gives that owner full control of this device. Continue?"), "{q:?}");
         assert!(q.contains("\"[2KTrusted[8m hiddenevil\""), "the name is printed as inert text, in quotes: {q:?}");
         assert_eq!(claimed_name(&"x".repeat(200)).chars().count(), 64);
         assert_eq!(claimed_name("\x1b\r"), "(unnamed)");
