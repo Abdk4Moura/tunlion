@@ -163,7 +163,7 @@ c_forward() {
 exec 3<>/dev/tcp/127.0.0.1/12222 && timeout 8 head -c 20 <&3' | keep 'SSH-2.0'
 }
 c_expose_mesh() {  # server publishes a port; third reaches server by name through the local proxy
-  x $S <<<'tunlion expose 2222' || return 1
+  x $S <<<'tunlion expose 2222 --peer all' || return 1
   sleep 3
   x $L <<<'tok=$(cat ~/.config/tunlion/proxy.token 2>/dev/null); test -n "$tok" || { echo "no proxy token"; exit 1; }
 curl -s -m 10 --socks5-hostname "u:$tok@127.0.0.1:1080" telnet://server:2222 </dev/null | head -c 20' | keep 'SSH-2.0'

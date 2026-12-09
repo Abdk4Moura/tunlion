@@ -210,7 +210,8 @@ enum Cmd {
         reply: oneshot::Sender<Result<NetstackStream>>,
     },
     Listen {
-        port: u16,
+        /// The port, and the one local address it accepts on (`None`: any).
+        at: IpListenEndpoint,
         reply: oneshot::Sender<Result<NetstackListener>>,
     },
 }
@@ -227,7 +228,7 @@ struct SockRec {
     dial_reply: Option<oneshot::Sender<Result<NetstackStream>>>,
     /// For a listening socket: (port, sink to deliver the accepted stream). When it
     /// establishes we hand the stream to the sink and arm a fresh listen socket.
-    listen: Option<(u16, mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>)>,
+    listen: Option<(IpListenEndpoint, mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>)>,
     /// The overlay SOURCE of an ACCEPTED (delivered) connection; used to budget
     /// live sockets per peer so one paired peer can't exhaust the netstack.
     src: Option<OverlayAddr>,
@@ -465,9 +466,21 @@ impl NetstackTun {
     /// Listen on `port` on our overlay address. `accept()` yields connections.
     #[allow(dead_code)]
     pub async fn listen(&self, port: u16) -> Result<NetstackListener> {
+        self.listen_at(IpListenEndpoint::from(port)).await
+    }
+
+    /// Listen on `port` on ONE of this stack's addresses (`addr`): a SYN to
+    /// any other local address is not taken by this listener. `expose` binds
+    /// each overlay address on its own, the same in both modes, so one family
+    /// can come and go without touching the other.
+    pub async fn listen_on(&self, addr: std::net::IpAddr, port: u16) -> Result<NetstackListener> {
+        self.listen_at(IpListenEndpoint { addr: Some(IpAddress::from(addr)), port }).await
+    }
+
+    async fn listen_at(&self, at: IpListenEndpoint) -> Result<NetstackListener> {
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::Listen { port, reply })
+            .send(Cmd::Listen { at, reply })
             .map_err(|_| anyhow!("netstack poll loop ended"))?;
         self.wake.notify_one();
         rx.await.map_err(|_| anyhow!("netstack poll loop ended"))?
@@ -490,12 +503,7 @@ impl NetstackTun {
     /// is passed to the caller.
     #[allow(dead_code)]
     pub async fn listen_v4(&self, port: u16) -> Result<NetstackListener> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Cmd::Listen { port, reply })
-            .map_err(|_| anyhow!("netstack poll loop ended"))?;
-        self.wake.notify_one();
-        rx.await.map_err(|_| anyhow!("netstack poll loop ended"))?
+        self.listen(port).await
     }
 }
 
@@ -586,21 +594,21 @@ async fn poll_loop(
                         }
                     }
                 }
-                Cmd::Listen { port, reply } => {
+                Cmd::Listen { at, reply } => {
                     // Arm a BACKLOG of listen sockets so simultaneous connections
                     // aren't RST'd for want of a pending socket (each accept re-arms
                     // one, keeping the backlog topped up).
                     let (tx, rx) = mpsc::unbounded_channel();
                     let mut err = None;
                     for _ in 0..LISTEN_BACKLOG {
-                        if let Err(e) = arm_listen(sockets, socks, port, tx.clone()) {
+                        if let Err(e) = arm_listen(sockets, socks, at, tx.clone()) {
                             err = Some(e);
                             break;
                         }
                     }
                     match err {
                         None => {
-                            let _ = reply.send(Ok(NetstackListener { port, accept_rx: AsyncMutex::new(rx) }));
+                            let _ = reply.send(Ok(NetstackListener { port: at.port, accept_rx: AsyncMutex::new(rx) }));
                         }
                         Some(e) => {
                             let _ = reply.send(Err(e));
@@ -664,7 +672,7 @@ async fn poll_loop(
             }
         }
         let total_socks = socks.len();
-        let mut new_listens: Vec<(u16, mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>)> = Vec::new();
+        let mut new_listens: Vec<(IpListenEndpoint, mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>)> = Vec::new();
         let mut remove: Vec<usize> = Vec::new();
         for (idx, rec) in socks.iter_mut().enumerate() {
             let s = sockets.get_mut::<tcp::Socket>(rec.handle);
@@ -680,14 +688,14 @@ async fn poll_loop(
                     };
                     let _ = reply.send(Ok(stream));
                 }
-                if let Some((port, sink)) = rec.listen.take() {
+                if let Some((at, sink)) = rec.listen.take() {
                     let src = match s.remote_endpoint() {
                         Some(IpEndpoint { addr: IpAddress::Ipv6(a), .. }) => OverlayAddr::V6(a),
                         Some(IpEndpoint { addr: IpAddress::Ipv4(a), .. }) => OverlayAddr::V4(a),
                         _ => OverlayAddr::V6(my_addr),
                     };
                     // Re-arm the port either way so it keeps serving other peers.
-                    new_listens.push((port, sink.clone()));
+                    new_listens.push((at, sink.clone()));
                     let over = total_socks >= MAX_SOCKETS
                         || *per_src.get(&src).unwrap_or(&0) >= MAX_PER_SOURCE;
                     if over {
@@ -750,8 +758,8 @@ async fn poll_loop(
                 remove.push(idx);
             }
         }
-        for (port, sink) in new_listens {
-            let _ = arm_listen(sockets, socks, port, sink);
+        for (at, sink) in new_listens {
+            let _ = arm_listen(sockets, socks, at, sink);
         }
         for idx in remove.into_iter().rev() {
             let rec = socks.remove(idx);
@@ -789,11 +797,11 @@ async fn poll_loop(
 fn arm_listen(
     sockets: &mut SocketSet<'static>,
     socks: &mut Vec<SockRec>,
-    port: u16,
+    at: IpListenEndpoint,
     sink: mpsc::UnboundedSender<(NetstackStream, OverlayAddr)>,
 ) -> Result<()> {
     let mut sock = new_tcp_socket();
-    sock.listen(IpListenEndpoint::from(port)).map_err(|e| anyhow!("listen: {e}"))?;
+    sock.listen(at).map_err(|e| anyhow!("listen: {e}"))?;
     let handle = sockets.add(sock);
     let (out, inp, _placeholder) = wire_stream_placeholder();
     socks.push(SockRec {
@@ -803,7 +811,7 @@ fn arm_listen(
         out_residual: Vec::new(),
         established: false,
         dial_reply: None,
-        listen: Some((port, sink)),
+        listen: Some((at, sink)),
         src: None,
     });
     Ok(())
@@ -1394,6 +1402,45 @@ mod tests {
         }
         assert_eq!(&got, b"HELLO-IPV4", "IPv4 byte stream must round-trip through both stacks");
         server.await.unwrap();
+    }
+
+    /// One listener per overlay address, as `expose` binds them: a listener on
+    /// B's v4 address takes a v4 dial, one on its v6 address takes a v6 dial,
+    /// and neither takes the other family's connection.
+    #[tokio::test]
+    async fn a_listener_on_one_address_takes_only_that_family() {
+        let a6: Ipv6Addr = "fdf1:1af7:c30d:d01::1".parse().unwrap();
+        let a4: Ipv4Addr = "10.0.90.1".parse().unwrap();
+        let b6: Ipv6Addr = "fdf1:1af7:c30d:d02::1".parse().unwrap();
+        let b4: Ipv4Addr = "10.0.90.2".parse().unwrap();
+        let a = Arc::new(NetstackTun::open_dual("tunlion0", &format!("{a6}/128"), Some(&format!("{a4}/24")), 1280).unwrap());
+        let b = Arc::new(NetstackTun::open_dual("tunlion0", &format!("{b6}/128"), Some(&format!("{b4}/24")), 1280).unwrap());
+        cross_wire(a.clone(), b.clone(), 0);
+
+        let on4 = b.listen_on(std::net::IpAddr::V4(b4), 9700).await.unwrap();
+        let on6 = b.listen_on(std::net::IpAddr::V6(b6), 9700).await.unwrap();
+
+        let _c4 = tokio::time::timeout(Duration::from_secs(5), a.dial_v4(b4, 9700))
+            .await
+            .expect("v4 dial timed out")
+            .expect("v4 dial failed");
+        let (_, src) = tokio::time::timeout(Duration::from_secs(3), on4.accept()).await.expect("v4 accept").unwrap();
+        assert_eq!(src.as_ipv4(), Some(a4));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), on6.accept()).await.is_err(),
+            "the v6 listener must not take a v4 connection"
+        );
+
+        let _c6 = tokio::time::timeout(Duration::from_secs(5), a.dial(b6, 9700))
+            .await
+            .expect("v6 dial timed out")
+            .expect("v6 dial failed");
+        let (_, src) = tokio::time::timeout(Duration::from_secs(3), on6.accept()).await.expect("v6 accept").unwrap();
+        assert_eq!(src, OverlayAddr::V6(a6));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), on4.accept()).await.is_err(),
+            "the v4 listener must not take a v6 connection"
+        );
     }
 
     /// Cross-wire two dual-stack netstacks and verify IPv4 connectivity: B listens

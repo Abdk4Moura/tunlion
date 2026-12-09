@@ -745,6 +745,27 @@ impl L3 {
         }
     }
 
+    /// Every overlay address this device has, v6 then v4 (see
+    /// [`crate::mesh::overlay_bind_set`]).
+    pub fn listen_addrs(&self) -> Vec<IpAddr> {
+        crate::mesh::overlay_bind_set(self.my_addr(), self.my_addr_v4())
+    }
+
+    /// Listen on `port` on ONE overlay address of this device, in both modes:
+    /// a kernel `TcpListener` bound to exactly that address, or a userspace
+    /// listener that takes only SYNs to it. `expose` binds each address of
+    /// [`L3::listen_addrs`] this way. An address that is not one of them is
+    /// refused, so nothing is ever published off the overlay.
+    pub async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<OverlayListener> {
+        if !self.listen_addrs().contains(&addr) {
+            return Err(anyhow!("{addr} is not an overlay address of this device"));
+        }
+        match &self.netstack {
+            Some(ns) => Ok(OverlayListener::Netstack(ns.listen_on(addr, port).await?)),
+            None => Ok(OverlayListener::Kernel(tokio::net::TcpListener::bind(std::net::SocketAddr::new(addr, port)).await?)),
+        }
+    }
+
     /// True if `addr` is a currently-routed (verified) peer on the overlay.
     pub async fn is_verified_peer(&self, addr: IpAddr) -> bool {
         self.routes.lock().await.contains_host(&addr)
@@ -1327,6 +1348,15 @@ impl MeshTunnel for L3 {
     }
     async fn bind(&self, port: u16) -> Result<Box<dyn MeshListener>, String> {
         L3::bind(self, port)
+            .await
+            .map(|l| Box::new(l) as Box<dyn MeshListener>)
+            .map_err(|e| e.to_string())
+    }
+    fn listen_addrs(&self) -> Vec<IpAddr> {
+        L3::listen_addrs(self)
+    }
+    async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String> {
+        L3::bind_on(self, addr, port)
             .await
             .map(|l| Box::new(l) as Box<dyn MeshListener>)
             .map_err(|e| e.to_string())
@@ -2568,6 +2598,77 @@ mod peerlink_tests {
                 let msg = e.to_string();
                 assert!(!msg.is_empty(), "a kernel failure must say why");
             }
+        }
+    }
+
+    /// A published port listens on BOTH overlay addresses. Mesh DNS answers a
+    /// device name with its v4 and its v6 address, so a port on the v6 one
+    /// alone was refused by name. Anything off the overlay is refused.
+    #[tokio::test]
+    async fn the_bind_set_is_both_overlay_addresses_and_nothing_else() {
+        let id = identity();
+        let (v6, v4) = (id.addr(), id.addr_v4());
+        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Userspace).expect("userspace L3");
+        assert_eq!(l3.listen_addrs(), vec![IpAddr::V6(v6), IpAddr::V4(v4)]);
+        let tunnel: Arc<dyn MeshTunnel> = l3.clone();
+        assert_eq!(tunnel.listen_addrs(), l3.listen_addrs(), "the trait reads the same set");
+        for addr in l3.listen_addrs() {
+            tunnel.bind_on(addr, 19120).await.unwrap_or_else(|e| panic!("bind {addr}: {e}"));
+        }
+        for off in ["127.0.0.1", "::1", "0.0.0.0", "::", "192.168.1.5"] {
+            let err = tunnel.bind_on(off.parse().unwrap(), 19121).await.err().expect("refused");
+            assert!(err.contains("not an overlay address"), "{off}: {err}");
+        }
+    }
+
+    /// The same on a real kernel TUN: a TCP client on this host reaches the
+    /// port at the v4 overlay address and at the v6 one. Needs root and
+    /// /dev/net/tun, so it is opt-in (TUNLION_KERNEL_RIG=1); CI runs it under
+    /// sudo with `--exact`.
+    #[tokio::test]
+    #[ignore = "needs root + /dev/net/tun + TUNLION_KERNEL_RIG=1"]
+    async fn a_published_port_answers_on_both_families_on_a_real_kernel() {
+        if std::env::var("TUNLION_KERNEL_RIG").as_deref() != Ok("1") {
+            return;
+        }
+        let id = identity();
+        let (v6, v4) = (id.addr(), id.addr_v4());
+        let l3 = L3::start(&format!("{v6}/128"), 1280, Some(id), L3Mode::Kernel).expect("kernel L3 starts");
+        assert!(!l3.is_userspace());
+        assert_eq!(native_v4_problem(), None, "the v4 overlay address is installed");
+        let addrs = l3.listen_addrs();
+        assert_eq!(addrs, vec![IpAddr::V6(v6), IpAddr::V4(v4)]);
+        let port = 19130;
+        for addr in addrs {
+            // A fresh v6 address can be tentative for a moment (DAD).
+            let mut tries = 0;
+            let listener = loop {
+                match l3.bind_on(addr, port).await {
+                    Ok(l) => break l,
+                    Err(e) if tries < 50 => {
+                        tries += 1;
+                        let _ = e;
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    Err(e) => panic!("bind {addr}: {e:#}"),
+                }
+            };
+            let accept = tokio::spawn(async move { listener.accept().await.map(|(_, src)| src).map_err(|e| e.to_string()) });
+            let mut c = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::net::TcpStream::connect(std::net::SocketAddr::new(addr, port)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("connect to {addr}:{port} timed out"))
+            .unwrap_or_else(|e| panic!("connect to {addr}:{port}: {e}"));
+            c.write_all(b"x").await.unwrap();
+            let src = tokio::time::timeout(std::time::Duration::from_secs(5), accept)
+                .await
+                .expect("accept")
+                .unwrap()
+                .expect("accepted");
+            assert_eq!(src.is_ipv4(), addr.is_ipv4(), "{addr}: accepted from {src}");
+            println!("published port answered on {addr}:{port}");
         }
     }
 }

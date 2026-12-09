@@ -826,8 +826,9 @@ pub(crate) enum Cmd {
     /// Publish a local port on this device's mesh address (peers reach it at
     /// <this-device>:<port>), like a Tailscale-served port.
     ///
-    /// The daemon binds the overlay address (a private ULA, reachable only over
-    /// the mesh) and forwards each connection to a local target. Needs L3 up
+    /// The daemon binds every overlay address of this device (its IPv6 ULA and
+    /// its IPv4 overlay address, both reachable only over the mesh) and
+    /// forwards each connection to a local target. Needs L3 up
     /// (`tunlion set tun-addr auto`). Persists across restarts.
     ///
     /// Use `tunlion expose <port> --off` to stop exposing a port.
@@ -837,8 +838,10 @@ pub(crate) enum Cmd {
         /// Local target: host:port, a bare port (127.0.0.1:PORT), or a bare host
         #[arg(long, value_name = "HOST:PORT")]
         to: Option<String>,
-        /// Share only with these devices (names or device keys, comma-separated);
-        /// a name with no known key is refused. Default: every member.
+        /// Who can reach it (comma-separated): device names or device keys,
+        /// `mine` (every device of yours, no runners) or `all` (everyone in
+        /// this mesh, CI runners included). A name with no known key is
+        /// refused. Required without a terminal; at a terminal, omit it to pick.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]
         peer: Vec<String>,
         /// List exposed ports and exit.

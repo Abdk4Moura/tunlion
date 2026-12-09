@@ -1,14 +1,16 @@
 //! `tunlion expose <port>`: publish a local service on this device's L3 overlay
 //! address so paired peers reach it at `<this-device>:<port>`, like a
-//! Tailscale-served port. The daemon binds the overlay address (a ULA reachable
-//! only over tunlion0) and splices each connection to a local target; nothing is
-//! exposed on any public or LAN interface. Config lives in `expose.json` next to
+//! Tailscale-served port. The daemon binds every overlay address of this device
+//! (its ULA and its IPv4 overlay address, both reachable only over tunlion0:
+//! mesh DNS answers a name with both) and splices each connection to a local
+//! target; nothing is exposed on any public or LAN interface. Config lives in `expose.json` next to
 //! the other settings and is applied to the running daemon over the control
 //! socket (no restart), mirroring `tunlion set`.
 //!
 //! Access control is the overlay's inbound gate (`filament_peerloop::l3::gate`,
 //! deciding with `tunlion-access`): an exposed port is a published service,
-//! granted to the peers `--peer` names (every member when it names none),
+//! granted to the peers `--peer` names (`mine`: the owner's own devices;
+//! `all`: everyone; a port saved before `--peer` was required is everyone),
 //! signed into the access store by this device (by `setup` for a port exposed
 //! before it). The listener relays to a target off the overlay, so the gate
 //! asks the port as a localhost port: the share's grant or a shell, never the
@@ -64,6 +66,20 @@ pub struct BoundState {
     /// old record for :8080 must never satisfy the new request.
     pub bindings: std::collections::HashMap<u16, Binding>,
     pub errors: std::collections::HashMap<u16, String>,
+    /// Per bound port, the overlay addresses it listens on (v6 first).
+    pub addrs: std::collections::HashMap<u16, Vec<String>>,
+    /// Per port, each overlay address that did not bind and why. A port can
+    /// be bound on one family and not the other; this says which.
+    pub addr_errors: std::collections::HashMap<u16, std::collections::BTreeMap<String, String>>,
+}
+
+/// Which overlay addresses to bind and which listeners to drop for one port,
+/// given the addresses the device has now (`want`) and those already bound
+/// (`have`). Pure: a port follows the device's addresses as they change.
+pub(crate) fn addr_plan(want: &[std::net::IpAddr], have: &[std::net::IpAddr]) -> (Vec<std::net::IpAddr>, Vec<std::net::IpAddr>) {
+    let bind = want.iter().filter(|a| !have.contains(a)).copied().collect();
+    let drop = have.iter().filter(|a| !want.contains(a)).copied().collect();
+    (bind, drop)
 }
 
 pub fn bound_state(daemon: Option<u32>) -> BoundState {
@@ -101,7 +117,58 @@ pub fn bound_state(daemon: Option<u32>) -> BoundState {
                 .collect()
         })
         .unwrap_or_default();
-    BoundState { ports, bindings, errors }
+    let addrs = v["addrs"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, a)| {
+                    let list = a.as_array()?.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                    Some((k.parse::<u16>().ok()?, list))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let addr_errors = v["addrErrors"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, a)| {
+                    let per = a
+                        .as_object()?
+                        .iter()
+                        .filter_map(|(addr, why)| Some((addr.clone(), why.as_str()?.to_string())))
+                        .collect();
+                    Some((k.parse::<u16>().ok()?, per))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    BoundState { ports, bindings, errors, addrs, addr_errors }
+}
+
+/// Where a bound port listens, for `expose --list` and `status`: each
+/// address with `:port`, and each address that did not bind with why. Empty
+/// when the record names none (an older daemon). Pure.
+pub(crate) fn where_text(state: &BoundState, port: u16) -> String {
+    let mut parts: Vec<String> = state
+        .addrs
+        .get(&port)
+        .map(|v| v.iter().map(|a| sock_text(a, port)).collect())
+        .unwrap_or_default();
+    if let Some(errs) = state.addr_errors.get(&port) {
+        for (a, why) in errs {
+            parts.push(format!("not on {} ({why})", sock_text(a, port)));
+        }
+    }
+    parts.join(", ")
+}
+
+fn sock_text(addr: &str, port: u16) -> String {
+    if addr.contains(':') {
+        format!("[{addr}]:{port}")
+    } else {
+        format!("{addr}:{port}")
+    }
 }
 
 /// The ports the daemon has recorded as bound.
@@ -141,34 +208,326 @@ fn resolve_target(port: u16, to: &Option<String>) -> String {
     }
 }
 
-fn scope_str(peers: &Option<Vec<String>>) -> String {
-    match peers {
-        Some(p) if !p.is_empty() => p.join(","),
-        _ => "any paired device".into(),
+/// `--peer mine`: every device of this owner, never a runner.
+pub(crate) const PEER_MINE: &str = "mine";
+/// `--peer all`: everyone in this mesh, including CI runners.
+pub(crate) const PEER_ALL: &str = "all";
+
+pub(crate) fn is_keyword(peer: &str, kw: &str) -> bool {
+    peer.trim().eq_ignore_ascii_case(kw)
+}
+
+/// Who a known device is, to the share picker and the scope line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// One of this owner's own devices.
+    Own,
+    /// Someone else's device.
+    Person,
+    /// A CI runner or other short-lived device.
+    Runner,
+}
+
+/// A device that could be allowed to reach a published port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reacher {
+    pub(crate) name: String,
+    pub(crate) key: [u8; 32],
+    pub(crate) kind: Kind,
+}
+
+/// Which kind a device record is. Short-lived devices are runners; a device
+/// certified by this owner, and not recorded as joined as a person, is the
+/// owner's own; anything else is a person's. Pure.
+pub(crate) fn classify(own_cert: bool, invited_as: Option<&str>, ephemeral: bool) -> Kind {
+    if ephemeral {
+        Kind::Runner
+    } else if own_cert && invited_as != Some("person") {
+        Kind::Own
+    } else {
+        Kind::Person
     }
 }
 
-/// `tunlion expose [<port>] [--to <host:port>] [--peer a,b] [--list]`.
+/// The devices this one knows a key for, own devices first, then people,
+/// then runners, each by name. This device, removed devices and runners
+/// whose time has ended are left out.
+pub(crate) fn reachers() -> Vec<Reacher> {
+    let me = crate::overlay::overlay_pubkey_bytes().ok();
+    let owner = crate::device_view::same_owner_key();
+    let now = crate::identity::now_secs();
+    let mut out: Vec<Reacher> = crate::devices_store::store()
+        .devices_records()
+        .iter()
+        .filter(|r| !filament_peerloop::recv::store::record_is_revoked(r))
+        .filter(|r| !filament_peerloop::recv::store::ephemeral_record_ended(r, now))
+        .filter_map(|r| {
+            let name = r["name"].as_str()?.to_string();
+            let key = crate::owner_proof::resolve_expose_peer_device_key(&name)?;
+            if Some(key) == me {
+                return None;
+            }
+            let own_cert = crate::device_view::device_cert_for(&name).is_some_and(|c| Some(c.user_pub) == owner);
+            let kind = classify(
+                own_cert,
+                r["invitedAs"].as_str(),
+                filament_peerloop::recv::store::record_is_ephemeral(r),
+            );
+            Some(Reacher { name, key, kind })
+        })
+        .collect();
+    sort_reachers(&mut out);
+    out
+}
+
+/// Own devices, then people, then runners; by name within each. Pure.
+pub(crate) fn sort_reachers(r: &mut [Reacher]) {
+    let rank = |k: Kind| match k {
+        Kind::Own => 0,
+        Kind::Person => 1,
+        Kind::Runner => 2,
+    };
+    r.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.name.cmp(&b.name)));
+}
+
+/// The keys `--peer mine` grants: the owner's own devices. Pure.
+pub(crate) fn own_keys(reachers: &[Reacher]) -> Vec<[u8; 32]> {
+    reachers.iter().filter(|r| r.kind == Kind::Own).map(|r| r.key).collect()
+}
+
+fn runners_in(reachers: &[Reacher]) -> usize {
+    reachers.iter().filter(|r| r.kind == Kind::Runner).count()
+}
+
+/// "everyone incl. 2 runners". Pure.
+pub(crate) fn everyone_text(runners: usize) -> String {
+    format!("everyone incl. {runners} runner{}", if runners == 1 { "" } else { "s" })
+}
+
+/// Who can reach a port, in words: device names, `mine`, or everyone with
+/// the number of runners that includes. A binding saved before `--peer` was
+/// required (no peers at all) is everyone. Pure.
+pub(crate) fn reach_text(peers: &Option<Vec<String>>, runners: usize) -> String {
+    match peers {
+        Some(p) if !p.is_empty() && !p.iter().any(|x| is_keyword(x, PEER_ALL)) => p
+            .iter()
+            .map(|x| if is_keyword(x, PEER_MINE) { PEER_MINE.to_string() } else { x.trim().to_string() })
+            .collect::<Vec<_>>()
+            .join(", "),
+        _ => everyone_text(runners),
+    }
+}
+
+/// The `--to` part of a command that keeps `target` as it is, or nothing for
+/// the default target. Pure.
+fn to_arg(port: u16, target: &str) -> String {
+    if target == resolve_target(port, &None) {
+        String::new()
+    } else {
+        format!(" --to {target}")
+    }
+}
+
+/// The line `status` and `expose --list` add under a port saved with no
+/// `--peer` (the old default): it is open to every member, runners included,
+/// and here is the command that narrows it to the owner's devices. Pure.
+pub(crate) fn legacy_flag(b: &Binding) -> Option<String> {
+    if b.peers.as_ref().is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    Some(format!(
+        ":{} is reachable by everyone including CI runners:  tunlion expose {}{} --peer {PEER_MINE}",
+        b.port,
+        b.port,
+        to_arg(b.port, &b.target)
+    ))
+}
+
+/// The refusal for `expose <port>` with no `--peer` where nothing can ask
+/// (a pipe, a script, `--json`): what happened, then a command that works,
+/// naming one of the owner's own devices when there is one. Pure.
+pub(crate) fn refusal_text(port: u16, target: &str, reachers: &[Reacher]) -> String {
+    let who = reachers
+        .iter()
+        .find(|r| r.kind == Kind::Own)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "<device>".to_string());
+    format!(
+        "Nothing was published. Say who can reach it:  tunlion expose {port}{} --peer {who}",
+        to_arg(port, target)
+    )
+}
+
+/// The line `--peer all` prints: how many runners everyone includes. Pure.
+pub(crate) fn all_warning(port: u16, runners: usize) -> String {
+    format!(
+        "Everyone in this mesh can reach :{port}, including {runners} CI runner{} and any runner added later.",
+        if runners == 1 { "" } else { "s" }
+    )
+}
+
+/// One row of the share picker. Pure.
+pub(crate) fn picker_row(r: &Reacher, ticked: bool, width: usize) -> String {
+    let what = match r.kind {
+        Kind::Own => "your device",
+        Kind::Person => "someone else's device",
+        Kind::Runner => "CI runner",
+    };
+    let pad = width.saturating_sub(r.name.chars().count());
+    format!("[{}] {}{}  {what}", if ticked { "x" } else { " " }, r.name, " ".repeat(pad))
+}
+
+/// The everyone row, last before the finish row. Pure.
+pub(crate) fn everyone_row(ticked: bool) -> String {
+    format!(
+        "[{}] Everyone in this mesh, including CI runners: any runner can connect",
+        if ticked { "x" } else { " " }
+    )
+}
+
+/// The finish row: what choosing it publishes. Pure.
+pub(crate) fn finish_row(chosen: usize, everyone: bool) -> String {
+    if everyone {
+        "Publish to everyone in this mesh".to_string()
+    } else if chosen == 0 {
+        "Publish (tick at least one device first)".to_string()
+    } else {
+        format!("Publish to {chosen} device{}", if chosen == 1 { "" } else { "s" })
+    }
+}
+
+/// The picker's starting ticks: the owner's own devices, nothing else (the
+/// everyone row is never ticked to start). Pure.
+pub(crate) fn initial_ticks(reachers: &[Reacher]) -> Vec<bool> {
+    reachers.iter().map(|r| r.kind == Kind::Own).collect()
+}
+
+/// What `--peer` saves for the picker's answer: `all` when everyone is
+/// ticked; `mine` for exactly the owner's own devices (so the list reads
+/// "mine"), with any other ticked device by name. `None` when nothing is
+/// ticked. Pure.
+pub(crate) fn peers_from_ticks(reachers: &[Reacher], ticks: &[bool], everyone: bool) -> Option<Vec<String>> {
+    if everyone {
+        return Some(vec![PEER_ALL.to_string()]);
+    }
+    let own: Vec<usize> = (0..reachers.len()).filter(|i| reachers[*i].kind == Kind::Own).collect();
+    let all_own = !own.is_empty() && own.iter().all(|i| ticks.get(*i) == Some(&true));
+    let mut out = Vec::new();
+    if all_own {
+        out.push(PEER_MINE.to_string());
+    }
+    for (i, r) in reachers.iter().enumerate() {
+        if ticks.get(i) == Some(&true) && !(all_own && r.kind == Kind::Own) {
+            out.push(r.name.clone());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The share picker: who may reach `target` once it is published. Built on
+/// the shared picker (`codeentry::pick_opts`): own devices (ticked), then
+/// people, then everyone (unticked). Enter on a row ticks or unticks it, and
+/// the finish row (selected to start, so Enter alone takes
+/// the preselected own devices) publishes. Esc leaves with nothing
+/// published; Ctrl-C exits 130.
+fn pick_audience(port: u16, target: &str, reachers: &[Reacher]) -> Result<Option<Vec<String>>> {
+    use crate::codeentry::{pick_opts, Collapse, PickOpts, Picked};
+    ui::say(&format!("  {target} on this device's mesh address, as port {port}."));
+    // Runners are not offered one by one: the everyone row is how they are
+    // included (`--peer <runner>` still names one).
+    let reachers: Vec<Reacher> = reachers.iter().filter(|r| r.kind != Kind::Runner).cloned().collect();
+    let reachers = reachers.as_slice();
+    let width = reachers.iter().map(|r| r.name.chars().count()).max().unwrap_or(0);
+    let mut ticks = initial_ticks(reachers);
+    let mut everyone = false;
+    let every_row = reachers.len();
+    let finish = every_row + 1;
+    let mut sel = finish;
+    loop {
+        let chosen = ticks.iter().filter(|t| **t).count();
+        let mut rows: Vec<String> = reachers.iter().zip(&ticks).map(|(r, t)| picker_row(r, *t, width)).collect();
+        rows.push(everyone_row(everyone));
+        rows.push(finish_row(chosen, everyone));
+        let opts = PickOpts { collapse: Some(Collapse::Erase), initial: sel, ..Default::default() };
+        match pick_opts("Who can reach it (Enter ticks a device)", &rows, opts)? {
+            Picked::Item(i) if i < every_row => {
+                ticks[i] = !ticks[i];
+                sel = i;
+            }
+            Picked::Item(i) if i == every_row => {
+                everyone = !everyone;
+                sel = i;
+            }
+            Picked::Item(_) => match peers_from_ticks(reachers, &ticks, everyone) {
+                Some(p) => return Ok(Some(p)),
+                None => sel = finish,
+            },
+            Picked::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
+            Picked::Key(_) | Picked::Cancelled => return Ok(None),
+        }
+    }
+}
+
+/// Should `expose` ask who can reach the port? Only at a terminal (stdin and
+/// stderr both), never under `--json` or `--no-interactive`.
+pub(crate) fn can_ask(interactive: bool) -> bool {
+    use std::io::IsTerminal;
+    interactive && std::io::stderr().is_terminal()
+}
+
+/// `tunlion expose [<port>] [--to <host:port>] [--peer a,b|mine|all] [--list]`.
 pub async fn expose_cmd(
     port: Option<u16>,
     to: Option<String>,
     peers: Vec<String>,
     list: bool,
+    ui_caps: &crate::UiCapability,
 ) -> Result<()> {
     if list || port.is_none() {
         return print_list().await;
     }
     let port = port.unwrap();
     let target = resolve_target(port, &to);
-    let peers = (!peers.is_empty()).then_some(peers);
+    let reachers = reachers();
+    let peers: Vec<String> = peers.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+    let peers = if !peers.is_empty() {
+        peers
+    } else if can_ask(ui_caps.interactive) {
+        match pick_audience(port, &target, &reachers)? {
+            Some(p) => {
+                if p.iter().any(|x| is_keyword(x, PEER_ALL)) {
+                    ui_caps.confirm("publish it to everyone in this mesh, including CI runners")?;
+                }
+                p
+            }
+            None => {
+                ui::say(&ui::paint(ui::Tone::Dim, "  Nothing was published."));
+                return Err(crate::policy::cancelled());
+            }
+        }
+    } else {
+        crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
+    };
+    if peers.iter().any(|x| is_keyword(x, PEER_MINE)) && own_keys(&reachers).is_empty() {
+        crate::bail_usage!(
+            "Nothing was published: this device knows no other device of yours yet. Name the device that may reach it:  tunlion expose {port}{} --peer <device>",
+            to_arg(port, &target)
+        );
+    }
+    ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()), runners_in(&reachers))));
+    if peers.iter().any(|x| is_keyword(x, PEER_ALL)) {
+        ui::say(&ui::paint(ui::Tone::Warn, &format!("  {}", all_warning(port, runners_in(&reachers)))));
+    }
+    let peers = Some(peers);
 
     let binding = Binding { port, target: target.clone(), peers: peers.clone() };
     // With an access store the port is a share: this device publishes it and
-    // grants connect to exactly the peers named (every member when none),
-    // before any listener exists. A name with no known key refuses the whole
-    // command rather than widening or silently narrowing the share.
+    // grants connect to exactly the peers named (`mine` is each of the
+    // owner's own devices, `all` everyone), before any listener exists. A
+    // name with no known key refuses the whole command rather than widening
+    // or silently narrowing the share.
     if let Some((mut ps, id)) = crate::owner_proof::open_store_for_share()? {
-        let grantees = crate::owner_proof::expose_grantees(peers.as_deref())?;
+        let grantees = crate::owner_proof::expose_grantees(peers.as_deref(), &own_keys(&reachers))?;
         crate::owner_proof::share_port_in_store(
             &mut ps,
             id.public_key_bytes(),
@@ -203,14 +562,19 @@ pub async fn expose_cmd(
     let state = wait_for_bind(daemon, &binding, std::time::Duration::from_secs(6)).await;
     match state {
         BindOutcome::Bound => {
+            let bound = bound_state(Some(daemon));
+            let at = where_text(&bound, port);
             ui::say(&format!(
                 "  {} expose :{port} {} {}  ({}) {}",
                 ui::paint(ui::Tone::Ok, ui::glyph_ok()),
                 ui::glyph_arrow(),
                 target,
-                scope_str(&peers),
+                reach_text(&peers, runners_in(&reachers)),
                 ui::paint(ui::Tone::Dim, &format!("[bound on the overlay, daemon pid {daemon}]")),
             ));
+            if !at.is_empty() {
+                ui::say(&ui::paint(ui::Tone::Dim, &format!("    listening on {at}")));
+            }
             // Without a TUN, peers reach this port as <this-device> through
             // their SOCKS proxy, and this side reaches theirs the same way; say how.
             if let Some(p) = crate::proxy_state::current() {
@@ -315,18 +679,20 @@ pub async fn unexpose_cmd(port: u16) -> Result<()> {
 async fn print_list() -> Result<()> {
     let cfg = load();
     if cfg.is_empty() {
-        ui::say(&ui::paint(ui::Tone::Dim, "  no ports exposed. try: tunlion expose 8080"));
+        ui::say(&ui::paint(ui::Tone::Dim, &format!("  no ports exposed. try: tunlion expose 8080 --peer {PEER_MINE}")));
         return Ok(());
     }
     let daemon = crate::daemon_alive();
     let state = bound_state(daemon);
     let l3 = crate::l3_state::current().await;
     let l3_ready = crate::l3_state::is_ready(&l3);
-    ui::say("  exposed on this device's overlay address:");
+    let runners = runners_in(&reachers());
+    ui::say("  exposed on this device's overlay addresses:");
     for b in cfg {
         // Distinguish REQUESTED from SERVED. Printing "exposed" for a port that
         // never bound is what let addr+expose look trustworthy with no endpoint.
-        let mark = if crate::expose::bound_now(&state, &b, l3_ready) {
+        let bound = crate::expose::bound_now(&state, &b, l3_ready);
+        let mark = if bound {
             ui::paint(ui::Tone::Ok, "[bound]").to_string()
         } else if let Some(why) = state.errors.get(&b.port) {
             ui::paint(ui::Tone::Err, &format!("[NOT bound: {why}]")).to_string()
@@ -340,12 +706,21 @@ async fn print_list() -> Result<()> {
             ui::paint(ui::Tone::Warn, "[NOT bound: no live listener]").to_string()
         };
         ui::say(&format!(
-            "    :{} {} {}  ({}) {mark}",
+            "    :{} {} {}  (reachable by {}) {mark}",
             b.port,
             ui::glyph_arrow(),
             b.target,
-            scope_str(&b.peers)
+            reach_text(&b.peers, runners)
         ));
+        if bound {
+            let at = where_text(&state, b.port);
+            if !at.is_empty() {
+                ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
+            }
+        }
+        if let Some(flag) = legacy_flag(&b) {
+            ui::say(&ui::paint(ui::Tone::Warn, &format!("      {flag}")));
+        }
     }
     Ok(())
 }
@@ -389,17 +764,29 @@ mod imp {
     use anyhow::Result;
     use filament_peerloop::mesh::MeshTunnel;
     use std::collections::HashMap;
+    use std::net::IpAddr;
     use std::sync::Arc;
     use tokio::net::TcpStream;
     use tokio::sync::Mutex;
     use tokio::task::JoinHandle;
+
+    /// Per port, the overlay addresses it listens on and, per address that
+    /// did not bind, why. Both sorted, so the same state is the same record.
+    pub(super) type AddrMap = std::collections::BTreeMap<u16, Vec<String>>;
+    pub(super) type AddrErrors = std::collections::BTreeMap<u16, std::collections::BTreeMap<String, String>>;
 
     /// Record the ports THIS daemon has bound right now, plus why any requested
     /// port failed (see `bound_state`). An error is evidence, not a log line: the
     /// `expose` command reads it to fail loudly instead of claiming success.
     /// This is the record's text, with the maps in port order so the same state
     /// always reads the same (`record_bound` compares it). Pure.
-    fn bound_record(ports: &[u16], bindings: &HashMap<u16, Binding>, errors: &HashMap<u16, String>) -> String {
+    pub(super) fn bound_record(
+        ports: &[u16],
+        bindings: &HashMap<u16, Binding>,
+        errors: &HashMap<u16, String>,
+        addrs: &AddrMap,
+        addr_errors: &AddrErrors,
+    ) -> String {
         let bindings: std::collections::BTreeMap<_, _> = bindings.iter().collect();
         let errors: std::collections::BTreeMap<_, _> = errors.iter().collect();
         serde_json::json!({
@@ -407,6 +794,8 @@ mod imp {
             "ports": ports,
             "bindings": bindings,
             "errors": errors,
+            "addrs": addrs,
+            "addrErrors": addr_errors,
         })
         .to_string()
     }
@@ -426,90 +815,150 @@ mod imp {
         }
     }
 
-    /// Owns the live overlay listeners (one per exposed port) and reconciles them
-    /// against `expose.json` on demand. Keyed by port; each value pairs the binding
-    /// that spawned the listener (to detect changes) with its task handle.
+    /// One exposed port: the binding that spawned it, and one listener task
+    /// per overlay address it is bound on.
+    struct Served {
+        binding: Binding,
+        on: HashMap<IpAddr, JoinHandle<()>>,
+    }
+
+    /// Owns the live overlay listeners (one per exposed port and overlay
+    /// address) and reconciles them against `expose.json` and the device's
+    /// current overlay addresses on demand.
     pub struct Exposer {
         l3: Arc<dyn MeshTunnel>,
-        active: Mutex<HashMap<u16, (Binding, JoinHandle<()>)>>,
+        active: Mutex<HashMap<u16, Served>>,
         /// The bound record this process last wrote (see `record_bound`).
         recorded: std::sync::Mutex<Option<String>>,
+        /// The bind failures last said, so a failure retried every second is
+        /// said once, and again only when it changes.
+        said: std::sync::Mutex<std::collections::BTreeMap<(u16, IpAddr), String>>,
     }
 
     impl Exposer {
         pub fn new(l3: Arc<dyn MeshTunnel>) -> Arc<Exposer> {
-            Arc::new(Exposer { l3, active: Mutex::new(HashMap::new()), recorded: std::sync::Mutex::new(None) })
+            Arc::new(Exposer {
+                l3,
+                active: Mutex::new(HashMap::new()),
+                recorded: std::sync::Mutex::new(None),
+                said: std::sync::Mutex::new(Default::default()),
+            })
         }
 
-        /// Differential reconcile against `expose.json`: leave unchanged ports
-        /// serving untouched, drop removed/changed ones (awaiting each task's exit
-        /// so its socket is released before any rebind on the same port), then bind
-        /// the new/changed ones. In-flight proxied connections are separate tasks
-        /// and survive. Returns the port count now bound.
+        /// Differential reconcile against `expose.json` and the device's
+        /// overlay addresses (`MeshTunnel::listen_addrs`, read now, so a port
+        /// follows an address that appears or goes away): leave unchanged
+        /// listeners serving untouched, drop removed/changed ports and
+        /// addresses the device no longer has (awaiting each task's exit so its
+        /// socket is released before any rebind), then bind every wanted
+        /// address not yet bound, retrying a failed one on the next tick.
+        /// In-flight proxied connections are separate tasks and survive.
+        /// Returns the port count now bound on at least one address.
         pub async fn reconcile(self: &Arc<Self>) -> usize {
             let want: HashMap<u16, Binding> = load().into_iter().map(|b| (b.port, b)).collect();
+            let addrs = self.l3.listen_addrs();
             let mut active = self.active.lock().await;
             // Every exposed port relays to a target off the overlay, so the
             // gate asks it as a localhost port (a share or shell), never by the
             // LAN rule. Record a port before its listener binds; clear it only
             // after its listener is gone.
-            let relayed = |active: &HashMap<u16, (Binding, JoinHandle<()>)>| {
+            let relayed = |active: &HashMap<u16, Served>| {
                 want.keys().chain(active.keys()).copied().collect::<Vec<u16>>()
             };
             filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
-            // Drop listeners that are gone or whose binding changed. AWAIT the task
+            // Drop ports that are gone or whose binding changed. AWAIT the task
             // after abort so the listening socket is fully closed before we might
             // rebind the same overlay addr:port below (abort alone is async, so an
             // immediate rebind would race and fail with "address in use").
             let stale: Vec<u16> = active
                 .iter()
-                .filter(|(p, (b, _))| want.get(p) != Some(b))
+                .filter(|(p, s)| want.get(p) != Some(&s.binding))
                 .map(|(p, _)| *p)
                 .collect();
             for p in stale {
-                if let Some((_, jh)) = active.remove(&p) {
-                    jh.abort();
-                    let _ = jh.await;
+                if let Some(s) = active.remove(&p) {
+                    for (_, jh) in s.on {
+                        jh.abort();
+                        let _ = jh.await;
+                    }
                 }
             }
-            // Bind the ports that are new or changed (unchanged ones are still in
-            // `active` and were skipped above).
             let mut errors: HashMap<u16, String> = HashMap::new();
-            for (port, b) in want.clone() {
-                if active.contains_key(&port) {
-                    continue;
-                }
-                match self.clone().spawn(b.clone()).await {
-                    Ok(jh) => {
-                        active.insert(port, (b, jh));
+            let mut addr_errors: AddrErrors = Default::default();
+            let mut failures: std::collections::BTreeMap<(u16, IpAddr), String> = Default::default();
+            for (port, b) in want.iter() {
+                let have: Vec<IpAddr> = active.get(port).map(|s| s.on.keys().copied().collect()).unwrap_or_default();
+                let (bind, gone) = super::addr_plan(&addrs, &have);
+                if let Some(s) = active.get_mut(port) {
+                    for a in gone {
+                        if let Some(jh) = s.on.remove(&a) {
+                            jh.abort();
+                            let _ = jh.await;
+                        }
                     }
-                    Err(e) => {
-                        let why = e.to_string();
+                }
+                for a in bind {
+                    match self.clone().spawn(b.clone(), a).await {
+                        Ok(jh) => {
+                            active
+                                .entry(*port)
+                                .or_insert_with(|| Served { binding: b.clone(), on: HashMap::new() })
+                                .on
+                                .insert(a, jh);
+                        }
+                        Err(e) => {
+                            let why = e.to_string();
+                            addr_errors.entry(*port).or_default().insert(a.to_string(), why.clone());
+                            failures.insert((*port, a), why);
+                        }
+                    }
+                }
+                if active.get(port).is_none_or(|s| s.on.is_empty()) {
+                    active.remove(port);
+                    let why = match addr_errors.get(port) {
+                        Some(m) if !m.is_empty() => m.iter().map(|(a, w)| format!("{a}: {w}")).collect::<Vec<_>>().join("; "),
+                        _ => "this device has no overlay address".to_string(),
+                    };
+                    errors.insert(*port, why);
+                }
+            }
+            {
+                let mut said = self.said.lock().unwrap_or_else(|p| p.into_inner());
+                for ((port, a), why) in &failures {
+                    if said.get(&(*port, *a)) != Some(why) {
                         crate::ui::say(&crate::ui::paint(
                             crate::ui::Tone::Warn,
-                            &format!("  expose :{port} failed: {why}"),
+                            &format!("  expose :{port} could not listen on {a}: {why}"),
                         ));
-                        errors.insert(port, why);
                     }
                 }
+                *said = failures;
             }
             filament_peerloop::access_gate::set_relayed_ports(relayed(&active));
             let mut ports: Vec<u16> = active.keys().copied().collect();
             ports.sort_unstable();
             let bindings: HashMap<u16, Binding> =
-                active.iter().map(|(p, (b, _))| (*p, b.clone())).collect();
-            let text = bound_record(&ports, &bindings, &errors);
+                active.iter().map(|(p, s)| (*p, s.binding.clone())).collect();
+            let bound_addrs: AddrMap = active
+                .iter()
+                .map(|(p, s)| {
+                    let mut v: Vec<IpAddr> = s.on.keys().copied().collect();
+                    v.sort_by_key(|a| (a.is_ipv4(), *a));
+                    (*p, v.iter().map(|a| a.to_string()).collect())
+                })
+                .collect();
+            let text = bound_record(&ports, &bindings, &errors, &bound_addrs, &addr_errors);
             record_bound(&mut self.recorded.lock().unwrap_or_else(|p| p.into_inner()), text);
             active.len()
         }
 
-        async fn spawn(self: Arc<Self>, b: Binding) -> Result<JoinHandle<()>> {
-            // Mode-agnostic listen on the overlay: a kernel TcpListener bound on the
-            // overlay IP, or the userspace smoltcp listener (TUN-free). The accept +
-            // splice below is identical either way.
+        async fn spawn(self: Arc<Self>, b: Binding, addr: IpAddr) -> Result<JoinHandle<()>> {
+            // Mode-agnostic listen on ONE overlay address: a kernel TcpListener
+            // bound to it, or the userspace smoltcp listener (TUN-free). The
+            // accept + splice below is identical either way.
             let listener = self
                 .l3
-                .bind(b.port)
+                .bind_on(addr, b.port)
                 .await
                 .map_err(|e| anyhow::anyhow!(e))?;
             let jh = tokio::spawn(async move {
@@ -550,10 +999,25 @@ mod imp {
             let rev: HashMap<u16, Binding> = ports.iter().rev().map(|p| (*p, b(*p))).collect();
             let errs: HashMap<u16, String> = HashMap::from([(9001, "in use".into()), (9002, "denied".into())]);
             let errs2: HashMap<u16, String> = HashMap::from([(9002, "denied".into()), (9001, "in use".into())]);
-            assert_eq!(bound_record(&ports, &fwd, &errs), bound_record(&ports, &rev, &errs2));
+            let none = AddrMap::new();
+            let no_errs = AddrErrors::new();
+            assert_eq!(
+                bound_record(&ports, &fwd, &errs, &none, &no_errs),
+                bound_record(&ports, &rev, &errs2, &none, &no_errs)
+            );
             let mut changed = rev.clone();
             changed.insert(8000, Binding { port: 8000, target: "127.0.0.1:1".into(), peers: None });
-            assert_ne!(bound_record(&ports, &fwd, &errs), bound_record(&ports, &changed, &errs));
+            assert_ne!(
+                bound_record(&ports, &fwd, &errs, &none, &no_errs),
+                bound_record(&ports, &changed, &errs, &none, &no_errs)
+            );
+            // An address appearing or going away is a different record.
+            let both: AddrMap = [(8000, vec!["fdf1::1".to_string(), "198.18.0.1".to_string()])].into();
+            let v6: AddrMap = [(8000, vec!["fdf1::1".to_string()])].into();
+            assert_ne!(
+                bound_record(&ports, &fwd, &errs, &both, &no_errs),
+                bound_record(&ports, &fwd, &errs, &v6, &no_errs)
+            );
         }
     }
 }
@@ -573,9 +1037,123 @@ mod tests {
 
     #[test]
     fn scope_rendering() {
-        assert_eq!(scope_str(&None), "any paired device");
-        assert_eq!(scope_str(&Some(vec![])), "any paired device");
-        assert_eq!(scope_str(&Some(vec!["a".into(), "b".into()])), "a,b");
+        assert_eq!(reach_text(&None, 2), "everyone incl. 2 runners");
+        assert_eq!(reach_text(&Some(vec![]), 1), "everyone incl. 1 runner");
+        assert_eq!(reach_text(&Some(vec!["a".into(), "b".into()]), 0), "a, b");
+        assert_eq!(reach_text(&Some(vec!["MINE".into()]), 3), "mine");
+        assert_eq!(reach_text(&Some(vec!["mine".into(), "ana-phone".into()]), 3), "mine, ana-phone");
+        assert_eq!(reach_text(&Some(vec!["all".into()]), 0), "everyone incl. 0 runners");
+        assert_eq!(reach_text(&Some(vec!["laptop".into(), "All".into()]), 4), "everyone incl. 4 runners");
+    }
+
+    fn r(name: &str, seed: u8, kind: Kind) -> Reacher {
+        Reacher { name: name.into(), key: [seed; 32], kind }
+    }
+
+    #[test]
+    fn devices_are_classified_own_person_runner() {
+        assert_eq!(classify(true, Some("device"), false), Kind::Own);
+        assert_eq!(classify(true, None, false), Kind::Own, "an own device from before the record");
+        assert_eq!(classify(true, Some("person"), false), Kind::Person);
+        assert_eq!(classify(false, Some("device"), false), Kind::Person, "another owner's device");
+        assert_eq!(classify(true, Some("device"), true), Kind::Runner);
+        assert_eq!(classify(false, None, true), Kind::Runner);
+        let mut v = vec![r("zeta", 1, Kind::Runner), r("bob", 2, Kind::Person), r("mac", 3, Kind::Own), r("air", 4, Kind::Own)];
+        sort_reachers(&mut v);
+        let names: Vec<&str> = v.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["air", "mac", "bob", "zeta"], "own devices first, then people, then runners");
+        assert_eq!(own_keys(&v), vec![[4; 32], [3; 32]]);
+    }
+
+    /// The picker starts with the owner's own devices ticked and everyone
+    /// unticked; its answer is saved as `mine`, names, or `all`.
+    #[test]
+    fn the_picker_preselects_own_devices_and_saves_keywords() {
+        let v = vec![r("air", 4, Kind::Own), r("mac", 3, Kind::Own), r("ana-phone", 2, Kind::Person), r("ci-7", 1, Kind::Runner)];
+        let ticks = initial_ticks(&v);
+        assert_eq!(ticks, [true, true, false, false]);
+        assert_eq!(peers_from_ticks(&v, &ticks, false), Some(vec!["mine".to_string()]));
+        assert_eq!(
+            peers_from_ticks(&v, &[true, true, true, false], false),
+            Some(vec!["mine".to_string(), "ana-phone".to_string()])
+        );
+        assert_eq!(peers_from_ticks(&v, &[true, false, true, false], false), Some(vec!["air".to_string(), "ana-phone".to_string()]));
+        assert_eq!(peers_from_ticks(&v, &[false; 4], false), None, "nothing ticked publishes nothing");
+        assert_eq!(peers_from_ticks(&v, &[false; 4], true), Some(vec!["all".to_string()]));
+        assert_eq!(peers_from_ticks(&[], &[], false), None);
+        // Rows: names first, what each device is, the everyone row unticked with its warning.
+        assert_eq!(picker_row(&v[0], true, 9), "[x] air        your device");
+        assert_eq!(picker_row(&v[2], false, 9), "[ ] ana-phone  someone else's device");
+        assert_eq!(everyone_row(false), "[ ] Everyone in this mesh, including CI runners: any runner can connect");
+        assert_eq!(finish_row(2, false), "Publish to 2 devices");
+        assert_eq!(finish_row(1, false), "Publish to 1 device");
+        assert_eq!(finish_row(0, true), "Publish to everyone in this mesh");
+        assert_eq!(finish_row(0, false), "Publish (tick at least one device first)");
+    }
+
+    /// A pipe or script with no `--peer` is refused with a command that works
+    /// as printed: a real own-device name, the same `--to`.
+    #[test]
+    fn the_refusal_prints_a_working_command() {
+        let v = vec![r("bob", 2, Kind::Person), r("air", 4, Kind::Own)];
+        assert_eq!(
+            refusal_text(4096, "127.0.0.1:4096", &v),
+            "Nothing was published. Say who can reach it:  tunlion expose 4096 --peer air"
+        );
+        assert_eq!(
+            refusal_text(4096, "10.0.0.5:80", &v),
+            "Nothing was published. Say who can reach it:  tunlion expose 4096 --to 10.0.0.5:80 --peer air"
+        );
+        assert_eq!(
+            refusal_text(8080, "127.0.0.1:8080", &[r("bob", 2, Kind::Person)]),
+            "Nothing was published. Say who can reach it:  tunlion expose 8080 --peer <device>",
+            "a placeholder only where no own device is known"
+        );
+        for t in [refusal_text(4096, "127.0.0.1:4096", &v), all_warning(4096, 2), legacy_flag(&Binding { port: 1, target: "127.0.0.1:1".into(), peers: None }).unwrap()] {
+            assert!(!t.contains('\u{2014}'), "no em dash: {t}");
+            assert!(!t.chars().any(|c| "\u{25cf}\u{2713}\u{2717}\u{26a0}\u{2192}".contains(c)), "no decorative glyph: {t}");
+        }
+    }
+
+    #[test]
+    fn a_port_saved_without_peers_is_flagged_with_the_narrowing_command() {
+        let legacy = Binding { port: 4096, target: "127.0.0.1:4096".into(), peers: None };
+        assert_eq!(
+            legacy_flag(&legacy).as_deref(),
+            Some(":4096 is reachable by everyone including CI runners:  tunlion expose 4096 --peer mine")
+        );
+        let elsewhere = Binding { port: 80, target: "127.0.0.1:8080".into(), peers: Some(vec![]) };
+        assert_eq!(
+            legacy_flag(&elsewhere).as_deref(),
+            Some(":80 is reachable by everyone including CI runners:  tunlion expose 80 --to 127.0.0.1:8080 --peer mine"),
+            "the command keeps the target"
+        );
+        assert_eq!(legacy_flag(&Binding { peers: Some(vec!["all".into()]), ..legacy.clone() }), None, "an explicit all is a choice");
+        assert_eq!(legacy_flag(&Binding { peers: Some(vec!["mine".into()]), ..legacy }), None);
+        assert_eq!(all_warning(4096, 2), "Everyone in this mesh can reach :4096, including 2 CI runners and any runner added later.");
+    }
+
+    /// A port listens on every overlay address the device has, and follows
+    /// them: a new address is bound, a gone one dropped, the rest untouched.
+    #[test]
+    fn the_bind_plan_follows_the_overlay_addresses() {
+        let v6: std::net::IpAddr = "fd00::1".parse().unwrap();
+        let v4: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        assert_eq!(addr_plan(&[v6, v4], &[]), (vec![v6, v4], vec![]), "both families, from nothing");
+        assert_eq!(addr_plan(&[v6, v4], &[v6]), (vec![v4], vec![]), "the v4 address appeared");
+        assert_eq!(addr_plan(&[v6], &[v6, v4]), (vec![], vec![v4]), "the v4 address went away");
+        assert_eq!(addr_plan(&[v6, v4], &[v4, v6]), (vec![], vec![]), "in sync: nothing to do");
+    }
+
+    #[test]
+    fn where_text_names_each_family_and_each_failure() {
+        let mut st = BoundState::default();
+        st.addrs.insert(4096, vec!["fd00::1".into(), "198.51.100.1".into()]);
+        assert_eq!(where_text(&st, 4096), "[fd00::1]:4096, 198.51.100.1:4096");
+        st.addrs.insert(4096, vec!["fd00::1".into()]);
+        st.addr_errors.insert(4096, [("198.51.100.1".to_string(), "address not available".to_string())].into());
+        assert_eq!(where_text(&st, 4096), "[fd00::1]:4096, not on 198.51.100.1:4096 (address not available)");
+        assert_eq!(where_text(&st, 1), "");
     }
 
     /// The bug this closes: a saved request with no endpoint used to print
@@ -591,6 +1169,7 @@ mod tests {
             ports: vec![9110],
             bindings: [(9110, want.clone())].into_iter().collect(),
             errors: Default::default(),
+            ..Default::default()
         };
         assert_eq!(classify_bind(&bound, &want, true), BindOutcome::Bound);
         // A bound RECORD is not enough when the endpoint is gone: this is the
@@ -609,6 +1188,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         };
         assert_eq!(
             classify_bind(&refused, &want, true),
@@ -706,6 +1286,7 @@ mod tests {
             ports: vec![8080],
             bindings: [(8080, b.clone())].into_iter().collect(),
             errors: Default::default(),
+            ..Default::default()
         };
         assert!(bound_now(&state, &b, true));
         assert!(!bound_now(&state, &b, false), "L3 down means NOT bound");
