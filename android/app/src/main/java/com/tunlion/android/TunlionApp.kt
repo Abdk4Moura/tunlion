@@ -58,7 +58,7 @@ fun TunlionTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT }
 
 @Composable
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
@@ -73,6 +73,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var loadFailed by remember { mutableStateOf(false) }
     var removalOutcome by remember { mutableStateOf<CoreRemovalNotice?>(null) }
     var capabilityOutcome by remember { mutableStateOf<CoreCapabilityNotice?>(null) }
+    // The core's consent question after an own-device join, and the person's answer.
+    var ownerQuestion by rememberSaveable { mutableStateOf<String?>(null) }
+    var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -129,6 +132,66 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             } catch (_: Exception) {
                 notice = "That action could not finish. Your existing devices have not been changed."
             } finally { busy = false }
+        }
+    }
+
+    // A join that may carry the core's owner question. The question comes
+    // first: nothing else is shown until the person answers it.
+    fun performJoin(bytes: ByteArray, name: String) {
+        if (busy) return
+        busy = true
+        notice = null
+        operation = scope.launch {
+            try {
+                when (val result = core.joinInvitation(bytes, name)) {
+                    is CoreJoinOutcome.Joined -> {
+                        status = core.refresh()
+                        val question = result.ownerConsent
+                        if (question == null) navigate(Screen.HOME) else {
+                            ownerQuestion = question
+                            consentOutcome = null
+                            navigate(Screen.CONSENT)
+                        }
+                    }
+                    is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice = "That action could not finish. Your existing devices have not been changed."
+            } finally { busy = false }
+        }
+    }
+
+    // Only the Yes button sends yes. A failed answer keeps the question.
+    fun answerOwner(yes: Boolean) {
+        if (busy || ownerQuestion == null) return
+        busy = true
+        scope.launch {
+            consentOutcome = try {
+                when (val answer = core.answerOwner(yes)) {
+                    is CoreOwnerAnswer.Answered -> when {
+                        !yes -> ConsentOutcome.DECLINED
+                        answer.recorded -> ConsentOutcome.ACCEPTED
+                        else -> ConsentOutcome.NOT_WAITING
+                    }
+                    is CoreOwnerAnswer.Failed -> ConsentOutcome.FAILED
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { ConsentOutcome.FAILED }
+            finally { busy = false }
+            if (consentOutcome != ConsentOutcome.FAILED) ownerQuestion = null
+        }
+    }
+
+    // Leaving an unanswered question answers No (the default). After an
+    // answer, Back goes home rather than to the join screen.
+    fun leaveConsent() {
+        if (busy) return
+        if (ownerQuestion != null) answerOwner(false) else {
+            consentOutcome = null
+            navigate(Screen.HOME)
         }
     }
 
@@ -214,7 +277,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Icon(Icons.Outlined.Settings, "Settings")
                 }
             } else {
-                IconButton(onClick = { if (!busy) { notice = null; navigation.popBackStack() } }, enabled = !busy) {
+                IconButton(onClick = {
+                    if (destination == Screen.CONSENT) leaveConsent()
+                    else if (!busy) { notice = null; navigation.popBackStack() }
+                }, enabled = !busy) {
                     Icon(Icons.Outlined.ArrowBack, "Back")
                 }
                 Text(when (destination) {
@@ -225,6 +291,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.SEND -> "Send a file"
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
+                    Screen.CONSENT -> ConsentStrings.TITLE
                     else -> "Tunlion"
                 }, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -308,7 +375,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
-                                perform({ core.joinInvitation(bytes, name) }) { navigate(Screen.HOME) }
+                                performJoin(bytes, name)
                             })
                         Screen.SETUP -> {
                             Title("Make this phone yours.", "Your identity lives on this phone. No account or sign-in.")
@@ -338,6 +405,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             } else RecoveryScreen(phrase, busy) {
                                 perform({ core.confirmIdentity(phrase) }) { navigate(Screen.HOME) }
                             }
+                        }
+                        Screen.CONSENT -> {
+                            BackHandler(enabled = !busy) { leaveConsent() }
+                            OwnerConsentScreen(ownerQuestion, consentOutcome, busy,
+                                onAnswer = { yes -> answerOwner(yes) },
+                                onDone = { consentOutcome = null; navigate(Screen.HOME) })
                         }
                         Screen.FILES -> FilesScreen(status, busy, onReceive = { code -> requestNotifications(); perform({ core.receiveCode(code) }) },
                             onMakeCode = { selectedDevice = null; navigate(Screen.SEND) },
@@ -1021,7 +1094,7 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
     }
 }
 
-@Composable private fun SecondaryText(text: String) {
+@Composable internal fun SecondaryText(text: String) {
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 21.sp)
 }
 
@@ -1051,10 +1124,12 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
 
 private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, RoundedCornerShape(7.dp)))
 
-@Composable private fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+@Composable internal fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, spoken: String? = null,
+    onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val showProgress = delayedBusy(busy)
-    Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+    Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
+        .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier),
         shape = RoundedCornerShape(7.dp), colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
         if (showProgress) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
