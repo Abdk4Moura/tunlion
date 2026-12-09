@@ -147,7 +147,7 @@ pub(crate) async fn key_create_cmd(
     if auth.owner_device && !can_prompt {
         return Err(err(
             ExitKind::Denied,
-            "key create without a terminal cannot sign with the on-disk --owner-device key; run it interactively, or pass --phrase-file or --assertion-file",
+            "key create without a terminal cannot sign with the on-disk --primary-device key; run it interactively, or pass --phrase-file or --assertion-file",
         ));
     }
     let config_dir = crate::settings::config_dir();

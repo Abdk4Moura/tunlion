@@ -1350,7 +1350,7 @@ device's local settings or switches.
   object states and never where the key is held: the recovery phrase is rank 3,
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
-  word for people, not a rule), owner-device keys rank 1. On macOS the CLI
+  word for people, not a rule), owner keys rank 1. On macOS the CLI
   creates that key with `owner add-passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
@@ -1386,8 +1386,8 @@ device's local settings or switches.
   phrase's, the key's own, others'); differing declarations in the deciding
   tier poison the key, a key only other keys declared counts once it
   declares itself (its own declaration decides only where it agrees with a
-  live key that added it), and only live declarations make an owner device.
-  An owner-device key added by another key before keys declared themselves
+  live key that added it), and only live declarations make a primary device.
+  An owner key added by another key before keys declared themselves
   counts again once the device holding it declares it, agreeing with a live
   key that added it: the device does so when it next opens its access store
   (any `tunlion owner` command) and at `tunlion up`, so the daemon path
@@ -1436,7 +1436,7 @@ device's local settings or switches.
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
   and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose
-  "only what I expose", the default on owner devices; key-joined devices reach
+  "only what I expose", the default on primary devices; key-joined devices reach
   only what grants name. The stateful per-peer inbound filter enforces this: a
   foreign source passes only as the return of a flow we opened through that
   peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface

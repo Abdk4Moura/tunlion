@@ -198,7 +198,7 @@ pub(crate) fn owner_device_shell_text(reason: &str, peer: &str, me: &str) -> Opt
     let why = text.strip_prefix("x refused: ")?;
     reason.trim().ends_with(why).then(|| {
         format!(
-            "'{peer}' is an owner device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
+            "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
         )
     })
 }
@@ -630,7 +630,7 @@ mod tests {
         let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
         assert_eq!(r.code, Code::NotGranted);
         let text = explain("exec", "desk", &r.reason, Some(r.code), Some("laptop"));
-        let want = "'desk' is an owner device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
+        let want = "'desk' is a primary device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
         assert_eq!(text.lines().nth(1).map(str::trim), Some(want), "{text}");
         assert_eq!(text.lines().count(), 2, "one head and one line of prose: {text}");
         assert!(!text.contains("tunlion "), "no command to copy: {text}");

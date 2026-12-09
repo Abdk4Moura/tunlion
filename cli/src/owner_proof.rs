@@ -636,7 +636,7 @@ pub(crate) fn check_cred_removal_allowed(
             if needs == 3 {
                 "removing a passkey or a primary-device key needs the recovery phrase"
             } else {
-                "an owner-device key (rank 1) cannot remove owner credentials; sign with a passkey, this device's primary key, or the recovery phrase"
+                "an owner key (rank 1) cannot remove owner credentials; sign with a passkey or the recovery phrase"
             },
         ));
     }
@@ -975,10 +975,10 @@ fn save_webauthn_counters(config_dir: &Path, counters: &BTreeMap<String, u32>) -
 fn new_owner_device_key() -> Result<(Zeroizing<Vec<u8>>, [u8; 32])> {
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
-        .map_err(|_| anyhow!("generate owner-device keypair"))?;
+        .map_err(|_| anyhow!("generate owner keypair"))?;
     let pkcs8_bytes = Zeroizing::new(pkcs8.as_ref().to_vec());
     let kp = Ed25519KeyPair::from_pkcs8(&pkcs8_bytes)
-        .map_err(|_| anyhow!("parse generated owner-device key"))?;
+        .map_err(|_| anyhow!("parse generated owner key"))?;
     let pub_bytes: [u8; 32] = kp
         .public_key()
         .as_ref()
@@ -1139,7 +1139,7 @@ pub(crate) fn foreign_add_needs_phrase(auth: &OwnerAuthArgs, key_hex: &str) -> R
             ExitKind::Denied,
             format!(
                 "the new key {} is not on this device, so it cannot sign its own declaration: it counts only if the recovery \
-                 phrase approves its addition. Run the same command again without --owner-device, --assertion-file or \
+                 phrase approves its addition. Run the same command again without --primary-device, --assertion-file or \
                  --challenge, and confirm with the recovery phrase (at the prompt, or with --phrase-file -)",
                 &key_hex[..16.min(key_hex.len())]
             ),
@@ -1158,7 +1158,7 @@ pub(crate) fn local_add_needs_phrase(auth: &OwnerAuthArgs) -> Result<()> {
         return Err(err(
             ExitKind::Denied,
             "adding the Touch ID key needs the recovery phrase: the key is created here and declares itself, and the phrase is \
-             what approves its addition. Run the same command again without --owner-device, --assertion-file or --challenge, and \
+             what approves its addition. Run the same command again without --primary-device, --assertion-file or --challenge, and \
              confirm with the recovery phrase (at the prompt, or with --phrase-file -)",
         ));
     }
@@ -1272,11 +1272,11 @@ fn add_local_owner_device_key(
     ps.insert_signed(&signed.0).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     // The new key declares itself (KEYDECL): a key only other keys declared
     // does not count, unless the phrase declared it.
-    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner-device key"))?;
+    let kp = Ed25519KeyPair::from_pkcs8(&pkcs8).map_err(|_| anyhow!("parse generated owner key"))?;
     ps.insert_signed(&self_declaration(obj, &kp)).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     let key_file = write_owner_device_key_file(config_dir, &pkcs8).with_context(|| {
         format!(
-            "owner-device key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
+            "owner key {} was added but its key file could not be written; remove it with `tunlion owner remove {}`",
             &hex::encode(pub_bytes)[..16],
             cred_word(&creds, &hex::encode(pub_bytes), label)
         )
@@ -1314,10 +1314,10 @@ fn load_owner_device_key(config_dir: &Path) -> Result<Ed25519KeyPair> {
     let path = owner_device_key_path(config_dir);
     let raw = Zeroizing::new(
         std::fs::read(&path)
-            .with_context(|| format!("owner-device key not found at {}", path.display()))?,
+            .with_context(|| format!("owner key not found at {}", path.display()))?,
     );
     Ed25519KeyPair::from_pkcs8(&raw)
-        .map_err(|_| anyhow!("corrupt owner-device key at {}", path.display()))
+        .map_err(|_| anyhow!("corrupt owner key at {}", path.display()))
 }
 
 /// The only accepted `--phrase-file` value: `-`, standard input. A path
@@ -1471,20 +1471,20 @@ fn sign_with_owner_auth_for(
         if !allow_rank1 {
             return Err(err(
                 ExitKind::Denied,
-                "an owner-device key (rank 1) cannot authorize this operation; provide a passkey or recovery phrase (rank 2)",
+                "an owner key (rank 1) cannot authorize this operation; provide a passkey or recovery phrase (rank 2)",
             ));
         }
         if self_dev.is_none() {
             return Err(err(
                 ExitKind::Denied,
-                "this device's identity could not be read, so its owner-device key cannot be checked",
+                "this device's identity could not be read, so its owner key cannot be checked",
             ));
         }
         let kp = offered_owner_device_key(config_dir, ps, self_dev).ok_or_else(|| {
             err(
                 ExitKind::Denied,
                 format!(
-                    "the key at {} is not a live owner-device credential held on this device (see `tunlion owner list`)",
+                    "the key at {} is not a live owner key held on this device (see `tunlion owner list`)",
                     owner_device_key_path(config_dir).display()
                 ),
             )
@@ -1530,7 +1530,7 @@ fn sign_with_owner_auth_for(
                 }
                 PromptedSigner::OwnerDevice => {
                     let Some(kp) = owner_device.as_ref() else { continue };
-                    if !confirm_yes_no("  Sign with this device's owner-device key? [Y/n]: ", true)? {
+                    if !confirm_yes_no("  Sign with this device's owner key? [Y/n]: ", true)? {
                         continue;
                     }
                     let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
@@ -1555,7 +1555,7 @@ fn sign_with_owner_auth_for(
 
     if allow_rank1 {
         bail_usage!(
-            "owner proof required in non-interactive mode: pipe the phrase to --phrase-file -, or pass --owner-device or --assertion-file <path>"
+            "owner proof required in non-interactive mode: pipe the phrase to --phrase-file -, or pass --primary-device or --assertion-file <path>"
         );
     } else {
         bail_usage!(
@@ -2160,7 +2160,7 @@ fn validate_accept_join_policy(
     }
     if auth.owner_device || auth.phrase_file.is_some() || auth.assertion_file.is_some() {
         bail_usage!(
-            "accept-join without its confirmation prompt signs nothing: it queues the enrolment for `tunlion pending confirm`; drop --owner-device, --phrase-file and --assertion-file"
+            "accept-join without its confirmation prompt signs nothing: it queues the enrolment for `tunlion pending confirm`; drop --primary-device, --phrase-file and --assertion-file"
         );
     }
     Ok(AcceptJoinMode::Queue)
@@ -2939,7 +2939,7 @@ pub(crate) async fn setup_cmd(
             }
         }
         if let Some(ref od) = owner_device_pub_hex {
-            ui::say(&format!("  owner device key added: {}", &od[..12]));
+            ui::say(&format!("  owner key added: {}", &od[..12]));
         }
         if let Some(ref pk) = passkey_hex {
             ui::say(&format!("  passkey added: {}", &pk[..12]));
@@ -3398,7 +3398,7 @@ pub(crate) async fn owner_cmd(
                 }));
             } else {
                 ui::say(&format!(
-                    "{} Added owner-device key '{}' ({}) on {}",
+                    "{} Added owner key '{}' ({}) on {}",
                     ui::paint(ui::Tone::Ok, "ok"),
                     label,
                     &key_hex[..16],
@@ -4239,7 +4239,7 @@ pub(crate) async fn join_mesh_cmd(
         ui::say(&format!("Joining mesh {mesh_id}"));
         ui::say(&format!("  device name: {joiner_name}"));
         ui::say(&format!("  device key:  {dev_hex}"));
-        ui::say("  Compare this device name and full key fingerprint on the owner device before confirming.");
+        ui::say("  Compare this device name and full key fingerprint on the primary device before confirming.");
     }
 
     let transport_context = crate::transport_context::for_root(&config_dir)?;
@@ -6337,7 +6337,7 @@ mod tests {
         // An unrecorded key file is not used.
         let (pkcs8, _) = new_owner_device_key().unwrap();
         write_owner_device_key_file(&dir.0, &pkcs8).unwrap();
-        assert!(sign(&ps, Some(&dev)).is_err(), "--owner-device signed with an unrecorded key file");
+        assert!(sign(&ps, Some(&dev)).is_err(), "--primary-device signed with an unrecorded key file");
         std::fs::remove_file(owner_device_key_path(&dir.0)).unwrap();
         // A live key held here signs; held on another device, or with no identity, it does not.
         let public = add_with_phrase(&dir, &mut ps, &phrase, dev);

@@ -153,9 +153,9 @@ pub(crate) fn owner_shell_warning(
             let line = crate::access_target::shown(&format!("{who} may open a shell on this device as you."));
             return Some(format!("{line}\n  {PRIMARY_SHELL_LINE}"));
         }
-        Target::Device(t) => (named(t, "that owner device"), "its user"),
-        Target::All => ("owner devices".to_string(), "their users"),
-        Target::Group(n) => (format!("owner devices in group {n}"), "their users"),
+        Target::Device(t) => (named(t, "that primary device"), "its user"),
+        Target::All => ("primary devices".to_string(), "their users"),
+        Target::Group(n) => (format!("primary devices in group {n}"), "their users"),
         _ => return None,
     };
     // "may" carries the conditionality: another rule (a freeze, a never switch,
@@ -880,11 +880,11 @@ mod tests {
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::All), &me, |_| true).as_deref(),
-            Some("that device may open a shell on owner devices as their users.")
+            Some("that device may open a shell on primary devices as their users.")
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Group("ci".into())), &me, |_| true).as_deref(),
-            Some("that device may open a shell on owner devices in group ci as their users.")
+            Some("that device may open a shell on primary devices in group ci as their users.")
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| false), None);
     }

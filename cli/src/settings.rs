@@ -294,7 +294,7 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "Over the overlay, reach only the ports this device shares with `tunlion expose`: on, off, or auto (on for an owner device). Off lets your fleet's devices reach anything listening here; paired devices outside the fleet always reach only shared ports.",
+            help: "Over the overlay, reach only the ports this device shares with `tunlion expose`: on, off, or auto (on for a primary device). Off lets your fleet's devices reach anything listening here; paired devices outside the fleet always reach only shared ports.",
         },
         Setting {
             key: "lockdown",

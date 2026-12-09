@@ -117,7 +117,7 @@ pub(crate) const NO_IDENTITY_MSG: &str =
 pub(crate) fn paired_only_hint(me: &str) -> String {
     let me = crate::refusal::word(me);
     format!(
-        "this device is paired, not yet one of anyone's devices. If it is yours: on your owner device run `tunlion add {me}`, then `tunlion join <code>` here"
+        "this device is paired, not yet one of anyone's devices. If it is yours: on your primary device run `tunlion add {me}`, then `tunlion join <code>` here"
     )
 }
 

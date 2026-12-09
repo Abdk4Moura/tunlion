@@ -344,7 +344,7 @@ pub fn scope_fits(_req: &HeldRequest, _requests: &[HeldRequest], _scope: &Scope)
 /// Who signed an answer to `req` ([`AnswerFrom`]), from the engine's view of
 /// devices and credentials.
 pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> AnswerFrom {
-    todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for an owner device")
+    todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for a primary device")
 }
 
 /// The state of `req` at `now`, from the held signed objects only.
