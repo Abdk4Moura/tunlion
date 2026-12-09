@@ -599,7 +599,7 @@ mod tests {
             return;
         };
         let staged = verified_helper_against(real, &pinned).unwrap();
-        let st = std::process::Command::new(&staged.path).arg("-c").arg("exit 7").env_clear().status().unwrap();
+        let st = crate::platform::command(&staged.path).arg("-c").arg("exit 7").env_clear().status().unwrap();
         assert_eq!(st.code(), Some(7), "the staged bytes ran");
         drop(staged);
         let e = verified_helper_against(real, &"0".repeat(64)).err().expect("a wrong pin stages nothing");
