@@ -25,6 +25,8 @@ impl RecvLoop<'_> {
             ref mut l2_muxes,
             #[cfg(unix)]
             ref sync_tasks,
+            #[cfg(unix)]
+            ref fleet,
             run: RunArgs {
                 #[cfg(unix)]
                 server,
@@ -121,6 +123,7 @@ impl RecvLoop<'_> {
                         log.say(&format!(
                             "lockdown on: {left} served session(s) still closing; ended {killed} process(es) they started"
                         ));
+                        crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;
                         req.reply(&json!({ "ok": true, "live": true, "left": left })).await;
                     } else {
                         // Off only with the owner's approval: a person's
@@ -132,6 +135,7 @@ impl RecvLoop<'_> {
                         match host.approve_lockdown_off(approval.as_ref()) {
                             Ok(()) => {
                                 log.say("lockdown off: approved by the owner");
+                                crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;
                                 req.reply(&json!({ "ok": true, "live": true })).await;
                             }
                             Err(why) => {

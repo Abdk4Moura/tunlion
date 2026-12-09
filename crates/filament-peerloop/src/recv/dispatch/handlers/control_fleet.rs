@@ -559,6 +559,13 @@ impl RecvLoop<'_> {
                         // (StoreDone::FleetIndexed), which sends it then.
                         if fresh {
                             crate::lan_glue::hello_if_proven(conn, &pid);
+                            // This device's lockdown, for its sibling's
+                            // devices list: information only.
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&crate::lockdown_remote::state_frame(crate::access_gate::lockdown()))
+                                    .await;
+                            }
                         }
                         if fresh {
                             // Proven petname when we have one; otherwise

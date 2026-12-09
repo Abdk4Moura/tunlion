@@ -320,6 +320,53 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     });
 }
 
+/// Ask the owner's own device `peer` for a lockdown-off challenge, or send it
+/// the owner's approval, and answer with its reply. Only over a link to a
+/// proven same-owner sibling; the reply is awaited off the event loop.
+#[cfg(unix)]
+pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
+    use crate::lockdown_remote as lr;
+    let control::ReqKind::RemoteLockdown { peer, approval } = &req.kind else {
+        return;
+    };
+    let (peer, approval) = (peer.clone(), approval.clone());
+    let Some((pid, t)) = warm_link_for(conn, &peer) else {
+        req.reject(&format!("no link to '{peer}' now; is it up?")).await;
+        return;
+    };
+    if !conn.link(&pid).is_some_and(|l| l.fleet_admitted()) {
+        req.reject(&format!("'{peer}' is not one of your own devices")).await;
+        return;
+    }
+    let (frame, kind) = match &approval {
+        None => (json!({ "type": lr::CHALLENGE_REQ }), lr::CHALLENGE),
+        Some(a) => (json!({ "type": lr::OFF, "approval": a }), lr::OFF_RESULT),
+    };
+    // The key this link proved: a challenge must name it, so a sibling cannot
+    // relay another device's challenge for the owner to sign.
+    let proven = conn.link(&pid).and_then(|l| l.identity_device_pub);
+    let answer = lr::expect(&pid, kind);
+    if t.send_control(&frame).await.is_err() {
+        req.reject(&format!("the link to '{peer}' closed")).await;
+        return;
+    }
+    tokio::spawn(async move {
+        match tokio::time::timeout(Duration::from_secs(5), answer).await {
+            Ok(Ok(mut v)) => {
+                if kind == lr::CHALLENGE && v.get("refused").is_none() {
+                    if let Err(why) = lr::check_named(&v, proven) {
+                        v = json!({ "refused": why });
+                    }
+                    v["link_device"] = json!(proven.map(hex::encode));
+                }
+                v["ok"] = json!(v.get("refused").is_none());
+                req.reply(&v).await;
+            }
+            _ => req.reject(&format!("'{peer}' did not answer")).await,
+        }
+    });
+}
+
 /// The route word for a link, the same in every daemon reply that carries
 /// one (`reach`, `list-warm`, a warm send). A direct QUIC link has its own
 /// label; a WebRTC link's path is whatever its selected ICE pair is, which is
@@ -419,7 +466,11 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 links[i]["route"] = json!(route);
             }
         }
-        req.reply(&json!({ "ok": true, "links": links, "refused": refused })).await;
+        // What each of the owner's own devices last said of its lockdown:
+        // information for `tunlion devices`, never an access decision.
+        let sibling_lockdown = crate::lockdown_remote::states();
+        req.reply(&json!({ "ok": true, "links": links, "refused": refused, "sibling_lockdown": sibling_lockdown }))
+            .await;
     });
 }
 
@@ -622,6 +673,7 @@ pub async fn handle_warm_req(
             crate::l2::warm_send::handle_warm_send(conn, probes, req).await
         }
         control::ReqKind::Ping { .. } => handle_warm_ping(conn, probes, req).await,
+        control::ReqKind::RemoteLockdown { .. } => handle_remote_lockdown(conn, req).await,
         // Bootstrap is dispatched before this (it defers its reply), so it never
         // reaches here; reject defensively so a future caller falls back to cold.
         control::ReqKind::Bootstrap { .. } => req.reject("bootstrap not handled here").await,

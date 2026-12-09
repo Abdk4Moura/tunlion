@@ -125,6 +125,95 @@ pub(crate) fn approve_here(approval: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 
+/// Sign `message` with a credential that needs a person, here: Touch ID when
+/// this Mac holds the key, else the recovery phrase. The prompts name what is
+/// approved ("turn lockdown off on <target>"), so a prompt another process
+/// started cannot pass for something else.
+fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str) -> Result<(PublicKey, Vec<u8>)> {
+    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+    let touch_id = crate::touchid::available() && crate::touchid::stored_public_key(dir).is_some();
+    let what = approves(target);
+    crate::ui::say(&format!("  {}", prompt_line(touch_id)));
+    if touch_id {
+        return crate::touchid::sign_bytes(dir, message, &what, &verifier);
+    }
+    let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
+    let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
+        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+    let sk = phrase.signing_key();
+    Ok((sk.public_key(), sk.sign(message).to_vec()))
+}
+
+/// `tunlion set lockdown off --device <name>`: turn lockdown off on another
+/// of the owner's own devices, approving here. The target verifies the
+/// approval against its own owner credentials.
+pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
+    if json_out || !crate::interactive_allowed() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        return Err(err(ExitKind::Denied, NEEDS_A_PERSON_REMOTE));
+    }
+    if !crate::daemon_running() {
+        return Err(err(
+            ExitKind::Unreachable,
+            format!("reaching {device} goes through this device's daemon, which is not running:  tunlion up"),
+        ));
+    }
+    let asked = crate::ctl::try_remote_lockdown(device, None)
+        .await
+        .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
+    let refused = |v: &Value| v["refused"].as_str().or_else(|| v["err"].as_str()).map(str::to_string);
+    if asked["ok"].as_bool() != Some(true) {
+        let why = refused(&asked).unwrap_or_else(|| "no answer".into());
+        return Err(err(ExitKind::Denied, format!("refused: {device} gave no challenge: {why}")));
+    }
+    let nonce: [u8; 32] = hex::decode(asked["nonce"].as_str().unwrap_or_default())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| err(ExitKind::Denied, format!("{device} gave no challenge to approve")))?;
+    let target: [u8; 32] = hex::decode(asked["device"].as_str().unwrap_or_default())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| err(ExitKind::Denied, format!("{device} did not name its key")))?;
+    // Sign only for the device named: its key must be the one the link to it
+    // proved and, where this device has a record of it, that record's key. A
+    // sibling relaying another device's challenge is refused here too.
+    let recorded = crate::owner_proof::resolve_expose_peer_device_key(device);
+    if let Err(why) = challenge_names(&asked, &target, recorded.as_ref()) {
+        return Err(err(ExitKind::Denied, format!("refused: nothing was signed: {why}")));
+    }
+    let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &target);
+    let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, device)?;
+    let approval = approval_json(&signer, &sig, &nonce);
+    let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
+        .await
+        .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
+    if done["ok"].as_bool() != Some(true) {
+        let why = refused(&done).unwrap_or_else(|| "no answer".into());
+        return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}")));
+    }
+    crate::ui::say(&format!(
+        "{} lockdown on {device}: on {} off",
+        crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
+        crate::ui::glyph_arrow()
+    ));
+    Ok(())
+}
+
+/// Whether a challenge from `device` names it: `target` (the key in the
+/// answer) is the key the link to it proved, and the key this device has on
+/// record for it, when it has one. Pure.
+pub(crate) fn challenge_names(asked: &Value, target: &[u8; 32], recorded: Option<&[u8; 32]>) -> Result<(), String> {
+    if asked["link_device"].as_str() != Some(hex::encode(target).as_str()) {
+        return Err("the answer names another device than the one the link reached".into());
+    }
+    if recorded.is_some_and(|r| r != target) {
+        return Err("the answer names another device than the one on record for that name".into());
+    }
+    Ok(())
+}
+
+/// `tunlion set lockdown off --device` without a terminal.
+pub(crate) const NEEDS_A_PERSON_REMOTE: &str = "refused: turning lockdown off on another of your devices needs your approval from a person at this device (Touch ID or your recovery phrase); run the same command at its terminal";
+
 /// `tunlion set lockdown off` while lockdown is on.
 pub(crate) async fn run(json_out: bool) -> Result<()> {
     if json_out || !crate::interactive_allowed() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
@@ -155,22 +244,7 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         (nonce, device)
     };
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &device);
-    let dir = crate::settings::config_dir();
-    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    let touch_id = crate::touchid::available() && crate::touchid::stored_public_key(&dir).is_some();
-    // What the touch or the phrase approves, named in the prompt itself, so a
-    // prompt started by another process cannot pass for something else.
-    let what = approves(&crate::display_name());
-    crate::ui::say(&format!("  {}", prompt_line(touch_id)));
-    let (signer, sig) = if touch_id {
-        crate::touchid::sign_bytes(&dir, &message, &what, &verifier)?
-    } else {
-        let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
-        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
-            .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-        let sk = phrase.signing_key();
-        (sk.public_key(), sk.sign(&message).to_vec())
-    };
+    let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, &crate::display_name())?;
     let approval = approval_json(&signer, &sig, &nonce);
     let refused = if daemon {
         let v = crate::ctl::try_reconfigure_with("lockdown", Some("off"), Some(&approval))
@@ -235,6 +309,20 @@ mod tests {
         assert!(check_approval(&creds, &v, &other, &by_phrase).is_err(), "another device's message");
         assert!(check_approval(&creds[1..], &v, &msg, &by_phrase).is_err(), "a key this mesh does not hold");
         assert_eq!(approval_nonce(&by_phrase), Some(nonce));
+    }
+
+    /// A challenge relayed from another device (its key is not the one the
+    /// link proved, or not the one on record) is never signed.
+    #[test]
+    fn a_relayed_challenge_is_never_signed() {
+        let x = [1u8; 32];
+        let t = [2u8; 32];
+        let own = json!({ "device": hex::encode(x), "link_device": hex::encode(x) });
+        let relayed = json!({ "device": hex::encode(t), "link_device": hex::encode(x) });
+        assert_eq!(challenge_names(&own, &x, Some(&x)), Ok(()));
+        assert_eq!(challenge_names(&own, &x, None), Ok(()));
+        assert!(challenge_names(&relayed, &t, None).is_err());
+        assert!(challenge_names(&own, &x, Some(&t)).is_err());
     }
 
     /// A replayed approval is refused: its challenge was used up the first

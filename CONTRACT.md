@@ -1570,6 +1570,14 @@ device, how long, and a note.
   before it clears lockdown. The owner key held in a file does not count: any
   process running as the user can read it. A settings-file edit to off, or a
   removed latch, is ignored and logged; a replayed approval is refused.
+  The owner may also start it from another of their own devices: `tunlion set
+  lockdown off --device <name>` (or the menu's "Turn lockdown off on <name>")
+  asks the target, over the authenticated link, for a challenge; the target
+  issues one only to a proven same-owner sibling, the owner approves at their
+  own device (the prompt names "turn lockdown off on <name>"), and the target
+  verifies the approval against its own owner credentials, as above. Each
+  device tells its proven same-owner siblings, and nobody else, whether it is
+  locked down; `tunlion devices` shows it, and no access decision reads it.
   Without a terminal it is refused with prose. A restart finds the latch, or
   failing that the lockdown journal's last "on" with no approved "off" after
   it, and starts in lockdown. Limit: a process running as the user that stops

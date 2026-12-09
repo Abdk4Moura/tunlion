@@ -353,15 +353,16 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             };
             Cmd::Devices { action, json }
         }
-        Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft } => {
+        Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft, device } => {
             let peer = peer.into_iter().map(|p| resolve_arg_in(&p, &known())).collect::<Result<Vec<_>>>()?;
+            let device = device.map(|d| resolve_arg_in(&d, &known())).transpose()?;
             // This device's own name is the name every peer files it under by
             // default, so it takes the same rule.
             let value = match (key.as_deref(), value) {
                 (Some("name"), Some(v)) => Some(normalize_new_name(&v)?),
                 (_, v) => v,
             };
-            Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft }
+            Cmd::Set { key, value, peer, dry_run, reset, unset, hard, soft, device }
         }
         Cmd::Init { name, inbox, recovery_file, recovery_fd, background, no_background } => Cmd::Init {
             name: name.map(|n| normalize_new_name(&n)).transpose()?,

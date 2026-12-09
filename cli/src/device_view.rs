@@ -611,6 +611,12 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 fleet: tier == fleet_ui::devices::DeviceTier::Fleet,
             };
             let (verdict, detail) = row_verdict(&facts, now);
+            // An own device that says it is locked down, as information.
+            let detail = match crate::sibling_lockdown(warm, &name) {
+                Some(true) if detail.is_empty() => "locked down".to_string(),
+                Some(true) => format!("locked down, {detail}"),
+                _ => detail,
+            };
             // An access deadline keeps its severity colour; it is not said
             // twice when the verdict already says it ("revoked", "expired").
             let countdown = delegated_device_state(&name, cert.as_ref(), now, &records)

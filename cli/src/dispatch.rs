@@ -97,6 +97,25 @@ use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
 
+/// The menu's "Turn lockdown off on <device>" entries: one per own device
+/// whose last word was that it is locked down. Pure.
+pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = warm
+        .and_then(|w| w.get("sibling_lockdown"))
+        .and_then(|m| m.as_object())
+        .map(|m| {
+            m.iter()
+                .filter(|(_, on)| on.as_bool() == Some(true))
+                .map(|(name, _)| {
+                    (format!("Turn lockdown off on {name}"), format!("set lockdown off --device {}", crate::refusal::word(name)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 pub(crate) async fn async_main() -> Result<()> {
     // Pick the provider explicitly before anything touches TLS: ring with the
     // hybrid X25519MLKEM768 group preferred, the same one tunlion's server
@@ -337,6 +356,15 @@ pub(crate) async fn async_main() -> Result<()> {
                 .into_iter()
                 .map(|(l, v)| (l.to_string(), v.to_string()))
                 .collect();
+            // An own device that says it is locked down gets its way back on
+            // the same list, after the everyday actions.
+            if owner || joined {
+                let warm = crate::ctl::try_list_warm().await;
+                let at = actions.len().min(3);
+                for (i, (label, verb)) in lockdown_off_actions(warm.as_ref()).into_iter().enumerate() {
+                    actions.insert(at + i, (label, verb));
+                }
+            }
             if let Some(recent) = &recent {
                 actions.insert(0, recent.clone());
             }
@@ -786,6 +814,15 @@ pub(crate) async fn async_main() -> Result<()> {
         // Every field is named: a `..` here is how `set --yes`, `--json` and
         // `--out` were once accepted and then dropped on the floor (the local
         // --yes even shadowed the global one, so `set --reset --yes` refused).
+        Cmd::Set { key, value, device: Some(device), .. } => {
+            if key.as_deref() != Some("lockdown") || !value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+                crate::bail_usage!(
+                    "--device turns lockdown off on another device of yours: tunlion set lockdown off --device {}",
+                    crate::refusal::word(&device)
+                );
+            }
+            crate::lockdown_off::run_remote(&device, ui_caps.json || cli.json).await
+        }
         Cmd::Set {
             key,
             value,
@@ -795,6 +832,7 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
+            ..
         } if key.as_deref() == Some("mesh-name") => {
             if !peer.is_empty() || dry_run || reset || unset || hard || soft {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
@@ -820,6 +858,7 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
+            ..
         } => {
             settings::run_set(
                 key.as_deref(),

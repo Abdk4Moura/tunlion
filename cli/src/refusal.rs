@@ -389,10 +389,34 @@ pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> 
 }
 
 fn lockdown_text_raw(peer: &str) -> String {
+    lockdown_text_for(peer, is_own_device(peer))
+}
+
+/// The lockdown refusal for `peer`: the command that turns it off from here
+/// only when `peer` is one of this device's owner's own devices (C4); anyone
+/// else reads that only its owner can. Pure.
+pub(crate) fn lockdown_text_for(peer: &str, own: bool) -> String {
     let w = word(peer);
-    format!(
-        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\nSending files still works:  tunlion send <file> --to {w}"
-    )
+    let way = if own {
+        format!("To turn it off from your own device:  {LOCKDOWN_OFF_CMD} --device {w}")
+    } else {
+        "Only its owner can turn lockdown off.".to_string()
+    };
+    format!("{peer} is in lockdown, so it refuses shells and folders. {way}\nSending files still works:  tunlion send <file> --to {w}")
+}
+
+/// Whether `peer` is one of the devices of this device's own owner: its
+/// certificate names the owner this device belongs to.
+#[cfg(not(test))]
+fn is_own_device(peer: &str) -> bool {
+    match (crate::device_view::device_cert_for(peer), crate::device_view::same_owner_key()) {
+        (Some(cert), Some(owner)) => cert.user_pub == owner,
+        _ => false,
+    }
+}
+#[cfg(test)]
+fn is_own_device(_peer: &str) -> bool {
+    true
 }
 
 /// The command that turns lockdown off, printed exactly as it parses
@@ -565,10 +589,15 @@ mod tests {
         assert_eq!(cmd, None);
         assert_eq!(
             text,
-            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\nSending files still works:  tunlion send <file> --to desk"
+            "desk is in lockdown, so it refuses shells and folders. To turn it off from your own device:  tunlion set lockdown off --device desk\nSending files still works:  tunlion send <file> --to desk"
         );
         assert!(!text.contains("primary"), "{text}");
         assert!(<crate::Cli as clap::Parser>::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
+        let remote = format!("{LOCKDOWN_OFF_CMD} --device desk");
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(remote.split_whitespace()).is_ok());
+        // Anyone but the owner's own devices reads prose, no command.
+        let other = lockdown_text_for("desk", false);
+        assert!(other.contains("Only its owner can turn lockdown off.") && !other.contains("--device"), "{other}");
         let wire = filament_peerloop::refusal::Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown),
             "shell",

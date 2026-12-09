@@ -121,7 +121,7 @@ if grep -q SHELL-MARK-C "$WORK/C.out"; then bad "gateC1: a locked-down device op
 elif [ "$rcC" != 0 ] && ! grep -q "can't reach" "$WORK/C.out"; then ok "gateC1: refused (rc $rcC), not reported as unreachable"
 else bad "gateC1: rc=$rcC"; fi
 if grep -q "alpha is in lockdown, so it refuses shells and folders" "$WORK/C.out" \
-   && grep -q "by running there:  tunlion set lockdown off" "$WORK/C.out" \
+   && grep -qE "To turn it off from your own device:  tunlion set lockdown off --device alpha|Only its owner can turn lockdown off" "$WORK/C.out" \
    && grep -q "Sending files still works:  tunlion send <file> --to alpha" "$WORK/C.out"; then
   ok "gateC2: the refusal names lockdown, the way off and the files line"
 else bad "gateC2: the lockdown refusal text is missing"; fi

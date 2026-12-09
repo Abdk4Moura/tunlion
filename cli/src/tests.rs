@@ -5700,3 +5700,15 @@ fn key_file_errors_are_prose_not_copy_paste_commands() {
     }
     assert!(bad.is_empty(), "a key-file error prints a copy-paste command:\n{}", bad.join("\n"));
 }
+
+/// The menu offers "Turn lockdown off on <device>" for each own device that
+/// said it is locked down, and nothing for one that is not.
+#[test]
+fn the_menu_offers_lockdown_off_for_a_locked_own_device() {
+    let warm = serde_json::json!({ "sibling_lockdown": { "server": true, "laptop": false } });
+    assert_eq!(
+        crate::dispatch::lockdown_off_actions(Some(&warm)),
+        vec![("Turn lockdown off on server".to_string(), "set lockdown off --device server".to_string())]
+    );
+    assert!(crate::dispatch::lockdown_off_actions(None).is_empty());
+}
