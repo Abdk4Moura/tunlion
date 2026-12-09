@@ -21,6 +21,7 @@ import uniffi.tunlion_core.DevicePolicy as NativeDevicePolicy
 import uniffi.tunlion_core.EngineState as NativeEngineState
 import uniffi.tunlion_core.EnrollmentRelationship as NativeEnrollmentRelationship
 import uniffi.tunlion_core.EnrollmentSupport as NativeEnrollmentSupport
+import uniffi.tunlion_core.LinkProbe as NativeLinkProbe
 import uniffi.tunlion_core.OwnerAnswer as NativeOwnerAnswer
 import uniffi.tunlion_core.PendingIdentity
 import uniffi.tunlion_core.RemovalReceipt as NativeRemovalReceipt
@@ -211,6 +212,40 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             })
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) { CoreOwnerAnswer.Failed(coreFailure(error)) }
+    }
+
+    /** The core reads a held link (`reach`): Check connection is offered. */
+    override val canProbe: Boolean get() = true
+
+    /** One look at the engine's held link; blocking up to about 4 s, so off the main thread. */
+    override suspend fun probe(name: String): CoreProbe = withContext(Dispatchers.IO) {
+        try {
+            when (val p = session.probe(name)) {
+                is NativeLinkProbe.Link -> CoreProbe.Link(p.relayed, routeWord(p.route), p.rttMs?.toLong())
+                NativeLinkProbe.NoLink -> CoreProbe.NoLink
+                NativeLinkProbe.NotRunning -> CoreProbe.NoLink
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { CoreProbe.NoLink }
+    }
+
+    /** The engine's route label, in the words the device page uses. */
+    private fun routeWord(route: String) = when {
+        route == "lan" -> "lan"
+        route == "relay" -> "relay"
+        route.startsWith("direct") -> "direct"
+        else -> "direct"
+    }
+
+    override suspend fun deviceFacts(name: String): CoreDeviceFacts? = withContext(Dispatchers.IO) {
+        try {
+            session.deviceFacts(name)?.let { f ->
+                CoreDeviceFacts(meshIpv4 = f.meshIpv4, meshIpv6 = f.meshIpv6, meshName = f.meshName, os = f.os,
+                    lastSeen = f.lastSeen?.toLong(), deviceKeyShort = f.deviceKey?.take(8)?.chunked(4)?.joinToString(" "),
+                    deviceKeyFull = f.deviceKey)
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { null }
     }
 
     /** Invitation errors carry the core's own text. Show it verbatim. */
