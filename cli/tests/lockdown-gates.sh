@@ -15,6 +15,8 @@
 #   A  the granted shell streams before lockdown                (positive control)
 #   B0 the remote shell is dead when `tunlion set lockdown on` returns: the
 #      daemon ends every served session before it answers
+#   B1 a process a remote shell left behind with `setsid` (its shell already
+#      exited) is gone when `set lockdown on` returns
 #   B  `tunlion set lockdown on` at alpha ends the open shell: nonzero, with
 #      "in lockdown" on the initiator's stderr, within the recheck grace
 #   C  a new shell is refused, by name, with the way off and the files line,
@@ -23,6 +25,9 @@
 #   E  files still arrive at alpha while it is locked down
 #   F  `tunlion set lockdown off` at alpha: the granted shell runs again
 set -uo pipefail
+# Run clean of a served-session marker: a gate itself run inside a served
+# exec would otherwise be among the processes lockdown ends.
+if [ -n "${TUNLION_REMOTE_SESSION:-}" ]; then exec env -u TUNLION_REMOTE_SESSION bash "$0" "$@"; fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CLI_DIR="$(dirname "$HERE")"
 BIN="${TUNLION_BIN:-$CLI_DIR/target/release/tunlion}"
@@ -70,8 +75,16 @@ else
   exit 1
 fi
 
+# A remote shell leaves a process behind in its own session and exits.
+fs_cli 60 env TUNLION_CONNECT_SECS=45 TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" --server "$SERVER" \
+  shell alpha -- "setsid sh -c 'echo \$\$ > $WORK/orphan.pid; exec sleep 1000' </dev/null >/dev/null 2>&1 &" </dev/null
+for _ in $(seq 1 20); do [ -s "$WORK/orphan.pid" ] && break; sleep 0.5; done
+ORPHAN=$(cat "$WORK/orphan.pid" 2>/dev/null)
+echo "## left-behind process: ${ORPHAN:-none}"
+
 say B
 at_alpha set lockdown on >"$WORK/on.out" 2>&1; on_rc=$?
+orphan_alive=0; [ -n "$ORPHAN" ] && kill -0 "$ORPHAN" 2>/dev/null && orphan_alive=1
 n_at_return=$(ticks)
 cat "$WORK/on.out"
 sleep 3
@@ -80,6 +93,9 @@ echo "## remote ticks when set returned: $n_at_return; 3 s later: $n_after"
 if [ "$n_at_return" -gt 0 ] && [ "$n_after" = "$n_at_return" ]; then
   ok "gateB0: the remote shell was dead when \`set lockdown on\` returned"
 else bad "gateB0: the remote shell kept running after set returned ($n_at_return then $n_after ticks)"; fi
+if [ -z "$ORPHAN" ]; then bad "gateB1: the remote shell never left its process behind, so nothing was measured"
+elif [ "$orphan_alive" = 0 ]; then ok "gateB1: the process a remote shell left behind (setsid) was gone when set returned"
+else bad "gateB1: the left-behind process $ORPHAN survived lockdown"; kill "$ORPHAN" 2>/dev/null; fi
 sleep "$GRACE"
 wedged=0
 if kill -0 "$SHELL_PID" 2>/dev/null; then wedged=1; kill "$SHELL_PID" 2>/dev/null; fi

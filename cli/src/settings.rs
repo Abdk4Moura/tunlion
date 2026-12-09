@@ -695,6 +695,27 @@ pub(crate) fn lockdown_off_refusal(key: &str, turning_off: bool, remote: bool) -
 pub(crate) const LOCKDOWN_REMOTE_OFF: &str =
     "refused: lockdown is turned off only by someone at this device, never from a remote session";
 
+/// What `set lockdown on` says when the daemon answered with sessions still
+/// closing: how many, and that they end within seconds. Pure.
+pub(crate) fn lockdown_left_line(sent: Option<&str>, left: u64) -> Option<String> {
+    (sent == Some("on") && left > 0).then(|| {
+        let s = if left == 1 { "" } else { "s" };
+        format!("{left} served session{s} had not finished closing when the daemon answered; they end within seconds.")
+    })
+}
+
+/// After `set lockdown on`: temporary access served outside the daemon (a
+/// foreground `pair`) is told by nobody, and ends when it next reads the
+/// settings file.
+fn lockdown_outside_note(key: &str, value: &str, color: bool) {
+    if key == "lockdown" && value == "on" {
+        eprintln!(
+            "  {}",
+            ui::paint_when(color, ui::Tone::Dim, "Temporary sessions served outside the daemon end within about a second.")
+        );
+    }
+}
+
 /// Whether this process runs in a shell or exec served to another device.
 fn in_remote_session() -> bool {
     std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
@@ -1026,19 +1047,22 @@ pub fn run_get(
 
 /// Tell a running daemon a key changed and print whether it applied live. On a
 /// daemon that doesn't answer (or a non-unix host), fall back to the restart hint.
-async fn announce_to_daemon(key: &str, color: bool) {
+async fn announce_to_daemon(key: &str, value: &str, color: bool) {
     // Callers reach here only with a daemon running. Three outcomes, three
     // sentences: it applied the change, it answered that a restart is needed,
     // or it did not answer at all. The last used to read as the second ("takes
     // effect on next up"), which is a silent fallback over a daemon whose
     // control socket is gone: the user restarts nothing and nothing changes.
     // (A platform with no control socket answers `live: false` itself.)
-    // Lockdown carries its value: the daemon acts on it as sent, ending every
-    // served session before it answers, so this returns only once none is
-    // left (never a re-read of a file a session could still edit).
-    let sent = (key == "lockdown").then(|| if lockdown_on() { "on" } else { "off" });
+    // Lockdown carries the value just set: the daemon acts on it as sent,
+    // ending every served session before it answers, so this returns only
+    // once none is left (never a re-read of a file a session could still edit).
+    let sent = (key == "lockdown").then_some(value);
     let (tone, msg) = match crate::ctl::try_reconfigure_to(key, sent).await {
         Some(v) if v["live"].as_bool() == Some(true) => {
+            if let Some(line) = lockdown_left_line(sent, v["left"].as_u64().unwrap_or(0)) {
+                eprintln!("  {}", ui::paint_when(color, ui::Tone::Warn, &line));
+            }
             (ui::Tone::Ok, "applied to the running daemon".to_string())
         }
         Some(_) => (ui::Tone::Dim, "takes effect on next `tunlion up`".to_string()),
@@ -1064,6 +1088,7 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
         peers.iter().map(|p| Some(p.as_str())).collect()
     };
     let mut touched_daemon = false;
+    let mut last = String::new();
     for tgt in targets {
         let c = unset(key, tgt)?;
         eprintln!(
@@ -1074,10 +1099,12 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
             c.scope
         );
         touched_daemon = c.daemon;
+        last = c.new;
     }
     if touched_daemon && crate::daemon_running() {
-        announce_to_daemon(s.key, color).await;
+        announce_to_daemon(s.key, &last, color).await;
     }
+    lockdown_outside_note(s.key, &last, color);
     Ok(())
 }
 
@@ -1178,6 +1205,7 @@ pub async fn run_set(
             };
             let color = ui::stdout_color();
             let mut touched_daemon = false;
+            let mut last = String::new();
             for tgt in targets {
                 if dry_run {
                     let old = resolve(s, tgt).0;
@@ -1208,10 +1236,14 @@ pub async fn run_set(
                     );
                 }
                 touched_daemon = c.daemon;
+                last = c.new;
             }
             // One reconfigure ping covers all peers (it re-reads the whole key).
             if !dry_run && touched_daemon && crate::daemon_running() {
-                announce_to_daemon(s.key, color).await;
+                announce_to_daemon(s.key, &last, color).await;
+            }
+            if !dry_run {
+                lockdown_outside_note(s.key, &last, color);
             }
             // Enabling the L3 overlay needs CAP_NET_ADMIN for a non-root daemon;
             // grant it now (one sudo prompt) so `up` just works, no separate step.
@@ -1608,6 +1640,19 @@ mod tests {
         assert_eq!(lockdown_off_refusal("lockdown", false, true), None);
         assert_eq!(lockdown_off_refusal("relay", true, true), None);
         assert!(crate::exit_codes::classify_text(LOCKDOWN_REMOTE_OFF) == crate::exit_codes::ExitKind::Denied);
+    }
+
+    /// A session the daemon could not end before it answered is reported, by
+    /// count, only for lockdown on.
+    #[test]
+    fn sessions_still_closing_are_reported() {
+        assert_eq!(lockdown_left_line(Some("on"), 0), None);
+        assert_eq!(lockdown_left_line(Some("off"), 2), None);
+        assert_eq!(
+            lockdown_left_line(Some("on"), 1).as_deref(),
+            Some("1 served session had not finished closing when the daemon answered; they end within seconds.")
+        );
+        assert!(lockdown_left_line(Some("on"), 3).unwrap().starts_with("3 served sessions "));
     }
 
     // TUNLION_CONFIG_DIR is process-global, so EVERY test that points it at a

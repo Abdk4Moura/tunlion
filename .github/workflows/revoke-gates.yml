@@ -343,13 +343,14 @@ jobs:
             # it + E5 down removes it + E6 second box + E8 cert ends at lease
             # + E7 lease end removes a running box.
             [cli/tests/ephemeral-runner-gates.sh]=9
-            # 10 = G (lockdown off refused inside a served shell) + A control +
-            # B0 (the remote shell is dead when set returns) + B (lockdown
+            # 11 = G (lockdown off refused inside a served shell) + A control +
+            # B0 (the remote shell is dead when set returns) + B1 (a process
+            # it left behind with setsid is gone too) + B (lockdown
             # ends the open shell) + C1-C3 (a new
             # shell is refused by name, with the way off and the files line,
             # never naming the primary) + D (status) + E (files still arrive)
             # + F (off: the granted shell runs again).
-            [cli/tests/lockdown-gates.sh]=10
+            [cli/tests/lockdown-gates.sh]=11
           )
           rc=0
           case "${{ matrix.shard }}" in

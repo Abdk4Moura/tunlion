@@ -422,12 +422,18 @@ async fn vetoed_later(
     peer: [u8; 32],
     verb: Option<tunlion_access::Verb>,
 ) {
-    let every = host.revoke_recheck_interval().max(std::time::Duration::from_millis(50));
-    let _served = crate::access_gate::ServedSession::begin();
+    // At most a second apart: a temporary session served outside the daemon
+    // (a foreground `pair`) is told about lockdown by nobody, and reads the
+    // settings file again here.
+    let every = host
+        .revoke_recheck_interval()
+        .min(std::time::Duration::from_secs(1))
+        .max(std::time::Duration::from_millis(50));
+    let mut served = crate::access_gate::ServedSession::begin();
     loop {
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
-            _ = crate::access_gate::lockdown_began() => {}
+            _ = served.lockdown_began() => {}
         }
         if agreement_veto(host, access, &peer, verb).is_some() {
             return;

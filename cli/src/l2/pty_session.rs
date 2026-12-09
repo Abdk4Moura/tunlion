@@ -503,7 +503,7 @@ pub async fn spawn_pty_session(
         // Counted until it ends, attached or detached, so `set lockdown on`
         // can wait for it; the recheck below wakes at once when lockdown
         // begins and closes with the lockdown reason.
-        let _served = filament_peerloop::access_gate::ServedSession::begin();
+        let mut served = filament_peerloop::access_gate::ServedSession::begin();
         let mut revoked_reason: Option<String> = None;
 
         loop {
@@ -569,7 +569,7 @@ pub async fn spawn_pty_session(
                         break;
                     }
                 }
-                _ = filament_peerloop::access_gate::tick_or_lockdown(&mut revoke_ticker) => {
+                _ = served.tick_or_lockdown(&mut revoke_ticker) => {
                     // Re-ask the gate. A revoked peer loses the live shell: tell
                     // the terminal, then close with a reason so the initiator
                     // surfaces a nonzero exit rather than a clean one (#223).

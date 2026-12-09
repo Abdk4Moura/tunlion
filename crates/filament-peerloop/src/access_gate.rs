@@ -125,9 +125,9 @@ impl LockState {
             self.on = on;
             self.generation += 1;
             if on {
-                // Wake every served session waiting on its recheck: it asks
-                // again now, not at its next tick.
-                lockdown_notify().notify_waiters();
+                // Wake every served session's recheck: it asks again now,
+                // not at its next tick.
+                signal_lockdown();
             }
         }
     }
@@ -169,36 +169,50 @@ fn with_lock<R>(f: impl FnOnce(&mut LockState) -> R) -> R {
     return LOCK_T.with(|c| f(&mut c.borrow_mut()));
 }
 
-fn lockdown_notify() -> &'static tokio::sync::Notify {
-    static N: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
-    N.get_or_init(tokio::sync::Notify::new)
+/// Counts every time this device goes into lockdown. A served session holds a
+/// receiver from its start, so a lockdown that begins while it is busy in
+/// another branch is still seen at its next wait: a watch keeps the change,
+/// where a bare notify would be lost.
+fn lockdown_watch() -> &'static tokio::sync::watch::Sender<u64> {
+    static W: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    W.get_or_init(|| tokio::sync::watch::channel(0).0)
 }
 
-/// Resolves when this device goes into lockdown. A served session's recheck
-/// waits on this next to its tick, so it ends at once, not up to a tick later.
-pub async fn lockdown_began() {
-    lockdown_notify().notified().await
-}
-
-/// Wait for `tick` or for lockdown, whichever comes first.
-pub async fn tick_or_lockdown(tick: &mut tokio::time::Interval) {
-    tokio::select! {
-        _ = tick.tick() => {}
-        _ = lockdown_began() => {}
-    }
+fn signal_lockdown() {
+    lockdown_watch().send_modify(|n| *n += 1);
 }
 
 static SERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Held by every served session that lockdown ends through its recheck
-/// (exec and shell, forwarded streams, temporary access), so turning
-/// lockdown on can wait until they have all ended.
-pub struct ServedSession(());
+/// Held by every served session for its whole life (shells attached or
+/// detached, exec, forwarded streams, mounts, temporary access): it counts the
+/// session, so turning lockdown on can wait until none is left, and it wakes
+/// the session's recheck the moment lockdown begins.
+pub struct ServedSession {
+    lockdown: tokio::sync::watch::Receiver<u64>,
+}
 
 impl ServedSession {
     pub fn begin() -> Self {
         SERVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ServedSession(())
+        ServedSession { lockdown: lockdown_watch().subscribe() }
+    }
+
+    /// Resolves once lockdown has begun since this session last asked (or
+    /// since it began). Never lost: a lockdown that began while the session
+    /// was busy elsewhere resolves this at once.
+    pub async fn lockdown_began(&mut self) {
+        if self.lockdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Wait for `tick` or for lockdown, whichever comes first.
+    pub async fn tick_or_lockdown(&mut self, tick: &mut tokio::time::Interval) {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = self.lockdown_began() => {}
+        }
     }
 }
 
@@ -219,7 +233,7 @@ pub fn served_sessions() -> usize {
 /// gave up (0: all ended).
 pub async fn lock_down_now(bound: std::time::Duration) -> usize {
     set_lockdown(true);
-    lockdown_notify().notify_waiters();
+    signal_lockdown();
     let until = std::time::Instant::now() + bound;
     while served_sessions() > 0 && std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1139,6 +1153,20 @@ mod tests {
         assert!(got[3].allowed, "files still allowed: {:?}", got[3]);
         assert_eq!(Verdict::refused(Reason::Lockdown).text("shell"), "shell refused: this device is in lockdown");
         assert!(m.ask(&use_ask(Verb::Shell)).allowed, "lockdown off: the grant counts again");
+    }
+
+    /// A lockdown that begins while a served session is busy in another
+    /// branch (not waiting on its recheck) is still seen at its next wait: the
+    /// watch keeps the change, where a bare notify would have been lost.
+    #[tokio::test]
+    async fn a_session_busy_elsewhere_still_sees_lockdown_begin() {
+        let mut session = ServedSession::begin();
+        // Busy elsewhere: nobody is waiting while lockdown begins and ends.
+        set_lockdown(true);
+        set_lockdown(false);
+        tokio::time::timeout(std::time::Duration::from_millis(200), session.lockdown_began())
+            .await
+            .expect("the session saw the lockdown that began while it was busy");
     }
 
     #[test]

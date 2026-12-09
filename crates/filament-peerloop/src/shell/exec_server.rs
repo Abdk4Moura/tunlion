@@ -493,7 +493,7 @@ pub async fn serve_exec(
     revoke_ticker.tick().await; // consume the immediate first tick
     // Counted until it ends, so turning lockdown on can wait for it; the
     // recheck below also wakes at once when lockdown begins.
-    let _served = crate::access_gate::ServedSession::begin();
+    let mut served = crate::access_gate::ServedSession::begin();
                                 // Liveness of the INITIATOR, not only of the link. A client killed with
                                 // SIGKILL, or one whose host vanished, sends no close, and its link can
                                 // look alive for a long time after (the transport's own idle timeout, or
@@ -707,7 +707,7 @@ pub async fn serve_exec(
                     return;
                 }
             }
-            _ = crate::access_gate::tick_or_lockdown(&mut revoke_ticker) => {
+            _ = served.tick_or_lockdown(&mut revoke_ticker) => {
                 // Re-ask the gate. Cert revoke is re-read from the store
                 // each tick; the shell grant is re-read the same way (the
                 // policy half is static per session). Either way the peer

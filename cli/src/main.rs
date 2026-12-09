@@ -1984,6 +1984,14 @@ fn main_inner() -> std::process::ExitCode {
     // First, while this is the only thread: take an auth key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();
+    // A daemon started from inside a served session must not pass that
+    // session's marker on to what it starts for itself: lockdown ends every
+    // process that carries it (served_procs). Before any thread exists.
+    if std::env::args().nth(1).as_deref() == Some("up") {
+        // SAFETY: no other thread exists yet, so nothing reads the
+        // environment concurrently.
+        unsafe { std::env::remove_var(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV) };
+    }
     // Build the runtime AFTER deciding how much of one is needed. This is the
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.

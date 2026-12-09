@@ -106,9 +106,16 @@ impl RecvLoop<'_> {
                     let mut left = 0usize;
                     if value == "on" {
                         crate::access_gate::set_lockdown(true);
+                        // Every process a served session started, found while
+                        // its parents still live, then ended once the sessions
+                        // have closed with the lockdown reason (served_procs).
+                        let tree = crate::served_procs::sweep_targets();
                         sync_tasks.stop_sync_tasks(log.as_ref()).await;
                         left = crate::access_gate::lock_down_now(std::time::Duration::from_millis(2500)).await;
-                        log.say(&format!("lockdown on: {left} served session(s) still closing"));
+                        let killed = crate::served_procs::kill(&tree);
+                        log.say(&format!(
+                            "lockdown on: {left} served session(s) still closing; ended {killed} process(es) they started"
+                        ));
                     } else {
                         crate::access_gate::set_lockdown(false);
                     }
