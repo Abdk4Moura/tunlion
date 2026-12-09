@@ -313,16 +313,6 @@ impl PtySessions {
         victims.len()
     }
 
-    /// End every session, attached or detached, and forget them: this device
-    /// went into lockdown. Returns how many ended. Does not wait for them.
-    pub async fn end_all(&self) -> usize {
-        let victims: Vec<PtySessionHandle> = self.map.lock().await.drain().map(|(_, h)| h).collect();
-        for h in &victims {
-            h.end();
-        }
-        victims.len()
-    }
-
     /// #927: bound the DETACHED sessions of `session_id`'s device scope before a
     /// fresh spawn for it. `PerPeerCap` ends the oldest detached ones until no
     /// more than `MAX_DETACHED_PER_PEER` remain; `ForSlot` (the process-wide
@@ -510,6 +500,10 @@ pub async fn spawn_pty_session(
         // as a denial (a reason + nonzero exit), never as a clean shell exit.
         let mut revoke_ticker = tokio::time::interval(crate::revoke_recheck_interval());
         revoke_ticker.tick().await; // consume the immediate first tick
+        // Counted until it ends, attached or detached, so `set lockdown on`
+        // can wait for it; the recheck below wakes at once when lockdown
+        // begins and closes with the lockdown reason.
+        let _served = filament_peerloop::access_gate::ServedSession::begin();
         let mut revoked_reason: Option<String> = None;
 
         loop {
@@ -575,7 +569,7 @@ pub async fn spawn_pty_session(
                         break;
                     }
                 }
-                _ = revoke_ticker.tick() => {
+                _ = filament_peerloop::access_gate::tick_or_lockdown(&mut revoke_ticker) => {
                     // Re-ask the gate. A revoked peer loses the live shell: tell
                     // the terminal, then close with a reason so the initiator
                     // surfaces a nonzero exit rather than a clean one (#223).

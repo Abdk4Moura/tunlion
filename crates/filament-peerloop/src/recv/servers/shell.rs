@@ -177,11 +177,6 @@ pub trait PtyBackend: Send + Sync {
     /// Returns how many. REQUIRED for the same reason as `evict_detached`: a
     /// cut must not leave the device's shells running until the idle reaper.
     async fn end_device(&self, device: &[u8; 32]) -> usize;
-    /// End every served session, attached or detached: this device went into
-    /// lockdown. Returns how many. A host that keeps none answers 0.
-    async fn end_all(&self) -> usize {
-        0
-    }
 }
 
 /// Why [`PtyBackend::evict_detached`] is asked to end detached sessions.

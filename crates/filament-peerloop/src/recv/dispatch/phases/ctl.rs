@@ -100,24 +100,19 @@ impl RecvLoop<'_> {
                     // session could still edit: on, every served session ends
                     // before this answers, so none from before lockdown is
                     // left to turn it off.
-                    #[allow(unused_mut)]
-                    let mut ended = 0usize;
+                    // Every served session (shells attached or detached, exec,
+                    // forwarded streams, temporary access) wakes and closes
+                    // itself with the lockdown reason; syncs are stopped here.
                     let mut left = 0usize;
                     if value == "on" {
                         crate::access_gate::set_lockdown(true);
-                        #[cfg(feature = "pty-server")]
-                        {
-                            ended += ports.pty.end_all().await;
-                        }
                         sync_tasks.stop_sync_tasks(log.as_ref()).await;
                         left = crate::access_gate::lock_down_now(std::time::Duration::from_millis(2500)).await;
-                        log.say(&format!(
-                            "lockdown on: ended {ended} shell session(s); {left} served session(s) still closing"
-                        ));
+                        log.say(&format!("lockdown on: {left} served session(s) still closing"));
                     } else {
                         crate::access_gate::set_lockdown(false);
                     }
-                    req.reply(&json!({ "ok": true, "live": true, "ended": ended, "left": left })).await;
+                    req.reply(&json!({ "ok": true, "live": true, "left": left })).await;
                 } else if let ReqKind::Reconfigure { key, .. } = &req.kind {
                     let key = key.clone();
                     let live = ports.servers.apply_reconfigure(
