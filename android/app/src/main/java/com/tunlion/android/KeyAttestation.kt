@@ -13,6 +13,11 @@ import java.security.cert.X509Certificate
  * public key, the attestation and the key live in a TEE or StrongBox, the key
  * was generated inside it (not imported), it needs user authentication, and
  * the attestation carries the challenge this enrolment chose.
+ *
+ * Validity dates are not checked, as Google's attestation verifier does not:
+ * a StrongBox batch certificate may have passed its notAfter while the chain
+ * still proves the key is in hardware (seen on a Pixel 6a). The pinned root
+ * and the challenge bound to this enrolment are what make it current.
  */
 object KeyAttestation {
     /** The Android key attestation extension (KeyDescription). */
@@ -62,7 +67,6 @@ object KeyAttestation {
             for (i in 0 until chain.size - 1) chain[i].verify(chain[i + 1].publicKey)
             val root = chain.last()
             root.verify(root.publicKey)
-            chain.forEach { it.checkValidity() }
             if (sha256Hex(root.publicKey.encoded) !in roots) return Verdict.Refused("the attestation is not from Google's hardware root")
         } catch (e: Exception) {
             return Verdict.Refused("the attestation chain does not verify (${e.javaClass.simpleName})")
