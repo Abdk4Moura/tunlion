@@ -39,6 +39,8 @@ internal object OwnerKeyStrings {
     const val WORDS_HEADING = "Approve with your recovery words"
     const val WORDS_BODY = "Type the 12 words you wrote down when you set up your devices. They approve this phone's owner key once and are not kept on this phone."
     const val WORDS_FIELD = "Recovery words"
+    const val SHOW = "Show"
+    const val HIDE = "Hide"
     const val ADD = "Add this phone's owner key"
     const val ADD_NOTE = "Then confirm with your fingerprint."
     const val WRONG_WORDS = "These aren't your recovery words. Nothing was added."
@@ -81,6 +83,7 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
     var busy by remember { mutableStateOf(false) }
     var line by remember { mutableStateOf<String?>(null) }
     var words by remember { mutableStateOf("") }
+    var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { state = core.ownerKey() }
 
     // The recovery words are as secret as it gets: no screenshots, no
@@ -120,6 +123,11 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
             SecondaryText(OwnerKeyStrings.WORDS_BODY)
             OutlinedTextField(words, { words = it }, label = { Text(OwnerKeyStrings.WORDS_FIELD) },
                 minLines = 3, enabled = !busy,
+                // Hidden by default, also from accessibility dumps: the field
+                // exposes dots, not the words, until the person shows them.
+                visualTransformation = if (shown) androidx.compose.ui.text.input.VisualTransformation.None
+                    else androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                trailingIcon = { TextButton(onClick = { shown = !shown }) { Text(if (shown) OwnerKeyStrings.HIDE else OwnerKeyStrings.SHOW) } },
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
                     keyboardType = KeyboardType.Password),
                 modifier = Modifier.fillMaxWidth().testTag("owner-key-words"))
