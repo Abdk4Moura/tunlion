@@ -208,9 +208,25 @@ pub struct CoreJoinResult {
     pub ceiling: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
+    /// For a signed own-device invitation: the question the app must put to
+    /// this device's person, word for word (the owner's name cleaned and
+    /// quoted). Only a yes, through [`Core::accept_owner`], lets this device
+    /// take that owner's mesh; `None` for a person's or a runner's.
+    pub owner_consent: Option<String>,
 }
 
 impl Core {
+    /// The person answered the join's `owner_consent` question. Yes records
+    /// the device it joined under as the one that may hand it its mesh; no
+    /// forgets it. Returns whether anything was recorded.
+    pub fn answer_owner(&self, yes: bool) -> Result<bool, CoreError> {
+        if !yes {
+            filament_peerloop::own_enrol::decline_pending_inviter(&self.dir);
+            return Ok(false);
+        }
+        filament_peerloop::own_enrol::accept_pending_inviter(&self.dir).map_err(|e| CoreError::Config(format!("{e:#}")))
+    }
+
     /// Preview an invitation token. The bytes are the text file's contents
     /// (`filament-invite:v2:...`); UTF-8 input is required.
     pub fn preview_invitation(&self, bytes: Vec<u8>) -> Result<CoreInvitationPreview, CoreError> {
@@ -352,6 +368,7 @@ impl Core {
         } = parts;
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<CoreJoinResult, CoreError>>();
+        let dir = self.dir.clone();
         let dispatch = move |stop: Cancellation, _readiness: filament_peerloop::driver::Readiness| async move {
             let request = JoinRequest {
                 server,
@@ -374,14 +391,30 @@ impl Core {
             )
             .await;
             let mapped = match result {
-                Ok(outcome) => Ok(CoreJoinResult {
-                    name: outcome.name,
-                    owner_name: outcome.owner_name,
-                    device_pub: hex::encode(outcome.device_pub),
-                    ceiling: outcome.ceiling,
-                    expires: outcome.expires,
-                    ephemeral: outcome.ephemeral,
-                }),
+                Ok(outcome) => {
+                    // Held, not recorded: only the person's yes (answer_owner)
+                    // records it. A failed hold asks nothing.
+                    let owner_consent = outcome.own_inviter.and_then(|inv| {
+                        filament_peerloop::own_enrol::hold_pending_inviter(&dir, inv).ok().map(|_| {
+                            filament_peerloop::own_enrol::consent_question(
+                                &outcome.owner_name,
+                                &inv.fleet_user,
+                                filament_peerloop::own_enrol::ClaimedBy::Invitation,
+                            )
+                            .trim()
+                            .to_string()
+                        })
+                    });
+                    Ok(CoreJoinResult {
+                        name: outcome.name,
+                        owner_name: outcome.owner_name,
+                        device_pub: hex::encode(outcome.device_pub),
+                        ceiling: outcome.ceiling,
+                        expires: outcome.expires,
+                        ephemeral: outcome.ephemeral,
+                        owner_consent,
+                    })
+                }
                 Err(JoinFailure::Cancelled) => Err(CoreError::Cancelled),
                 Err(JoinFailure::Usage(text)) => Err(CoreError::Usage(text)),
                 Err(JoinFailure::Timeout(text)) => Err(CoreError::Unreachable(text)),
@@ -485,6 +518,24 @@ mod tests {
             routes: Vec::new(),
             confirm_remote_authority: false,
         }
+    }
+
+    /// An own-device join through the app holds the inviter until the
+    /// person answers: no records nothing, yes records it once.
+    #[test]
+    fn the_apps_answer_decides_whether_the_device_takes_the_mesh() {
+        use filament_peerloop::own_enrol::{hold_pending_inviter, recorded_inviter, Inviter};
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
+        assert!(!core.answer_owner(true).unwrap(), "no join held, nothing recorded");
+        hold_pending_inviter(root.path(), inv).unwrap();
+        assert!(!core.answer_owner(false).unwrap());
+        assert_eq!(recorded_inviter(root.path()), None, "a no records nothing");
+        assert!(!core.answer_owner(true).unwrap(), "and forgets the held one");
+        hold_pending_inviter(root.path(), inv).unwrap();
+        assert!(core.answer_owner(true).unwrap());
+        assert_eq!(recorded_inviter(root.path()), Some(inv));
     }
 
     #[test]
