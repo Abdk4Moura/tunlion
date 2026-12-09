@@ -174,13 +174,13 @@ python3 /root/warm-pool/app/scripts/warm-pool/pool.py undrain   # resume (also r
 systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT and re-adopted on start
 ```
 
-`/root/warm-pool/pool.env` must set `WARM_POOL_HOST_NAME`, the owner device name the leases send back to (they join as `ci-worker-<host>-N`; `run` refuses to start without it). Tunables go there too (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
+`/root/warm-pool/pool.env` must set `WARM_POOL_HOST_NAME`, the primary device name the leases send back to (they join as `ci-worker-<host>-N`; `run` refuses to start without it). Tunables go there too (`WARM_POOL_SIZE`, `WARM_POOL_MAX_LEASES`, `WARM_POOL_MAX_PER_DAY`, `WARM_POOL_LEASE_REF`). Job logs are in `/root/warm-pool/logs/<job>.log`, verdict timings in `/root/warm-pool/jobs.jsonl`. The unit caps the manager at 20% of a CPU and 400 MB.
 
 #### Upgrading a running pool to the host-named leases
 
 `run` exits at startup unless `WARM_POOL_HOST_NAME` is set, and every new lease is labelled `ci-worker-<host>-<n>`. Use the name the leases already use, so release recognises them. Exact steps on the owner box:
 
-1. Read the live label prefix. `python3 /root/warm-pool/app/scripts/warm-pool/pool.py status` lists labels as `ci-worker-<host>-<n>`; `<host>` is the value to set. If the pool is empty, use the owner device name the leases join as.
+1. Read the live label prefix. `python3 /root/warm-pool/app/scripts/warm-pool/pool.py status` lists labels as `ci-worker-<host>-<n>`; `<host>` is the value to set. If the pool is empty, use the primary device name the leases join as.
 2. Put it in the environment file, appending only when absent:
    `grep -Eq '^WARM_POOL_HOST_NAME=.+' /root/warm-pool/pool.env || echo 'WARM_POOL_HOST_NAME=<host>' >> /root/warm-pool/pool.env`
    (a bare or empty assignment does not count: `run` refuses an empty value, so test for a non-empty one)
@@ -188,7 +188,7 @@ systemctl stop tunlion-warm-pool             # stop the manager; leases are KEPT
 4. Restart the manager: `systemctl restart tunlion-warm-pool`
 5. Verify: `systemctl is-active tunlion-warm-pool` says `active`, and
    `journalctl -u tunlion-warm-pool -n 20 --no-pager` has no
-   `run needs the owner device name`. The next lease requested is labelled
+   `run needs the primary device name`. The next lease requested is labelled
    `ci-worker-<host>-<n>`.
 
 Do not choose a different short name while leases named with the old prefix are still up: release skips name-based cleanup for a label it does not recognise, so those workers stay until their own deadline instead of being forgotten on release.

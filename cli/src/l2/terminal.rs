@@ -1182,6 +1182,12 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                 // The remedy depends on WHICH refusal, and the acceptor's reason
                 // says which: a revoked certificate is not repaired by a grant,
                 // a ceiling cannot be widened by one, and a missing grant is not
+                // Lockdown: the spec's two lines replace the wire's, no list
+                // of fixes (requests spec 2.6), exit 4.
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
+                    crate::ui::problem(&format!("shell refused by '{peer}'"), &format!("{first}\n  {files}"), &[]);
+                    std::process::exit(4);
+                }
                 // "serving is off". `refusal` maps each to its one fix, naming
                 // this device the way the peer knows it.
                 let hint = match crate::refusal::code_from_reason(&reason) {

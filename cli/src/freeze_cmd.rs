@@ -250,7 +250,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
                 }));
             } else if still {
                 ui::say(&format!(
-                    "  signed, but {name} is still frozen: a freeze made with a passkey is lifted only with the recovery phrase, and one made with an owner-device key by owner proof not held on {name}"
+                    "  signed, but {name} is still frozen: a freeze made with a passkey is lifted only with the recovery phrase, and one made with an owner key by owner proof not held on {name}"
                 ));
             } else {
                 ui::say(&format!("{} {name} is no longer frozen", ui::paint(ui::Tone::Ok, "ok")));

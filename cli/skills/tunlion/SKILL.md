@@ -87,7 +87,7 @@ that already joined with it keep their access; cut one off with
 ### Join an access mesh with an auth key (`tlk_`)
 
 ```bash
-# on an owner device: one owner confirmation; the token is shown once
+# on a primary device: one owner confirmation; the token is shown once
 tunlion key create --group ci --reusable --ephemeral --expires 30d --json
 # on the joining machine: no prompts
 TUNLION_AUTH_KEY=tlk_... tunlion up --detach

@@ -255,6 +255,10 @@ pub struct Local {
     /// with an ephemeral auth key). Its own engine ends its key membership
     /// then, without waiting for a member's signed record of the departure.
     pub left: Option<Time>,
+    /// Lockdown: this device's own setting (`tunlion set lockdown`). While on,
+    /// it refuses every inbound ask but files: shell, folders, every connect
+    /// and every route. Local only: no object sets or clears it.
+    pub lockdown: bool,
 }
 
 /// Which ports are listening on a device.

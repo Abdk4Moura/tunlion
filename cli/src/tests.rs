@@ -2582,6 +2582,7 @@ fn printed_hints_parse_as_typed() {
         Code::Ceiling,
         Code::UserDropUnavailable,
         Code::Unrecognized,
+        Code::Lockdown,
     ] {
         for member in [false, true] {
             for f in &shapes {

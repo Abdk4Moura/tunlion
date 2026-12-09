@@ -35,6 +35,8 @@ mod lan_doctor;
 mod lan_send;
 /// Plain code pairing over the LAN, and the one-winner code state.
 mod lan_pair;
+/// Turning lockdown off: the owner's approval from a person at this device.
+mod lockdown_off;
 mod pair_code;
 mod subnet_forward;
 mod diag;
@@ -1393,6 +1395,11 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
         "shell" | "mount" | "transfer" => {}
         _ => return,
     }
+    // Lockdown files no request for what it refuses (requests spec 2.6: no
+    // card, no request); files are not refused by it.
+    if cap != "transfer" && filament_peerloop::access_gate::lockdown() {
+        return;
+    }
     // A revoked, forgotten or expired device's refusals are final: no grant
     // can let it in, so a request from it only invites an approval that does
     // nothing (and lets a barred device spam the owner's queue).
@@ -1979,6 +1986,14 @@ fn main_inner() -> std::process::ExitCode {
     // First, while this is the only thread: take an auth key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();
+    // A daemon started from inside a served session must not pass that
+    // session's marker on to what it starts for itself: lockdown ends every
+    // process that carries it (served_procs). Before any thread exists.
+    if std::env::args().nth(1).as_deref() == Some("up") {
+        // SAFETY: no other thread exists yet, so nothing reads the
+        // environment concurrently.
+        unsafe { std::env::remove_var(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV) };
+    }
     // Build the runtime AFTER deciding how much of one is needed. This is the
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.

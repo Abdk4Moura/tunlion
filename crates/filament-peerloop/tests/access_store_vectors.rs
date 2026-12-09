@@ -804,7 +804,7 @@ fn access_vectors_replay_through_bridge_store() {
 
         for (dev_name, loc_val) in r["local"].as_object().unwrap() {
             let dk = device_id(&model_device_key(dev_name));
-            bridged.local.entry(dk).or_insert_with(|| {
+            bridged.local.entry(dk.clone()).or_insert_with(|| {
                 let ls = json_to_local_state(root, loc_val);
                 tunlion_access::Local {
                     last_heard: ls.last_heard as i64,
@@ -812,8 +812,14 @@ fn access_vectors_replay_through_bridge_store() {
                     explicit_only: ls.explicit_only,
                     local_only: ls.local_only,
                     left: ls.departed_at.map(|t| t as i64),
+                    lockdown: false,
                 }
             });
+            // Lockdown is the device's own setting, outside the store's local
+            // state: the daemon puts it in (access_gate::apply_lockdown).
+            if loc_val.get("lockdown").and_then(Json::as_bool) == Some(true) {
+                bridged.local.entry(dk).or_default().lockdown = true;
+            }
         }
 
         let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now as i64);
@@ -861,11 +867,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 577, "expected all 577 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 38, "expected 38 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 582, "expected all 582 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 43, "expected 43 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 41, "expected 41 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 39, "expected 39 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

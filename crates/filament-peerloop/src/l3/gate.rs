@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tunlion_access::filter::{self, Conntrack, Drop, Own};
+use tunlion_access::packet::Flow;
 use tunlion_access::{packet, Ask, Engine, Interfaces, Local, Object, Ports, Prefix, World};
 
 use crate::access_store::{self, LocalState};
@@ -76,11 +77,51 @@ struct State {
     drops: HashMap<String, [u64; Drop::ALL.len()]>,
     /// The `access_gate::relayed_generation` that `own.relayed` was read at.
     relayed_gen: Option<u64>,
+    /// The `access_gate::lockdown_generation` the view was built at.
+    lockdown_gen: Option<u64>,
+    /// Flows a peer opened to us (admitted by a decision, not as the return of
+    /// a flow we opened), with when they were last seen. Our replies put them
+    /// in `ct` too, so under lockdown they are refused here first: lockdown
+    /// ends a flow that was established before it.
+    admitted: HashMap<(String, Flow), u64>,
 }
 
 pub struct Gate {
     epoch: Instant,
     state: Mutex<State>,
+}
+
+/// What lockdown refuses before the filter: a packet of a flow the peer
+/// opened, a non-first fragment between the same two addresses as one, and an
+/// echo request (a ping the peer starts; the filter otherwise lets it through).
+fn refused_in_lockdown(admitted: &HashMap<(String, Flow), u64>, pid: &str, p: &packet::Packet) -> bool {
+    match p.body {
+        packet::Body::Echo { request: true, .. } => true,
+        packet::Body::Fragment => {
+            admitted.keys().any(|(peer, f)| peer == pid && f.remote == p.src && f.local == p.dst)
+        }
+        _ => p.inbound_flow().is_some_and(|f| admitted.contains_key(&(pid.to_string(), f))),
+    }
+}
+
+/// Keep `admitted` under `cap`: drop the idle flows, then the oldest. A flow
+/// that leaves it leaves conntrack too, or our replies would keep passing it
+/// as one of ours after lockdown.
+fn make_room(admitted: &mut HashMap<(String, Flow), u64>, ct: &mut Conntrack<String>, now: u64, cap: usize) {
+    if admitted.len() < cap {
+        return;
+    }
+    let idle: Vec<(String, Flow)> =
+        admitted.iter().filter(|(_, t)| now.saturating_sub(**t) > filter::TCP_IDLE).map(|(k, _)| k.clone()).collect();
+    for k in idle {
+        admitted.remove(&k);
+        ct.forget(&k.0, &k.1);
+    }
+    while admitted.len() >= cap {
+        let Some(oldest) = admitted.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) else { break };
+        admitted.remove(&oldest);
+        ct.forget(&oldest.0, &oldest.1);
+    }
 }
 
 impl View {
@@ -130,6 +171,7 @@ impl View {
             st.own.overlays.clone(),
             now,
         );
+        crate::access_gate::apply_lockdown(&mut b.local, &self_id);
         if engine_now.is_none() {
             // Neither RTC nor trusted store floor is available: nothing
             // time-bound can be judged, so the view allows nothing (the same
@@ -182,6 +224,8 @@ impl Gate {
                 ct: Conntrack::default(),
                 drops: HashMap::new(),
                 relayed_gen: None,
+                lockdown_gen: None,
+                admitted: HashMap::new(),
             }),
         }
     }
@@ -260,10 +304,26 @@ impl Gate {
             st.own.relayed = crate::access_gate::relayed_ports();
             st.relayed_gen = Some(gen);
         }
+        // Lockdown changes the answer for every port and route: drop the view
+        // and every cached answer, so a flow opened before it is refused at its
+        // next packet. Flows this device opened stay tracked (outbound).
+        let lgen = crate::access_gate::lockdown_generation();
+        let locked = crate::access_gate::lockdown();
+        if st.lockdown_gen != Some(lgen) {
+            st.view = None;
+            st.cache.clear();
+            st.lockdown_gen = Some(lgen);
+        }
         let verdict = match packet::parse(pkt) {
             Err(_) => Err(Drop::Malformed),
             Ok(p) => match st.peers.get(pid) {
                 None => Err(Drop::Source),
+                Some(_) if locked && refused_in_lockdown(&st.admitted, pid, &p) => {
+                    // A flow the peer opened before lockdown (our replies keep
+                    // it in `ct`, which would pass it below), a later fragment
+                    // of one, or a ping the peer starts.
+                    Err(Drop::Port)
+                }
                 Some(peer) => {
                     let peer_addrs = peer.addrs.clone();
                     let peer_key = peer.device_key;
@@ -292,6 +352,19 @@ impl Gate {
                         |a| ask(Key::Route(a)),
                     );
                     st.cache = cache.into_inner();
+                    // Remember a flow the peer opened, and keep it fresh while
+                    // it lives. Ours (the return of a flow we opened) is not one.
+                    if v.is_ok() {
+                        if let Some(f) = p.inbound_flow() {
+                            let key = (pid.to_string(), f);
+                            if st.admitted.contains_key(&key) || !st.ct.tracked(&key.0, &f, now) {
+                                if !st.admitted.contains_key(&key) {
+                                    make_room(&mut st.admitted, &mut st.ct, now, filter::MAX_FLOWS);
+                                }
+                                st.admitted.insert(key, now);
+                            }
+                        }
+                    }
                     v
                 }
             },
@@ -502,6 +575,88 @@ mod tests {
         assert!(!m.gate(Some(true), mem).inbound("pid1", &syn(22)), "explicit-only takes the LAN rule away");
         let (_, stranger) = gen_kp();
         assert!(!m.gate(Some(false), stranger).inbound("pid1", &syn(22)), "an unknown key reaches nothing");
+    }
+
+    /// Lockdown refuses the overlay at the next packet, a flow opened before
+    /// it included, and turning it off restores what the grants allow. The
+    /// flag is per test thread here (access_gate), so this test owns it.
+    #[test]
+    fn lockdown_refuses_the_overlay_at_the_next_packet() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        m.route("10.0.0.0", 8);
+        let g = m.gate(Some(false), mem);
+        let routed = build::tcp(a(PEER4), 40000, a("10.1.2.3"), 443);
+        assert!(g.inbound("pid1", &syn(22)), "the LAN rule allows it before lockdown");
+        assert!(g.inbound("pid1", &routed), "the route grant allows it before lockdown");
+        crate::access_gate::set_lockdown(true);
+        let refused = !g.inbound("pid1", &syn(22)) && !g.inbound("pid1", &routed);
+        crate::access_gate::set_lockdown(false);
+        assert!(refused, "lockdown refuses ports and routes at once");
+        assert!(g.inbound("pid1", &syn(22)), "lockdown off: the rules apply again");
+    }
+
+    /// The reviewer's case: an ESTABLISHED inbound flow (our replies put it in
+    /// conntrack) dies under lockdown, while a flow this device opened keeps
+    /// its replies.
+    #[test]
+    fn lockdown_ends_an_established_inbound_flow_but_not_ours() {
+        let mut m = Mesh::new();
+        let (_, mem) = gen_kp();
+        m.owner(OObject::Enrol { device: mem, until: None });
+        let g = m.gate(Some(false), mem);
+        // The peer connects to our port 22, and we answer: established.
+        assert!(g.inbound("pid1", &syn(22)));
+        g.outbound("pid1", &build::tcp(a(ME4), 22, a(PEER4), 40000));
+        let data = build::tcp(a(PEER4), 40000, a(ME4), 22);
+        assert!(g.inbound("pid1", &data), "the established flow passes before lockdown");
+        // We open a flow to the peer's port 8080; its replies come back.
+        g.outbound("pid1", &build::tcp(a(ME4), 50000, a(PEER4), 8080));
+        let reply = build::tcp(a(PEER4), 8080, a(ME4), 50000);
+        assert!(g.inbound("pid1", &reply));
+        crate::access_gate::set_lockdown(true);
+        let established = g.inbound("pid1", &data);
+        let ours = g.inbound("pid1", &reply);
+        crate::access_gate::set_lockdown(false);
+        assert!(!established, "lockdown ends a flow the peer opened, though our replies track it");
+        assert!(ours, "a flow this device opened keeps its replies under lockdown");
+        assert!(g.inbound("pid1", &data), "lockdown off: the rules apply again");
+    }
+
+    /// Under lockdown a ping the peer starts is refused, and so is a later
+    /// fragment between the same addresses as a flow the peer opened; a
+    /// fragment of anything else is left to the filter.
+    #[test]
+    fn lockdown_refuses_a_peer_ping_and_fragments_of_its_flows() {
+        let flow = packet::parse(&build::tcp(a(PEER4), 40001, a(ME4), 22)).unwrap().inbound_flow().unwrap();
+        let mut admitted = HashMap::new();
+        admitted.insert(("pid1".to_string(), flow), 0u64);
+        let ping = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Echo { id: 1, request: true } };
+        let frag = packet::Packet { src: a(PEER4), dst: a(ME4), body: packet::Body::Fragment };
+        let other = packet::Packet { src: a(PEER4), dst: a("192.168.1.9"), body: packet::Body::Fragment };
+        assert!(refused_in_lockdown(&admitted, "pid1", &ping));
+        assert!(refused_in_lockdown(&admitted, "pid1", &frag));
+        assert!(!refused_in_lockdown(&admitted, "pid1", &other));
+        assert!(!refused_in_lockdown(&HashMap::new(), "pid1", &frag));
+    }
+
+    /// A flow evicted from the admitted set leaves conntrack too: lockdown
+    /// cannot miss it because the set was full.
+    #[test]
+    fn an_evicted_admitted_flow_leaves_conntrack_too() {
+        let mut admitted = HashMap::new();
+        let mut ct: Conntrack<String> = Conntrack::default();
+        let flow = |p: u16| packet::parse(&build::tcp(a(PEER4), p, a(ME4), 22)).unwrap().inbound_flow().unwrap();
+        for (i, port) in [40001u16, 40002].into_iter().enumerate() {
+            admitted.insert(("pid1".to_string(), flow(port)), i as u64);
+            ct.outbound(&"pid1".to_string(), &packet::parse(&build::tcp(a(ME4), 22, a(PEER4), port)).unwrap(), i as u64);
+        }
+        assert!(ct.tracked(&"pid1".to_string(), &flow(40001), 2));
+        make_room(&mut admitted, &mut ct, 2, 2);
+        assert!(!admitted.contains_key(&("pid1".to_string(), flow(40001))), "the oldest left the set");
+        assert!(!ct.tracked(&"pid1".to_string(), &flow(40001), 2), "and conntrack with it");
+        assert!(ct.tracked(&"pid1".to_string(), &flow(40002), 2), "the newer one stays tracked");
     }
 
     #[test]

@@ -172,12 +172,14 @@ pub fn one_touch_order(_q: &RouteQuery) -> Vec<AtHand> {
     todo!("M2: the model's sign_route order")
 }
 
-/// Whether the target is locked down. Lockdown is the target's own state
-/// and is W6's: until W6 lands this is always false. W6 changes only this
-/// body (and what it reads); every caller already passes it to [`route`]
-/// and to the decision.
-pub fn lockdown(_local: &Local) -> bool {
-    false
+/// Whether the target is locked down: its own local setting (`tunlion set
+/// lockdown`), which no object sets or clears. Every caller passes it to
+/// [`route`] and to the decision. The bridged `Local` carries no lockdown of
+/// its own: a caller on the target first applies it with
+/// `filament_peerloop::access_gate::apply_lockdown` (as every engine there
+/// does), or this reads false.
+pub fn lockdown(local: &Local) -> bool {
+    local.lockdown
 }
 
 /// Whether `target` shows the card itself. No signal for a live acceptance
@@ -342,7 +344,7 @@ pub fn scope_fits(_req: &HeldRequest, _requests: &[HeldRequest], _scope: &Scope)
 /// Who signed an answer to `req` ([`AnswerFrom`]), from the engine's view of
 /// devices and credentials.
 pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> AnswerFrom {
-    todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for an owner device")
+    todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for a primary device")
 }
 
 /// The state of `req` at `now`, from the held signed objects only.

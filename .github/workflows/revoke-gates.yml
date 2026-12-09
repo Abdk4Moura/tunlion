@@ -79,6 +79,7 @@ on:
       - 'cli/tests/prompt-tty-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
+      - 'cli/tests/lockdown-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
       - 'cli/tests/sibling-shell-refusal-gates.sh'
       - 'cli/tests/lib/fixture.sh'
@@ -342,6 +343,16 @@ jobs:
             # it + E5 down removes it + E6 second box + E8 cert ends at lease
             # + E7 lease end removes a running box.
             [cli/tests/ephemeral-runner-gates.sh]=9
+            # 11 = G (lockdown off refused inside a served shell) + A control +
+            # B0 (the remote shell is dead when set returns) + B1 (a process
+            # it left behind with setsid is gone too) + B (lockdown
+            # ends the open shell) + C1-C3 (a new
+            # shell is refused by name, with the way off and the files line,
+            # never naming the primary) + D (status) + E (files still arrive)
+            # + H1-H3 (a file edit, a removed latch and a set without a
+            # terminal leave lockdown on) + F (off with the owner's approval:
+            # the granted shell runs again).
+            [cli/tests/lockdown-gates.sh]=14
           )
           rc=0
           case "${{ matrix.shard }}" in
@@ -370,6 +381,7 @@ jobs:
                 cli/tests/prompt-tty-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh
+                cli/tests/lockdown-gates.sh
               )
               ;;
             *)

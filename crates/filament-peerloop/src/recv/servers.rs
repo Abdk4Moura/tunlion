@@ -213,7 +213,10 @@ pub async fn open_sync(
                     return None;
                 }
                 let name = conn.link(pid).and_then(|l| l.verified_name.clone());
-                if let Some(device) = conn.authenticated_device_key(pid) {
+                if let Some(device) = conn
+                    .authenticated_device_key(pid)
+                    .filter(|_| crate::refusal::files_a_request(d.park.engine))
+                {
                     host.enqueue_request_if_requestable(
                         name.as_deref().unwrap_or("<unverified>"),
                         device,

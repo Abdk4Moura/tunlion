@@ -91,6 +91,13 @@ Invariants:
               at any rank). A thief with the Mac and its password can make one
               until the owner freezes the Mac. Checked against an upper and a
               lower bound computed from raw objects, not from the engine
+  LOCKDOWN    a device in lockdown (its own local setting, which no object
+              writes) refuses every inbound ask but files: shell, folders,
+              every connect and every route (refused packet by packet at its
+              own filter: a device installing a route through it cannot know
+              its lockdown), whatever grants or allowances it holds, so no remote approval
+              switches it off; files to it and its own outbound asks decide as
+              without lockdown
   EXPOSE      a port is reached without a published service and a grant only by
               an owner-enrolled member of the mesh, on a device that is not
               explicit-only (owner devices are explicit-only by default)
@@ -197,7 +204,8 @@ Invariants:
               exception, and the same allow holds up to that end (a time-bound
               credential handed out on it never outlives the allow)
   ROUTEPREFIX route_prefix_allowed(p) only when decide allows a route to every
-              routable address in p
+              routable address in p, unless the router is locked down (the
+              asker cannot know that; the router's filter refuses each packet)
   LOOPBACK    a port reached on a device's loopback (a listener bound only to
               127.0.0.0/8 or ::1) is never allowed by the LAN rule: only a
               service that device published on that port, by grant, or to a
@@ -1049,6 +1057,25 @@ class Engine:
             return True
         return self.now - self.local.get(t, {}).get("last_heard", 0) <= WINDOW
 
+    def locked_down(self, t, s, verb):
+        """t's own lockdown, for an ask by s. Local only: no object sets or
+        clears it. The mutants are the ways it could leak: a class it skips,
+        or a remote approval that wins over it."""
+        if not self.local.get(t, {}).get("lockdown"):
+            return False
+        if MUTANT == "lockdown-skips-connect" and verb == "connect":
+            return False
+        if MUTANT == "lockdown-skips-route" and verb == "route":
+            return False
+        if MUTANT == "lockdown-skips-folders" and verb == "folders":
+            return False
+        if MUTANT == "lockdown-exception-wins" and verb in VERBS and self.exception(t, s, verb):
+            return False
+        if MUTANT == "lockdown-remote-unlock" and any(
+                g[3] in (("dev", t), ("all",)) and g[-1] != t and self.cred_ok(g[-1]) for g in self.of("grant")):
+            return False
+        return True
+
     def explicit_only(self, t):
         loc = self.local.get(t, {})
         if "explicit_only" in loc:
@@ -1062,6 +1089,12 @@ class Engine:
             return True, "EXCEPTION"                 # the mutant: an allowance asked before the freeze
         if not self.device_ok(t) or not self.device_ok(s):
             return False, "FREEZE"
+        if self.locked_down(t, s, verb) and verb != "files":
+            return False, "LOCKDOWN"
+        if MUTANT == "lockdown-blocks-files" and self.local.get(t, {}).get("lockdown") and verb == "files":
+            return False, "LOCKDOWN"
+        if MUTANT == "lockdown-blocks-outbound" and self.local.get(s, {}).get("lockdown") and verb != "files":
+            return False, "LOCKDOWN"
         inside = self.shares_mesh(t, s)
         if not inside:
             if self.intro_until(t, s) <= self.now:
@@ -1473,6 +1506,12 @@ def check_decision(e, objs, local, now, q, got, tr):
     t, s, verb, arg = q
     allow, reason = got
     loc = local.get(t, {})
+    if loc.get("lockdown") and verb != "files":
+        if allow:
+            return f"LOCKDOWN violated: locked-down {t} lets {s} {verb} ({reason})"
+        if reason not in ("LOCKDOWN", "FREEZE"):
+            return f"LOCKDOWN violated: locked-down {t} refuses {s} {verb} as {reason}"
+        return None                              # nothing else is owed while locked down
     if not allow:
         if e.device_ok(t) and e.device_ok(s) and verb in VERBS and allowance_lower(objs, now, t, s, verb, tr):
             return f"LIVE violated: {t} refuses {s} {verb} despite a live allowance ({reason})"
@@ -1616,6 +1655,10 @@ def check_ended(e, q, got):
 
 def check_route_prefix(e, t, s, prefix):
     if not e.route_prefix_allowed(t, s, prefix):
+        return None
+    # s cannot know t's lockdown when it installs a route; t's filter refuses
+    # every routed packet while it lasts (LOCKDOWN), so nothing is owed here.
+    if e.local.get(t, {}).get("lockdown"):
         return None
     for a in PREFIX_PROBES:
         if in_prefix(a, prefix) and not unroutable(t, a) and not e.decide(t, s, "route", a)[0]:
@@ -1847,6 +1890,7 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
     rng = random.Random(seed)
     pick = random.Random(seed + 1)          # sampling for vectors never shifts the scenarios
     pick2 = random.Random(seed + 2)         # nor does sampling the route-prefix rows
+    locks = random.Random(seed + 3)         # lockdown switches, on their own stream
     for i in range(n):
         variant = VARIANTS[i % len(VARIANTS)]
         objs, local = genesis(variant)
@@ -1870,8 +1914,19 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                 apply_local(local, act[1], act[2], act[3], now)
             else:
                 now += act[1]
+            # A device's own lockdown switch: local only, like never.
+            if locks.random() < 0.05:
+                d = locks.choice(OWN)
+                local[d]["lockdown"] = not local[d].get("lockdown")
             loc = {d: dict(x) for d, x in local.items()}
             e = Engine(objs, loc, now)
+            # LOCKDOWN: files to a locked-down device and its own outbound asks
+            # decide exactly as without lockdown.
+            if any(x.get("lockdown") for x in loc.values()):
+                e_open = Engine(objs, {d: dict(x, lockdown=False) for d, x in loc.items()}, now)
+                for q in QUERIES[::7]:
+                    if (q[2] == "files" or not loc.get(q[0], {}).get("lockdown")) and e.decide(*q) != e_open.decide(*q):
+                        return f"LOCKDOWN violated: scenario {i} step {step}: lockdown changed {q}"
             tr = truth(objs, dirty, variant)
             tr["local"] = loc
             # FREEZE (strip): nothing signed by a cut device's keys counts. A
@@ -3946,6 +4001,15 @@ ENGINE_MUTANTS = [
     ("loopback-without-shell-or-grant", "LOOPBACK", "a loopback port opens without a granted published service or shell"),
     ("grant-without-publish", "LOOPBACK", "a connect grant alone, with nothing published, opens a loopback port"),
 ]
+LOCKDOWN_MUTANTS = [
+    ("lockdown-skips-connect", "lockdown leaves port forwards and published services open"),
+    ("lockdown-skips-route", "lockdown leaves routing through the device open"),
+    ("lockdown-skips-folders", "lockdown leaves folders open"),
+    ("lockdown-exception-wins", "an allowance signed elsewhere wins over lockdown"),
+    ("lockdown-remote-unlock", "a grant signed elsewhere with owner proof switches lockdown off"),
+    ("lockdown-blocks-files", "lockdown refuses files too"),
+    ("lockdown-blocks-outbound", "lockdown refuses the locked device's own outbound asks"),
+]
 ADVERSARIAL_MUTANTS = [
     ("unfreeze-any", "FREEZE", "the thief's owner key lifts the owner's freeze"),
     ("rank-uncapped", "ESCALATE", "a rank-1 device key adds a rank-2 key"),
@@ -4110,6 +4174,57 @@ def owner_shell_grant_check():
         if got != expected:
             return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
     return 2, None
+
+
+def lockdown_setup():
+    """pop granted dvps everything it can grant, by its own grants, a passkey's
+    grant and a passkey's allowance; dvps granted pop a shell and folders."""
+    objs, local = genesis("passkeys")
+    for d in local:
+        local[d]["last_heard"] = 5
+    objs += [("grant", ("dev", "dvps"), v, ("dev", "pop"), FOREVER, "pop") for v in ("folders", "shell")]
+    objs += [("grant", ("dev", "dvps"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pop"),
+             ("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"),
+             ("grant", ("dev", "dvps"), "folders", ("dev", "pop"), FOREVER, "pk1"),
+             ("exception", "pop", "dvps", "shell", 9, "pk1"),
+             ("grant", ("dev", "pop"), "shell", ("dev", "dvps"), FOREVER, "dvps"),
+             ("grant", ("dev", "pop"), "folders", ("dev", "dvps"), FOREVER, "dvps")]
+    return objs, local
+
+
+# Every inbound class lockdown refuses, then the two it leaves alone: files to
+# the locked device, and the locked device's own outbound asks.
+LOCKDOWN_INBOUND = [("pop", "dvps", "folders", None), ("pop", "dvps", "shell", None),
+                    ("pop", "dvps", "connect", "jellyfin"), ("pop", "dvps", "connect", 22),
+                    ("pop", "dvps", "connect", ("lo", 8096)), ("pop", "dvps", "route", "192.168.1.5")]
+LOCKDOWN_UNTOUCHED = [("pop", "dvps", "files", None), ("dvps", "pop", "shell", None),
+                      ("dvps", "pop", "folders", None), ("dvps", "pop", "files", None)]
+
+
+def lockdown_check():
+    """LOCKDOWN: a device in lockdown refuses every inbound ask but files, as
+    LOCKDOWN, whatever grants, allowances or rules it holds, including what a
+    passkey signed elsewhere (no remote approval switches it off: only the
+    device's own setting, which no object writes, does). Files to it and its
+    own outbound asks decide as without lockdown."""
+    objs, local = lockdown_setup()
+    open_e = Engine(objs, local, 5)
+    for q in LOCKDOWN_INBOUND + LOCKDOWN_UNTOUCHED:
+        if not open_e.decide(*q)[0]:
+            return 0, f"fixture: {q} is refused even without lockdown ({open_e.decide(*q)})"
+    locked = {d: dict(x) for d, x in local.items()}
+    locked["pop"]["lockdown"] = True
+    e = Engine(objs, locked, 5)
+    n = 0
+    for q in LOCKDOWN_INBOUND:
+        n += 1
+        if e.decide(*q) != (False, "LOCKDOWN"):
+            return n, f"LOCKDOWN violated: locked-down pop gives {q[1]} {q[2]} {e.decide(*q)}"
+    for q in LOCKDOWN_UNTOUCHED:
+        n += 1
+        if e.decide(*q) != open_e.decide(*q):
+            return n, f"LOCKDOWN violated: lockdown changed {q}: {e.decide(*q)}, not {open_e.decide(*q)}"
+    return n, None
 
 
 def fail_closed_check():
@@ -4411,6 +4526,13 @@ def fixture_rows():
             if left is not None:
                 loc["ci1"] = dict(loc["ci1"], left=left)
             row(tag, objs + [key, red, gci], loc, 5, ("ci1", "dvps", "shell", None))
+    # LOCKDOWN: every inbound class refused, files and outbound untouched
+    lobjs, llocal = lockdown_setup()
+    llocal["pop"]["lockdown"] = True
+    for q in LOCKDOWN_INBOUND:
+        row("lockdown", lobjs, llocal, 5, q, expect=(False, "LOCKDOWN"))
+    for q in LOCKDOWN_UNTOUCHED:
+        row("lockdown-untouched", lobjs, llocal, 5, q, expect=(True, "GRANT"))
     return rows
 
 
@@ -4520,7 +4642,7 @@ def main(argv):
         assert not fast, "--vectors needs the full sample"
         sys.stdout.write(vectors())
         return 0
-    checks = [("owner shell", owner_shell_grant_check), ("adversary", adversarial_check), ("allowance", allowance_check),
+    checks = [("owner shell", owner_shell_grant_check), ("lockdown", lockdown_check), ("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("departure", departure_check),
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
@@ -4579,6 +4701,8 @@ def main(argv):
         for m in ("owner-shell-open", "owner-shell-closed"):
             _, err = with_mutant(m, owner_shell_grant_check)
             ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
+        for m, what in LOCKDOWN_MUTANTS:
+            ok &= report(m, "LOCKDOWN", what, with_mutant(m, lockdown_check)[1])
         _, err = with_mutant("no-fail-closed", fail_closed_check)
         ok &= report("no-fail-closed", "FAILCLOSED",
                      "an unheard-from mesh device refuses an outsider by name", err)

@@ -60,11 +60,14 @@ fn persist_served_groups(groups: &std::collections::BTreeMap<u32, String>) {
 /// One served group's entry in the record, removed when the session ends by
 /// any path (the guard drops with the served child).
 #[cfg(feature = "exec-server")]
-struct ServedGroup(u32);
+struct ServedGroup(u32, #[allow(dead_code)] filament_peerloop::served_procs::RootGuard);
 
 #[cfg(feature = "exec-server")]
 impl ServedGroup {
     fn record(pgid: u32) -> ServedGroup {
+        // Lockdown ends this session's whole tree from its recorded ids, for
+        // as long as the session lives (the guard is the second field).
+        let root = filament_peerloop::served_procs::record_root(pgid);
         // Without a boot token a recorded number could not be trusted at the
         // next start, so the sweep ignores it; recording it anyway is harmless.
         let boot = crate::platform::boot_token().unwrap_or_else(|| "-".into());
@@ -73,7 +76,7 @@ impl ServedGroup {
             g.insert(pgid, format!("{pgid} {boot} {start}"));
             persist_served_groups(&g);
         }
-        ServedGroup(pgid)
+        ServedGroup(pgid, root)
     }
 }
 

@@ -1350,7 +1350,7 @@ device's local settings or switches.
   object states and never where the key is held: the recovery phrase is rank 3,
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
-  word for people, not a rule), owner-device keys rank 1. On macOS the CLI
+  word for people, not a rule), owner keys rank 1. On macOS the CLI
   creates that key with `owner add-passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
@@ -1386,8 +1386,8 @@ device's local settings or switches.
   phrase's, the key's own, others'); differing declarations in the deciding
   tier poison the key, a key only other keys declared counts once it
   declares itself (its own declaration decides only where it agrees with a
-  live key that added it), and only live declarations make an owner device.
-  An owner-device key added by another key before keys declared themselves
+  live key that added it), and only live declarations make a primary device.
+  An owner key added by another key before keys declared themselves
   counts again once the device holding it declares it, agreeing with a live
   key that added it: the device does so when it next opens its access store
   (any `tunlion owner` command) and at `tunlion up`, so the daemon path
@@ -1436,7 +1436,7 @@ device's local settings or switches.
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
   and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose
-  "only what I expose", the default on owner devices; key-joined devices reach
+  "only what I expose", the default on primary devices; key-joined devices reach
   only what grants name. The stateful per-peer inbound filter enforces this: a
   foreign source passes only as the return of a flow we opened through that
   peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface
@@ -1542,9 +1542,42 @@ device, how long, and a note.
 - **Lockdown** is the target's own state and is checked before any route. For a
   request it refuses the request verbs that are not files: shell and folders get
   no card, while files are allowed, and an answer made meanwhile is recorded and
-  usable when lockdown ends. The rest of lockdown (exec, forwarding, and cutting
-  open sessions) is the engine's and W6's, not claimed here. No incoming answer
-  and no remote approval switches it off.
+  usable when lockdown ends. No incoming answer and no remote approval switches
+  it off.
+- **Lockdown in the engine** (LOCKDOWN). `tunlion set lockdown on` is a device's
+  own setting: local only, never synced, and no signed object sets or clears
+  it. While it is on, the device refuses every inbound ask but files, as
+  LOCKDOWN, whatever it granted or a passkey signed elsewhere: shell and exec
+  (and so ssh), folders and every folder sync, every connect (port forwards,
+  published services, the LAN rule, loopback) and every route through it,
+  refused packet by packet at its own filter (a device installing a route
+  through it cannot know its lockdown). Temporary access is refused too, with or
+  without an access store. `tunlion set lockdown on` ends every served
+  session (shells attached or detached, exec, forwarded streams, syncs,
+  temporary access) before it returns, and, best effort, every process those
+  sessions started, including ones that left their session (`setsid`,
+  `nohup`): every process in a session or process group recorded at spawn,
+  and their descendants (Linux and macOS; on Linux also a process that started
+  with the served-session marker). Temporary access served outside the daemon
+  ends within about a second. Files to it, relay transit and its own outbound
+  asks are unaffected.
+- **Lockdown off takes the owner's approval** (the guarantee; the sweep above
+  is best effort). Turning it on takes nothing. Turning it off takes a person
+  at the device: `tunlion set lockdown off` signs a fresh, single-use
+  challenge the daemon issued (purpose, challenge, device key) with an owner
+  credential that needs a person (a passkey: Touch ID, Windows Hello, a
+  security key or a phone; or the recovery phrase), and the daemon verifies it
+  before it clears lockdown. The owner key held in a file does not count: any
+  process running as the user can read it. A settings-file edit to off, or a
+  removed latch, is ignored and logged; a replayed approval is refused.
+  Without a terminal it is refused with prose. A restart finds the latch, or
+  failing that the lockdown journal's last "on" with no approved "off" after
+  it, and starts in lockdown. Limit: a process running as the user that stops
+  the daemon and removes the latch, the journal and the settings line before a
+  restart is not stopped by this, and neither is one that replaces the tunlion
+  binary itself; full protection needs the daemon running under its own
+  account. On Windows the recovery phrase approves for now (Windows Hello signing
+  is not in the CLI yet).
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
   that can be accepted later, and an answer to it counts for nothing. The client
   sends Esc as a withdraw; an asker's own decline is not an answer (the model

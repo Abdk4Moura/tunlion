@@ -359,6 +359,9 @@ pub fn bridge_store(
                 explicit_only: local_state.explicit_only,
                 local_only: local_state.local_only,
                 left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
+                // This device's lockdown is its setting, put in by
+                // access_gate::apply_lockdown wherever an engine decides.
+                lockdown: false,
             },
         );
     }
@@ -4272,8 +4275,8 @@ mod tests {
             Object::CredAdd { cred: cred(CredKind::Passkey, passkey, Some(srv)) },
         ))
         .unwrap();
-        assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is an owner device");
-        assert_eq!(shell(&ps), (true, Reason::Grant), "an owner device takes a shell grant like any device");
+        assert!(owner_device_here(&ps, &srv, &srv), "a server holding a passkey is a primary device");
+        assert_eq!(shell(&ps), (true, Reason::Grant), "a primary device takes a shell grant like any device");
         ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: srv, group: "owners".into() })).unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Tag { device: mac, group: "others".into() })).unwrap();
         let b = ps.bridge(Some(&srv), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);

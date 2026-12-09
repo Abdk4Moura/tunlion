@@ -5,7 +5,7 @@
 #   TUNLION_BIN=/path/to/tunlion ./approve-widen-gates.sh
 #
 # Against a running owner daemon (approvals are answered by the daemon, as a
-# grant the owner device signs on itself in its access store) and devices
+# grant the primary device signs on itself in its access store) and devices
 # paired with a code (an identity, no authority), with the asks written
 # straight into requests.json, as invite-expiry-gates X9 does. An arm that
 # needs a device holding nothing pairs a fresh one (a grant cannot be withdrawn

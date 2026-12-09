@@ -24,7 +24,7 @@ use crate::ui::{self, Tone};
 /// The menu's first page. Every registry key sits in exactly one group (a test
 /// holds this), so a new setting cannot be left out of the menu.
 pub(crate) const GROUPS: &[(&str, &[&str])] = &[
-    ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only"]),
+    ("This device", &["name", "drop-dir", "auto-extract", "verbosity", "explicit-only", "lockdown"]),
     (
         "Shell",
         &["shell-user", "shell-program", "gate.settle_ms"],

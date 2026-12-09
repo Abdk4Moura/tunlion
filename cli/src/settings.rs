@@ -78,6 +78,7 @@ pub struct Setting {
 const RELAY_VALS: &[&str] = &["auto", "always", "never"];
 const L3_MODE_VALS: &[&str] = &["auto", "kernel", "userspace"];
 const EXPLICIT_ONLY_VALS: &[&str] = &["auto", "on", "off"];
+const LOCKDOWN_VALS: &[&str] = &["off", "on"];
 
 pub fn registry() -> &'static [Setting] {
     static R: &[Setting] = &[
@@ -293,7 +294,20 @@ pub fn registry() -> &'static [Setting] {
             scope: ScopeKind::GlobalOnly,
             env: None,
             daemon: true,
-            help: "Over the overlay, reach only the ports this device shares with `tunlion expose`: on, off, or auto (on for an owner device). Off lets your fleet's devices reach anything listening here; paired devices outside the fleet always reach only shared ports.",
+            help: "Over the overlay, reach only the ports this device shares with `tunlion expose`: on, off, or auto (on for a primary device). Off lets your fleet's devices reach anything listening here; paired devices outside the fleet always reach only shared ports.",
+        },
+        Setting {
+            key: "lockdown",
+            aliases: &[],
+            store: "lockdown",
+            kind: Kind::Enum(LOCKDOWN_VALS),
+            default: "off",
+            // This device only, set at this device: no --peer form, and
+            // nothing received from another device writes it.
+            scope: ScopeKind::GlobalOnly,
+            env: None,
+            daemon: true,
+            help: "Lockdown: on refuses every remote shell, command, folder, sync and forward to this device, whatever is granted; files can still be sent here. It can be turned off only on this device.",
         },
         Setting {
             key: "warm-peers",
@@ -654,6 +668,67 @@ pub(crate) fn raw_membership_at(root: &Path, peer: Option<&str>) -> String {
 }
 
 /// Effective string for a key, or None when it resolves to the empty default.
+/// Whether this device is in lockdown (`tunlion set lockdown on`), read the
+/// way the gates read it.
+pub(crate) fn lockdown_on() -> bool {
+    let file = global_path();
+    filament_peerloop::access_gate::read_lockdown_file(&file).0
+        || filament_peerloop::access_gate::latch_path_for(&file).exists()
+}
+
+/// Write "lockdown off" to the settings file: only after the owner's approval
+/// was verified (lockdown_off::approve_here).
+pub(crate) fn write_lockdown_off() -> Result<()> {
+    global_put("lockdown", "off")
+}
+
+/// Why this device's lockdown setting cannot be trusted (an unreadable
+/// settings file, a value other than on or off), or `None`. Lockdown then
+/// counts as off, and `status` says so.
+pub(crate) fn lockdown_problem() -> Option<String> {
+    filament_peerloop::access_gate::read_lockdown_file(&global_path()).1
+}
+
+/// The settings file every `tunlion set` key lives in.
+pub(crate) fn global_config_file() -> PathBuf {
+    global_path()
+}
+
+/// The refusal for turning lockdown off from a served shell or exec: only
+/// someone at the device turns it off. `None` for any other change. Pure.
+pub(crate) fn lockdown_off_refusal(key: &str, turning_off: bool, remote: bool) -> Option<&'static str> {
+    (key == "lockdown" && turning_off && remote).then_some(LOCKDOWN_REMOTE_OFF)
+}
+
+pub(crate) const LOCKDOWN_REMOTE_OFF: &str =
+    "refused: lockdown is turned off only by someone at this device, never from a remote session";
+
+/// What `set lockdown on` says when the daemon answered with sessions still
+/// closing: how many, and that they end within seconds. Pure.
+pub(crate) fn lockdown_left_line(sent: Option<&str>, left: u64) -> Option<String> {
+    (sent == Some("on") && left > 0).then(|| {
+        let s = if left == 1 { "" } else { "s" };
+        format!("{left} served session{s} had not finished closing when the daemon answered; they end within seconds.")
+    })
+}
+
+/// After `set lockdown on`: temporary access served outside the daemon (a
+/// foreground `pair`) is told by nobody, and ends when it next reads the
+/// settings file.
+fn lockdown_outside_note(key: &str, value: &str, color: bool) {
+    if key == "lockdown" && value == "on" {
+        ui::say(&format!(
+            "  {}",
+            ui::paint_when(color, ui::Tone::Dim, "Temporary sessions served outside the daemon end within about a second.")
+        ));
+    }
+}
+
+/// Whether this process runs in a shell or exec served to another device.
+fn in_remote_session() -> bool {
+    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
+}
+
 pub fn get_str(key: &str, peer: Option<&str>) -> Option<String> {
     get_str_at(&config_dir(), key, peer)
 }
@@ -881,6 +956,14 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
         require_peer_known(p)?;
     }
     let new = canonicalize(s, value)?;
+    if let Some(no) = lockdown_off_refusal(s.key, new == "off", in_remote_session()) {
+        bail!("{no}");
+    }
+    if s.key == "lockdown" && new == "on" {
+        // The latch keeps lockdown on whatever the file later says, until the
+        // owner approves turning it off.
+        filament_peerloop::access_gate::record_lockdown_on(&global_path());
+    }
     let stored = encode_for_store(s, &new, hard);
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
     let old = resolve(s, peer).0;
@@ -901,6 +984,12 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
 /// Remove an override (revert to the next layer down: global, then default).
 pub fn unset(key: &str, peer: Option<&str>) -> Result<Change> {
     let s = lookup(key)?;
+    if peer.is_some() && s.scope == ScopeKind::GlobalOnly {
+        bail!("'{}' is global-only; drop --peer", s.key);
+    }
+    if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+        bail!("{no}");
+    }
     let before = resolve(s, peer).0;
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
     match peer {
@@ -974,15 +1063,22 @@ pub fn run_get(
 
 /// Tell a running daemon a key changed and print whether it applied live. On a
 /// daemon that doesn't answer (or a non-unix host), fall back to the restart hint.
-async fn announce_to_daemon(key: &str, color: bool) {
+async fn announce_to_daemon(key: &str, value: &str, color: bool) {
     // Callers reach here only with a daemon running. Three outcomes, three
     // sentences: it applied the change, it answered that a restart is needed,
     // or it did not answer at all. The last used to read as the second ("takes
     // effect on next up"), which is a silent fallback over a daemon whose
     // control socket is gone: the user restarts nothing and nothing changes.
     // (A platform with no control socket answers `live: false` itself.)
-    let (tone, msg) = match crate::ctl::try_reconfigure(key).await {
+    // Lockdown carries the value just set: the daemon acts on it as sent,
+    // ending every served session before it answers, so this returns only
+    // once none is left (never a re-read of a file a session could still edit).
+    let sent = (key == "lockdown").then_some(value);
+    let (tone, msg) = match crate::ctl::try_reconfigure_to(key, sent).await {
         Some(v) if v["live"].as_bool() == Some(true) => {
+            if let Some(line) = lockdown_left_line(sent, v["left"].as_u64().unwrap_or(0)) {
+                ui::say(&format!("  {}", ui::paint_when(color, ui::Tone::Warn, &line)));
+            }
             (ui::Tone::Ok, "applied to the running daemon".to_string())
         }
         Some(_) => (ui::Tone::Dim, "takes effect on next `tunlion up`".to_string()),
@@ -1001,6 +1097,12 @@ async fn announce_to_daemon(key: &str, color: bool) {
 /// one or more = remove each device's per-peer override.
 pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
     let s = lookup(key)?;
+    if s.key == "lockdown" && peers.is_empty() && lockdown_on() {
+        if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+            bail!("{no}");
+        }
+        return crate::lockdown_off::run(false).await;
+    }
     let color = ui::stdout_color();
     let targets: Vec<Option<&str>> = if peers.is_empty() {
         vec![None]
@@ -1008,6 +1110,7 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
         peers.iter().map(|p| Some(p.as_str())).collect()
     };
     let mut touched_daemon = false;
+    let mut last = String::new();
     for tgt in targets {
         let c = unset(key, tgt)?;
         eprintln!(
@@ -1018,10 +1121,12 @@ pub async fn run_unset(key: &str, peers: &[String]) -> Result<()> {
             c.scope
         );
         touched_daemon = c.daemon;
+        last = c.new;
     }
     if touched_daemon && crate::daemon_running() {
-        announce_to_daemon(s.key, color).await;
+        announce_to_daemon(s.key, &last, color).await;
     }
+    lockdown_outside_note(s.key, &last, color);
     Ok(())
 }
 
@@ -1110,6 +1215,13 @@ pub async fn run_set(
             // every target device, so a typo in peer 2 never half-applies peer 1.
             // What is STORED is decided by `encode_for_store` inside `set_with`.
             let new = canonicalize(s, v)?;
+            // Lockdown off takes the owner's approval at this device.
+            if s.key == "lockdown" && new == "off" && !dry_run && lockdown_on() {
+                if let Some(no) = lockdown_off_refusal(s.key, true, in_remote_session()) {
+                    bail!("{no}");
+                }
+                return crate::lockdown_off::run(json_out).await;
+            }
             let strength_note = if s.key == "prefer" && hard { " (hard)" } else { "" };
             for p in peers {
                 require_peer_known(p)?;
@@ -1122,6 +1234,7 @@ pub async fn run_set(
             };
             let color = ui::stdout_color();
             let mut touched_daemon = false;
+            let mut last = String::new();
             for tgt in targets {
                 if dry_run {
                     let old = resolve(s, tgt).0;
@@ -1152,10 +1265,14 @@ pub async fn run_set(
                     );
                 }
                 touched_daemon = c.daemon;
+                last = c.new;
             }
             // One reconfigure ping covers all peers (it re-reads the whole key).
             if !dry_run && touched_daemon && crate::daemon_running() {
-                announce_to_daemon(s.key, color).await;
+                announce_to_daemon(s.key, &last, color).await;
+            }
+            if !dry_run {
+                lockdown_outside_note(s.key, &last, color);
             }
             // Enabling the L3 overlay needs CAP_NET_ADMIN for a non-root daemon;
             // grant it now (one sudo prompt) so `up` just works, no separate step.
@@ -1176,6 +1293,10 @@ pub async fn run_set(
 
 fn run_reset(dry_run: bool, yes: bool) -> Result<()> {
     let color = ui::stdout_color();
+    // A reset turns lockdown off too: the same refusal from a remote session.
+    if let Some(no) = lockdown_off_refusal("lockdown", lockdown_on(), in_remote_session()) {
+        bail!("{no}");
+    }
     // Gather what would change so dry-run and the prompt are honest.
     let mut changes: Vec<String> = Vec::new();
     for s in registry() {
@@ -1538,6 +1659,38 @@ mod tests {
         assert_eq!(canonicalize(spec, "10.0.0.0/8").ok().as_deref(), Some("10.0.0.0/8"));
     }
     use super::*;
+
+    /// Turning lockdown off (a value, an unset or a reset) is refused only from
+    /// a served shell or exec; turning it on, or any other key, is not.
+    #[test]
+    fn lockdown_is_turned_off_only_at_the_device() {
+        assert_eq!(lockdown_off_refusal("lockdown", true, true), Some(LOCKDOWN_REMOTE_OFF));
+        assert_eq!(lockdown_off_refusal("lockdown", true, false), None);
+        assert_eq!(lockdown_off_refusal("lockdown", false, true), None);
+        assert_eq!(lockdown_off_refusal("relay", true, true), None);
+        assert!(crate::exit_codes::classify_text(LOCKDOWN_REMOTE_OFF) == crate::exit_codes::ExitKind::Denied);
+    }
+
+    /// A global-only key (lockdown among them) has no per-device form to
+    /// remove either: `--unset --peer` is refused like `set --peer`.
+    #[test]
+    fn a_global_only_key_refuses_unset_per_peer() {
+        let Err(e) = unset("lockdown", Some("laptop")) else { panic!("global-only, refused") };
+        assert!(e.to_string().contains("global-only"), "{e}");
+    }
+
+    /// A session the daemon could not end before it answered is reported, by
+    /// count, only for lockdown on.
+    #[test]
+    fn sessions_still_closing_are_reported() {
+        assert_eq!(lockdown_left_line(Some("on"), 0), None);
+        assert_eq!(lockdown_left_line(Some("off"), 2), None);
+        assert_eq!(
+            lockdown_left_line(Some("on"), 1).as_deref(),
+            Some("1 served session had not finished closing when the daemon answered; they end within seconds.")
+        );
+        assert!(lockdown_left_line(Some("on"), 3).unwrap().starts_with("3 served sessions "));
+    }
 
     // TUNLION_CONFIG_DIR is process-global, so EVERY test that points it at a
     // temp dir must serialize on ONE lock. This used to be a lock private to
