@@ -441,17 +441,24 @@ pub(crate) fn sign_offered(
             timeout_ms: TOUCH_TIMEOUT.as_millis() as u64,
             user_id: String::new(),
         };
-        let got = match fido::run(&req, &mut Terminal::new(Purpose::Approve))? {
-            Outcome::Done(v) => v,
-            Outcome::Refused(reason) => {
+        let ran = fido::run(&req, &mut Terminal::new(Purpose::Approve));
+        let got = match ran {
+            // A helper that is not the pinned one, or that cannot start, fails
+            // closed to the next way, in prose.
+            Err(e) => {
+                ui::say(&format!("  The security key did not sign: {e:#}. Use another owner credential."));
+                return Ok(None);
+            }
+            Ok(Outcome::Done(v)) => v,
+            Ok(Outcome::Refused(reason)) => {
                 ui::say(&format!("  {}", refusal_text(Purpose::Approve, &reason)));
                 return Ok(None);
             }
-            Outcome::Cancelled { interrupted: true } => {
+            Ok(Outcome::Cancelled { interrupted: true }) => {
                 ui::say("  Cancelled. Nothing was signed.");
                 std::process::exit(130);
             }
-            Outcome::Cancelled { interrupted: false } => {
+            Ok(Outcome::Cancelled { interrupted: false }) => {
                 ui::say("  Skipped the security key. Nothing was signed.");
                 return Ok(None);
             }

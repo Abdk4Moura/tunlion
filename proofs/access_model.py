@@ -701,6 +701,9 @@ class Engine:
         if c in self.r3:
             return True
         if c in self.s2 or c in self.s1:
+            if MUTANT == "roaming-ends-with-any-cut" and c not in HELD_ON and CHECK_KIND.get(c) == "passkey" \
+                    and self.cut:
+                return False                        # held on no device read as held on every device
             return self.live(c, self.cut, self.gone)
         return False
 
@@ -1897,7 +1900,7 @@ def rank_check(e, objs):
         eff = e.deciding(c, e.anchor_set(set(), e.gone))
         if not eff or eff[1] is not None or eff[2] != "genesis":
             continue
-        if (c in e.live_set(set(), e.gone)) != (c in e.live_set(e.cut, e.gone)):
+        if c in e.live_set(set(), e.gone) and (c not in e.live_set(e.cut, e.gone) or not e.cred_ok(c)):
             return f"ROAM violated: {c}, held on no device, stopped counting when {sorted(e.cut)} were cut"
     # REMOVED, from raw objects: a key every adder of which the phrase removed
     # without keeping it (by every removal) does not count
@@ -4251,6 +4254,7 @@ ADVERSARIAL_MUTANTS = [
     ("self-decl-overrides-admitter", "KEYDECL|HELD", "a key's own declaration decides its holder though no live admitter agrees"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
     ("unheld-passkey-bound-to-signer", "ROAM|ESCALATE", "a passkey held on no device ends when the device it was used from is cut"),
+    ("roaming-ends-with-any-cut", "ROAM", "a passkey held on no device stops signing while any device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
     ("allowance-by-rank1", "a rank-1 owner-device key opens an allowance"),

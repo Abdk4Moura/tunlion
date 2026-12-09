@@ -10,6 +10,8 @@ source $BASE/env.sh
 { echo "job $J"; git -C $J rev-parse HEAD 2>/dev/null || echo "archive (see the job name for the commit)"; } > $out/provenance.txt
 
 stage build
+# The CLI pins the helper it runs (build.rs): build it against this one.
+export TUNLION_FIDO_HELPER=$BASE/target-helper/release/tunlion-fido
 cargo build -p tunlion > $out/build.log 2>&1; echo "exit $?" >> $out/build.log
 BIN=$(python3 - <<'P'
 import json,subprocess

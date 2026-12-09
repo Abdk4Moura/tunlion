@@ -30,13 +30,47 @@ fn helper_path() -> Option<PathBuf> {
     helper.is_file().then_some(helper)
 }
 
-/// Whether this device can run a ceremony: the helper beside this binary,
-/// or the system WebAuthn API on Windows.
+/// The helper's digest pinned at build time from the helper the release
+/// ships (build.rs, fido_digest.rs). A build without it runs no helper.
+fn pinned_digest() -> Option<&'static str> {
+    option_env!("TUNLION_FIDO_DIGEST")
+}
+
+/// SHA-256 over the domain and the bytes the pin covers. Pure.
+pub(crate) fn helper_digest(file: &[u8]) -> Result<String, String> {
+    use sha2::Digest as _;
+    let covered = crate::fido_digest::covered_bytes(file)?;
+    let mut h = sha2::Sha256::new();
+    h.update(crate::fido_digest::DIGEST_DOMAIN);
+    h.update(&covered);
+    Ok(hex::encode(h.finalize()))
+}
+
+/// The helper at `path` against `pinned`: unreadable, not the pinned shape,
+/// or changed by one byte, it is refused. Prose, because the caller prints it
+/// after "The security key did not sign:".
+fn check_helper_against(path: &std::path::Path, pinned: &str) -> std::result::Result<(), String> {
+    let bytes = std::fs::read(path).map_err(|_| "the security key helper could not be read".to_string())?;
+    let digest = helper_digest(&bytes).map_err(|why| format!("the security key helper is unusable ({why})"))?;
+    if digest != pinned {
+        return Err("the security key helper is not the one this build was made with".to_string());
+    }
+    Ok(())
+}
+
+/// Check the helper at `path` before running it; fails closed.
+pub(crate) fn check_helper(path: &std::path::Path) -> std::result::Result<(), String> {
+    let pinned = pinned_digest().ok_or_else(|| "this build carries no security key helper".to_string())?;
+    check_helper_against(path, pinned)
+}
+
+/// Whether this device can run a ceremony: the pinned helper beside this
+/// binary, or the system WebAuthn API on Windows.
 pub(crate) fn available() -> bool {
     if cfg!(windows) {
         return windows::available();
     }
-    helper_path().is_some()
+    helper_path().is_some_and(|p| check_helper(&p).is_ok())
 }
 
 /// One request to the helper (its `Request`).
@@ -128,6 +162,7 @@ pub(crate) fn run(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
 
 fn run_helper(req: &Request, screen: &mut dyn Screen) -> Result<Outcome> {
     let helper = helper_path().ok_or_else(|| anyhow!("the security key helper ({HELPER_NAME}) is not installed beside tunlion"))?;
+    check_helper(&helper).map_err(|why| anyhow!("{why}"))?;
     let child = crate::platform::command(&helper)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -396,6 +431,53 @@ mod tests {
         assert!(matches!(parse_line(r#"{"ok":false,"reason":"timeout"}"#), Some(Err(_))));
         assert_eq!(parse_line("not json"), None);
         assert_eq!(parse_line(r#"{"event":"something new"}"#), None);
+    }
+
+    /// The pin covers every byte of an ELF helper: the helper the build was
+    /// made with runs, one changed byte is refused, and so is a build with no
+    /// pin or a file that is no helper at all.
+    #[test]
+    fn a_helper_changed_by_one_byte_is_refused() {
+        let dir = std::env::temp_dir().join(format!(
+            "tunlion-fido-pin-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(HELPER_NAME);
+        let mut elf = b"\x7fELF\x02\x01\x01".to_vec();
+        elf.extend((0..4096u32).map(|i| (i * 7) as u8));
+        std::fs::write(&path, &elf).unwrap();
+        let pinned = helper_digest(&elf).unwrap();
+        assert_eq!(check_helper_against(&path, &pinned), Ok(()));
+        for at in [0, 10, elf.len() - 1] {
+            let mut changed = elf.clone();
+            changed[at] ^= 1;
+            std::fs::write(&path, &changed).unwrap();
+            assert!(check_helper_against(&path, &pinned).is_err(), "a change at byte {at} must be refused");
+        }
+        std::fs::write(&path, b"#!/bin/sh\necho ok\n").unwrap();
+        let e = check_helper_against(&path, &pinned).unwrap_err();
+        assert!(e.contains("unusable"), "{e}");
+        std::fs::remove_file(&path).unwrap();
+        let e = check_helper_against(&path, &pinned).unwrap_err();
+        assert!(e.contains("could not be read"), "{e}");
+        // The Touch ID helper's digest of the same bytes never matches: the
+        // domains differ.
+        assert_ne!(Some(pinned), crate::touchid::helper_digest(&crate::touchid_digest::test_image()).ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Mach-O helper is covered like the Touch ID helper: a re-signing is
+    /// not a change, a byte of code is.
+    #[test]
+    fn a_macos_helper_is_pinned_up_to_its_signature() {
+        let image = crate::touchid_digest::test_image_signed(100);
+        let resigned = crate::touchid_digest::test_image_signed(180);
+        assert_eq!(helper_digest(&image), helper_digest(&resigned));
+        let mut changed = image.clone();
+        let code = image.len() - 100 - 32 - 10;
+        changed[code] ^= 1;
+        assert_ne!(helper_digest(&image), helper_digest(&changed));
     }
 
     /// Windows hashes the client data tunlion gives it, so it must carry the
