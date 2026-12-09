@@ -183,23 +183,26 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome {
         // The core's own question for a signed own-device invitation, verbatim.
         var ownerConsent: String? = null
+        var devicePub = ""
         val result = runTransfer {
             try {
-                ownerConsent = session.joinInvitation(bytes, name, null).ownerConsent
+                val joined = session.joinInvitation(bytes, name, null)
+                ownerConsent = joined.ownerConsent
+                devicePub = joined.devicePub
                 CoreResult.Success
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: CoreException) { coreFailure(error) }
         }
         return when (result) {
-            CoreResult.Success -> CoreJoinOutcome.Joined(ownerConsent)
+            CoreResult.Success -> CoreJoinOutcome.Joined(ownerConsent, devicePub)
             is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
         }
     }
 
     /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
-    override suspend fun answerOwner(yes: Boolean): CoreOwnerAnswer = withContext(Dispatchers.IO) {
+    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = withContext(Dispatchers.IO) {
         try {
-            CoreOwnerAnswer.Answered(session.answerOwner(yes))
+            CoreOwnerAnswer.Answered(session.answerOwner(devicePub, yes))
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) { CoreOwnerAnswer.Failed(coreFailure(error)) }
     }
