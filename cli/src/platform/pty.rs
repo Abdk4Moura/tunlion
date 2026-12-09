@@ -168,7 +168,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
         // Lockdown ends this shell's whole tree from its recorded ids, for as
         // long as the session lives (the guard goes with `end` below).
-        let root = child.process_id().map(filament_peerloop::served_procs::record_root);
+        let mut root = child.process_id().map(filament_peerloop::served_procs::record_root);
         drop(pair.slave); // close our copy so the shell owns the only slave
         let master = pair.master;
         let reader = master.try_clone_reader().map_err(|e| format!("pty: {e}"))?;
@@ -180,7 +180,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
             end: Box::new(move || {
                 let _ = child.kill();
                 let _ = child.wait();
-                drop(root);
+                drop(root.take());
             }),
         };
         Ok((reader, writer, control))
