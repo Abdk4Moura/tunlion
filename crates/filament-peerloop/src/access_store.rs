@@ -4538,6 +4538,91 @@ mod tests {
         assert_eq!(ps.store().of_kind(Kind::Freeze).count(), 1);
     }
 
+    /// A stored revocation by a device whose enrolment was a touch-only
+    /// passkey object (ignored after the upgrade) still revokes: a device's
+    /// revocation of a grant that opens it rests on the device not being cut,
+    /// not on its enrolment, so the walk need not keep the enrolment.
+    #[test]
+    fn a_stored_revoke_by_a_device_a_touch_only_passkey_enrolled_still_revokes() {
+        use base64::Engine as _;
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        use sha2::{Digest as _, Sha256};
+        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let un = kp.public_key().as_ref();
+        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
+        compressed.extend_from_slice(&un[1..33]);
+        let passkey = PublicKey { alg: Alg::P256, key: compressed };
+        let touch_only = |obj: Object| {
+            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
+            let cdj = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
+                "origin": format!("https://{TUNLION_RP_ID}"),
+                "crossOrigin": false,
+            }))
+            .unwrap();
+            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
+            ad.push(0x01);
+            ad.extend_from_slice(&0u32.to_be_bytes());
+            let mut m = ad.clone();
+            m.extend_from_slice(&Sha256::digest(&cdj));
+            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
+            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
+            Signed { object: obj, signer: passkey.clone(), sig: enc }
+        };
+
+        let dir = TempDir::new("touch-only-enrol");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (x_kp, x) = gen_ed25519();
+        let (_, y) = gen_ed25519();
+        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+        let revoked_here = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&y), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+            let e = Engine::new(&b.objects, &b.local, &b.world, 2500);
+            b.objects.iter().any(|o| matches!(o, tunlion_access::Object::Grant(g) if e.is_revoked(g)))
+        };
+        {
+            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
+            for o in [
+                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: y, until: None },
+                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            // P enrols X with a touch alone; the phrase grants a shell on X;
+            // X revokes that grant.
+            ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None })).unwrap();
+            let granted = sign_phrase(
+                &phrase,
+                Object::Grant(Grant {
+                    intro: None,
+                    from: Grantee::All,
+                    verb: GrantVerb::Use(Verb::Shell),
+                    target: Target::Device(x),
+                    until: None,
+                }),
+            );
+            ps.insert_signed(&granted).unwrap();
+            ps.insert_signed(&sign_ed(&x_kp, Object::Revoke { grant: granted.hash() })).unwrap();
+            assert!(revoked_here(&ps), "revoked before the upgrade");
+        }
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        assert!(
+            !ps.store().of_kind(Kind::Enrol).any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == x)),
+            "the touch-only enrolment is ignored"
+        );
+        assert!(revoked_here(&ps), "after the upgrade the device's revocation still stands");
+    }
+
     /// A device holding a hardware passkey (rank 2) is an owner device, like
     /// one holding an owner-device key; a shell into it rests on a grant or
     /// an allowance, as on any device.
