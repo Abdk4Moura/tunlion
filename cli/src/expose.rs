@@ -509,8 +509,9 @@ pub async fn expose_cmd(
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
     if peers.iter().any(|x| is_keyword(x, PEER_MINE)) && own_keys(&reachers).is_empty() {
+        let who = reachers.first().map(|r| r.name.clone()).unwrap_or_else(|| "<device>".to_string());
         crate::bail_usage!(
-            "Nothing was published: this device knows no other device of yours yet. Name the device that may reach it:  tunlion expose {port}{} --peer <device>",
+            "Nothing was published: this device knows no other device of yours yet. Name the device that may reach it:  tunlion expose {port}{} --peer {who}",
             to_arg(port, &target)
         );
     }
