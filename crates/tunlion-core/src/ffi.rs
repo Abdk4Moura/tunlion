@@ -90,6 +90,21 @@ impl CoreSession {
         crate::owner_key::status(self.inner.config_dir())
     }
 
+    /// Sign `Enrol { device_key }` with the chip key: the owner adds that
+    /// device as one of their devices. The prompt, "Add <name> (<key>) as one
+    /// of your devices", is built by the core from the object and this phone's
+    /// own records. The caller is the request card ("ask my phone", #1075);
+    /// nothing here discovers devices. Refused before any prompt when the chip
+    /// key does not count or the mesh already names the device.
+    pub fn owner_enrol_device(&self, device_key: String) -> Result<crate::owner_key::EnrolReceipt, CoreError> {
+        let key: [u8; 32] = hex::decode(device_key.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| CoreError::Usage("the device key must be 64 hex characters".into()))?;
+        let signer = self.signer()?;
+        crate::owner_key::enrol_device(self.inner.config_dir(), &key, signer.as_ref())
+    }
+
     /// Add the chip key `public_key` (33-byte SEC1 compressed P-256) as this
     /// phone's owner key at chip rank, held on this phone, with the recovery
     /// phrase approving the addition as `owner add-passkey` does. The words

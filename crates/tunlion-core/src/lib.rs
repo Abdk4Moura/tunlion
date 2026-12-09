@@ -24,7 +24,7 @@ mod enrollment;
 mod lifecycle;
 mod owner_key;
 pub use owner_key::{
-    OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
+    EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
     PHONE_CHIP_LABEL,
 };
 pub use devices::{

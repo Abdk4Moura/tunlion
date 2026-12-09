@@ -75,20 +75,21 @@ object ChipKey {
     fun make(): Made {
         val challenge = ByteArray(32).also { SecureRandom().nextBytes(it) }
         delete()
-        try {
+        // The key the Keystore returned from generation: the attested leaf
+        // must certify exactly this key, and it is the key the core records.
+        val made = try {
             generate(challenge, strongBox = Build.VERSION.SDK_INT >= 28)
         } catch (_: StrongBoxUnavailableException) {
             generate(challenge, strongBox = false)
         }
-        val store = keyStore()
-        val chain = store.getCertificateChain(ALIAS).map { it as X509Certificate }
-        val public = chain.first().publicKey as ECPublicKey
+        val public = made.public as ECPublicKey
+        val chain = keyStore().getCertificateChain(ALIAS).map { it as X509Certificate }
         val verdict = KeyAttestation.check(chain, challenge, public.encoded)
         return Made(compress(public), chain, verdict)
     }
 
     @RequiresApi(30)
-    private fun generate(challenge: ByteArray, strongBox: Boolean) {
+    private fun generate(challenge: ByteArray, strongBox: Boolean): java.security.KeyPair {
         val spec = KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256)
@@ -99,7 +100,7 @@ object ChipKey {
             .setAttestationChallenge(challenge)
             .setIsStrongBoxBacked(strongBox)
             .build()
-        KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").apply {
+        return KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").run {
             initialize(spec)
             generateKeyPair()
         }

@@ -35,7 +35,11 @@ class KeyAttestationTest {
     }
 
     private val challenge = ByteArray(32) { it.toByte() }
-    private val goodHardware = seq(explicit(2, int(0x02, 3)), explicit(702, int(0x02, 0)), explicit(504, int(0x02, 2)))
+    private fun rot(locked: Boolean, state: Int) = explicit(704, seq(tlv(byteArrayOf(0x04), ByteArray(32)),
+        tlv(byteArrayOf(0x01), byteArrayOf(if (locked) 0xff.toByte() else 0)), int(0x0a, state), tlv(byteArrayOf(0x04), ByteArray(32))))
+    private fun hw(vararg extra: ByteArray, auth: Int = 2, root: ByteArray = rot(true, 0)) =
+        seq(explicit(2, int(0x02, 3)), *extra, explicit(504, int(0x02, auth)), explicit(702, int(0x02, 0)), root)
+    private val goodHardware = hw()
 
     @Test fun strongbox_generated_ec_key_with_auth_is_hardware() {
         val d = KeyAttestation.parse(extension(2, challenge, goodHardware))
@@ -60,6 +64,21 @@ class KeyAttestationTest {
         refused(KeyAttestation.judge(KeyAttestation.parse(extension(2, challenge, noAuth)), challenge))
         val rsa = seq(explicit(2, int(0x02, 1)), explicit(702, int(0x02, 0)))
         refused(KeyAttestation.judge(KeyAttestation.parse(extension(2, challenge, rsa)), challenge))
+    }
+
+    @Test fun a_pin_unlockable_key_a_time_window_or_an_open_boot_are_refused() {
+        fun verdict(h: ByteArray) = KeyAttestation.judge(KeyAttestation.parse(extension(2, challenge, h)), challenge)
+        fun refused(v: KeyAttestation.Verdict) = assertTrue(v.toString(), v is KeyAttestation.Verdict.Refused)
+        refused(verdict(hw(auth = 3)))
+        refused(verdict(hw(auth = 1)))
+        refused(verdict(hw(explicit(505, int(0x02, 30)))))
+        assertEquals(KeyAttestation.Verdict.Hardware(KeyAttestation.Level.STRONGBOX), verdict(hw(explicit(505, int(0x02, 0)))))
+        refused(verdict(hw(root = rot(false, 0))))
+        refused(verdict(hw(root = rot(true, 2))))
+        refused(verdict(hw(root = rot(true, 3))))
+        refused(verdict(hw(root = ByteArray(0))))
+        // A locked, self-signed boot (an OS the owner installed and locked) is accepted.
+        assertEquals(KeyAttestation.Verdict.Hardware(KeyAttestation.Level.STRONGBOX), verdict(hw(root = rot(true, 1))))
     }
 
     @Test fun an_empty_chain_is_refused() {
