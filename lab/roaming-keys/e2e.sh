@@ -97,6 +97,9 @@ $T send-keys -t rk Enter; sleep 2; cap e5-default-no
 $T send-keys -t rk C-c; sleep 1; cap e5-end
 
 stage e6-timeout
+# After Esc the key still waits out its own touch window (30 seconds here):
+# let it end, so this arm shows a fresh ceremony timing out.
+sleep 35
 run "tunlion key create --group ci"
 waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30
