@@ -774,24 +774,26 @@ private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, o
 
 @Composable
 private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit) {
-    var saved by remember { mutableStateOf(false) }
+    val tl = LocalTl.current
+    // Two steps: the words, then a check of three of them (spec R-A). Same destination, so
+    // FLAG_SECURE and the pending identity stay in force across both.
+    var checking by rememberSaveable { mutableStateOf(false) }
+    if (checking) {
+        RecoveryCheck(phrase, busy, onShowAgain = { checking = false }, onConfirm = onConfirm)
+        return
+    }
     Title("Keep these words\nsomewhere safe.", "They recover your identity. They are shown only during setup and are never included in feedback captures.")
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
-        .padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxWidth().soft(Radii.card).padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         phrase.split(" ").chunked(2).forEachIndexed { row, pair ->
             Row(Modifier.fillMaxWidth()) {
                 pair.forEachIndexed { column, word ->
-                    Text("${row * 2 + column + 1}. $word", fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1f), fontSize = 15.sp)
+                    Text("${row * 2 + column + 1}. $word", style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink,
+                        modifier = Modifier.weight(1f))
                 }
             }
         }
     }
-    Row(Modifier.fillMaxWidth().toggleableForRemember(saved, !busy) { saved = it }, verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(saved, null)
-        Text("I have saved my recovery words", modifier = Modifier.padding(start = 8.dp))
-    }
-    PrimaryButton("Finish setup", busy, saved, onClick = onConfirm)
+    PrimaryButton(RecoveryStrings.WRITTEN, busy, onClick = { checking = true })
     SecondaryText("Your identity is saved on this phone only after you confirm. Going back discards these words.")
 }
 
