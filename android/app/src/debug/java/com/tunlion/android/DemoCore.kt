@@ -31,7 +31,7 @@ class DemoCore : TunlionCore {
     override suspend fun receiveCode(code: String): CoreResult = no()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = InvitationPreviewResult.Failed(no())
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
-    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = CoreOwnerAnswer.Failed(no())
+    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = CoreOwnerAnswer.Answered(yes)
     override suspend fun devicePolicy(name: String): CoreDevicePolicyResult {
         val d = devices.firstOrNull { it.name == name } ?: return CoreDevicePolicyResult.Failed(no())
         return CoreDevicePolicyResult.Loaded(CoreDevicePolicy(d.name, null, d.relationship, null, d.revoked,
@@ -44,6 +44,25 @@ class DemoCore : TunlionCore {
     override suspend fun grantCapability(device: String, action: CoreActionKind): CoreCapabilityResult = CoreCapabilityResult.Failed(no())
     override suspend fun revokeCapability(device: String, action: CoreActionKind): CoreCapabilityResult = CoreCapabilityResult.Failed(no())
     override suspend fun sendFiles(deviceId: String?, files: List<Uri>, onCode: (String) -> Unit): CoreResult = no()
+
+    override val canProbe: Boolean get() = true
+    private val probes = mutableMapOf<String, Int>()
+    /** relay for a few looks, then the path goes direct: what `reach --until-direct` usually shows. */
+    override suspend fun probe(name: String): CoreProbe {
+        val d = devices.firstOrNull { it.name == name } ?: return CoreProbe.NoLink
+        if (d.online != true) return CoreProbe.NoLink
+        val n = probes.merge(name, 1, Int::plus)!!
+        kotlinx.coroutines.delay(350)
+        return if (d.route == "relayed" && n <= 4) CoreProbe.Link(true, "relay", 84L + (n * 7) % 30)
+            else CoreProbe.Link(false, if (d.route == "lan") "lan" else "direct", if (d.route == "lan") 3L else 14L + n % 5)
+    }
+    override suspend fun deviceFacts(name: String): CoreDeviceFacts? {
+        val i = devices.indexOfFirst { it.name == name }.takeIf { it >= 0 } ?: return null
+        return CoreDeviceFacts(meshIpv4 = "10.77.0.${10 + i}", meshIpv6 = "fd7a:5e1f:9c00::${(10 + i).toString(16)}",
+            meshName = "$name.demo-mesh", os = listOf("macOS 15", "Ubuntu 24.04", "Linux (NAS)", "Windows 11", "macOS 14", "Linux")[i],
+            lastSeen = if (devices[i].online == true) null else System.currentTimeMillis() / 1000 - 3 * 86_400,
+            deviceKeyShort = "a3f9 1c2e", deviceKeyFull = "a3f91c2e" + "0".repeat(56))
+    }
 
     private fun demo(name: String, online: Boolean?, route: String?, rel: CoreRelationship,
         send: CoreAccessState, expiry: String? = null) = CoreDevice(

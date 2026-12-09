@@ -70,7 +70,9 @@ private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RE
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit,
     /** Bytes of an invitation file already in hand (the join screen starts from them instead of the picker). */
-    openedInvitation: ByteArray? = null) {
+    openedInvitation: ByteArray? = null,
+    /** Debug demo only: open one screen with sample data for design review (MainActivity passes it only in demo mode). */
+    demoScreen: String? = null) {
     val navigation = rememberNavController()
     val currentEntry by navigation.currentBackStackEntryAsState()
     var status by remember { mutableStateOf(core.status()) }
@@ -87,6 +89,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
     var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
     var showActions by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(demoScreen) {
+        when (demoScreen) {
+            "consent" -> {
+                ownerQuestion = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). Joining as one of its devices gives that owner full control of this device. Continue?"
+                ownerJoin = "00".repeat(32)
+                navigation.navigate(Screen.CONSENT.name)
+            }
+            "send-code" -> navigation.navigate(Screen.SEND.name)
+            "setup" -> navigation.navigate(Screen.SETUP.name)
+            "files" -> navigation.navigate(Screen.FILES.name)
+        }
+    }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -859,6 +873,23 @@ private fun ReceiveFolderSetting() {
 }
 
 
+/** "You can send files to it and receive its files." from the actions the core reports as available. */
+internal fun canLine(device: CoreDevice): String {
+    val can = device.actions.filter { it.state == CoreAccessState.AVAILABLE }.map {
+        when (it.kind) {
+            CoreActionKind.SEND -> "send files to it"
+            CoreActionKind.RECEIVE_INBOX -> "receive its files"
+            CoreActionKind.TERMINAL -> "open a shell on it"
+            CoreActionKind.FOLDER -> "open its folders"
+        }
+    }
+    return when (can.size) {
+        0 -> "Nothing works with it yet."
+        1 -> "You can ${can[0]}."
+        else -> "You can " + can.dropLast(1).joinToString(", ") + " and " + can.last() + "."
+    }
+}
+
 @Composable
 private fun DeviceDetails(
     core: TunlionCore,
@@ -881,6 +912,8 @@ private fun DeviceDetails(
             "The native core could not read this device's local policy. Nothing was changed.")) }
     }
     val tl = LocalTl.current
+    // One plain line: what works with this device now (only what the core reports as available).
+    Text(canLine(device), style = TlType.body, color = tl.sub)
     // Verbs first (the window's device page): what you can do with it now.
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     if (device.route == "relayed") SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
@@ -891,6 +924,24 @@ private fun DeviceDetails(
     } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
     if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
     }
+    // How it is doing, its addresses and keys: progressive disclosure, calm by default.
+    var facts by remember(device.name) { mutableStateOf<CoreDeviceFacts?>(null) }
+    var lastLink by remember(device.name) { mutableStateOf<CoreProbe.Link?>(null) }
+    var checking by rememberSaveable(device.name) { mutableStateOf(false) }
+    LaunchedEffect(device.name) {
+        facts = try { core.deviceFacts(device.name) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+    }
+    if (core.canProbe && device.online == true) {
+        OutlinedButton(onClick = { checking = true }, shape = Radii.control, border = BorderStroke(1.dp, tl.rule),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+            Icon(Icons.Outlined.NetworkCheck, null, tint = tl.ink, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Check connection", color = tl.ink)
+        }
+    }
+    GlancePanel(device, facts, lastLink)
+    facts?.let { AddressesPanel(it) }
+    if (checking) ReachSheet(core, device, onLink = { lastLink = it }, onDismiss = { checking = false })
     // Everything technical sits behind Details, folded by default (the window's "Details" row).
     var detailsOpen by rememberSaveable(device.name) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().panel()) {
