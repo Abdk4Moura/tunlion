@@ -391,7 +391,7 @@ pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> 
 fn lockdown_text_raw(peer: &str) -> String {
     let w = word(peer);
     format!(
-        "{peer} is in lockdown, so it refuses shells and folders. Only someone at {peer} can turn lockdown off, by running there:  {LOCKDOWN_OFF_CMD}\nSending files still works:  tunlion send <file> --to {w}"
+        "{peer} is in lockdown, so it refuses shells and folders. To turn it off from your own device:  {LOCKDOWN_OFF_CMD} --device {w}\nSending files still works:  tunlion send <file> --to {w}"
     )
 }
 
@@ -565,10 +565,12 @@ mod tests {
         assert_eq!(cmd, None);
         assert_eq!(
             text,
-            "desk is in lockdown, so it refuses shells and folders. Only someone at desk can turn lockdown off, by running there:  tunlion set lockdown off\nSending files still works:  tunlion send <file> --to desk"
+            "desk is in lockdown, so it refuses shells and folders. To turn it off from your own device:  tunlion set lockdown off --device desk\nSending files still works:  tunlion send <file> --to desk"
         );
         assert!(!text.contains("primary"), "{text}");
         assert!(<crate::Cli as clap::Parser>::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
+        let remote = format!("{LOCKDOWN_OFF_CMD} --device desk");
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(remote.split_whitespace()).is_ok());
         let wire = filament_peerloop::refusal::Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown),
             "shell",

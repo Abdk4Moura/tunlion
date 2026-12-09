@@ -711,6 +711,10 @@ pub(crate) enum Cmd {
         /// `prefer` only.
         #[arg(long, conflicts_with = "hard")]
         soft: bool,
+        /// With `lockdown off`: turn lockdown off on this other device of
+        /// yours, approving here with Touch ID or your recovery phrase.
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["peer", "dry_run", "reset", "unset", "hard", "soft"])]
+        device: Option<String>,
     },
     // ── Mesh ────────────────────────────────────────────────────────
     /// Show this machine's overlay address, or a device's info

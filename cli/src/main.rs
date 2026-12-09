@@ -1478,6 +1478,17 @@ pub(crate) fn warm_device_names(value: Option<&Value>) -> HashSet<String> {
 
 /// The route word a `devices` row shows beside "online": only `lan` (a link
 /// met by local discovery) is called out; direct and relay read as before.
+/// What the owner's own device `name` last said of its lockdown, from the
+/// daemon's `list-warm` reply: information only, never an access decision.
+pub(crate) fn sibling_lockdown(value: Option<&Value>, name: &str) -> Option<bool> {
+    value?
+        .get("sibling_lockdown")?
+        .as_object()?
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| v.as_bool())
+}
+
 pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<String> {
     value?
         .get("links")?

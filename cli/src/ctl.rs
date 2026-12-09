@@ -90,7 +90,7 @@ pub use imp::{
     daemon_present, daemon_responds, forward_probe, serve_at, try_access_sync,
     try_approve_request, try_bootstrap, try_cap_status, try_deny_request, try_dial,
     try_dial_reason, try_fleet_rendezvous, try_l3_state, try_list_pending, try_list_warm,
-    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason,
+    try_mount, try_open, try_open_reason, try_ping, try_ping_verdict, try_pty_reason, try_remote_lockdown,
     try_reconfigure_to, try_reconfigure_with, try_reload, try_reload_expose, try_resize, try_revocation_sync,
     try_unmount, try_wake, try_depart, warm_pty_end_reason,
 };
@@ -100,7 +100,7 @@ pub use imp::{
 pub use stub::{
     daemon_present, daemon_responds, forward_probe, try_access_sync, try_approve_request,
     try_cap_status, try_deny_request, try_fleet_rendezvous, try_list_pending, try_list_warm,
-    try_ping, try_ping_verdict, try_reconfigure_to, try_reconfigure_with, try_reload, try_revocation_sync, try_wake,
+    try_ping, try_ping_verdict, try_reconfigure_to, try_reconfigure_with, try_reload, try_remote_lockdown, try_revocation_sync, try_wake,
     try_depart,
 };
 
@@ -391,6 +391,24 @@ mod imp {
     /// "remote_addr":…,"rtt_ms":…,"direct":…,"verified":…}`) when the daemon holds
     /// a live link, or `None` (no daemon / no warm link) so the caller falls back
     /// to a cold establish-probe. Bounded so a wedged daemon can't hang ping.
+    /// Ask the daemon to get a lockdown-off challenge from the owner's own
+    /// device `peer` (no `approval`), or to send it the owner's approval. The
+    /// daemon's reply as it stands (`ok`, the peer's `refused`, or `err`), or
+    /// `None` when the daemon did not answer.
+    pub async fn try_remote_lockdown(peer: &str, approval: Option<&Value>) -> Option<Value> {
+        let mut s = UnixStream::connect(control_sock_path()).await.ok()?;
+        let req = json!({ "op": "remote-lockdown", "peer": peer, "approval": approval });
+        let mut line = serde_json::to_vec(&req).ok()?;
+        line.push(b'\n');
+        s.write_all(&line).await.ok()?;
+        s.flush().await.ok()?;
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(8), read_line(&mut s, 8192))
+            .await
+            .ok()?
+            .ok()?;
+        serde_json::from_str(&reply).ok()
+    }
+
     pub async fn try_ping(peer: &str) -> Option<Value> {
         if reuse_disabled() {
             return None;
@@ -1004,6 +1022,11 @@ mod imp {
                         let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
                         ReqKind::Ping { peer }
                     }
+                    Some("remote-lockdown") => {
+                        let Some(peer) = v["peer"].as_str().map(str::to_string) else { return };
+                        let approval = v.get("approval").filter(|a| a.is_object()).cloned();
+                        ReqKind::RemoteLockdown { peer, approval }
+                    }
                     Some("reconfigure") => {
                         let Some(key) = v["key"].as_str().filter(|s| !s.is_empty() && s.len() <= 64).map(str::to_string) else { return };
                         let value = v["value"].as_str().filter(|s| s.len() <= 64).map(str::to_string);
@@ -1332,6 +1355,11 @@ mod stub {
     /// back to a fresh establish. Present so the `via_daemon`-gated call sites —
     /// dead here, since `via_daemon` is always false on non-unix — still compile.
     pub async fn try_ping(_peer: &str) -> Option<Value> {
+        None
+    }
+
+    /// No control socket here: no daemon to reach another device through.
+    pub async fn try_remote_lockdown(_peer: &str, _approval: Option<&serde_json::Value>) -> Option<Value> {
         None
     }
 

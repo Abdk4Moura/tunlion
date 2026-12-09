@@ -1300,6 +1300,18 @@ mod tests {
         assert_eq!(m.ask(&Ask::Connect(Service::Loopback(22))), Verdict::refused(Reason::Expose));
     }
 
+    /// What an own device says of its lockdown is information only: it
+    /// changes no decision here, about it or anyone else.
+    #[test]
+    fn a_siblings_claimed_lockdown_changes_no_decision() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let before = [m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))];
+        crate::lockdown_remote::note_state(&crate::petname::key_name(&m.peer), true);
+        crate::lockdown_remote::note_state(&crate::petname::key_name(&m.me), true);
+        assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
+    }
+
     /// Lockdown wins over every grant on this device but files, and leaves
     /// what this device asks of others alone. Per test thread (see LOCKDOWN_T).
     #[test]
