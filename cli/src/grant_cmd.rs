@@ -653,6 +653,9 @@ mod tests {
     #[test]
     fn the_printed_shell_remedy_works_end_to_end() {
         use filament_peerloop::access_store::{PersistentAccessStore, decide};
+        // Its own config dir: this process's identity and name are read
+        // there, never from the machine running the test.
+        let _cfg = crate::tests::scratch_config_dir("printed-shell-remedy");
         use ring::signature::{Ed25519KeyPair, KeyPair};
         use tunlion_objects::{CredKind, Credential, PublicKey, Signed};
         use tunlion_owner_proof::phrase::RecoveryPhrase;

@@ -506,6 +506,9 @@ mod tests {
 
     #[test]
     fn unidentified_peer_is_not_revoked_but_unknown_device_is() {
+        // Its own empty config dir: the machine's real device store (a live
+        // worker's changes under the test) must not decide the answer.
+        let _cfg = crate::tests::scratch_config_dir("unknown-not-revoked");
         // #157 call-site derivation: a peer with NO resolved device identity
         // (idev=None) must derive cert_revoked=false. The old
         // `.map(device_cert_revoked).unwrap_or(true)` at the call sites
