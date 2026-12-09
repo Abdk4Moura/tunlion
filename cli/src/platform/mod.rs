@@ -916,6 +916,9 @@ fn fuse_install_hint() -> &'static str {
 /// Elsewhere this is `Command::new`.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut c = std::process::Command::new(program); // spawn-helper
+    // A raised open-file limit (filament_peerloop::fd_limit) is this
+    // process's, never its children's.
+    filament_peerloop::fd_limit::restore_in_child(&mut c);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -929,6 +932,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 /// `command` for tokio: the same rule, for the async spawn sites.
 pub fn tokio_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(program); // spawn-helper
+    filament_peerloop::fd_limit::restore_in_tokio_child(&mut c);
     #[cfg(windows)]
     {
         if let Some(flags) = no_console_flags() {

@@ -426,6 +426,10 @@ pub(crate) async fn async_main() -> Result<()> {
     // Resolve the global output verbosity ONCE, before any worker spawns:
     // TUNLION_LOG (if set) overrides the -v/-q flags. Default = info.
     ui::init_verbosity(cli.verbose, cli.quiet);
+    // Once per process, now that the level is known (main_inner raised it).
+    if let Some(r) = filament_peerloop::fd_limit::result() {
+        ui::debug(&r.describe());
+    }
     if let Some(n) = &cli.name_as {
         // single-threaded at this point (before the runtime spawns workers)
         unsafe { std::env::set_var("TUNLION_NAME", n) };

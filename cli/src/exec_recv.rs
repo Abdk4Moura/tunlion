@@ -469,4 +469,88 @@ mod tests {
         });
         assert_eq!(ExecExit::from_std(status).wire_code(), Some(41));
     }
+
+    fn open_fds() -> usize {
+        std::fs::read_dir("/dev/fd").expect("/dev/fd").count()
+    }
+
+    /// Finished exec sessions and shells give back every descriptor: the
+    /// three stdio pipes, spawn_recorded's two gate pipes, the served-group
+    /// record, and a shell's pseudoterminal pair. Counted in a process of its
+    /// own (this test binary run again for this one test), because the other
+    /// tests open files concurrently.
+    #[cfg(all(unix, feature = "exec-server"))]
+    #[test]
+    fn finished_exec_and_shell_sessions_leave_no_descriptors() {
+        const CHILD: &str = "TUNLION_TEST_FD_COUNT_CHILD";
+        const NAME: &str = "exec_recv::tests::finished_exec_and_shell_sessions_leave_no_descriptors";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("tunlion-fd-count-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = crate::platform::command(std::env::current_exe().unwrap())
+                .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .env("TUNLION_CONFIG_DIR", &dir)
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "the counting run did not run: {text}");
+            return;
+        }
+        const ROUNDS: usize = 20;
+        const SLACK: usize = 2;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let exec_once = || {
+            rt.block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let spec = ExecSpawnSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "cat; echo e >&2".into()],
+                    cwd: std::env::temp_dir(),
+                    env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                };
+                let mut child = CliExecProcess.spawn(spec).expect("spawn");
+                let mut stdin = child.take_stdin().unwrap();
+                stdin.write_all(b"hi").await.unwrap();
+                drop(stdin);
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                child.take_stdout().unwrap().read_to_end(&mut out).await.unwrap();
+                child.take_stderr().unwrap().read_to_end(&mut err).await.unwrap();
+                assert_eq!(child.wait().await.unwrap().wire_code(), Some(0));
+                assert_eq!((out.as_slice(), err.as_slice()), (&b"hi"[..], &b"e\n"[..]));
+            })
+        };
+        let shell_once = || {
+            use std::io::Read as _;
+            let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "echo hi".to_string()];
+            let (mut reader, writer, mut control) =
+                crate::platform::pty::spawn_shell(&argv, 80, 24, "xterm").expect("pty spawn");
+            let mut buf = [0u8; 256];
+            // EOF, or EIO once the shell's side closes (Linux).
+            while matches!(reader.read(&mut buf), Ok(n) if n > 0) {}
+            control.end();
+            drop((reader, writer, control));
+        };
+        // Warm up: the runtime's signal and reaper state open lazily.
+        exec_once();
+        shell_once();
+        let baseline = open_fds();
+        for _ in 0..ROUNDS {
+            exec_once();
+        }
+        let after_exec = open_fds();
+        for _ in 0..ROUNDS {
+            shell_once();
+        }
+        let after_shell = open_fds();
+        eprintln!("baseline {baseline}, after {ROUNDS} execs {after_exec}, after {ROUNDS} shells {after_shell}");
+        assert!(after_exec <= baseline + SLACK, "{ROUNDS} finished execs left {after_exec} open (baseline {baseline})");
+        assert!(after_shell <= baseline + SLACK, "{ROUNDS} finished shells left {after_shell} open (baseline {baseline})");
+    }
 }
