@@ -4921,6 +4921,10 @@ pub(crate) async fn pending_cmd(
     }
 }
 
+/// The passkey test signers, for lockdown_off's tests.
+#[cfg(test)]
+pub(crate) use tests::{gen_p256, sign_webauthn_assertion};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5018,7 +5022,7 @@ mod tests {
         (kp, pk)
     }
 
-    fn gen_p256() -> (EcdsaKeyPair, [u8; 33]) {
+    pub(crate) fn gen_p256() -> (EcdsaKeyPair, [u8; 33]) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
@@ -5032,7 +5036,7 @@ mod tests {
         (kp, comp)
     }
 
-    fn sign_webauthn_assertion(
+    pub(crate) fn sign_webauthn_assertion(
         kp: &EcdsaKeyPair,
         pub_comp: &[u8; 33],
         rp_id: &str,

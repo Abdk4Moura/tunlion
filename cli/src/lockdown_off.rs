@@ -96,15 +96,39 @@ pub(crate) fn check_approval(
     Ok(())
 }
 
+/// The verifier a lockdown-off approval must pass: user verification
+/// required for a passkey (a touch alone, or a passkey that signs with no
+/// biometric or PIN, is no person at this device), as for an ask to the
+/// phone.
+pub(crate) fn approval_verifier() -> tunlion_owner_proof::OwnerVerifier {
+    tunlion_owner_proof::OwnerVerifier::requiring_verification(tunlion_owner_proof::webauthn::RelyingParty::tunlion())
+}
+
+/// Check `approval` for this device `me`, and only when it holds, use up its
+/// challenge (`take`): an approval that does not verify leaves the challenge
+/// as it was. Pure but for `take` and the verifier.
+pub(crate) fn approve_with(
+    approval: &Value,
+    creds: &[CredentialSummary],
+    me: &tunlion_objects::DeviceKey,
+    verifier: &dyn Verifier,
+    take: impl FnOnce(&[u8; 32]) -> bool,
+) -> Result<(), String> {
+    let nonce = approval_nonce(approval).ok_or("the approval names no challenge")?;
+    let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, me);
+    check_approval(creds, verifier, &message, approval)?;
+    if !take(&nonce) {
+        return Err("the approval's challenge is unknown, already used or expired".into());
+    }
+    Ok(())
+}
+
 /// Verify `approval` in this process and, when it holds, turn lockdown off:
 /// the challenge is used up, the settings file says off, the latch goes. The
 /// daemon runs this for `set`; `set` runs it itself when no daemon runs.
 pub(crate) fn approve_here(approval: Option<&Value>) -> Result<(), String> {
     let approval = approval.ok_or("no approval was sent")?;
-    let nonce = approval_nonce(approval).ok_or("the approval names no challenge")?;
-    if !filament_peerloop::access_gate::take_lockdown_challenge(&nonce) {
-        return Err("the approval's challenge is unknown, already used or expired".into());
-    }
+    approval_nonce(approval).ok_or("the approval names no challenge")?;
     let me = crate::overlay::overlay_pubkey_bytes().map_err(|_| "this device's key could not be read")?;
     let dir = crate::settings::config_dir();
     let ps = filament_peerloop::access_store::PersistentAccessStore::open_with_verifier(
@@ -118,8 +142,7 @@ pub(crate) fn approve_here(approval: Option<&Value>) -> Result<(), String> {
         ps.local_state(),
         filament_peerloop::access_store::now_utc_secs(),
     );
-    let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
-    check_approval(&creds, &tunlion_owner_proof::OwnerVerifier::tunlion(), &message, approval)?;
+    approve_with(approval, &creds, &me, &approval_verifier(), filament_peerloop::access_gate::take_lockdown_challenge)?;
     crate::settings::write_lockdown_off().map_err(|e| format!("the settings file could not be written: {e}"))?;
     filament_peerloop::access_gate::approve_lockdown_off();
     Ok(())
@@ -438,11 +461,70 @@ mod tests {
     /// time, and one this process never issued is unknown.
     #[test]
     fn a_replayed_approval_is_refused() {
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let creds = [cred(CredKind::Phrase, sk.public_key())];
+        let me = [1; 32];
         let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
-        let approval = json!({ "alg": "ed25519", "key": "00", "sig": "00", "nonce": hex::encode(nonce) });
-        assert!(filament_peerloop::access_gate::take_lockdown_challenge(&nonce));
-        let e = approve_here(Some(&approval)).unwrap_err();
+        let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
+        let approval = approval_json(&sk.public_key(), &sk.sign(&msg), &nonce);
+        let take = filament_peerloop::access_gate::take_lockdown_challenge;
+        assert_eq!(approve_with(&approval, &creds, &me, &approval_verifier(), take), Ok(()));
+        let e = approve_with(&approval, &creds, &me, &approval_verifier(), take).unwrap_err();
         assert!(e.contains("already used or expired"), "{e}");
+        let unknown = approval_json(&sk.public_key(), &sk.sign(&msg), &[7; 32]);
+        assert!(approve_with(&unknown, &creds, &me, &approval_verifier(), take).is_err(), "a challenge never issued");
+    }
+
+    /// An approval that does not verify never touches the challenge: the
+    /// person can still approve with it afterwards.
+    #[test]
+    fn a_bad_approval_leaves_the_challenge_unspent() {
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let creds = [cred(CredKind::Phrase, sk.public_key())];
+        let me = [1; 32];
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
+        let other = filament_peerloop::access_gate::lockdown_off_message(&nonce, &[2; 32]);
+        let bad = approval_json(&sk.public_key(), &sk.sign(&other), &nonce);
+        let taken = std::cell::Cell::new(0);
+        let counting = |n: &[u8; 32]| {
+            taken.set(taken.get() + 1);
+            filament_peerloop::access_gate::take_lockdown_challenge(n)
+        };
+        assert!(approve_with(&bad, &creds, &me, &approval_verifier(), counting).is_err());
+        assert_eq!(taken.get(), 0, "a bad approval spent the challenge");
+        let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
+        let good = approval_json(&sk.public_key(), &sk.sign(&msg), &nonce);
+        assert_eq!(
+            approve_with(&good, &creds, &me, &approval_verifier(), filament_peerloop::access_gate::take_lockdown_challenge),
+            Ok(()),
+            "the challenge still works after a bad try"
+        );
+    }
+
+    /// A passkey approves lockdown off only with user verification: a touch
+    /// alone (a synced or software passkey with no biometric or PIN) is
+    /// refused, as on the phone's ask path.
+    #[test]
+    fn lockdown_off_needs_user_verification() {
+        use crate::owner_proof::{gen_p256, sign_webauthn_assertion};
+        let (kp, comp) = gen_p256();
+        let key = PublicKey { alg: tunlion_objects::Alg::P256, key: comp.to_vec() };
+        let creds = [CredentialSummary { alg: "p256", ..cred(CredKind::Passkey, key.clone()) }];
+        let me = [1; 32];
+        let nonce = [4; 32];
+        let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
+        let approval = |flags: u8| {
+            let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &tunlion_owner_proof::challenge(&msg), flags, 1);
+            let (signer, sig, _) =
+                crate::owner_proof::verify_and_encode_assertion(&tunlion_owner_proof::OwnerVerifier::tunlion(), &msg, &a, 0).unwrap();
+            approval_json(&signer, &sig, &nonce)
+        };
+        let never = |_: &[u8; 32]| true;
+        assert_eq!(approve_with(&approval(0x05), &creds, &me, &approval_verifier(), never), Ok(()), "presence and verification");
+        let e = approve_with(&approval(0x01), &creds, &me, &approval_verifier(), never).unwrap_err();
+        assert!(e.contains("does not verify"), "a touch alone: {e}");
     }
 
     /// Without a terminal the refusal is prose with a command that carries no
