@@ -1559,9 +1559,13 @@ device, how long, and a note.
   before it clears lockdown. The owner key held in a file does not count: any
   process running as the user can read it. A settings-file edit to off, or a
   removed latch, is ignored and logged; a replayed approval is refused.
-  Without a terminal it is refused with prose. Limit: a process running as the
-  user that stops the daemon and removes its state before a restart is not
-  stopped by this; the daemon would need its own account for that.
+  Without a terminal it is refused with prose. A restart finds the latch, or
+  failing that the lockdown journal's last "on" with no approved "off" after
+  it, and starts in lockdown. Limit: a process running as the user that stops
+  the daemon and removes the latch, the journal and the settings line before a
+  restart is not stopped by this; the daemon would need its own account for
+  that. On Windows the recovery phrase approves for now (Windows Hello signing
+  is not in the CLI yet).
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
   that can be accepted later, and an answer to it counts for nothing. The client
   sends Esc as a withdraw; an asker's own decline is not an answer (the model

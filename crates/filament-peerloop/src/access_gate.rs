@@ -182,6 +182,41 @@ pub fn latch_path_for(file: &std::path::Path) -> std::path::PathBuf {
     file.with_file_name("lockdown.latch")
 }
 
+/// This device's lockdown journal next to the settings file: one line per
+/// change, "on <time>" or "off <time>" (off only after the owner's approval).
+pub fn journal_path_for(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_file_name("lockdown.journal")
+}
+
+fn journal(file: &std::path::Path, word: &str) {
+    use std::io::Write;
+    let path = journal_path_for(file);
+    // Bounded: a journal past 64 KiB starts again.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
+        let _ = std::fs::write(&path, "");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{word} {now}");
+    }
+}
+
+/// Record that lockdown went on for the settings `file`: the latch, and an
+/// "on" in the journal. For a process that turns it on without the daemon.
+pub fn record_lockdown_on(file: &std::path::Path) {
+    let _ = std::fs::write(latch_path_for(file), b"lockdown\n");
+    journal(file, "on");
+}
+
+/// The last change the journal records ("on" or "off"), if any.
+pub fn journal_last(file: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(journal_path_for(file)).ok()?;
+    text.lines().rev().find_map(|l| l.split_whitespace().next().map(str::to_string))
+}
+
 #[cfg(not(test))]
 static LOCK: std::sync::Mutex<LockState> = std::sync::Mutex::new(LockState {
     file: None,
@@ -305,6 +340,16 @@ pub fn read_lockdown_file(file: &std::path::Path) -> (bool, Option<String>) {
 /// Name the settings file this process takes its lockdown from, and read it
 /// now.
 pub fn set_lockdown_file(file: std::path::PathBuf) {
+    // Hardening against a restart: a latch and a settings line both gone while
+    // the journal's last word is still "on" (no approval followed) put the
+    // latch back. A process running as the user can still remove all three;
+    // that limit is documented.
+    if !read_lockdown_file(&file).0
+        && !latch_path_for(&file).exists()
+        && journal_last(&file).as_deref() == Some("on")
+    {
+        let _ = std::fs::write(latch_path_for(&file), b"lockdown\n");
+    }
     with_lock(|l| {
         l.file = Some(file);
         l.refresh(true);
@@ -325,6 +370,9 @@ pub fn set_lockdown(on: bool) {
         if on {
             if let Some(file) = &l.file {
                 let _ = std::fs::write(latch_path_for(file), b"lockdown\n");
+                if !l.on {
+                    journal(file, "on");
+                }
             }
         }
         l.put(on)
@@ -338,6 +386,7 @@ pub fn approve_lockdown_off() {
     with_lock(|l| {
         if let Some(file) = &l.file {
             let _ = std::fs::remove_file(latch_path_for(file));
+            journal(file, "off");
         }
         l.approved_off = true;
         l.refresh(true);
@@ -1288,6 +1337,28 @@ mod tests {
         assert!(!after_approval, "the approval clears it");
         assert!(first && !replay && !foreign, "single use, and only what this process issued");
         assert_ne!(lockdown_off_message(&nonce, &[1; 32]), lockdown_off_message(&nonce, &[2; 32]));
+    }
+
+    /// A restart after the latch and the settings line were both removed, with
+    /// the journal's last word "on" (no approval followed), starts in
+    /// lockdown again; after an approved off it does not.
+    #[test]
+    fn a_restart_with_the_latch_and_file_gone_relatches_from_the_journal() {
+        let dir = std::env::temp_dir().join(format!("ld-journal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("config");
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        std::fs::write(journal_path_for(&config), "on 1\n").unwrap();
+        set_lockdown_file(config.clone());
+        let relatched = latch_path_for(&config).exists() && lockdown();
+        approve_lockdown_off();
+        set_lockdown_file(config.clone());
+        let after_off = lockdown();
+        let last = journal_last(&config);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(relatched, "the journal's last 'on' puts the latch back");
+        assert!(!after_off, "an approved off is not undone");
+        assert_eq!(last.as_deref(), Some("off"));
     }
 
     /// A lockdown that begins while a served session is busy in another

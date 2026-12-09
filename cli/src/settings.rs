@@ -962,7 +962,7 @@ pub fn set_with(key: &str, value: &str, peer: Option<&str>, hard: bool) -> Resul
     if s.key == "lockdown" && new == "on" {
         // The latch keeps lockdown on whatever the file later says, until the
         // owner approves turning it off.
-        let _ = std::fs::write(filament_peerloop::access_gate::latch_path_for(&global_path()), b"lockdown\n");
+        filament_peerloop::access_gate::record_lockdown_on(&global_path());
     }
     let stored = encode_for_store(s, &new, hard);
     let scope_str = peer.map(|p| format!("peer:{p}")).unwrap_or_else(|| "global".into());
