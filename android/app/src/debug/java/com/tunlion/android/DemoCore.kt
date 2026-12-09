@@ -46,6 +46,13 @@ class DemoCore : TunlionCore {
     override suspend fun sendFiles(deviceId: String?, files: List<Uri>, onCode: (String) -> Unit): CoreResult = no()
 
     override val canProbe: Boolean get() = true
+    override val canInvite: Boolean get() = true
+    override suspend fun invite(kind: CoreInviteKind, lengthSecs: Long): CoreInviteResult =
+        CoreInviteResult.Made(CoreInvite("4729-bright-otter", "tunlion-demo:4729-bright-otter", System.currentTimeMillis() / 1000 + 600))
+    override suspend fun waitInvite(): CoreInviteEnd {
+        kotlinx.coroutines.delay(7_000)
+        return CoreInviteEnd.Joined(demo("work-laptop", true, "direct", CoreRelationship.FLEET, send = CoreAccessState.AVAILABLE))
+    }
     private val probes = mutableMapOf<String, Int>()
     /** relay for a few looks, then the path goes direct: what `reach --until-direct` usually shows. */
     override suspend fun probe(name: String): CoreProbe {
