@@ -1243,7 +1243,7 @@ pub fn lockdown_off_line(device: Option<&str>) -> String {
 
 /// The terminal commands for `tl ARGS`, where `name` is the one argument
 /// that came from outside (a device name). Pure.
-fn terminal_commands_for(os: &str, tl: &str, args: &[&str], name: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+pub(crate) fn terminal_commands_for(os: &str, tl: &str, args: &[&str], name: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
     // A device name can come from a peer, and any name opens a shell: sh
     // gets it single-quoted (then AppleScript-escaped on macOS); Windows
     // never runs it through cmd. A control character is no device's name,

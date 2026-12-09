@@ -16,7 +16,7 @@
 
 use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, Choice, DeviceItem, SideItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, SettingRow, WhoPart, model};
+use crate::{AppWindow, AskRow, Choice, DeviceItem, ProofWay, SideItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, SettingRow, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -95,6 +95,19 @@ pub struct State {
     clip: Option<crate::secret_clip::Stamp>,
     /// `set lockdown on` is under way: a second press waits.
     lock_on_busy: bool,
+    /// An owner action that may wait on the phone (D9), while it runs.
+    proof: Option<Proof>,
+    /// The last one, for Ask your phone again.
+    last_proof: Option<ProofFor>,
+    /// This device's own asks (`requests --json` owner_asks), and whether a
+    /// phone can be asked here.
+    asks_mine: Vec<bridge::owner_ask::OwnerAskRow>,
+    phone_ok: bool,
+    /// Where the asking row shows ("lock:NAME", "lock:" for this device,
+    /// "key"), and since when its ask counts.
+    phone_for: String,
+    phone_since: u64,
+    asks_reading: bool,
     pinned: Option<i32>,
     focus: Option<i32>,
     /// Updated in place, so a row's controls keep their focus on a refresh.
@@ -163,6 +176,31 @@ enum CodeMsg {
     End { exit: Option<i32>, result: Option<Value>, cancelled: bool },
 }
 
+/// What an owner action that may ask the phone is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProofFor {
+    /// Lockdown off: another device of yours, or this one (None).
+    Lock(Option<String>),
+    /// A join key: its argv, and whether any number of devices may use it.
+    Key { argv: Vec<String>, group: String, many: bool },
+}
+
+impl ProofFor {
+    fn place(&self) -> String {
+        match self {
+            ProofFor::Lock(d) => format!("lock:{}", d.as_deref().unwrap_or_default()),
+            ProofFor::Key { .. } => "key".into(),
+        }
+    }
+}
+
+/// An owner action running: the CLI (cancellable), what it is for, when it
+/// started.
+struct Proof {
+    run: bridge::owner_ask::ProofRun,
+    what: ProofFor,
+}
+
 impl State {
     fn new(me: String, now: u64) -> State {
         State {
@@ -190,6 +228,13 @@ impl State {
             join_key: None,
             clip: None,
             lock_on_busy: false,
+            proof: None,
+            last_proof: None,
+            asks_mine: vec![],
+            phone_ok: false,
+            phone_for: String::new(),
+            phone_since: 0,
+            asks_reading: false,
             pinned: None,
             focus: None,
             asks: Rc::new(VecModel::default()),
@@ -913,6 +958,7 @@ fn render(ui: &AppWindow, s: &State) {
     if s.is_group() {
         render_group(ui, s);
     }
+    render_phone(ui, s);
     ui.set_proof(wm::proof_word().into());
     ui.set_me_lock_busy(s.lock_busy.as_ref().is_some_and(Option::is_none));
     render_settings(ui, s);
@@ -989,6 +1035,8 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
         s.status = v;
     }
     if let Some(raw) = r.requests {
+        s.asks_mine = bridge::owner_ask::rows(&raw);
+        s.phone_ok = bridge::owner_ask::phone_offered(&raw);
         let signed = wm::signed_requests(&raw);
         let now = s.now;
         let State { signed: rows, next_key, .. } = &mut *s;
@@ -1177,6 +1225,9 @@ impl Ctx {
             let mut s = self.st.borrow_mut();
             s.sel = sel.to_string();
             s.pinned = None;
+            if s.proof.is_none() {
+                s.phone_for.clear();
+            }
         }
         ui.set_menu_open(false);
         ui.set_details_open(false);
@@ -1578,36 +1629,12 @@ fn make_key(c: &Ctx) {
     let temporary = ui.get_key_kind() == 0;
     let many = ui.get_key_many() == 0;
     let argv = bridge::join_key::argv(&group, temporary, many, len);
+    if c.st.borrow().proof.is_some() {
+        return;
+    }
     ui.set_key_error("".into());
     ui.set_sheet("keymaking".into());
-    let c2 = c.clone();
-    crate::off_thread(
-        move || bridge::join_key::create(&argv, Duration::from_secs(APPROVE_SECS)),
-        move |r| {
-            let Some(ui) = c2.ui.upgrade() else { return };
-            match r {
-                Some(Ok(k)) => {
-                    let now = common::now_secs();
-                    ui.set_key_line(key_line(&k, many, now).into());
-                    ui.set_key_masked(format!("tlk_{}", "•".repeat(28)).into());
-                    ui.set_key_shown("".into());
-                    ui.set_key_copied(false);
-                    c2.st.borrow_mut().join_key = Some(k);
-                    // Kept out of screenshots and screen sharing while shown.
-                    crate::keep_out_of_captures(ui.window(), true);
-                    ui.set_sheet("keyshow".into());
-                }
-                Some(Err(why)) => {
-                    ui.set_key_error(wm::key_error(&why, &group).into());
-                    ui.set_sheet("key".into());
-                }
-                None => {
-                    ui.set_key_error("Couldn't confirm a key was made; check tl keys.".into());
-                    ui.set_sheet("key".into());
-                }
-            }
-        },
-    );
+    start_proof(c, ProofFor::Key { argv, group, many });
 }
 
 /// Empty the clipboard if it still holds the join key this window copied.
@@ -1632,39 +1659,187 @@ fn forget_key(c: &Ctx, clear_clipboard: bool) {
     }
 }
 
-/// The longest the window waits for an approval at the Touch ID prompt.
-const APPROVE_SECS: u64 = 90;
 
 /// Turn lockdown off on `device` (None: this device). On a Mac the CLI asks
 /// for Touch ID itself, without a terminal; where that is not possible (no
 /// Touch ID here, another OS) it opens a terminal running the same command,
 /// where the CLI asks for the owner's approval.
 fn lockdown_off(c: &Ctx, device: Option<String>) {
-    if c.st.borrow().lock_busy.is_some() {
+    if c.st.borrow().lock_busy.is_some() || c.st.borrow().proof.is_some() {
         return;
     }
-    let name = device.clone().unwrap_or_else(|| crate::lower_first(&c.st.borrow().here));
-    if !cfg!(target_os = "macos") {
-        lockdown_off_in_terminal(c, device.as_deref());
+    start_proof(c, ProofFor::Lock(device));
+}
+
+/// The asking row: the newest of this device's own asks since the action
+/// started, in the core's words (10.5). The window composes none.
+fn render_phone(ui: &AppWindow, s: &State) {
+    ui.set_phone_ok(s.phone_ok);
+    let row = (!s.phone_for.is_empty()).then(|| bridge::owner_ask::current(&s.asks_mine, s.phone_since)).flatten();
+    let Some(r) = row else {
+        ui.set_phone_for("".into());
         return;
+    };
+    ui.set_phone_for(s.phone_for.clone().into());
+    ui.set_phone_state(r.state.clone().into());
+    ui.set_phone_reason(r.reason.clone().into());
+    ui.set_phone_name(r.phone().into());
+    ui.set_phone_number(r.number as i32);
+    ui.set_phone_line(r.line.clone().into());
+    ui.set_phone_second(r.second_line.clone().into());
+    // The other ways, after a withdraw, an expiry or a phone that cannot
+    // answer: here, the terminal, where the CLI offers every way this
+    // device has (Touch ID, a security key, the recovery phrase).
+    ui.set_phone_ways(list(vec![ProofWay {
+        key: "terminal".into(),
+        label: "Approve in a terminal".into(),
+        sub: "Touch ID, a security key or your recovery phrase, as this device offers them.".into(),
+    }]));
+}
+
+/// Run an owner action that may ask the phone (D9: `--json`, no proof): the
+/// CLI sends the ask and waits; the window reads the ask's state from
+/// `requests --json` every second until it ends.
+fn start_proof(c: &Ctx, what: ProofFor) {
+    let argv = match &what {
+        ProofFor::Lock(d) => bridge::lockdown::off_argv(d.as_deref()),
+        ProofFor::Key { argv, .. } => argv.clone(),
+    };
+    let run = match bridge::owner_ask::ProofRun::start(&argv) {
+        Ok(r) => r,
+        Err(e) => {
+            c.say(2, format!("Couldn't start tunlion ({e}). Nothing changed."));
+            return;
+        }
+    };
+    {
+        let mut s = c.st.borrow_mut();
+        s.phone_for = what.place();
+        s.phone_since = common::now_secs();
+        s.last_proof = Some(what.clone());
+        if let ProofFor::Lock(d) = &what {
+            s.lock_busy = Some(d.clone());
+        }
+        s.proof = Some(Proof { run, what });
     }
-    c.st.borrow_mut().lock_busy = Some(device.clone());
-    c.say(3, format!("Waiting for {} to turn lockdown off on {name}…", wm::proof_word()));
     if let Some(ui) = c.ui.upgrade() {
         render(&ui, &c.st.borrow());
     }
-    c.run_for(bridge::lockdown::off_argv(device.as_deref()), Duration::from_secs(APPROVE_SECS), move |c, r| {
-        c.st.borrow_mut().lock_busy = None;
-        match bridge::lockdown::off_outcome(r) {
-            bridge::lockdown::Off::Done => c.say(1, format!("Lockdown is off on {name}.")),
-            // No Touch ID key here: the same command in a terminal, where
-            // the CLI asks for the recovery phrase.
-            bridge::lockdown::Off::NeedsTerminal => lockdown_off_in_terminal(c, device.as_deref()),
-            bridge::lockdown::Off::Cancelled => c.say(3, format!("Not approved. Lockdown is still on on {name}.")),
-            bridge::lockdown::Off::Refused(why) => c.say(2, format!("Lockdown is still on on {name}: {why}")),
-            bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tl devices.")),
+    let t = Rc::new(slint::Timer::default());
+    let (k, c2) = (t.clone(), c.clone());
+    t.start(slint::TimerMode::Repeated, Duration::from_millis(1000), move || {
+        if c2.ui.upgrade().is_none() {
+            drop(c2.st.borrow_mut().proof.take());
+            k.stop();
+            return;
+        }
+        let ended = c2.st.borrow().proof.as_ref().and_then(|p| p.run.done());
+        read_asks(&c2);
+        if let Some(out) = ended {
+            let p = c2.st.borrow_mut().proof.take();
+            if let Some(p) = p {
+                finish_proof(&c2, p.what, out);
+            }
+            k.stop();
         }
     });
+}
+
+/// One read of this device's own asks, unless one is under way.
+fn read_asks(c: &Ctx) {
+    if std::mem::replace(&mut c.st.borrow_mut().asks_reading, true) {
+        return;
+    }
+    let c2 = c.clone();
+    crate::off_thread(
+        || common::run_json(&["requests", "--json"], READ),
+        move |v| {
+            let mut s = c2.st.borrow_mut();
+            s.asks_reading = false;
+            if let Some(Some(v)) = v {
+                s.asks_mine = bridge::owner_ask::rows(&v);
+                s.phone_ok = s.phone_ok || bridge::owner_ask::phone_offered(&v);
+            }
+            drop(s);
+            if let Some(ui) = c2.ui.upgrade() {
+                render_phone(&ui, &c2.st.borrow());
+            }
+        },
+    );
+}
+
+/// The owner action ended: what it printed decides. When the phone was
+/// asked, its row already says what became of the ask; only the outcome of
+/// the action itself is added.
+fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)) {
+    let asked = bridge::owner_ask::current(&c.st.borrow().asks_mine, c.st.borrow().phone_since).is_some();
+    match what {
+        ProofFor::Lock(device) => {
+            c.st.borrow_mut().lock_busy = None;
+            let name = device.clone().unwrap_or_else(|| crate::lower_first(&c.st.borrow().here));
+            match bridge::lockdown::off_outcome(Some((code.unwrap_or(-1), said))) {
+                bridge::lockdown::Off::Done => {
+                    c.say(1, format!("Lockdown is off on {name}."));
+                    c.load(false, true, false);
+                }
+                _ if asked => {}
+                // No phone and no Touch ID key here: the same command in a
+                // terminal, where the CLI asks for the recovery phrase.
+                bridge::lockdown::Off::NeedsTerminal => lockdown_off_in_terminal(c, device.as_deref()),
+                bridge::lockdown::Off::Cancelled => c.say(3, format!("Not approved. Lockdown is still on on {name}.")),
+                bridge::lockdown::Off::Refused(why) => c.say(2, format!("Lockdown is still on on {name}: {why}")),
+                bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tl devices.")),
+            }
+        }
+        ProofFor::Key { group, many, .. } => {
+            let parsed = bridge::join_key::parse(&said);
+            // SAFETY: zero bytes are valid UTF-8. The key's only other copy
+            // is the JoinKey it moved into.
+            unsafe { said.as_mut_vec().fill(0) };
+            let Some(ui) = c.ui.upgrade() else { return };
+            match parsed {
+                Ok(k) => {
+                    let now = common::now_secs();
+                    ui.set_key_line(key_line(&k, many, now).into());
+                    ui.set_key_masked(format!("tlk_{}", "•".repeat(28)).into());
+                    ui.set_key_shown("".into());
+                    ui.set_key_copied(false);
+                    {
+                        let mut s = c.st.borrow_mut();
+                        s.join_key = Some(k);
+                        s.phone_for.clear();
+                    }
+                    // Kept out of screenshots and screen sharing while shown.
+                    crate::keep_out_of_captures(ui.window(), true);
+                    ui.set_sheet("keyshow".into());
+                }
+                Err(why) => {
+                    ui.set_key_error(if asked { String::new() } else { wm::key_error(&why, &group) }.into());
+                    ui.set_sheet("key".into());
+                }
+            }
+        }
+    }
+    if let Some(ui) = c.ui.upgrade() {
+        render(&ui, &c.st.borrow());
+    }
+}
+
+/// "Approve in a terminal": the same action, where the CLI offers every way.
+fn proof_in_terminal(c: &Ctx, what: &ProofFor) {
+    match what {
+        ProofFor::Lock(d) => lockdown_off_in_terminal(c, d.as_deref()),
+        ProofFor::Key { argv, group, .. } => {
+            let tl = common::which_cli::command_exe().display().to_string();
+            let args: Vec<&str> = argv.iter().map(String::as_str).filter(|a| *a != "--json").collect();
+            let cmds = wm::terminal_commands_for(os_key(), &tl, &args, group, common::prefs().terminal.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+            if spawn_first(&cmds) {
+                c.say(3, "No join key was made here. Make it in the terminal that opened; it shows the key there once.");
+            } else {
+                c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+            }
+        }
+    }
 }
 
 /// The fallback: a terminal running `tl set lockdown off [--device NAME]`.
@@ -1845,6 +2020,40 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     }
     {
         let c = c.clone();
+        // Cancel withdraws the ask: the CLI ends, and its withdraw runs.
+        ui.on_phone_cancel(move || {
+            if let Some(p) = c.st.borrow().proof.as_ref() {
+                p.run.cancel();
+            }
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_phone_again(move || {
+            let what = c.st.borrow().last_proof.clone();
+            match what {
+                Some(ProofFor::Lock(d)) => lockdown_off(&c, d),
+                Some(w @ ProofFor::Key { .. }) => {
+                    if let Some(ui) = c.ui.upgrade() {
+                        ui.set_sheet("keymaking".into());
+                    }
+                    start_proof(&c, w);
+                }
+                None => {}
+            }
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_phone_other(move |_way| {
+            let what = c.st.borrow().last_proof.clone();
+            if let Some(w) = what {
+                proof_in_terminal(&c, &w);
+            }
+        });
+    }
+    {
+        let c = c.clone();
         ui.on_reveal_key(move |show| {
             let Some(ui) = c.ui.upgrade() else { return };
             let s = c.st.borrow();
@@ -1881,6 +2090,9 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 // The key goes with its sheet: wiped, and no longer shown.
                 // Its clipboard copy keeps its minute.
                 forget_key(&c, false);
+            }
+            if sheet == "" && c.st.borrow().proof.is_none() && c.st.borrow().phone_for == "key" {
+                c.st.borrow_mut().phone_for.clear();
             }
             if sheet == "" {
                 if let Some(ui) = c.ui.upgrade() {
@@ -2541,6 +2753,20 @@ pub const STATES: &[(&str, bool)] = &[
     ("C/keymaking", true),
     ("C/keyshow", true),
     ("C/keyshown", true),
+    // Asking your phone (ask-my-phone-spec 10.5), from a stub of
+    // `requests --json` owner_asks: the words stand in for the core's.
+    ("F/ready", false),
+    ("F/waiting", false),
+    ("F/offline", false),
+    ("F/seen", false),
+    ("F/accepted", false),
+    ("F/declined", false),
+    ("F/wrong", false),
+    ("F/expired", false),
+    ("F/withdrawn", false),
+    ("F/thisask", false),
+    ("F/keyask", true),
+    ("F/keydeclined", true),
     ("D/list", false),
     ("D/folds", false),
     ("D/group", false),
@@ -2702,10 +2928,10 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     // The devices view's screen: more kinds of device, one locked down.
     let mut settings = v["settings"].clone();
-    if scr == "D" {
+    if scr == "D" || scr == "F" {
         if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
             if let Some(st) = d.iter_mut().find(|x| x["name"] == "studio") {
-                st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait");
+                st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait" || (scr == "F" && !key.starts_with("key") && key != "thisask"));
             }
             let ago = |h: u64| serde_json::json!(now - h * 3600);
             d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
@@ -2720,7 +2946,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             }
         }
         if let Some(rows) = settings.as_array_mut() {
-            rows.push(serde_json::json!({"key": "lockdown", "scope": "global", "value": if key == "thislock" { "on" } else { "off" }, "origin": "config", "default": "off", "kind": "enum", "choices": ["on", "off"], "help": "Lockdown"}));
+            rows.push(serde_json::json!({"key": "lockdown", "scope": "global", "value": if key == "thislock" || (scr == "F" && key == "thisask") { "on" } else { "off" }, "origin": "config", "default": "off", "kind": "enum", "choices": ["on", "off"], "help": "Lockdown"}));
         }
     }
     // `grants --json` (#1002, on main): live and preview renders alike.
@@ -2773,6 +2999,50 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     }
     let key_of = |id: u64| id as i32;
     match key {
+        _ if scr == "F" => {
+            let fake = |state: &str, reason: Option<&str>, line: &str, second: Option<&str>| {
+                bridge::owner_ask::rows(&serde_json::json!({"owner_asks": [{
+                    "ask_id": "f".repeat(64), "number": 42, "phones": ["phone"], "state": state, "reason": reason,
+                    "line": line, "second_line": second, "expires_at": now + 540
+                }]}))
+            };
+            let row = match key {
+                "ready" => vec![],
+                "waiting" | "keyask" => fake("waiting", None, "Asking phone. Choose 42 on your phone.", None),
+                "offline" => fake("waiting", None, "Asking phone. Choose 42 on your phone.", Some("phone is offline. It sees this when it is back, until 15:45.")),
+                "seen" | "thisask" => fake("seen", None, "phone is showing it. Choose 42 on your phone.", None),
+                "accepted" => fake("accepted", None, "Accepted on phone.", None),
+                "declined" | "keydeclined" => fake("declined", Some("declined"), "Declined on phone. Nothing was signed.", None),
+                "wrong" => fake("declined", Some("wrong_number"), "The number chosen on phone didn't match. Nothing was signed.", None),
+                "expired" => fake("expired", None, "phone didn't answer within 10 minutes. Nothing was signed.", None),
+                _ => fake("withdrawn", None, "Withdrawn. Nothing was signed.", None),
+            };
+            let open = row.first().is_some_and(|r| r.open());
+            let mut s = c.st.borrow_mut();
+            s.phone_ok = true;
+            s.asks_mine = row;
+            s.phone_since = now;
+            match key {
+                "thisask" => {
+                    s.sel = "this".into();
+                    s.phone_for = "lock:".into();
+                    s.lock_busy = Some(None);
+                }
+                "keyask" | "keydeclined" => {
+                    s.phone_for = "key".into();
+                    drop(s);
+                    ui.set_sheet(if key == "keyask" { "keymaking" } else { "key" }.into());
+                }
+                "ready" => s.sel = "studio".into(),
+                _ => {
+                    s.sel = "studio".into();
+                    s.phone_for = "lock:studio".into();
+                    if open {
+                        s.lock_busy = Some(Some("studio".into()));
+                    }
+                }
+            }
+        }
         "menu" => ui.set_menu_open(true),
         "details" => ui.set_details_open(true),
         "local" => sel(&c, "media-pc", true),

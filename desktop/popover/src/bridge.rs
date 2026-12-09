@@ -203,6 +203,150 @@ pub mod join_key {
     }
 }
 
+/// Asking your phone (ask-my-phone-spec 10.5, D9). An owner action run
+/// with `--json` and no proof sends the ask to the owner's phone and waits;
+/// it prints one JSON document when the ask closes. Meanwhile
+/// `requests --json` carries this device's own asks (`owner_asks`): the
+/// number to match, the phones, the state, and the core's words for it. The
+/// window shows those words and composes none.
+pub mod owner_ask {
+    use super::*;
+
+    /// One of this device's own asks, open or just closed.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct OwnerAskRow {
+        pub ask_id: String,
+        pub number: u8,
+        pub phones: Vec<String>,
+        /// waiting, seen, accepted, declined, expired, withdrawn.
+        pub state: String,
+        /// declined, wrong_number, cannot_show, key_not_counting,
+        /// key_unusable, or "" (none).
+        pub reason: String,
+        pub line: String,
+        pub second_line: String,
+        pub expires_at: u64,
+    }
+
+    impl OwnerAskRow {
+        pub fn open(&self) -> bool {
+            matches!(self.state.as_str(), "waiting" | "seen")
+        }
+        /// The phones as the waiting line names them.
+        pub fn phone(&self) -> String {
+            self.phones.join(", ")
+        }
+    }
+
+    /// From `requests --json` (absent when there are none). Pure.
+    pub fn rows(report: &Value) -> Vec<OwnerAskRow> {
+        report["owner_asks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some(OwnerAskRow {
+                    ask_id: r["ask_id"].as_str()?.to_string(),
+                    number: r["number"].as_u64().and_then(|n| u8::try_from(n).ok())?,
+                    phones: r["phones"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect(),
+                    state: r["state"].as_str()?.to_string(),
+                    reason: r["reason"].as_str().unwrap_or_default().to_string(),
+                    line: r["line"].as_str().unwrap_or_default().to_string(),
+                    second_line: r["second_line"].as_str().unwrap_or_default().to_string(),
+                    expires_at: r["expires_at"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// The ask an owner action started at `since` waits on: the newest one
+    /// that ends after it could have started. Pure.
+    pub fn current(rows: &[OwnerAskRow], since: u64) -> Option<&OwnerAskRow> {
+        rows.iter().filter(|r| r.expires_at >= since).max_by_key(|r| r.expires_at)
+    }
+
+    /// A phone can be asked here: `proofs` lists `phone` first when the
+    /// core has receivers (10.5). Read from any signed request's proofs; with
+    /// none, unknown (false), and the CLI still asks the phone when it can.
+    pub fn phone_offered(report: &Value) -> bool {
+        report["access_requests"].as_array().into_iter().flatten().any(|r| r["proofs"].as_array().is_some_and(|p| p.iter().any(|x| x == "phone")))
+    }
+
+    /// An owner action that may wait on the phone: running, cancellable.
+    /// Cancel ends the CLI (SIGTERM on Unix, and its stdin closes), which
+    /// withdraws the ask (withdraw_ask, 10.4).
+    pub struct ProofRun {
+        child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+        _stdin: Option<std::process::ChildStdin>,
+        rx: std::sync::mpsc::Receiver<(Option<i32>, String)>,
+    }
+
+    impl ProofRun {
+        pub fn start(argv: &[String]) -> std::io::Result<ProofRun> {
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let mut cmd = common::cli_command(&a);
+            cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut child = common::spawn_tied(cmd)?;
+            let out = child.stdout.take();
+            let err = child.stderr.take();
+            let stdin = child.stdin.take();
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s2 = slot.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let e = std::thread::spawn(move || {
+                    let mut s = String::new();
+                    if let Some(mut e) = err {
+                        let _ = e.read_to_string(&mut s);
+                    }
+                    s
+                });
+                let mut said = String::new();
+                if let Some(mut o) = out {
+                    let _ = o.read_to_string(&mut said);
+                }
+                said.push_str(&e.join().unwrap_or_default());
+                let code = loop {
+                    let mut g = s2.lock().unwrap_or_else(|p| p.into_inner());
+                    match g.as_mut().map(|c| c.try_wait()) {
+                        Some(Ok(Some(st))) => {
+                            g.take();
+                            break st.code();
+                        }
+                        Some(Ok(None)) => {}
+                        _ => {
+                            g.take();
+                            break None;
+                        }
+                    }
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let _ = tx.send((code, said));
+            });
+            Ok(ProofRun { child: slot, _stdin: stdin, rx })
+        }
+
+        /// Its exit and everything it said, once it ended.
+        pub fn done(&self) -> Option<(Option<i32>, String)> {
+            self.rx.try_recv().ok()
+        }
+
+        pub fn cancel(&self) {
+            if let Some(c) = self.child.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                common::stop(c);
+            }
+        }
+    }
+
+    impl Drop for ProofRun {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +381,17 @@ mod tests {
         assert!(!shown.contains("tlk_") && !shown.contains("SECRET"), "{shown}");
         let e = join_key::parse(r#"{"ok":false,"error":"refused: without a terminal, a join key is made only with Touch ID"}"#).unwrap_err();
         assert!(e.contains("only with Touch ID"));
+        let report = json!({"owner_asks": [
+            {"ask_id": "a1", "number": 42, "phones": ["phone"], "state": "seen", "reason": null, "line": "phone is showing it. Choose 42 on your phone.", "second_line": null, "expires_at": 1600},
+            {"ask_id": "a0", "number": 17, "phones": ["phone"], "state": "withdrawn", "reason": null, "line": "Withdrawn. Nothing was signed.", "second_line": null, "expires_at": 900}
+        ], "access_requests": [{"proofs": ["phone", "owner_key_touchid"]}]});
+        let rows = owner_ask::rows(&report);
+        assert_eq!(rows.len(), 2);
+        let cur = owner_ask::current(&rows, 1000).unwrap();
+        assert_eq!((cur.number, cur.open(), cur.second_line.as_str()), (42, true, ""));
+        assert!(owner_ask::current(&rows, 2000).is_none(), "an ask that ended before the action started is not its ask");
+        assert!(owner_ask::phone_offered(&report));
+        assert!(!owner_ask::phone_offered(&json!({})));
         assert_eq!(join_key::argv("ci", true, true, "30d"), ["key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
     }
 }
