@@ -282,8 +282,26 @@ off.
   ask's hash (10 to 99); the phone offers `choices` (three distinct numbers,
   that one among them). A wrong pick declines.
 - An ask lives `ASK_TTL` (10 minutes) from each side's own receipt. It grants
-  nothing and counts for nothing in any decision. Until the routing lands, no
-  gossip carries one (the bridge refuses and hides it).
+  nothing and counts for nothing in any decision.
+- Carrier: asks, withdraws and replies ride only direct links between proven
+  same-owner siblings (`filament-peerloop` `owner_ask::link`), pushed while
+  open. They never enter the shared object store or its gossip, which refuses
+  and hides an ask. Each side keeps a bounded local book
+  (`access/owner-asks.json`).
+- Who asks and who receives, in each device's own view: an owner-enrolled,
+  uncut device asks; every device holding a live rank-2 key held on itself,
+  declared by the recovery phrase as a phone's security chip, receives (but
+  the asker). A frame counts only when signed by the link's proven device key.
+- A receiver keeps one open ask per asker (a newer one replaces it), shows at
+  most 5 per asker in 10 minutes and holds at most 20 open, and answers each
+  ask once. Its reason for a decline travels with the signed decline, as its
+  own word about itself: display only.
+- The asker holds an approval only after the fleet verifier (user
+  verification required) accepts it as a live phone chip key's signature, in
+  its own view, on exactly the asked object; it publishes it only by first
+  claiming the still-open ask (`owner_ask::published`).
+- A lockdown-off challenge taken for a phone ask lives as long as the ask,
+  still single-use.
 
 The model is `proofs/access_model.py` ASK-BIND, ASK-SHOWN, ASK-RANK,
 ASK-ROUTE, ASK-CLOSE, ASK-SILENCE, ASK-ONCE and ASK-FLOOD, each with a mutant
