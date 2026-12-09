@@ -3643,15 +3643,22 @@ async fn contact_from_a_departed_sid_lets_its_ladder_climb() {
     assert!(conn.builds.stuck_retry.contains_key(pid), "the ladder did not climb");
 }
 
-/// Mode B: an answering link whose peer never sent SDP. Rebuilding it only
-/// builds another answering link waiting for the same missing offer, so the
-/// ladder stops at the first verdict instead of five rebuilds later.
+/// Mode B: an answering link whose peer never sent SDP. A rebuild is only
+/// another responder waiting for the same missing offer. The first verdict
+/// still rebuilds (the offering end's own first rebuild may yet offer); the
+/// second in a row ends the ladder instead of three more rebuilds.
 #[tokio::test(flavor = "current_thread")]
-async fn an_answering_link_that_heard_no_offer_is_not_rebuilt() {
+async fn an_answering_link_that_heard_no_offer_in_two_verdicts_is_not_rebuilt() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-silent";
     let g = answering_link(&mut conn, pid).await;
-    let was_active = conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(
+        conn.builds.stuck_retry.contains_key(pid),
+        "the first verdict with no offer already stopped the ladder"
+    );
+    let g2 = rebuild_rung(&mut conn, pid, g).await;
+    let was_active = conn.on_stuck(pid, g2, "stuck while connecting").await.unwrap();
     assert!(!was_active);
     assert!(!conn.links.contains_key(pid), "the unanswered link was kept");
     assert!(
@@ -3665,10 +3672,10 @@ async fn an_answering_link_that_heard_no_offer_is_not_rebuilt() {
     assert!(!conn.sid_retired(pid));
 }
 
-/// Mode B is per rung: an offer earns the next rebuild, and a rung whose
-/// peer went quiet afterwards is the last one.
+/// The no-offer stop counts verdicts in a row: an offer resets it, and
+/// only two later verdicts with nothing heard end the ladder.
 #[tokio::test(flavor = "current_thread")]
-async fn each_rung_of_an_answering_link_needs_a_fresh_offer() {
+async fn an_offer_resets_the_no_offer_count() {
     let (mut conn, _far, _rx) = test_conn().await;
     let pid = "sid-quieted";
     let g = answering_link(&mut conn, pid).await;
@@ -3678,14 +3685,25 @@ async fn each_rung_of_an_answering_link_needs_a_fresh_offer() {
     assert!(!conn.builds.sdp_heard.contains(pid), "the verdict kept the old offer");
     let g2 = rebuild_rung(&mut conn, pid, g).await;
     conn.on_stuck(pid, g2, "stuck while connecting").await.unwrap();
-    assert!(!conn.links.contains_key(pid), "a rung with no new offer was rebuilt");
-    assert!(!conn.builds.stuck_retry.contains_key(pid));
+    assert!(conn.builds.stuck_retry.contains_key(pid), "one quiet verdict stopped it");
+    let g3 = rebuild_rung(&mut conn, pid, g2).await;
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_stuck(pid, g3, "stuck while connecting").await.unwrap();
+    assert!(conn.builds.stuck_retry.contains_key(pid), "an offer did not reset the count");
+    let g4 = rebuild_rung(&mut conn, pid, g3).await;
+    conn.on_stuck(pid, g4, "stuck while connecting").await.unwrap();
+    assert!(
+        conn.links.contains_key(pid),
+        "one quiet verdict after an offer stopped it"
+    );
 }
 
 /// Mode B with the peer's own dial in hand: it sent a direct transport-offer
 /// (buffered, no pending to take it) instead of SDP. The verdict answers
-/// that offer with a direct attempt, keeping the offer for the pending to
-/// replay, rather than rebuilding WebRTC blind or retiring the sid.
+/// that offer with a direct attempt. The offer is kept exactly as staged
+/// (its tags still guard every later replay), the target slot is carried
+/// to whichever link the dial yields, and the detour is a rung: the next
+/// link for the sid continues the ladder's count.
 #[tokio::test(flavor = "current_thread")]
 async fn an_answering_link_with_a_buffered_direct_offer_dials_direct() {
     let (mut conn, _far, _rx) = test_conn().await;
@@ -3694,18 +3712,70 @@ async fn an_answering_link_with_a_buffered_direct_offer_dials_direct() {
     let g = answering_link(&mut conn, pid).await;
     let secret = "ab".repeat(32);
     conn.links.get_mut(pid).unwrap().expected_secret = Some(("mac".into(), secret));
+    conn.active = Some(pid.to_string());
     conn.buffer_offer(pid, (vec!["10.0.0.2:4433".to_string()], None, None, 2, None));
-    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    let staged_intent = conn.direct.buffered_offers[pid].intent;
+    assert!(conn.direct.buffered_offers[pid].linked, "premise: staged under the link");
+    let exhausted = conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(!exhausted, "a detour reported the target as lost");
     assert!(conn.direct_pending.contains_key(pid), "no direct attempt took the offer");
     // Gathering reports through `pump_builds`, which replays the offer into
-    // the pending; until then it must still be buffered for it.
-    assert_eq!(
-        conn.direct.buffered_offers.get(pid).map(|s| s.offer.0.clone()),
-        Some(vec!["10.0.0.2:4433".to_string()]),
-        "the peer's offer was lost on the way to the direct attempt"
-    );
+    // the pending; until then it must still be buffered, as staged.
+    let kept = conn.direct.buffered_offers.get(pid).expect("the peer's offer was lost");
+    assert_eq!(kept.offer.0, vec!["10.0.0.2:4433".to_string()]);
+    assert!(kept.linked, "the offer was re-tagged as never linked");
+    assert_eq!(kept.intent, staged_intent, "the offer's intent was re-tagged");
+    assert!(conn.builds.pending_active.contains(pid), "the send's target was dropped");
+    assert_eq!(conn.builds.detour_attempts.get(pid), Some(&1));
     assert!(!conn.builds.stuck_retry.contains_key(pid), "WebRTC was rebuilt as well");
     assert!(!conn.sid_retired(pid), "a sid that is dialling us was retired");
+    // The direct attempt does not hold; the WebRTC link built after it is the
+    // ladder's next rung, not a fresh ladder.
+    conn.direct_pending.remove(pid);
+    answering_link(&mut conn, pid).await;
+    assert_eq!(conn.links[pid].attempts, 1, "the detour did not count as a rung");
+    assert!(!conn.builds.detour_attempts.contains_key(pid));
+}
+
+/// A departure noted for a sid is stale once the sid sends SDP or its link
+/// connects: the ladder must not retire a sid that is plainly there.
+#[tokio::test(flavor = "current_thread")]
+async fn sdp_or_a_connect_clears_a_departure() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-still-here";
+    answering_link(&mut conn, pid).await;
+    conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" }));
+    assert!(conn.builds.departed.contains(pid));
+    conn.stage_signal(&sdp_from(pid));
+    assert!(!conn.builds.departed.contains(pid), "SDP from the sid left it departed");
+    conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" }));
+    assert!(conn.builds.departed.contains(pid));
+    conn.on_pc_state(pid, "connected").await;
+    assert!(!conn.builds.departed.contains(pid), "a connected link left it departed");
+}
+
+/// A stop for a departure or a missing offer says nothing about the path,
+/// so it keeps the sid's #892 retirement level; running out of rungs still
+/// raises it.
+#[tokio::test(flavor = "current_thread")]
+async fn only_an_exhausted_ladder_raises_the_retirement_level() {
+    let (mut conn, _far, _rx) = test_conn().await;
+    let pid = "sid-level";
+    let g = answering_link(&mut conn, pid).await;
+    conn.digest.retired_at.insert(pid.to_string(), (Instant::now(), 2));
+    conn.stage_signal(&sdp_from(pid));
+    conn.on_known_peer_left(&json!({ "id": pid, "channel": "ch-x" }));
+    conn.on_stuck(pid, g, "stuck while connecting").await.unwrap();
+    assert!(!conn.links.contains_key(pid), "premise: the departed stop ran");
+    assert_eq!(conn.digest.retired_at[pid].1, 2, "a departed stop raised the level");
+    let other = "sid-level-exhausted";
+    let g2 = answering_link(&mut conn, other).await;
+    conn.digest.retired_at.insert(other.to_string(), (Instant::now(), 2));
+    conn.links.get_mut(other).unwrap().attempts = MAX_ATTEMPTS - 1;
+    conn.stage_signal(&sdp_from(other));
+    conn.on_stuck(other, g2, "stuck while connecting").await.unwrap();
+    assert!(!conn.links.contains_key(other), "premise: the ladder ran out");
+    assert_eq!(conn.digest.retired_at[other].1, 3, "exhaustion did not raise the level");
 }
 
 /// The offering (impolite) end is unaffected: its rebuild sends a new offer

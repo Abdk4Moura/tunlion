@@ -1798,12 +1798,16 @@ impl Peer {
                 .local_description()
                 .await
                 .ok_or_else(|| anyhow!("no local description"))?;
-            sio.emit(
-                "signal",
-                json!({ "to": peer_id, "data": { "type": "description", "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
-            )
-            .await
-            .ok();
+            if drop_first_offer_to(&peer_id) {
+                crate::hooks::debug(&format!("tunlion: first offer to {peer_id} dropped (test hook)"));
+            } else {
+                sio.emit(
+                    "signal",
+                    json!({ "to": peer_id, "data": { "type": "description", "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
+                )
+                .await
+                .ok();
+            }
         } else {
             let tx = tx.clone();
             let closed = closed.clone();
@@ -2438,6 +2442,26 @@ fn pc_state_handler(
         }
         Box::pin(async {})
     })
+}
+
+/// Rig hook (`TUNLION_TEST_DROP_FIRST_OFFER=1`, test-hooks builds only): the
+/// first initial offer to each peer is never sent, as if signaling lost it,
+/// so the answering end hears nothing until this end's own ladder rebuilds.
+#[cfg(feature = "test-hooks")]
+fn drop_first_offer_to(peer_id: &str) -> bool {
+    if std::env::var("TUNLION_TEST_DROP_FIRST_OFFER").map(|v| v == "1").unwrap_or(false) {
+        static SENT_ONCE: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+            std::sync::Mutex::new(None);
+        let mut seen = SENT_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+        return seen.get_or_insert_with(Default::default).insert(peer_id.to_string());
+    }
+    false
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn drop_first_offer_to(_peer_id: &str) -> bool {
+    false
 }
 
 /// The DTLS role this end states when it ANSWERS (a=setup). webrtc-rs answers

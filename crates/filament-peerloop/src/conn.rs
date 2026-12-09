@@ -1685,6 +1685,7 @@ impl Conn {
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
         }
+        self.note_link_connected(pid);
         // A promotion's lead end may have authenticated before its channel
         // opened; the transfer it is about to start must ride the gate.
         self.gate_for_promotion(pid);
@@ -2146,6 +2147,15 @@ impl Conn {
         };
         self.builds.departed.remove(pid);
         self.roster.insert(pid.to_string(), v.clone());
+    }
+
+    /// `retire_sid` without raising the level: the retirement window stays
+    /// what the sid's history earned. For a ladder stop that says nothing
+    /// about the path (the sid left, or never offered).
+    pub(super) fn retire_sid_holding_level(&mut self, pid: &str) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        let level = self.digest.retired_at.get(pid).map_or(0, |(_, level)| *level);
+        self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.
@@ -2777,6 +2787,7 @@ impl Conn {
         // C26: collect the announcement, print after the borrow ends so the
         // roster can read every link.
         let mut announce: Option<(&'static str, Tone, &'static str)> = None;
+        let mut connected = false;
         match s {
             "connected" => {
                 if l.presence == Presence::Reconnecting {
@@ -2784,6 +2795,7 @@ impl Conn {
                 }
                 l.presence = Presence::Ready;
                 l.attempts = 0;
+                connected = true;
             }
             "disconnected" => {
                 let grace = if away {
@@ -2813,9 +2825,20 @@ impl Conn {
             }
             _ => {}
         }
+        if connected {
+            self.note_link_connected(pid);
+        }
         if let Some((mark, tone, note)) = announce {
             self.log.say(&self.roster(pid, mark, tone, note, "peer"));
         }
+    }
+
+    /// The link to `pid` connected: the sid is there and its negotiation
+    /// worked, so the stuck ladder's per-sid marks no longer apply.
+    pub(super) fn note_link_connected(&mut self, pid: &str) {
+        self.builds.departed.remove(pid);
+        self.builds.no_offer_once.remove(pid);
+        self.builds.detour_attempts.remove(pid);
     }
 
     /// A peer's socket died. Drop its link; if it was the active target, open

@@ -253,6 +253,14 @@ impl RecvLoop<'_> {
                     ));
                 }
             }
+            // Rig hook: keep digest-absent links, as a stuck link that still
+            // counts as live keeps them in the field, so the stuck-link ladder
+            // is what ends them.
+            if crate::test_hooks::keep_digest_absent_links() {
+                for pid in channel_gone.drain(..) {
+                    log.debug(&format!("tunlion: digest-absent link kept (test hook) peer={pid}"));
+                }
+            }
             for pid in channel_gone {
                 let name = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
                 // Drop first: its close releases a sync task parked in a write.
@@ -341,6 +349,14 @@ impl RecvLoop<'_> {
                         "tunlion: '{}' missing from room digest, link still live; deferring drop",
                         conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default()
                     ));
+                }
+            }
+            // Rig hook: keep digest-absent links, as a stuck link that still
+            // counts as live keeps them in the field, so the stuck-link ladder
+            // is what ends them.
+            if crate::test_hooks::keep_digest_absent_links() {
+                for pid in gone.drain(..) {
+                    log.debug(&format!("tunlion: digest-absent link kept (test hook) peer={pid}"));
                 }
             }
             for pid in gone {

@@ -444,6 +444,15 @@ pub struct BuildPipeline {
     /// retry ladder's last verdict on them. The ladder reads it to tell an
     /// answering link that heard no offer from one whose negotiation stalled.
     pub(super) sdp_heard: SimHashSet<String>,
+    /// Answering links whose previous ladder verdict also found no SDP from
+    /// the peer. The no-offer stop needs two such verdicts in a row, so the
+    /// offering end's own first rebuild (about 16 s in) can still land.
+    pub(super) no_offer_once: SimHashSet<String>,
+    /// The ladder rung a sid reached before its verdict handed it to a direct
+    /// attempt (its buffered transport-offer). A link built for the sid next
+    /// starts at that count, so direct, WebRTC, stuck, direct again is one
+    /// ladder bounded by MAX_ATTEMPTS.
+    pub(super) detour_attempts: SimHashMap<String, u32>,
 }
 
 impl BuildPipeline {
@@ -465,6 +474,8 @@ impl BuildPipeline {
             stuck_retry: SimHashMap::default(),
             departed: SimHashSet::default(),
             sdp_heard: SimHashSet::default(),
+            no_offer_once: SimHashSet::default(),
+            detour_attempts: SimHashMap::default(),
         }
     }
 }
@@ -1367,6 +1378,13 @@ impl Conn {
         if let Some(episode) = carried {
             self.restore_stuck_episode(&built.peer_id, episode);
         }
+        // The ladder handed this sid to a direct attempt that did not hold:
+        // the WebRTC link built after it continues that ladder's count.
+        if let Some(rung) = self.builds.detour_attempts.remove(&built.peer_id) {
+            if let Some(l) = self.links.get_mut(&built.peer_id) {
+                l.attempts = l.attempts.max(rung);
+            }
+        }
         // #892: a WebRTC link for a relay-committed pid has the upgrade
         // prober as its only way back to direct, however it was built: by
         // our own dial, or as the responder to the peer's re-dial (which
@@ -1415,8 +1433,11 @@ impl Conn {
             return false;
         };
         // Every driver hands each signal here first, so this is the one place
-        // that sees all of a sid's SDP, staged or not.
+        // that sees all of a sid's SDP, staged or not. SDP from a sid is also
+        // the sid being there: a departure noted for it is stale.
         self.builds.sdp_heard.insert(pid.to_string());
+        self.builds.no_offer_once.remove(pid);
+        self.builds.departed.remove(pid);
         if let Some(state) = self.builds.builds.get_mut(pid) {
             if state.signals.len() >= MAX_BUILD_SIGNALS
                 || state.signal_bytes + data.to_string().len() > MAX_BUILD_SIGNAL_BYTES
@@ -1996,51 +2017,77 @@ impl Conn {
                  it left signaling, not rebuilding",
                 l.attempts + 1
             ));
-            self.end_stuck_ladder(pid);
+            self.end_stuck_ladder(pid, false);
             return Ok(was_active);
         }
         // An answering (polite) link makes no offer of its own: it can only
-        // connect once the peer offers. If the peer sent no SDP since the
-        // ladder's previous verdict (for the first rung: ever), a rebuild is
-        // another answering link waiting for the same offer, so the ladder
-        // would spend every rung without a chance of progress. Take the
-        // peer's own dial instead when it made one (a buffered direct
-        // transport-offer), else stop here.
+        // connect once the peer offers. A verdict with no SDP from the peer
+        // since the previous one (for the first rung: ever) means the rebuild
+        // would be another responder waiting for the same missing offer.
+        //   - The peer dialled direct instead (a buffered transport-offer):
+        //     answer that dial with a direct attempt, as a rung of this ladder.
+        //   - Otherwise rebuild once, since the offering end's own first
+        //     rebuild may still offer; a second verdict in a row with no SDP
+        //     ends the ladder.
         let answering = l.peer.as_ref().is_some_and(|p| p.polite);
         let heard = self.builds.sdp_heard.contains(pid);
         if answering && !heard && !test_hooks::disable_no_offer_stop() {
             let was_active = self.is_active(pid);
-            let binding = l.expected_secret.clone();
-            if let Some((name, secret)) = binding {
-                if !self.resil.relay_committed.contains(pid)
+            let rung = l.attempts + 1;
+            let binding = l.expected_secret.clone().filter(|_| {
+                rung < MAX_ATTEMPTS
+                    && !self.resil.relay_committed.contains(pid)
                     && self.direct.buffered_offers.contains_key(pid)
-                {
-                    // `drop_link` discards the buffered offer, so carry it
-                    // across, then dial direct the way a cold dial does
-                    // (direct first, WebRTC on the pending's expiry). The new
-                    // pending replays the offer once it has gathered.
-                    let staged = self.direct.buffered_offers.remove(pid);
-                    self.drop_link(pid);
-                    if let Some(staged) = staged {
-                        self.buffer_offer(pid, staged.offer);
-                    }
-                    self.start_direct(pid, &name, &secret).await;
-                    if self.direct_pending.contains_key(pid) {
-                        self.log.debug(&format!(
-                            "tunlion: STALL-NO-OFFER peer={pid} reason={why}: \
-                             no WebRTC offer from it; answering its direct transport-offer"
-                        ));
-                        return Ok(false);
-                    }
-                    self.direct.buffered_offers.remove(pid);
+            });
+            if let Some((name, secret)) = binding {
+                // `drop_link` discards the buffered offer and the target slot:
+                // carry both across. The offer goes back exactly as it was
+                // staged (its link and intent tags guard every later replay),
+                // and the slot is pending for whichever link this dial yields.
+                let staged = self.direct.buffered_offers.remove(pid);
+                self.drop_link(pid);
+                if was_active {
+                    self.note_active(pid);
                 }
+                if let Some(staged) = staged {
+                    self.direct.buffered_offers.insert(pid.to_string(), staged);
+                }
+                self.builds.detour_attempts.insert(pid.to_string(), rung);
+                self.start_direct(pid, &name, &secret).await;
+                if self.direct_pending.contains_key(pid) {
+                    self.log.debug(&format!(
+                        "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \
+                         no WebRTC offer from it; answering its direct transport-offer"
+                    ));
+                    return Ok(false);
+                }
+                if self.links.contains_key(pid) {
+                    // The dial went the WebRTC way after all (a cooldown):
+                    // that link is the ladder's next rung, not a stop.
+                    self.log.debug(&format!(
+                        "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \
+                         its direct dial built a WebRTC link instead; keeping it"
+                    ));
+                    return Ok(false);
+                }
+                // Nothing armed and nothing built: the offer has no taker.
+                self.direct.buffered_offers.remove(pid);
+                self.builds.pending_active.remove(pid);
+                self.log.debug(&format!(
+                    "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \
+                     no offer to answer and no direct attempt for its dial, not rebuilding"
+                ));
+                self.end_stuck_ladder(pid, false);
+                return Ok(was_active);
             }
-            self.log.debug(&format!(
-                "tunlion: STALL-NO-OFFER peer={pid} reason={why}: \
-                 the answering end heard no offer from it, not rebuilding"
-            ));
-            self.end_stuck_ladder(pid);
-            return Ok(was_active);
+            if !self.builds.no_offer_once.insert(pid.to_string()) {
+                self.log.debug(&format!(
+                    "tunlion: STALL-NO-OFFER peer={pid} attempts={rung} reason={why}: \
+                     the answering end heard no offer from it in two verdicts, not rebuilding"
+                ));
+                self.end_stuck_ladder(pid, false);
+                return Ok(was_active);
+            }
         }
         let attempts = l.attempts + 1;
         if attempts >= MAX_ATTEMPTS {
@@ -2052,7 +2099,7 @@ impl Conn {
                 Tone::Dim,
                 &format!("dropping peer (connection {why} after {attempts} attempts)"),
             ));
-            self.end_stuck_ladder(pid);
+            self.end_stuck_ladder(pid, true);
             return Ok(was_active);
         }
         // DEBUG, resilience internal (link retry).
@@ -2082,11 +2129,20 @@ impl Conn {
 
     /// End a stuck link's ladder for good: the sid is retired (signaling
     /// re-announcements do not restart it, #892) and the link is dropped.
-    fn end_stuck_ladder(&mut self, pid: &str) {
-        self.retire_sid(pid);
+    /// `escalate` doubles the retirement window as #892 does for a ladder
+    /// that ran out; a stop for a departure or a missing offer says nothing
+    /// about the path, so it keeps the sid's current level.
+    fn end_stuck_ladder(&mut self, pid: &str, escalate: bool) {
+        if escalate {
+            self.retire_sid(pid);
+        } else {
+            self.retire_sid_holding_level(pid);
+        }
         self.drop_link(pid);
         self.builds.departed.remove(pid);
         self.builds.sdp_heard.remove(pid);
+        self.builds.no_offer_once.remove(pid);
+        self.builds.detour_attempts.remove(pid);
     }
 
     /// `Ev::RetryLink`: the backoff `on_stuck` scheduled has elapsed. Re-check
@@ -2123,7 +2179,7 @@ impl Conn {
                 "tunlion: STALL-LADDER-DEPARTED peer={pid} attempts={attempts}: \
                  it left signaling during the backoff, not rebuilding"
             ));
-            self.end_stuck_ladder(pid);
+            self.end_stuck_ladder(pid, false);
             return Ok(was_active);
         }
         let info = l.info.clone();

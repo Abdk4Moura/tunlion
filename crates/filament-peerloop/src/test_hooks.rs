@@ -34,6 +34,11 @@ mod on {
     pub fn disable_no_offer_stop() -> bool {
         std::env::var("TUNLION_TEST_DISABLE_NO_OFFER_STOP").is_ok()
     }
+    /// Two-machine rig: the digest reconcile keeps a departed sid's link, so
+    /// the stuck-link ladder is what ends it (the production shape).
+    pub fn keep_digest_absent_links() -> bool {
+        std::env::var("TUNLION_TEST_KEEP_DIGEST_ABSENT_LINKS").is_ok()
+    }
     /// Disable the deferred-link grace window.
     pub fn no_defer() -> bool {
         std::env::var("TUNLION_TEST_NO_DEFER").is_ok()
@@ -315,6 +320,10 @@ mod off {
     }
     #[inline]
     pub fn disable_no_offer_stop() -> bool {
+        false
+    }
+    #[inline]
+    pub fn keep_digest_absent_links() -> bool {
         false
     }
     #[inline]
