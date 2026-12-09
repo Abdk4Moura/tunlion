@@ -59,7 +59,7 @@ jobs:
     # that is unset. Once a light runner with Python 3.11+ exists (the
     # planned Linux box), set CLASSIFY_RUNS_ON to its labels: no workflow
     # change. The same guards apply (same-repo PRs, OWNER_MAC_RUNNER=off).
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && vars.CLASSIFY_RUNS_ON != '' && fromJSON(vars.CLASSIFY_RUNS_ON) || 'ubuntu-latest' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.CLASSIFY_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.c.outputs.rust }}
