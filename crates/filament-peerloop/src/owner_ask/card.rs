@@ -10,7 +10,7 @@ use tunlion_objects::{AskPayload, BatchItem, DeviceKey, GrantVerb, Grantee, Obje
 
 use super::{AskEvent, AskReceiver, AskView, DeclineReason};
 use crate::access_store::device_id;
-use crate::own_enrol::claimed_name;
+use crate::own_enrol::{claimed_name, shows_as_signed};
 
 /// The phone's card for one ask (spec 10.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +49,21 @@ pub struct AskerLine {
 }
 
 /// The pipe line (C4); the CLI appends two spaces and the command.
+/// The fingerprint prompt shows at most this many detail lines; the card
+/// shows every one.
+pub const PROMPT_LINES: usize = 4;
+
+/// The prompt's description from the card's detail lines: all of them, or the
+/// first [`PROMPT_LINES`] - 1 and `and {n} more on the card`, so a long batch
+/// never hides an item without saying so.
+pub fn prompt_detail(detail: &[String]) -> String {
+    if detail.len() <= PROMPT_LINES {
+        return detail.join("\n");
+    }
+    let shown = PROMPT_LINES - 1;
+    format!("{}\nand {} more on the card", detail[..shown].join("\n"), detail.len() - shown)
+}
+
 pub const NO_TERMINAL_LINE: &str =
     "This needs your approval, and nobody is at this terminal to ask your phone. Run it in a terminal:";
 
@@ -278,7 +293,11 @@ impl Words<'_, '_> {
             // D8: only a key held on the asker itself.
             Object::CredAdd { cred } if cred.held_on == Some(self.asker) => {
                 let a = self.name(&self.asker);
-                let label = clean(&cred.label).ok_or(NotShown::Unsupported)?;
+                // A label that would print other than as signed is never shown.
+                if !shows_as_signed(&cred.label) {
+                    return Err(NotShown::Unsupported);
+                }
+                let label = cred.label.clone();
                 Shown {
                     title: format!("Add an owner key on {a}: {label}"),
                     detail: vec![format!("It counts while {a} is one of your devices.")],
@@ -306,8 +325,9 @@ impl Words<'_, '_> {
                 plain(format!("Remove {d}"), self.final_lines(&d))
             }
             Object::AuthKey { groups, uses, expires, .. } => {
-                let groups: Vec<String> = groups.iter().filter_map(|g| clean(g)).collect();
-                if groups.is_empty() {
+                // Every group as signed, or no card: a group is never dropped
+                // or rewritten while it stays in the signed object.
+                if groups.is_empty() || !groups.iter().all(|g| shows_as_signed(g)) {
                     return Err(NotShown::Unsupported);
                 }
                 let uses = match uses {
@@ -392,6 +412,14 @@ fn lower_first(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_long_batch_says_how_many_more_in_the_prompt() {
+        let lines: Vec<String> = (1..=7).map(|i| format!("item {i}")).collect();
+        assert_eq!(prompt_detail(&lines[..4]), "item 1\nitem 2\nitem 3\nitem 4");
+        assert_eq!(prompt_detail(&lines), "item 1\nitem 2\nitem 3\nand 4 more on the card");
+    }
+
     use super::*;
     use tunlion_objects::{Credential, CredKind, Grant, Hash, PublicKey, Store};
 
@@ -464,6 +492,46 @@ mod tests {
                 held_on,
             },
         }
+    }
+
+    /// B2: a signed label or group that would print other than as signed
+    /// (a line break, a bidi mark, a soft hyphen, a tag, a filler, stacked
+    /// marks) makes the change unshowable, so it is never signed.
+    #[test]
+    fn a_spoofing_label_or_group_is_never_shown() {
+        let spoofs = [
+            "Touch ID\u{2028}Only accept what you just started on Pixel.",
+            "Touch ID\u{2029}x",
+            "Touch\u{061C}ID",
+            "Touch\u{00AD}ID",
+            "Touch\u{034F}ID",
+            "Touch\u{180E}ID",
+            "Touch ID\u{E0041}\u{E007F}",
+            "\u{3164}",
+            "\u{115F}Touch ID",
+            "Touch\u{202E}DI",
+            "Touch ID\n\nAdd laptop",
+            "T\u{0301}\u{0301}\u{0301}ouch",
+            " Touch ID",
+            "",
+        ];
+        for label in spoofs {
+            let o = Object::CredAdd {
+                cred: Credential { kind: CredKind::Passkey, key: PublicKey::ed25519([0x77; 32]), label: label.into(), held_on: Some(ASKER) },
+            };
+            assert_eq!(card(&ask(o)), Err(NotShown::Unsupported), "label {label:?}");
+            let k = Object::AuthKey {
+                key_id: [1; 8],
+                public: [2; 32],
+                groups: vec!["build".into(), label.into()],
+                uses: Some(1),
+                expires: THU_1535,
+                ephemeral: false,
+            };
+            assert_eq!(card(&ask(k)), Err(NotShown::Unsupported), "group {label:?}");
+        }
+        // A plain label still shows, word for word.
+        assert_eq!(card(&ask(cred(Some(ASKER)))).unwrap().title, "Add an owner key on work-laptop: Touch ID");
     }
 
     const SUB: &str = "asked by work-laptop (11111111) · 2 minutes ago";

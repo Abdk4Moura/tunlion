@@ -225,6 +225,99 @@ pub fn check_approval(dir: &Path, me: &DeviceKey, peer: &DeviceKey, ask: &Signed
     }
 }
 
+/// Owner-ask frames one link may send: a burst of [`BURST`], then one every
+/// [`REFILL`]. Checked in memory before anything is decoded or opened, so a
+/// compromised sibling cannot make the receive loop do store work at will.
+const BURST: f64 = 12.0;
+const REFILL: Duration = Duration::from_secs(3);
+/// How often the in-memory flood count of one asker is written to the book.
+const FLOOD_FLUSH: Duration = Duration::from_secs(30);
+/// Bounds on the in-memory gate.
+const GATE_MAX: usize = 4096;
+
+#[derive(Default)]
+struct Gate {
+    buckets: HashMap<String, (f64, Instant)>,
+    seen: HashMap<(DeviceKey, Hash), Instant>,
+    recent: HashMap<DeviceKey, Vec<Instant>>,
+    flood: HashMap<DeviceKey, (usize, Option<Instant>)>,
+}
+
+fn gate() -> &'static Mutex<Gate> {
+    static G: std::sync::OnceLock<Mutex<Gate>> = std::sync::OnceLock::new();
+    G.get_or_init(|| Mutex::new(Gate::default()))
+}
+
+/// The per-link token bucket for every owner-ask frame. False: drop it.
+pub fn admit_frame(link: &str) -> bool {
+    let mut g = gate().lock().unwrap_or_else(|e| e.into_inner());
+    if g.buckets.len() > GATE_MAX {
+        g.buckets.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+    }
+    let (tokens, at) = g.buckets.entry(link.to_string()).or_insert((BURST, Instant::now()));
+    *tokens = (*tokens + at.elapsed().as_secs_f64() / REFILL.as_secs_f64()).min(BURST);
+    *at = Instant::now();
+    if *tokens < 1.0 {
+        return false;
+    }
+    *tokens -= 1.0;
+    true
+}
+
+/// What the receive loop does with an `owner-ask` frame, decided in memory.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// New: take it (off the receive loop).
+    Go,
+    /// Drop it: a repeat, malformed, or counted in the flood row.
+    Drop(&'static str),
+    /// Over the per-asker bound: write these many more to the flood row.
+    Flood(usize),
+}
+
+/// The cheap check before any store work: a repeat of an ask this link
+/// already sent is dropped; past [`MAX_SHOWN_PER_WINDOW`] new asks from one
+/// asker in [`super::FLOOD_WINDOW`], each is only counted, and the count is
+/// written to the book at most every [`FLOOD_FLUSH`].
+pub fn admit_ask(peer: &DeviceKey, frame: &Value) -> Admit {
+    let Some(id) = frame["ask"].as_str().and_then(|h| hex::decode(h).ok()).and_then(|raw| Signed::decode(&raw).ok()).map(|s| s.hash())
+    else {
+        return Admit::Drop("malformed");
+    };
+    let now = Instant::now();
+    let window = Duration::from_secs(super::FLOOD_WINDOW as u64);
+    let life = Duration::from_secs((super::ASK_TTL + super::SKEW) as u64);
+    let mut g = gate().lock().unwrap_or_else(|e| e.into_inner());
+    g.seen.retain(|_, at| at.elapsed() < life);
+    if g.seen.contains_key(&(*peer, id)) {
+        return Admit::Drop("duplicate");
+    }
+    if g.seen.len() >= GATE_MAX {
+        return Admit::Drop("rate_limited");
+    }
+    let recent = g.recent.entry(*peer).or_default();
+    recent.retain(|at| at.elapsed() < window);
+    if recent.len() >= super::MAX_SHOWN_PER_WINDOW {
+        let (count, flushed) = g.flood.entry(*peer).or_insert((0, None));
+        *count += 1;
+        if flushed.is_none_or(|at| at.elapsed() >= FLOOD_FLUSH) {
+            let n = std::mem::take(count);
+            *flushed = Some(now);
+            return Admit::Flood(n);
+        }
+        return Admit::Drop("rate_limited");
+    }
+    recent.push(now);
+    g.seen.insert((*peer, id), now);
+    Admit::Go
+}
+
+/// Write `n` more rate-limited asks from `asker` to the flood row. Blocking.
+pub fn note_flood(dir: &Path, asker: &DeviceKey, n: usize) {
+    let now = now_utc_secs();
+    let _ = book::update(dir, now, |b| b.flooded(asker, n, now));
+}
+
 /// True at most every 2 s: the daemon's push runs then.
 pub fn push_tick() -> bool {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -344,6 +437,43 @@ mod tests {
         }
         assert_eq!(reason_from(Some("please approve")), Declined);
         assert_eq!(reason_from(None), Declined);
+    }
+
+    fn ask_frame(seed: u8, n: u8) -> (DeviceKey, Value) {
+        let (k, me) = kp(seed);
+        let ask = Signed::sign(
+            Object::OwnerAsk { at: 1, nonce: [n; 16], ask: AskPayload::LockdownOff { challenge: [0; 32], device: me } },
+            PublicKey::ed25519(me),
+            |m| k.sign(m).as_ref().to_vec(),
+        );
+        (me, json!({ "type": ASK, "ask": hex::encode(ask.encode()) }))
+    }
+
+    /// B1: repeats and a flood are settled in memory; the book hears of a
+    /// flood at most every 30 s, as one count.
+    #[test]
+    fn a_flood_is_counted_in_memory_before_any_store_work() {
+        let (me, first) = ask_frame(40, 0);
+        assert_eq!(admit_ask(&me, &first), Admit::Go);
+        assert_eq!(admit_ask(&me, &first), Admit::Drop("duplicate"));
+        for n in 1..super::super::MAX_SHOWN_PER_WINDOW as u8 {
+            assert_eq!(admit_ask(&me, &ask_frame(40, n).1), Admit::Go);
+        }
+        assert_eq!(admit_ask(&me, &ask_frame(40, 50).1), Admit::Flood(1), "the first over the bound is written");
+        for n in 51..80 {
+            assert_eq!(admit_ask(&me, &ask_frame(40, n).1), Admit::Drop("rate_limited"));
+        }
+        assert_eq!(admit_ask(&me, &json!({ "ask": "zz" })), Admit::Drop("malformed"));
+        // another asker is not held back
+        let (other, f) = ask_frame(41, 0);
+        assert_eq!(admit_ask(&other, &f), Admit::Go);
+    }
+
+    #[test]
+    fn a_link_gets_a_burst_then_a_trickle() {
+        let n = (0..100).filter(|_| admit_frame("bucket-test")).count();
+        assert_eq!(n, BURST as usize);
+        assert!(admit_frame("bucket-other"));
     }
 
     #[test]

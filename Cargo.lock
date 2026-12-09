@@ -4306,6 +4306,7 @@ dependencies = [
  "tunlion-signal",
  "tunlion-transfer",
  "tunlion-transport",
+ "unicode-normalization",
  "webrtc",
  "windows-sys 0.59.0",
  "wintun",

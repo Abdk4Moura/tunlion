@@ -31,7 +31,7 @@ pub use tunlion_access::requests::SKEW;
 /// (owner decision D7: phones only).
 pub const PHONE_CHIP_LABEL: &str = "Phone security chip";
 
-pub use card::{asker_line, card_text, AskCardText, AskerLine, NotShown, NO_TERMINAL_LINE};
+pub use card::{asker_line, card_text, prompt_detail, AskCardText, AskerLine, NotShown, NO_TERMINAL_LINE, PROMPT_LINES};
 
 /// A phone's own view of an ask: its store, its names and its clock. Opened by
 /// the core; nothing in it comes from the asker.
@@ -431,11 +431,31 @@ pub fn published(dir: &Path, ask_id: &Hash) -> Result<(), AskError> {
 /// The card for `ask` on this phone, from its own store, names and clock
 /// (spec 10.2). `utc_offset_minutes` gives local time for the ends shown.
 pub fn phone_card(dir: &Path, me: &DeviceKey, ask: &Signed, utc_offset_minutes: i32) -> Result<AskCardText, NotShown> {
+    phone_card_at(dir, me, ask, utc_offset_minutes, false)
+}
+
+/// [`phone_card`] for a card that is no longer open (withdrawn, expired,
+/// answered): drawn as it was while it lived, so it keeps its words beside
+/// its state line instead of vanishing.
+pub fn phone_card_closed(dir: &Path, me: &DeviceKey, ask: &Signed, utc_offset_minutes: i32) -> Result<AskCardText, NotShown> {
+    phone_card_at(dir, me, ask, utc_offset_minutes, true)
+}
+
+fn phone_card_at(
+    dir: &Path,
+    me: &DeviceKey,
+    ask: &Signed,
+    utc_offset_minutes: i32,
+    closed: bool,
+) -> Result<AskCardText, NotShown> {
     let ps = open_store(dir).map_err(|_| NotShown::UnknownAsker)?;
     let book = book::load(dir);
     let id = hex::encode(ask.hash());
     let received = book.to_me.iter().find(|t| t.id == id).map(|t| t.received);
-    let (_, now) = bridged(ps.store(), Some(me), ps.local_state(), crate::access_store::now_utc_secs());
+    let (_, mut now) = bridged(ps.store(), Some(me), ps.local_state(), crate::access_store::now_utc_secs());
+    if let (true, Some(r)) = (closed, received) {
+        now = now.min(r + ASK_TTL as u64 - 1);
+    }
     let names = |k: &DeviceKey| record_name(dir, k);
     let claimed = |_: &DeviceKey| None;
     let got = |_: &Hash| Some(received.unwrap_or(now));

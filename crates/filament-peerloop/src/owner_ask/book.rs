@@ -164,6 +164,10 @@ pub struct Book {
     pub linked: Vec<String>,
     #[serde(default)]
     pub linked_at: u64,
+    /// The phone's UTC offset as its app last asked for the cards: the card,
+    /// its notification and its fingerprint prompt render with this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset_minutes: Option<i32>,
 }
 
 /// What a phone did with an ask that arrived.
@@ -228,8 +232,12 @@ impl Book {
         self.mine.retain(|m| keep(m.started) || m.expires_at.saturating_add(skew()) > now);
         self.to_me.retain(|t| keep(t.received));
         self.history.retain(|h| now.saturating_sub(h.at) <= HISTORY_SECS);
-        let over = self.history.len().saturating_sub(HISTORY_MAX);
-        self.history.drain(..over);
+        // Past the bound, the rows of asks never shown go first, oldest
+        // first, so a flood of them never pushes out an answer.
+        while self.history.len() > HISTORY_MAX {
+            let i = self.history.iter().position(|h| h.outcome.starts_with("not_shown:")).unwrap_or(0);
+            self.history.remove(i);
+        }
         for f in &mut self.floods {
             f.arrivals.retain(|a| now.saturating_sub(*a) < FLOOD_WINDOW as u64);
         }
@@ -261,12 +269,8 @@ impl Book {
             .filter(|t| t.asker == asker && now.saturating_sub(t.received) < window)
             .count();
         if recent >= MAX_SHOWN_PER_WINDOW {
-            match self.floods.iter_mut().find(|f| f.asker == asker) {
-                Some(f) if f.arrivals.len() < FLOOD_ROW_MAX => f.arrivals.push(now),
-                Some(_) => {}
-                None => self.floods.push(Flood { asker: asker.clone(), arrivals: vec![now] }),
-            }
-            self.note(&id, title, "not_shown:rate_limited", now);
+            // Counted for the flood row only: no history row per ask.
+            self.flood_add(&asker, 1, now);
             return Received::RateLimited;
         }
         let mut replaced = Vec::new();
@@ -295,6 +299,23 @@ impl Book {
             title: title.into(),
         });
         Received::Card
+    }
+
+    fn flood_add(&mut self, asker: &str, n: usize, now: u64) {
+        let f = match self.floods.iter_mut().position(|f| f.asker == asker) {
+            Some(i) => &mut self.floods[i],
+            None => {
+                self.floods.push(Flood { asker: asker.to_string(), arrivals: Vec::new() });
+                self.floods.last_mut().expect("just pushed")
+            }
+        };
+        let room = FLOOD_ROW_MAX.saturating_sub(f.arrivals.len());
+        f.arrivals.extend(std::iter::repeat_n(now, n.min(room)));
+    }
+
+    /// `n` more asks from `asker` past the bound, counted by the link gate.
+    pub fn flooded(&mut self, asker: &DeviceKey, n: usize, now: u64) {
+        self.flood_add(&hx(asker), n, now);
     }
 
     /// Record a phone's answer to an open ask, with the reply frame to
@@ -440,12 +461,17 @@ pub fn update<R>(dir: &Path, now: u64, f: impl FnOnce(&mut Book) -> R) -> io::Re
         book.generation = before.generation.wrapping_add(1);
         let p = path(dir);
         let tmp = p.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec(&book).map_err(io::Error::other)?)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
         }
+        let mut f = opts.open(&tmp)?;
+        io::Write::write_all(&mut f, &serde_json::to_vec(&book).map_err(io::Error::other)?)?;
+        f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, &p)?;
     }
     Ok(out)
@@ -488,10 +514,30 @@ mod tests {
         let got: Vec<_> = (1..=8).map(|i| b.receive(&h(i), b"x", &A, "t", 100 + i as u64)).collect();
         assert_eq!(got.iter().filter(|r| **r == Received::Card).count(), 5);
         assert_eq!(b.floods[0].arrivals.len(), 3);
+        assert!(b.history.iter().all(|h| !h.outcome.contains("rate_limited")), "no history row per flooded ask");
         // a new window shows again
         let later = 100 + FLOOD_WINDOW as u64 + 50;
         b.tick(later);
         assert_eq!(b.receive(&h(20), b"x", &A, "t", later), Received::Card);
+    }
+
+    #[test]
+    fn a_flood_of_unshown_rows_never_evicts_an_answer() {
+        let mut b = Book::default();
+        b.receive(&h(1), b"x", &A, "Add x", 100);
+        assert!(b.answer(&h(1), true, serde_json::json!({}), 101));
+        for i in 0..(HISTORY_MAX as u32 + 50) {
+            let id = hx(&{
+                let mut k = [0u8; 32];
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                k[31] = 9;
+                k
+            });
+            b.note(&id, "", "not_shown:too_many", 200);
+        }
+        b.tick(300);
+        assert_eq!(b.history.len(), HISTORY_MAX);
+        assert!(b.history.iter().any(|h| h.outcome == "accepted"), "the answer stays");
     }
 
     #[test]
