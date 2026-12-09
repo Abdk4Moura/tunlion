@@ -63,7 +63,7 @@ private fun LegacyTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -89,6 +89,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
     var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
     var showActions by rememberSaveable { mutableStateOf(false) }
+    var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
             "consent" -> {
@@ -99,6 +100,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "send-code" -> navigation.navigate(Screen.SEND.name)
             "setup" -> navigation.navigate(Screen.SETUP.name)
             "files" -> navigation.navigate(Screen.FILES.name)
+            "connect" -> navigation.navigate(Screen.CONNECT.name)
+            "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
         }
     }
     val scope = rememberCoroutineScope()
@@ -228,7 +231,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         return buildList {
             if (identity) add(HomeAction("Send something", SendIcon) { showActions = false; selectedDevice = null; navigate(Screen.SEND) })
             add(HomeAction("Receive something", Icons.Outlined.Download, go(Screen.FILES)))
-            add(HomeAction("Connect a device or share access", Icons.Outlined.AddLink, go(Screen.PAIR)))
+            add(HomeAction("Connect a device or share access", Icons.Outlined.AddLink, go(Screen.CONNECT)))
             if (!identity || status.identityState == CoreIdentityState.JOINED)
                 add(HomeAction("I have a code or an invitation", Icons.Outlined.QrCode, go(Screen.PAIR)))
             add(HomeAction("Change settings", Icons.Outlined.Settings, go(Screen.SETTINGS)))
@@ -349,6 +352,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
                     Screen.CONSENT -> ConsentStrings.TITLE
+                    Screen.CONNECT, Screen.INVITE -> ""
                     else -> "Tunlion"
                 }, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -406,7 +410,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
-                            if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.PAIR) })
+                            if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
                             else DevicesPanel(status.devices) { device ->
                                 selectedDevice = device
                                 removalOutcome = null
@@ -464,6 +468,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 onAnswer = { yes -> answerOwner(yes) },
                                 onDone = { consentOutcome = null; navigate(Screen.HOME) })
                         }
+                        Screen.CONNECT -> ConnectChooser(core.canInvite,
+                            onPick = { kind -> inviteKind = kind; navigate(Screen.INVITE) },
+                            onHaveCode = { navigate(Screen.PAIR) })
+                        Screen.INVITE -> InviteScreen(core, inviteKind, onDone = { navigate(Screen.HOME) })
                         Screen.FILES -> FilesScreen(status, busy, onReceive = { code -> requestNotifications(); perform({ core.receiveCode(code) }) },
                             onMakeCode = { selectedDevice = null; navigate(Screen.SEND) },
                             onConnect = { navigate(Screen.PAIR) }, onPickDevice = { device ->
