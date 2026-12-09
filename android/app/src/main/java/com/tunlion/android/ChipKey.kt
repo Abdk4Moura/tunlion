@@ -132,7 +132,7 @@ object FrontActivity {
  * The core's signer callback: shows the system prompt with the core's sentence
  * and signs with the chip key once the person's strong biometric unlocks it.
  * Called on the core's calling thread (never the main thread); it blocks that
- * thread until the person answers, at most two minutes.
+ * thread until the person answers, at most five minutes.
  */
 class ChipSigner : OwnerSigner {
     override fun sign(message: ByteArray, prompt: OwnerPrompt): ByteArray {
@@ -176,7 +176,7 @@ class ChipSigner : OwnerSigner {
                     }
                 })
         }
-        val result = try { answer.get(2, TimeUnit.MINUTES) } catch (_: java.util.concurrent.TimeoutException) {
+        val result = try { answer.get(5, TimeUnit.MINUTES) } catch (_: java.util.concurrent.TimeoutException) {
             cancel.cancel()
             throw OwnerSignException.Cancelled()
         }
