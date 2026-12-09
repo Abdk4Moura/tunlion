@@ -469,3 +469,45 @@ async fn bridge_sockets_have_a_bounded_send_buffer() {
     assert!(size <= 2 * STREAM_SNDBUF as usize, "send buffer {size} is not bounded");
     assert!(size >= STREAM_SNDBUF as usize / 2, "send buffer {size} is implausibly small");
 }
+
+#[test]
+fn a_settled_link_suppresses_both_stream_transports() {
+    for at in [0, 1500, 10_000] {
+        let v = GateView { settled: true, ..view(at) };
+        assert_eq!(gate(StreamKind::Tcp, &v), Gate::Suppress, "tcp at {at}");
+        assert_eq!(gate(StreamKind::Tls, &v), Gate::Suppress, "tls at {at}");
+    }
+}
+
+/// After `settle`, the bridge is still bound and answers a NEW allocation
+/// (an ICE restart's) with a fast 403, even though the TURN server behind it
+/// works: a restart must not wait out a retransmit timeout on a bridge the
+/// link no longer uses, and the port stays this link's.
+#[tokio::test]
+async fn a_settled_bridge_refuses_new_allocations_at_once() {
+    let srv = tcp_turn_server().await;
+    let (out, bridges) = install(vec![RTCIceServer {
+        urls: vec![format!("turn:127.0.0.1:{srv}?transport=tcp")],
+        username: "user".into(),
+        credential: "secret".into(),
+    }])
+    .await;
+    let bridges = bridges.unwrap();
+    let port = bridged_port(&out);
+    // Before: the bridge allocates through the server.
+    let first = turn_client(port).await;
+    tokio::time::timeout(Duration::from_secs(10), first.allocate())
+        .await
+        .expect("allocates in time")
+        .expect("allocates through the bridge");
+    bridges.settle();
+    let again = turn_client(port).await;
+    let t0 = Instant::now();
+    let r = tokio::time::timeout(Duration::from_secs(5), again.allocate())
+        .await
+        .expect("a settled bridge answers at once");
+    assert!(r.is_err(), "a settled bridge must not allocate");
+    assert!(t0.elapsed() < Duration::from_secs(1), "refusal took {:?}", t0.elapsed());
+    first.close().await.unwrap();
+    again.close().await.unwrap();
+}

@@ -1,0 +1,67 @@
+# Open-file limits and descriptor release, on Linux and macOS.
+#
+# macOS starts every process (launchd agents included) with a soft
+# RLIMIT_NOFILE of 256, and the crate test jobs run on Linux only. These cells
+# run the descriptor tests on both:
+#   - fd_limit: the soft limit is raised from 256 and children get 256 back;
+#   - peer_fd_release: WebRTC peers ended by close() or by drop release every
+#     socket (host, mDNS, TURN client, TURN bridges);
+#   - exec_recv: finished exec sessions and shells release their pipes and
+#     pseudoterminals.
+name: Descriptor limits
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'crates/filament-peerloop/src/fd_limit.rs'
+      - 'crates/filament-peerloop/src/process.rs'
+      - 'crates/filament-transport/src/net.rs'
+      - 'crates/filament-transport/src/turn_bridge.rs'
+      - 'crates/filament-transport/tests/peer_fd_release.rs'
+      - 'cli/src/exec_recv.rs'
+      - 'cli/src/main.rs'
+      - 'cli/src/platform/mod.rs'
+      - 'cli/src/platform/pty.rs'
+      - '.github/workflows/fd-limits.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: fd-limits-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  descriptors:
+    name: descriptors (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Fall back to uncached builds if the cache backend is down
+        shell: bash
+        run: |
+          if ! sccache --start-server >/dev/null 2>&1 && ! sccache --show-stats >/dev/null 2>&1; then
+            echo "::warning::sccache unavailable; building without it"
+            echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+          fi
+      - name: Limits of this runner
+        shell: bash
+        run: |
+          ulimit -Sn; ulimit -Hn
+          if [ "$(uname)" = Darwin ]; then launchctl limit maxfiles; sysctl kern.maxfilesperproc; fi
+      - name: Raised limit, original limit for children
+        shell: bash
+        run: cargo test --profile ci-test --locked --manifest-path crates/filament-peerloop/Cargo.toml --lib fd_limit -- --nocapture
+      - name: Peer connections release their sockets
+        shell: bash
+        run: cargo test --profile ci-test --locked --manifest-path crates/filament-transport/Cargo.toml --test peer_fd_release -- --nocapture
+      - name: Exec sessions and shells release their descriptors
+        shell: bash
+        working-directory: cli
+        run: cargo test --profile ci-test --locked --bin tunlion finished_exec_and_shell_sessions_leave_no_descriptors -- --nocapture

@@ -2034,7 +2034,16 @@ fn main_inner() -> std::process::ExitCode {
     // network actions (and pre-connects signaling while it waits for a key), so
     // it needs worker threads. Bare and non-interactive stays the light tour.
     let menu = first.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let rt = if is_light_command(first.as_deref()) && !menu {
+    let light = is_light_command(first.as_deref()) && !menu;
+    // Every command that opens connections (the daemon `up` under launchd or
+    // systemd, foreground serving, exec and shell) raises its soft open-file
+    // limit first, while this is the only thread: macOS hands every process
+    // 256, which a daemon holding a dozen peer connections exhausts. Children
+    // get the original back (platform::command, pty::spawn_shell).
+    if !light {
+        filament_peerloop::fd_limit::raise();
+    }
+    let rt = if light {
         tokio::runtime::Builder::new_current_thread().enable_all().build()
     } else {
         tokio::runtime::Builder::new_multi_thread().enable_all().build()

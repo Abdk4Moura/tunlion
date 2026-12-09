@@ -73,6 +73,7 @@ pub mod driver;
 pub mod download_output;
 pub mod exec_frame;
 pub mod expose;
+pub mod fd_limit;
 #[cfg(feature = "mount-server")]
 pub mod fs_at;
 pub mod handoff;
