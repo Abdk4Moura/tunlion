@@ -191,11 +191,16 @@ impl Drop for Verified {
 
 #[cfg(unix)]
 fn verified_helper(helper: &std::path::Path) -> Result<Verified> {
+    let pinned = pinned_digest().ok_or_else(|| anyhow!("this build carries no security key helper"))?;
+    verified_helper_against(helper, pinned)
+}
+
+#[cfg(unix)]
+fn verified_helper_against(helper: &std::path::Path, pinned: &str) -> Result<Verified> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(helper).map_err(|_| anyhow!("the security key helper could not be read"))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|_| anyhow!("the security key helper could not be read"))?;
-    let pinned = pinned_digest().ok_or_else(|| anyhow!("this build carries no security key helper"))?;
     let digest = helper_digest(&bytes).map_err(|why| anyhow!("the security key helper is unusable ({why})"))?;
     if digest != pinned {
         bail!("the security key helper is not the one this build was made with");
@@ -578,6 +583,27 @@ mod tests {
         // domains differ.
         assert_ne!(Some(pinned), crate::touchid::helper_digest(&crate::touchid_digest::test_image()).ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The checked bytes are the bytes that run: a real executable staged
+    /// from its digest starts and exits cleanly (Linux: from a sealed memory
+    /// file; macOS: from a private copy), and one whose digest is not the
+    /// pinned one is never staged.
+    #[cfg(unix)]
+    #[test]
+    fn the_checked_helper_bytes_are_the_ones_that_run() {
+        let real = std::path::Path::new("/bin/sh");
+        let bytes = std::fs::read(real).unwrap();
+        let Ok(pinned) = helper_digest(&bytes) else {
+            // /bin/sh is a fat binary on this macOS: nothing to stage.
+            return;
+        };
+        let staged = verified_helper_against(real, &pinned).unwrap();
+        let st = std::process::Command::new(&staged.path).arg("-c").arg("exit 7").env_clear().status().unwrap();
+        assert_eq!(st.code(), Some(7), "the staged bytes ran");
+        drop(staged);
+        let e = verified_helper_against(real, &"0".repeat(64)).err().expect("a wrong pin stages nothing");
+        assert!(e.to_string().contains("not the one this build was made with"), "{e}");
     }
 
     /// A Mach-O helper is covered like the Touch ID helper: a re-signing is
