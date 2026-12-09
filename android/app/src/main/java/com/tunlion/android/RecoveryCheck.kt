@@ -121,6 +121,7 @@ internal fun RecoveryWordsGroup() {
             onDispose { activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
         }
         AlertDialog(onDismissRequest = { shown = null }, confirmButton = { TextButton(onClick = { shown = null }) { Text("Done", color = tl.ink) } },
+            dismissButton = { PrintSheetAction(words) },
             title = { Text("Your recovery words") },
             text = { Text(words.split(" ").mapIndexed { i, w -> "${i + 1}. $w" }.joinToString("\n"), style = TlType.mono.copy(fontSize = 15.sp)) })
     }

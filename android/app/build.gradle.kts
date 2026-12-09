@@ -60,6 +60,8 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     // BiometricPrompt with a Keystore CryptoObject (the sealed recovery copy).
     implementation("androidx.biometric:biometric:1.1.0")
+    // The recovery sheet goes to the system print dialog, nowhere else.
+    implementation("androidx.print:print:1.0.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.documentfile:documentfile:1.0.1")
     testImplementation("junit:junit:4.13.2")

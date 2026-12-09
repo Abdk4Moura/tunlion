@@ -814,6 +814,7 @@ private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit)
         }
     }
     PrimaryButton(RecoveryStrings.WRITTEN, busy, onClick = { checking = true })
+    PrintSheetAction(phrase)
     SecondaryText("Your identity is saved on this phone only after you confirm. Going back discards these words.")
 }
 
