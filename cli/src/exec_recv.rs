@@ -549,7 +549,6 @@ mod tests {
             shell_once();
         }
         let after_shell = open_fds();
-        eprintln!("baseline {baseline}, after {ROUNDS} execs {after_exec}, after {ROUNDS} shells {after_shell}");
         assert!(after_exec <= baseline + SLACK, "{ROUNDS} finished execs left {after_exec} open (baseline {baseline})");
         assert!(after_shell <= baseline + SLACK, "{ROUNDS} finished shells left {after_shell} open (baseline {baseline})");
     }
