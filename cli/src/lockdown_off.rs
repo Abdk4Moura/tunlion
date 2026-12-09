@@ -185,13 +185,20 @@ fn approve(
     let touch_id = crate::touchid::available() && crate::touchid::stored_public_key(dir).is_some();
     let what = approves(target);
     let other_answer = || Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"));
+    // This device's own check of the phone's approval (defence in depth).
+    let vet = {
+        let me = crate::overlay::overlay_pubkey_bytes().ok();
+        let ps = filament_peerloop::access_store::PersistentAccessStore::open_with_verifier(dir, std::sync::Arc::new(verifier.clone()))
+            .map_err(|e| err(ExitKind::Denied, format!("the access store could not be read: {e}")))?;
+        crate::owner_proof::phone_vet(&ps, me.as_ref(), &verifier, &payload)
+    };
     if terminal {
         let mut others = Vec::new();
         if touch_id {
             others.push(Way::Chip);
         }
         others.push(Way::Phrase);
-        return match crate::phone_ask::interactive(core, dir, &payload, &others, &mut crate::phone_ask::TermUi)
+        return match crate::phone_ask::interactive(core, dir, &payload, &others, &mut crate::phone_ask::TermUi, &vet)
             .map_err(crate::phone_ask::stop_error)?
         {
             Chosen::Phone(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
@@ -200,8 +207,9 @@ fn approve(
             Chosen::Way(_) => phrase_approval(message, &what),
         };
     }
-    let stopped = crate::phone_ask::watch_parent();
-    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &stopped) {
+    let watch = crate::phone_ask::ParentWatch::start();
+    let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
+    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce) {
         Ok(o) => o,
         Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
             Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),

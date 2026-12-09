@@ -1634,7 +1634,8 @@ fn phone_first_at_terminal(
         others.push(Way::OwnerKey);
     }
     others.push(Way::Phrase);
-    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi)
+    let vet = phone_vet(ps, self_dev, verifier, payload);
+    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet)
         .map_err(crate::phone_ask::stop_error)?;
     match chosen {
         Chosen::Phone(Approval::Object(signed)) => Ok((signed, None)),
@@ -1663,6 +1664,23 @@ fn phone_first_at_terminal(
     }
 }
 
+/// This device's own check of a phone's approval before it is claimed and
+/// published (defence in depth; the core checked it too): the exact object,
+/// a live rank-2 key held on the phone asked, a signature that verifies with
+/// user verification required.
+pub(crate) fn phone_vet<'a>(
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    verifier: &OwnerVerifier,
+    payload: &'a tunlion_objects::AskPayload,
+) -> impl Fn(&crate::phone_ask::Approval, &[crate::owner_ask_api::AskReceiver]) -> std::result::Result<(), String> + 'a {
+    let creds = collect_credentials(ps.store(), self_dev, ps.local_state(), now_utc_secs());
+    let uv = OwnerVerifier::requiring_verification(verifier.rp.clone());
+    move |a: &crate::phone_ask::Approval, rx: &[crate::owner_ask_api::AskReceiver]| {
+        crate::phone_ask::vet_approval(&creds, rx, &uv, payload, a)
+    }
+}
+
 /// A `--json` run with no proof given (D9, v1.2): the proofs in section 3's
 /// order with no picker. The phone first; when its ask expires or someone
 /// else withdraws it (`requests deny <ask_id>`), Touch ID or Windows Hello,
@@ -1681,8 +1699,10 @@ fn phone_first_unattended(
     payload: &tunlion_objects::AskPayload,
 ) -> Result<(Signed, Option<(String, u32)>)> {
     use crate::phone_ask::{Approval, Unattended};
-    let stopped = crate::phone_ask::watch_parent();
-    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &stopped) {
+    let watch = crate::phone_ask::ParentWatch::start();
+    let vet = phone_vet(ps, self_dev, verifier, payload);
+    let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
+    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce) {
         Ok(o) => o,
         Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
             Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
@@ -5040,6 +5060,44 @@ mod tests {
             client_data_json: URL_SAFE_NO_PAD.encode(&cdj),
             signature: URL_SAFE_NO_PAD.encode(sig.as_ref()),
         }
+    }
+
+    /// A phone's approval is checked here before it is claimed: a chip key
+    /// held on the phone asked, signing the exact object, with user
+    /// verification (a touch alone is refused).
+    #[test]
+    fn a_phone_approval_needs_user_verification() {
+        use crate::owner_ask_api::AskReceiver;
+        use crate::phone_ask::{vet_approval, Approval};
+        let (kp, comp) = gen_p256();
+        let key = PublicKey { alg: Alg::P256, key: comp.to_vec() };
+        let phone: DeviceKey = [9; 32];
+        let creds = vec![CredentialSummary {
+            kind: CredKind::Passkey,
+            rank: 2,
+            label: "Phone security chip".into(),
+            key: key.clone(),
+            key_hex: hex::encode(comp),
+            alg: "p256",
+            held_on: Some(device_id(&phone)),
+            live: true,
+            removed: false,
+            state: "live",
+        }];
+        let rx = [AskReceiver { device: phone, name: "Pixel".into(), online: true }];
+        let obj = Object::KeyRevoke { key_id: [1; 8], at: 7 };
+        let asked = tunlion_objects::AskPayload::Object(Box::new(obj.clone()));
+        let sb = signing_bytes_for(&obj, &key);
+        let approval = |flags: u8| {
+            let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &challenge(&sb), flags, 3);
+            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier::tunlion(), &sb, &a, 0).unwrap();
+            Approval::Object(Signed { object: obj.clone(), signer, sig })
+        };
+        let uv = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
+        assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x05)).is_ok(), "presence and verification");
+        assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x01)).is_err(), "a touch alone");
+        let other_phone = [AskReceiver { device: [8; 32], name: "Fold".into(), online: true }];
+        assert!(vet_approval(&creds, &other_phone, &uv, &asked, &approval(0x05)).is_err(), "a key on a phone not asked");
     }
 
     fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {

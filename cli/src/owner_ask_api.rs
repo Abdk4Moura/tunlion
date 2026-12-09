@@ -161,16 +161,19 @@ pub fn asker_line(
     interactive: bool,
 ) -> AskerLine {
     let all = phones(&receivers.iter().map(|r| r.name.clone()).collect::<Vec<_>>());
+    // A name comes from a record another device may have written: printed
+    // only once control and bidirectional characters are gone.
+    let one = |p: &str| crate::access_target::shown(p);
     let legend = if interactive { " Esc for other ways." } else { "" };
     let main = match ev {
         AskEvent::Waiting { .. } => format!("Asking {all}. Choose {number:02} on your phone.{legend}"),
-        AskEvent::Seen { phone } => format!("{phone} is showing it. Choose {number:02} on your phone.{legend}"),
-        AskEvent::Accepted { phone, .. } => format!("Accepted on {phone}."),
-        AskEvent::Declined { phone, reason } => match reason {
-            DeclineReason::Declined => format!("Declined on {phone}. Nothing was signed."),
-            DeclineReason::WrongNumber => format!("The number chosen on {phone} didn't match. Nothing was signed."),
-            DeclineReason::CannotShow => format!("{phone} can't show this change, so it can't approve it."),
-            DeclineReason::KeyNotCounting | DeclineReason::KeyUnusable => {
+        AskEvent::Seen { phone } => format!("{} is showing it. Choose {number:02} on your phone.{legend}", one(phone)),
+        AskEvent::Accepted { phone, .. } => format!("Accepted on {}.", one(phone)),
+        AskEvent::Declined { phone, reason } => match (reason, one(phone)) {
+            (DeclineReason::Declined, phone) => format!("Declined on {phone}. Nothing was signed."),
+            (DeclineReason::WrongNumber, phone) => format!("The number chosen on {phone} didn't match. Nothing was signed."),
+            (DeclineReason::CannotShow, phone) => format!("{phone} can't show this change, so it can't approve it."),
+            (DeclineReason::KeyNotCounting | DeclineReason::KeyUnusable, phone) => {
                 format!("{phone}'s owner key doesn't count now. Nothing was used.")
             }
         },
@@ -192,9 +195,11 @@ pub fn asker_line(
 pub const NO_TERMINAL_LINE: &str =
     "This needs your approval, and nobody is at this terminal to ask your phone. Run it in a terminal:";
 
-/// `{phone}`: one name, or `your phones ({a}, {b})`.
+/// `{phone}`: one name, or `your phones ({a}, {b})`, each made safe to
+/// print (`access_target::shown`).
 fn phones(names: &[String]) -> String {
-    match names {
+    let names: Vec<String> = names.iter().map(|n| crate::access_target::shown(n)).collect();
+    match names.as_slice() {
         [one] => one.clone(),
         _ => format!("your phones ({})", names.join(", ")),
     }
@@ -254,6 +259,26 @@ mod tests {
             asker_line(&AskEvent::Waiting { offline: vec![] }, &two, 17, 0, 0, true).main,
             "Asking your phones (Pixel, Fold). Choose 17 on your phone. Esc for other ways."
         );
+    }
+
+    /// A phone's name comes from a record: control characters (so escape
+    /// sequences) and bidirectional controls never reach the terminal.
+    #[test]
+    fn a_phone_name_is_printed_safely() {
+        let evil = "Pix\u{1b}]0;x\u{7}el\u{202e}\u{2066}";
+        let all = [rx(evil)];
+        for ev in [
+            AskEvent::Waiting { offline: vec![evil.into()] },
+            AskEvent::Seen { phone: evil.into() },
+            AskEvent::Declined { phone: evil.into(), reason: DeclineReason::Declined },
+            AskEvent::Expired,
+        ] {
+            let l = asker_line(&ev, &all, 42, now_secs() + 600, 0, true);
+            for text in std::iter::once(&l.main).chain(l.second.as_ref()) {
+                assert!(!text.chars().any(|c| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c) || ('\u{2066}'..='\u{2069}').contains(&c)), "{text:?}");
+                assert!(text.contains("Pix]0;xel"), "{text:?}");
+            }
+        }
     }
 
     /// The offline line is dim and second; its end is local time (W7).

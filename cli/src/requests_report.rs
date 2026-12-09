@@ -156,7 +156,7 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();
-    r.owner_asks = crate::phone_ask::rows::report(&dir, now);
+    r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
     // A request this device can answer as the owner lists the phone first
     // when a phone can receive the ask (10.5).

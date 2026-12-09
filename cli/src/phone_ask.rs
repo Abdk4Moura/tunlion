@@ -160,6 +160,8 @@ pub(crate) fn picker_rows(phone: bool, others: &[Way]) -> Vec<Way> {
 pub(crate) enum Tick {
     Show(AskerLine),
     Done(AskEvent),
+    /// A signal or a closed stdin: end the wait as an interrupt.
+    Stop,
 }
 
 /// A picker answer.
@@ -201,6 +203,7 @@ impl AskUi for TermUi {
         let live = crate::ui::caps().live;
         let mut last: Option<AskerLine> = None;
         let waited = crate::codeentry::wait_live(POLL_EVERY, || match tick() {
+            Tick::Stop => Some(None),
             Tick::Show(line) => {
                 if last.as_ref() != Some(&line) {
                     if live {
@@ -215,12 +218,17 @@ impl AskUi for TermUi {
                 }
                 None
             }
-            Tick::Done(ev) => Some(ev),
+            Tick::Done(ev) => Some(Some(ev)),
         });
         crate::ui::block_end();
         crate::ui::restore_verbosity(level);
-        // A terminal that cannot be read is no person to wait for.
-        waited.unwrap_or(Waited::Interrupted)
+        match waited {
+            Ok(Waited::Done(Some(ev))) => Waited::Done(ev),
+            Ok(Waited::Esc) => Waited::Esc,
+            // A signal, Ctrl-C, or a terminal that cannot be read: no person
+            // to wait for.
+            _ => Waited::Interrupted,
+        }
     }
 
     fn say(&mut self, line: &str) {
@@ -276,8 +284,113 @@ pub(crate) enum Stop {
 /// What the picker's Esc prints.
 pub(crate) const CANCELLED_LINE: &str = "Cancelled. Nothing was signed.";
 
-fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn AskUi) -> AskEnd {
-    let started = match core.start(payload.clone(), now()) {
+/// What prints when the phone's approval does not check out here.
+pub(crate) const UNVERIFIED_LINE: &str = "Your phone's answer didn't verify here. Nothing was signed.";
+
+/// The check this device makes of a phone's approval before it claims it
+/// (defence in depth: the core checked it too). Ok, or why not (`-v`).
+pub(crate) type Vet<'a> = &'a dyn Fn(&Approval, &[AskReceiver]) -> Result<(), String>;
+
+/// Whether `approval` is a person's approval of exactly `asked`, by a key of
+/// the phone asked: the signed object is the asked one (byte for byte), its
+/// signer is a live owner credential here of rank 2 or more held on one of
+/// the receivers (or the recovery phrase), and the signature verifies with
+/// `verifier` (user verification required for a passkey). Pure but for the
+/// verifier.
+pub(crate) fn vet_approval(
+    creds: &[crate::owner_proof::CredentialSummary],
+    receivers: &[AskReceiver],
+    verifier: &dyn tunlion_objects::Verifier,
+    asked: &AskPayload,
+    approval: &Approval,
+) -> Result<(), String> {
+    let (signer, message, sig) = match (asked, approval) {
+        (AskPayload::Object(o), Approval::Object(signed)) => {
+            if signed.object != **o {
+                return Err("the signed object is not the one asked".into());
+            }
+            (&signed.signer, crate::owner_proof::signing_bytes_for(o, &signed.signer), &signed.sig)
+        }
+        (AskPayload::LockdownOff { challenge, device }, Approval::LockdownOff { key, sig }) => {
+            (key, filament_peerloop::access_gate::lockdown_off_message(challenge, device), sig)
+        }
+        _ => return Err("the answer is for another kind of change".into()),
+    };
+    let cred = creds
+        .iter()
+        .find(|c| c.key == *signer && c.live)
+        .ok_or("the signer is not a live owner credential here")?;
+    if cred.rank < 2 {
+        return Err("the signer's rank is too low".into());
+    }
+    let held_on_receiver = cred.held_on.as_deref().is_some_and(|h| {
+        receivers.iter().any(|r| filament_peerloop::access_store::device_id(&r.device) == h)
+    });
+    if !held_on_receiver && cred.kind != tunlion_objects::CredKind::Phrase {
+        return Err("the signer is not a key held on the phone asked".into());
+    }
+    if !verifier.verify(signer, &message, sig) {
+        return Err("the signature does not verify with user verification".into());
+    }
+    Ok(())
+}
+
+/// How an accepted ask settled here.
+enum Settled {
+    Claimed(Approval),
+    /// The process is ending (code): withdrawn, nothing published.
+    Stopped(i32),
+    /// Refused here or by the core's claim: the line to print.
+    Refused(String),
+}
+
+fn withdraw(core: &dyn AskCore, dir: &Path, started: &AskStarted) {
+    if let Err(e) = core.withdraw(&started.ask_id) {
+        crate::ui::debug(&format!("  withdrawing the ask: {e}"));
+    }
+    rows::record(dir, started, &AskEvent::Withdrawn, now());
+}
+
+/// After an accept, in order: a stop that came meanwhile withdraws and
+/// publishes nothing; the approval is checked here; then the claim (v1.1),
+/// after which the caller publishes.
+fn settle(core: &dyn AskCore, dir: &Path, started: &AskStarted, approval: Approval, vet: Vet<'_>, stopped: &dyn Fn() -> Option<i32>) -> Settled {
+    if let Some(code) = stopped() {
+        withdraw(core, dir, started);
+        return Settled::Stopped(code);
+    }
+    if let Err(why) = vet(&approval, &started.receivers) {
+        crate::ui::debug(&format!("  the phone's approval was refused here: {why}"));
+        withdraw(core, dir, started);
+        return Settled::Refused(UNVERIFIED_LINE.to_string());
+    }
+    match claim(core, &started.ask_id) {
+        Ok(()) => Settled::Claimed(approval),
+        Err(line) => Settled::Refused(line),
+    }
+}
+
+/// Set while `start` runs: an interrupt then waits for it to return, so the
+/// ask it sent is withdrawn too ([`withdraw_on_exit`]).
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Start the ask and record it as open before anything else can happen.
+fn start(core: &dyn AskCore, dir: &Path, payload: &AskPayload) -> Result<AskStarted, AskError> {
+    use std::sync::atomic::Ordering;
+    STARTING.fetch_add(1, Ordering::SeqCst);
+    let r = core.start(payload.clone(), now());
+    if let Ok(s) = &r {
+        set_open(Some((dir.to_path_buf(), s.ask_id)));
+        rows::record(dir, s, &AskEvent::Waiting { offline: Vec::new() }, now());
+    }
+    STARTING.fetch_sub(1, Ordering::SeqCst);
+    r
+}
+
+fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn AskUi, vet: Vet<'_>) -> AskEnd {
+    // While an ask is open, SIGINT and SIGTERM withdraw it first (C10).
+    let _signals = SignalGuard::install();
+    let started = match start(core, dir, payload) {
         Ok(s) => s,
         Err(e) => {
             crate::ui::debug(&format!("  the phone was not asked: {e}"));
@@ -287,30 +400,38 @@ fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn A
     let id = started.ask_id;
     let offset = utc_offset_minutes();
     let line = |ev: &AskEvent| api::asker_line(ev, &started.receivers, started.number, started.expires_at, offset, true);
-    set_open(Some((dir.to_path_buf(), id)));
-    rows::record(dir, &started, &AskEvent::Waiting { offline: Vec::new() }, now());
-    let waited = ui.wait(&mut || {
-        let ev = core.poll(&id, now());
-        rows::record(dir, &started, &ev, now());
-        match ev {
-            AskEvent::Waiting { .. } | AskEvent::Seen { .. } => Tick::Show(line(&ev)),
-            done => Tick::Done(done),
-        }
-    });
-    set_open(None);
-    match waited {
+    let waited = if stop_code().is_some() {
+        Waited::Interrupted
+    } else {
+        ui.wait(&mut || {
+            if stop_code().is_some() {
+                return Tick::Stop;
+            }
+            let ev = core.poll(&id, now());
+            rows::record(dir, &started, &ev, now());
+            match ev {
+                AskEvent::Waiting { .. } | AskEvent::Seen { .. } => Tick::Show(line(&ev)),
+                done => Tick::Done(done),
+            }
+        })
+    };
+    let end = match waited {
         Waited::Done(ev) => {
             let words = line(&ev).main;
             if !matches!(ev, AskEvent::Accepted { .. }) {
                 ui.say(&words);
             }
             match ev {
-                AskEvent::Accepted { approval, .. } => match claim(core, &id) {
-                    Ok(()) => {
+                AskEvent::Accepted { approval, .. } => match settle(core, dir, &started, approval, vet, &stop_code) {
+                    Settled::Claimed(approval) => {
                         ui.say(&words);
                         AskEnd::Accepted { approval }
                     }
-                    Err(line) => {
+                    Settled::Stopped(_) => {
+                        ui.say(&line(&AskEvent::Withdrawn).main);
+                        AskEnd::Interrupted
+                    }
+                    Settled::Refused(line) => {
                         ui.say(&line);
                         AskEnd::Final(line)
                     }
@@ -322,10 +443,7 @@ fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn A
             }
         }
         Waited::Esc | Waited::Interrupted => {
-            if let Err(e) = core.withdraw(&id) {
-                crate::ui::debug(&format!("  withdrawing the ask: {e}"));
-            }
-            rows::record(dir, &started, &AskEvent::Withdrawn, now());
+            withdraw(core, dir, &started);
             ui.say(&line(&AskEvent::Withdrawn).main);
             if waited == Waited::Esc {
                 AskEnd::Fallback { phone_again: true }
@@ -333,21 +451,25 @@ fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn A
                 AskEnd::Interrupted
             }
         }
-    }
+    };
+    set_open(None);
+    end
 }
 
 /// At a terminal: ask the phone at once (D5); on Esc, expiry or a phone that
 /// cannot answer, the picker of the other ways, the phone row first. A
-/// decline ends it (C11): nothing else is offered after it.
+/// decline ends it (C11): nothing else is offered after it. `vet` checks
+/// the phone's approval before it is claimed.
 pub(crate) fn interactive(
     core: &dyn AskCore,
     dir: &Path,
     payload: &AskPayload,
     others: &[Way],
     ui: &mut dyn AskUi,
+    vet: Vet<'_>,
 ) -> Result<Chosen, Stop> {
     loop {
-        let phone_again = match ask_once(core, dir, payload, ui) {
+        let phone_again = match ask_once(core, dir, payload, ui, vet) {
             AskEnd::Accepted { approval } => return Ok(Chosen::Phone(approval)),
             AskEnd::Final(line) => return Err(Stop::Declined(line)),
             AskEnd::Interrupted => return Err(Stop::Interrupted),
@@ -365,13 +487,13 @@ pub(crate) fn interactive(
     }
 }
 
-/// The error a [`Stop`] ends the command with. Ctrl-C exits 130 at once,
-/// after the withdraw, as every interrupt does.
+/// The error a [`Stop`] ends the command with. An interrupt exits at once,
+/// after the withdraw: 130 for Ctrl-C, 143 for SIGTERM.
 pub(crate) fn stop_error(stop: Stop) -> anyhow::Error {
     match stop {
         Stop::Declined(line) => anyhow::Error::new(Reported(ExitKind::Denied, Some(line))),
         Stop::Cancelled => anyhow::Error::new(Reported(ExitKind::Denied, Some(CANCELLED_LINE.to_string()))),
-        Stop::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
+        Stop::Interrupted => crate::exit_codes::interrupted_exit(stop_code().unwrap_or(crate::exit_codes::INTERRUPTED)),
     }
 }
 
@@ -380,7 +502,8 @@ pub(crate) fn stop_error(stop: Stop) -> anyhow::Error {
 /// How an unattended ask ended without stopping the run.
 #[derive(Debug)]
 pub(crate) enum Unattended {
-    /// The phone signed and the ask was claimed: publish it.
+    /// The phone signed, the approval checked out here, and the ask was
+    /// claimed: publish it.
     Approved(Approval),
     /// Withdrawn by someone else (`requests deny <ask_id>`, the desktop's
     /// way to Touch ID at once), expired, or a phone that cannot answer it:
@@ -389,56 +512,69 @@ pub(crate) enum Unattended {
     Next(anyhow::Error),
 }
 
-/// A `--json` run with no proof given (D9, v1.2): send the ask, wait for it
-/// to close. A decline or a wrong number stops the run (exit 4, C11), with
-/// no next proof. Nothing is drawn meanwhile (C9); `requests --json` shows
-/// the number and the state.
+/// The `--json` event a run prints as soon as its ask is sent, before it
+/// waits: the desktop shows the number of THIS ask only, never one it read
+/// from a file another process could write.
+pub(crate) fn started_event(s: &AskStarted) -> serde_json::Value {
+    serde_json::json!({
+        "event": "owner_ask",
+        "ask_id": hex::encode(s.ask_id),
+        "number": s.number,
+        "phones": s.receivers.iter().map(|r| crate::access_target::shown(&r.name)).collect::<Vec<_>>(),
+        "expires_at": s.expires_at,
+    })
+}
+
+/// A `--json` run with no proof given (D9, v1.2): send the ask, announce it
+/// (`announce`, the [`started_event`] line), wait for it to close. A decline
+/// or a wrong number stops the run (exit 4, C11), with no next proof.
+/// Nothing is drawn meanwhile (C9).
 ///
-/// `stopped` is polled between polls of the ask: `Some(code)` when the
-/// process must end (SIGINT, SIGTERM, or stdin closed by the parent, the
-/// desktop's Cancel): the ask is withdrawn first and the error is
-/// [`Stopped`].
+/// `stopped` is polled between polls of the ask and again before an accept
+/// is claimed: `Some(code)` when the process must end (SIGINT, SIGTERM, or
+/// stdin closed by the parent, the desktop's Cancel): the ask is withdrawn
+/// first, nothing is published, and the error is [`Stopped`].
 pub(crate) fn unattended(
     core: &dyn AskCore,
     dir: &Path,
     payload: &AskPayload,
     mut sleep: impl FnMut(Duration),
     stopped: &dyn Fn() -> Option<i32>,
+    vet: Vet<'_>,
+    announce: &mut dyn FnMut(&AskStarted),
 ) -> anyhow::Result<Unattended> {
-    let started = core
-        .start(payload.clone(), now())
-        .map_err(|e| err(ExitKind::Denied, format!("refused: your phone was not asked: {e}")))?;
-    let id = started.ask_id;
+    let started = start(core, dir, payload).map_err(|e| err(ExitKind::Denied, format!("refused: your phone was not asked: {e}")))?;
+    announce(&started);
     let offset = utc_offset_minutes();
-    set_open(Some((dir.to_path_buf(), id)));
-    rows::record(dir, &started, &AskEvent::Waiting { offline: Vec::new() }, now());
+    let stop = |code: i32| {
+        withdraw(core, dir, &started);
+        set_open(None);
+        Err(anyhow::Error::new(Stopped(code)))
+    };
     let ev = loop {
         if let Some(code) = stopped() {
-            set_open(None);
-            if let Err(e) = core.withdraw(&id) {
-                crate::ui::debug(&format!("  withdrawing the ask: {e}"));
-            }
-            rows::record(dir, &started, &AskEvent::Withdrawn, now());
-            return Err(anyhow::Error::new(Stopped(code)));
+            return stop(code);
         }
-        let ev = core.poll(&id, now());
+        let ev = core.poll(&started.ask_id, now());
         rows::record(dir, &started, &ev, now());
         match ev {
             AskEvent::Waiting { .. } | AskEvent::Seen { .. } => sleep(POLL_EVERY),
             done => break done,
         }
     };
-    set_open(None);
     let line = api::asker_line(&ev, &started.receivers, started.number, started.expires_at, offset, false).main;
-    match ev {
-        AskEvent::Accepted { approval, .. } => {
-            claim(core, &id).map_err(|line| err(ExitKind::Denied, line))?;
-            Ok(Unattended::Approved(approval))
-        }
+    let out = match ev {
+        AskEvent::Accepted { approval, .. } => match settle(core, dir, &started, approval, vet, stopped) {
+            Settled::Claimed(a) => Ok(Unattended::Approved(a)),
+            Settled::Stopped(code) => Err(anyhow::Error::new(Stopped(code))),
+            Settled::Refused(line) => Err(err(ExitKind::Denied, line)),
+        },
         AskEvent::Declined { reason: DeclineReason::Declined | DeclineReason::WrongNumber, .. } => Err(err(ExitKind::Denied, line)),
         AskEvent::Expired => Ok(Unattended::Next(err(ExitKind::Unreachable, line))),
         _ => Ok(Unattended::Next(err(ExitKind::Denied, line))),
-    }
+    };
+    set_open(None);
+    out
 }
 
 /// An unattended wait ended by its parent: the exit code to end with (130
@@ -454,9 +590,17 @@ impl std::fmt::Display for Stopped {
 
 impl std::error::Error for Stopped {}
 
-/// Set by the signal handler [`watch_parent`] installs, or by the stdin
+/// Set by the signal handler [`SignalGuard`] installs, or by the stdin
 /// watcher: the exit code to stop with.
 static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The exit code a caught signal or a closed stdin asked for.
+pub(crate) fn stop_code() -> Option<i32> {
+    match STOP.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        code => Some(code),
+    }
+}
 
 #[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
@@ -464,22 +608,57 @@ extern "C" fn on_signal(sig: libc::c_int) {
     STOP.store(128 + sig, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Watch for the parent ending an unattended wait: SIGINT and SIGTERM
-/// (caught here unless the `--json` interrupt handler already catches them
-/// and withdraws through [`withdraw_on_exit`]), and stdin closing when it is
-/// a pipe (the desktop holds it open while it waits; `</dev/null` is not a
-/// pipe and never stops the wait). Returns the poll [`unattended`] takes.
-pub(crate) fn watch_parent() -> impl Fn() -> Option<i32> {
+/// While an ask is open, SIGINT and SIGTERM set [`STOP`] instead of ending
+/// the process at once, so the ask is withdrawn first; the handlers before
+/// are restored when the guard drops. A no-op where the `--json` interrupt
+/// handler already catches them (it withdraws through [`withdraw_on_exit`])
+/// and on Windows (Ctrl-C reaches a terminal wait as a key).
+pub(crate) struct SignalGuard {
     #[cfg(unix)]
-    {
-        if !crate::exit_codes::interrupt_armed() {
+    previous: Option<[libc::sighandler_t; 2]>,
+}
+
+impl SignalGuard {
+    pub(crate) fn install() -> SignalGuard {
+        #[cfg(unix)]
+        {
+            if crate::exit_codes::interrupt_armed() {
+                return SignalGuard { previous: None };
+            }
             let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
             // SAFETY: the handler only stores an atomic.
+            let previous = unsafe { [libc::signal(libc::SIGINT, handler), libc::signal(libc::SIGTERM, handler)] };
+            SignalGuard { previous: Some(previous) }
+        }
+        #[cfg(not(unix))]
+        SignalGuard {}
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some([int, term]) = self.previous {
+            // SAFETY: restoring the handlers the guard replaced.
             unsafe {
-                libc::signal(libc::SIGINT, handler);
-                libc::signal(libc::SIGTERM, handler);
+                libc::signal(libc::SIGINT, int);
+                libc::signal(libc::SIGTERM, term);
             }
         }
+    }
+}
+
+/// What ends an unattended wait from outside: SIGINT and SIGTERM (the
+/// guard), and stdin closing when it is a pipe (the desktop holds it open
+/// while it waits; `</dev/null` is not a pipe and never stops the wait), on
+/// every OS.
+pub(crate) struct ParentWatch {
+    _signals: SignalGuard,
+}
+
+impl ParentWatch {
+    pub(crate) fn start() -> ParentWatch {
+        let signals = SignalGuard::install();
         if stdin_is_pipe() {
             std::thread::spawn(|| {
                 use std::io::Read;
@@ -489,10 +668,11 @@ pub(crate) fn watch_parent() -> impl Fn() -> Option<i32> {
                 let _ = STOP.compare_exchange(0, crate::exit_codes::INTERRUPTED, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
             });
         }
+        ParentWatch { _signals: signals }
     }
-    || match STOP.load(std::sync::atomic::Ordering::SeqCst) {
-        0 => None,
-        code => Some(code),
+
+    pub(crate) fn stopped(&self) -> Option<i32> {
+        stop_code()
     }
 }
 
@@ -503,6 +683,22 @@ fn stdin_is_pipe() -> bool {
         .and_then(|f| f.metadata())
         .map(|m| m.file_type().is_fifo() || m.file_type().is_socket())
         .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn stdin_is_pipe() -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    // SAFETY: a handle query and a type query on this process's own stdin.
+    unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        !h.is_null() && GetFileType(h) == FILE_TYPE_PIPE
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stdin_is_pipe() -> bool {
+    false
 }
 
 // ------------------------------------------------- no terminal: a pipe --
@@ -560,8 +756,18 @@ fn set_open(v: Option<(PathBuf, Hash)>) {
 /// it left waiting could still be accepted, so it is withdrawn first (C10).
 /// Idempotent.
 pub(crate) fn withdraw_on_exit() {
+    // An ask being sent now is recorded the moment `start` returns.
+    withdraw_open_with(&|dir| core(dir));
+}
+
+/// [`withdraw_on_exit`] with the core `core_for` gives.
+fn withdraw_open_with(core_for: &dyn Fn(&Path) -> Box<dyn AskCore>) {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    while STARTING.load(std::sync::atomic::Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let Some((dir, id)) = OPEN.lock().ok().and_then(|mut o| o.take()) else { return };
-    let _ = core(&dir).withdraw(&id);
+    let _ = core_for(&dir).withdraw(&id);
     rows::close(&dir, &id, "withdrawn", now());
 }
 
@@ -569,8 +775,22 @@ pub(crate) fn withdraw_on_exit() {
 /// device's own ask, as Esc does. The asking run sees it withdrawn and, in
 /// `--json`, goes on to its next proof.
 pub(crate) fn withdraw_by_id(dir: &Path, hex_id: &str) -> anyhow::Result<()> {
+    withdraw_by_id_as(&*core(dir), dir, hex_id, served_marked())
+}
+
+/// A served session never withdraws this device's ask: that would move the
+/// asking run on to its next proof from afar.
+pub(crate) const SERVED_DENY: &str =
+    "refused: a request to your phone is withdrawn only by someone at this device, never from a remote session";
+
+/// [`withdraw_by_id`] for a given core, served or not; refused first when
+/// served. Pure but for the core.
+pub(crate) fn withdraw_by_id_as(core: &dyn AskCore, dir: &Path, hex_id: &str, served: bool) -> anyhow::Result<()> {
+    if served {
+        return Err(err(ExitKind::Denied, SERVED_DENY));
+    }
     let id = ask_id_arg(hex_id).ok_or_else(|| err(ExitKind::Usage, "an ask id is 64 hex digits"))?;
-    core(dir).withdraw(&id).map_err(|e| err(ExitKind::Denied, format!("refused: {e}")))?;
+    core.withdraw(&id).map_err(|e| err(ExitKind::Denied, format!("refused: {e}")))?;
     rows::close(dir, &id, "withdrawn", now());
     Ok(())
 }
@@ -671,7 +891,7 @@ pub(crate) mod rows {
         OwnerAskRow {
             ask_id: hex::encode(started.ask_id),
             number: started.number,
-            phones: started.receivers.iter().map(|r| r.name.clone()).collect(),
+            phones: started.receivers.iter().map(|r| crate::access_target::shown(&r.name)).collect(),
             state: st.to_string(),
             reason: reason.map(str::to_string),
             line: line.main,
@@ -759,6 +979,15 @@ pub(crate) mod rows {
     /// The rows for this device now.
     pub(crate) fn report(dir: &Path, now: u64) -> Vec<OwnerAskRow> {
         report_rows(&load(dir), now, utc_offset_minutes())
+    }
+
+    /// The rows `requests --json` shows: none to a served session, which
+    /// must never read the number a person matches on the phone.
+    pub(crate) fn report_for(dir: &Path, now: u64, served: bool) -> Vec<OwnerAskRow> {
+        if served {
+            return Vec::new();
+        }
+        report(dir, now)
     }
 }
 
@@ -989,6 +1218,9 @@ mod tests {
     use super::*;
     use tunlion_objects::{Object, Signed};
 
+    /// The approval check, passed (its own tests are below).
+    const OK_VET: Vet<'static> = &|_, _| Ok(());
+
     const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
     fn ev(at_poll: u32, kind: &str) -> Ev {
@@ -1046,6 +1278,7 @@ mod tests {
                         }
                     }
                     Tick::Done(e) => return Waited::Done(e),
+                    Tick::Stop => return Waited::Interrupted,
                 }
                 assert!(n < 10_000, "the wait never ended");
             }
@@ -1093,7 +1326,7 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![ev(3, "seen"), ev(6, "accepted")]]);
         let mut ui = Script2::default();
-        let got = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui).unwrap();
+        let got = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, OK_VET).unwrap();
         let Chosen::Phone(Approval::Object(signed)) = got else { panic!("not the phone") };
         let AskPayload::Object(o) = payload() else { unreachable!() };
         assert_eq!(signed.object, *o, "the phone signed the exact object");
@@ -1118,7 +1351,7 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![ev(1, "waiting")]]);
         let mut ui = Script2 { keys: vec![Some((2, Waited::Esc))], picks: vec![Pick::Row(Way::Chip)], ..Default::default() };
-        let got = interactive(&core, &d.0, &payload(), &[Way::Chip, Way::OwnerKey, Way::Phrase], &mut ui).unwrap();
+        let got = interactive(&core, &d.0, &payload(), &[Way::Chip, Way::OwnerKey, Way::Phrase], &mut ui, OK_VET).unwrap();
         assert!(matches!(got, Chosen::Way(Way::Chip)));
         assert_eq!(core.calls()[1], "withdraw");
         assert_eq!(ui.out.last().unwrap(), "Withdrawn. Nothing was signed.");
@@ -1134,7 +1367,7 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![ev(1, "waiting")], vec![ev(2, "accepted")]]);
         let mut ui = Script2 { keys: vec![Some((1, Waited::Esc)), None], picks: vec![Pick::Row(Way::Phone)], ..Default::default() };
-        assert!(matches!(interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui).unwrap(), Chosen::Phone { .. }));
+        assert!(matches!(interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, OK_VET).unwrap(), Chosen::Phone { .. }));
         let calls = core.calls();
         assert_eq!(calls.iter().filter(|c| c.starts_with("start")).count(), 2, "{calls:?}");
     }
@@ -1151,7 +1384,7 @@ mod tests {
             let d = dir();
             let core = phone(vec![vec![ev(1, "seen"), declined(3, reason)]]);
             let mut ui = Script2 { picks: vec![Pick::Row(Way::Phrase)], ..Default::default() };
-            let stop = interactive(&core, &d.0, &payload(), &[Way::Chip, Way::OwnerKey, Way::Phrase], &mut ui).unwrap_err();
+            let stop = interactive(&core, &d.0, &payload(), &[Way::Chip, Way::OwnerKey, Way::Phrase], &mut ui, OK_VET).unwrap_err();
             assert_eq!(stop, Stop::Declined(words.to_string()));
             assert!(ui.pickers.is_empty(), "{reason}: a way was offered after a decline");
             assert_eq!(ui.out.last().unwrap(), words);
@@ -1169,14 +1402,14 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![Ev { decline_held: true, ..ev(2, "accepted") }]]);
         let mut ui = Script2 { picks: vec![Pick::Row(Way::Phrase)], ..Default::default() };
-        let stop = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui).unwrap_err();
+        let stop = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, OK_VET).unwrap_err();
         assert_eq!(stop, Stop::Declined(NOT_CLAIMED_LINE.to_string()));
         assert!(ui.pickers.is_empty());
         assert!(!ui.out.iter().any(|l| l.starts_with("Accepted")), "{:?}", ui.out);
         assert_eq!(core.calls().last().unwrap(), "claim refused");
 
         let core = phone(vec![vec![Ev { decline_held: true, ..ev(2, "accepted") }]]);
-        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}).unwrap_err();
         assert_eq!(e.to_string(), NOT_CLAIMED_LINE, "a refused claim stops the run");
     }
 
@@ -1187,7 +1420,7 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![Ev { offline: vec!["Pixel".into()], ..ev(1, "waiting") }, ev(4, "expired")]]);
         let mut ui = Script2 { picks: vec![Pick::Row(Way::Phrase)], ..Default::default() };
-        let got = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui).unwrap();
+        let got = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, OK_VET).unwrap();
         assert!(matches!(got, Chosen::Way(Way::Phrase)));
         assert!(ui.out.iter().any(|l| l.starts_with("live2: Pixel is offline. It sees this when it is back, until ")), "{:?}", ui.out);
         assert!(ui.out.contains(&"Pixel didn't answer within 10 minutes. Nothing was signed.".to_string()));
@@ -1206,7 +1439,7 @@ mod tests {
             let d = dir();
             let core = phone(vec![vec![declined(2, reason)]]);
             let mut ui = Script2 { picks: vec![Pick::Row(Way::Phrase)], ..Default::default() };
-            interactive(&core, &d.0, &payload(), &[Way::Chip, Way::Phrase], &mut ui).unwrap();
+            interactive(&core, &d.0, &payload(), &[Way::Chip, Way::Phrase], &mut ui, OK_VET).unwrap();
             assert_eq!(ui.out.last().unwrap(), words);
             assert_eq!(ui.pickers, [vec![Way::Chip, Way::Phrase]], "{reason}");
         }
@@ -1219,13 +1452,13 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![ev(1, "waiting")]]);
         let mut ui = Script2 { keys: vec![Some((1, Waited::Interrupted))], ..Default::default() };
-        assert_eq!(interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui).unwrap_err(), Stop::Interrupted);
+        assert_eq!(interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, OK_VET).unwrap_err(), Stop::Interrupted);
         assert_eq!(core.calls()[1], "withdraw");
         assert_eq!(ui.out.last().unwrap(), "Withdrawn. Nothing was signed.");
 
         let core = phone(vec![vec![ev(1, "waiting")]]);
         let mut ui = Script2 { keys: vec![Some((1, Waited::Esc))], picks: vec![Pick::Back], ..Default::default() };
-        assert_eq!(interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui).unwrap_err(), Stop::Cancelled);
+        assert_eq!(interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, OK_VET).unwrap_err(), Stop::Cancelled);
         assert_eq!(ui.out.last().unwrap(), CANCELLED_LINE);
     }
 
@@ -1278,25 +1511,25 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![ev(2, "seen"), ev(4, "accepted")]]);
         let mut slept = 0;
-        let got = unattended(&core, &d.0, &payload(), |_| slept += 1, &|| None).unwrap();
+        let got = unattended(&core, &d.0, &payload(), |_| slept += 1, &|| None, OK_VET, &mut |_| {}).unwrap();
         assert_eq!(slept, 3);
         assert!(matches!(got, Unattended::Approved(Approval::Object(Signed { object: Object::KeyRevoke { .. }, .. }))));
 
         // A decline or a wrong number stops the run: no next proof (C11).
         for reason in ["declined", "wrong_number"] {
             let core = phone(vec![vec![declined(2, reason)]]);
-            let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None).unwrap_err();
+            let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}).unwrap_err();
             assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
         }
 
         // Expired, or withdrawn by someone else: the next proof (v1.2),
         // with the failure kept for a run that has none.
         let core = phone(vec![vec![ev(2, "expired")]]);
-        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| {}, &|| None).unwrap() else { panic!("not next") };
+        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}).unwrap() else { panic!("not next") };
         assert_eq!(crate::exit_codes::classify(&e), ExitKind::Unreachable);
         assert_eq!(e.to_string(), "Pixel didn't answer within 10 minutes. Nothing was signed.");
         let core = phone(vec![vec![ev(2, "withdrawn")]]);
-        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| {}, &|| None).unwrap() else { panic!("not next") };
+        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}).unwrap() else { panic!("not next") };
         assert_eq!(e.to_string(), "Withdrawn. Nothing was signed.");
     }
 
@@ -1308,11 +1541,180 @@ mod tests {
             let d = dir();
             let core = phone(vec![vec![ev(1, "waiting"), ev(50, "accepted")]]);
             let polls = std::cell::Cell::new(0);
-            let e = unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| (polls.get() >= 2).then_some(code)).unwrap_err();
+            let e = unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| (polls.get() >= 2).then_some(code), OK_VET, &mut |_| {}).unwrap_err();
             assert_eq!(e.downcast_ref::<Stopped>(), Some(&Stopped(code)));
             assert_eq!(core.calls().last().unwrap(), "withdraw");
             assert_eq!(rows::report(&d.0, now())[0].state, "withdrawn");
         }
+    }
+
+    /// E1: a stop that lands between the accept and the claim withdraws the
+    /// ask and publishes nothing; the run ends with the signal's code.
+    #[test]
+    fn a_stop_after_the_accept_publishes_nothing() {
+        let d = dir();
+        let core = phone(vec![vec![ev(1, "waiting"), ev(2, "accepted")]]);
+        let checks = std::cell::Cell::new(0);
+        let stopped = || {
+            checks.set(checks.get() + 1);
+            // The loop checks before each of its two polls; the third check
+            // is the one after the accept.
+            (checks.get() >= 3).then_some(143)
+        };
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &stopped, OK_VET, &mut |_| {}).unwrap_err();
+        assert_eq!(e.downcast_ref::<Stopped>(), Some(&Stopped(143)));
+        let calls = core.calls();
+        assert_eq!(calls.last().unwrap(), "withdraw", "{calls:?}");
+        assert!(!calls.contains(&"published".to_string()), "claimed after a stop: {calls:?}");
+    }
+
+    /// E3: an approval that does not check out here is never claimed: the
+    /// ask is withdrawn, the action ends with exit 4, nothing is offered after.
+    #[test]
+    fn an_approval_that_does_not_verify_is_refused() {
+        let refuse: Vet<'static> = &|_, _| Err("not the asked object".into());
+        let d = dir();
+        let core = phone(vec![vec![ev(2, "accepted")]]);
+        let mut ui = Script2 { picks: vec![Pick::Row(Way::Phrase)], ..Default::default() };
+        let stop = interactive(&core, &d.0, &payload(), &[Way::Phrase], &mut ui, refuse).unwrap_err();
+        assert_eq!(stop, Stop::Declined(UNVERIFIED_LINE.to_string()));
+        assert!(ui.pickers.is_empty());
+        assert!(!ui.out.iter().any(|l| l.starts_with("Accepted")), "{:?}", ui.out);
+        let calls = core.calls();
+        assert!(calls.contains(&"withdraw".to_string()) && !calls.contains(&"published".to_string()), "{calls:?}");
+
+        let core = phone(vec![vec![ev(2, "accepted")]]);
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, refuse, &mut |_| {}).unwrap_err();
+        assert_eq!(e.to_string(), UNVERIFIED_LINE);
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
+        assert!(!core.calls().contains(&"published".to_string()));
+    }
+
+    /// E3, the check itself: the exact object, a live key of rank 2 or more
+    /// held on a phone asked (or the phrase), a signature that verifies.
+    #[test]
+    fn the_approval_check_holds_the_phone_to_the_exact_object() {
+        use crate::owner_proof::CredentialSummary;
+        use tunlion_objects::{CredKind, PublicKey};
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(PHRASE).unwrap();
+        let sk = phrase.signing_key();
+        let key = sk.public_key();
+        let cred = |kind, rank, held_on: Option<String>, live| CredentialSummary {
+            kind,
+            rank,
+            label: "k".into(),
+            key: key.clone(),
+            key_hex: String::new(),
+            alg: "ed25519",
+            held_on,
+            live,
+            removed: false,
+            state: "live",
+        };
+        let rx = [AskReceiver { device: [5; 32], name: "Pixel".into(), online: true }];
+        let on_phone = Some(filament_peerloop::access_store::device_id(&[5; 32]));
+        let elsewhere = Some(filament_peerloop::access_store::device_id(&[6; 32]));
+        let asked = payload();
+        let AskPayload::Object(o) = &asked else { unreachable!() };
+        let good = Approval::Object(Signed::sign((**o).clone(), key.clone(), |m| sk.sign(m).to_vec()));
+        let v = tunlion_owner_proof::OwnerVerifier::requiring_verification(tunlion_owner_proof::webauthn::RelyingParty::tunlion());
+        let check = |creds: &[CredentialSummary], a: &Approval| vet_approval(creds, &rx, &v, &asked, a);
+
+        assert!(check(&[cred(CredKind::Passkey, 2, on_phone.clone(), true)], &good).is_ok());
+        assert!(check(&[cred(CredKind::Phrase, 3, None, true)], &good).is_ok());
+        assert!(check(&[cred(CredKind::Passkey, 2, elsewhere, true)], &good).is_err(), "a key on another device");
+        assert!(check(&[cred(CredKind::Passkey, 2, None, true)], &good).is_err(), "a key held on no phone asked");
+        assert!(check(&[cred(CredKind::Passkey, 2, on_phone.clone(), false)], &good).is_err(), "a key that does not count");
+        assert!(check(&[cred(CredKind::Device, 1, on_phone.clone(), true)], &good).is_err(), "rank 1");
+        assert!(check(&[], &good).is_err(), "no such key here");
+        let other = Approval::Object(Signed::sign(Object::KeyRevoke { key_id: [8; 8], at: 1 }, key.clone(), |m| sk.sign(m).to_vec()));
+        assert!(check(&[cred(CredKind::Passkey, 2, on_phone.clone(), true)], &other).is_err(), "another object");
+        let Approval::Object(mut forged) = good.clone() else { unreachable!() };
+        forged.sig[0] ^= 1;
+        assert!(check(&[cred(CredKind::Passkey, 2, on_phone.clone(), true)], &Approval::Object(forged)).is_err(), "a bad signature");
+        let lockdown = Approval::LockdownOff { key: PublicKey::ed25519([0; 32]), sig: vec![] };
+        assert!(check(&[cred(CredKind::Passkey, 2, on_phone, true)], &lockdown).is_err(), "another kind of answer");
+    }
+
+    /// F1's half here: the run announces its own ask (id and number) on
+    /// stdout before it waits, so the desktop never takes a number from a
+    /// file another process could write.
+    #[test]
+    fn the_run_announces_its_own_ask_before_it_waits() {
+        let d = dir();
+        let core = phone(vec![vec![ev(3, "accepted")]]);
+        let polled_before = std::cell::Cell::new(None);
+        let mut announced = Vec::new();
+        let polls = std::cell::Cell::new(0);
+        unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| None, OK_VET, &mut |s| {
+            polled_before.set(Some(polls.get()));
+            announced.push(started_event(s));
+        })
+        .unwrap();
+        assert_eq!(polled_before.get(), Some(0), "announced before any wait");
+        assert_eq!(announced.len(), 1);
+        let e = &announced[0];
+        let n = core.calls()[0].trim_start_matches("start ").to_string();
+        assert_eq!(e["event"], "owner_ask");
+        assert_eq!(e["ask_id"].as_str().unwrap().len(), 64);
+        assert_eq!(format!("{:02}", e["number"].as_u64().unwrap()), n);
+        assert_eq!(e["phones"], serde_json::json!(["Pixel"]));
+    }
+
+    /// An interrupt that lands while the ask is being sent waits for the
+    /// send to return, then withdraws it.
+    #[test]
+    fn an_interrupt_during_the_send_withdraws_the_ask() {
+        struct Slow(std::sync::Arc<Scripted>);
+        impl AskCore for Slow {
+            fn receivers(&self, n: u64) -> Vec<AskReceiver> {
+                self.0.receivers(n)
+            }
+            fn offered(&self, a: &AskPayload) -> bool {
+                self.0.offered(a)
+            }
+            fn start(&self, a: AskPayload, n: u64) -> Result<AskStarted, AskError> {
+                std::thread::sleep(Duration::from_millis(300));
+                self.0.start(a, n)
+            }
+            fn poll(&self, id: &Hash, n: u64) -> AskEvent {
+                self.0.poll(id, n)
+            }
+            fn withdraw(&self, id: &Hash) -> Result<(), AskError> {
+                self.0.withdraw(id)
+            }
+            fn published(&self, id: &Hash) -> Result<(), AskError> {
+                self.0.published(id)
+            }
+        }
+        let d = dir();
+        let shared = std::sync::Arc::new(phone(vec![vec![ev(1, "waiting")]]));
+        let (dir2, s2) = (d.0.clone(), shared.clone());
+        let sender = std::thread::spawn(move || start(&Slow(s2), &dir2, &payload()).unwrap().ask_id);
+        std::thread::sleep(Duration::from_millis(50));
+        let s3 = shared.clone();
+        withdraw_open_with(&move |_| Box::new(Slow(s3.clone())) as Box<dyn AskCore>);
+        sender.join().unwrap();
+        assert_eq!(shared.calls().last().unwrap(), "withdraw", "{:?}", shared.calls());
+    }
+
+    /// A served session neither withdraws an ask (`requests deny`) nor reads
+    /// its number (`requests --json`).
+    #[test]
+    fn a_served_session_neither_withdraws_nor_reads_the_number() {
+        let d = dir();
+        let core = phone(vec![vec![ev(1, "waiting")]]);
+        let started = core.start(payload(), now()).unwrap();
+        rows::record(&d.0, &started, &AskEvent::Waiting { offline: vec![] }, now());
+        let id = hex::encode(started.ask_id);
+        let e = withdraw_by_id_as(&core, &d.0, &id, true).unwrap_err();
+        assert_eq!(e.to_string(), SERVED_DENY);
+        assert!(!core.calls().contains(&"withdraw".to_string()));
+        assert!(rows::report_for(&d.0, now(), true).is_empty());
+        assert_eq!(rows::report_for(&d.0, now(), false).len(), 1);
+        withdraw_by_id_as(&core, &d.0, &id, false).unwrap();
+        assert_eq!(core.calls().last().unwrap(), "withdraw");
+        assert_eq!(rows::report_for(&d.0, now(), false)[0].state, "withdrawn");
     }
 
     /// While a `--json` ask waits, `requests --json` reads its number and
@@ -1323,7 +1725,7 @@ mod tests {
         let core = phone(vec![vec![ev(2, "seen"), ev(3, "accepted")]]);
         let mut seen_rows = Vec::new();
         let dir_path = d.0.clone();
-        unattended(&core, &d.0, &payload(), |_| seen_rows.push(rows::report(&dir_path, now())), &|| None).unwrap();
+        unattended(&core, &d.0, &payload(), |_| seen_rows.push(rows::report(&dir_path, now())), &|| None, OK_VET, &mut |_| {}).unwrap();
         let first = &seen_rows[0][0];
         assert_eq!(first.state, "waiting");
         assert_eq!(first.phones, ["Pixel"]);

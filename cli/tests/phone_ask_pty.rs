@@ -15,13 +15,15 @@
 //!       recovery phrase last; Esc there cancels: exit 4
 //!   T3  a decline is final: its line, no picker, no other way: exit 4
 //!   T4  expiry: its line, then the picker; the recovery phrase signs
-//!   T5  `--json` (D9): one JSON document when the ask closes, on accept and
-//!       on decline; nothing else on stdout
+//!   T5  `--json` (D9): the run's own ask announced first (an `owner_ask`
+//!       event with its id and number), then one result document when the
+//!       ask closes, on accept, decline and expiry; nothing else on stdout
 //!   T6  a pipe without `--json`: no ask, one line, prose plus the command
 //!   T7  `--json` cancelled by its parent (stdin closed, SIGTERM): the ask
 //!       is withdrawn before the exit
 //!   T8  a served session never asks the phone
 //!   T9  NO_COLOR and a 60-column terminal: the same words, no colour codes
+//!   T10 SIGTERM at a terminal withdraws the ask first, then exit 143
 #![cfg(feature = "test-hooks")]
 
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -238,6 +240,17 @@ fn sgr(s: &str) -> bool {
     false
 }
 
+/// A `--json` asking run's stdout: the `owner_ask` event, then exactly one
+/// result document, nothing else.
+fn event_then_result(stdout: &str) -> (serde_json::Value, serde_json::Value) {
+    let docs: Vec<serde_json::Value> =
+        serde_json::Deserializer::from_str(stdout).into_iter().collect::<Result<_, _>>().expect("JSON on stdout");
+    assert_eq!(docs.len(), 2, "an event and one result: {stdout}");
+    assert_eq!(docs[0]["event"], "owner_ask", "{stdout}");
+    assert!(docs[1].get("event").is_none(), "{stdout}");
+    (docs[0].clone(), docs[1].clone())
+}
+
 fn asks(v: serde_json::Value) -> serde_json::Value {
     v
 }
@@ -333,11 +346,12 @@ fn t5_json_prints_one_document_when_the_ask_closes() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         println!("----- T5 --json, exit {:?} -----\n{stdout}-----", out.status.code());
         assert_eq!(out.status.code(), Some(code), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
-        let docs: Vec<serde_json::Value> =
-            serde_json::Deserializer::from_str(&stdout).into_iter().collect::<Result<_, _>>().expect("JSON on stdout");
-        assert_eq!(docs.len(), 1, "one document: {stdout}");
-        assert_eq!(docs[0]["ok"].as_bool(), Some(ok), "{stdout}");
-        assert!(o.calls()[0].starts_with("start "), "the ask was sent: {:?}", o.calls());
+        let (event, result) = event_then_result(&stdout);
+        assert_eq!(result["ok"].as_bool(), Some(ok), "{stdout}");
+        // The run's own ask, announced before it waited: the number the
+        // desktop shows comes from here, never from a file.
+        assert_eq!(format!("{:02}", event["number"].as_u64().unwrap()), o.number(), "{stdout}");
+        assert_eq!(event["ask_id"].as_str().unwrap().len(), 64);
         assert!(!stdout.contains('\r'));
     }
 }
@@ -384,9 +398,8 @@ fn t7_json_cancelled_by_its_parent_withdraws_the_ask() {
         println!("----- T7 {how}: exit {:?} -----\n{stdout}-----", out.status.code());
         assert!(o.calls().contains(&"withdraw".to_string()), "{how}: not withdrawn: {:?}", o.calls());
         assert!(matches!(out.status.code(), Some(130) | Some(143)), "{how}: {:?}", out.status);
-        let docs: Vec<serde_json::Value> =
-            serde_json::Deserializer::from_str(&stdout).into_iter().collect::<Result<_, _>>().expect("JSON on stdout");
-        assert_eq!(docs.len(), 1, "{how}: {stdout}");
+        let (_, result) = event_then_result(&stdout);
+        assert_eq!(result["ok"].as_bool(), Some(false), "{how}: {stdout}");
     }
 }
 
@@ -420,4 +433,18 @@ fn t9_no_color_and_a_narrow_terminal() {
     t.show("T9 NO_COLOR at 60 columns, then Ctrl-C", &o);
     assert!(!sgr(&t.raw()), "colour codes under NO_COLOR");
     assert!(o.calls().contains(&"withdraw".to_string()));
+}
+
+#[test]
+fn t10_sigterm_at_the_terminal_withdraws_the_ask() {
+    let o = owner("t10");
+    let s = o.script(serde_json::json!([[{"at_poll": 1, "kind": "seen"}]]));
+    let mut t = Term::start(&o, &s, &KC, 100, &[]);
+    assert!(t.wait_for("is showing it.", 20), "{}", t.text());
+    let pid = t.child.process_id().expect("pid");
+    Command::new("kill").args(["-TERM", &pid.to_string()]).status().unwrap();
+    assert!(t.wait_for("Withdrawn. Nothing was signed.", 5), "{}", t.text());
+    assert_eq!(t.exit(10), Some(143), "{}", t.text());
+    t.show("T10 SIGTERM at the terminal", &o);
+    assert!(o.calls().contains(&"withdraw".to_string()), "{:?}", o.calls());
 }
