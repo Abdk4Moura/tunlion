@@ -412,8 +412,6 @@ impl Core {
                                 &inv.fleet_user,
                                 filament_peerloop::own_enrol::ClaimedBy::Invitation,
                             )
-                            .trim()
-                            .to_string()
                         })
                     });
                     Ok(CoreJoinResult {

@@ -12,10 +12,10 @@ import org.junit.Test
 class OwnerConsentUiTest {
     @get:Rule val compose = createComposeRule()
 
+    // The core returns the plain question; the screen shows it exactly.
     private val coreQuestion = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). " +
-        "Joining as one of its devices gives that owner full control of this device. Continue? [y/N]:"
-    private val shown = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). " +
         "Joining as one of its devices gives that owner full control of this device. Continue?"
+    private val shown = coreQuestion
 
     /** Mirrors TunlionApp's wiring: the answer goes to the core, its receipt picks the outcome. */
     private fun open(answer: (Boolean) -> CoreOwnerAnswer, answers: MutableList<Boolean>) {
@@ -41,7 +41,7 @@ class OwnerConsentUiTest {
         }
     }
 
-    @Test fun showsTheCoreQuestionWithoutTheTerminalLegend() {
+    @Test fun showsTheCoreQuestionExactly() {
         val answers = mutableListOf<Boolean>()
         open({ CoreOwnerAnswer.Answered(it) }, answers)
         compose.onNodeWithTag("consent-question").assertTextEquals(shown)
