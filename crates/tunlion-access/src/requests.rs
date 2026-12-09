@@ -267,6 +267,20 @@ impl HeldRequest {
         self.until.map(|u| u.saturating_sub(self.at))
     }
 
+    /// The ask's own length when it is a plain `--for` length: a whole number
+    /// of minutes, hours, days or weeks (1 to 5 digits, no leading zero), at
+    /// most a year. The card offers only plain lengths, so a raw seconds
+    /// value that no `--for` word names is not one of the card's.
+    pub fn plain_asked(&self) -> Option<Time> {
+        let asked = self.asked()?;
+        (asked > 0
+            && asked <= ASKED_MAX
+            && [60, 3600, 86400, 604800]
+                .iter()
+                .any(|unit| asked % unit == 0 && asked / unit <= 99999))
+            .then_some(asked)
+    }
+
     /// The same thing asked again: the same asker, target and verb.
     pub fn same_thing(&self, other: &HeldRequest) -> bool {
         self.asker == other.asker && self.target == other.target && self.verb == other.verb
@@ -312,7 +326,10 @@ pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
 /// applies.
 pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
     let rest = note?.strip_prefix("ask:")?;
-    let list = rest.split(|c: char| c == ' ' || c == '\n').next().unwrap_or("");
+    let list = rest
+        .split(|c: char| c == ' ' || c == '\n' || c == '\r')
+        .next()
+        .unwrap_or("");
     parse_verb_list(list)
 }
 
@@ -346,6 +363,8 @@ fn parse_verb_list(list: &str) -> Option<Vec<Verb>> {
 pub fn asked_token(note: Option<&str>) -> Option<String> {
     let rest = note?.strip_prefix("ask:")?;
     let line = rest.split_once('\n').map_or(rest, |(line, _)| line);
+    // A CRLF note leaves the carriage return at the line's end.
+    let line = line.strip_suffix('\r').unwrap_or(line);
     let (list, tail) = line.split_once(' ')?;
     parse_verb_list(list)?;
     let token = tail.strip_prefix("for:")?;
@@ -488,9 +507,9 @@ impl RequestState {
 /// `expires_at + longest + SKEW`. A bound from signed times only; the
 /// client test holds the exact card.
 pub fn card_max_end(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
-    let longest = match req.asked() {
-        Some(a) if a <= ASKED_MAX => a.max(ONE_CLICK_MAX),
-        _ => ONE_CLICK_MAX,
+    let longest = match req.plain_asked() {
+        Some(a) => a.max(ONE_CLICK_MAX),
+        None => ONE_CLICK_MAX,
     };
     expires_at(req, requests).saturating_add(longest).saturating_add(SKEW)
 }
@@ -516,7 +535,7 @@ fn card_end_fits(req: &HeldRequest, requests: &[HeldRequest], until: Time) -> bo
     if until > first && until <= last.saturating_add(DAY) {
         return true;
     }
-    let asked = req.asked().filter(|a| *a > 0 && *a <= ASKED_MAX);
+    let asked = req.plain_asked();
     CARD_USUAL_SECS.iter().copied().chain(asked).any(|len| {
         let pressed = until.saturating_sub(len);
         pressed >= first && pressed <= last
@@ -570,13 +589,15 @@ pub fn answer_from(engine: &Engine, req: &HeldRequest, signer: &Signer) -> Answe
 /// 2. a decline from the target or its owner: `Declined` (the smallest id).
 ///    A withdraw or a decline beats any accept held on the same request
 ///    (REQ-PRECEDENCE): its grant counts for nothing;
-/// 3. accepts from the target or its owner that fit the card, while no newer
-///    request supersedes this one (REQ-STALE): `Accepted` by the one with the
-///    earliest end, then the smallest id;
+/// 3. accepts from the target or its owner that fit the card: `Accepted` by
+///    the one with the earliest end, then the smallest id. An accept on a
+///    request the asker later re-asked keeps its grant (the model carries
+///    grants forward; only an answer arriving after the newer ask is
+///    refused, and an accept does not carry the time it arrived);
 /// 4. a newer request to the same target by the same asker, of any verb (a
 ///    later `at`, or the same `at` and a greater id; the requests of one
-///    multi-verb ask are not newer asks of each other): `Superseded` (the
-///    newest is the one named);
+///    multi-verb ask are not newer asks of each other): `Superseded` for a
+///    request nobody answered (the newest is the one named);
 /// 5. `now >= expires_at + SKEW`: `Expired`;
 /// 6. else `Pending`.
 ///
@@ -598,35 +619,37 @@ pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer]
     {
         return RequestState::Declined { answer: answer.to_string() };
     }
-    // 4's request, needed before the accept rule: a superseded request never
-    // accepts (REQ-STALE), so its accepts are not part of 3. A newer ask of
-    // any verb to the same target supersedes (the model's ask supersedes the
-    // one before); the requests of one ask are not newer asks of each other.
+    // 4's request: a newer ask of any verb to the same target (the model's ask
+    // supersedes the one before); the requests of one ask are not newer asks
+    // of each other. It decides only a request nobody answered: the model
+    // keeps a grant accepted before the re-ask, and only refuses answers that
+    // arrive after it, so an accept below is not gated on this.
     let newer = requests
         .iter()
         .filter(|s| s.id != req.id && s.asker == req.asker && s.target == req.target && !s.siblings(req))
         .filter(|s| s.at > req.at || (s.at == req.at && s.id > req.id))
         .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
     // 3. Accepts from the target or its owner that fit the card: the one with
-    // the earliest end, then the smallest id.
-    if newer.is_none() {
-        let mut accepted: Vec<(Time, &str)> = ours
-            .iter()
-            .filter_map(|a| match (a.from, &a.scope) {
-                (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
-                    if scope_fits(req, requests, scope) =>
-                {
-                    scope.until.map(|until| (until, a.id.as_str()))
-                }
-                _ => None,
-            })
-            .collect();
-        accepted.sort();
-        if let Some((until, answer)) = accepted.first() {
-            return RequestState::Accepted { answer: (*answer).to_string(), until: *until };
-        }
+    // the earliest end, then the smallest id. An accept on a request the
+    // asker later re-asked keeps its grant (the model carries grants forward;
+    // a later ask only stops answers arriving after it).
+    let mut accepted: Vec<(Time, &str)> = ours
+        .iter()
+        .filter_map(|a| match (a.from, &a.scope) {
+            (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
+                if scope_fits(req, requests, scope) =>
+            {
+                scope.until.map(|until| (until, a.id.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    accepted.sort();
+    if let Some((until, answer)) = accepted.first() {
+        return RequestState::Accepted { answer: (*answer).to_string(), until: *until };
     }
-    // 4. A newer request for the same thing: the newest is the one named.
+    // 4. A newer request for the same thing, for a request nobody answered:
+    // the newest is the one named.
     if let Some(by) = newer {
         return RequestState::Superseded { by: by.id.clone() };
     }

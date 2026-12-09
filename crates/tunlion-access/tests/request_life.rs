@@ -198,16 +198,25 @@ fn a_decline_beats_an_accept_and_the_earliest_end_wins() {
 }
 
 #[test]
-fn a_newer_request_supersedes_an_answered_one_too() {
+fn a_newer_request_keeps_an_earlier_accept() {
     let r1 = req("r1", Verb::Files, T);
     let r2 = req("r2", Verb::Files, T + 100);
     let rs = [r1.clone(), r2.clone()];
     assert_eq!(both_orders(&r1, &rs, &[], T + 300), RequestState::Superseded { by: "r2".into() });
     assert_eq!(both_orders(&r2, &rs, &[], T + 300), RequestState::Pending);
-    // REQ-STALE: an accept on a superseded request counts for nothing, so the
-    // request is superseded, not accepted.
+    // The model keeps a grant accepted before the re-ask: the older request
+    // reads accepted, not superseded.
     let a = accept("a1", "r1", AnswerFrom::Target, T + H);
-    assert_eq!(both_orders(&r1, &rs, &[a], T + 300), RequestState::Superseded { by: "r2".into() });
+    assert_eq!(both_orders(&r1, &rs, &[a], T + 300), accepted("a1", T + H));
+    // An accept on the newer ask (a request signed after the superseding ask)
+    // is not the older request's and does not count for it.
+    let a_new = HeldAnswer {
+        id: "a2".into(),
+        request: "r2".into(),
+        from: AnswerFrom::Target,
+        scope: Some(scope(Verb::Files, Some(T + H))),
+    };
+    assert_eq!(both_orders(&r1, &rs, &[a_new], T + 300), RequestState::Superseded { by: "r2".into() });
     // The same `at`: the greater id is the newer.
     let r3 = req("r3", Verb::Files, T);
     assert_eq!(both_orders(&r1, &[r1.clone(), r3], &[], T + 1), RequestState::Superseded { by: "r3".into() });
@@ -268,6 +277,8 @@ fn a_two_verb_ask_carries_its_ttl_in_the_note() {
     // verbs or the TTL.
     let with_token = req_noted("wt", Verb::Shell, T, "ask:files,shell for:3d\nfor movie night");
     assert_eq!(expires_at(&with_token, &[with_token.clone()]), T + H);
+    let crlf = req_noted("crlf", Verb::Shell, T, "ask:files,shell\r\nfor movie night");
+    assert_eq!(expires_at(&crlf, &[crlf.clone()]), T + H);
     // The model's TTL is the shortest of the noted verbs.
     assert_eq!(ask_ttl(&f, &[]), H);
     assert_eq!(ask_ttl(&req_noted("x", Verb::Folders, T, "ask:folders,shell"), &[]), H);
@@ -282,6 +293,8 @@ fn the_note_splits_into_the_ask_and_the_person_text() {
     assert_eq!(ask_verbs(Some("ask:files,shell\nfor movie night")), Some(vec![Verb::Files, Verb::Shell]));
     assert_eq!(ask_verbs(Some("ask:folders")), Some(vec![Verb::Folders]));
     assert_eq!(ask_verbs(Some("ask:files,shell for:today\nx")), Some(vec![Verb::Files, Verb::Shell]));
+    assert_eq!(ask_verbs(Some("ask:files,shell\r\nfor movie night")), Some(vec![Verb::Files, Verb::Shell]));
+    assert_eq!(asked_token(Some("ask:files for:today\r\nfor movie night")), Some("today".to_string()));
     assert_eq!(ask_verbs(None), None);
     assert_eq!(ask_verbs(Some("")), None);
     assert_eq!(note_text(Some("ask:files,shell\nfor movie night")), Some("for movie night".into()));
@@ -379,6 +392,14 @@ fn a_card_end_is_one_of_the_offered_lengths() {
         scope: Some(scope(Verb::Files, Some(T + 14 * D))),
     };
     assert_eq!(state(&f, &rs, &[a], T + 60), RequestState::Pending);
+
+    // A raw seconds value that no --for word names is not the asked length:
+    // the card offers only its usual lengths, so that exact end is not one.
+    let mut odd = req("o", Verb::Files, T);
+    odd.until = Some(T + 345601); // four days and a second
+    assert_eq!(odd.plain_asked(), None);
+    assert_eq!(card_max_end(&odd, &[odd.clone()]), T + 24 * H + 30 * D + SKEW);
+    assert!(!scope_fits(&odd, &[odd.clone()], &scope(Verb::Files, Some(T + 345601))));
 }
 
 /// The asked `--for` token rides the note's machine line, so "today" is not
@@ -418,10 +439,16 @@ fn the_asked_token_survives_the_today_round_trip() {
 fn a_re_ask_for_another_verb_supersedes() {
     let files = req("f", Verb::Files, T);
     let shell = req("s", Verb::Shell, T + 100);
+    // An unanswered files request is superseded by the shell ask.
+    assert_eq!(
+        both_orders(&files, &[files.clone(), shell.clone()], &[], T + 200),
+        RequestState::Superseded { by: "s".into() }
+    );
+    // An accept on it held before the re-ask keeps its grant.
     let a = accept("a1", "f", AnswerFrom::Target, T + H);
     assert_eq!(
         both_orders(&files, &[files.clone(), shell.clone()], &[a], T + 200),
-        RequestState::Superseded { by: "s".into() }
+        accepted("a1", T + H)
     );
     assert_eq!(both_orders(&shell, &[files.clone(), shell.clone()], &[], T + 200), RequestState::Pending);
     // One ask, two verbs: the sibling is not a newer ask.

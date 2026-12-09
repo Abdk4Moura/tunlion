@@ -1012,11 +1012,13 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                     }
                 }
             }
-            // A grant made by answering a request (named by the answer). A
-            // one-device-verb answer counts only while its request accepts it;
-            // a connect or route answer is not a request-model ask and stays.
-            Object::Answer { scope: Some(g), .. }
-                if !matches!(&g.verb, GrantVerb::Use(_)) || accepted.contains(h) =>
+            // A grant made by answering a request (named by the answer). The
+            // request must be held, as in convert_object. A one-device-verb
+            // answer counts only while its request accepts it; a connect or
+            // route answer is not a request-model ask and stays.
+            Object::Answer { request, scope: Some(g), .. }
+                if store.get(request).is_some_and(|r| matches!(&r.object, Object::Request { .. }))
+                    && (!matches!(&g.verb, GrantVerb::Use(_)) || accepted.contains(h)) =>
             {
                 named.insert(*h, (g.clone(), s.signer.clone()));
             }
@@ -1108,6 +1110,7 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
     let engine = Engine::new(&b.objects, &b.local, &b.world, clamp_time(now));
     let primary = owner_primary_of(store, &engine);
     let local_id = device_id(local_device);
+    let now_at = clamp_time(now);
     let mut rows: Vec<RequestRow> = held
         .into_iter()
         .map(|r| {
@@ -1128,7 +1131,8 @@ pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &Local
             let holder = route.device().and_then(parse_device_id);
             RequestRow {
                 holder_is_mine: holder.is_some_and(|h| {
-                    in_this_mesh(&engine, &device_id(&h)) && in_this_mesh(&engine, &r.held.asker)
+                    in_this_mesh(&engine, &device_id(&h), now_at)
+                        && in_this_mesh(&engine, &r.held.asker, now_at)
                 }),
                 answered_on: answered_on(&state, &signed.origins, local_device),
                 target_is_here: r.target == *local_device,
@@ -1352,10 +1356,11 @@ fn owner_holder(engine: &Engine, pk: &PublicKey) -> Option<DeviceKey> {
     }
 }
 
-/// Whether `d` is a member of this mesh: enrolled with owner proof, or
-/// admitted by one of its keys.
-fn in_this_mesh(engine: &Engine, d: &str) -> bool {
-    engine.owner_enrolled(d) || engine.key_join(d).is_some()
+/// Whether `d` is a live member of this mesh at `now`: enrolled with owner
+/// proof, or admitted by one of its keys, and not past its end (a key join
+/// lasts only until its own `until`).
+fn in_this_mesh(engine: &Engine, d: &str, now: i64) -> bool {
+    engine.member_until(d) > now
 }
 
 /// The asker's relation to this mesh's owner (docs/requests-contract.md):
@@ -8233,7 +8238,7 @@ mod tests {
     /// A shell re-ask to the same target supersedes the files request and the
     /// accept on it grants nothing (the model supersedes any newer ask).
     #[test]
-    fn a_re_ask_for_another_verb_supersedes_and_grants_nothing() {
+    fn a_newer_ask_keeps_an_accepted_grant() {
         let dir = TempDir::new("re-ask");
         let (asker_kp, asker) = gen_ed25519();
         let (target_kp, target) = gen_ed25519();
@@ -8253,18 +8258,37 @@ mod tests {
         assert_eq!(rows[0].state, RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 });
 
         // The asker changes its mind to a shell, another verb, same target.
+        // The files accept was made before the newer ask, so the model keeps
+        // its grant: only an answer arriving after the re-ask is refused.
         let shell = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at + 100));
         let shell_hash = shell.hash();
         ps.insert_signed(&shell).unwrap();
         let now = at + 130;
         let rows = request_rows(ps.store(), &target, ps.local_state(), now);
         let files_row = rows.iter().find(|r| r.hash == files_hash).unwrap();
-        assert_eq!(files_row.state, RequestState::Superseded { by: hash_id(&shell_hash) });
+        assert_eq!(files_row.state, RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 });
+        let shell_row = rows.iter().find(|r| r.hash == shell_hash).unwrap();
+        assert_eq!(shell_row.state, RequestState::Pending);
         let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
-        assert!(!grants.iter().any(|g| g.name == accept_hash), "the superseded accept grants nothing");
+        assert!(grants.iter().any(|g| g.name == accept_hash && g.counts()), "the earlier accept keeps its grant");
         let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
         let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-        assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)).0);
+        assert_eq!(
+            engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)),
+            (true, Reason::Grant)
+        );
+
+        // An accept on the newer ask does not count for the older request.
+        let shell_accept = sign_ed(&target_kp, Object::Answer {
+            request: shell_hash,
+            scope: Some(answer_scope(asker, target, Verb::Shell, at + 400)),
+        });
+        ps.insert_signed(&shell_accept).unwrap();
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(
+            rows.iter().find(|r| r.hash == files_hash).unwrap().state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 }
+        );
     }
 
     /// An old local.json (the fields from before the request lanes) still
