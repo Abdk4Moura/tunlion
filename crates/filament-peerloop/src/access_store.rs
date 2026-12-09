@@ -778,7 +778,12 @@ fn convert_object(
                 None
             }
         }
-        Object::Request { .. } | Object::Answer { scope: None, .. } | Object::History { .. } => None,
+        // An ask for the owner's phone counts for nothing in any decision:
+        // only the object it carries does, once signed and published.
+        Object::Request { .. }
+        | Object::Answer { scope: None, .. }
+        | Object::History { .. }
+        | Object::OwnerAsk { .. } => None,
     }
 }
 
@@ -1872,7 +1877,7 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 /// is what finds the members answering for that key.
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     match &s.object {
-        Object::History { .. } => false,
+        Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
             matches!(&r.object, Object::Redeem { device, .. } if device == peer)
         }),
@@ -1934,13 +1939,13 @@ fn object_visible_to_scope(
     retained_history: Option<&BTreeSet<Hash>>,
 ) -> bool {
     match scope {
-        GossipPeerScope::OwnerEnrolled => {
-            if s.object.kind() == Kind::History {
-                retained_history.is_none_or(|set| set.contains(h))
-            } else {
-                true
-            }
-        }
+        GossipPeerScope::OwnerEnrolled => match s.object.kind() {
+            Kind::History => retained_history.is_none_or(|set| set.contains(h)),
+            // Owner asks travel only between the asker and the phones that
+            // receive them; until that routing lands, no gossip carries one.
+            Kind::OwnerAsk => false,
+            _ => true,
+        },
         GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
         GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
     }
@@ -2644,6 +2649,8 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
         let allow = match scope {
             GossipPeerScope::OwnerEnrolled | GossipPeerScope::KeyJoined(_) => match &decoded.object {
                 Object::History { .. } => signer_owner_enrolled,
+                // Not taken from gossip until the ask's routing lands.
+                Object::OwnerAsk { .. } => false,
                 Object::Left { .. } => signer_member || signer_is_cred,
                 Object::Request { .. } => {
                     signer_member
