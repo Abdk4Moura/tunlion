@@ -100,6 +100,9 @@ pub(crate) enum Event {
     /// phone is not offered, the security key still is.
     BluetoothOff,
     BluetoothDenied,
+    /// The helper is checking Bluetooth, and then found none.
+    BluetoothProbe,
+    NoBluetooth,
     /// The system's own dialog is up (Windows): it asks for the PIN and the
     /// touch, and offers the phone.
     SystemPrompt,
@@ -122,6 +125,8 @@ pub(crate) fn parse_line(line: &str) -> Option<std::result::Result<Event, Value>
         "phone_error" => Event::PhoneError,
         "bluetooth_off" => Event::BluetoothOff,
         "bluetooth_denied" => Event::BluetoothDenied,
+        "bluetooth_probe" => Event::BluetoothProbe,
+        "no_bluetooth" => Event::NoBluetooth,
         _ => return None,
     }))
 }

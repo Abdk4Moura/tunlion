@@ -319,12 +319,21 @@ pub(crate) struct LiveState {
     pub(crate) phone_connected: bool,
     /// Why the phone is not offered, when the person can change that.
     pub(crate) note: Option<&'static str>,
+    /// The helper said it is checking Bluetooth and has not said the result.
+    pub(crate) probing: bool,
 }
 
 impl LiveState {
     /// Take one event in. Pure.
     pub(crate) fn apply(&mut self, e: &Event) {
+        if matches!(
+            e,
+            Event::Qr(_) | Event::NoBluetooth | Event::BluetoothOff | Event::BluetoothDenied | Event::PhoneError
+        ) {
+            self.probing = false;
+        }
         match e {
+            Event::BluetoothProbe => self.probing = true,
             Event::WaitingForKey | Event::Touch => self.key = Some(e.clone()),
             Event::Qr(url) => {
                 self.qr = Some(url.clone());
@@ -395,6 +404,35 @@ pub(crate) fn live_rows(purpose: Purpose, st: &LiveState, qr_rows: Option<Vec<St
         rows.push(format!("  {note}"));
     }
     rows
+}
+
+/// Said when the helper ended while checking Bluetooth: macOS ends a
+/// process that asks for Bluetooth from a terminal app that may not use it.
+pub(crate) const NO_BLUETOOTH_HERE: &str =
+    "This terminal app cannot use Bluetooth, so only a security key can be used. To use your phone, run this in Terminal or iTerm2.";
+
+/// Whether a ceremony that offered both must run again with the security key
+/// alone: the helper ended, with no result, while it was checking Bluetooth.
+/// Pure.
+pub(crate) fn retry_key_alone(outcome: &Outcome, st: &LiveState) -> bool {
+    matches!(outcome, Outcome::Refused(r) if r == "failed") && st.probing
+}
+
+/// Run one ceremony offering a security key and a phone at once; when the
+/// phone side cannot even be probed here, the security key alone, once.
+/// The live state says whether the phone was offered.
+fn run_both(req: &fido::Request, purpose: Purpose) -> Result<(Outcome, LiveState)> {
+    let mut screen = Terminal::new(purpose);
+    let outcome = fido::run(req, &mut screen)?;
+    if !retry_key_alone(&outcome, &screen.live) {
+        return Ok((outcome, screen.live.clone()));
+    }
+    let mut alone = req.clone();
+    alone.transport = "usb";
+    let mut screen = Terminal::new(purpose);
+    screen.live.note = Some(NO_BLUETOOTH_HERE);
+    let outcome = fido::run(&alone, &mut screen)?;
+    Ok((outcome, screen.live.clone()))
 }
 
 /// The sentence for a refusal when a phone may have been offered: the
@@ -564,9 +602,8 @@ pub(crate) async fn add_cmd(
         timeout_ms: WAIT_TIMEOUT.as_millis() as u64,
         user_id: URL_SAFE_NO_PAD.encode(random::<16>()?),
     };
-    let mut screen = Terminal::new(Purpose::Add);
-    let ran = fido::run(&req, &mut screen)?;
-    let phone_offered = screen.live.phone_offered;
+    let (ran, live) = run_both(&req, Purpose::Add)?;
+    let phone_offered = live.phone_offered;
     let created = match ran {
         Outcome::Done(v) => v,
         Outcome::Refused(reason) => {
@@ -653,9 +690,9 @@ pub(crate) fn sign_offered(
             timeout_ms: WAIT_TIMEOUT.as_millis() as u64,
             user_id: String::new(),
         };
-        let mut screen = Terminal::new(Purpose::Approve);
-        let ran = fido::run(&req, &mut screen);
-        let phone_offered = screen.live.phone_offered;
+        let ran = run_both(&req, Purpose::Approve);
+        let phone_offered = ran.as_ref().is_ok_and(|(_, live)| live.phone_offered);
+        let ran = ran.map(|(outcome, _)| outcome);
         let got = match ran {
             // A helper that is not the pinned one, or that cannot start, fails
             // closed to the next way, in prose.
@@ -1034,6 +1071,24 @@ mod tests {
         assert!(r[1].contains("Bluetooth is off") && r[1].contains("Turn it on"), "{r:?}");
         let (_, r) = rows(Purpose::Approve, &[Event::BluetoothDenied, Event::Touch], None);
         assert!(r[1].contains("Privacy & Security, Bluetooth"), "{r:?}");
+    }
+
+    /// A helper that ended while checking Bluetooth (macOS ends a process
+    /// whose terminal app may not use it) is run again with the key alone;
+    /// any other failure is not.
+    #[test]
+    fn a_helper_ended_by_the_bluetooth_check_runs_the_key_alone() {
+        let failed = Outcome::Refused("failed".into());
+        let (st, _) = rows(Purpose::Add, &[Event::BluetoothProbe, Event::WaitingForKey], None);
+        assert!(retry_key_alone(&failed, &st));
+        assert!(!retry_key_alone(&Outcome::Refused("timeout".into()), &st));
+        for done in [Event::NoBluetooth, Event::BluetoothOff, Event::Qr("FIDO:/1".into())] {
+            let (st, _) = rows(Purpose::Add, &[Event::BluetoothProbe, done.clone()], None);
+            assert!(!retry_key_alone(&failed, &st), "{done:?}");
+        }
+        let (st, r) = rows(Purpose::Add, &[Event::BluetoothProbe, Event::NoBluetooth, Event::WaitingForKey], None);
+        assert!(!st.phone_offered && st.note.is_none());
+        assert_eq!(r, ["  Insert your security key. Esc to go back."], "no Bluetooth: no word about it");
     }
 
     #[test]

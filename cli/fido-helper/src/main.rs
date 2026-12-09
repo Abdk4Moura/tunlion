@@ -314,7 +314,15 @@ enum PhoneOut {
 /// run the ceremony on it. `required`: the request asked for the phone only,
 /// so a phone that cannot be offered is the result.
 async fn phone_side(req: &Request, required: bool, engaged: &AtomicBool) -> PhoneOut {
-    match bluetooth().await {
+    // Said before Bluetooth is touched: on macOS a terminal app that may not
+    // ask for Bluetooth gets this process killed right here, and the CLI,
+    // seeing the probe never end, runs the security key alone.
+    say(json!({"event": "bluetooth_probe"}));
+    let state = bluetooth().await;
+    if state == Bluetooth::Absent {
+        say(json!({"event": "no_bluetooth"}));
+    }
+    match state {
         Bluetooth::Usable => {}
         other => {
             let (event, reason) = match other {
@@ -325,8 +333,9 @@ async fn phone_side(req: &Request, required: bool, engaged: &AtomicBool) -> Phon
             if required {
                 return PhoneOut::Done(Err((reason, "Bluetooth is not usable".to_string())));
             }
-            // No adapter: the security key alone, without a word. Off or
-            // denied: the CLI says how to get the phone back.
+            // No adapter: the security key alone, without a word (the
+            // event only ends the probe). Off or denied: the CLI says how to
+            // get the phone back.
             if other != Bluetooth::Absent {
                 say(json!({"event": event}));
             }
