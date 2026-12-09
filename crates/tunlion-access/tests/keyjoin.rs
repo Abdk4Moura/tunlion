@@ -246,6 +246,7 @@ fn a_redemption_held_later_never_displaces_an_admitted_device() {
     assert_eq!(admitted(&sight(&[("ci1", 1), ("x1", 2)])), vec!["ci1"], "held first, admitted first");
     assert_eq!(admitted(&world()), vec!["x1"], "no sights kept: recorder time decides");
     assert_eq!(admitted(&sight(&[("ci1", 4), ("x1", 4)])), vec!["x1"], "seen together: recorder time decides");
+    assert_eq!(admitted(&sight(&[("ci1", 4)])), vec!["ci1"], "a missing sight reads as latest and displaces nobody");
 }
 
 fn lease() -> (Vec<Object>, BTreeMap<String, Local>) {

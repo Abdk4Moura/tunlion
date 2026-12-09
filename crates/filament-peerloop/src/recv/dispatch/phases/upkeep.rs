@@ -401,17 +401,19 @@ impl RecvLoop<'_> {
     }
 
     /// Refusal is not silence: stamp, on every pass, the contact this
-    /// member's link entries show (live or not: an attempt in flight, a
-    /// refused or failed handshake, a proof that did not complete). The
-    /// stamps outlive the entries, so retiring a link sooner never makes a
-    /// device that was there look silent. Once per second at most.
+    /// member's link entries show, live or not, for a peer that proved its
+    /// device key on that link (`access_gate::peer_device_key`): a handshake
+    /// that completed, or one that proved the key and was then refused,
+    /// failed or backed off. A key a peer only names, or a presence name, is
+    /// a claim and counts for nothing. The stamps (raw clock; judged on the
+    /// effective one) outlive the entries, so retiring a link sooner never
+    /// makes a device that was there look silent. Once per second at most.
     pub(in crate::recv::dispatch) fn note_link_attempts(&mut self) {
         let now = crate::access_store::now_utc_secs();
         let RecvLoop {
             ref conn,
             reads: StoreReads {
                 ref mut ephemeral_last_seen,
-                ref mut ephemeral_attempted,
                 ref mut ephemeral_attempt_tick,
                 ..
             },
@@ -422,13 +424,9 @@ impl RecvLoop<'_> {
         }
         *ephemeral_attempt_tick = now;
         crate::authkey_access::note_attempts(
-            conn.links
-                .values()
-                .map(|l| (crate::access_gate::link_named_keys(l).collect(), l.name.clone())),
+            conn.links.values().filter_map(crate::access_gate::peer_device_key),
             now,
-            crate::test_hooks::ephemeral_unheard_secs(),
             ephemeral_last_seen,
-            ephemeral_attempted,
         );
     }
 
@@ -447,7 +445,6 @@ impl RecvLoop<'_> {
                 ref mut ephemeral_watch_start,
                 ref mut ephemeral_watch_tick,
                 ref mut ephemeral_linkless,
-                ref ephemeral_attempted,
                 ref mut mesh_backoff,
                 ..
             },
@@ -499,9 +496,6 @@ impl RecvLoop<'_> {
                 }
             }
         }
-        // Refusal is not silence: the attempts `note_link_attempts` stamped
-        // (every pass) count as heard for departure.
-        let attempted_names = ephemeral_attempted.clone();
         // A member that slept, whose signaling is down, or that has just
         // regained links after having none, has heard nobody: it watches
         // again from now, and signs nothing while it cannot hear (SLEEP-SAFE).
@@ -536,22 +530,24 @@ impl RecvLoop<'_> {
         let cache = access_cache.clone();
         store_lane.write(move || {
             match cache.with_store(&config_dir, |ps| {
-                let now = crate::access_store::now_utc_secs();
+                let raw_now = crate::access_store::now_utc_secs();
+                // One clock: stamps are judged, and records signed, on this
+                // device's effective clock.
+                let now = crate::access_store::effective_now(raw_now, ps.store(), self_key.as_ref(), ps.local_state());
                 // The recorder's liveness map: the key this link authenticated
                 // (peer_device_key). The gossip path also records the
                 // L3-verified key it accepts, immediately before applying a
                 // departure; the two views can differ on an L3-only link. It
                 // covers key-joined members, which never gossip with us.
-                let _ = ps.record_seen(&last_seen_snap);
+                let _ = ps.record_seen(&last_seen_snap, raw_now);
                 if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),
                         &sk,
                         ps.local_state(),
                         &last_seen_snap,
-                        &attempted_names,
                         ephemeral_watch_start,
-                        now,
+                        raw_now,
                     );
                     for dk in due {
                         if crate::self_guard::refuse_claim_about(Some(&sk), &dk, "departure record", "this device") {

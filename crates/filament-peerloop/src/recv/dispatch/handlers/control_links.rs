@@ -566,16 +566,22 @@ impl RecvLoop<'_> {
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
         self.reads.store_lane.write(move || {
-            let now = crate::access_store::now_utc_secs();
+            let raw_now = crate::access_store::now_utc_secs();
             let mut gossip_messages = Vec::new();
             let mut newly_cut_devices = Vec::new();
             let _ = cache.with_store(&config_dir, |ps| {
+                // One clock: the effective one. The device is heard now (this
+                // link just proved its key), so an earlier record by this
+                // member no longer stands and its own word is recorded.
+                let now =
+                    crate::access_store::effective_now(raw_now, ps.store(), Some(&self_key), ps.local_state());
                 if !crate::authkey_access::should_record_departure(
                     ps.store(),
                     &self_key,
                     ps.local_state(),
                     &device,
                     now,
+                    raw_now,
                 ) {
                     return Ok(());
                 }

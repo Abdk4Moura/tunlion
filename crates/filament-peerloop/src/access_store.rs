@@ -283,11 +283,15 @@ pub fn effective_now(
 
 /// The runtime guard ([`crate::self_guard`]) on the stored objects that would
 /// end this device's own membership: another device's departure record about
-/// it is refused (left out of every engine built here), an owner's removal or
-/// freeze of it passes.
+/// it is refused (left out of every engine built here); its own signed record
+/// of leaving, and an owner's removal or freeze of it, pass.
 fn self_end_passes(obj: &Object, signer: &PublicKey, me: &DeviceKey) -> bool {
     use crate::self_guard::{allow, SelfEnd};
     match obj {
+        // Its own signed record of leaving: a device is believed about itself.
+        Object::Left { device, .. } if device == me && signer.device_key().as_ref() == Some(me) => {
+            allow(&SelfEnd::OwnDeparture)
+        }
         Object::Left { device, .. } if device == me => allow(&SelfEnd::Claim {
             what: "departure record",
             by: signer.device_key().map(|k| device_id(&k)).unwrap_or_else(|| hex::encode(&signer.key)),
@@ -2747,7 +2751,7 @@ impl PersistentAccessStore {
             );
         }
         let cached_store = Arc::new(store.clone());
-        Ok(PersistentAccessStore {
+        let mut ps = PersistentAccessStore {
             dir,
             lock_path,
             objects_path,
@@ -2762,7 +2766,14 @@ impl PersistentAccessStore {
             loaded_log_ino,
             last_truncated_bytes,
             revision: 1,
-        })
+        };
+        // FIRST-SIGHT: a held redemption whose sight was never written (a
+        // crash between the append and the stamp, a salvaged local.json) is
+        // stamped now, after every sight already kept, so it can displace no
+        // device this one admitted.
+        let held: Vec<Hash> = ps.store.of_kind(Kind::Redeem).map(|(h, _)| *h).collect();
+        ps.note_redeem_sights(&held)?;
+        Ok(ps)
     }
 
     /// Reload any changes persisted by sibling processes while holding the store lock.
@@ -2976,11 +2987,17 @@ impl PersistentAccessStore {
     /// departure record is judged against (DEPARTURE): it comes from authenticated
     /// traffic of any kind (a link from that device key, gossip or exec), never
     /// from the peer's own claim, and only advances.
-    pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>) -> Result<()> {
+    ///
+    /// `seen` holds raw-clock stamps taken at most moments before `raw_now`;
+    /// they are kept on this device's effective clock (`effective_now`), the
+    /// one clock departures are judged on.
+    pub fn record_seen(&mut self, seen: &BTreeMap<[u8; 32], u64>, raw_now: u64) -> Result<()> {
         let _lock = AccessLock::acquire(&self.lock_path)?;
         self.refresh_unlocked()?;
+        let shift = effective_now(raw_now, &self.store, None, &self.local_state).saturating_sub(raw_now);
         let mut dirty = false;
         for (dk, at) in seen {
+            let at = &at.saturating_add(shift);
             let id = device_id(dk);
             if self.local_state.seen.get(&id).is_none_or(|t| *at > *t) {
                 self.local_state.seen.insert(id, *at);
@@ -3283,8 +3300,10 @@ impl PersistentAccessStore {
             }
             if let Some(pk) = peer_key {
                 let id = device_id(pk);
-                if self.local_state.seen.get(&id).is_none_or(|t| now > *t) {
-                    self.local_state.seen.insert(id, now);
+                // On the effective clock, as every departure is judged.
+                let heard = effective_now(now, &self.store, self_key, &self.local_state);
+                if self.local_state.seen.get(&id).is_none_or(|t| heard > *t) {
+                    self.local_state.seen.insert(id, heard);
                     local_dirty = true;
                 }
                 let (res, audit_dirty) =
@@ -3329,7 +3348,7 @@ impl PersistentAccessStore {
         now: u64,
     ) -> Result<(GossipStep, Option<HistoryAudit>, bool)> {
         if msg.carries_left() && msg.root() == *self.store().root() {
-            self.record_seen(live)?;
+            self.record_seen(live, now)?;
         }
         self.apply_gossip_verified(self_key, peer_key, msg, now)
     }

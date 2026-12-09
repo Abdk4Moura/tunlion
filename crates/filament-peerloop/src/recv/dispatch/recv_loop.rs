@@ -167,9 +167,6 @@ pub(super) struct StoreReads {
     /// Whether the last watch tick had no live, proved link: links regained
     /// restart the watch.
     pub(super) ephemeral_linkless: bool,
-    /// When a link entry here last showed each presence name attempting to
-    /// reach this member (`note_link_attempts`): kept after the entry goes.
-    pub(super) ephemeral_attempted: std::collections::BTreeMap<String, u64>,
     /// The second `note_link_attempts` last ran.
     pub(super) ephemeral_attempt_tick: u64,
     pub(super) authkey_rate: HashMap<String, (Instant, u32)>,

@@ -309,7 +309,7 @@ pub struct World {
     pub departure_window: Time,
     /// When THIS device first held a redemption, by (key ID, device ID): use
     /// counts are settled in that order (FIRST-SIGHT). None recorded reads as
-    /// earliest (held before sights were kept).
+    /// latest: a missing sight never displaces a device admitted here.
     pub first_sight: BTreeMap<(Id, Id), Time>,
     /// How long a mesh device may go without hearing from its mesh before it
     /// refuses outsiders.

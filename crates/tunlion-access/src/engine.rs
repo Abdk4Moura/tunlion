@@ -651,7 +651,7 @@ impl<'a> Engine<'a> {
     /// recorded redemption, its first redemption time, and whether the key's
     /// use count admits it. Use counts are settled by when THIS device first
     /// held each redemption (`World::first_sight`; none recorded reads as
-    /// earliest), then by recorder time: a device is admitted when fewer than
+    /// latest, so a missing sight displaces nobody), then by recorder time: a device is admitted when fewer than
     /// `uses` devices came strictly earlier (ties both in). So a redemption
     /// held later never displaces a device already admitted here
     /// (FIRST-SIGHT). The last field is when the admission's recorders stop
@@ -682,7 +682,7 @@ impl<'a> Engine<'a> {
                 .iter()
                 .map(|(dev, (mine, rec_end))| {
                     let order = |d: &str, t: Time| {
-                        (self.world.first_sight.get(&(key_id.clone(), d.to_string())).copied().unwrap_or(0), t)
+                        (self.world.first_sight.get(&(key_id.clone(), d.to_string())).copied().unwrap_or(Time::MAX), t)
                     };
                     let me = order(dev.as_str(), *mine);
                     let admitted = match uses {

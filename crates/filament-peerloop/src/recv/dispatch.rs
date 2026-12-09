@@ -1672,7 +1672,6 @@ async fn recv_run(
             ephemeral_watch_start,
             ephemeral_watch_tick: None,
             ephemeral_linkless: false,
-            ephemeral_attempted: std::collections::BTreeMap::new(),
             ephemeral_attempt_tick: 0,
             authkey_rate,
             mesh_backoff,

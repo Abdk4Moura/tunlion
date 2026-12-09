@@ -128,9 +128,11 @@ Invariants:
               every second)
   SINGLE-MEMBER nothing one member signs ends a membership in the view of a
               device that heard it within the departure window, or in its own
-  REFUSAL     a refused link (a version or key exchange refusal, a failed
-              proof, a backoff) is not silence: a member that is refused by a
-              device signs no departure for it
+  REFUSAL     a refused link on which the device proved its key (refused
+              after the proof, failed later, backed off) is not silence: a
+              member that is refused by a device signs no departure for it.
+              A claim is never contact, and an attempt refused before any key
+              was proved names no device (an accepted coverage gap)
   SLEEP-SAFE  a member that was asleep or offline signs no departure before it
               has had a whole window awake and online since
   NO-TIME-WARP no device's signed time moves the trusted time floor: only a
@@ -373,7 +375,7 @@ class Engine:
         # When THIS device first held each redemption, by (key, device): use
         # counts are settled in that order, so a redemption seen later never
         # displaces a device already admitted here (FIRST-SIGHT). A redemption
-        # with no recorded sight was held before sights were kept: earliest.
+        # with no recorded sight reads as latest: it displaces nobody.
         self.sight = dict(sight or {})
         self.objs = expand(objs, MUTANT)
         self.set = set(self.objs)
@@ -740,7 +742,7 @@ class Engine:
             if d not in firsts:
                 continue
             if uses is not None:
-                order = {x: (0 if MUTANT == "uses-by-recorder-time" else self.sight.get((kid, x), 0), t)
+                order = {x: (0 if MUTANT == "uses-by-recorder-time" else self.sight.get((kid, x), FOREVER * 10), t)
                          for x, t in firsts.items()}
                 earlier = len({x for x in firsts if order[x] < order[d]})
                 if MUTANT == "uses-by-name":
@@ -2499,7 +2501,8 @@ def member_lefts_check():
 def first_sight_check():
     """FIRST-SIGHT: a one-use key; this device first held ci1's redemption,
     then x1's, recorded earlier by a member's clock. ci1 stays admitted and x1
-    is the surplus; with no sights kept (or equal ones), recorder time decides."""
+    is the surplus; with no sights kept (or equal ones), recorder time decides;
+    a missing sight reads as latest and displaces nobody."""
     objs, local = genesis()
     key = ("authkey", "k1", ("ci",), 1, FOREVER, False, "pub-k1", "phrase")
     r_ci = ("redeem", "k1", "ci1", 1, 5, "sig:pub-k1", "dvps")
@@ -2507,7 +2510,7 @@ def first_sight_check():
     o = objs + [key, r_ci, r_x1]
     n = 0
     for sight, admitted in (({("k1", "ci1"): 1, ("k1", "x1"): 2}, "ci1"),
-                            ({}, "x1"), ({("k1", "ci1"): 1}, "x1"),
+                            ({}, "x1"), ({("k1", "ci1"): 1}, "ci1"),
                             ({("k1", "ci1"): 4, ("k1", "x1"): 4}, "x1")):
         n += 1
         e = Engine(o, local, 6, sight=sight)
@@ -2519,8 +2522,8 @@ def first_sight_check():
 
 # --- liveness: when a member signs a departure -------------------------------------
 # One member M watches one runner L over a few ticks. At each tick the pair is
-# in one state: "ok" (a live, proved link), "refused" (L attempts, M refuses
-# it: a version or key exchange refusal, a failed proof, a backoff), "asleep"
+# in one state: "ok" (a live, proved link), "refused" (L attempts with its
+# key proved, and M refuses it, it fails or it backs off), "asleep"
 # (M is suspended: no tick runs), "offline" (M is awake but its signaling or
 # uplink is down) or "gone" (L has really gone; M is awake and online).
 

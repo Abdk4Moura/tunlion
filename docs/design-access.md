@@ -590,10 +590,14 @@ its use count and expiry. It is a first-class way to join, alongside the code.
     `tunlion down`, or after 30 minutes unheard. An owner-enrolled member
     that has watched for 30 minutes, awake and online (the watch starts
     again on waking, on signaling coming back and on regaining links),
-    without hearing the
-    device signs a departure (`Left`). An attempt by the device, even one
-    this member refuses (a version or key exchange refusal, a failed proof, a
-    backoff), counts as hearing it. The record is advisory, a member's claim
+    without hearing the device signs a departure (`Left`). Contact on a
+    link where the device proved its key counts as hearing it, even when the
+    link is then refused, fails or backs off, and the stamp outlives the
+    link. A claim (a key a peer only names, a presence name) is not contact,
+    and an attempt refused before any key was proved names no device: that
+    coverage gap is accepted. Stamps and judgements use one clock, the
+    device's effective one. A member records a departure again only once its
+    earlier record no longer stands (it has heard the device since). The record is advisory, a member's claim
     about another device: it changes only how a device that holds it treats
     the lease, and only when that device has not heard the lease since the
     record's time and has itself gone 30 minutes without hearing it (by its
@@ -635,8 +639,9 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   each redemption, then by recorder time, never by an order an attacker can
   grind: a device is admitted when fewer than the key's count of devices came
   before it (equal times are both admitted). A redemption a device holds later
-  never displaces one it already admitted (FIRST-SIGHT); redemptions held
-  before sights were kept count as earliest.
+  never displaces one it already admitted (FIRST-SIGHT). A redemption whose
+  sight was never written is stamped when the store opens, after every kept
+  sight, and a missing sight otherwise reads as latest: it displaces nobody.
   - **Residual, stated:** a stolen owner-enrolled recorder plus a leaked
     one-use token can game recorder time (backdate its own record) until that
     recorder is cut. Freezing it ends this.

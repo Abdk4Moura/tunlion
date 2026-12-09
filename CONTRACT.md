@@ -1467,7 +1467,8 @@ device's local settings or switches.
   counts in the lease's own view (NO-SELF-EVICT): a device loses its
   membership only by its own departure, its key's expiry or revocation, or an
   owner-signed cut, and a runtime guard refuses any other path. A refused
-  link is not silence (REFUSAL); a member signs only after a whole window awake
+  link on which the device proved its key is not silence (REFUSAL); a
+  claim is never contact; a member signs only after a whole window awake
   and online (SLEEP-SAFE); a `Left` dated ahead of the receiver's clock is
   refused, and no device's signed time moves the trusted floor
   (NO-TIME-WARP). Use counts are settled in the order each device first held
