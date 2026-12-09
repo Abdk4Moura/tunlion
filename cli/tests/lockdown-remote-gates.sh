@@ -45,8 +45,8 @@ wait_log() { local i; for i in $(seq 1 $(( $3 * 2 ))); do grep -qE "$2" "$1" 2>/
 bravo_lockdown_seen_by_charlie() { # prints true, false or null
   as_node charlie devices --json 2>/dev/null </dev/null | "$PYV" -c '
 import json,sys
-rows=json.load(sys.stdin)
-rows=rows["devices"] if isinstance(rows,dict) else rows
+doc=json.load(sys.stdin)
+rows=doc.get("data",{}).get("devices",[]) if isinstance(doc,dict) else doc
 print(next((json.dumps(r.get("lockdown")) for r in rows if r.get("name")=="bravo"), "missing"))'
 }
 words() { tr -s ' \n' ' ' <"$1" | sed 's/^ *//; s/ *$//'; }
