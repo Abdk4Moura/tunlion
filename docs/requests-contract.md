@@ -81,7 +81,8 @@ rule that applies decides:
    one with the earliest end, then the smaller id; `granted_until` is that
    end. An accept on a request the asker later re-asked keeps its grant (the
    model carries grants forward; only an answer arriving after the newer ask
-   is refused);
+   is refused). A late answer grants nothing its signer could not grant
+   directly, since only the target or its owner answers;
 4. a newer request to the same target by the same asker, of any verb (a later
    signed `at`, or the same `at` and a greater id; the requests of one
    multi-verb ask are not newer asks of each other): `superseded` for a
@@ -255,6 +256,12 @@ Shared hooks:
 - **The order cases** in section 2 are the model's `REQ-PRECEDENCE` now
   (`accept-beats-withdraw` and `accept-beats-decline` are mutants), so the
   engine and the model state the same rule.
+- **A signed `at` on `Answer`** would make the late-answer case exact (the
+  model refuses an answer that arrived after a newer ask; a set of signed
+  objects cannot tell an early answer from a late one). It is a signed-object
+  change and needs the owner's approval; deferred post-launch. Until then the
+  engine keeps a grant accepted before the re-ask and refuses nothing it
+  cannot see was late.
 - **An earlier, unmerged request branch** (`posture-groups`) has its own
   `tunlion_access::requests` and a `tunlion ask` verb. This contract does not
   build on it; whichever lands second merges into this module.
