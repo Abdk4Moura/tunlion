@@ -41,7 +41,31 @@ interface TunlionCore {
     /** Revoke one action's enforcing capability. A ceiling-held capability is refused, not reported as success. */
     suspend fun revokeCapability(device: String, action: CoreActionKind): CoreCapabilityResult
     suspend fun sendFiles(deviceId: String?, files: List<android.net.Uri>, onCode: (String) -> Unit): CoreResult
+    /** Whether [probe] reads a real link in this build. The UI offers "Check connection" only when it does. */
+    val canProbe: Boolean get() = false
+    /** One look at the running engine's link to a device (route, rtt), never a new connection. */
+    suspend fun probe(name: String): CoreProbe = CoreProbe.Unavailable
+    /** What the core knows about a device beyond its policy: addresses, kind, keys. Null when it knows nothing more. */
+    suspend fun deviceFacts(name: String): CoreDeviceFacts? = null
 }
+
+/** One probe of a held link, as `tunlion reach` reads it. */
+sealed interface CoreProbe {
+    data class Link(val relayed: Boolean, val route: String, val rttMs: Long?) : CoreProbe
+    data object NoLink : CoreProbe
+    data object Unavailable : CoreProbe
+}
+
+/** Facts for the device page. Keys are short fingerprints for reading; `full` forms are for copying. */
+data class CoreDeviceFacts(
+    val meshIpv4: String?,
+    val meshIpv6: String?,
+    val meshName: String?,
+    val os: String?,
+    val lastSeen: Long?,
+    val deviceKeyShort: String?,
+    val deviceKeyFull: String?,
+)
 
 data class CoreStatus(
     val statusLoaded: Boolean = false,

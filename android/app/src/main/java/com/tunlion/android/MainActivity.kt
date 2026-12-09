@@ -30,7 +30,8 @@ class MainActivity : ComponentActivity() {
                         getPreferences(MODE_PRIVATE).edit().putBoolean("shake_feedback", enabled).apply()
                         shake.stop()
                         if (enabled && resumed) shake.start()
-                    }, onFeedback = { openFeedback() }, onSensitiveScreen = { sensitiveScreen = it })
+                    }, onFeedback = { openFeedback() }, onSensitiveScreen = { sensitiveScreen = it },
+                    demoScreen = if (core is NativeTunlionCore) null else intent.getStringExtra("tl.demo.screen"))
                 feedbackImage?.let { image ->
                     FeedbackEditor(image, onDismiss = { feedbackImage = null },
                         onShare = { crop, comment -> shareFeedback(this, crop, comment) })
