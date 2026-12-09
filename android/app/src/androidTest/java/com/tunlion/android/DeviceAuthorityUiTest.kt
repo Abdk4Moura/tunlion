@@ -39,7 +39,8 @@ class DeviceAuthorityUiTest {
 
     @Test fun enrollmentCannotSilentlyUseLegacyPairing() {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true))
-        compose.onNodeWithText("Connect a device").performClick()
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
         compose.onNodeWithText("A code").assertExists()
         compose.onNodeWithText("A temporary device").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText("An invitation file").performScrollTo().performClick()
@@ -57,7 +58,8 @@ class DeviceAuthorityUiTest {
 
     @Test fun linkedInvitationSurfaceOffersPickerButNotSpokenCodeEnrollment() {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, enrollmentSupported = true))
-        compose.onNodeWithText("Connect a device").performClick()
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
         compose.onNodeWithText("Join with this code").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.").assertExists()
         compose.onNodeWithText("An invitation file").performScrollTo().performClick()
@@ -65,7 +67,7 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText("Choose the invitation file").performScrollTo().assertIsEnabled()
         // No bytes have been previewed, so nothing can be joined.
         compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("The invitation").assertDoesNotExist()
+        compose.onNodeWithText("THE INVITATION").assertDoesNotExist()
     }
 
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
@@ -95,7 +97,7 @@ class DeviceAuthorityUiTest {
         val invitation = "filament-invite:v2:opaque-to-kotlin".toByteArray()
         val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("The invitation").performScrollTo().assertExists()
+        compose.onNodeWithText("THE INVITATION").performScrollTo().assertExists()
         compose.onNodeWithText("Ada's laptop").performScrollTo().assertExists()
         compose.onNodeWithText("A temporary device").performScrollTo().assertExists()
         compose.onNodeWithText("inbox\nroute:10.0.0.0/8").performScrollTo().assertExists()
@@ -121,7 +123,7 @@ class DeviceAuthorityUiTest {
         val invitation = "filament-invite:v2:expired".toByteArray()
         val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = true)))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("The invitation").performScrollTo().assertExists()
+        compose.onNodeWithText("THE INVITATION").performScrollTo().assertExists()
         compose.onNodeWithText("This invitation has ended, so it can't be used. Ask its owner for a new one.").performScrollTo().assertExists()
         compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled().performClick()
         compose.waitForIdle()
@@ -135,9 +137,9 @@ class DeviceAuthorityUiTest {
         val core = InvitationCore(InvitationPreviewResult.Failed(
             CoreResult.Failure(CoreErrorKind.INVALID_INPUT, "invitation: unrecognised prefix")))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("Couldn't open this invitation").performScrollTo().assertExists()
+        compose.onNodeWithText("COULDN'T OPEN THIS INVITATION").performScrollTo().assertExists()
         compose.onNodeWithText("invitation: unrecognised prefix").performScrollTo().assertExists()
-        compose.onNodeWithText("The invitation").assertDoesNotExist()
+        compose.onNodeWithText("THE INVITATION").assertDoesNotExist()
         compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled().performClick()
         compose.waitForIdle()
         assertSame(invitation, core.previewed)
@@ -158,7 +160,8 @@ class DeviceAuthorityUiTest {
             relationship = CoreRelationship.PAIRED)
         open(CoreStatus(identityLoaded = true, fingerprint = null, engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("This phone joined through another device. It holds no owner key.").assertExists()
-        compose.onNodeWithContentDescription("Settings").performClick()
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Change settings").performClick()
         compose.onNodeWithText("Joined; no owner key on this phone").assertExists()
     }
 
@@ -195,8 +198,7 @@ class DeviceAuthorityUiTest {
                 CoreAction(CoreActionKind.FOLDER, CoreAccessState.PENDING, "Waiting for a core fact"),
             ))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
-        compose.onNodeWithText("Fleet device · revoked locally").assertExists()
-        compose.onNodeWithText("Send: unknown · Receive inbox: blocked · Terminal: unsupported · Folders: pending").assertExists()
+        compose.onNodeWithText("cut off").assertExists()
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.").performScrollTo().assertExists()
         compose.onNodeWithText("PENDING").performScrollTo().assertExists()

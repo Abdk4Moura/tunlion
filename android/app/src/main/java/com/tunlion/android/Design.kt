@@ -5,6 +5,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,17 +34,21 @@ import androidx.compose.ui.unit.sp
 data class TlColors(
     val bg: Color, val surf: Color, val ink: Color, val sub: Color, val rule: Color,
     val soft: Color, val acc: Color, val ok: Color, val bad: Color, val warn: Color, val inv: Color,
+    /** Accent and warning as small text: darker in light so they pass WCAG AA (4.5:1) on paper and white. */
+    val accText: Color, val warnText: Color,
 )
 
 internal val LightTl = TlColors(
     bg = Color(0xFFF7F6F2), surf = Color.White, ink = Color(0xFF1D1C1A), sub = Color(0xFF5D5A53),
     rule = Color(0xFFDEDAD0), soft = Color(0xFFEFEDE6), acc = Color(0xFFD55C13), ok = Color(0xFF137738),
     bad = Color(0xFFAF3B43), warn = Color(0xFF9A6B00), inv = Color.White,
+    accText = Color(0xFFB24C0F), warnText = Color(0xFF8A6000),
 )
 internal val DarkTl = TlColors(
     bg = Color(0xFF141412), surf = Color(0xFF1D1C1A), ink = Color(0xFFF2EFE6), sub = Color(0xFFA29E94),
     rule = Color(0xFF33312D), soft = Color(0xFF26251F), acc = Color(0xFFE36927), ok = Color(0xFF73C385),
     bad = Color(0xFFF58A8B), warn = Color(0xFFFFC857), inv = Color(0xFF141412),
+    accText = Color(0xFFE36927), warnText = Color(0xFFFFC857),
 )
 
 internal val LocalTl = staticCompositionLocalOf { LightTl }
@@ -103,7 +108,7 @@ internal fun SectionLabel(text: String, modifier: Modifier = Modifier, trailing:
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Text(text.uppercase(), style = TlType.label, color = tl.sub)
         if (trailing != null) {
-            Text("  ·  $trailing", style = TlType.label, color = tl.acc)
+            Text("  ·  $trailing", style = TlType.label, color = tl.accText)
         }
     }
 }
@@ -130,7 +135,7 @@ internal fun StatusDot(online: Boolean?, pulsing: Boolean = false, size: android
 @Composable
 internal fun TimeBadge(text: String) {
     val tl = LocalTl.current
-    Text(text, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = tl.acc,
+    Text(text, style = TlType.small.copy(fontWeight = FontWeight.SemiBold), color = tl.accText,
         modifier = Modifier.border(1.dp, tl.acc, Radii.badge).padding(horizontal = 5.dp, vertical = 1.dp))
 }
 
@@ -146,3 +151,35 @@ internal fun tick(view: android.view.View, strong: Boolean = false) {
         else android.view.HapticFeedbackConstants.CLOCK_TICK
     view.performHapticFeedback(kind)
 }
+
+/**
+ * A settings row, the set menu's shape: the label at the left, the value
+ * (or a control) at the right, the whole row tappable when it opens something.
+ */
+@Composable
+internal fun SettingRow(label: String, value: String? = null, detail: String? = null, onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null) {
+    val tl = LocalTl.current
+    Row(Modifier.fillMaxWidth().then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+        .heightIn(min = 52.dp).padding(horizontal = Sp.s16, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s12)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(label, style = TlType.body, color = tl.ink)
+            if (detail != null) Text(detail, style = TlType.small, color = tl.sub)
+        }
+        if (value != null) Text(value, style = TlType.body, color = tl.sub)
+        trailing?.invoke()
+    }
+}
+
+/** A titled group of rows in one panel, hairlines between rows. */
+@Composable
+internal fun SettingGroup(label: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
+        SectionLabel(label, Modifier.padding(start = 4.dp))
+        Column(Modifier.fillMaxWidth().panel(), content = content)
+    }
+}
+
+@Composable
+internal fun Hairline() = androidx.compose.material3.HorizontalDivider(Modifier.padding(start = Sp.s16), color = LocalTl.current.rule)

@@ -3,6 +3,11 @@ package com.tunlion.android
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -50,10 +55,7 @@ internal fun Modifier.sharedText(key: String): Modifier {
     }
 }
 
-/**
- * Home's hero: this phone, its state in one word, how many of your devices
- * are online, and the switch. What you need in the first second.
- */
+/** Home's hero, compact: this phone, its state, how many devices are online, the switch. */
 @Composable
 internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, onChange: (Boolean) -> Unit) {
     val tl = LocalTl.current
@@ -67,37 +69,33 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
         EnginePhase.FAILED -> "Needs attention"
         else -> if (on) "Available" else "Off"
     }
-    Column(Modifier.fillMaxWidth().panel().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
-        .padding(Sp.s20), verticalArrangement = Arrangement.spacedBy(Sp.s12)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(status.deviceName ?: android.os.Build.MODEL, style = TlType.title, color = tl.ink)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
-                    StatusDot(online = on, pulsing = phase == EnginePhase.STARTING || phase == EnginePhase.STOPPING)
-                    AnimatedContent(word, transitionSpec = {
-                        (fadeIn(tween(180)) + slideInVertically { it / 2 }) togetherWith (fadeOut(tween(120)) + slideOutVertically { -it / 2 })
-                    }, label = "state") { text ->
-                        Text(text, style = TlType.body, color = if (on) tl.ok else tl.sub,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    }
-                    if (total > 0) Text("·  $online of $total online", style = TlType.body, color = tl.sub)
+    Row(Modifier.fillMaxWidth().panel().padding(horizontal = Sp.s20, vertical = Sp.s16),
+        verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(status.deviceName ?: android.os.Build.MODEL, style = TlType.heading.copy(fontSize = 18.sp), color = tl.ink)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s8)) {
+                StatusDot(online = on, pulsing = phase == EnginePhase.STARTING || phase == EnginePhase.STOPPING, size = 8.dp)
+                AnimatedContent(word, transitionSpec = {
+                    (fadeIn(tween(180)) + slideInVertically { it / 2 }) togetherWith (fadeOut(tween(120)) + slideOutVertically { -it / 2 })
+                }, label = "state") { text ->
+                    Text(text, style = TlType.small, color = tl.sub, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
+                if (total > 0) Text("·  $online of $total online", style = TlType.small, color = tl.sub)
             }
-            Switch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
-                colors = SwitchDefaults.colors(
-                    checkedTrackColor = tl.ok, checkedThumbColor = tl.inv,
-                    uncheckedTrackColor = tl.soft, uncheckedThumbColor = tl.sub, uncheckedBorderColor = tl.rule),
-                modifier = Modifier.semantics { contentDescription = "Make this phone available" })
         }
-        AnimatedContent(on, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(120)) }, label = "hint") { running ->
-            Text(if (running) "Your devices can send files to this phone. It never serves a shell or folders."
-                else "Turn on so your devices can reach this phone. Turn it off before using a one-time code.",
-                style = TlType.small, color = tl.sub)
-        }
+        Switch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
+            colors = SwitchDefaults.colors(
+                checkedTrackColor = tl.ink, checkedThumbColor = tl.inv,
+                uncheckedTrackColor = tl.soft, uncheckedThumbColor = tl.sub, uncheckedBorderColor = tl.rule),
+            modifier = Modifier.semantics { contentDescription = "Make this phone available" })
     }
 }
 
-/** One device as a row of the devices panel: dot, name, what it is, and its live state at the right. */
+/**
+ * One device, one line: the dot carries online or offline, the name is the
+ * row. A quiet second line only when something is off (cut off, an end, can't
+ * send yet); a small `relay` tag only when the route is notable.
+ */
 @Composable
 internal fun DeviceCard(device: CoreDevice, onClick: () -> Unit) {
     val tl = LocalTl.current
@@ -105,37 +103,93 @@ internal fun DeviceCard(device: CoreDevice, onClick: () -> Unit) {
     val pressed by press.collectIsPressedAsState()
     Row(Modifier.fillMaxWidth().sharedDevice(device.id).pressScale(pressed)
         .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), onClick = onClick)
-        .padding(horizontal = Sp.s16, vertical = 14.dp),
+        .heightIn(min = 52.dp).padding(horizontal = Sp.s16, vertical = 12.dp)
+        .semantics(mergeDescendants = true) { contentDescription = deviceSpoken(device) },
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Sp.s12)) {
-        StatusDot(online = device.online)
+        StatusDot(online = device.online, size = 8.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(device.name, style = TlType.heading, color = if (device.online == false) tl.sub else tl.ink,
-                modifier = Modifier.sharedText("name-${device.id}"))
-            Text(relationshipLabel(device.relationship) + if (device.revoked) " · revoked locally" else "",
-                style = TlType.small, color = tl.sub)
-            if (device.actions.isNotEmpty()) Text(actionSummary(device.actions), style = TlType.small, color = tl.sub)
+            Text(device.name, style = TlType.body.copy(fontWeight = FontWeight.Medium),
+                color = if (device.online == true) tl.ink else tl.sub, modifier = Modifier.sharedText("name-${device.id}"))
+            deviceNote(device)?.let { Text(it, style = TlType.small, color = tl.sub) }
         }
-        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" },
-                style = TlType.small, color = if (device.online == true) tl.ok else tl.sub)
-            if (device.online == true && device.route != null) {
-                val relayed = device.route == "relayed"
-                Text(when (device.route) { "relayed" -> "via relay"; "lan" -> "local"; else -> device.route },
-                    style = TlType.small, color = if (relayed) tl.warn else tl.sub)
+        if (device.online == true && device.route == "relayed") {
+            Text("relay", style = TlType.label.copy(letterSpacing = 0.3.sp), color = tl.warnText,
+                modifier = Modifier.border(1.dp, tl.warn.copy(alpha = 0.5f), Radii.badge).padding(horizontal = 5.dp, vertical = 1.dp))
+        }
+    }
+}
+
+/** The one quiet line under a name, or none: only what is off. */
+internal fun deviceNote(device: CoreDevice): String? {
+    val send = device.actions.firstOrNull { it.kind == CoreActionKind.SEND }?.state
+    return when {
+        device.revoked -> "cut off"
+        device.expiry != null -> device.expiry
+        send == CoreAccessState.BLOCKED || send == CoreAccessState.PENDING -> "can't send yet"
+        else -> null
+    }
+}
+
+/** A row read aloud: name, state, and the note (G4: a label that makes sense alone). */
+internal fun deviceSpoken(device: CoreDevice): String = listOfNotNull(device.name,
+    when (device.online) { true -> if (device.route == "relayed") "online, through a relay" else "online"; false -> "offline"; null -> "state unknown" },
+    deviceNote(device)).joinToString(", ")
+
+/** A group of rows in one raised panel, hairline rules between them (the popover's list). */
+@Composable
+internal fun DeviceGroup(label: String, devices: List<CoreDevice>, onOpen: (CoreDevice) -> Unit) {
+    val tl = LocalTl.current
+    Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
+        SectionLabel(label, Modifier.padding(start = 4.dp))
+        Column(Modifier.fillMaxWidth().panel().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
+            devices.forEachIndexed { index, device ->
+                key(device.id) {
+                    if (index > 0) HorizontalDivider(Modifier.padding(start = 36.dp), color = tl.rule)
+                    DeviceCard(device) { onOpen(device) }
+                }
             }
         }
     }
 }
 
-/** The devices panel: one raised surface, hairline rules between rows (the popover's list). */
+/**
+ * Home's device list: yours, then shared with you; temporary and offline
+ * devices fold into one quiet line that opens in place.
+ */
 @Composable
 internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Unit) {
     val tl = LocalTl.current
-    Column(Modifier.fillMaxWidth().panel().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
-        devices.forEachIndexed { index, device ->
-            key(device.id) {
-                if (index > 0) HorizontalDivider(Modifier.padding(start = 37.dp), color = tl.rule)
-                DeviceCard(device) { onOpen(device) }
+    val quiet = devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.online == false }
+    val shown = devices - quiet.toSet()
+    val yours = shown.filter { it.relationship == CoreRelationship.FLEET || it.relationship == CoreRelationship.UNKNOWN }
+    val shared = shown.filter { it.relationship == CoreRelationship.PAIRED }
+    var open by rememberSaveable { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
+        if (yours.isNotEmpty()) DeviceGroup("Yours", yours, onOpen)
+        if (shared.isNotEmpty()) DeviceGroup("Shared with you", shared, onOpen)
+        if (quiet.isNotEmpty()) {
+            val temporary = quiet.count { it.relationship == CoreRelationship.TEMPORARY }
+            val offline = quiet.size - temporary
+            val line = listOfNotNull(
+                if (temporary > 0) "+$temporary temporary" else null,
+                if (offline > 0) "$offline offline" else null).joinToString(" · ")
+            Column(Modifier.fillMaxWidth().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
+                Row(Modifier.fillMaxWidth().clip(Radii.control).clickable { open = !open }
+                    .padding(horizontal = 4.dp, vertical = 10.dp).semantics { stateDescription = if (open) "shown" else "hidden" },
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(line, style = TlType.small, color = tl.sub, modifier = Modifier.weight(1f))
+                    val turn by animateFloatAsState(if (open) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "chev")
+                    Icon(Icons.Outlined.ExpandMore, if (open) "Hide" else "Show", tint = tl.sub,
+                        modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = turn })
+                }
+                if (open) Column(Modifier.fillMaxWidth().panel()) {
+                    quiet.forEachIndexed { index, device ->
+                        key(device.id) {
+                            if (index > 0) HorizontalDivider(Modifier.padding(start = 36.dp), color = tl.rule)
+                            DeviceCard(device) { onOpen(device) }
+                        }
+                    }
+                }
             }
         }
     }
