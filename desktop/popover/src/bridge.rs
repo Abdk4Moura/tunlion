@@ -41,7 +41,8 @@ pub mod reach {
     }
 
     pub fn argv(name: &str, secs: u64) -> Vec<String> {
-        vec!["reach".into(), name.into(), "--json".into(), "--timeout".into(), secs.to_string()]
+        // `--` before the name: a name is never read as an option.
+        vec!["reach".into(), "--json".into(), "--timeout".into(), secs.to_string(), "--".into(), name.into()]
     }
 
     /// Pure.
@@ -85,8 +86,9 @@ pub mod lockdown {
     /// `device`: None for this device.
     pub fn off_argv(device: Option<&str>) -> Vec<String> {
         let mut a: Vec<String> = ["set", "lockdown", "off"].map(String::from).to_vec();
+        // `--device=NAME`: one argument, never read as an option.
         if let Some(d) = device {
-            a.extend(["--device".to_string(), d.to_string()]);
+            a.push(format!("--device={d}"));
         }
         a.push("--json".into());
         a
@@ -148,7 +150,7 @@ pub mod join_key {
     /// `temporary`: runners, removed when they end (`--ephemeral`).
     /// `reusable`: any number of devices (else one). `expires`: `30d`.
     pub fn argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> Vec<String> {
-        let mut a: Vec<String> = ["key", "create", "--group", group, "--expires", expires].map(String::from).to_vec();
+        let mut a: Vec<String> = vec!["key".into(), "create".into(), format!("--group={group}"), format!("--expires={expires}")];
         if reusable {
             a.push("--reusable".into());
         }
@@ -159,29 +161,43 @@ pub mod join_key {
         a
     }
 
-    /// From the CLI's stdout. Pure.
+    /// From the CLI's stdout. The key moves out of the parsed JSON into the
+    /// JoinKey (no copy); the rest of the JSON holds no secret. Pure.
     pub fn parse(out: &str) -> Result<JoinKey, String> {
-        let v: Value = serde_json::from_str(out.trim())
+        let mut v: Value = serde_json::from_str(out.trim())
             .ok()
             .or_else(|| out.lines().rev().find_map(|l| serde_json::from_str(l.trim()).ok()))
             .ok_or_else(|| "tunlion gave no answer".to_string())?;
-        match v["token"].as_str() {
-            Some(t) if v["ok"].as_bool() == Some(true) => Ok(JoinKey {
+        let ok = v["ok"].as_bool() == Some(true);
+        match v.get_mut("token").map(Value::take) {
+            Some(Value::String(token)) if ok => Ok(JoinKey {
                 key_id: v["key_id"].as_str().unwrap_or_default().to_string(),
                 groups: v["groups"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)).collect(),
                 expires: v["expires"].as_u64(),
                 temporary: v["ephemeral"].as_bool() == Some(true),
-                token: t.to_string(),
+                token,
             }),
+            Some(Value::String(mut t)) => {
+                // SAFETY: zero bytes are valid UTF-8.
+                unsafe { t.as_mut_vec().fill(0) };
+                Err("no join key was made".into())
+            }
             _ => Err(v["error"].as_str().or_else(|| v["message"].as_str()).unwrap_or("no join key was made").to_string()),
         }
     }
 
-    /// Make one; waits for the Touch ID prompt (up to `limit`).
+    /// Make one; waits for the Touch ID prompt (up to `limit`). The CLI's
+    /// stdout is zeroed once parsed. Residual, stated: the pipe reader's
+    /// earlier buffers (read_to_string growing) are freed, not zeroed.
     pub fn create(argv: &[String], limit: Duration) -> Result<JoinKey, String> {
         let a: Vec<&str> = argv.iter().map(String::as_str).collect();
         match common::run_cli(&a, limit) {
-            Some((_, out)) => parse(&out),
+            Some((_, mut out)) => {
+                let r = parse(&out);
+                // SAFETY: zero bytes are valid UTF-8.
+                unsafe { out.as_mut_vec().fill(0) };
+                r
+            }
             None => Err("tunlion didn't answer in time".into()),
         }
     }
@@ -194,7 +210,8 @@ mod tests {
 
     #[test]
     fn the_adapters_speak_the_clis_json() {
-        assert_eq!(lockdown::off_argv(Some("studio")), ["set", "lockdown", "off", "--device", "studio", "--json"]);
+        assert_eq!(lockdown::off_argv(Some("studio")), ["set", "lockdown", "off", "--device=studio", "--json"]);
+        assert_eq!(reach::argv("-x", 10), ["reach", "--json", "--timeout", "10", "--", "-x"], "a name is never an option");
         assert_eq!(lockdown::off_argv(None), ["set", "lockdown", "off", "--json"]);
         assert_eq!(lockdown::off_outcome(Some((0, String::new()))), lockdown::Off::Done);
         assert_eq!(
@@ -220,6 +237,6 @@ mod tests {
         assert!(!shown.contains("tlk_") && !shown.contains("SECRET"), "{shown}");
         let e = join_key::parse(r#"{"ok":false,"error":"refused: without a terminal, a join key is made only with Touch ID"}"#).unwrap_err();
         assert!(e.contains("only with Touch ID"));
-        assert_eq!(join_key::argv("ci", true, true, "30d"), ["key", "create", "--group", "ci", "--expires", "30d", "--reusable", "--ephemeral", "--json"]);
+        assert_eq!(join_key::argv("ci", true, true, "30d"), ["key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
     }
 }

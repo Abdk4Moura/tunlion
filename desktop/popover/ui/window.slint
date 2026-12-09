@@ -1008,6 +1008,9 @@ export component AppWindow inherits Window {
     // turning it off waits for the owner's approval.
     in property <int> me-lock: -1;
     in property <bool> me-lock-busy;
+    // Turn on asks once (the owner's decision), and waits while it runs.
+    in-out property <bool> lock-confirm;
+    in property <bool> me-lock-on-busy;
     // The owner proof's name here ("Touch ID").
     in property <string> proof: "Touch ID";
     // A group of join-key members is shown.
@@ -1848,7 +1851,14 @@ export component AppWindow inherits Window {
                                                     horizontal-stretch: 1;
                                                 }
                                             }
-                                            Text {
+                                            if root.lock-confirm && root.me-lock == 0: Text {
+                                                text: "Turn on lockdown? Remote shells and folders on " + root.this-lower + " stop now. Turning it off needs " + root.proof + ".";
+                                                font-size: TypeSize.small;
+                                                color: Theme.warn-text;
+                                                wrap: word-wrap;
+                                                accessible-role: AccessibleRole.text;
+                                            }
+                                            if !(root.lock-confirm && root.me-lock == 0): Text {
                                                 text: root.me-lock-busy ? "Waiting for " + root.proof + "… Cancel at its prompt to keep lockdown on."
                                                     : root.me-lock == 1 ? "No remote shell, command or folder reaches " + root.this-lower + ", whatever is granted. Files still arrive."
                                                     : "Remote shells, commands and folders work as you granted them. Turn it on if " + root.this-lower + " may be at risk.";
@@ -1860,11 +1870,29 @@ export component AppWindow inherits Window {
                                         }
                                         VerticalLayout {
                                             alignment: center;
-                                            if root.me-lock == 0: Button {
-                                                text: "Turn on";
-                                                spoken: "Turn lockdown on for " + root.this-lower;
+                                            if root.me-lock == 0 && !root.lock-confirm: Button {
+                                                text: "Turn on…";
+                                                spoken: "Turn lockdown on for " + root.this-lower + ": asks first";
                                                 clicked => {
-                                                    root.lockdown-on();
+                                                    root.lock-confirm = true;
+                                                }
+                                            }
+                                            if root.me-lock == 0 && root.lock-confirm: HorizontalLayout {
+                                                spacing: Space.s8;
+                                                Button {
+                                                    text: "Cancel";
+                                                    enabled: !root.me-lock-on-busy;
+                                                    clicked => {
+                                                        root.lock-confirm = false;
+                                                    }
+                                                }
+                                                Button {
+                                                    text: "Turn on";
+                                                    enabled: !root.me-lock-on-busy;
+                                                    spoken: "Turn lockdown on for " + root.this-lower + " now";
+                                                    clicked => {
+                                                        root.lockdown-on();
+                                                    }
                                                 }
                                             }
                                             if root.me-lock == 1: Button {
@@ -3191,7 +3219,7 @@ export component AppWindow inherits Window {
                         }
                         Text {
                             text: root.key-copied
-                                ? "Copied. Paste it on the device that joins, then clear your clipboard. It can't be shown again after you close this."
+                                ? "Copied. Paste it on the device that joins; the clipboard forgets it after a minute. It can't be shown again after you close this."
                                 : "It is shown only now: copy it before you close this. Anyone who holds it can join a device.";
                             font-size: TypeSize.small;
                             color: root.key-copied ? Theme.ok : Theme.warn-text;

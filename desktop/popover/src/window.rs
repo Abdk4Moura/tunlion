@@ -90,6 +90,11 @@ pub struct State {
     /// The join key just made, until its sheet closes (bridge::join_key:
     /// never logged; its bytes are wiped on drop).
     join_key: Option<bridge::join_key::JoinKey>,
+    /// The key's copy on the clipboard, cleared after a minute (or when the
+    /// window closes) if the clipboard still holds it.
+    clip: Option<crate::secret_clip::Stamp>,
+    /// `set lockdown on` is under way: a second press waits.
+    lock_on_busy: bool,
     pinned: Option<i32>,
     focus: Option<i32>,
     /// Updated in place, so a row's controls keep their focus on a refresh.
@@ -183,6 +188,8 @@ impl State {
             temp_open: false,
             lock_busy: None,
             join_key: None,
+            clip: None,
+            lock_on_busy: false,
             pinned: None,
             focus: None,
             asks: Rc::new(VecModel::default()),
@@ -1173,6 +1180,7 @@ impl Ctx {
         }
         ui.set_menu_open(false);
         ui.set_details_open(false);
+        ui.set_lock_confirm(false);
         ui.set_grant_step(0);
         ui.set_grant_done("".into());
         ui.set_send(0);
@@ -1602,6 +1610,28 @@ fn make_key(c: &Ctx) {
     );
 }
 
+/// Empty the clipboard if it still holds the join key this window copied.
+fn clear_clip(c: &Ctx) {
+    if let Some(stamp) = c.st.borrow_mut().clip.take() {
+        crate::secret_clip::clear_if_unchanged(&stamp);
+    }
+}
+
+/// Drop the join key, lift the capture block and clear its clipboard copy:
+/// when its sheet closes, and when the window does.
+fn forget_key(c: &Ctx, clear_clipboard: bool) {
+    let had = c.st.borrow_mut().join_key.take().is_some();
+    if had && let Some(ui) = c.ui.upgrade() {
+        ui.set_key_shown("".into());
+        ui.set_key_masked("".into());
+        ui.set_key_copied(false);
+        crate::keep_out_of_captures(ui.window(), false);
+    }
+    if clear_clipboard {
+        clear_clip(c);
+    }
+}
+
 /// The longest the window waits for an approval at the Touch ID prompt.
 const APPROVE_SECS: u64 = 90;
 
@@ -1749,7 +1779,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let name = c.st.borrow().sel.clone();
             c.say(3, format!("Opening folders on {name}…"));
             let n2 = name.clone();
-            c.run(vec!["mount".into(), name.clone()], move |c, r| match r {
+            c.run(vec!["mount".into(), "--".into(), name.clone()], move |c, r| match r {
                 Some((0, said)) => {
                     let line = wm::said_line(&said);
                     let dir = home().map(|h| format!("{h}/Tunlion Mounts/{n2}")).unwrap_or_default();
@@ -1773,7 +1803,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         ui.on_ask_for_hour(move || {
             let name = c.st.borrow().sel.clone();
             let n2 = name.clone();
-            c.run(vec!["shell".into(), name, "--request".into(), "--for".into(), "1h".into()], move |c, r| match r {
+            c.run(vec!["shell".into(), "--request".into(), "--for".into(), "1h".into(), "--".into(), name], move |c, r| match r {
                 Some((0, said)) => c.say(1, {
                     let l = wm::said_line(&said);
                     if l.is_empty() { format!("Asked {n2} for a shell for 1 hour.") } else { l }
@@ -1818,37 +1848,39 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         ui.on_reveal_key(move |show| {
             let Some(ui) = c.ui.upgrade() else { return };
             let s = c.st.borrow();
+            // One copy, in the SharedString the Text draws; Hide replaces it.
             let shown = match (&s.join_key, show) {
-                (Some(k), true) => k.secret().to_string(),
-                _ => String::new(),
+                (Some(k), true) => SharedString::from(k.secret()),
+                _ => SharedString::default(),
             };
-            ui.set_key_shown(shown.into());
+            ui.set_key_shown(shown);
         });
     }
     {
         let c = c.clone();
         ui.on_copy_key(move || {
             let Some(ui) = c.ui.upgrade() else { return };
-            // Copied from State; never through a toast, a status line or a log.
-            let ok = c.st.borrow().join_key.as_ref().is_some_and(|k| copy_text(k.secret()));
-            ui.set_key_copied(ok);
-            if !ok {
+            // Copied from State, marked for clipboard managers and the OS's
+            // history to skip (secret_clip); never through a toast, a status
+            // line or a log. Cleared after a minute if still there.
+            let stamp = c.st.borrow().join_key.as_ref().and_then(|k| crate::secret_clip::copy_secret(k.secret()));
+            ui.set_key_copied(stamp.is_some());
+            if stamp.is_none() {
                 c.say(2, "Couldn't copy here. Reveal the key and copy it by hand.");
+                return;
             }
+            c.st.borrow_mut().clip = stamp;
+            let c2 = c.clone();
+            slint::Timer::single_shot(Duration::from_secs(60), move || clear_clip(&c2));
         });
     }
     {
         let c = c.clone();
         ui.on_sheet_changed(move |sheet| {
-            if sheet != "keyshow" && c.st.borrow().join_key.is_some() {
+            if sheet != "keyshow" {
                 // The key goes with its sheet: wiped, and no longer shown.
-                c.st.borrow_mut().join_key = None;
-                if let Some(ui) = c.ui.upgrade() {
-                    ui.set_key_shown("".into());
-                    ui.set_key_masked("".into());
-                    ui.set_key_copied(false);
-                    crate::keep_out_of_captures(ui.window(), false);
-                }
+                // Its clipboard copy keeps its minute.
+                forget_key(&c, false);
             }
             if sheet == "" {
                 if let Some(ui) = c.ui.upgrade() {
@@ -1882,11 +1914,25 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     {
         let c = c.clone();
         ui.on_lockdown_on(move || {
+            if c.st.borrow().lock_on_busy {
+                return;
+            }
+            c.st.borrow_mut().lock_on_busy = true;
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_me_lock_on_busy(true);
+            }
             let here = crate::lower_first(&c.st.borrow().here);
-            c.run(bridge::lockdown::on_argv(), move |c, r| match r {
+            c.run(bridge::lockdown::on_argv(), move |c, r| {
+                c.st.borrow_mut().lock_on_busy = false;
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.set_me_lock_on_busy(false);
+                    ui.set_lock_confirm(false);
+                }
+                match r {
                 Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
                 Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
                 None => c.say(2, "Couldn't confirm lockdown; check tl set lockdown."),
+                }
             });
         });
     }
@@ -2428,6 +2474,14 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     {
         let c = c.clone();
         ui.window().on_close_requested(move || {
+            // A join key on screen goes with the window, and its clipboard
+            // copy too: no timer outlives the window.
+            if let Some(ui) = c.ui.upgrade()
+                && ui.get_sheet().starts_with("key")
+            {
+                ui.set_sheet("".into());
+            }
+            forget_key(&c, true);
             let shared: common::Shared = common::read_json(&common::state_file("state.json")).unwrap_or_default();
             let mut p = common::prefs();
             if p.first_close_seen || !common::tray_running() || shared.no_tray {
@@ -2495,6 +2549,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("D/lockwait", false),
     ("D/thislock", false),
     ("D/thisoff", false),
+    ("D/thisconfirm", false),
     ("A/pop", false),
     ("A/menu", false),
     ("A/details", false),
@@ -2782,7 +2837,10 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             sel(&c, "studio", true);
             c.st.borrow_mut().lock_busy = Some(Some("studio".into()));
         }
-        "thislock" | "thisoff" => sel(&c, "this", false),
+        "thislock" | "thisoff" | "thisconfirm" => {
+            sel(&c, "this", false);
+            ui.set_lock_confirm(key == "thisconfirm");
+        }
         _ => {}
     }
     if key == "noend" {

@@ -14,6 +14,7 @@
 //! app's native window (`window`, `--window`) shares.
 
 pub mod bridge;
+pub mod secret_clip;
 #[cfg(feature = "renders")]
 pub mod headless;
 pub mod model;
