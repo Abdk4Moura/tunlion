@@ -1,13 +1,13 @@
 package com.tunlion.android
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private var feedbackEnabled by mutableStateOf(true)
     private var feedbackImage by mutableStateOf<android.graphics.Bitmap?>(null)
     private var capturing = false
@@ -32,8 +32,10 @@ class MainActivity : ComponentActivity() {
                         if (enabled && resumed) shake.start()
                     }, onFeedback = { openFeedback() }, onSensitiveScreen = { sensitiveScreen = it },
                     demoScreen = if (core is NativeTunlionCore) null else intent.getStringExtra("tl.demo.screen"))
+                val review = remember { reviewHook((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) }
                 feedbackImage?.let { image ->
-                    FeedbackEditor(image, onDismiss = { feedbackImage = null },
+                    if (review != null) review.Editor(image, CurrentScreen.name, onDismiss = { feedbackImage = null })
+                    else FeedbackEditor(image, onDismiss = { feedbackImage = null },
                         onShare = { crop, comment -> shareFeedback(this, crop, comment) })
                 }
             }

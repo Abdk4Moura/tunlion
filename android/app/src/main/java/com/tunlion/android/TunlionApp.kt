@@ -120,7 +120,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
-    LaunchedEffect(currentEntry?.id) { notice = null }
+    LaunchedEffect(currentEntry?.id) {
+        notice = null
+        CurrentScreen.name = currentEntry?.destination?.route ?: "HOME"
+    }
 
     fun navigate(to: Screen) {
         if (to == Screen.HOME) {
@@ -539,6 +542,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onClick = openNotifications)
                             }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
+                            if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup()
                             SettingGroup("Experimental") {
                                 SettingRow("Shake to give feedback", detail = "Select a section and tell us what should change.",
                                     onClick = { onFeedbackEnabled(!feedbackEnabled) }) {
@@ -786,8 +790,16 @@ private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit)
     // Two steps: the words, then a check of three of them (spec R-A). Same destination, so
     // FLAG_SECURE and the pending identity stay in force across both.
     var checking by rememberSaveable { mutableStateOf(false) }
+    var offering by rememberSaveable { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    if (offering) {
+        SealOffer(phrase, busy, onDone = onConfirm)
+        return
+    }
     if (checking) {
-        RecoveryCheck(phrase, busy, onShowAgain = { checking = false }, onConfirm = onConfirm)
+        RecoveryCheck(phrase, busy, onShowAgain = { checking = false },
+            // A sealed copy is offered only where a strong biometric can guard it.
+            onConfirm = { if (SealedPhrase.available(context)) offering = true else onConfirm() })
         return
     }
     Title("Keep these words\nsomewhere safe.", "They recover your identity. They are shown only during setup and are never included in feedback captures.")

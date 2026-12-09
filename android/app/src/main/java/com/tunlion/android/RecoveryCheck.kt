@@ -73,3 +73,55 @@ internal fun RecoveryCheck(phrase: String, busy: Boolean, onShowAgain: () -> Uni
     TextButton(onClick = onShowAgain, enabled = !busy) { Text(RecoveryStrings.SHOW_AGAIN, color = tl.ink) }
 }
 
+
+/** The opt-in after the check (spec R-D): the default is no copy. */
+@Composable
+internal fun SealOffer(phrase: String, busy: Boolean, onDone: () -> Unit) {
+    val tl = LocalTl.current
+    val activity = androidx.compose.ui.platform.LocalContext.current as? androidx.fragment.app.FragmentActivity
+    var line by remember { mutableStateOf<String?>(null) }
+    var sealing by remember { mutableStateOf(false) }
+    Text(SealStrings.OFFER_TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
+    Text(SealStrings.OFFER_BODY, style = TlType.body, color = tl.sub)
+    line?.let { Text(it, style = TlType.small, color = tl.ink, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+    PrimaryButton(SealStrings.NOT_NOW, busy || sealing, onClick = onDone)
+    OutlinedButton(onClick = {
+        val a = activity ?: return@OutlinedButton
+        sealing = true
+        SealedPhrase.seal(a, phrase) { ok -> sealing = false; if (ok) onDone() else line = SealStrings.CANCELLED }
+    }, enabled = !busy && !sealing && activity != null, shape = Radii.control,
+        border = androidx.compose.foundation.BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+        Text(SealStrings.KEEP, color = tl.ink)
+    }
+}
+
+/** Settings > Recovery words: the sealed copy, shown or removed with a fingerprint. */
+@Composable
+internal fun RecoveryWordsGroup() {
+    val tl = LocalTl.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val activity = context as? androidx.fragment.app.FragmentActivity
+    var has by remember { mutableStateOf(SealedPhrase.has(context)) }
+    var shown by remember { mutableStateOf<String?>(null) }
+    var line by remember { mutableStateOf<String?>(null) }
+    SettingGroup("Recovery words") {
+        SettingRow(SealStrings.ROW, if (has) "On" else "Off", detail = if (has) null else SealStrings.ROW_OFF_DETAIL)
+        if (has) {
+            Hairline()
+            SettingRow(SealStrings.SHOW, onClick = { activity?.let { a -> SealedPhrase.open(a) { words -> if (words != null) shown = words else line = SealStrings.CANCELLED } } })
+            Hairline()
+            SettingRow(SealStrings.REMOVE, onClick = { SealedPhrase.remove(context); has = false; line = SealStrings.REMOVED })
+        }
+    }
+    line?.let { Text(it, style = TlType.small, color = tl.sub, modifier = Modifier.padding(horizontal = 4.dp)) }
+    shown?.let { words ->
+        // The words on screen: kept out of screenshots and recents while shown.
+        DisposableEffect(Unit) {
+            activity?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            onDispose { activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+        }
+        AlertDialog(onDismissRequest = { shown = null }, confirmButton = { TextButton(onClick = { shown = null }) { Text("Done", color = tl.ink) } },
+            title = { Text("Your recovery words") },
+            text = { Text(words.split(" ").mapIndexed { i, w -> "${i + 1}. $w" }.joinToString("\n"), style = TlType.mono.copy(fontSize = 15.sp)) })
+    }
+}
