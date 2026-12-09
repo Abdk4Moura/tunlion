@@ -48,9 +48,6 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: cargo test (linux, cli)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -183,28 +180,11 @@ jobs:
   # explicitly rather than globbing, so adding a crate is a deliberate act that
   # shows up in review. tunlion-peerloop is a shard of its own because its test
   # harness alone is about as long to compile as every other crate together.
-
-      # FAIL FAST: a red job cancels this push's other workflow runs
-      # (scripts/ci_fail_fast.sh: a red push cannot merge and the next push
-      # runs everything, so no gate leaves what a merge needs).
-      - name: Cancel this push's other runs (fail fast)
-        if: failure() && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash scripts/ci_fail_fast.sh
-
-
   test-crates-peerloop:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false' }}
     name: crate tests (linux, peerloop)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -326,28 +306,11 @@ jobs:
 
 
   # The other crates; same steps, its own runner and its own impact output.
-
-      # FAIL FAST: a red job cancels this push's other workflow runs
-      # (scripts/ci_fail_fast.sh: a red push cannot merge and the next push
-      # runs everything, so no gate leaves what a merge needs).
-      - name: Cancel this push's other runs (fail fast)
-        if: failure() && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash scripts/ci_fail_fast.sh
-
-
   test-crates-rest:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.crates_rest != 'false' }}
     name: crate tests (linux, rest)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -472,28 +435,11 @@ jobs:
   # userspace netstack bind/dial with no TUN, verified-peer resolution through
   # PeerLink, kernel-start honesty and the moved route / exit-route tests. This
   # is the exact-head gate for the library API.
-
-      # FAIL FAST: a red job cancels this push's other workflow runs
-      # (scripts/ci_fail_fast.sh: a red push cannot merge and the next push
-      # runs everything, so no gate leaves what a merge needs).
-      - name: Cancel this push's other runs (fail fast)
-        if: failure() && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash scripts/ci_fail_fast.sh
-
-
   test-l3:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false' }}
     name: l3 library tests (linux)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -569,20 +515,6 @@ jobs:
   # changes job said why: `rust=false` (the diff cannot touch the CLI) or the
   # shard's own impact output is `false` (scripts/ci_impact.py). Those outputs
   # fail open, so an empty one never excuses a skip.
-
-      # FAIL FAST: a red job cancels this push's other workflow runs
-      # (scripts/ci_fail_fast.sh: a red push cannot merge and the next push
-      # runs everything, so no gate leaves what a merge needs).
-      - name: Cancel this push's other runs (fail fast)
-        if: failure() && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash scripts/ci_fail_fast.sh
-
-
   test-linux:
     needs: [changes, test, test-crates-peerloop, test-crates-rest, test-l3]
     if: ${{ always() }}
@@ -618,9 +550,6 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     name: cargo test (windows, cli)
     runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -675,28 +604,11 @@ jobs:
   # `cargo test` in cli/ builds path dependencies but does not run their
   # tests. The Linux shards have the explicit local-crates loop; without this
   # job the Windows-specific arms in a path dependency would run nowhere.
-
-      # FAIL FAST: a red job cancels this push's other workflow runs
-      # (scripts/ci_fail_fast.sh: a red push cannot merge and the next push
-      # runs everything, so no gate leaves what a merge needs).
-      - name: Cancel this push's other runs (fail fast)
-        if: failure() && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash scripts/ci_fail_fast.sh
-
-
   test-windows-crates:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.windows_crates != 'false' }}
     name: crate tests (windows)
     runs-on: windows-latest
-    permissions:
-      contents: read
-      actions: write
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -780,20 +692,6 @@ jobs:
         run: sccache --show-stats
 
   # The required check for Windows; same rule as `cargo test (linux)`.
-
-      # FAIL FAST: a red job cancels this push's other workflow runs
-      # (scripts/ci_fail_fast.sh: a red push cannot merge and the next push
-      # runs everything, so no gate leaves what a merge needs).
-      - name: Cancel this push's other runs (fail fast)
-        if: failure() && github.event_name == 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: bash scripts/ci_fail_fast.sh
-
-
   test-windows:
     needs: [changes, test-windows-cli, test-windows-crates]
     if: ${{ always() }}
@@ -1075,3 +973,15 @@ jobs:
         working-directory: cli
         shell: bash
         run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
+
+  # Fail fast on a red push, and re-run what that cancelled once a re-run
+  # passes (fail-fast.yml says why this removes nothing a merge needs). The
+  # only job here with actions: write; it runs no pull request code.
+  fail-fast:
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/fail-fast.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') }}
