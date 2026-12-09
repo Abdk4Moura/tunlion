@@ -44,47 +44,46 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
+      # actions/github-script runs on the runner's own Node, so this step
+      # needs no gh, jq or shell tools and works on any light runner (the
+      # macOS one today, a Linux one later).
       - name: Cancel this push's other runs, or restore them after a passing re-run
-        shell: bash
+        uses: actions/github-script@v7
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          ATTEMPT: ${{ github.run_attempt }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           FAILED: ${{ inputs.failed }}
           OPT_OUT: ${{ contains(github.event.pull_request.labels.*.name, 'ci-no-fail-fast') }}
-        run: |
-          set -uo pipefail
-          if [ "$OPT_OUT" = true ]; then echo "fail-fast: the pull request opts out (ci-no-fail-fast)"; exit 0; fi
-          if [ -z "$HEAD_SHA" ]; then echo "fail-fast: no pull request head; nothing to do"; exit 0; fi
-          list() {  # $1 = jq filter on a run
-            gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
-              --jq ".workflow_runs[] | select(.event == \"pull_request\" and .id != $RUN_ID) | select($1) | \"\(.id)\t\(.name)\""
-          }
-          n=0
-          if [ "$FAILED" = true ]; then
-            runs=$(list '.status == "queued" or .status == "in_progress" or .status == "waiting" or .status == "pending" or .status == "requested"') \
-              || { echo "fail-fast: could not list runs; nothing cancelled"; exit 0; }
-            while IFS=$'\t' read -r id name; do
-              [ -n "$id" ] || continue
-              if gh api -X POST "repos/$REPO/actions/runs/$id/cancel" >/dev/null 2>&1; then
-                echo "fail-fast: cancelled '$name' (run $id)"; n=$((n + 1))
-              fi
-            done <<<"$runs"
-            echo "fail-fast: a job failed; cancelled $n other run(s) of $HEAD_SHA. A passing re-run of this workflow re-runs them."
-          elif [ "$ATTEMPT" -gt 1 ]; then
-            runs=$(list '.status == "completed" and .conclusion == "cancelled"') \
-              || { echo "::error::fail-fast: could not list cancelled runs to re-run them"; exit 1; }
-            while IFS=$'\t' read -r id name; do
-              [ -n "$id" ] || continue
-              if gh api -X POST "repos/$REPO/actions/runs/$id/rerun" >/dev/null 2>&1; then
-                echo "fail-fast: re-running '$name' (run $id), cancelled earlier on this commit"; n=$((n + 1))
-              else
-                echo "::error::fail-fast: could not re-run cancelled '$name' (run $id); re-run it by hand"; exit 1
-              fi
-            done <<<"$runs"
-            echo "fail-fast: this re-run passed; re-ran $n cancelled run(s) of $HEAD_SHA"
-          else
-            echo "fail-fast: nothing failed; nothing to do"
-          fi
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const runId = context.runId;
+            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT || '1');
+            const sha = context.payload.pull_request && context.payload.pull_request.head.sha;
+            if (process.env.OPT_OUT === 'true') { core.info('fail-fast: the pull request opts out (ci-no-fail-fast)'); return; }
+            if (!sha) { core.info('fail-fast: no pull request head; nothing to do'); return; }
+            const runs = (await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+              { owner, repo, head_sha: sha, event: 'pull_request', per_page: 100 }))
+              .filter(r => r.id !== runId);
+            let n = 0;
+            if (process.env.FAILED === 'true') {
+              const active = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+              for (const r of runs.filter(r => active.has(r.status))) {
+                try {
+                  await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: r.id });
+                  core.info(`fail-fast: cancelled '${r.name}' (run ${r.id})`); n++;
+                } catch (e) { core.info(`fail-fast: could not cancel '${r.name}' (run ${r.id}): ${e.message}`); }
+              }
+              core.info(`fail-fast: a job failed; cancelled ${n} other run(s) of ${sha}. A passing re-run of this workflow re-runs them.`);
+            } else if (attempt > 1) {
+              for (const r of runs.filter(r => r.status === 'completed' && r.conclusion === 'cancelled')) {
+                try {
+                  await github.rest.actions.reRunWorkflow({ owner, repo, run_id: r.id });
+                  core.info(`fail-fast: re-running '${r.name}' (run ${r.id}), cancelled earlier on this commit`); n++;
+                } catch (e) {
+                  core.setFailed(`fail-fast: could not re-run cancelled '${r.name}' (run ${r.id}); re-run it by hand: ${e.message}`);
+                  return;
+                }
+              }
+              core.info(`fail-fast: this re-run passed; re-ran ${n} cancelled run(s) of ${sha}`);
+            } else {
+              core.info('fail-fast: nothing failed; nothing to do');
+            }
