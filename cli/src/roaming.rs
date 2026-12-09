@@ -67,6 +67,11 @@ pub(crate) fn kind_words(transport: Transport, synced: bool) -> (&'static str, &
     }
 }
 
+/// Said when a synced passkey is added, before the phrase approves it (owner
+/// decision: synced passkeys are allowed, with this warning).
+pub(crate) const SYNCED_WARNING: &str = "This passkey syncs through your Apple or Google account. Anyone who can use that account's \
+     passkeys can approve owner actions, so don't add it to a shared group.";
+
 /// The live roaming keys: rank-2 P-256 passkeys whose deciding declaration
 /// names no holder, in the order they are offered. `last_used` (from this
 /// device's local state) goes first; the rest keep the list's order. Pure.
@@ -321,6 +326,8 @@ pub(crate) struct LiveState {
     pub(crate) note: Option<&'static str>,
     /// The helper said it is checking Bluetooth and has not said the result.
     pub(crate) probing: bool,
+    /// The security key failed before it was chosen: only the phone is left.
+    pub(crate) key_failed: bool,
 }
 
 impl LiveState {
@@ -343,6 +350,14 @@ impl LiveState {
                 self.qr = None;
                 self.phone_connected = true;
             }
+            // The person touched the security key: the phone is no longer
+            // offered, and what follows is the key's.
+            Event::KeySelected => {
+                self.qr = None;
+                self.phone_offered = false;
+                self.note = None;
+            }
+            Event::KeyError if self.qr.is_some() => self.key_failed = true,
             // The scan or the tunnel failed before the phone connected: the
             // code is useless now; the security key is still offered.
             Event::PhoneError if !self.phone_connected && self.qr.is_some() => {
@@ -366,7 +381,15 @@ impl LiveState {
 /// The one live line while both a security key and a phone are offered, or
 /// the phone is connected. Pure.
 pub(crate) fn phone_line(purpose: Purpose, connected: bool) -> &'static str {
+    phone_line_for(purpose, connected, false)
+}
+
+/// The live line for the phone, and for the phone alone once the security
+/// key has failed. Pure.
+pub(crate) fn phone_line_for(purpose: Purpose, connected: bool, key_failed: bool) -> &'static str {
     match (purpose, connected) {
+        (Purpose::Add, false) if key_failed => "Scan this code with your phone. Esc to go back.",
+        (Purpose::Approve, false) if key_failed => "Scan this code with your phone to approve. Esc to use another way.",
         (Purpose::Add, false) => "Touch your security key, or scan this code with your phone. Esc to go back.",
         (Purpose::Approve, false) => "Touch your security key, or scan this code with your phone to approve. Esc to use another way.",
         (Purpose::Add, true) => "Your phone is connected. Follow the steps on your phone. Esc to go back.",
@@ -385,7 +408,7 @@ pub(crate) fn live_rows(purpose: Purpose, st: &LiveState, qr_rows: Option<Vec<St
         match qr_rows {
             Some(code) => {
                 rows.extend(code);
-                rows.push(format!("  {}", phone_line(purpose, false)));
+                rows.push(format!("  {}", phone_line_for(purpose, false, st.key_failed)));
                 rows.push("  Keep the phone near this computer: they check over Bluetooth that they are close.".to_string());
             }
             // The code would be cut off: the security key alone, and how
@@ -630,6 +653,11 @@ pub(crate) async fn add_cmd(
         cred: Credential { kind: CredKind::Passkey, key: signer(&public), label: label.clone(), held_on: None },
     };
     if !json_output {
+        // A synced passkey: said before the phrase is asked for, so the
+        // owner can still back out (Esc at the phrase prompt).
+        if is_synced(&auth_data) {
+            ui::say(&format!("  {SYNCED_WARNING}"));
+        }
         ui::say(&format!("  Your {kind_word} is ready. The recovery phrase approves adding it."));
     }
     let signed = crate::owner_proof::sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)
@@ -1089,6 +1117,27 @@ mod tests {
         let (st, r) = rows(Purpose::Add, &[Event::BluetoothProbe, Event::NoBluetooth, Event::WaitingForKey], None);
         assert!(!st.phone_offered && st.note.is_none());
         assert_eq!(r, ["  Insert your security key. Esc to go back."], "no Bluetooth: no word about it");
+    }
+
+    /// A touch on the security key while the code shows takes the phone
+    /// away; a key that fails before it is chosen leaves the phone alone.
+    #[test]
+    fn choosing_the_key_or_losing_it_changes_what_is_offered() {
+        let code = Some(vec!["  ##".to_string()]);
+        let qr = Event::Qr("FIDO:/1".into());
+        let (st, r) = rows(Purpose::Add, &[qr.clone(), Event::Touch, Event::KeySelected, Event::Touch], code.clone());
+        assert!(st.qr.is_none() && !st.phone_offered);
+        assert_eq!(r, ["  Touch your security key. Esc to go back."]);
+        let (st, r) = rows(Purpose::Approve, &[qr, Event::Touch, Event::KeyError], code);
+        assert!(st.key_failed);
+        assert_eq!(r[1], "  Scan this code with your phone to approve. Esc to use another way.");
+    }
+
+    #[test]
+    fn the_synced_warning_names_the_account_and_the_risk() {
+        assert!(SYNCED_WARNING.contains("Apple or Google account"));
+        assert!(SYNCED_WARNING.contains("don't add it to a shared group"));
+        assert!(!SYNCED_WARNING.contains("tunlion "), "prose only, no command");
     }
 
     #[test]

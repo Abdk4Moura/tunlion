@@ -103,6 +103,12 @@ pub(crate) enum Event {
     /// The helper is checking Bluetooth, and then found none.
     BluetoothProbe,
     NoBluetooth,
+    /// A phone was offered too and the person touched the security key:
+    /// the phone is no longer offered.
+    KeySelected,
+    /// The security key failed before it was chosen; the phone is still
+    /// offered.
+    KeyError,
     /// The system's own dialog is up (Windows): it asks for the PIN and the
     /// touch, and offers the phone.
     SystemPrompt,
@@ -127,6 +133,8 @@ pub(crate) fn parse_line(line: &str) -> Option<std::result::Result<Event, Value>
         "bluetooth_denied" => Event::BluetoothDenied,
         "bluetooth_probe" => Event::BluetoothProbe,
         "no_bluetooth" => Event::NoBluetooth,
+        "key_selected" => Event::KeySelected,
+        "key_error" => Event::KeyError,
         _ => return None,
     }))
 }

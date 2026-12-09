@@ -25,7 +25,7 @@ use libwebauthn::ops::webauthn::{
 };
 use libwebauthn::pin::PinNotSetReason;
 use libwebauthn::proto::CtapError;
-use libwebauthn::transport::hid::list_devices;
+use libwebauthn::transport::hid::{list_devices, HidDevice};
 use libwebauthn::transport::hybrid::channel::{HybridUxUpdate, PxpUpdate};
 use libwebauthn::transport::hybrid::qr_code_device::{PxpQrCodeDevice, PxpTransports, QrCodeOperationHint};
 use libwebauthn::transport::{Channel as _, ChannelSettings, Device};
@@ -33,7 +33,7 @@ use libwebauthn::webauthn::{WebAuthn, WebAuthnError};
 use libwebauthn::UvUpdate;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 #[derive(Deserialize)]
 struct Request {
@@ -238,11 +238,14 @@ fn from_phone(reason: &'static str) -> &'static str {
     }
 }
 
-/// The security key side: wait for a key to be plugged in (saying so once),
-/// then run the ceremony on it. Dropping this future (the phone answered
-/// first, or Esc) drops the channel, which sends CTAPHID_CANCEL, so the key
-/// stops waiting for a touch.
-async fn usb_side(req: &Request, pins: Pins, engaged: &AtomicBool) -> Res {
+/// The security key side, first half: wait for a key to be plugged in
+/// (saying so once), then, when a phone is offered too, for a touch that
+/// selects it (CTAP 2.1 selection, as browsers do), so a key that stays
+/// plugged in does not win the race by being there. With no phone offered
+/// the key is taken as found, and the ceremony asks for its touch. Dropping
+/// this future (the phone answered first, or Esc) drops the channel, which
+/// sends CTAPHID_CANCEL.
+async fn select_key(phone: watch::Receiver<Option<bool>>) -> Result<HidDevice, (&'static str, String)> {
     let mut said = false;
     let mut device = loop {
         let found = list_devices().await.unwrap_or_default();
@@ -255,8 +258,48 @@ async fn usb_side(req: &Request, pins: Pins, engaged: &AtomicBool) -> Res {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    // A key is here: from now on it keeps its own window for the touch.
-    engaged.store(true, Ordering::SeqCst);
+    if !phone_offered(phone).await {
+        return Ok(device);
+    }
+    {
+        let mut channel = device.channel(ChannelSettings::default()).await.map_err(|e| ("failed", e.to_string()))?;
+        say(json!({"event": "touch"}));
+        loop {
+            // The key's own selection window; it is asked again until the
+            // race ends.
+            match channel.blink_and_wait_for_user_presence(KEY_SELECTION_WINDOW).await {
+                Ok(true) => break,
+                Ok(false) => tokio::time::sleep(Duration::from_millis(300)).await,
+                Err(e) => return Err(("failed", e.to_string())),
+            }
+        }
+    }
+    Ok(device)
+}
+
+/// How long one selection request waits for a touch before it is repeated.
+const KEY_SELECTION_WINDOW: Duration = Duration::from_secs(30);
+
+/// Once a phone has connected, its ceremony ends after this long whatever
+/// libwebauthn's per-message timeouts allow.
+const PHONE_CAP: Duration = Duration::from_secs(120);
+
+/// Whether the phone side offers a phone: waits for its decision (the
+/// Bluetooth check), which is quick except for macOS's first permission
+/// prompt. A phone side that ended without deciding offers none.
+async fn phone_offered(mut phone: watch::Receiver<Option<bool>>) -> bool {
+    loop {
+        if let Some(offered) = *phone.borrow() {
+            return offered;
+        }
+        if phone.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// The security key side, second half: the ceremony on the selected key.
+async fn run_key(mut device: HidDevice, req: &Request, pins: Pins) -> Res {
     let mut channel = device.channel(ChannelSettings::default()).await.map_err(|e| ("failed", e.to_string()))?;
     let mut ux = channel.get_ux_update_receiver();
     tokio::spawn(async move {
@@ -313,7 +356,7 @@ enum PhoneOut {
 /// the CLI draws it), wait for the phone's proximity advert and tunnel, then
 /// run the ceremony on it. `required`: the request asked for the phone only,
 /// so a phone that cannot be offered is the result.
-async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) -> PhoneOut {
+async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>, decided: &watch::Sender<Option<bool>>) -> PhoneOut {
     // Said before Bluetooth is touched: on macOS a terminal app that may not
     // ask for Bluetooth gets this process killed right here, and the CLI,
     // seeing the probe never end, runs the security key alone.
@@ -339,6 +382,7 @@ async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) ->
             if other != Bluetooth::Absent {
                 say(json!({"event": event}));
             }
+            let _ = decided.send(Some(false));
             return PhoneOut::Unavailable;
         }
     }
@@ -350,10 +394,12 @@ async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) ->
                 return PhoneOut::Done(Err(("phone_failed", format!("{e:?}"))));
             }
             say(json!({"event": "phone_error", "detail": format!("{e:?}")}));
+            let _ = decided.send(Some(false));
             return PhoneOut::Unavailable;
         }
     };
     say(json!({"event": "qr", "url": device.qr_code.to_string()}));
+    let _ = decided.send(Some(true));
     // The channel connects lazily: the scan for the phone's advert and the
     // tunnel run inside the ceremony below, and `Connected` says they are up.
     let mut channel = match device.channel(ChannelSettings::default()).await {
@@ -366,7 +412,10 @@ async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) ->
             return PhoneOut::Unavailable;
         }
     };
-    let connected = Arc::new(AtomicBool::new(false));
+    let connected = Arc::new(tokio::sync::Notify::new());
+    // Read after the ceremony, without racing the task below: every update
+    // sent before the ceremony returned is in this receiver.
+    let mut seen = channel.get_ux_update_receiver();
     let mut ux = channel.get_ux_update_receiver();
     let (on_connect, waiting) = (connected.clone(), engaged.clone());
     tokio::spawn(async move {
@@ -377,7 +426,7 @@ async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) ->
                 HybridUxUpdate::UvUpdate(_) => {}
                 HybridUxUpdate::PxpUpdate(PxpUpdate::Connected) => {
                     // From now on the phone keeps its own window.
-                    on_connect.store(true, Ordering::SeqCst);
+                    on_connect.notify_one();
                     waiting.store(true, Ordering::SeqCst);
                     say(json!({"event": "phone_connected"}))
                 }
@@ -386,16 +435,48 @@ async fn phone_side(req: &Request, required: bool, engaged: &Arc<AtomicBool>) ->
             }
         }
     });
-    let res = ceremony!(channel, req, "phone").map_err(|(r, d)| (from_phone(r), d));
+    // Once connected, the phone has PHONE_CAP to answer.
+    let cap = async {
+        connected.notified().await;
+        tokio::time::sleep(PHONE_CAP).await;
+    };
+    let res = tokio::select! {
+        r = async { ceremony!(channel, req, "phone") } => r,
+        _ = cap => Err(("timeout", "the phone did not answer in time".to_string())),
+    };
     channel.close().await;
-    // A phone that never connected (the scan or the tunnel failed) ends
-    // nothing: the security key is still offered. Once connected, what the
-    // phone answers is the result.
-    if res.is_err() && !required && !connected.load(Ordering::SeqCst) {
-        say(json!({"event": "phone_error", "detail": res.err().map(|(_, d)| d).unwrap_or_default()}));
-        return PhoneOut::Unavailable;
+    let mut was_connected = false;
+    loop {
+        match seen.try_recv() {
+            Ok(HybridUxUpdate::PxpUpdate(PxpUpdate::Connected)) => was_connected = true,
+            Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => break,
+        }
     }
-    PhoneOut::Done(res)
+    match phone_ending(res, was_connected, required) {
+        Some(res) => PhoneOut::Done(res),
+        None => {
+            say(json!({"event": "phone_error", "detail": "the phone did not connect"}));
+            PhoneOut::Unavailable
+        }
+    }
+}
+
+/// What a phone ceremony's end means for the race. A phone that never
+/// connected and gave no answer of its own (the scan or the tunnel failed)
+/// ends nothing: `None`, the security key is still offered. An answer from
+/// the phone (a decline, a timeout it reports, a result), or any end once it
+/// connected, is the result, with the phone's reasons. Pure.
+fn phone_ending(res: Res, connected: bool, required: bool) -> Option<Res> {
+    let answered = match &res {
+        Ok(_) => true,
+        // "failed": a transport error, not the phone's answer.
+        Err((reason, _)) => *reason != "failed",
+    };
+    if !connected && !answered && !required {
+        return None;
+    }
+    Some(res.map_err(|(r, d)| (from_phone(r), d)))
 }
 
 /// Which sides a request runs.
@@ -410,33 +491,97 @@ fn sides(transport: &str) -> Option<(bool, bool)> {
     }
 }
 
-/// Run the sides of a request until one answers. A phone side that cannot be
-/// offered leaves the security key alone; the security key side never ends
-/// on its own except with a ceremony's result.
+/// How the security key side ended before its ceremony, for the race.
+type Selected<K> = Result<K, (&'static str, String)>;
+
+/// The race, with each side as a future so it is tested without hardware:
+/// `select` resolves when a key is chosen (touched, when a phone is
+/// offered), `run` is that key's ceremony, `phone` the whole phone side.
+/// - The phone answers first: its result; the key side is dropped.
+/// - A key is selected first: the phone side is dropped (its tunnel and scan
+///   close) and the key's ceremony is the result.
+/// - The key side fails before a selection: it drops out, the phone goes on.
+///   Only when no phone is offered either is its error the result.
+/// - The phone side cannot offer a phone: the key goes on alone.
+async fn race_core<K, S, R, RF, P>(select: S, run: R, phone: P) -> Res
+where
+    S: std::future::Future<Output = Selected<K>>,
+    R: FnOnce(K) -> RF,
+    RF: std::future::Future<Output = Res>,
+    P: std::future::Future<Output = PhoneOut>,
+{
+    enum Step<K> {
+        Key(Selected<K>),
+        Phone(PhoneOut),
+    }
+    let mut select = Box::pin(select);
+    let mut phone = Some(Box::pin(phone));
+    let mut key_error: Option<(&'static str, String)> = None;
+    loop {
+        let (key_live, phone_live) = (key_error.is_none(), phone.is_some());
+        // Both futures are dropped when the select ends, before the step is
+        // acted on.
+        let step = tokio::select! {
+            k = &mut select, if key_live => Step::Key(k),
+            p = async { phone.as_mut().expect("live").await }, if phone_live => Step::Phone(p),
+            else => return Err(("failed", "neither side is left".to_string())),
+        };
+        match step {
+            Step::Key(Ok(key)) => {
+                // The person chose the key: the phone side ends now.
+                if phone.take().is_some() {
+                    say(json!({"event": "key_selected"}));
+                }
+                return run(key).await;
+            }
+            Step::Key(Err(e)) => {
+                if !phone_live {
+                    return Err(e);
+                }
+                say(json!({"event": "key_error", "detail": e.1.clone()}));
+                key_error = Some(e);
+            }
+            Step::Phone(PhoneOut::Done(res)) => return res,
+            Step::Phone(PhoneOut::Unavailable) => {
+                phone = None;
+                if let Some(e) = key_error.take() {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
+
+/// Run the sides of a request until one answers (see `race_core`).
 async fn race(req: &Request, pins: Pins, engaged: &Arc<AtomicBool>) -> Res {
     let Some((usb, phone)) = sides(&req.transport) else {
         return Err(("bad_request", req.transport.clone()));
     };
-    let usb_fut = async {
+    let (decided, decision) = watch::channel(if phone { None } else { Some(false) });
+    let select = async {
         if usb {
-            usb_side(req, pins, engaged).await
+            select_key(decision).await
         } else {
-            std::future::pending::<Res>().await
+            std::future::pending::<Selected<HidDevice>>().await
         }
+    };
+    let run = |device: HidDevice| {
+        // A key was chosen: from now on it keeps its own window.
+        engaged.store(true, Ordering::SeqCst);
+        run_key(device, req, pins)
     };
     let phone_fut = async {
         if !phone {
-            return std::future::pending::<Res>().await;
+            return PhoneOut::Unavailable;
         }
-        match phone_side(req, !usb, engaged).await {
-            PhoneOut::Done(res) => res,
-            PhoneOut::Unavailable => std::future::pending::<Res>().await,
+        let out = phone_side(req, !usb, engaged, &decided).await;
+        // Whatever happened, the key side is not left waiting on a decision.
+        if decided.borrow().is_none() {
+            let _ = decided.send(Some(false));
         }
+        out
     };
-    tokio::select! {
-        r = usb_fut => r,
-        r = phone_fut => r,
-    }
+    race_core(select, run, phone_fut).await
 }
 
 #[tokio::main]
@@ -507,6 +652,97 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::AtomicUsize;
+
+    fn ok(by: &str) -> Res {
+        Ok(json!({"ok": true, "transport": by}))
+    }
+
+    /// Counts drops, so a test sees that a losing side was cancelled.
+    struct Dropped(Arc<AtomicUsize>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn after<T>(ms: u64, v: T) -> T {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        v
+    }
+
+    /// A key that stays plugged in and is never touched does not win: the
+    /// phone that answers does.
+    #[tokio::test]
+    async fn an_untouched_key_does_not_stop_the_phone() {
+        let never = std::future::pending::<Selected<u8>>();
+        let res = race_core(never, |_| async { ok("usb") }, after(30, PhoneOut::Done(ok("phone")))).await;
+        assert_eq!(res.unwrap()["transport"], "phone");
+    }
+
+    /// The key failing before it is touched (an error, its own timeout)
+    /// drops out of the race; the phone goes on and answers.
+    #[tokio::test]
+    async fn a_key_error_before_a_touch_leaves_the_phone() {
+        let failed = after(5, Err::<u8, _>(("timeout", "the key's window".to_string())));
+        let res = race_core(failed, |_| async { ok("usb") }, after(40, PhoneOut::Done(ok("phone")))).await;
+        assert_eq!(res.unwrap()["transport"], "phone");
+        // And a phone that declines is the result, not the key's error.
+        let failed = after(5, Err::<u8, _>(("failed", "gone".to_string())));
+        let declined = after(40, PhoneOut::Done(Err(("phone_declined", String::new()))));
+        assert_eq!(race_core(failed, |_| async { ok("usb") }, declined).await.unwrap_err().0, "phone_declined");
+    }
+
+    /// A touch on the key wins: the phone side is dropped (its tunnel and
+    /// scan close) and the key's ceremony is the result.
+    #[tokio::test]
+    async fn a_touched_key_wins_and_the_phone_is_cancelled() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = Dropped(drops.clone());
+        let phone = async move {
+            let _guard = guard;
+            std::future::pending::<PhoneOut>().await
+        };
+        let res = race_core(after(10, Ok::<u8, _>(1)), |k| async move { assert_eq!(k, 1); ok("usb") }, phone).await;
+        assert_eq!(res.unwrap()["transport"], "usb");
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "the phone side was dropped");
+    }
+
+    /// No phone to offer: the key alone, and its error is the result.
+    #[tokio::test]
+    async fn without_a_phone_the_key_is_the_result() {
+        let res = race_core(after(20, Ok::<u8, _>(1)), |_| async { ok("usb") }, async { PhoneOut::Unavailable }).await;
+        assert_eq!(res.unwrap()["transport"], "usb");
+        let res = race_core(
+            after(20, Err::<u8, _>(("pin_blocked", String::new()))),
+            |_| async { ok("usb") },
+            async { PhoneOut::Unavailable },
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, "pin_blocked");
+        // The key dropped out first, then the phone could not be offered.
+        let res = race_core(
+            after(5, Err::<u8, _>(("failed", String::new()))),
+            |_| async { ok("usb") },
+            after(30, PhoneOut::Unavailable),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().0, "failed");
+    }
+
+    /// A phone that never connected and gave no answer of its own leaves the
+    /// key offered; its decline, even a quick one, is the result.
+    #[test]
+    fn a_phone_ending_is_read_from_what_it_said() {
+        let transport = || Err(("failed", "tunnel".to_string()));
+        assert!(phone_ending(transport(), false, false).is_none());
+        assert_eq!(phone_ending(transport(), true, false).unwrap().unwrap_err().0, "phone_failed");
+        assert_eq!(phone_ending(transport(), false, true).unwrap().unwrap_err().0, "phone_failed");
+        let declined = Err(("declined", String::new()));
+        assert_eq!(phone_ending(declined, false, false).unwrap().unwrap_err().0, "phone_declined");
+        assert!(phone_ending(ok("phone"), false, false).unwrap().is_ok());
+    }
 
     #[test]
     fn a_request_runs_the_sides_it_names() {

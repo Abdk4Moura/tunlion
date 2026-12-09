@@ -183,7 +183,7 @@ jobs:
         run: |
           export TUNLION_BUILD_SHA="${GITHUB_SHA::7}"
           export TUNLION_BUILD_DATE="$(date -u +%Y-%m-%d)"
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
       - name: Package
         shell: bash
         run: |

@@ -113,7 +113,7 @@ jobs:
           if [[ "${{ matrix.target }}" == *windows-msvc* ]]; then
             export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
           fi
-          cargo build --release --target ${{ matrix.target }} ${{ matrix.features }}
+          cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Guard - no dev-debug profiling in the release binary
         if: runner.os != 'Windows'
         shell: bash
