@@ -149,8 +149,11 @@ data class CoreOwnerAsks(
     val generation: Long,
 )
 
-/** CHIP_FAILED: the chip didn't sign this time; the card stays open with the core's line. */
-enum class CoreOwnerAskResult { ACCEPTED, DECLINED, WRONG_NUMBER, CANCELLED, GONE, KEY_NOT_COUNTING, KEY_UNUSABLE, ACCEPTED_UNDELIVERED, CHIP_FAILED }
+/**
+ * CHIP_FAILED: the chip didn't sign this time. NOT_YET: the card wasn't marked shown, or it
+ * just replaced another; check it and choose again. Both keep the card open with the core's line.
+ */
+enum class CoreOwnerAskResult { ACCEPTED, DECLINED, WRONG_NUMBER, CANCELLED, GONE, KEY_NOT_COUNTING, KEY_UNUSABLE, ACCEPTED_UNDELIVERED, CHIP_FAILED, NOT_YET }
 
 /** The core's outcome for one answer, with its line (spec section 4). */
 data class CoreOwnerAskAnswer(val result: CoreOwnerAskResult, val line: String)

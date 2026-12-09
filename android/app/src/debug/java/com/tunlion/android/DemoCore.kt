@@ -21,6 +21,7 @@ class DemoCore : TunlionCore {
     private val demoAsks = DemoAsks()
     override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
     override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
+    override suspend fun markOwnerAskShown(askId: String) = demoAsks.markShown(askId)
     override suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean) = demoAsks.answer(askId, number, accept)
     override suspend fun ownerAskHistory(utcOffsetMinutes: Int) = demoAsks.history()
     override suspend fun ownerFreezeDevice(deviceKey: String): String? = demoAsks.freeze(deviceKey)

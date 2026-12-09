@@ -104,6 +104,7 @@ class AskMyPhoneTest {
         val c = asks.asks().cards.first()
         val wrong = c.choices.first()
         val before = asks.generation()
+        asks.markShown(c.askId)
         val a = asks.answer(c.askId, wrong, true)
         assertEquals(CoreOwnerAskResult.WRONG_NUMBER, a.result)
         assertEquals("That isn't the number on laptop. Nothing was signed.", a.line)
@@ -115,9 +116,39 @@ class AskMyPhoneTest {
     @Test fun stubRightNumberAcceptsAndDeclineNeedsNoNumber() {
         val asks = DemoAsks()
         val (first, second) = asks.asks().cards
+        asks.markShown(first.askId); asks.markShown(second.askId)
         assertEquals(CoreOwnerAskResult.ACCEPTED, asks.answer(first.askId, first.choices[1], true).result)
         assertEquals(CoreOwnerAskResult.DECLINED, asks.answer(second.askId, 0, false).result)
         assertTrue(asks.asks().notices.isEmpty())
+    }
+
+    // 12.3: an unshown card is refused with NotYet and stays open; the card marks itself shown before any pick.
+    @Test fun stubRefusesAnUnshownCard() {
+        val asks = DemoAsks()
+        val c = asks.asks().cards.first()
+        val a = asks.answer(c.askId, c.choices[1], true)
+        assertEquals(CoreOwnerAskResult.NOT_YET, a.result)
+        assertEquals("This request just changed. Check it, then choose again.", a.line)
+        assertEquals(CoreOwnerAskState.OPEN, asks.asks().cards.first().state)
+    }
+
+    @Test fun aPickMarksTheCardShownFirst() = runBlocking {
+        val calls = mutableListOf<String>()
+        val core = object : TunlionCore by NoCore {
+            override suspend fun markOwnerAskShown(askId: String) { calls += "shown:$askId" }
+            override suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean): CoreOwnerAskAnswer {
+                calls += "answer:$askId:$number:$accept"; return CoreOwnerAskAnswer(CoreOwnerAskResult.ACCEPTED, "ok")
+            }
+        }
+        answerAsk(core, "x", 42, true)
+        answerAsk(core, "y", 0, false)
+        assertEquals(listOf("shown:x", "answer:x:42:true", "shown:y", "answer:y:0:false"), calls)
+    }
+
+    @Test fun stubThroughTheCardPathAnswers() = runBlocking {
+        val core = DemoCore()
+        val c = core.ownerAsks(0)!!.cards.first()
+        assertEquals(CoreOwnerAskResult.ACCEPTED, answerAsk(core, c.askId, c.choices[1], true).result)
     }
 
     @Test fun stubCardsKeepTheSpecsShape() {

@@ -296,6 +296,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 NativeOwnerAskResult.KEY_UNUSABLE -> CoreOwnerAskResult.KEY_UNUSABLE
                 NativeOwnerAskResult.ACCEPTED_UNDELIVERED -> CoreOwnerAskResult.ACCEPTED_UNDELIVERED
                 NativeOwnerAskResult.CHIP_FAILED -> CoreOwnerAskResult.CHIP_FAILED
+                NativeOwnerAskResult.NOT_YET -> CoreOwnerAskResult.NOT_YET
             }, a.line)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) { CoreOwnerAskAnswer(CoreOwnerAskResult.GONE, coreFailure(error).message) }

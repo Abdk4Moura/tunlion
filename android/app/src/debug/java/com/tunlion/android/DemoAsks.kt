@@ -33,7 +33,11 @@ class DemoAsks {
         choices = choices, state = CoreOwnerAskState.OPEN, stateLine = null,
         expiresAt = System.currentTimeMillis() / 1000 + 600, askerKey = asker.padEnd(64, '0')), asker, choices[1])
 
+    private val shown = mutableSetOf<String>()
+
     @Synchronized fun generation() = generation
+
+    @Synchronized fun markShown(askId: String) { shown += askId }
 
     @Synchronized fun asks(): CoreOwnerAsks = CoreOwnerAsks(
         cards = asks.map { it.card },
@@ -49,6 +53,7 @@ class DemoAsks {
         val i = asks.indexOfFirst { it.card.askId == askId }
         if (i < 0 || asks[i].card.state != CoreOwnerAskState.OPEN) return CoreOwnerAskAnswer(CoreOwnerAskResult.GONE, "")
         val a = asks[i]
+        if (a.card.askId !in shown) return CoreOwnerAskAnswer(CoreOwnerAskResult.NOT_YET, "This request just changed. Check it, then choose again.")
         val (state, result, line) = when {
             !accept -> Triple(CoreOwnerAskState.DECLINED, CoreOwnerAskResult.DECLINED, "Declined. Nothing was signed.")
             number != a.right -> Triple(CoreOwnerAskState.DECLINED, CoreOwnerAskResult.WRONG_NUMBER, "That isn't the number on ${a.asker}. Nothing was signed.")

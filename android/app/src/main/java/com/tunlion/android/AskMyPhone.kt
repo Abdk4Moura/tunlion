@@ -130,6 +130,15 @@ internal object AskNotifier {
     }
 }
 
+/**
+ * One answer from the card. The core answers only a card marked as on screen (spec 12.3),
+ * and a tap means this one is, so it is marked first, every time (marking is idempotent).
+ */
+internal suspend fun answerAsk(core: TunlionCore, askId: String, number: Int, accept: Boolean): CoreOwnerAskAnswer {
+    core.markOwnerAskShown(askId)
+    return core.answerOwnerAsk(askId, number, accept)
+}
+
 /** The open asks whose notification was posted: the core's notice tag is the asker's key. */
 internal fun shownByNotice(cards: List<CoreOwnerAskCard>, postedTags: Set<String>): List<String> =
     cards.filter { it.state == CoreOwnerAskState.OPEN && it.askerKey in postedTags }.map { it.askId }
@@ -211,7 +220,7 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
         line = null
         scope.launch {
             try {
-                val result = core.answerOwnerAsk(card.askId, number, accept)
+                val result = answerAsk(core, card.askId, number, accept)
                 line = result.line.ifEmpty { null }
                 if (result.result == CoreOwnerAskResult.ACCEPTED) tick(view, strong = true)
             } finally {
