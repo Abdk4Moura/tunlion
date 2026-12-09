@@ -164,7 +164,7 @@ fn key_of(hexkey: &str) -> Option<DeviceKey> {
 fn name(dir: &Path, key: &DeviceKey) -> String {
     let short = &filament_peerloop::access_store::device_id(key)[..8];
     match oa::record_name(dir, key) {
-        Some(n) => n,
+        Some(n) => oa::card::isolate(&n),
         None => format!("a device ({short})"),
     }
 }
@@ -175,7 +175,16 @@ fn at_text(at: u64, now: u64, utc_offset_minutes: i32) -> String {
 }
 
 /// Every ask on this phone now, its cards, flood rows and notices.
+/// An offset of a day or more is a caller's mistake, never a time zone.
+fn check_offset(utc_offset_minutes: i32) -> Result<(), CoreError> {
+    if utc_offset_minutes.unsigned_abs() >= 24 * 60 {
+        return Err(CoreError::Usage("the UTC offset must be less than 24 hours".into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn asks(dir: &Path, utc_offset_minutes: i32) -> Result<OwnerAsks, CoreError> {
+    check_offset(utc_offset_minutes)?;
     let (_, me) = me(dir)?;
     let now = filament_peerloop::access_store::now_utc_secs();
     let b = book::update(dir, now, |b| {
@@ -358,6 +367,11 @@ pub(crate) fn answer(
             return Err(CoreError::Refused("the signed object differs from the ask; nothing was sent".into()));
         }
     }
+    // The prompt may have been up for minutes: the asker must still ask and
+    // this phone still receive now, or the signature is dropped unsent.
+    if !still_routed(dir, &me, &asker) {
+        return done(OwnerAskResult::Gone, lines::GONE.into());
+    }
     let frame = link::approval_frame(&id, &approval);
     let after = filament_peerloop::access_store::now_utc_secs();
     let recorded = book::update(dir, after, |b| b.answer(&id, true, frame, after)).map_err(|e| CoreError::Io(e.to_string()))?;
@@ -402,6 +416,7 @@ impl OwnerSigner for Recording<'_> {
 
 /// The last 30 days of asks on this phone, newest first.
 pub(crate) fn history(dir: &Path, utc_offset_minutes: i32) -> Result<Vec<OwnerAskHistoryRow>, CoreError> {
+    check_offset(utc_offset_minutes)?;
     let now = filament_peerloop::access_store::now_utc_secs();
     let mut rows: Vec<OwnerAskHistoryRow> = book::load(dir)
         .history
@@ -711,6 +726,49 @@ mod tests {
         let before = chip.prompts.lock().unwrap().len();
         assert_eq!(answer(p, &id, started.number, true, &chip).unwrap().result, OwnerAskResult::Gone);
         assert_eq!(chip.prompts.lock().unwrap().len(), before, "no prompt");
+    }
+
+    #[test]
+    fn an_offset_of_a_day_or_more_is_refused() {
+        let (phone_dir, ..) = pair();
+        assert!(matches!(asks(phone_dir.path(), 24 * 60), Err(CoreError::Usage(_))));
+        assert!(matches!(asks(phone_dir.path(), -24 * 60), Err(CoreError::Usage(_))));
+        assert!(matches!(history(phone_dir.path(), 9000), Err(CoreError::Usage(_))));
+        assert!(asks(phone_dir.path(), -(23 * 60 + 59)).is_ok());
+    }
+
+    /// The asker cut while the prompt was up: the signature is dropped.
+    #[test]
+    fn a_cut_during_the_prompt_drops_the_signature() {
+        struct CutDuring<'a> {
+            chip: &'a SoftChip,
+            dir: &'a Path,
+            mac: DeviceKey,
+            phrase_cut: &'a dyn Fn(&Path, DeviceKey),
+        }
+        impl OwnerSigner for CutDuring<'_> {
+            fn sign(&self, message: Vec<u8>, prompt: OwnerPrompt) -> Result<Vec<u8>, crate::owner_key::OwnerSignError> {
+                (self.phrase_cut)(self.dir, self.mac);
+                self.chip.sign(message, prompt)
+            }
+        }
+        let (phone_dir, phone, mac_dir, mac, chip) = pair();
+        let (p, m) = (phone_dir.path(), mac_dir.path());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        let started = oa::start_ask(m, AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })), now).unwrap();
+        deliver_ask(m, mac, p, phone);
+        let id = asks(p, 0).unwrap().cards[0].ask_id.clone();
+        // While the prompt is up, a freeze of the Mac arrives (signed by the
+        // phone's own key here, as gossip would carry the owner's).
+        let cut = |dir: &Path, mac: DeviceKey| {
+            let other = SoftChip::new(9);
+            let public = owner_key::ready_key(dir).unwrap();
+            let f = owner_key::chip_sign(&public, Object::Freeze { device: mac }, &other, OwnerPrompt { title: String::new(), detail: String::new(), subtitle: String::new() }).unwrap();
+            filament_peerloop::access_store::PersistentAccessStore::open(dir).unwrap().insert_signed(&f).unwrap();
+        };
+        let signer = CutDuring { chip: &chip, dir: p, mac, phrase_cut: &cut };
+        assert_eq!(answer(p, &id, started.number, true, &signer).unwrap().result, OwnerAskResult::Gone);
+        assert!(book::load(p).to_me.iter().all(|t| t.outbox.is_none()), "nothing to send");
     }
 
     /// An expired card stays, reading Expired, instead of vanishing.
