@@ -21,6 +21,8 @@ remote builds.
     scripts/dev.sh run -- --version          # build and run the CLI
     scripts/dev.sh --cranelift test peerloop # workspace crates on Cranelift (nightly)
     scripts/dev.sh check peerloop            # cargo check, short messages
+    python3 scripts/ra_diag.py cli/src/main.rs   # rust-analyzer errors, no build
+    bacon                                    # re-check on every save
     scripts/dev_bench.sh                     # re-measure the edit-to-run times
 
 With [just](https://just.systems) installed, `just` lists the same commands.
@@ -182,6 +184,39 @@ and styling with default property values; callbacks do nothing unless given
 real app, Slint's `live-preview` crate feature with `SLINT_LIVE_PREVIEW=1`
 works, but it adds the Slint interpreter to `desktop/Cargo.lock`. That is an
 owner decision, so it is not wired here.
+
+## 4. Errors before a build
+
+Time from saving a one-line type error to the first error on screen, Mac,
+load 3 to 15, warm:
+
+| | `tunlion-access` | `tunlion-peerloop` | CLI |
+|---|---:|---:|---:|
+| `cargo check -p <pkg> --tests` (first error line) | 0.18 to 0.20 s | 1.1 to 1.5 s | 2.1 to 2.4 s |
+| `bacon --headless` already watching (`.bacon-locations` updated) | 0.5 to 1.1 s | 2.6 to 3.3 s | 2.1 to 2.4 s |
+| `scripts/ra_diag.py <file>`, server warm | 0.05 to 0.08 s | 0.06 to 0.22 s | 0.06 to 0.28 s |
+| `rust-analyzer diagnostics .` (one-shot, whole workspace) | 90.7 s | | |
+
+- **`scripts/ra_diag.py`** keeps one rust-analyzer running in the
+  background per checkout, behind a socket in `target/ra-diag/`, and asks it
+  about the files you name. The first call starts it and loads the workspace:
+  8.5 s, or about 50 s when the build scripts have not run yet. After that,
+  an answer takes milliseconds. It uses rust-analyzer's pull diagnostics, so
+  an unchanged file answers too. It prints
+  `path:line:col: severity: message [code]` (or `--json`), shows errors and
+  warnings (`--all` adds hints), and exits 1 on an error. `checkOnSave` is
+  off, so the server never starts a cargo build. It reports what
+  rust-analyzer knows: name resolution, types, arity, missing fields or
+  arms. It does not run the borrow checker or rustc lints, so `cargo check`
+  stays the authority. Stop it with `--stop`.
+- **bacon** (`bacon.toml`): `bacon` re-checks the workspace on every save.
+  `bacon clippy`, `bacon access` and `bacon peerloop` run the other jobs.
+  `bacon --headless` keeps the same loop without a terminal UI and rewrites
+  `.bacon-locations` (one `error path:line:col message` per line), which an
+  agent can read instead of starting a build. The first check of the whole
+  workspace took 44 s.
+- **For agents**: run `ra_diag.py` on the files you just edited (milliseconds),
+  then `scripts/dev.sh check <pkg>` (seconds) before any test run.
 
 ## Re-measuring
 

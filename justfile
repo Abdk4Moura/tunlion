@@ -19,3 +19,11 @@ run *args:
 # cargo check with short messages (all packages, or one)
 check *target:
     scripts/dev.sh check {{target}}
+
+# Re-check on every save (bacon); `just watch clippy` for another job
+watch job="check":
+    bacon {{job}}
+
+# rust-analyzer diagnostics for files, from a warm background server
+diag +files:
+    python3 scripts/ra_diag.py {{files}}
