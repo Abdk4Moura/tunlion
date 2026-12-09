@@ -206,7 +206,7 @@ fn ago(secs: u64) -> String {
 /// W7: `15:35` today, `Thu 10 Dec 15:35` another day, the year added when it
 /// is not this year, `midnight` for the end of today. `None` for a time
 /// chrono cannot hold. Pure.
-fn local_time(end: Time, now: Time, utc_offset_minutes: i32) -> Option<String> {
+pub fn local_time(end: Time, now: Time, utc_offset_minutes: i32) -> Option<String> {
     let tz = FixedOffset::east_opt(utc_offset_minutes.saturating_mul(60))
         .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset"));
     let at = |t: Time| DateTime::from_timestamp(i64::try_from(t).ok()?, 0).map(|d| d.with_timezone(&tz));
