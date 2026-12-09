@@ -58,11 +58,22 @@ pub fn complete(pid: &str, kind: &'static str, v: Value) -> bool {
 
 /// The frame a target answers a challenge request with. Pure but for issuing
 /// the challenge.
-pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>, pid: &str) -> Value {
+/// Who a challenge request counts against: the sibling's proven device key
+/// (every link of one device counts as one requester), or the link itself
+/// when no key is proven (such a link is never a sibling, so it gets none).
+/// Pure.
+pub fn requester(proven: Option<[u8; 32]>, pid: &str) -> String {
+    match proven {
+        Some(key) => format!("key:{}", hex::encode(key)),
+        None => format!("link:{pid}"),
+    }
+}
+
+pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>, requester: &str) -> Value {
     if !sibling {
         return json!({ "type": CHALLENGE, "refused": NOT_A_SIBLING });
     }
-    match crate::access_gate::new_lockdown_challenge_for(pid) {
+    match crate::access_gate::new_lockdown_challenge_for(requester) {
         Some(nonce) => json!({ "type": CHALLENGE, "nonce": hex::encode(nonce), "device": device.map(hex::encode) }),
         None => json!({ "type": CHALLENGE, "refused": "too many approvals are pending; try again in two minutes" }),
     }
@@ -161,6 +172,27 @@ mod tests {
         assert_eq!(check_named(&own, Some(x)), Ok(()));
         assert!(check_named(&relayed, Some(x)).unwrap_err().contains("another device's challenge"));
         assert!(check_named(&own, None).is_err());
+    }
+
+    /// The quota counts a device, not its links: two links of one sibling
+    /// share its two challenges, so it cannot fill the siblings' share by
+    /// opening more links.
+    #[test]
+    fn the_quota_counts_a_device_not_its_links() {
+        let key = [9; 32];
+        assert_eq!(requester(Some(key), "link-a"), requester(Some(key), "link-b"));
+        assert_ne!(requester(Some(key), "link-a"), requester(Some([8; 32]), "link-a"));
+        let r = requester(Some(key), "link-a");
+        let mut issued = 0;
+        for _ in 0..4 {
+            if challenge_answer(true, Some([1; 32]), &requester(Some(key), "link-b"))["nonce"].is_string() {
+                issued += 1;
+            }
+            if challenge_answer(true, Some([1; 32]), &r)["nonce"].is_string() {
+                issued += 1;
+            }
+        }
+        assert_eq!(issued, 2, "one device, however many links, holds two at once");
     }
 
     /// The state goes to siblings only, never to another peer.

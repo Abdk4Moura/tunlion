@@ -291,7 +291,13 @@ impl RecvLoop<'_> {
                 let sibling = self.fleet.fleet_verified.contains(&pid)
                     && self.conn.link(&pid).is_some_and(|l| l.fleet_admitted());
                 let answer = if v["type"] == crate::lockdown_remote::CHALLENGE_REQ {
-                    crate::lockdown_remote::challenge_answer(sibling, self.host.device_pubkey_bytes(), &pid)
+                    // The quota is per proven device key, not per link: a
+                    // sibling with several links counts once.
+                    let requester = crate::lockdown_remote::requester(
+                        self.conn.link(&pid).and_then(|l| l.identity_device_pub),
+                        &pid,
+                    );
+                    crate::lockdown_remote::challenge_answer(sibling, self.host.device_pubkey_bytes(), &requester)
                 } else {
                     let host = self.host.clone();
                     let approval = v.get("approval").cloned();

@@ -426,9 +426,10 @@ pub fn new_lockdown_challenge() -> Option<[u8; 32]> {
     issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), None)
 }
 
-/// [`new_lockdown_challenge`] for the sibling on link `pid`.
-pub fn new_lockdown_challenge_for(pid: &str) -> Option<[u8; 32]> {
-    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some(pid))
+/// [`new_lockdown_challenge`] for a sibling, counted against `requester`
+/// (its proven device key: `lockdown_remote::requester`).
+pub fn new_lockdown_challenge_for(requester: &str) -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some(requester))
 }
 
 fn issue_challenge(c: &mut Vec<Challenge>, requester: Option<&str>) -> Option<[u8; 32]> {

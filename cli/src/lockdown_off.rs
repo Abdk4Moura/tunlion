@@ -176,7 +176,7 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     // Sign only for the device named: its key must be the one the link to it
     // proved and, where this device has a record of it, that record's key. A
     // sibling relaying another device's challenge is refused here too.
-    let recorded = crate::owner_proof::resolve_expose_peer_device_key(device);
+    let recorded = verified_record_key(crate::device_view::device_cert_for(device).as_ref());
     if let Err(why) = challenge_names(&asked, &target, recorded.as_ref()) {
         return Err(err(ExitKind::Denied, format!("refused: nothing was signed: {why}")));
     }
@@ -196,6 +196,15 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         crate::ui::glyph_arrow()
     ));
     Ok(())
+}
+
+/// The key this device's record of a device names, but only from a
+/// certificate that verifies (its owner signed it, and it has not expired):
+/// never an unsigned `devicePub` field. A consistency check only: the real
+/// binding is the key the link to the device proved, which the daemon checks
+/// first. Pure but for the clock.
+pub(crate) fn verified_record_key(cert: Option<&filament_id::DeviceCert>) -> Option<[u8; 32]> {
+    cert.filter(|c| c.verify(crate::identity::now_secs()).is_ok()).map(|c| c.device_pub)
 }
 
 /// Whether a challenge from `device` names it: `target` (the key in the
@@ -309,6 +318,22 @@ mod tests {
         assert!(check_approval(&creds, &v, &other, &by_phrase).is_err(), "another device's message");
         assert!(check_approval(&creds[1..], &v, &msg, &by_phrase).is_err(), "a key this mesh does not hold");
         assert_eq!(approval_nonce(&by_phrase), Some(nonce));
+    }
+
+    /// The record check uses a verified certificate's key only: an unsigned
+    /// or tampered one names nothing.
+    #[test]
+    fn the_record_key_comes_only_from_a_verified_certificate() {
+        use ring::signature::KeyPair;
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let now = crate::identity::now_secs();
+        let good = filament_id::DeviceCert::self_certify(&kp, now, 3600).unwrap();
+        let key: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        assert_eq!(verified_record_key(Some(&good)), Some(key));
+        let mut forged = good.clone();
+        forged.device_pub = [6; 32];
+        assert_eq!(verified_record_key(Some(&forged)), None, "an unsigned key names nothing");
+        assert_eq!(verified_record_key(None), None);
     }
 
     /// A challenge relayed from another device (its key is not the one the
