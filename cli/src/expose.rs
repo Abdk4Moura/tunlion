@@ -236,11 +236,14 @@ pub(crate) struct Reacher {
     pub(crate) kind: Kind,
 }
 
-/// Which kind a device record is. Short-lived devices are runners; a device
+/// Which kind a device record is. Short-lived devices (ephemeral, or invited
+/// as a runner) are runners and never `mine`; a device
 /// certified by this owner, and not recorded as joined as a person, is the
 /// owner's own; anything else is a person's. Pure.
 pub(crate) fn classify(own_cert: bool, invited_as: Option<&str>, ephemeral: bool) -> Kind {
-    if ephemeral {
+    // The same test as the devices list (tunlion-core `devices.rs`): a
+    // record marked ephemeral, or one invited as a runner, is temporary.
+    if ephemeral || invited_as == Some("runner") {
         Kind::Runner
     } else if own_cert && invited_as != Some("person") {
         Kind::Own
@@ -328,6 +331,38 @@ fn to_arg(port: u16, target: &str) -> String {
     }
 }
 
+/// `--peer name:<device>` names a device whose name is a keyword (a device
+/// called `mine` or `all`); the prefix is never part of a device name.
+pub(crate) const NAME_PREFIX: &str = "name:";
+
+/// The device name a `--peer` value names, with any `name:` prefix removed.
+/// Pure.
+pub(crate) fn peer_name(peer: &str) -> &str {
+    let p = peer.trim();
+    p.strip_prefix(NAME_PREFIX).map(str::trim).unwrap_or(p)
+}
+
+/// The `--peer` value that names device `name`: with the `name:` prefix
+/// when the name is a keyword. Pure.
+pub(crate) fn peer_arg(name: &str) -> String {
+    if is_keyword(name, PEER_MINE) || is_keyword(name, PEER_ALL) {
+        format!("{NAME_PREFIX}{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// The command that publishes `b` again exactly as saved: its port, its
+/// target when not the default, and who can reach it (`all` for a binding
+/// saved with no `--peer`, which is everyone). Pure.
+pub(crate) fn rerun_command(b: &Binding) -> String {
+    let peers = match &b.peers {
+        Some(p) if !p.is_empty() => p.join(","),
+        _ => PEER_ALL.to_string(),
+    };
+    format!("tunlion expose {}{} --peer {peers}", b.port, to_arg(b.port, &b.target))
+}
+
 /// The line `status` and `expose --list` add under a port saved with no
 /// `--peer` (the old default): it is open to every member, runners included,
 /// and here is the command that narrows it to the owner's devices. Pure.
@@ -350,7 +385,7 @@ pub(crate) fn refusal_text(port: u16, target: &str, reachers: &[Reacher]) -> Str
     let who = reachers
         .iter()
         .find(|r| r.kind == Kind::Own)
-        .map(|r| r.name.clone())
+        .map(|r| peer_arg(&r.name))
         .unwrap_or_else(|| "<device>".to_string());
     format!(
         "Nothing was published. Say who can reach it:  tunlion expose {port}{} --peer {who}",
@@ -418,7 +453,7 @@ pub(crate) fn peers_from_ticks(reachers: &[Reacher], ticks: &[bool], everyone: b
     }
     for (i, r) in reachers.iter().enumerate() {
         if ticks.get(i) == Some(&true) && !(all_own && r.kind == Kind::Own) {
-            out.push(r.name.clone());
+            out.push(peer_arg(&r.name));
         }
     }
     (!out.is_empty()).then_some(out)
@@ -509,10 +544,9 @@ pub async fn expose_cmd(
         crate::bail_usage!("{}", refusal_text(port, &target, &reachers));
     };
     if peers.iter().any(|x| is_keyword(x, PEER_MINE)) && own_keys(&reachers).is_empty() {
-        let who = reachers.first().map(|r| r.name.clone()).unwrap_or_else(|| "<device>".to_string());
         crate::bail_usage!(
-            "Nothing was published: this device knows no other device of yours yet. Name the device that may reach it:  tunlion expose {port}{} --peer {who}",
-            to_arg(port, &target)
+            "Nothing was published: this device knows no other device of yours yet, so `mine` names no one. \
+             Name each device that may reach it with --peer, by its name or its device key."
         );
     }
     ui::say(&format!("  Publishing {target} as port {port}, reachable by {}.", reach_text(&Some(peers.clone()), runners_in(&reachers))));
@@ -522,6 +556,9 @@ pub async fn expose_cmd(
     let peers = Some(peers);
 
     let binding = Binding { port, target: target.clone(), peers: peers.clone() };
+    // The command that repeats this one exactly, for the hints below: plain
+    // `expose <port>` asks or refuses now, so it must carry `--peer`.
+    let rerun = rerun_command(&binding);
     // With an access store the port is a share: this device publishes it and
     // grants connect to exactly the peers named (`mine` is each of the
     // owner's own devices, `all` everyone), before any listener exists. A
@@ -553,7 +590,7 @@ pub async fn expose_cmd(
         return Err(anyhow::anyhow!(
             "expose :{port} was saved but NOT bound: there is no running tunlion daemon, so no \
              live L3 endpoint can bind it. Start one with `tunlion up` (or `tunlion up --userspace` \
-             when this host has no usable TUN) and run `tunlion expose {port}` again."
+             when this host has no usable TUN) and run `{rerun}` again."
         ));
     };
 
@@ -585,7 +622,7 @@ pub async fn expose_cmd(
         }
         BindOutcome::Failed(why) => Err(anyhow::anyhow!(
             "expose :{port} failed to bind on the overlay: {why}. It was saved in expose.json and \
-             will be retried when the daemon next reconciles; fix the cause and rerun `tunlion expose {port}`."
+             will be retried when the daemon next reconciles; fix the cause and rerun `{rerun}`."
         )),
         BindOutcome::NoEndpoint => {
             let l3 = crate::l3_state::current().await;
@@ -595,7 +632,7 @@ pub async fn expose_cmd(
                 "expose :{port} was saved but NOT bound: the daemon has no live L3 endpoint \
                  (state={}, mode={mode}). {reason}. Start L3 with `tunlion set tun-addr auto` and \
                  `tunlion up` (or `tunlion up --userspace` when no TUN is available), then rerun \
-                 `tunlion expose {port}`.",
+                 `{rerun}`.",
                 l3["state"].as_str().unwrap_or("down"),
             ))
         }
@@ -1053,6 +1090,11 @@ mod tests {
 
     #[test]
     fn devices_are_classified_own_person_runner() {
+        // A runner is never `mine`: neither an ephemeral record nor one invited
+        // as a runner, even with this owner's certificate (as the devices list).
+        assert_eq!(classify(true, Some("runner"), false), Kind::Runner);
+        assert_eq!(classify(false, Some("runner"), false), Kind::Runner);
+        assert_eq!(own_keys(&[r("ci", 9, classify(true, Some("runner"), false))]), Vec::<[u8; 32]>::new());
         assert_eq!(classify(true, Some("device"), false), Kind::Own);
         assert_eq!(classify(true, None, false), Kind::Own, "an own device from before the record");
         assert_eq!(classify(true, Some("person"), false), Kind::Person);
@@ -1132,6 +1174,40 @@ mod tests {
         assert_eq!(legacy_flag(&Binding { peers: Some(vec!["all".into()]), ..legacy.clone() }), None, "an explicit all is a choice");
         assert_eq!(legacy_flag(&Binding { peers: Some(vec!["mine".into()]), ..legacy }), None);
         assert_eq!(all_warning(4096, 2), "Everyone in this mesh can reach :4096, including 2 CI runners and any runner added later.");
+    }
+
+    /// Every hint that says to run `expose` again carries `--peer` (and `--to`
+    /// when it is not the default): plain `expose <port>` refuses in a script.
+    #[test]
+    fn the_rerun_command_carries_peer_and_to() {
+        let b = |target: &str, peers: Option<Vec<String>>| Binding { port: 4096, target: target.into(), peers };
+        assert_eq!(rerun_command(&b("127.0.0.1:4096", Some(vec!["mine".into()]))), "tunlion expose 4096 --peer mine");
+        assert_eq!(
+            rerun_command(&b("10.0.0.5:80", Some(vec!["air".into(), "ana-phone".into()]))),
+            "tunlion expose 4096 --to 10.0.0.5:80 --peer air,ana-phone"
+        );
+        assert_eq!(rerun_command(&b("127.0.0.1:4096", None)), "tunlion expose 4096 --peer all", "the old default was everyone");
+    }
+
+    /// A device named like a keyword is reached with `name:`; the keywords
+    /// themselves match only bare.
+    #[test]
+    fn a_device_named_like_a_keyword_is_named_with_a_prefix() {
+        assert_eq!(peer_name("name:mine"), "mine");
+        assert_eq!(peer_name(" name:all "), "all");
+        assert_eq!(peer_name("laptop"), "laptop");
+        assert!(!is_keyword("name:mine", PEER_MINE));
+        assert!(!is_keyword("name:all", PEER_ALL));
+        assert!(is_keyword(" Mine ", PEER_MINE));
+        assert_eq!(reach_text(&Some(vec!["name:all".into()]), 3), "name:all", "not everyone");
+        assert_eq!(peer_arg("mine"), "name:mine");
+        assert_eq!(peer_arg("laptop"), "laptop");
+        let v = vec![r("all", 1, Kind::Person), r("air", 2, Kind::Own)];
+        assert_eq!(
+            peers_from_ticks(&v, &[true, false], false),
+            Some(vec!["name:all".to_string()]),
+            "a picked device named `all` is saved by name, never as everyone"
+        );
     }
 
     /// A port listens on every overlay address the device has, and follows

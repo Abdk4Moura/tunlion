@@ -234,6 +234,7 @@ tunlion expose <port> --off
 
 `--peer` is required in a script: device names or keys, `mine` (every device of
 the owner, no runners) or `all` (everyone in the mesh, CI runners included).
+A device actually named `mine` or `all` is `name:mine` / `name:all` (or its key).
 Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`),
 over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 

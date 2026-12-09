@@ -2332,7 +2332,8 @@ fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
 }
 
 pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
-    let trimmed = peer.trim();
+    // `name:<device>` addresses a device whose name is a keyword (`mine`, `all`).
+    let trimmed = crate::expose::peer_name(peer);
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
     }

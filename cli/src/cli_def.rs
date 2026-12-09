@@ -840,7 +840,8 @@ pub(crate) enum Cmd {
         to: Option<String>,
         /// Who can reach it (comma-separated): device names or device keys,
         /// `mine` (every device of yours, no runners) or `all` (everyone in
-        /// this mesh, CI runners included). A name with no known key is
+        /// this mesh, CI runners included). A device named `mine` or `all` is
+        /// named as `name:mine` (or by its key). A name with no known key is
         /// refused. Required without a terminal; at a terminal, omit it to pick.
         #[arg(long, value_name = "DEVICE", value_delimiter = ',')]
         peer: Vec<String>,
