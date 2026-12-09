@@ -27,7 +27,7 @@ fn budget() -> BTreeMap<&'static str, usize> {
         // lines); its prints moved with their code. Sum 337 -> 328.
         ("main.rs", 1),
         ("dispatch.rs", 25),
-        ("identity_flow.rs", 19),
+        ("identity_flow.rs", 8),
         ("add_for.rs", 11),
         ("mount_cmd.rs", 8),
         ("recv_cmd.rs", 8),
@@ -43,7 +43,7 @@ fn budget() -> BTreeMap<&'static str, usize> {
         ("skill.rs", 2),
         ("conn.rs", 4),
         ("up_logs.rs", 3),
-        ("runtime_support.rs", 3),
+        ("runtime_support.rs", 1),
         ("devices_store.rs", 1),
         ("enrollment.rs", 1),
         ("pair_cmd.rs", 1),

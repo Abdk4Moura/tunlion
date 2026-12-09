@@ -1346,6 +1346,13 @@ pub(crate) fn phrase_read(stdin_is_terminal: bool) -> PhraseRead {
     if stdin_is_terminal { PhraseRead::HiddenLine } else { PhraseRead::ToEnd }
 }
 
+/// Parse typed recovery words; a refusal says which part is wrong (the
+/// count, a word not on the list, or the checksum over the full phrase).
+fn parse_typed_phrase(raw: &str) -> Result<RecoveryPhrase> {
+    crate::phrase_quiz::checked_phrase(raw).map_err(|why| err(ExitKind::Usage, why))?;
+    RecoveryPhrase::parse(raw).map_err(|e| err(ExitKind::Usage, format!("{e}")))
+}
+
 fn read_phrase_input(source: &str) -> Result<RecoveryPhrase> {
     use std::io::IsTerminal;
     phrase_source_stdin_only(source).map_err(|e| err(ExitKind::Usage, e))?;
@@ -1359,7 +1366,7 @@ fn read_phrase_input(source: &str) -> Result<RecoveryPhrase> {
             Zeroizing::new(s)
         }
     };
-    RecoveryPhrase::parse(&raw).map_err(|e| err(ExitKind::Usage, format!("{e}")))
+    parse_typed_phrase(&raw)
 }
 
 fn is_inside_dir(candidate: &Path, dir: &Path) -> bool {
@@ -1564,8 +1571,7 @@ fn sign_with_owner_auth_for(
         let words = Zeroizing::new(
             crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
         );
-        let phrase = RecoveryPhrase::parse(&words)
-            .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+        let phrase = parse_typed_phrase(&words)?;
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         let signed = Signed::sign(object, pk, |m| sk.sign(m).to_vec());
@@ -2702,8 +2708,7 @@ pub(crate) async fn setup_cmd(
                 let words = Zeroizing::new(crate::prompt_secret(
                     "  Resuming incomplete setup; enter your 12-word recovery phrase: ",
                 )?);
-                RecoveryPhrase::parse(&words)
-                    .map_err(|e| err(ExitKind::Usage, format!("{e}")))?
+                parse_typed_phrase(&words)?
             }
         };
         let got_root = owner_fingerprint(&p.signing_key().public_key());
@@ -2730,20 +2735,20 @@ pub(crate) async fn setup_cmd(
             crate::write_owner_only_file(out_path, &words_joined)
                 .with_context(|| format!("write recovery phrase to {}", out_path.display()))?;
         }
-    } else if generated && interactive {
-        ui::critical("");
-        ui::critical("Recovery phrase (write these 12 words down offline; they are never stored on disk):");
-        for (i, row) in phrase.words().chunks(4).enumerate() {
-            let line = row
-                .iter()
-                .enumerate()
-                .map(|(j, w)| format!("{:>2}. {:<10}", i * 4 + j + 1, w))
-                .collect::<Vec<_>>()
-                .join("  ");
-            ui::critical(&format!("  {line}"));
-        }
-        ui::critical("");
-        let _ = crate::prompt_line("  Press Enter once you have saved your recovery phrase: ")?;
+    } else if generated && interactive && !json_output {
+        // Shown on the alternate screen, so the words never reach the
+        // scrollback, then checked: three random positions typed from the copy.
+        // An exported phrase (`--phrase-out`) and `--json` keep the scripted
+        // path and are not asked.
+        let words = phrase.words();
+        crate::codeentry::enter_alt_screen()?;
+        let checked = crate::phrase_quiz::check_copy(&words, || {
+            crate::phrase_quiz::show_words(&words);
+            let _ = crate::prompt_line("  Enter to check your copy: ")?;
+            Ok(())
+        });
+        crate::codeentry::leave_alt_screen();
+        checked?;
     }
 
     if let Some(ref n) = name {
