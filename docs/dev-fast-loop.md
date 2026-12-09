@@ -44,9 +44,13 @@ One-time setup:
   `crates/tunlion-access/src/filter.rs`, `crates/filament-peerloop/src/refusal.rs`
   or `cli/src/main.rs`. The timed command then runs the result:
   `tunlion-access` unit tests (`filter::`), `tunlion-peerloop` unit tests
-  (`refusal::`), or `tunlion --version` through `cargo run`. Each timed run
-  starts from a fully built tree, so it pays only for its own edit.
-  `scripts/dev_bench.sh` reproduces this.
+  (`refusal::`), or `tunlion --version` through `cargo run`. These are warm
+  numbers: each timed run starts from a fully built, incremental target dir
+  and pays only for its own edit. Cold builds (an empty target dir) appear
+  only where a table says so (section 2). `scripts/dev_bench.sh` reproduces
+  the warm numbers.
+- Section 1 has a table per machine; sections 2 and 4 name the machine on
+  every row. The load average is the 1-minute figure when the run started.
 
 ## 1. The inner loop: edit to run
 
@@ -70,9 +74,9 @@ One-time setup:
 
 ### Results
 
-Median seconds from the edit to the result (compile time in brackets).
+Median seconds from the edit to the result, warm (compile time in brackets).
 
-Linux, build-1:
+Linux, build-1, 4 timed edits per cell:
 
 | | `tunlion-access` tests | `tunlion-peerloop` tests | CLI `--version` | load |
 |---|---:|---:|---:|---:|
@@ -81,7 +85,7 @@ Linux, build-1:
 | `dev.sh --cranelift` (+ mold) | 0.37 (0.20) | **3.30** (3.25) | **2.01** (1.96) | 4 to 8 |
 | `--cranelift`, CLI crate on Cranelift too | 0.40 (0.22) | 4.19 (4.11) | 2.02 (1.96) | 4 to 9 |
 
-Mac:
+Mac, 6 timed edits per cell (2 for the lld row), load average below 6:
 
 | | `tunlion-access` tests | `tunlion-peerloop` tests | CLI `--version` |
 |---|---:|---:|---:|
