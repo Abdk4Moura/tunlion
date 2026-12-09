@@ -48,6 +48,11 @@ jobs:
     # sends it back to ubuntu-latest. `vars.OWNER_MAC_LIGHT_RUNS_ON` (a JSON
     # label list) can point it at a second runner instance reserved for light
     # jobs, so it never waits behind a long macOS build.
+    # Trust: a same-repo PR's scripts/ci_changes.py runs on that runner,
+    # which also runs main's required aggregators. The runner user is an
+    # unprivileged, sandboxed account; if that is ever in doubt, set
+    # OWNER_MAC_RUNNER=off and every light job is back on ubuntu-latest
+    # with no code change.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:

@@ -36,10 +36,21 @@ concurrency:
 
 jobs:
   establishment-proof:
-    if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
+    # Required: on a draft it runs and fails at once (red, never skipped,
+    # since branch protection counts skipped as passed), on the light runner.
+    runs-on: ${{ github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
+      # A DRAFT gets a red required check, never a skipped one: branch
+      # protection counts skipped as passed, so a skipped result would read
+      # green on this commit in the window after it is marked ready and
+      # before the full run reports. ready_for_review starts that run.
+      - name: Draft, the full suite runs when the PR is marked ready
+        if: ${{ github.event.pull_request.draft }}
+        shell: bash
+        run: |
+          echo "::error::draft: the full suite runs when the pull request is marked ready"
+          exit 1
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
