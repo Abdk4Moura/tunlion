@@ -68,15 +68,23 @@ jobs:
           fetch-depth: 0
       # ci_impact.py needs Python 3.11 (tomllib); the hosted image has it, a
       # self-hosted Mac may not.
-      # Hosted images ship Python 3.11+; a self-hosted runner (macOS today, a
-      # Linux box later) may not. setup-python's installer writes to
-      # /Users/runner or /opt/hostedtoolcache unless AGENT_TOOLSDIRECTORY
-      # names a directory the runner user owns, on either OS.
-      - uses: actions/setup-python@v5
-        if: runner.environment == 'self-hosted'
-        env:
-          AGENT_TOOLSDIRECTORY: ${{ runner.tool_cache }}
-        with:
-          python-version: '3.11'
+      # ci_impact.py needs Python 3.11+ (tomllib). Hosted images have it; a
+      # self-hosted runner (macOS today, a Linux box later) may have it under
+      # another name. actions/setup-python cannot install on the macOS
+      # runner (its installer insists on /Users/runner), so this picks the
+      # first interpreter on the machine that has tomllib, on any OS, and
+      # says plainly what to do when there is none.
       - id: c
-        run: python3 scripts/ci_changes.py
+        shell: bash
+        run: |
+          PY=""
+          for p in python3 python3.14 python3.13 python3.12 python3.11 \
+                   /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+            if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import tomllib' 2>/dev/null; then PY=$p; break; fi
+          done
+          if [ -z "$PY" ]; then
+            echo "::error::no Python 3.11+ (with tomllib) on runner '$RUNNER_NAME'; install one there, or set the repo variable OWNER_MAC_RUNNER=off to classify on ubuntu-latest"
+            exit 1
+          fi
+          echo "classifying with $PY ($("$PY" --version 2>&1))"
+          "$PY" scripts/ci_changes.py
