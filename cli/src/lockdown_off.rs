@@ -33,7 +33,7 @@ pub(crate) const NEEDS_A_PERSON: &str = "refused: turning lockdown off needs you
 /// After an approved off: a `pair` already serving in the foreground keeps
 /// its own lockdown until it restarts.
 pub(crate) const STILL_LOCKED_NOTE: &str =
-    "A tunlion pair already running in another terminal stays locked until it restarts.";
+    "A pairing already serving in another terminal stays locked until it restarts.";
 
 /// The prompt, by the credential that will be asked.
 pub(crate) fn prompt_line(touch_id: bool) -> &'static str {
