@@ -344,7 +344,10 @@ pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
     };
     // Each request has its own id; only the answer that echoes it, on this
     // link, completes it.
-    let id = lr::new_id();
+    let Some(id) = lr::new_id() else {
+        req.reject("this device could not draw a random request id").await;
+        return;
+    };
     let frame = lr::request(kind, &id, approval.as_ref());
     // The key this link proved: a challenge must name it, so a sibling cannot
     // relay another device's challenge for the owner to sign, and a result

@@ -51,12 +51,13 @@ fn waiters() -> &'static Waiters {
     W.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// A fresh request id: 16 random bytes, hex.
-pub fn new_id() -> String {
+/// A fresh request id: 16 random bytes, hex. `None` when the system's
+/// randomness fails: no request goes out with a predictable id.
+pub fn new_id() -> Option<String> {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 16];
-    let _ = ring::rand::SystemRandom::new().fill(&mut b);
-    hex::encode(b)
+    ring::rand::SystemRandom::new().fill(&mut b).ok()?;
+    Some(hex::encode(b))
 }
 
 /// The request frame of `kind`, with its `id` and the wire version. Pure.
@@ -157,6 +158,8 @@ pub fn check_named(answer: &Value, proven: Option<[u8; 32]>) -> Result<(), Strin
 
 /// The frame a target answers an approval `req` with, after `approve` checked
 /// it: its own key and its lockdown now (`locked`, read after `approve`).
+/// Only a proven same-owner sibling with a readable request learns either;
+/// anyone else gets the refusal alone.
 pub fn off_answer(
     sibling: bool,
     device: Option<[u8; 32]>,
@@ -165,17 +168,15 @@ pub fn off_answer(
     locked: impl FnOnce() -> bool,
 ) -> Value {
     let mut a = answer(OFF_RESULT, req);
-    a["device"] = json!(device.map(hex::encode));
-    let outcome = if !sibling {
-        Err(NOT_A_SIBLING.to_string())
-    } else if let Some(why) = unreadable(req) {
-        Err(why.to_string())
-    } else {
-        approve()
-    };
-    if let Err(why) = outcome {
+    let not_heard = if !sibling { Some(NOT_A_SIBLING) } else { unreadable(req) };
+    if let Some(why) = not_heard {
+        a["refused"] = json!(why);
+        return a;
+    }
+    if let Err(why) = approve() {
         a["refused"] = json!(why);
     }
+    a["device"] = json!(device.map(hex::encode));
     a["lockdown"] = json!(locked());
     a
 }
@@ -269,6 +270,12 @@ mod tests {
         }, || true);
         assert_eq!(a["refused"], NOT_A_SIBLING);
         assert!(!checked);
+        let mut read = false;
+        let a = off_answer(false, Some([1; 32]), &r, || Ok(()), || {
+            read = true;
+            true
+        });
+        assert!(a.get("lockdown").is_none() && a.get("device").is_none() && !read, "a non-sibling learns neither: {a}");
         let c = challenge_answer(true, Some([1; 32]), "p", &r);
         assert_eq!(c["nonce"].as_str().map(str::len), Some(64));
         assert_eq!((c["id"].as_str(), c["v"].as_u64()), (Some("i1"), Some(V)), "the answer echoes the id");
@@ -291,6 +298,7 @@ mod tests {
         }, || true);
         assert_eq!(a["refused"], OTHER_VERSION);
         assert!(!checked);
+        assert!(a.get("lockdown").is_none() && a.get("device").is_none(), "an unread request learns neither: {a}");
     }
 
     /// A forged result is not success: the daemon reads success only from an

@@ -310,7 +310,8 @@ impl RecvLoop<'_> {
                 if let Some(t) = self.conn.transport_of(&pid) {
                     let _ = t.send_control(&answer).await;
                 }
-                if off && answer.get("refused").is_none() {
+                // Only an answer that says lockdown is off now is an approval.
+                if off && answer.get("refused").is_none() && answer["lockdown"] == false {
                     self.log.say("lockdown off: approved by the owner from one of their own devices");
                     crate::lockdown_remote::send_state(&*self.conn, &self.fleet.fleet_verified).await;
                 }
