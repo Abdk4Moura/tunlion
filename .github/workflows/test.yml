@@ -978,7 +978,7 @@ jobs:
   # passes (fail-fast.yml says why this removes nothing a merge needs). The
   # only job here with actions: write; it runs no pull request code.
   fail-fast:
-    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build]
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows]
     if: ${{ always() && github.event_name == 'pull_request' }}
     permissions:
       actions: write
