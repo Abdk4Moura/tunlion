@@ -2097,7 +2097,7 @@ mod tests {
     /// A lost sight fails safe. A stamp lost between the append and its write
     /// reads as latest and displaces nobody, and reopening stamps it after
     /// every kept one. A salvaged local.json with no sights at all is
-    /// restamped on open one by one in object hash order.
+    /// restamped on open one by one in the object log's order.
     #[test]
     fn a_missing_sight_never_displaces_an_admitted_device() {
         let (a_kp, a) = gen_ed25519();
@@ -2127,21 +2127,15 @@ mod tests {
         assert_eq!(ps.local_state().redeem_sight.len(), 2, "reopening stamps the missing sight");
         assert_eq!(lapsed(&ps), vec![(j2, KEY_USED_UP)]);
         // A salvaged local.json with no sights: restamped one by one on open,
-        // in object hash order, never by the recorders' (signer-chosen) times.
+        // in the order the object log first held them (j1 first, though its
+        // recorder dates it later), never by recorder time or hash.
         let mut ps = ps;
         ps.update_local_settings(|l| l.redeem_sight.clear()).unwrap();
         drop(ps);
         let ps = PersistentAccessStore::open(&d.0).unwrap();
         let sights: BTreeSet<u64> = ps.local_state().redeem_sight.values().copied().collect();
         assert_eq!(sights.len(), 2, "no ties");
-        let hash_of = |dev: DeviceKey| {
-            ps.store()
-                .of_kind(Kind::Redeem)
-                .find_map(|(h, s)| matches!(&s.object, Object::Redeem { device, .. } if *device == dev).then_some(*h))
-                .unwrap()
-        };
-        let surplus = if hash_of(j1) < hash_of(j2) { j2 } else { j1 };
-        assert_eq!(lapsed(&ps), vec![(surplus, KEY_USED_UP)], "with the order lost, the object hash decides");
+        assert_eq!(lapsed(&ps), vec![(j2, KEY_USED_UP)], "the order this device first held them decides");
     }
 
     /// A floor jump (a device without a working clock learns a later

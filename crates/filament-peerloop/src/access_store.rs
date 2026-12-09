@@ -2778,10 +2778,19 @@ impl PersistentAccessStore {
         // crash between the append and the stamp, a salvaged local.json) is
         // stamped now, after every sight already kept, so it can displace no
         // device this one admitted.
-        // Their order is lost: they are stamped one after another in object
-        // hash order, never by a recorder's (signer-chosen) time.
-        let mut held: Vec<Hash> = ps.store.of_kind(Kind::Redeem).map(|(h, _)| *h).collect();
-        held.sort();
+        // Their order is kept by the object log, which appends in the order
+        // this device first held them: they are stamped one after another in
+        // that order, never by a recorder's (signer-chosen) time nor by a
+        // hash a signer could grind.
+        let mut held: Vec<Hash> = Vec::new();
+        for raw in &raws {
+            if let Ok(s) = Signed::decode(raw) {
+                let h = s.hash();
+                if matches!(s.object, Object::Redeem { .. }) && ps.store.get(&h).is_some() && !held.contains(&h) {
+                    held.push(h);
+                }
+            }
+        }
         ps.note_redeem_sights_in(&held, true)?;
         Ok(ps)
     }
