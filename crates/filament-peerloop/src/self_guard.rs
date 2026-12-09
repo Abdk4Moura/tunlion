@@ -115,7 +115,9 @@ mod tests {
                 }
             }
         }
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // cargo runs a crate's tests from the crate's own directory.
+        let src = std::path::Path::new("src").to_path_buf();
+        assert!(src.join("self_guard.rs").is_file(), "run from the crate directory");
         let mut files = Vec::new();
         walk(&src, &mut files);
         let mut sites = Vec::new();
