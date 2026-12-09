@@ -66,7 +66,7 @@ stage e2-enrol
 run "tunlion owner add-passkey"
 waitfor "PIN for your security key" 30 && { cap e2-pin; $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key" 30 && { cap e2-touch; touch_key; }
-waitfor "recovery phrase" 30 && { cap e2-phrase; sleep 0.5; $T send-keys -t rk "$PHRASE" Enter; }
+waitfor "Enter 12-word recovery phrase" 30 && { cap e2-phrase; sleep 0.5; $T send-keys -t rk "$PHRASE" Enter; }
 waitfor "Added security key" 30; sleep 0.5; cap e2-result
 
 stage e3-list
