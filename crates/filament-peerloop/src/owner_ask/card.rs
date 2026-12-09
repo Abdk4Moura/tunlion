@@ -789,7 +789,7 @@ mod tests {
             with_view(NOW, |v| {
                 let w = Words { view: v, asker: ASKER, offset: 0 };
                 for d in devices {
-                    assert!(c.title.contains(&w.name(&d)), "{}", c.title);
+                    assert!(c.title.contains(&bare(&w.name(&d))), "{}", c.title);
                 }
                 assert_eq!(c.detail, vec![format!("Until {}", local_time(end, NOW, 0).unwrap())]);
             });
