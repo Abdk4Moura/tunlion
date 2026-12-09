@@ -164,6 +164,9 @@ pub(super) struct StoreReads {
     pub(super) ephemeral_watch_start: u64,
     /// The wall time of the last watch tick, to tell a wake from sleep.
     pub(super) ephemeral_watch_tick: Option<u64>,
+    /// Whether the last watch tick had no live, proved link: links regained
+    /// restart the watch.
+    pub(super) ephemeral_linkless: bool,
     pub(super) authkey_rate: HashMap<String, (Instant, u32)>,
     /// Access-channel presences (by uid) whose link was ended for lost
     /// membership: not adopted again until the backoff passes.

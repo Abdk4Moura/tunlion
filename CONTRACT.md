@@ -1450,26 +1450,29 @@ device's local settings or switches.
   with owner proof) within the
   window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
   exempt. A device without a real-time clock uses as a floor the latest
-  time signed by a live credential or by itself.
+  time signed by a live credential; no device's signed time moves it.
 - A10 **Auth keys** enrol a presenting device into the key's groups only (not
   Everyone), within uses and expiry. The token is `tlk_` + key ID + secret; the
   signed record lives in the mesh. A redemption is the joiner's signature, with
   the key derived from the secret, over (key ID, its device key, the admitting
   member's nonce, time), re-verified by every receiver, and recorded by a device
-  enrolled with owner proof that is not cut. Use counts are settled by recorder
-  time. Key-joined devices are explicit-only peers and never count as hearing
+  enrolled with owner proof that is not cut. Use counts are settled by when the
+  judging device first held each redemption, then by recorder time.
+  Key-joined devices are explicit-only peers and never count as hearing
   from the mesh. An ephemeral membership ends on the device's departure, or
   after 30 minutes unheard. A `Left` is a member's claim about another device
   and is advisory: it counts only at a device that has not heard the lease since
-  the record's time and, if it heard it before, has itself gone the window
-  without hearing it (model: DEPARTURE, LIVE-LINK, SINGLE-MEMBER). It never
+  the record's time and has itself gone the window without hearing it, by its
+  own evidence (model: DEPARTURE, LIVE-LINK, SINGLE-MEMBER). It never
   counts in the lease's own view (NO-SELF-EVICT): a device loses its
   membership only by its own departure, its key's expiry or revocation, or an
   owner-signed cut, and a runtime guard refuses any other path. A refused
   link is not silence (REFUSAL); a member signs only after a whole window awake
   and online (SLEEP-SAFE); a `Left` dated ahead of the receiver's clock is
-  refused, and no other device's signed time moves the trusted floor
-  (NO-TIME-WARP). Cross-member liveness is not gossiped yet. A key never
+  refused, and no device's signed time moves the trusted floor
+  (NO-TIME-WARP). Use counts are settled in the order each device first held
+  the redemptions, so a redemption held later never displaces a device already
+  admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
   carries owner powers.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.

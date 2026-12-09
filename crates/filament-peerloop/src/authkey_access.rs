@@ -1038,12 +1038,13 @@ pub const WATCH_GAP_SECS: u64 = 60;
 
 /// When this member's watch for unheard ephemeral devices starts, after a tick
 /// at `now`: again from now when it was not running since `last_tick` (a gap
-/// longer than [`WATCH_GAP_SECS`], or a clock that went back) or when its
-/// signaling is down (it can hear nobody). SLEEP-SAFE: a member signs a
-/// departure only after a whole window awake and online. Pure.
-pub fn next_watch_start(watch_start: u64, last_tick: Option<u64>, now: u64, signaling_down: bool) -> u64 {
+/// longer than [`WATCH_GAP_SECS`], or a clock that went back) or when it
+/// `cannot_hear` (its signaling is down, or it has just regained links after
+/// having none). SLEEP-SAFE: a member signs a departure only after a whole
+/// window awake and online. Pure.
+pub fn next_watch_start(watch_start: u64, last_tick: Option<u64>, now: u64, cannot_hear: bool) -> u64 {
     let woke = last_tick.is_some_and(|t| now < t || now - t > WATCH_GAP_SECS);
-    if signaling_down || woke {
+    if cannot_hear || woke {
         now
     } else {
         watch_start
@@ -1750,7 +1751,15 @@ mod tests {
         assert!(!should_record_departure(pa.store(), &j1, pa.local_state(), &j1, 1200));
         pa.insert_signed(&sign_ed(&a_kp, Object::Left { device: j1, at: 1200 })).unwrap();
         assert!(!should_record_departure(pa.store(), &a, pa.local_state(), &j1, 1201));
-        let lapsed = lapsed_key_joined_devices(pa.store(), Some(&a), pa.local_state(), &[j1], 1201);
+        // A never heard j1: silent since 0, so the record counts from its
+        // own time once the window has passed by A's clock.
+        let lapsed = lapsed_key_joined_devices(
+            pa.store(),
+            Some(&a),
+            pa.local_state(),
+            &[j1],
+            1200 + crate::test_hooks::ephemeral_unheard_secs(),
+        );
         // The record names a departure, so the device is told it left rather
         // than the generic membership line (fix 3).
         assert_eq!(lapsed, vec![(j1, KEY_LEFT)]);
@@ -1793,11 +1802,12 @@ mod tests {
             .unwrap();
             ps
         };
-        let member = |ps: &PersistentAccessStore| {
-            with_engine(ps.store(), Some(&adm), ps.local_state(), 1210, |e, _| {
-                e.key_join(&device_id(&j)).is_some_and(|(until, _)| until > 1210)
+        let member = |ps: &PersistentAccessStore, now: u64| {
+            with_engine(ps.store(), Some(&adm), ps.local_state(), now, |e, _| {
+                e.key_join(&device_id(&j)).is_some_and(|(until, _)| until > now as i64)
             })
         };
+        let after_window = 1200 + crate::test_hooks::ephemeral_unheard_secs();
         let departure = |ps: &PersistentAccessStore| crate::access_store::GossipMsg::Objects {
             root: *ps.store().root(),
             objects: vec![sign_ed(&rec_kp, Object::Left { device: j, at: 1200 }).encode()],
@@ -1811,7 +1821,8 @@ mod tests {
         live_ps
             .apply_gossip_with_live_seen(Some(&adm), &rec, departure(&live_ps), &live, 1210)
             .unwrap();
-        assert!(member(&live_ps), "a live link after the record must keep the membership");
+        assert!(member(&live_ps, 1210), "a live link after the record must keep the membership");
+        assert!(member(&live_ps, after_window), "and it never counts there");
 
         // A judge that has not heard the member since the record counts the
         // same departure.
@@ -1826,7 +1837,8 @@ mod tests {
                 1210,
             )
             .unwrap();
-        assert!(!member(&dead_ps), "a record after the last hearing must end the membership");
+        assert!(member(&dead_ps, 1210), "not before this judge's own window has passed");
+        assert!(!member(&dead_ps, after_window), "a record after the last hearing must end the membership");
     }
 
     #[test]
@@ -1891,7 +1903,7 @@ mod tests {
         assert_eq!(ps.store().of_kind(Kind::Left).count(), 5, "held (and gossiped on), the far-future one refused");
         // Held some other way, the far-future one moves nothing here either.
         ps.insert_signed(&sign_ed(&m_kp, Object::Left { device: j, at: 5_000_000 })).unwrap();
-        for now in [1200, 1300, 10_000, 100_000] {
+        for now in [1200, 1300, 10_000, 100_000, 900_000] {
             assert!(is_key_member(&ps, now), "self-evicted at {now}");
         }
         assert!(crate::self_guard::counts().1 > refused_before, "the runtime guard refused them");
@@ -1900,7 +1912,8 @@ mod tests {
             "a member's date moved this device's clock floor"
         );
         // Another device's view (a judge that never heard j) honours them.
-        assert!(!lapsed_key_joined_devices(ps.store(), Some(&m), ps.local_state(), &[j], 1300).is_empty());
+        let later = 1000 + crate::test_hooks::ephemeral_unheard_secs();
+        assert!(!lapsed_key_joined_devices(ps.store(), Some(&m), ps.local_state(), &[j], later).is_empty());
 
         // Its own departure ends it here.
         let d2 = TempDir::new("self-left-own");
@@ -1914,6 +1927,35 @@ mod tests {
         assert!(is_key_member(&own, 1200));
         own.insert_signed(&sign_phrase(&mesh.phrase, Object::Freeze { device: j })).unwrap();
         assert!(!is_key_member(&own, 1200), "an owner freeze must end it");
+    }
+
+    /// FIRST-SIGHT: a one-use key admits the device whose redemption this
+    /// device held first; one held later, though its recorder dates it
+    /// earlier, is the surplus and displaces nothing.
+    #[test]
+    fn a_redemption_held_later_never_displaces_an_admitted_device() {
+        let (a_kp, a) = gen_ed25519();
+        let (b_kp, b) = gen_ed25519();
+        let (_, j1) = gen_ed25519();
+        let (_, j2) = gen_ed25519();
+        let mesh = Mesh::new(&[a, b]);
+        let (tok, rec) = mesh.key(Some(1), 50_000, false);
+        let d = TempDir::new("first-sight");
+        let mut ps = mesh.store(&d.0);
+        ps.insert_signed(&rec).unwrap();
+        ps.insert_signed(&sign_ed(
+            &a_kp,
+            Object::Redeem { key_id: tok.key_id, device: j1, nonce: 1, at: 1050, proof: tok.sign_redemption(&j1, 1, 1050).unwrap() },
+        ))
+        .unwrap();
+        let lapsed = |ps: &PersistentAccessStore| lapsed_key_joined_devices(ps.store(), Some(&a), ps.local_state(), &[j1, j2], 1100);
+        assert!(lapsed(&ps).is_empty());
+        ps.insert_signed(&sign_ed(
+            &b_kp,
+            Object::Redeem { key_id: tok.key_id, device: j2, nonce: 2, at: 1000, proof: tok.sign_redemption(&j2, 2, 1000).unwrap() },
+        ))
+        .unwrap();
+        assert_eq!(lapsed(&ps), vec![(j2, KEY_USED_UP)], "the later-held redemption is the surplus");
     }
 
     /// A departure record dated ahead of this device's clock is refused at

@@ -115,9 +115,9 @@ Invariants:
   DEPARTURE   a departure record is a member's claim about another device, so
               it is advisory: it ends an ephemeral key membership only in the
               view of a judge that has not heard the device since the record's
-              time and (if it heard it before) has itself gone the whole
-              departure window without hearing it, never before the record's
-              own time. Cross-member
+              time and has itself gone the whole departure window without
+              hearing it (a device that never heard it has been silent since
+              0), and never before the record's own time. Cross-member
               liveness is not gossiped yet, so a member that slept while others
               kept hearing the device cannot end it in their views
   NO-SELF-EVICT in its own view a device's membership ends only by its own
@@ -133,8 +133,11 @@ Invariants:
               device signs no departure for it
   SLEEP-SAFE  a member that was asleep or offline signs no departure before it
               has had a whole window awake and online since
-  NO-TIME-WARP nothing another device signs moves the trusted time floor: only
-              live credentials, and the device's own records, do
+  NO-TIME-WARP no device's signed time moves the trusted time floor: only a
+              live credential's does
+  FIRST-SIGHT use counts are settled in the order this device first held
+              the redemptions: one held later never displaces a device already
+              admitted here
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -357,7 +360,7 @@ def expand(objs, mutant=None):
 class Engine:
     """The reference decision. Pure: held objects, local settings, now."""
 
-    def __init__(self, objs, local, now, seen=None, me=None):
+    def __init__(self, objs, local, now, seen=None, me=None, sight=None):
         self.now = now
         self.local = local
         # What THIS device has heard from each peer (not the peer's own view,
@@ -367,6 +370,11 @@ class Engine:
         # the fleet-wide view the scenarios and vectors take). A device always
         # hears itself: no member's record ends its membership in its own view.
         self.me = me
+        # When THIS device first held each redemption, by (key, device): use
+        # counts are settled in that order, so a redemption seen later never
+        # displaces a device already admitted here (FIRST-SIGHT). A redemption
+        # with no recorded sight was held before sights were kept: earliest.
+        self.sight = dict(sight or {})
         self.objs = expand(objs, MUTANT)
         self.set = set(self.objs)
         self.by = {}
@@ -723,15 +731,18 @@ class Engine:
                 if (at >= expires or at >= revoked_at) and MUTANT != "key-no-expiry":
                     continue
                 valid.append((at, dev, rec))
-            # settle uses by recorder time: a device is admitted when fewer than
-            # `uses` distinct devices redeemed strictly earlier (ties both admitted)
+            # settle uses by first sight here, then recorder time: a device is
+            # admitted when fewer than `uses` distinct devices came strictly
+            # earlier (ties both admitted)
             firsts = {}
             for at, dev, _ in sorted(valid):
                 firsts.setdefault(dev, at)
             if d not in firsts:
                 continue
             if uses is not None:
-                earlier = len({x for x, t in firsts.items() if t < firsts[d]})
+                order = {x: (0 if MUTANT == "uses-by-recorder-time" else self.sight.get((kid, x), 0), t)
+                         for x, t in firsts.items()}
+                earlier = len({x for x in firsts if order[x] < order[d]})
                 if MUTANT == "uses-by-name":
                     earlier = len([x for x in sorted(firsts) if x < d])
                 if earlier >= uses:
@@ -766,23 +777,22 @@ class Engine:
         this view, or None. A record is a member's claim about another device,
         so it is advisory (DEPARTURE): it never counts in d's own view
         (NO-SELF-EVICT), nor where this device heard d at or after the record's
-        time, and where this device heard d before it, it takes effect only
-        once this device has itself gone the whole window without hearing d,
-        and never before its own time. As an end: max(at, seen + DEPART_WINDOW),
-        which is a lapse at `now` exactly when seen < at <= now and now - seen
-        >= DEPART_WINDOW, and stays monotone in time (GRANTUNTIL). A device
-        that never heard d has nothing to set against the record: it ends d at
-        the record's time."""
+        time, and it takes effect only once this device has itself gone the
+        whole window without hearing d (by its own evidence: a device that
+        never heard d has been silent since 0), and never before its own time.
+        As an end: max(at, seen + DEPART_WINDOW), which is a lapse at `now`
+        exactly when seen < at <= now and now - seen >= DEPART_WINDOW, and
+        stays monotone in time (GRANTUNTIL)."""
         if d == self.me and MUTANT != "self-left-counts":
             return None
-        seen = self.seen.get(d)
+        seen = self.seen.get(d, 0)              # never heard here: silent since the start
         ends = []
         for x in self.of("left"):
             if x[1] != d or x[2] < first or not self.owner_enrolled(x[-1]):
                 continue
             at = x[2]
-            if MUTANT == "departure-after-heard" or seen is None:
-                ends.append(at)                      # never heard here: nothing contradicts it
+            if MUTANT == "departure-after-heard":
+                ends.append(at)
             elif MUTANT == "left-ties-seen":
                 if seen <= at:
                     ends.append(at)
@@ -1383,9 +1393,11 @@ def key_join_truth(objs, d, tr, now=FOREVER):
                 continue
             if any(x[0] == "keyrevoke" and x[1] == r[1] and x[2] <= r[4] and x[-1] in tr["honest2"] for x in objs):
                 continue
-            if k[5] and any(x[0] == "left" and x[1] == d and r[4] <= x[2] <= now and x[-1] in tr["honest_enrolled"]
+            if k[5] and any(x[0] == "left" and x[1] == d and r[4] <= x[2] <= now
+                            and max(x[2], DEPART_WINDOW) <= now and x[-1] in tr["honest_enrolled"]
                             and x[-1] not in tr["cut"] for x in objs):
-                continue                          # an ephemeral device that left
+                continue                          # an ephemeral device that left, judged by a
+                                                  # view that never heard it (silent since 0)
             return True
     return False
 
@@ -2484,6 +2496,27 @@ def member_lefts_check():
     return n, None
 
 
+def first_sight_check():
+    """FIRST-SIGHT: a one-use key; this device first held ci1's redemption,
+    then x1's, recorded earlier by a member's clock. ci1 stays admitted and x1
+    is the surplus; with no sights kept (or equal ones), recorder time decides."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), 1, FOREVER, False, "pub-k1", "phrase")
+    r_ci = ("redeem", "k1", "ci1", 1, 5, "sig:pub-k1", "dvps")
+    r_x1 = ("redeem", "k1", "x1", 2, 3, "sig:pub-k1", "pop")
+    o = objs + [key, r_ci, r_x1]
+    n = 0
+    for sight, admitted in (({("k1", "ci1"): 1, ("k1", "x1"): 2}, "ci1"),
+                            ({}, "x1"), ({("k1", "ci1"): 1}, "x1"),
+                            ({("k1", "ci1"): 4, ("k1", "x1"): 4}, "x1")):
+        n += 1
+        e = Engine(o, local, 6, sight=sight)
+        got = {d for d in ("ci1", "x1") if e.key_join(d)}
+        if got != {admitted}:
+            return n, f"FIRST-SIGHT violated: with sights {sight} the key admits {got}, not {admitted}"
+    return n, None
+
+
 # --- liveness: when a member signs a departure -------------------------------------
 # One member M watches one runner L over a few ticks. At each tick the pair is
 # in one state: "ok" (a live, proved link), "refused" (L attempts, M refuses
@@ -2541,23 +2574,23 @@ def liveness_check(mutant=None):
 
 def trusted_floor(e, objs, me, mutant=None):
     """The latest signed time this device trusts to move its clock forward
-    (a device without a working clock): a live credential's key revocation, and
-    its own records. Never another device's (NO-TIME-WARP)."""
+    (a device without a working clock): only a live credential's. Never a
+    device's, its own included (NO-TIME-WARP)."""
     best = 0
     for o in objs:
         if o[0] == "keyrevoke" and e.cred_ok(o[-1]) and o[2] < FOREVER:
             best = max(best, o[2])
         elif o[0] in ("left", "redeem"):
             at, signer = (o[2], o[-1]) if o[0] == "left" else (o[4], o[-1])
-            if at < FOREVER and (signer == me or (mutant == "floor-from-member" and e.owner_enrolled(signer))):
+            if at < FOREVER and mutant == "floor-from-member" and (signer == me or e.owner_enrolled(signer)):
                 best = max(best, at)
     return best
 
 
 def time_floor_check(mutant=None):
     """A device without a working clock (at 0) holds the adversary's records
-    signed by an enrolled member: its floor stays at what live credentials and
-    it itself signed (NO-TIME-WARP)."""
+    signed by an enrolled member, and its own: its floor stays at what live
+    credentials signed (NO-TIME-WARP)."""
     base, local = lease_world()
     n = 0
     for me in ("ci1", "pop"):
@@ -2571,8 +2604,8 @@ def time_floor_check(mutant=None):
                     return n, f"NO-TIME-WARP violated: another device's record moved {me}'s floor to {floor}"
         n += 1
         own = ("left", "x1", 9, me)
-        if trusted_floor(Engine(base + [own], local, 0, me=me), base + [own], me, mutant) != 9:
-            return n, f"NO-TIME-WARP violated: {me}'s own record did not move its floor"
+        if trusted_floor(Engine(base + [own], local, 0, me=me), base + [own], me, mutant) > 7:
+            return n, f"NO-TIME-WARP violated: a device's record moved {me}'s floor"
     return n, None
 
 
@@ -3958,7 +3991,8 @@ DEPARTURE_MUTANTS = [
     ("any-member-left", "SINGLE-MEMBER", "a record counts at a judge that heard the device within the window"),
     ("refusal-silence", "REFUSAL", "a refused link reads as silence"),
     ("watch-start-once", "SLEEP-SAFE", "the watch starts once, not again on waking or coming back online"),
-    ("floor-from-member", "NO-TIME-WARP", "an enrolled member's record moves the trusted time floor"),
+    ("floor-from-member", "NO-TIME-WARP", "a device's record (a member's or its own) moves the trusted time floor"),
+    ("uses-by-recorder-time", "FIRST-SIGHT", "use counts are settled by recorder time, so a later redemption displaces"),
 ]
 
 
@@ -3980,6 +4014,7 @@ DEPARTURE_CHECKS = {
     "REFUSAL": lambda m: liveness_check(m)[1],
     "SLEEP-SAFE": lambda m: liveness_check(m)[1],
     "NO-TIME-WARP": lambda m: time_floor_check(m)[1],
+    "FIRST-SIGHT": _engine_mutant(first_sight_check),
 }
 REQUEST_MUTANTS = [
     ("answer-stale", "an answer to a replaced request applies"),
@@ -4486,6 +4521,7 @@ def main(argv):
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("departure", departure_check),
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
+              ("firstsight", first_sight_check),
               ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),

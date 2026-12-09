@@ -414,6 +414,7 @@ impl RecvLoop<'_> {
                 ref mut ephemeral_last_seen,
                 ref mut ephemeral_watch_start,
                 ref mut ephemeral_watch_tick,
+                ref mut ephemeral_linkless,
                 ref mut mesh_backoff,
                 ..
             },
@@ -445,17 +446,7 @@ impl RecvLoop<'_> {
         for line in crate::self_guard::drain_refusals() {
             log.say(&line);
         }
-        // A member that slept, or whose signaling is down, has heard nobody:
-        // it watches again from now, and signs nothing while it cannot hear.
         let signaling_down = signaling_down_since.is_some();
-        *ephemeral_watch_start = crate::authkey_access::next_watch_start(
-            *ephemeral_watch_start,
-            *ephemeral_watch_tick,
-            now_sec,
-            signaling_down,
-        );
-        *ephemeral_watch_tick = Some(now_sec);
-        let ephemeral_watch_start = *ephemeral_watch_start;
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
@@ -487,6 +478,19 @@ impl RecvLoop<'_> {
             }
             attempted_names.push(l.name.clone());
         }
+        // A member that slept, whose signaling is down, or that has just
+        // regained links after having none, has heard nobody: it watches
+        // again from now, and signs nothing while it cannot hear (SLEEP-SAFE).
+        let regained = *ephemeral_linkless && !peers.is_empty();
+        *ephemeral_linkless = peers.is_empty();
+        *ephemeral_watch_start = crate::authkey_access::next_watch_start(
+            *ephemeral_watch_start,
+            *ephemeral_watch_tick,
+            now_sec,
+            signaling_down || regained,
+        );
+        *ephemeral_watch_tick = Some(now_sec);
+        let ephemeral_watch_start = *ephemeral_watch_start;
         let mut selected = Vec::new();
         if !peers.is_empty() {
             peers.sort_by(|a, b| a.0.cmp(&b.0));

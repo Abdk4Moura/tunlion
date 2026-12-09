@@ -799,6 +799,8 @@ fn access_vectors_replay_through_bridge_store() {
             overlays.clone(),
             now,
         );
+        // The model's departure window (DEPART_WINDOW), in its time units.
+        bridged.world.departure_window = 3;
 
         for (dev_name, loc_val) in r["local"].as_object().unwrap() {
             let dk = device_id(&model_device_key(dev_name));

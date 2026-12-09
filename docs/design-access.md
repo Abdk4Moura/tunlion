@@ -135,8 +135,8 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
      with owner proof**. Key-joined devices do not count.
    - Devices in no mesh and one-shot users are exempt.
    - A device with no real-time clock uses a time floor: the latest time
-     signed by a live credential or by the device itself. Another device's
-     signed time never moves it.
+     signed by a live credential. No device's signed time (its own included)
+     moves it.
    - The device view shows "Outsiders paused since 14:02 (not heard from your
      devices)".
 
@@ -588,14 +588,16 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   `--ephemeral`; `--group <g>...`.
   - **Ephemeral** means the enrolment ends when the device leaves: on
     `tunlion down`, or after 30 minutes unheard. An owner-enrolled member
-    that has watched for 30 minutes, awake and online, without hearing the
+    that has watched for 30 minutes, awake and online (the watch starts
+    again on waking, on signaling coming back and on regaining links),
+    without hearing the
     device signs a departure (`Left`). An attempt by the device, even one
     this member refuses (a version or key exchange refusal, a failed proof, a
     backoff), counts as hearing it. The record is advisory, a member's claim
     about another device: it changes only how a device that holds it treats
     the lease, and only when that device has not heard the lease since the
-    record's time and, if it heard it before, has itself gone 30 minutes
-    without hearing it. It never ends the lease in the lease's own view: there
+    record's time and has itself gone 30 minutes without hearing it (by its
+    own evidence). It never ends the lease in the lease's own view: there
     the membership ends only by its own `tunlion down`, its key's expiry or
     revocation, or an owner removal or freeze (of it or of its recorder). A
     record dated ahead of the receiver's clock is refused. Cross-member
@@ -629,15 +631,20 @@ its use count and expiry. It is a first-class way to join, alongside the code.
     a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
-- **Use counts** are settled by recorder time, never by an order an attacker
-  can grind: a device is admitted when fewer than the key's count of devices
-  redeemed before it (equal times are both admitted).
+- **Use counts** are settled first by when the judging device first held
+  each redemption, then by recorder time, never by an order an attacker can
+  grind: a device is admitted when fewer than the key's count of devices came
+  before it (equal times are both admitted). A redemption a device holds later
+  never displaces one it already admitted (FIRST-SIGHT); redemptions held
+  before sights were kept count as earliest.
   - **Residual, stated:** a stolen owner-enrolled recorder plus a leaked
     one-use token can game recorder time (backdate its own record) until that
     recorder is cut. Freezing it ends this.
   - **Surplus.** During a partition two members may each admit the last use.
-    When their records meet, the later device's enrolment lapses: it is told
-    "this key was used up" and its sessions end.
+    When their records meet, each device keeps the admission it saw first;
+    a device that sees both at once settles by recorder time, and there the
+    later one's enrolment lapses: it is told "this key was used up" and its
+    sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
 - **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and

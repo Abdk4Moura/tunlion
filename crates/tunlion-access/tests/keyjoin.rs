@@ -59,6 +59,7 @@ fn world() -> World {
         seen: Default::default(),
         me: None,
         departure_window: 3,
+        first_sight: Default::default(),
         window: 24,
     }
 }
@@ -223,6 +224,28 @@ fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
     assert_eq!(heard_at(4), Some(7), "a genuine departure ends the membership after this device's own window");
     // Never heard: the departure stands at its own time.
     assert_eq!(heard_at(0), Some(5), "with no hearing since, the departure stands");
+}
+
+/// FIRST-SIGHT: use counts are settled in the order this device first held
+/// the redemptions, so a redemption held later (even one a member's clock
+/// dates earlier) never displaces a device already admitted here.
+#[test]
+fn a_redemption_held_later_never_displaces_an_admitted_device() {
+    let (mut o, local) = genesis();
+    o.push(authkey("k1", Some(1), FOREVER, false));
+    o.push(redeem("k1", &("ci1", 1, 5, true, "dvps")));
+    o.push(redeem("k1", &("x1", 2, 3, true, "pop")));
+    let admitted = |w: &World| {
+        let e = Engine::new(&o, &local, w, 6);
+        ["ci1", "x1"].into_iter().filter(|d| e.key_join(d).is_some()).collect::<Vec<_>>()
+    };
+    let sight = |pairs: &[(&str, i64)]| World {
+        first_sight: pairs.iter().map(|(d, t)| (("k1".to_string(), d.to_string()), *t)).collect(),
+        ..world()
+    };
+    assert_eq!(admitted(&sight(&[("ci1", 1), ("x1", 2)])), vec!["ci1"], "held first, admitted first");
+    assert_eq!(admitted(&world()), vec!["x1"], "no sights kept: recorder time decides");
+    assert_eq!(admitted(&sight(&[("ci1", 4), ("x1", 4)])), vec!["x1"], "seen together: recorder time decides");
 }
 
 fn lease() -> (Vec<Object>, BTreeMap<String, Local>) {

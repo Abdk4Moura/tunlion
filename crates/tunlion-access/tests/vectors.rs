@@ -70,6 +70,7 @@ fn world() -> World {
         seen: Default::default(),
         me: None,
         departure_window: 3,
+        first_sight: Default::default(),
         window: 24,
     }
 }

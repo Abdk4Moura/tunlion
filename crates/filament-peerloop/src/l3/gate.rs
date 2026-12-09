@@ -99,6 +99,7 @@ impl View {
                 seen: BTreeMap::new(),
                 me: None,
                 departure_window: 0,
+                first_sight: BTreeMap::new(),
                 window: 0,
             },
             local: BTreeMap::new(),

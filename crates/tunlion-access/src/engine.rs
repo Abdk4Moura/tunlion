@@ -649,9 +649,12 @@ impl<'a> Engine<'a> {
 
     /// The admissions of one auth-key record: each device with a valid,
     /// recorded redemption, its first redemption time, and whether the key's
-    /// use count admits it. Use counts are settled by recorder time: a device
-    /// is admitted when fewer than `uses` devices redeemed strictly earlier
-    /// (ties both in). The last field is when the admission's recorders stop
+    /// use count admits it. Use counts are settled by when THIS device first
+    /// held each redemption (`World::first_sight`; none recorded reads as
+    /// earliest), then by recorder time: a device is admitted when fewer than
+    /// `uses` devices came strictly earlier (ties both in). So a redemption
+    /// held later never displaces a device already admitted here
+    /// (FIRST-SIGHT). The last field is when the admission's recorders stop
     /// standing behind it: the earliest end of an owner enrolment among the
     /// device's counted redemptions. `None` when the record's signer is not a
     /// live credential.
@@ -678,8 +681,14 @@ impl<'a> Engine<'a> {
             firsts
                 .iter()
                 .map(|(dev, (mine, rec_end))| {
+                    let order = |d: &str, t: Time| {
+                        (self.world.first_sight.get(&(key_id.clone(), d.to_string())).copied().unwrap_or(0), t)
+                    };
+                    let me = order(dev.as_str(), *mine);
                     let admitted = match uses {
-                        Some(uses) => firsts.values().filter(|(t, _)| t < mine).count() < *uses as usize,
+                        Some(uses) => {
+                            firsts.iter().filter(|(d, (t, _))| order(d.as_str(), *t) < me).count() < *uses as usize
+                        }
                         None => true,
                     };
                     (*dev, *mine, admitted, *rec_end)
@@ -765,25 +774,25 @@ impl<'a> Engine<'a> {
     /// this view, or `None`. A record is a member's claim about another
     /// device, so it is advisory: it never counts in `d`'s own view
     /// (NO-SELF-EVICT), nor where this device heard `d` at or after the
-    /// record's time; where this device heard `d` before it, it takes effect
-    /// only once this device has itself gone the whole departure window
-    /// without hearing `d`, and never before its own time. As an end,
-    /// `max(at, seen + window)`: at `now` that is a lapse exactly when
-    /// `seen < at <= now` and `now - seen >= window`, and it stays monotone in
-    /// time. A device that never heard `d` ends it at the record's time.
+    /// record's time, and it takes effect only once this device has itself
+    /// gone the whole departure window without hearing `d` (by its own
+    /// evidence: never heard is silent since 0), and never before its own
+    /// time. As an end, `max(at, seen + window)`: at `now` that is a lapse
+    /// exactly when `seen < at <= now` and `now - seen >= window`, and it
+    /// stays monotone in time.
     fn departure_end(&self, d: &str, first: Time) -> Option<Time> {
         if self.world.me.as_deref() == Some(d) {
             return None;
         }
-        let seen = self.world.seen.get(d).copied();
+        // Never heard here: silent since 0, by this device's own evidence.
+        let seen = self.world.seen.get(d).copied().unwrap_or(0);
         self.objs
             .iter()
             .filter_map(|x| match x {
                 Object::Left { device, at, signer }
-                    if device == d && *at >= first && seen.is_none_or(|s| s < *at) && self.owner_enrolled(signer) =>
+                    if device == d && *at >= first && seen < *at && self.owner_enrolled(signer) =>
                 {
-                    // Never heard here: nothing contradicts the record.
-                    Some(seen.map_or(*at, |s| (*at).max(s.saturating_add(self.world.departure_window))))
+                    Some((*at).max(seen.saturating_add(self.world.departure_window)))
                 }
                 _ => None,
             })

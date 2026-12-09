@@ -307,6 +307,10 @@ pub struct World {
     /// How long THIS device must itself have gone without hearing a device
     /// before a member's departure record about it counts here (DEPARTURE).
     pub departure_window: Time,
+    /// When THIS device first held a redemption, by (key ID, device ID): use
+    /// counts are settled in that order (FIRST-SIGHT). None recorded reads as
+    /// earliest (held before sights were kept).
+    pub first_sight: BTreeMap<(Id, Id), Time>,
     /// How long a mesh device may go without hearing from its mesh before it
     /// refuses outsiders.
     pub window: Time,

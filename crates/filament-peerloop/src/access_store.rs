@@ -172,6 +172,11 @@ pub struct LocalState {
     /// as ended from then on, whatever its store still holds.
     #[serde(default)]
     pub departed_at: Option<u64>,
+    /// When this device first held each redemption, by `"<key ID>/<device
+    /// ID>"`: use counts are settled in that order, so a redemption held later
+    /// never displaces a device already admitted here (FIRST-SIGHT).
+    #[serde(default)]
+    pub redeem_sight: BTreeMap<String, u64>,
 }
 
 impl LocalState {
@@ -216,18 +221,12 @@ pub const MIN_TRUSTED_RTC_EPOCH: u64 = 1_700_000_000;
 /// dated (clock skew between members); a later one is refused at ingest.
 pub const LEFT_FUTURE_SKEW_SECS: u64 = 300;
 
-fn collect_trusted_floor_time(
-    obj: &Object,
-    signer_pk: &PublicKey,
-    local_device: Option<&DeviceKey>,
-    engine: &Engine,
-    best: &mut u64,
-) {
+fn collect_trusted_floor_time(obj: &Object, signer_pk: &PublicKey, engine: &Engine, best: &mut u64) {
     match obj {
         Object::Batch { items } => {
             if engine.cred_ok(&AccessSigner::Credential(cred_id(signer_pk))) {
                 for item in items {
-                    collect_trusted_floor_time(&item.object, signer_pk, local_device, engine, best);
+                    collect_trusted_floor_time(&item.object, signer_pk, engine, best);
                 }
             }
         }
@@ -238,27 +237,15 @@ fn collect_trusted_floor_time(
                 *best = (*best).max(*at);
             }
         }
-        // Only this device's own records: another device's time is a claim
-        // about the world, and an enrolled member must not move this device's
-        // clock (NO-TIME-WARP).
-        Object::Redeem { at, .. } | Object::Left { at, .. } | Object::History { at, .. } => {
-            if let Some(dk) = signer_pk.device_key().filter(|dk| Some(dk) == local_device) {
-                let did = device_id(&dk);
-                if engine.device_ok(&did) && engine.owner_enrolled(&did) {
-                    let until = engine.member_until(&did).max(0) as u64;
-                    if *at < until && *at < FOREVER as u64 {
-                        *best = (*best).max(*at);
-                    }
-                }
-            }
-        }
+        // A device's signed time (a Left, Redeem or History entry, this
+        // device's own included) is a claim, never a clock: it does not move
+        // the floor (NO-TIME-WARP).
         _ => {}
     }
 }
 
-/// Latest signed timestamp held in `store` from a live credential, or from
-/// this device itself while it is owner-enrolled and not cut, bounded below
-/// its enrolment lifetime (A9). Never another device's (NO-TIME-WARP).
+/// Latest signed timestamp held in `store` from a live credential (A9). Never
+/// a device's, this device's own included (NO-TIME-WARP).
 pub fn trusted_time_floor(
     store: &Store,
     local_device: Option<&DeviceKey>,
@@ -276,7 +263,7 @@ pub fn trusted_time_floor(
     let engine = Engine::new(&b.objects, &b.local, &b.world, 0);
     let mut best = 0u64;
     for (_, s) in store.iter() {
-        collect_trusted_floor_time(&s.object, &s.signer, local_device, &engine, &mut best);
+        collect_trusted_floor_time(&s.object, &s.signer, &engine, &mut best);
     }
     best
 }
@@ -380,6 +367,14 @@ pub fn bridge_store(
             .map(|(id, at)| (id.clone(), (*at).min(i64::MAX as u64) as i64))
             .collect(),
         me: local_device.map(device_id),
+        first_sight: local_state
+            .redeem_sight
+            .iter()
+            .filter_map(|(k, t)| {
+                let (kid, did) = k.split_once('/')?;
+                Some(((kid.to_string(), did.to_string()), (*t).min(i64::MAX as u64) as i64))
+            })
+            .collect(),
         departure_window: crate::test_hooks::ephemeral_unheard_secs().min(i64::MAX as u64) as i64,
         device_groups,
         listening,
@@ -2896,13 +2891,14 @@ impl PersistentAccessStore {
             .store
             .insert(raw, self.verifier.as_ref())
             .map_err(|r| anyhow!("object refused: {}", r.as_str()))?;
-        if let Inserted::New(_) = ins {
+        if let Inserted::New(h) = ins {
             self.loaded_log_offset += append_object_log(&self.objects_path, &[raw])?;
             if self.loaded_log_ino.is_none() {
                 self.loaded_log_ino = file_ino(&self.objects_path);
             }
             self.cached_store = Arc::new(self.store.clone());
             self.revision = self.revision.saturating_add(1);
+            self.note_redeem_sights(&[h])?;
         }
         Ok(ins)
     }
@@ -2929,8 +2925,40 @@ impl PersistentAccessStore {
             }
             self.cached_store = Arc::new(self.store.clone());
             self.revision = self.revision.saturating_add(1);
+            self.note_redeem_sights(&inserted)?;
         }
         Ok((inserted, refused))
+    }
+
+    /// FIRST-SIGHT: stamp when this device first held each newly inserted
+    /// redemption (never moved later), and persist it. Use counts are settled
+    /// in this order, so a redemption held later never displaces a device
+    /// already admitted here.
+    fn note_redeem_sights(&mut self, hashes: &[Hash]) -> Result<()> {
+        // Strictly after every earlier sight, even within one second: what
+        // one call inserts is seen together, and after all held before.
+        let now = now_utc_secs().max(self.local_state.redeem_sight.values().max().map_or(0, |t| t + 1));
+        let keys: Vec<String> = hashes
+            .iter()
+            .filter_map(|h| match self.store.get(h).map(|s| &s.object) {
+                Some(Object::Redeem { key_id, device, .. }) => {
+                    Some(format!("{}/{}", key_id_str(key_id), device_id(device)))
+                }
+                _ => None,
+            })
+            .collect();
+        let mut dirty = false;
+        for k in keys {
+            if !self.local_state.redeem_sight.contains_key(&k) {
+                self.local_state.redeem_sight.insert(k, now);
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.revision = self.revision.saturating_add(1);
+            write_local_state(&self.local_path, &self.local_state)?;
+        }
+        Ok(())
     }
 
     pub fn record_heard(&mut self, now: u64) -> Result<()> {
@@ -3242,6 +3270,8 @@ impl PersistentAccessStore {
             }
             self.cached_store = Arc::new(self.store.clone());
             self.revision = self.revision.saturating_add(1);
+            let inserted = step.inserted.clone();
+            self.note_redeem_sights(&inserted)?;
         }
 
         let mut audit = None;
@@ -5430,13 +5460,17 @@ mod tests {
             .unwrap();
         ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(2_000_000_000) }))
             .unwrap();
+        // A device's own signed time is a claim, not a clock: it moves nothing.
         ps.append_history(&dev, 5000, other, "shell", "allowed", |m| kp.sign(m).as_ref().to_vec())
             .unwrap();
+        assert_eq!(trusted_time_floor(ps.store(), Some(&dev), ps.local_state()), 0);
+        // A live credential's signed time is the floor.
+        ps.insert_signed(&sign_phrase(&phrase, Object::KeyRevoke { key_id: [7u8; 8], at: 5000 })).unwrap();
         assert_eq!(trusted_time_floor(ps.store(), Some(&dev), ps.local_state()), 5000);
         assert_eq!(effective_now(100, ps.store(), Some(&dev), ps.local_state()), 5000);
         assert_eq!(effective_now(6000, ps.store(), Some(&dev), ps.local_state()), 6000);
         // Working RTC >= MIN_TRUSTED_RTC_EPOCH is not overridden even by a later signed time.
-        ps.append_history(&dev, 1_800_000_000, other, "shell", "allowed", |m| kp.sign(m).as_ref().to_vec())
+        ps.insert_signed(&sign_phrase(&phrase, Object::KeyRevoke { key_id: [8u8; 8], at: 1_800_000_000 }))
             .unwrap();
         assert_eq!(
             effective_now(1_750_000_000, ps.store(), Some(&dev), ps.local_state()),

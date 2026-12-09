@@ -1671,6 +1671,7 @@ async fn recv_run(
             ephemeral_last_seen,
             ephemeral_watch_start,
             ephemeral_watch_tick: None,
+            ephemeral_linkless: false,
             authkey_rate,
             mesh_backoff,
         },
