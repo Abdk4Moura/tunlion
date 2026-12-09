@@ -1582,7 +1582,16 @@ device, how long, and a note.
   verifies the approval against its own owner credentials, as above. Each
   device tells its proven same-owner siblings, and nobody else, whether it is
   locked down; `tunlion devices` shows it, and no access decision reads it.
-  Without a terminal it is refused with prose. A restart finds the latch, or
+  Without a terminal (`--json`, as the desktop app runs it), both forms
+  are approved only with Touch ID: the Secure Enclave key asks a person at
+  every signature, and the system prompt names the action ("turn lockdown
+  off on <name>", or "on this Mac"), with the name as this device resolved
+  it. There is no recovery-phrase prompt and never a key held in a file on
+  that path; with no Touch ID key it is refused as before. A served shell
+  or exec is refused before any prompt. Limit, as with the terminal path:
+  any process running as the user can raise that Touch ID prompt; only a
+  person's finger answers it.
+  Without a terminal and without Touch ID it is refused with prose. A restart finds the latch, or
   failing that the lockdown journal's last "on" with no approved "off" after
   it, and starts in lockdown. Limit: a process running as the user that stops
   the daemon and removes the latch, the journal and the settings line before a
