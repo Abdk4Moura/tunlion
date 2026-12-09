@@ -1503,8 +1503,9 @@ async fn trim_settled_bridges(
     bridges: std::sync::Weak<crate::turn_bridge::TurnBridges>,
 ) {
     let Some(pc) = pc.upgrade() else { return };
-    let ice = pc.sctp().transport().ice_transport();
-    drop(pc);
+    let sctp = pc.sctp();
+    let dtls = sctp.transport();
+    let ice = dtls.ice_transport();
     let pair = match tokio::time::timeout(PC_OP_INLINE_BUDGET, ice.get_selected_candidate_pair()).await {
         Ok(Some(pair)) => pair,
         // Not known yet: keep them; the link's own teardown stops them.
