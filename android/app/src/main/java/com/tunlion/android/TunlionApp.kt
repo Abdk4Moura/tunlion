@@ -137,11 +137,25 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
         notice = null
     }
+    // Ask my phone: the core's asks, fetched again only when its generation moves.
+    var asks by remember { mutableStateOf<CoreOwnerAsks?>(null) }
+    var askGeneration by remember { mutableStateOf(-1L) }
+    var askRefetch by remember { mutableStateOf(0) }
+    suspend fun pollAsks(force: Boolean = false) {
+        val generation = core.ownerAskGeneration()
+        if (!force && generation == askGeneration && asks != null) return
+        val next = core.ownerAsks(utcOffsetMinutes()) ?: return
+        askGeneration = next.generation
+        if (next != asks) asks = next
+        AskNotifier.sync(context, next.notices)
+        AskNotifier.markShown(core, next)
+    }
+    LaunchedEffect(askRefetch) { if (askRefetch > 0) try { pollAsks(force = true) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { } }
     LaunchedEffect(core, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 notificationsEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
-                if (!busy) try { status = core.refresh(); loadFailed = false }
+                if (!busy) try { status = core.refresh(); loadFailed = false; pollAsks() }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     loadFailed = true
@@ -418,6 +432,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
+                            AskSection(core, asks, onChanged = { askRefetch++ })
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
                             else DevicesPanel(status.devices) { device ->
                                 selectedDevice = device

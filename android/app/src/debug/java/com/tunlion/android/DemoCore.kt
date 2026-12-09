@@ -18,6 +18,12 @@ class DemoCore : TunlionCore {
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
     private var running = true
+    private val demoAsks = DemoAsks()
+    override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
+    override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
+    override suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean) = demoAsks.answer(askId, number, accept)
+    override suspend fun ownerAskHistory(utcOffsetMinutes: Int) = demoAsks.history()
+    override suspend fun ownerFreezeDevice(deviceKey: String): String? = demoAsks.freeze(deviceKey)
     override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, deviceName = "Pixel 6a",
         fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices)
     override suspend fun refresh() = status()
