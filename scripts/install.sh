@@ -113,6 +113,10 @@ if [ -f "$TMP/tunlion-touchid" ]; then
   install -m 755 "$TMP/tunlion-touchid" "$INSTALL_DIR/tunlion-touchid"
   say "installed $INSTALL_DIR/tunlion-touchid (Touch ID owner key)"
 fi
+if [ -f "$TMP/tunlion-fido" ]; then
+  install -m 755 "$TMP/tunlion-fido" "$INSTALL_DIR/tunlion-fido"
+  say "installed $INSTALL_DIR/tunlion-fido (security key owner keys)"
+fi
 install_tl_alias
 
 # Install receipt: tells `tunlion update` that this copy came from this script
