@@ -4,7 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,7 +40,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-fun TunlionTheme(content: @Composable () -> Unit) {
+fun TunlionTheme(content: @Composable () -> Unit) = TlTheme(content)
+
+@Composable
+private fun LegacyTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val scheme = if (dark) darkColorScheme(
         primary = Color(0xFFE36927), onPrimary = Color(0xFF141412),
@@ -60,6 +63,7 @@ fun TunlionTheme(content: @Composable () -> Unit) {
 
 private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT }
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit,
@@ -80,6 +84,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     // The join the question belongs to: the answer counts only for it.
     var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
     var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
+    var showActions by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -199,6 +204,22 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
     }
 
+    // The main menu's entries this phone can do, in its order and words
+    // (cli/src/first_screen.rs `first_screen_actions`).
+    fun homeActions(): List<HomeAction> {
+        fun go(to: Screen) = { showActions = false; navigate(to) }
+        val identity = status.identityLoaded
+        return buildList {
+            if (identity) add(HomeAction("Send something", SendIcon) { showActions = false; selectedDevice = null; navigate(Screen.SEND) })
+            add(HomeAction("Receive something", Icons.Outlined.Download, go(Screen.FILES)))
+            add(HomeAction("Connect a device or share access", Icons.Outlined.AddLink, go(Screen.PAIR)))
+            if (!identity || status.identityState == CoreIdentityState.JOINED)
+                add(HomeAction("I have a code or an invitation", Icons.Outlined.QrCode, go(Screen.PAIR)))
+            add(HomeAction("Change settings", Icons.Outlined.Settings, go(Screen.SETTINGS)))
+            if (identity) add(HomeAction("Show this phone's identity", Icons.Outlined.Badge, go(Screen.SETTINGS)))
+        }
+    }
+
     // A typed write. The screen shows the core's receipt, or the core's refusal
     // text; a refusal never reaches `removalNotice`/`capabilityNotice` as success.
     fun performRemoval(action: suspend () -> CoreRemovalResult) {
@@ -247,13 +268,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
 
     // NavHost owns gesture progress, cancellation, state restoration and the
     // actual back stack. Animate the whole destination, including its header.
-    NavHost(navigation, startDestination = Screen.HOME.name, modifier = Modifier.fillMaxSize(),
-        enterTransition = { slideInHorizontally(tween(220)) { it } },
-        exitTransition = { slideOutHorizontally(tween(220)) { -it / 4 } },
-        popEnterTransition = { slideInHorizontally(tween(220)) { -it / 4 } },
-        popExitTransition = { slideOutHorizontally(tween(220)) { it } }) {
+    // Motion: a short fade and drift for every page, and the device row
+    // growing into the device page (shared bounds, a damped spring).
+    SharedTransitionLayout {
+    CompositionLocalProvider(LocalShared provides this) {
+    NavHost(navigation, startDestination = Screen.HOME.name, modifier = Modifier.fillMaxSize().background(colors.background),
+        enterTransition = { fadeIn(tween(220, delayMillis = 60)) + slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { it / 8 } },
+        exitTransition = { fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { -it / 16 } },
+        popEnterTransition = { fadeIn(tween(220, delayMillis = 60)) + slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { -it / 16 } },
+        popExitTransition = { fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { it / 8 } }) {
     Screen.entries.forEach { destination ->
     composable(destination.name) {
+    CompositionLocalProvider(LocalNavScope provides this) {
     if (destination == Screen.RECOVERY) {
         // Keep protection and the pending identity until this destination is
         // actually disposed. A cancelled back gesture must not discard either.
@@ -268,7 +294,15 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             }
         }
     }
-    Scaffold(containerColor = colors.background, topBar = {
+    Scaffold(containerColor = colors.background, floatingActionButton = {
+        if (destination == Screen.HOME && status.identityLoaded) {
+            val tl = LocalTl.current
+            ExtendedFloatingActionButton(onClick = { selectedDevice = null; navigate(Screen.SEND) },
+                containerColor = tl.ink, contentColor = tl.inv, shape = Radii.card,
+                icon = { Icon(SendIcon, null) }, text = { Text("Send", fontWeight = FontWeight.SemiBold) },
+                modifier = Modifier.navigationBarsPadding())
+        }
+    }, topBar = {
         Column {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)
             .padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -277,6 +311,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 Spacer(Modifier.width(9.dp))
                 Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
+                IconButton(onClick = { showActions = true }) {
+                    Icon(Icons.Outlined.Apps, "Actions")
+                }
                 IconButton(onClick = { navigate(Screen.SETTINGS) }) {
                     Icon(Icons.Outlined.Settings, "Settings")
                 }
@@ -291,7 +328,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.PAIR -> "Connect a device"
                     Screen.FILES -> "Files"
                     Screen.SETTINGS -> "Settings"
-                    Screen.DEVICE -> selectedDevice?.name ?: "Device"
+                    Screen.DEVICE -> ""
                     Screen.SEND -> "Send a file"
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
@@ -317,8 +354,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 notice = "Cancelled."
             }) { Text("Cancel action") }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp).padding(top = 24.dp, bottom = 32.dp),
-                    verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                    .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
+                    .padding(bottom = if (destination == Screen.HOME) 72.dp else 0.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
                         Screen.HOME -> {
                             if (!status.statusLoaded) {
@@ -342,7 +380,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             } else if (!status.identityLoaded) {
                                 FirstConnection(onJoin = { navigate(Screen.PAIR) }, onSetup = { navigate(Screen.SETUP) })
                             } else {
-                            Availability(status, busy, onChange = { turnOn ->
+                            StatusHero(status, enginePhase, busy, onChange = { turnOn ->
                                 if (turnOn) requestNotifications()
                                 perform({ if (turnOn) core.start() else core.stop() })
                             })
@@ -353,23 +391,21 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Eyebrow("Your devices", Modifier.weight(1f))
-                                TextButton(onClick = { navigate(Screen.PAIR) }) { Text("Connect a device") }
+                                val online = status.devices.count { it.online == true }
+                                SectionLabel("Your devices", Modifier.weight(1f).padding(start = 4.dp),
+                                    trailing = if (status.devices.isNotEmpty()) "${status.devices.size}" else null)
+                                TextButton(onClick = { navigate(Screen.PAIR) }) { Text("Connect a device", color = LocalTl.current.ink) }
                             }
-                            if (status.devices.isEmpty()) {
-                                Text("No other devices yet.", style = MaterialTheme.typography.titleMedium)
-                                SecondaryText("Connect one, or use Files to send and receive with a one-time code.")
+                            if (status.devices.isEmpty()) NoDevices()
+                            else DevicesPanel(status.devices) { device ->
+                                selectedDevice = device
+                                removalOutcome = null
+                                capabilityOutcome = null
+                                navigate(Screen.DEVICE)
                             }
-                            status.devices.forEach { device ->
-                                key(device.id) { DeviceRow(device) {
-                                    selectedDevice = device
-                                    removalOutcome = null
-                                    capabilityOutcome = null
-                                    navigate(Screen.DEVICE)
-                                } }
+                            Column(Modifier.fillMaxWidth().panel().padding(horizontal = 16.dp)) {
+                                ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
-                            HorizontalDivider(color = colors.outline)
-                            ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
                         }
                         Screen.PAIR -> PairScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
@@ -438,6 +474,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onCutOff = { pendingRemoval = CoreRemovalMode.CUT_OFF },
                                     onDismiss = { capabilityOutcome = null })
                             }
+                            if (device != null) DeviceHeader(device)
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
@@ -505,6 +542,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }
     }
     }
+    }
+    }
+    }
+    if (showActions) ActionsSheet(homeActions(), onDismiss = { showActions = false })
     // Block back only while an operation owns the destination. Otherwise the
     // NavHost's predictive handler, or Android's root back-to-home, handles it.
     BackHandler(enabled = busy) { }
@@ -867,7 +908,7 @@ private fun DeviceDetails(
             "The native core could not read this device's local policy. Nothing was changed.")) }
     }
     SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
-    DetailRow("This phone becomes", relationshipLabel(device.relationship))
+    DetailRow("Relationship", relationshipLabel(device.relationship))
     device.expiry?.let { DetailRow("Expiry recorded by core", it) }
     if (device.revoked) SecondaryText("Revoked on this receiver. This does not acknowledge remote removal or termination of every active session.")
     Eyebrow("ACCESS FACTS")
