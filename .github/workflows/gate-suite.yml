@@ -159,6 +159,7 @@ on:
       - 'cli/tests/whoami-candidate-gates.sh'
       - 'cli/tests/warm-hold-idle-gates.sh'
       - 'cli/tests/lan-discovery-gates.sh'
+      - 'cli/tests/lan-pairing-gates.sh'
       - 'cli/tests/doctor_shape.py'
       - 'cli/tests/hostile-env-gates.sh'
       - 'cli/tests/daemon-stop-gates.sh'
