@@ -1063,11 +1063,19 @@ class Run:
     ) -> list[str]:
         out: list[str] = []
         allowed_rx = [re.compile(p) for p in allowed]
+        enrollers = self.enrollment_pids()
         for d in self.daemons:
             start = daemon_start.get(d.name, 0)
             text = read_from(d.log_path, start)
             for line in text.splitlines():
                 if any(rx.search(line) for rx in allowed_rx):
+                    continue
+                m = re.search(r"drop_link\(([^)]*)\)", line)
+                if m and m.group(1) in enrollers:
+                    # The fleet fixture's `join` process enrolls soak-b over a
+                    # link of its own and then exits; the owner's daemon reaps
+                    # that dead link a few seconds later, which can land inside
+                    # a measured window. It never carried a shell.
                     continue
                 for pat, why in daemon_patterns:
                     if re.search(pat, line):
@@ -1081,6 +1089,24 @@ class Run:
                         if re.search(pat, line):
                             out.append(f"{why}: shell-{s.label}.log: {line.strip()}")
         return out
+
+    def enrollment_pids(self) -> set[str]:
+        """Signaling ids of the fixture's short-lived enrollment (`join`) clients.
+
+        The backend logs every join as a `TEL {...}` line with the peer's sid
+        and uid; an enrolling device joins with a `cli-e-` uid.
+        """
+        pids: set[str] = set()
+        path = self.dir / "backend.log"
+        if not path.is_file():
+            return pids
+        for line in path.read_text(errors="replace").splitlines():
+            if '"ev":"join"' not in line or '"uid":"cli-e-' not in line:
+                continue
+            m = re.search(r'"sid":"([^"]+)"', line)
+            if m:
+                pids.add(m.group(1))
+        return pids
 
     def check_quiet(
         self,
