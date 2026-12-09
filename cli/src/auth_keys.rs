@@ -121,6 +121,18 @@ fn state_text(k: &AuthKeySummary) -> &'static str {
     }
 }
 
+/// What the Touch ID prompt names for `key create` without a terminal.
+pub(crate) const KEY_REASON: &str = "make a join key";
+
+/// `key create` without a terminal, where this device holds no Touch ID key.
+pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID, which this device does not hold; run `tunlion key create` at its terminal, or pass --phrase-file -";
+
+/// No proof was named on the command line: without a terminal, Touch ID is
+/// then the only signer. Pure.
+pub(crate) fn touch_id_only(auth: &OwnerAuthArgs) -> bool {
+    auth.phrase_file.is_none() && auth.assertion_file.is_none() && !auth.owner_device
+}
+
 /// `tunlion key create`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
@@ -163,7 +175,23 @@ pub(crate) async fn key_create_cmd(
         expires: expires_at,
         ephemeral,
     };
-    let (signed, counter) = sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?;
+    // Without a terminal (`--json`, the desktop app) and with no proof
+    // named on the command line, only Touch ID signs: the Secure Enclave key
+    // asks a person at every signature and the prompt names the action. A
+    // served session is refused before any prompt; the phrase and the key
+    // held in a file are never used here.
+    let (signed, counter) = if !can_prompt && touch_id_only(&auth) {
+        crate::lockdown_off::refuse_served()?;
+        let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+        if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
+            return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
+        }
+        let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, KEY_REASON)
+            .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
+        (signed, None)
+    } else {
+        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+    };
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     // A running daemon starts listening for joiners of this key now.
@@ -456,6 +484,20 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without a terminal, Touch ID is the only signer unless the command
+    /// names a proof itself; it never falls back to the phrase or the key
+    /// held in a file, and the prompt names the action.
+    #[test]
+    fn without_a_terminal_a_join_key_is_made_only_with_touch_id() {
+        assert!(touch_id_only(&OwnerAuthArgs::default()));
+        assert!(!touch_id_only(&OwnerAuthArgs { phrase_file: Some("-".into()), ..Default::default() }));
+        assert!(!touch_id_only(&OwnerAuthArgs { owner_device: true, ..Default::default() }));
+        assert!(!touch_id_only(&OwnerAuthArgs { assertion_file: Some("a.json".into()), ..Default::default() }));
+        assert_eq!(KEY_REASON, "make a join key");
+        assert!(KEY_NEEDS_TOUCH_ID.starts_with("refused: without a terminal"));
+        assert!(!KEY_NEEDS_TOUCH_ID.contains("tlk_"), "no secret in a hint");
+    }
 
     #[test]
     fn up_with_an_existing_store_reports_read_failures_as_themselves() {

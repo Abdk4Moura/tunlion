@@ -207,6 +207,16 @@ pub(crate) fn sign_bytes(
 }
 
 /// Sign `object` with the key stored here, after self-verifying the assertion.
+/// `sign_object`, with the system prompt naming what is approved (`reason`,
+/// built by the caller from the action, never from outside text).
+pub(crate) fn sign_object_for(config_dir: &Path, object: Object, verifier: &OwnerVerifier, reason: &str) -> Result<Signed> {
+    let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
+    let sealed = paths(config_dir).sealed;
+    signed_object_with(&public, object, verifier, &mut |message| {
+        crate::platform::touchid::sign_message_for(&sealed, message, Some(reason))
+    })
+}
+
 pub(crate) fn sign_object(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
     let sealed = paths(config_dir).sealed;

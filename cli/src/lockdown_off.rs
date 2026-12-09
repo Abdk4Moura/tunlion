@@ -203,7 +203,7 @@ pub(crate) fn prompt_name(device: &str) -> Option<&str> {
 
 /// A served shell or exec never turns lockdown off, nor raises the prompt
 /// that would: refused before anything is asked.
-fn refuse_served() -> Result<()> {
+pub(crate) fn refuse_served() -> Result<()> {
     served_refusal(std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some())
 }
 

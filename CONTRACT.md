@@ -1456,7 +1456,11 @@ device's local settings or switches.
   signed record lives in the mesh. A redemption is the joiner's signature, with
   the key derived from the secret, over (key ID, its device key, the admitting
   member's nonce, time), re-verified by every receiver, and recorded by a device
-  enrolled with owner proof that is not cut. Use counts are settled by when the
+  enrolled with owner proof that is not cut. `key create` without a terminal
+  (`--json`, the desktop app) and with no proof named on the command line
+  signs only with Touch ID, the prompt naming "make a join key"; a served
+  session is refused before any prompt, and with no Touch ID key it is
+  refused. The token is printed once, in that command's result. Use counts are settled by when the
   judging device first held each redemption, then by recorder time.
   Key-joined devices are explicit-only peers and never count as hearing
   from the mesh. An ephemeral membership ends on the device's departure, or
