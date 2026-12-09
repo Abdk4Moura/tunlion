@@ -235,8 +235,12 @@ class Daemon:
         self.log_path = run.dir / f"daemon-{name}.log"
         self.proc: subprocess.Popen | None = None
         self._fh = None
+        # Each start gets a fresh pinned uid (see Run.daemon_env), the way a
+        # real restart gets a fresh pid/nanos uid.
+        self.starts = 0
 
     def start(self) -> None:
+        self.starts += 1
         self.cfg.mkdir(parents=True, exist_ok=True)
         self.drop.mkdir(parents=True, exist_ok=True)
         self._fh = self.log_path.open("ab", buffering=0)
@@ -600,14 +604,24 @@ class EchoServer:
 
 
 class Run:
-    def __init__(self, base: Path, bin_path: Path, args: argparse.Namespace, index: int, topology: str = "fleet"):
+    def __init__(
+        self,
+        base: Path,
+        bin_path: Path,
+        args: argparse.Namespace,
+        index: int,
+        topology: str = "fleet",
+        uid_order: str = "a-high",
+    ):
         self.base = base
         self.bin = bin_path
         self.args = args
         self.index = index
         self.topology = topology
+        self.uid_order = uid_order
+        self.uid_token = secrets.token_hex(4)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.dir = base / f"run-{index}-{topology}-{stamp}-{os.getpid()}"
+        self.dir = base / f"run-{index}-{topology}-{uid_order}-{stamp}-{os.getpid()}"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.checks: list[dict] = []
         self.evidence: dict = {}
@@ -674,6 +688,21 @@ class Run:
             env.pop(key, None)
         return env
 
+    def daemon_uid(self, d: Daemon) -> str:
+        """The pinned uid suffix for this daemon start.
+
+        The two ends of a link split the L2 sid space by a role elected from
+        the daemons' signaling uids (lexicographic). Left to the random
+        install id, each run exercised only ONE of the two orders, so a bug
+        on the non-answerer side showed up in about half the runs. Pinning
+        the rank makes every run say which side is the answerer, and the run
+        list covers both. Only the daemons are pinned: clients keep their real
+        uids, so concurrent `exec`/`forward` clients never share one.
+        """
+        high = (d.name == "a") == (self.uid_order == "a-high")
+        rank = "2" if high else "1"
+        return f"{rank}-{self.uid_token}-{d.name}{d.starts}"
+
     def daemon_env(self, d: Daemon) -> dict[str, str]:
         env = self.base_env(d.cfg, d.display_name)
         env.update(
@@ -681,6 +710,7 @@ class Run:
                 "TUNLION_L2": "1",
                 "TUNLION_SHELL": "/bin/bash",
                 "TERM": "dumb",
+                "TUNLION_UID": self.daemon_uid(d),
             }
         )
         return env
@@ -1403,14 +1433,25 @@ class Run:
         }
 
 
-def run_once(base: Path, bin_path: Path, args: argparse.Namespace, index: int, topology: str = "fleet") -> bool:
-    run = Run(base, bin_path, args, index, topology)
+def run_once(
+    base: Path,
+    bin_path: Path,
+    args: argparse.Namespace,
+    index: int,
+    topology: str = "fleet",
+    uid_order: str = "a-high",
+) -> bool:
+    run = Run(base, bin_path, args, index, topology, uid_order)
     result = "fail"
     error = ""
     try:
         run.note(f"run {index}: binary {bin_path} sha256 {sha256(bin_path)}")
         run.note(f"run {index}: work dir {run.dir}")
         run.note(f"run {index}: topology {topology}")
+        run.note(
+            f"run {index}: uid order {uid_order} "
+            f"(soak-{'a' if uid_order == 'a-high' else 'b'} is the sid answerer)"
+        )
         run.start_fixture()
         state1 = f"s1{secrets.token_hex(4)}"
         state2 = f"s2{secrets.token_hex(4)}"
@@ -1490,6 +1531,13 @@ def main() -> int:
         help="comma list: fleet (the owner's own two devices, the launch case) and/or "
         "person (two people's devices paired with a code); every run covers each",
     )
+    parser.add_argument(
+        "--uid-order",
+        default="a-high,a-low",
+        help="comma list: a-high (soak-a's daemon uid sorts above soak-b's, so soak-a is "
+        "the sid answerer) and/or a-low (the reverse); every run covers each, so both "
+        "sides of the role election are exercised every time",
+    )
     parser.add_argument("--stable-secs", type=int, default=150, help="idle+active stable window")
     parser.add_argument("--probe-interval", type=float, default=5.0)
     parser.add_argument("--connect-timeout", type=float, default=60.0)
@@ -1541,23 +1589,36 @@ def main() -> int:
         print(f"PREREQUISITE: unknown --topology {args.topology!r} (fleet, person)", file=sys.stderr)
         return 2
 
+    orders = [o.strip() for o in args.uid_order.split(",") if o.strip()]
+    bad = [o for o in orders if o not in ("a-high", "a-low")]
+    if not orders or bad:
+        print(f"PREREQUISITE: unknown --uid-order {args.uid_order!r} (a-high, a-low)", file=sys.stderr)
+        return 2
+
     failures = 0
     total = 0
+    failed: list[str] = []
     for i in range(1, max(1, args.runs) + 1):
         for topo in topologies:
-            total += 1
-            log(f"=== run {i}/{args.runs}, topology {topo} ===")
-            try:
-                if not run_once(base, bin_path, args, i, topo):
-                    failures += 1
-            except PrereqError as e:
-                print(f"PREREQUISITE FAILURE: {e}", file=sys.stderr)
-                return 2
+            for order in orders:
+                total += 1
+                log(f"=== run {i}/{args.runs}, topology {topo}, uid order {order} ===")
+                try:
+                    if not run_once(base, bin_path, args, i, topo, order):
+                        failures += 1
+                        failed.append(f"run-{i}-{topo}-{order}")
+                except PrereqError as e:
+                    print(f"PREREQUISITE FAILURE: {e}", file=sys.stderr)
+                    return 2
 
+    matrix = f"{', '.join(topologies)} x {', '.join(orders)}"
     if failures:
-        print(f"SOAK FAILED: {failures}/{total} run(s) failed ({', '.join(topologies)})", file=sys.stderr)
+        print(
+            f"SOAK FAILED: {failures}/{total} run(s) failed ({matrix}): {', '.join(failed)}",
+            file=sys.stderr,
+        )
         return 1
-    print(f"SOAK PASSED: {total}/{total} run(s) ({', '.join(topologies)})")
+    print(f"SOAK PASSED: {total}/{total} run(s) ({matrix})")
     return 0
 
 
