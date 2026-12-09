@@ -905,9 +905,13 @@ class Run:
 
         # Both grants must be in force before the soak relies on them.
         for label, cfg, peer in (("a", self.cfg_a, "soak-b"), ("b", self.cfg_b, "soak-a")):
-            out = self.run_cli(cfg, label, ["grants"], timeout=30).stdout
-            if "shell" not in out:
-                raise Failure(f"{label}'s store holds no shell grant for {peer}:\n{out}")
+            out = self.run_cli(cfg, label, ["grants", "--json"], timeout=30).stdout
+            try:
+                rows = json.loads(out).get("grants", [])
+            except ValueError as e:
+                raise Failure(f"{label}: grants --json is not JSON ({e}):\n{out}") from e
+            if not any(r.get("counts") and "shell" in str(r.get("summary", "")) for r in rows):
+                raise Failure(f"{label}'s store holds no shell grant in force for {peer}:\n{out}")
         self.note("both directions granted shell")
         self.wait_warm_links()
 
