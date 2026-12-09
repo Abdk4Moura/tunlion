@@ -73,7 +73,7 @@ that port rather than reimplemented in the exec module.
   order, separate stream sids, exact argv, user-like env baseline, cwd refusal, tty
   refusal, user-drop refuse-not-downgrade, exit code and ladder.
 - The real-binary `cli/tests/exec-gates.sh` is the end-to-end proof: gates A-R
-  are 22 passing observations, and `revoke-gates.yml` enforces that count.
+  are 22 passing observations, and `gate-suite.yml` (its revoke gates shards) enforces that count.
   Gate L covers the `--shell-user` drop's identity and target-user environment
   (HOME/USER/SHELL/XDG, no daemon profile).
 - CI compiles the library/CLI with `exec-server` off in the existing Android
