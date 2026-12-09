@@ -35,7 +35,12 @@ pub(crate) async fn depart_cmd(server: &str, relay: bool) -> Result<()> {
         );
     };
     let device_pub = crate::overlay::overlay_pubkey_bytes()?;
-    let msg = depart_message(&device_pub);
+    // Addressed to the owner this device joined, at this moment.
+    let owner = crate::identity_flow::local_device_cert()
+        .or_else(crate::device_view::own_cert_ignoring_expiry)
+        .map(|c| c.user_pub)
+        .ok_or_else(|| anyhow!("this device holds no certificate from its owner"))?;
+    let msg = depart_message(&device_pub, &owner, filament_id::now_secs());
     let sig = crate::overlay::overlay_sign_possession(msg.as_bytes())?;
 
     let my_uid = mk_uid("d");
@@ -641,7 +646,7 @@ mod depart_tests {
     #[test]
     fn the_genuine_depart_message_is_accepted() {
         let (kp, public) = keypair();
-        let msg = depart_message(&public);
+        let msg = depart_message(&public, &[9u8; 32], 1000);
         assert!(verify_depart(&public, &msg, &sign(&kp, msg.as_bytes())).is_ok());
     }
 
@@ -667,7 +672,7 @@ mod depart_tests {
     fn a_depart_message_for_another_device_is_refused() {
         let (kp, public) = keypair();
         let (_, someone_else) = keypair();
-        let msg = depart_message(&someone_else);
+        let msg = depart_message(&someone_else, &[9u8; 32], 1000);
         assert!(verify_depart(&public, &msg, &sign(&kp, msg.as_bytes())).is_err());
     }
 
@@ -675,12 +680,12 @@ mod depart_tests {
     fn the_right_message_with_a_forged_signature_is_refused() {
         let (_, public) = keypair();
         let (forger, _) = keypair();
-        let msg = depart_message(&public);
+        let msg = depart_message(&public, &[9u8; 32], 1000);
         assert!(verify_depart(&public, &msg, &sign(&forger, msg.as_bytes())).is_err());
     }
 
-    /// The wire text is frozen: pinned by the SHA-256 of the original prefix
-    /// (`printf '%s' 'filament-depart:v1:' | sha256sum`).
+    /// The wire text is frozen: pinned by the SHA-256 of the prefix
+    /// (`printf '%s' 'filament-depart:v2:' | sha256sum`).
     #[test]
     fn depart_prefix_is_frozen() {
         use sha2::{Digest, Sha256};
@@ -689,6 +694,6 @@ mod depart_tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        assert_eq!(got, "b59cb8b9e3d1a4568b95bab79e2be9f372c253114234923719f296dc6ca24274");
+        assert_eq!(got, "c841d50e391b849749b4a9a2a8f352f9b0a325e3b19d6dd252fbb65da74aac12");
     }
 }

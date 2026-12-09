@@ -134,8 +134,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
      an object or a gossip exchange from a current member that was **enrolled
      with owner proof**. Key-joined devices do not count.
    - Devices in no mesh and one-shot users are exempt.
-   - A device with no real-time clock uses a time floor: the latest signed time
-     it holds.
+   - A device with no real-time clock uses a time floor: the latest time
+     signed by a live credential. No device's signed time (its own included)
+     moves it.
    - The device view shows "Outsiders paused since 14:02 (not heard from your
      devices)".
 
@@ -586,12 +587,25 @@ its use count and expiry. It is a first-class way to join, alongside the code.
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.
   - **Ephemeral** means the enrolment ends when the device leaves: on
-    `tunlion down`, or after 30 minutes unheard by any owner-enrolled member.
-    That member signs the departure, and the enrolment ends at its time. A
-    departure is honoured only by a device that has not heard the member after
-    the record's time, so a member that slept while others kept hearing the
-    lease cannot end it; cross-member liveness is not gossiped yet, and a
-    device that never heard the member honours the record locally.
+    `tunlion down`, or after 30 minutes unheard. An owner-enrolled member
+    that has watched for 30 minutes, awake and online (the watch starts
+    again on waking, on signaling coming back and on regaining links),
+    without hearing the device signs a departure (`Left`). Contact on a
+    link where the device proved its key counts as hearing it, even when the
+    link is then refused, fails or backs off, and the stamp outlives the
+    link. A claim (a key a peer only names, a presence name) is not contact,
+    and an attempt refused before any key was proved names no device: that
+    coverage gap is accepted. Stamps and judgements use one clock, the
+    device's effective one. A member records a departure again only once its
+    earlier record no longer stands (it has heard the device since). The record is advisory, a member's claim
+    about another device: it changes only how a device that holds it treats
+    the lease, and only when that device has not heard the lease since the
+    record's time and has itself gone 30 minutes without hearing it (by its
+    own evidence). It never ends the lease in the lease's own view: there
+    the membership ends only by its own `tunlion down`, its key's expiry or
+    revocation, or an owner removal or freeze (of it or of its recorder). A
+    record dated ahead of the receiver's clock is refused. Cross-member
+    liveness (signed "heard" attestations) is not gossiped yet.
 - **Scope.** Key-joined devices belong only to the key's groups: not to
   Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
   never count as "heard from the mesh", and get no history gossip. A key never
@@ -621,15 +635,21 @@ its use count and expiry. It is a first-class way to join, alongside the code.
     a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
-- **Use counts** are settled by recorder time, never by an order an attacker
-  can grind: a device is admitted when fewer than the key's count of devices
-  redeemed before it (equal times are both admitted).
+- **Use counts** are settled first by when the judging device first held
+  each redemption, then by recorder time, never by an order an attacker can
+  grind: a device is admitted when fewer than the key's count of devices came
+  before it (equal times are both admitted). A redemption a device holds later
+  never displaces one it already admitted (FIRST-SIGHT). A redemption whose
+  sight was never written is stamped when the store opens, after every kept
+  sight, and a missing sight otherwise reads as latest: it displaces nobody.
   - **Residual, stated:** a stolen owner-enrolled recorder plus a leaked
     one-use token can game recorder time (backdate its own record) until that
     recorder is cut. Freezing it ends this.
   - **Surplus.** During a partition two members may each admit the last use.
-    When their records meet, the later device's enrolment lapses: it is told
-    "this key was used up" and its sessions end.
+    When their records meet, each device keeps the admission it saw first;
+    a device that sees both at once settles by recorder time, and there the
+    later one's enrolment lapses: it is told "this key was used up" and its
+    sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
 - **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
@@ -880,6 +900,7 @@ verify path.
 | `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
+| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view) | departed device's key, time (refused when ahead of the receiver's clock) |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |

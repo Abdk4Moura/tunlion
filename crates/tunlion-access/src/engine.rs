@@ -649,9 +649,12 @@ impl<'a> Engine<'a> {
 
     /// The admissions of one auth-key record: each device with a valid,
     /// recorded redemption, its first redemption time, and whether the key's
-    /// use count admits it. Use counts are settled by recorder time: a device
-    /// is admitted when fewer than `uses` devices redeemed strictly earlier
-    /// (ties both in). The last field is when the admission's recorders stop
+    /// use count admits it. Use counts are settled by when THIS device first
+    /// held each redemption (`World::first_sight`; none recorded reads as
+    /// latest, so a missing sight displaces nobody), then by recorder time: a device is admitted when fewer than
+    /// `uses` devices came strictly earlier (ties both in). So a redemption
+    /// held later never displaces a device already admitted here
+    /// (FIRST-SIGHT). The last field is when the admission's recorders stop
     /// standing behind it: the earliest end of an owner enrolment among the
     /// device's counted redemptions. `None` when the record's signer is not a
     /// live credential.
@@ -678,8 +681,14 @@ impl<'a> Engine<'a> {
             firsts
                 .iter()
                 .map(|(dev, (mine, rec_end))| {
+                    let order = |d: &str, t: Time| {
+                        (self.world.first_sight.get(&(key_id.clone(), d.to_string())).copied().unwrap_or(Time::MAX), t)
+                    };
+                    let me = order(dev.as_str(), *mine);
                     let admitted = match uses {
-                        Some(uses) => firsts.values().filter(|(t, _)| t < mine).count() < *uses as usize,
+                        Some(uses) => {
+                            firsts.iter().filter(|(d, (t, _))| order(d.as_str(), *t) < me).count() < *uses as usize
+                        }
                         None => true,
                     };
                     (*dev, *mine, admitted, *rec_end)
@@ -744,27 +753,9 @@ impl<'a> Engine<'a> {
             // recorders does.
             let mut until = rec_end;
             if *ephemeral {
-                // ends on `tunlion down`, or after 30 minutes unheard by any
-                // owner-enrolled member, which signs the departure. A departure
-                // this device has contradicted by hearing the member afterwards
-                // does not count: a member that slept while others kept hearing
-                // the device must not end its membership.
-                if let Some(left) = self
-                    .objs
-                    .iter()
-                    .filter_map(|x| match x {
-                        Object::Left { device, at, signer }
-                            if device == d
-                                && *at >= mine
-                                && self.owner_enrolled(signer)
-                                && self.world.seen.get(d).copied().unwrap_or(0) <= *at =>
-                        {
-                            Some(*at)
-                        }
-                        _ => None,
-                    })
-                    .min()
-                {
+                // ends on `tunlion down`, or when a member's departure record
+                // counts in this view (DEPARTURE).
+                if let Some(left) = self.departure_end(d, mine) {
                     until = until.min(left);
                 }
                 // The device's own record of its departure: in its own view
@@ -777,6 +768,35 @@ impl<'a> Engine<'a> {
             best = Some((until, groups.iter().cloned().collect()));
         }
         best
+    }
+
+    /// When the members' departure records end `d`'s ephemeral membership in
+    /// this view, or `None`. A record is a member's claim about another
+    /// device, so it is advisory: it never counts in `d`'s own view
+    /// (NO-SELF-EVICT), nor where this device heard `d` at or after the
+    /// record's time, and it takes effect only once this device has itself
+    /// gone the whole departure window without hearing `d` (by its own
+    /// evidence: never heard is silent since 0), and never before its own
+    /// time. As an end, `max(at, seen + window)`: at `now` that is a lapse
+    /// exactly when `seen < at <= now` and `now - seen >= window`, and it
+    /// stays monotone in time.
+    fn departure_end(&self, d: &str, first: Time) -> Option<Time> {
+        if self.world.me.as_deref() == Some(d) {
+            return None;
+        }
+        // Never heard here: silent since 0, by this device's own evidence.
+        let seen = self.world.seen.get(d).copied().unwrap_or(0);
+        self.objs
+            .iter()
+            .filter_map(|x| match x {
+                Object::Left { device, at, signer }
+                    if device == d && *at >= first && seen < *at && self.owner_enrolled(signer) =>
+                {
+                    Some((*at).max(seen.saturating_add(self.world.departure_window)))
+                }
+                _ => None,
+            })
+            .min()
     }
 
     pub fn member_until(&self, d: &str) -> Time {
