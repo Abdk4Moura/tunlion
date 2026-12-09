@@ -57,11 +57,13 @@ pub const PROMPT_LINES: usize = 4;
 /// first [`PROMPT_LINES`] - 1 and `and {n} more on the card`, so a long batch
 /// never hides an item without saying so.
 pub fn prompt_detail(detail: &[String]) -> String {
-    if detail.len() <= PROMPT_LINES {
-        return detail.join("\n");
+    // Count rendered lines: an entry may hold several (a join of item warns).
+    let lines: Vec<&str> = detail.iter().flat_map(|d| d.split('\n')).collect();
+    if lines.len() <= PROMPT_LINES {
+        return lines.join("\n");
     }
     let shown = PROMPT_LINES - 1;
-    format!("{}\nand {} more on the card", detail[..shown].join("\n"), detail.len() - shown)
+    format!("{}\nand {} more on the card", lines[..shown].join("\n"), lines.len() - shown)
 }
 
 pub const NO_TERMINAL_LINE: &str =
@@ -138,8 +140,9 @@ pub fn asker_line(
 ) -> AskerLine {
     let esc = if interactive { " Esc for other ways." } else { "" };
     let nn = format!("{number:02}");
-    let isolated: Vec<String> = receivers.iter().map(|r| isolate(&r.name)).collect();
-    let names: Vec<&str> = isolated.iter().map(String::as_str).collect();
+    // No isolates here: these words go to a terminal and to --json, where
+    // the names are already cleaned (`claimed_name`).
+    let names: Vec<&str> = receivers.iter().map(|r| r.name.as_str()).collect();
     let all = phones(&names);
     let line = |main: String| AskerLine { main, second: None };
     match ev {
@@ -150,8 +153,7 @@ pub fn asker_line(
                 receivers.iter().all(|r| offline.contains(&r.name))
             };
             let who = if receivers.is_empty() {
-                let off: Vec<String> = offline.iter().map(|n| isolate(n)).collect();
-                phones(&off.iter().map(String::as_str).collect::<Vec<_>>())
+                phones(&offline.iter().map(String::as_str).collect::<Vec<_>>())
             } else {
                 all
             };
@@ -167,11 +169,10 @@ pub fn asker_line(
             AskerLine { main: format!("Asking {who}. Choose {nn} on your phone.{esc}"), second }
         }
         AskEvent::Seen { phone } => {
-            line(format!("{} is showing it. Choose {nn} on your phone.{esc}", cap(&isolate(phone))))
+            line(format!("{} is showing it. Choose {nn} on your phone.{esc}", cap(phone)))
         }
-        AskEvent::Accepted { phone, .. } => line(format!("Accepted on {}.", isolate(phone))),
+        AskEvent::Accepted { phone, .. } => line(format!("Accepted on {phone}.")),
         AskEvent::Declined { phone, reason } => line({
-            let phone = &isolate(phone);
             match reason {
             DeclineReason::WrongNumber => format!("The number chosen on {phone} didn't match. Nothing was signed."),
             DeclineReason::CannotShow => format!("{} can't show this change, so it can't approve it.", cap(phone)),
@@ -318,7 +319,7 @@ impl Words<'_, '_> {
                 if !shows_as_signed(&cred.label) {
                     return Err(NotShown::Unsupported);
                 }
-                let label = cred.label.clone();
+                let label = isolate(&cred.label);
                 Shown {
                     title: format!("Add an owner key on {a}: {label}"),
                     detail: vec![format!("It counts while {a} is one of your devices.")],
@@ -355,7 +356,8 @@ impl Words<'_, '_> {
                     Some(n) => format!("{n} use{}", if *n == 1 { "" } else { "s" }),
                     None => "reusable".to_string(),
                 };
-                let line = format!("For {}, {uses}, until {}", groups.join(", "), self.end(*expires)?);
+                let shown: Vec<String> = groups.iter().map(|g| isolate(g)).collect();
+                let line = format!("For {}, {uses}, until {}", shown.join(", "), self.end(*expires)?);
                 Shown { title: "Make a join key".to_string(), detail: vec![line.clone()], warn: None, scope: Some(line) }
             }
             _ => return Err(NotShown::Unsupported),
@@ -439,6 +441,9 @@ mod tests {
         let lines: Vec<String> = (1..=7).map(|i| format!("item {i}")).collect();
         assert_eq!(prompt_detail(&lines[..4]), "item 1\nitem 2\nitem 3\nitem 4");
         assert_eq!(prompt_detail(&lines), "item 1\nitem 2\nitem 3\nand 4 more on the card");
+        // Entries that hold several lines count by their lines.
+        let joined = vec!["warn a\nwarn b".to_string(), "caution".to_string(), "item 1".into(), "item 2".into()];
+        assert_eq!(prompt_detail(&joined), "warn a\nwarn b\ncaution\nand 2 more on the card");
     }
 
     use super::*;
@@ -522,9 +527,13 @@ mod tests {
         let c = with_view(NOW, |v| super::card_text(v, &ask(Object::Freeze { device: DVPS }), 0)).unwrap();
         assert!(c.title.contains("\u{2068}dvps\u{2069}"), "{:?}", c.title);
         assert!(c.sub.contains("\u{2068}work-laptop\u{2069}"), "{:?}", c.sub);
+        // The asker's words go to a terminal and --json: no isolates there.
         let r = [AskReceiver { device: PHONE, name: "Pixel".into(), online: true }];
         let l = super::asker_line(&AskEvent::Expired, &r, 7, TODAY_1535, 0, true);
-        assert_eq!(l.main, "\u{2068}Pixel\u{2069} didn't answer within 10 minutes. Nothing was signed.");
+        assert_eq!(l.main, "Pixel didn't answer within 10 minutes. Nothing was signed.");
+        // A signed label and a join key's groups are isolated on the card.
+        let k = with_view(NOW, |v| super::card_text(v, &ask(cred(Some(ASKER))), 0)).unwrap();
+        assert!(k.title.ends_with("\u{2068}Touch ID\u{2069}"), "{:?}", k.title);
         assert_eq!(isolate("a device"), "a device");
     }
 
