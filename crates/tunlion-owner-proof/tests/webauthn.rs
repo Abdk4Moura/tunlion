@@ -137,17 +137,11 @@ fn w3c_none_es256_verifies_with_presence() {
 }
 
 #[test]
-fn w3c_none_es256_without_uv_verifies_under_the_default_owner_check() {
-    // Touch is enough by default (the owner's decision, design section 4).
+fn w3c_none_es256_without_uv_is_refused_by_the_default_owner_check() {
+    // A touch alone is not enough: every owner verifier requires UV (the
+    // owner's decision, PIN plus touch).
     let v = OwnerVerifier::new(example_org());
-    assert_eq!(v.check, UserCheck::Presence);
-    let d = verify(&v.rp, &w3c_none(), v.check).unwrap();
-    assert!(!d.user_verified());
-}
-
-#[test]
-fn w3c_none_es256_without_uv_is_refused_when_verification_is_required() {
-    let v = OwnerVerifier::requiring_verification(example_org());
+    assert_eq!(v.check, UserCheck::Verification);
     assert_eq!(verify(&v.rp, &w3c_none(), v.check), Err(Error::UserNotVerified));
     // A UV assertion (16.4's flags carry UV) passes the UV check itself; it
     // is refused for being cross-origin, which is a different check.

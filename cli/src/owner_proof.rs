@@ -437,11 +437,7 @@ pub(crate) fn verifier_from_args(auth: &OwnerAuthArgs) -> Result<OwnerVerifier> 
     if let Some(origin) = &auth.origin {
         rp = rp.with_origin(origin.trim());
     }
-    Ok(if auth.require_uv {
-        OwnerVerifier::requiring_verification(rp)
-    } else {
-        OwnerVerifier::new(rp)
-    })
+    Ok(OwnerVerifier::new(rp))
 }
 
 pub(crate) fn verify_and_encode_assertion(
@@ -5168,14 +5164,14 @@ mod tests {
         let sb = signing_bytes_for(&plan.batch_object, &passkey_pk);
         let ch = challenge(&sb);
 
-        // UP only (0x01): accepted by default OwnerVerifier::tunlion().
+        // UP and UV (0x05): accepted by the default OwnerVerifier::tunlion().
         let assertion_up = sign_webauthn_assertion(
             &pk_kp,
             &passkey_comp,
             "tunlion.autumated.com",
             "https://tunlion.autumated.com",
             &ch,
-            0x01,
+            0x05,
             5,
         );
         let default_v = OwnerVerifier::tunlion();
@@ -5192,9 +5188,18 @@ mod tests {
             Inserted::New(_)
         ));
 
-        // Denied arm 1: UV required refuses UP-only assertion.
-        let strict_v = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
-        assert!(verify_and_encode_assertion(&strict_v, &sb, &assertion_up, 0).is_err());
+        // Denied arm 1: a touch without the PIN (UP only) is refused by the
+        // default verifier, which every device runs.
+        let touch_only = sign_webauthn_assertion(
+            &pk_kp,
+            &passkey_comp,
+            "tunlion.autumated.com",
+            "https://tunlion.autumated.com",
+            &ch,
+            0x01,
+            6,
+        );
+        assert!(verify_and_encode_assertion(&default_v, &sb, &touch_only, 0).is_err());
 
         // Denied arm 2: regressed counter is refused.
         assert!(verify_and_encode_assertion(&default_v, &sb, &assertion_up, 5).is_err());
@@ -5206,7 +5211,7 @@ mod tests {
             "tunlion.autumated.com",
             "https://evil.example",
             &ch,
-            0x01,
+            0x05,
             6,
         );
         assert!(verify_and_encode_assertion(&default_v, &sb, &bad_origin, 5).is_err());
