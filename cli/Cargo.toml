@@ -1,6 +1,6 @@
 [package]
 name = "tunlion"
-version = "0.9.5-beta.1"
+version = "0.9.5"
 authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
 edition = "2024"
 description = "P2P file transfer between terminals and browsers, no upload, no account. The terminal end of tunlion.autumated.com."
