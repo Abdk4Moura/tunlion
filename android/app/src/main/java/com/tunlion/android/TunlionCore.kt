@@ -125,6 +125,7 @@ data class CoreSendReport(val files: List<CoreSentFile>, val target: String? = n
 data class CoreSentFile(val name: String, val delivered: Boolean, val storedName: String?) : java.io.Serializable
 
 /** Rendering projection of one core `DeviceAccess` record. It evaluates no authority. */
+@androidx.compose.runtime.Immutable
 data class CoreDevice(
     val id: String,
     val name: String,
@@ -146,6 +147,7 @@ enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN }
 enum class CoreAccessState { AVAILABLE, PENDING, BLOCKED, UNSUPPORTED, UNKNOWN }
 enum class CoreActionKind { SEND, RECEIVE_INBOX, TERMINAL, FOLDER }
 /** One direction-named core action fact, preserved for rendering. */
+@androidx.compose.runtime.Immutable
 data class CoreAction(val kind: CoreActionKind, val state: CoreAccessState, val reason: String) : java.io.Serializable
 
 /**

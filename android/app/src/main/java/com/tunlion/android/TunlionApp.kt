@@ -137,7 +137,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 notificationsEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
-                if (!busy) try { status = core.refresh(); loadFailed = false }
+                // An unchanged snapshot keeps the same objects, so nothing on the page recomposes.
+                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     loadFailed = true
@@ -414,12 +415,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
-                            else DevicesPanel(status.devices) { device ->
-                                selectedDevice = device
-                                removalOutcome = null
-                                capabilityOutcome = null
-                                navigate(Screen.DEVICE)
-                            }
+                            else DevicesPanel(status.devices, remember {
+                                { device: CoreDevice ->
+                                    selectedDevice = device
+                                    removalOutcome = null
+                                    capabilityOutcome = null
+                                    navigate(Screen.DEVICE)
+                                }
+                            })
                             Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
                                 ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
@@ -481,8 +484,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 selectedDevice = device; navigate(Screen.SEND)
                             })
                         Screen.DEVICE -> {
-                            val device = selectedDevice?.let { selected ->
-                                status.devices.firstOrNull { it.id == selected.id }
+                            val device = remember(status.devices, selectedDevice?.id) {
+                                selectedDevice?.let { selected -> status.devices.firstOrNull { it.id == selected.id } }
                             }
                             var pendingRemoval by remember { mutableStateOf<CoreRemovalMode?>(null) }
                             removalOutcome?.let { notice ->
