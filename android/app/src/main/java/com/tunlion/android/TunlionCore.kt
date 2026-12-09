@@ -239,9 +239,12 @@ sealed interface CoreJoinOutcome {
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
 }
 
-/** The core's receipt for an owner consent answer. `recorded` is true only after a yes it stored. */
+/** What the core says an owner consent answer did. Each maps to one true result line. */
+enum class CoreOwnerOutcome { RECORDED, ALREADY_RECORDED, DECLINED, NOTHING_WAITING }
+
+/** The core's receipt for an owner consent answer. */
 sealed interface CoreOwnerAnswer {
-    data class Answered(val recorded: Boolean) : CoreOwnerAnswer
+    data class Answered(val outcome: CoreOwnerOutcome) : CoreOwnerAnswer
     data class Failed(val failure: CoreResult.Failure) : CoreOwnerAnswer
 }
 

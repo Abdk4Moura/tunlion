@@ -62,7 +62,9 @@ private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RE
 
 @Composable
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
-    onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit) {
+    onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit,
+    /** Bytes of an invitation file already in hand (the join screen starts from them instead of the picker). */
+    openedInvitation: ByteArray? = null) {
     val navigation = rememberNavController()
     val currentEntry by navigation.currentBackStackEntryAsState()
     var status by remember { mutableStateOf(core.status()) }
@@ -174,11 +176,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         scope.launch {
             consentOutcome = try {
                 when (val answer = core.answerOwner(join, yes)) {
-                    is CoreOwnerAnswer.Answered -> when {
-                        !yes -> ConsentOutcome.DECLINED
-                        answer.recorded -> ConsentOutcome.ACCEPTED
-                        else -> ConsentOutcome.NOT_WAITING
-                    }
+                    is CoreOwnerAnswer.Answered -> consentOutcomeOf(answer.outcome)
                     is CoreOwnerAnswer.Failed -> ConsentOutcome.FAILED
                 }
             } catch (cancelled: CancellationException) {
@@ -375,7 +373,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                         }
                         Screen.PAIR -> PairScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, onJoin = { code, remember ->
+                            status.deviceName, openedInvitation, onJoin = { code, remember ->
                                 requestNotifications()
                                 perform({ core.joinCode(code, remember) }) { navigate(Screen.HOME) }
                             }, onJoinInvitation = { bytes, name ->
@@ -413,7 +411,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                         }
                         Screen.CONSENT -> {
-                            BackHandler(enabled = !busy) { leaveConsent() }
+                            // Back answers No; while an answer is under way it is held, so the
+                            // screen never leaves before the core's result is shown.
+                            BackHandler(enabled = true) { if (!busy) leaveConsent() }
                             OwnerConsentScreen(ownerQuestion.takeIf { ownerJoin != null }, consentOutcome, busy,
                                 onAnswer = { yes -> answerOwner(yes) },
                                 onDone = { consentOutcome = null; navigate(Screen.HOME) })
@@ -553,12 +553,12 @@ private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
 
 @Composable
 private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, unsupportedReason: String?, codeSupported: Boolean, deviceName: String?,
-    onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit) {
+    openedInvitation: ByteArray?, onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var code by rememberSaveable { mutableStateOf("") }
     // Read once per pick. This same instance goes to preview and to join.
-    var invitation by remember { mutableStateOf<ByteArray?>(null) }
+    var invitation by remember { mutableStateOf(openedInvitation) }
     var readError by remember { mutableStateOf<String?>(null) }
     val invitationPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -572,7 +572,7 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
             }
         }
     }
-    var carrier by rememberSaveable { mutableStateOf("A code") }
+    var carrier by rememberSaveable { mutableStateOf(if (openedInvitation != null) "An invitation file" else "A code") }
     var relationship by rememberSaveable { mutableStateOf("One of my devices") }
     fun selectCarrier(next: String) {
         carrier = next

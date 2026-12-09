@@ -203,7 +203,7 @@ pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter, joined: &Device
 }
 
 /// The held join's device key, if one is held.
-fn held_join(config_dir: &Path) -> Option<DeviceKey> {
+pub fn held_join(config_dir: &Path) -> Option<DeviceKey> {
     let raw = std::fs::read(config_dir.join(PENDING_FILE)).ok()?;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()
