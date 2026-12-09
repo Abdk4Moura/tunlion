@@ -313,6 +313,11 @@ jobs:
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: gate suite (ubuntu, ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    # actions: write lets a red gate cancel this push's other runs
+    # (scripts/ci_fail_fast.sh); contents: read is what checkout needs.
+    permissions:
+      contents: read
+      actions: write
     # The suite now includes the Windows-follow-up gates plus slower cold fixtures;
     # keep headroom while sharded across parallel runners.
     timeout-minutes: 35
@@ -332,6 +337,11 @@ jobs:
     if: ${{ !github.event.pull_request.draft && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     name: gate suite (ubuntu, core-web)
     runs-on: ubuntu-latest
+    # actions: write lets a red gate cancel this push's other runs
+    # (scripts/ci_fail_fast.sh); contents: read is what checkout needs.
+    permissions:
+      contents: read
+      actions: write
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -404,6 +414,11 @@ jobs:
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: revoke gates (ubuntu, ${{ matrix.shard }})
     runs-on: ubuntu-latest
+    # actions: write lets a red gate cancel this push's other runs
+    # (scripts/ci_fail_fast.sh); contents: read is what checkout needs.
+    permissions:
+      contents: read
+      actions: write
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -456,6 +471,7 @@ jobs:
         if: matrix.shard == 'core-a' || matrix.shard == 'core-b'
         env:
           TUNLION_BIN: ${{ github.workspace }}/target/ci-test/tunlion
+          FAIL_FAST_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
           set -uo pipefail
           # Full paths, not bare names under a working-directory. The registry
@@ -614,6 +630,24 @@ jobs:
               exit 1
               ;;
           esac
+          # Most-likely-to-fail first on a pull request; same set, same count
+          # (see the gate-suite action, which does the same).
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            paths="$RUNNER_TEMP/changed-paths.txt"
+            : > "$paths"
+            if git fetch -q --depth=1 origin "$base" 2>/dev/null; then
+              git diff --name-only --no-renames "$base" HEAD > "$paths" 2>/dev/null || : > "$paths"
+            fi
+            mapfile -t ORDERED < <(python3 scripts/gate_risk.py order --paths "$paths" "${SHARD_GATES[@]}")
+            if [ "$(printf '%s\n' "${ORDERED[@]}" | sort)" = "$(printf '%s\n' "${SHARD_GATES[@]}" | sort)" ]; then
+              echo "gate order: ${#SHARD_GATES[@]} gates listed, ${#ORDERED[@]} to run, same set: ${ORDERED[*]}"
+              SHARD_GATES=("${ORDERED[@]}")
+            else
+              echo "::warning::gate_risk.py returned a different set; running the listed order"
+            fi
+          fi
+          FAIL_FAST_DONE=0
           for g in "${SHARD_GATES[@]}"; do
             echo "::group::$g"
             # Label the tree the gates actually run against: CI checks out
@@ -666,6 +700,11 @@ jobs:
             else
               echo "$g: $got/$want gates passed"
             fi
+            if [ "$rc" -ne 0 ] && [ "$FAIL_FAST_DONE" = 0 ] && [ "${{ github.event_name }}" = pull_request ]; then
+              FAIL_FAST_DONE=1
+              GH_TOKEN="${{ github.token }}" HEAD_SHA="${{ github.event.pull_request.head.sha }}" \
+                PR_LABELS="$FAIL_FAST_LABELS" bash scripts/ci_fail_fast.sh || true
+            fi
           done
           echo "Per-gate wall time (s), slowest first:"
           printf '%s\n' "${TIMES[@]}" | sort -rn
@@ -716,3 +755,14 @@ jobs:
           if [ "$code" -ne 0 ]; then echo "::error::$g exited $code"; exit 1; fi
           if [ "$got" -ne "$want" ]; then echo "::error::$g passed $got gates but $want were expected"; exit 1; fi
           echo "$g: $got/$want gates passed"
+
+      # FAIL FAST for the steps after the gate loop (the fleet shard's own
+      # steps); the loop itself cancels at its first red gate.
+      - name: Cancel this push's other runs (fail fast)
+        if: failure() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: bash scripts/ci_fail_fast.sh
