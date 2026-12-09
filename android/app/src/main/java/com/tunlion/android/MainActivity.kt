@@ -56,6 +56,7 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        FrontActivity.set(this)
         if (feedbackEnabled) shake.start()
     }
 
@@ -63,6 +64,11 @@ class MainActivity : FragmentActivity() {
         resumed = false
         shake.stop()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        if (FrontActivity.get() === this) FrontActivity.set(null)
+        super.onDestroy()
     }
 
     private fun openFeedback() {

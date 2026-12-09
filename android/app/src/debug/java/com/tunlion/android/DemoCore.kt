@@ -78,4 +78,8 @@ class DemoCore : TunlionCore {
         canOpenShell = false, relationship = rel, expiry = expiry,
         actions = listOf(CoreAction(CoreActionKind.SEND, send, "Sample state"),
             CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.AVAILABLE, "Sample state")))
+    // Settings > Owner keys: the chip key's first screen. Setting up makes a
+    // real Keystore key and checks its attestation; the core adds nothing.
+    override suspend fun ownerKey(): CoreOwnerKeyState = CoreOwnerKeyState.NOT_SET_UP
+    override suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult = no()
 }

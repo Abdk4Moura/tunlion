@@ -17,6 +17,18 @@ use crate::{
 #[derive(uniffi::Object)]
 pub struct CoreSession {
     inner: Core,
+    /// The app's half of this phone's chip key (owner_key.rs), once set.
+    owner_signer: Mutex<Option<crate::owner_key::SharedSigner>>,
+}
+
+impl CoreSession {
+    fn signer(&self) -> Result<crate::owner_key::SharedSigner, CoreError> {
+        self.owner_signer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| CoreError::Usage("no security chip signer is set on this core".into()))
+    }
 }
 
 /// A phrase that has not been written yet. Commit it, or drop it.
@@ -32,6 +44,7 @@ impl CoreSession {
     pub fn open(config_dir: String) -> Result<Arc<Self>, CoreError> {
         Ok(Arc::new(Self {
             inner: Core::open(config_dir)?,
+            owner_signer: Mutex::new(None),
         }))
     }
 
@@ -63,6 +76,35 @@ impl CoreSession {
 
     pub fn fingerprint(&self) -> Result<Option<String>, CoreError> {
         self.inner.fingerprint()
+    }
+
+    /// Set the platform signer for this phone's security chip key: the app
+    /// shows its strong-biometric prompt and signs with the hardware key. The
+    /// core asks it only for an owner action this core builds and names.
+    pub fn set_owner_signer(&self, signer: Arc<dyn crate::owner_key::OwnerSigner>) {
+        *self.owner_signer.lock().unwrap_or_else(|p| p.into_inner()) = Some(signer);
+    }
+
+    /// Where this phone's chip key stands as an owner key. Local read only.
+    pub fn owner_key_status(&self) -> Result<crate::owner_key::OwnerKeyStatus, CoreError> {
+        crate::owner_key::status(self.inner.config_dir())
+    }
+
+    /// Add the chip key `public_key` (33-byte SEC1 compressed P-256) as this
+    /// phone's owner key at chip rank, held on this phone, with the recovery
+    /// phrase approving the addition as `owner add-passkey` does. The words
+    /// are checked against this mesh before any prompt; then the chip signs
+    /// its own declaration (one biometric) and both are recorded. Refused when
+    /// another owner key is held here: one per device. The caller checks the
+    /// key's hardware attestation before it calls this.
+    pub fn owner_key_enrol(
+        &self,
+        public_key: Vec<u8>,
+        recovery_words: String,
+    ) -> Result<crate::owner_key::OwnerKeyReceipt, CoreError> {
+        let signer = self.signer()?;
+        let words = zeroize::Zeroizing::new(recovery_words);
+        crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
     }
 
     pub fn status(&self) -> Result<Status, CoreError> {
