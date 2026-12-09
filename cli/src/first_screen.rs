@@ -7,7 +7,6 @@
 //! does.
 use crate::BareTarget;
 use crate::looks_like_pake_code;
-use crate::regex_lite_code;
 
 /// `add` was handed an invitation instead of a pairing code. One source for the
 /// sentence so the test and the error cannot drift apart.
@@ -130,10 +129,6 @@ pub(crate) fn classify_bare_token(
     // because that is the long-standing bare-code behavior.
     if looks_like_pake_code(token) {
         return BareTarget::Add;
-    }
-    // 2-3 digit nameplates are the legacy one-time transfer-code shape.
-    if regex_lite_code(token) {
-        return BareTarget::Receive;
     }
     // `device:port` -> forward (same port locally and remotely). The device part
     // must be a known petname and the port must parse as a u16. If either fails,

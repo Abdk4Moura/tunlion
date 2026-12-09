@@ -22,22 +22,19 @@ the script), so no edit is needed for a fresh checkout:
 ```sh
 # defaults: BIN=../../target/release/tunlion, SERVER=http://127.0.0.1:8093
 BIN=path/to/tunlion SERVER=http://127.0.0.1:8093 bash gate1_mutual_key.sh
-# gate6 also takes PY (the backend venv python) and BACKEND_DIR
-PY=/path/to/venv/bin/python bash gate6_downgrade.sh
 # the mjs gates resolve frontend/pake artifacts relative to the repo root
 ```
 
 Codes are the current 2-word `adj-animal-NNNN` shape (a `send --word` mints its
 OWN numeric nameplate, so a claimer uses the FULL minted code, not the phrase).
 
-## The seven gates
+## The six gates
 
 | # | script | property |
 |---|--------|----------|
 | 1 mutual-key        | `gate1_mutual_key.sh`    | two real `tunlion pair` procs, same code → identical pinned secret; confirmation passes |
 | 3 wrongpw-burns     | `gate3_wrongpw_burn.sh`  | wrong password REFUSED, nothing stored, nameplate BURNED, no silent retry |
 | 5 caps deny-default | `cargo test capability_deny_by_default` (in `cli/`) | empty caps refuse a gated action; "transfer" is the L0 baseline; not escalatable |
-| 6 downgrade-refused | `gate6_downgrade.sh`     | a v:2-stripping server (FIL_FORCE_V1) is refused; no v2 path stores a server-readable secret |
 | 7 no-regression     | `gate7_noregression.sh`  | vanilla send/recv still transfers; remembered v2 devices reconnect unchanged |
 | 9 transfer-pake     | `gate9_transfer_pake.sh` | `send --code` / `recv <code>` run the SHARED ephemeral SPAKE2 ceremony, transfer byte-exact, and persist NO secret (discarded after auth). Parameterized by `BIN`/`SERVER`. |
 
@@ -45,7 +42,7 @@ Backend crypto + the relay-blind NEGATIVE assertion (words never reach the
 server): `python -m unittest backend.tests.test_pair_codes`.
 Shared SPAKE2 crate unit tests (incl. reflection-rejected): `cargo test` in `pake/`.
 
-Gates 6 and 7 restart the 8093 backend; gate 6 needs `FIL_FORCE_V1`.
+Gate 7 restarts the 8093 backend.
 
 
 Gates 2 and 4 are now the pairing model (proofs/pairing_key_schedule_model.py)

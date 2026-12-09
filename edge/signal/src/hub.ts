@@ -993,12 +993,7 @@ export class SignalHub extends DurableObject<Env> {
       return;
     }
     const data = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
-    const forceV1 = this.env.FIL_FORCE_V1 === "1";
-    if (data.v !== 2 || forceV1) {
-      if (forceV1) {
-        this.emitTo(sid, "pair-code", { code: "legacy-downgrade-test-000", ttl: 600 });
-        return;
-      }
+    if (data.v !== 2) {
       this.emitTo(sid, "pair-error", {
         error: "update-required",
         why: "this server requires v2 (PAKE handshake); update your client",

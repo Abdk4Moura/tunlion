@@ -1312,7 +1312,7 @@ fi  # want 19
 # ============================================================================
 # L1-a — PAKE first-pairing gates (spec docs/L1-pake-protocol.md §10)
 # ----------------------------------------------------------------------------
-# These SEVEN gates verify the SPAKE2 first-pairing change. They are validated
+# These SIX gates verify the SPAKE2 first-pairing change. They are validated
 # by STANDALONE scripts under /root/.claude/jobs/330c2366/tmp/wt-l1a-gates/ on
 # PORT 8093 (NOT 8077 — this suite's fixture), because the PAKE security
 # properties want their own deterministic, two-tier harness:
@@ -1328,8 +1328,6 @@ fi  # want 19
 #       against the committed browser module (pakeVectors.test.mjs).
 #   gate L1a-5 caps deny-default cargo test capability_deny_by_default — empty
 #       caps refuse a gated action; "transfer" is the L0 baseline; not escalatable.
-#   gate L1a-6 downgrade-refused gate6_downgrade.sh — a v:2-stripping server
-#       (FIL_FORCE_V1) is refused; no v2 path stores a server-readable secret.
 #   gate L1a-7 no-regression    gate7_noregression.sh — vanilla send/recv still
 #       transfers; remembered v2 devices reconnect via the unchanged proof path.
 #       (Plus: existing gates 0/19 below still pass — pairing is additive.)

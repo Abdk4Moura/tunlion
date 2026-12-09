@@ -12,9 +12,9 @@
 // will eventually carry is the only piece deferred.
 //
 // Three surfaces, smallest-primitive-first (each is sugar over the one below):
-//   * `tunlion netcat <peer> <rport>`            stdio  <-> one L2 stream
+//   * `tunlion forward <peer>:<rport> --stdio`   stdio  <-> one L2 stream
 //   * `tunlion forward <lport> <peer> <rport>`   local TCP listener; conn=stream
-//   * `tunlion shell --ssh <peer> [args...]`             real ssh -o ProxyCommand=netcat
+//   * `tunlion shell --ssh <peer> [args...]`     real ssh -o ProxyCommand=forward --stdio
 //
 // The ACCEPTOR (the side that dials the localhost target) is NOT a subcommand:
 // it lives inside `tunlion up` / `tunlion recv`, gated on the existing
@@ -2067,7 +2067,7 @@ pub async fn netcat_cmd(server: &str, peer: &str, rport: u16, relay: bool) -> Re
         Ok(inner) => inner?,
         Err(_) => {
             crate::ui::problem(
-                &format!("tunlion netcat: can't reach '{peer}'"),
+                &format!("tunlion forward --stdio: can't reach '{peer}'"),
                 &format!(
                     "couldn't establish a link to '{peer}' in {connect_secs}s - it may be offline or unreachable from here."
                 ),

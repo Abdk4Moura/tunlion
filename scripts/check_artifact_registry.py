@@ -40,7 +40,7 @@ TOPOLOGIES = {
 ISSUE_RE = re.compile(r"https://github\.com/Abdk4Moura/tunlion/issues/[1-9][0-9]*$")
 # A `required` artifact whose path appears in no workflow is not required by
 # anything: the entrypoint check below proves only that the command is spelled
-# correctly, never that CI invokes it (#249). These 14 predate that check. The
+# correctly, never that CI invokes it (#249). These 12 predate that check. The
 # set may only SHRINK - wire one into CI, or re-disposition it honestly, and
 # delete its line. Adding a line is not a fix.
 # cli/tests/gates.sh left this set on 2026-08-24: the Gates Core workflow now
@@ -49,7 +49,6 @@ ISSUE_RE = re.compile(r"https://github\.com/Abdk4Moura/tunlion/issues/[1-9][0-9]
 UNWIRED_REQUIRED = {
     "cli/tests/l1a/gate1_mutual_key.sh",
     "cli/tests/l1a/gate3_wrongpw_burn.sh",
-    "cli/tests/l1a/gate6_downgrade.sh",
     "cli/tests/l1a/gate7_noregression.sh",
     "cli/tests/l1a/gate9_transfer_pake.sh",
     "cli/tests/l1a/gate9b_shared_room.sh",

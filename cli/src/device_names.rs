@@ -301,14 +301,14 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
         Cmd::Exec { peer, shell, tty, cwd, env, request, for_, argv } => {
             Cmd::Exec { peer: opt(peer, &mut known)?, shell, tty, cwd, env, request, for_, argv }
         }
-        Cmd::Reach { dev, until_direct, timeout, json, socks } => {
+        Cmd::Reach { dev, until_direct, timeout, json } => {
             // `reach dev:port` is refused by the verb itself with a pointer to
             // `forward`; leave that spelling alone so the message is unchanged.
             let dev = match dev {
                 Some(d) if !d.contains(':') => Some(resolve_arg_in(&d, &known())?),
                 other => other,
             };
-            Cmd::Reach { dev, until_direct, timeout, json, socks }
+            Cmd::Reach { dev, until_direct, timeout, json }
         }
         Cmd::Forward { target, lport, stdio, socks, port, bind, http_port, allow_remote } => Cmd::Forward {
             target: resolve_prefixed(&target, &known(), true)?,
@@ -320,7 +320,6 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             http_port,
             allow_remote,
         },
-        Cmd::Netcat { peer, rport } => Cmd::Netcat { peer: resolve_arg_in(&peer, &known())?, rport },
         Cmd::Doctor { device, watch, repeat, timeout, json } => {
             Cmd::Doctor { device: opt(device, &mut known)?, watch, repeat, timeout, json }
         }
@@ -393,10 +392,10 @@ pub(crate) fn canonicalize_cmd(cmd: Cmd) -> Result<Cmd> {
             passkey_label,
             join_codes,
         },
-        Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key } => {
+        Cmd::Send { paths, code, word, remember, room, to, name, timeout } => {
             let to = opt(to, &mut known)?;
             let remember = remember.map(|r| normalize_new_name(&r)).transpose()?;
-            Cmd::Send { paths, code, word, remember, room, to, name, timeout, auth_key }
+            Cmd::Send { paths, code, word, remember, room, to, name, timeout }
         }
         Cmd::Add { who, name, word, for_, allow, expires, reuse, out, via, withdraw, nearby } => {
             // `add <who>` names a device of yours, or is a kind word. A name is

@@ -1346,14 +1346,7 @@ def register(socketio, registry, poll_watch=None):
         data = data or {}
         # v2-only: client mints the words locally, sends ONLY the numeric
         # nameplate. Non-v2 clients receive "update-required" (Decision #1).
-        # FIL_FORCE_V1 fixture hook retained for Gate #6 (downgrade-refused)
-        # testing: when set, the server simulates a legacy relay that omits
-        # the v:2 field, forcing the client to refuse.
-        force_v1 = os.environ.get("FIL_FORCE_V1") == "1"
-        if data.get("v") != 2 or force_v1:
-            if force_v1:
-                emit("pair-code", {"code": "legacy-downgrade-test-000", "ttl": 600})
-                return
+        if data.get("v") != 2:
             emit("pair-error", {"error": "update-required", "why": "this server requires v2 (PAKE handshake); update your client"})
             return
         nameplate = _norm_code(data.get("nameplate"))

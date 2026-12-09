@@ -40,7 +40,6 @@ use crate::devices_store::devices_load;
 use crate::doctor;
 use crate::down_cmd;
 use crate::drop_dir;
-use crate::enrollment::enroll_and_send_cmd;
 use crate::expose;
 use crate::first_screen_actions;
 use crate::fleet_ui;
@@ -220,12 +219,6 @@ pub(crate) async fn async_main() -> Result<()> {
                     // that hint), or `tunlion pair <code>` to remember the device.
                     argv.insert(1, "add".into());
                 }
-                BareTarget::Receive => {
-                    // A legacy `word-word-NNN` (2-3 digit) transfer code from an old
-                    // sender, receive it (no v2 ceremony; the recv path fails loudly
-                    // if the peer can't run the handshake).
-                    argv.insert(1, "receive".into());
-                }
                 BareTarget::Forward { lport, peer, rport } => {
                     // `tunlion device:port` -> `tunlion forward device:port`.
                     // The local and remote ports are the same number.
@@ -273,27 +266,6 @@ pub(crate) async fn async_main() -> Result<()> {
                     // Not a command, path, code, or paired device. Give a tunlion-native
                     // error with a did-you-mean over BOTH commands and device names,
                     // instead of clap's bare "unrecognized subcommand" (smart errors).
-                    // The 0.7.5 rule: a deleted legacy name errors with a did-you-mean.
-                    // The levenshtein hint below cannot match the renames (recv->receive
-                    // is distance 3, pair->add is 4, identity->id is 8), so map them
-                    // explicitly: this audience meets the product afresh and the old
-                    // names should teach the new ones, not silently route.
-                    let legacy = match first.as_str() {
-                        "recv" => Some("receive"),
-                        "pair" => Some("add"),
-                        "identity" => Some("id"),
-                        // 0.8.3: invite was absorbed into add --for <device|person>.
-                        // The did-you-mean teaches instead of silently routing.
-                        "invite" => Some("add --for"),
-                        _ => None,
-                    };
-                    if let Some(h) = legacy {
-                        eprintln!("tunlion: '{first}' is not a command");
-                        eprintln!(
-                            "  did you mean '{h}'?  the command was renamed; `tunlion --help` lists everything"
-                        );
-                        std::process::exit(2);
-                    }
                     let mut cands: Vec<String> = cmd_names.iter().cloned().collect();
                     cands.extend(devices_load().into_iter().map(|(n, _)| n));
                     let hint = cands
@@ -626,7 +598,6 @@ pub(crate) async fn async_main() -> Result<()> {
             to,
             name,
             remember,
-            auth_key,
             timeout,
         } => {
             let json_out = ui_caps.json || cli.json;
@@ -634,7 +605,7 @@ pub(crate) async fn async_main() -> Result<()> {
             // not apply. It names the device met over a CODE; without one there
             // is nobody to remember, so refuse rather than ignore it.
             if let Some(r) = remember.as_deref() {
-                if auth_key.is_none() && !code && word.is_none() {
+                if !code && word.is_none() {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Usage,
                         format!(
@@ -651,23 +622,19 @@ pub(crate) async fn async_main() -> Result<()> {
                 peer.as_deref(),
                 crate::send_report::source_labels(&paths, name.as_deref()),
             );
-            let res = if let Some(ak_path) = auth_key {
-                enroll_and_send_cmd(&server, ak_path, to, paths, relay, remember).await
-            } else {
-                send_cmd(
-                    &server,
-                    paths,
-                    code || word.is_some(),
-                    word,
-                    room,
-                    to,
-                    name,
-                    relay,
-                    remember,
-                    timeout,
-                )
-                .await
-            };
+            let res = send_cmd(
+                &server,
+                paths,
+                code || word.is_some(),
+                word,
+                room,
+                to,
+                name,
+                relay,
+                remember,
+                timeout,
+            )
+            .await;
             if let (Ok(()), Some(r)) = (&res, remember_name.as_deref()) {
                 use crate::shared_defs::RememberEnd;
                 use std::sync::atomic::Ordering::Relaxed;
@@ -729,7 +696,6 @@ pub(crate) async fn async_main() -> Result<()> {
             expect_sha256,
             remember,
             output,
-            background,
         } => {
             let dir = drop_dir(dir);
             // A deadline and "keep listening" ask for opposite things. Refuse
@@ -740,80 +706,71 @@ pub(crate) async fn async_main() -> Result<()> {
                     "--timeout and --keep-open conflict: a deadline ends the receive, --keep-open keeps it alive. Drop one",
                 ));
             }
-            if background {
-                // 0.8.5: receive --background was a second name for `up --install`
-                // (the same call), created because `up` was hidden. `up` is now
-                // visible, so the alias is gone. Teach, do not silently route.
-                bail!(
-                    "`receive --background` was renamed: the always-on receiver is the daemon. Run `up --install` instead"
-                );
-            } else {
-                let json_out = ui_caps.json || cli.json;
-                if json_out && output.as_deref() == Some("-") {
+            let json_out = ui_caps.json || cli.json;
+            if json_out && output.as_deref() == Some("-") {
+                return Err(crate::exit_codes::err(
+                    crate::exit_codes::ExitKind::Usage,
+                    "--json and -o - both write to stdout; pick one",
+                ));
+            }
+            let shown_dir = dir.display().to_string();
+            // Eval item 5: never a silent no-op. With no code and no
+            // terminal to type one into, there is no sender to remember.
+            if let Some(r) = remember.as_deref() {
+                if code.is_none() && !crate::interactive_allowed() {
                     return Err(crate::exit_codes::err(
                         crate::exit_codes::ExitKind::Usage,
-                        "--json and -o - both write to stdout; pick one",
+                        format!(
+                            "--remember {r} names the sender of a CODE transfer, and no code was given: \
+                             tunlion receive <code> --remember {r}"
+                        ),
                     ));
                 }
-                let shown_dir = dir.display().to_string();
-                // Eval item 5: never a silent no-op. With no code and no
-                // terminal to type one into, there is no sender to remember.
-                if let Some(r) = remember.as_deref() {
-                    if code.is_none() && !crate::interactive_allowed() {
-                        return Err(crate::exit_codes::err(
-                            crate::exit_codes::ExitKind::Usage,
-                            format!(
-                                "--remember {r} names the sender of a CODE transfer, and no code was given: \
-                                 tunlion receive <code> --remember {r}"
-                            ),
-                        ));
-                    }
-                }
-                let remember_name = remember.clone();
-                let transport_context =
-                    crate::transport_context::for_root(&settings::config_dir())?;
-                // One report per invocation: concurrent receives never share
-                // files, refusals or their sender-gone clock.
-                let report = crate::recv_report::RecvReport::new();
-                let res = recv_cmd(
-                    &server,
-                    code,
-                    dir,
-                    yes,
-                    room,
-                    to,
-                    keep_open,
-                    timeout,
-                    expect_sha256,
-                    relay,
-                    remember,
-                    false,
-                    output,
-                    None,
-                    false,
-                    transport_context,
-                    crate::host_impl::cli_log(),
-                    crate::host_impl::cli_host(),
-                    &report,
-                )
-                .await;
-                // Refused files decide the outcome: all refused is the
-                // refusal's own code, some refused is partial.
-                let res = crate::recv_report::finish(&report, res);
-                if let (Ok(()), Some(r)) = (&res, remember_name.as_deref()) {
-                    if !crate::shared_defs::REMEMBER_STORED.load(std::sync::atomic::Ordering::Relaxed) {
-                        ui::caution(
-                            &crate::shared_defs::remember_not_stored_msg(r, false, crate::identity_flow::has_identity()),
-                            None,
-                            &[],
-                        );
-                    }
-                }
-                if json_out {
-                    return crate::recv_report::emit(&report, res, &shown_dir);
-                }
-                res
             }
+            let remember_name = remember.clone();
+            let transport_context =
+                crate::transport_context::for_root(&settings::config_dir())?;
+            // One report per invocation: concurrent receives never share
+            // files, refusals or their sender-gone clock.
+            let report = crate::recv_report::RecvReport::new();
+            let res = recv_cmd(
+                &server,
+                code,
+                dir,
+                yes,
+                room,
+                to,
+                keep_open,
+                timeout,
+                expect_sha256,
+                relay,
+                remember,
+                false,
+                output,
+                None,
+                false,
+                transport_context,
+                crate::host_impl::cli_log(),
+                crate::host_impl::cli_host(),
+                &report,
+            )
+            .await;
+            // Refused files decide the outcome: all refused is the
+            // refusal's own code, some refused is partial.
+            let res = crate::recv_report::finish(&report, res);
+            if let (Ok(()), Some(r)) = (&res, remember_name.as_deref()) {
+                if !crate::shared_defs::REMEMBER_STORED.load(std::sync::atomic::Ordering::Relaxed) {
+                    ui::caution(
+                        &crate::shared_defs::remember_not_stored_msg(r, false, crate::identity_flow::has_identity()),
+                        None,
+                        &[],
+                    );
+                }
+            }
+            if json_out {
+                return crate::recv_report::emit(&report, res, &shown_dir);
+            }
+            res
         }
         // Every field is named: a `..` here is how `set --yes`, `--json` and
         // `--out` were once accepted and then dropped on the floor (the local
@@ -2047,18 +2004,7 @@ pub(crate) async fn async_main() -> Result<()> {
                 code => std::process::exit(code),
             }
         }
-        Cmd::Reach { dev, until_direct, timeout, json, socks } => {
-            if socks {
-                match dev.as_deref() {
-                    Some(d) => crate::bail_usage!(
-                        "`reach --socks` moved to `forward --socks`: reach now probes only. Run `tunlion forward {}:<port> --socks`",
-                        crate::refusal::word(d)
-                    ),
-                    None => crate::bail_usage!(
-                        "`reach --socks` moved to `forward --socks`: reach now probes only. `tunlion forward` takes the device and port, then --socks"
-                    ),
-                }
-            }
+        Cmd::Reach { dev, until_direct, timeout, json } => {
             let json = json || ui_caps.json;
             crate::exit_codes::set_json_mode(json, Some("reach"));
             match dev {
@@ -2148,21 +2094,6 @@ pub(crate) async fn async_main() -> Result<()> {
         } => crate::platform::win_pty::relay(cols, rows, &resize, &argv),
         #[cfg(feature = "test-hooks")]
         Cmd::WinPtySmoke { mode } => crate::platform::win_pty_smoke(&mode),
-        Cmd::Netcat { peer, rport } => {
-            // Hidden one-release alias for the netcat shape, now forward --stdio.
-            #[cfg(not(feature = "forward-server"))]
-            {
-                let _ = (peer, rport);
-                crate::bail_usage!(
-                    "this build has no forward/proxy server (compiled without the `forward-server` feature)"
-                );
-            }
-            #[cfg(feature = "forward-server")]
-            {
-                require_known_device(&peer)?;
-                l2::netcat_cmd(&server, &peer, rport, relay).await
-            }
-        }
         Cmd::Expose {
             port,
             to,
