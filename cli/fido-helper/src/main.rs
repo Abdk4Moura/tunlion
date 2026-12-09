@@ -25,6 +25,7 @@ use libwebauthn::ops::webauthn::{
 };
 use libwebauthn::pin::PinNotSetReason;
 use libwebauthn::proto::CtapError;
+use libwebauthn::transport::hid::channel::HidChannelHandle;
 use libwebauthn::transport::hid::{list_devices, HidDevice};
 use libwebauthn::transport::hybrid::channel::{HybridUxUpdate, PxpUpdate};
 use libwebauthn::transport::hybrid::qr_code_device::{PxpQrCodeDevice, PxpTransports, QrCodeOperationHint};
@@ -64,6 +65,17 @@ fn fail(reason: &str, detail: &str) -> ! {
 
 fn b64(bytes: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The open security key channel's handle, kept so Esc can send
+/// CTAPHID_CANCEL explicitly before the channel is dropped (which sends it
+/// again), as the key-only ceremony always did.
+type KeyHandle = Arc<std::sync::Mutex<Option<HidChannelHandle>>>;
+
+fn keep_handle(slot: &KeyHandle, h: HidChannelHandle) {
+    if let Ok(mut s) = slot.lock() {
+        *s = Some(h);
+    }
 }
 
 /// The PINs the CLI sends, one per line after the request.
@@ -245,7 +257,7 @@ fn from_phone(reason: &'static str) -> &'static str {
 /// the key is taken as found, and the ceremony asks for its touch. Dropping
 /// this future (the phone answered first, or Esc) drops the channel, which
 /// sends CTAPHID_CANCEL.
-async fn select_key(phone: watch::Receiver<Option<bool>>) -> Result<HidDevice, (&'static str, String)> {
+async fn select_key(phone: watch::Receiver<Option<bool>>, slot: KeyHandle) -> Result<HidDevice, (&'static str, String)> {
     let mut said = false;
     let mut device = loop {
         let found = list_devices().await.unwrap_or_default();
@@ -263,6 +275,7 @@ async fn select_key(phone: watch::Receiver<Option<bool>>) -> Result<HidDevice, (
     }
     {
         let mut channel = device.channel(ChannelSettings::default()).await.map_err(|e| ("failed", e.to_string()))?;
+        keep_handle(&slot, channel.get_handle());
         say(json!({"event": "touch"}));
         loop {
             // The key's own selection window; it is asked again until the
@@ -299,8 +312,9 @@ async fn phone_offered(mut phone: watch::Receiver<Option<bool>>) -> bool {
 }
 
 /// The security key side, second half: the ceremony on the selected key.
-async fn run_key(mut device: HidDevice, req: &Request, pins: Pins) -> Res {
+async fn run_key(mut device: HidDevice, req: &Request, pins: Pins, slot: KeyHandle) -> Res {
     let mut channel = device.channel(ChannelSettings::default()).await.map_err(|e| ("failed", e.to_string()))?;
+    keep_handle(&slot, channel.get_handle());
     let mut ux = channel.get_ux_update_receiver();
     tokio::spawn(async move {
         while let Ok(u) = ux.recv().await {
@@ -553,14 +567,14 @@ where
 }
 
 /// Run the sides of a request until one answers (see `race_core`).
-async fn race(req: &Request, pins: Pins, engaged: &Arc<AtomicBool>) -> Res {
+async fn race(req: &Request, pins: Pins, engaged: &Arc<AtomicBool>, slot: &KeyHandle) -> Res {
     let Some((usb, phone)) = sides(&req.transport) else {
         return Err(("bad_request", req.transport.clone()));
     };
     let (decided, decision) = watch::channel(if phone { None } else { Some(false) });
     let select = async {
         if usb {
-            select_key(decision).await
+            select_key(decision, slot.clone()).await
         } else {
             std::future::pending::<Selected<HidDevice>>().await
         }
@@ -568,7 +582,7 @@ async fn race(req: &Request, pins: Pins, engaged: &Arc<AtomicBool>) -> Res {
     let run = |device: HidDevice| {
         // A key was chosen: from now on it keeps its own window.
         engaged.store(true, Ordering::SeqCst);
-        run_key(device, req, pins)
+        run_key(device, req, pins, slot.clone())
     };
     let phone_fut = async {
         if !phone {
@@ -638,11 +652,24 @@ async fn main() {
     // The losing side, and on Esc both, are dropped here, before the result
     // is printed: a security key gets CTAPHID_CANCEL, a phone's tunnel and
     // the Bluetooth scan close.
+    let slot: KeyHandle = Arc::new(std::sync::Mutex::new(None));
+    // Pinned here, not inside the select: on Esc the key's channel is still
+    // open while CTAPHID_CANCEL is sent, so the key stops waiting for a touch
+    // now rather than at the end of its own window; dropping it afterwards
+    // sends it again, and closes a phone's tunnel and scan.
+    let mut racing = Box::pin(race(&req, pins, &engaged, &slot));
     let res = tokio::select! {
-        r = race(&req, pins, &engaged) => r,
+        r = &mut racing => r,
         _ = waited => Err(("timeout", "no security key and no phone in time".to_string())),
-        _ = cancelled => Err(("cancelled", "cancelled here".to_string())),
+        _ = cancelled => {
+            let handle = slot.lock().ok().and_then(|mut s| s.take());
+            if let Some(handle) = handle {
+                handle.cancel_ongoing_operation().await;
+            }
+            Err(("cancelled", "cancelled here".to_string()))
+        }
     };
+    drop(racing);
     match res {
         Ok(v) => say(v),
         Err((reason, detail)) => fail(reason, &detail),
