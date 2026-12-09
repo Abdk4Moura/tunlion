@@ -23,6 +23,13 @@ class AskMyPhoneTest {
         assertTrue(asksVisible(CoreOwnerAsks(emptyList(), listOf(CoreOwnerAskFlood("k", "l", "f")), emptyList(), 1)))
     }
 
+    @Test fun sendHidesOnlyWhileSomethingWaits() {
+        assertFalse(asksPending(null))
+        assertFalse(asksPending(CoreOwnerAsks(listOf(card("a", CoreOwnerAskState.ACCEPTED)), emptyList(), emptyList(), 1)))
+        assertTrue(asksPending(CoreOwnerAsks(listOf(card("a", CoreOwnerAskState.OPEN)), emptyList(), emptyList(), 1)))
+        assertTrue(asksPending(CoreOwnerAsks(emptyList(), listOf(CoreOwnerAskFlood("k", "l", "f")), emptyList(), 1)))
+    }
+
     @Test fun countIsOpenAsksOnly() {
         assertNull(openCount(CoreOwnerAsks(listOf(card("a", CoreOwnerAskState.ACCEPTED)), emptyList(), emptyList(), 1)))
         assertEquals("2", openCount(CoreOwnerAsks(listOf(card("a", CoreOwnerAskState.OPEN), card("b", CoreOwnerAskState.OPEN),

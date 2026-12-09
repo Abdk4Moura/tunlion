@@ -336,7 +336,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }
     val pageScroll = rememberScrollState()
     Scaffold(containerColor = colors.background, floatingActionButton = {
-        if (destination == Screen.HOME && status.identityLoaded) {
+        // Hidden while asks wait: the cards are what needs the person, and Send never covers them.
+        if (destination == Screen.HOME && status.identityLoaded && !asksPending(asks)) {
             val tl = LocalTl.current
             // Extended at the top of the page; a round button once the list scrolls.
             ExtendedFloatingActionButton(onClick = { selectedDevice = null; navigate(Screen.SEND) },

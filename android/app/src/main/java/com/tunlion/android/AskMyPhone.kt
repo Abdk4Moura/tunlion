@@ -52,6 +52,10 @@ internal fun orderedCards(cards: List<CoreOwnerAskCard>): List<CoreOwnerAskCard>
 /** Whether Home shows the "Waiting on you" section at all: only when something is there. */
 internal fun asksVisible(asks: CoreOwnerAsks?): Boolean = asks != null && (asks.cards.isNotEmpty() || asks.floods.isNotEmpty())
 
+/** Open asks or a flood row: Home hides Send so nothing covers them. */
+internal fun asksPending(asks: CoreOwnerAsks?): Boolean =
+    asks != null && (asks.floods.isNotEmpty() || asks.cards.any { it.state == CoreOwnerAskState.OPEN })
+
 /** The count beside the section label: open asks only. Null hides it. */
 internal fun openCount(asks: CoreOwnerAsks?): String? =
     asks?.cards?.count { it.state == CoreOwnerAskState.OPEN }?.takeIf { it > 0 }?.toString()
