@@ -221,9 +221,9 @@ async fn open_pty_stream(
     if let Some(ask) = ask {
         ctl["ask"] = ask.to_json();
     }
-    if let Err(e) = mux.transport().send_control(&ctl).await {
+    if mux.transport().send_control(&ctl).await.is_err() {
         mux.drop_stream(sid).await;
-        return Err(PtyOpenError::Send(e));
+        return Err(PtyOpenError::Send);
     }
     Ok((sid, rx))
 }
@@ -232,7 +232,7 @@ async fn open_pty_stream(
 /// or a send failure (the link is gone).
 enum PtyOpenError {
     Local(String),
-    Send(anyhow::Error),
+    Send,
 }
 
 /// Verdict of a verified warm pty open, decided where the sid is in scope
@@ -275,7 +275,7 @@ pub async fn open_pty_stream_verified(
         // touching the link (it may carry live shells). A send failure means
         // the link is already gone. Neither is a refusal the peer sent.
         Err(PtyOpenError::Local(why)) => return WarmPtyVerdict::Unavailable(why),
-        Err(PtyOpenError::Send(_)) => return WarmPtyVerdict::LinkDead,
+        Err(PtyOpenError::Send) => return WarmPtyVerdict::LinkDead,
     };
     // Same wait as verify_first_frame (kept inline so the verdict, which
     // needs the sid, is decided here; mount keeps the shared helper).
