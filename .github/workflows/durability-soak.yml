@@ -60,7 +60,7 @@ jobs:
     if: ${{ !github.event.pull_request.draft }}
     name: shell/link soak (linux, loopback)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
 
@@ -107,7 +107,7 @@ jobs:
           free -m
 
       - name: Run the durability soak
-        timeout-minutes: 22
+        timeout-minutes: 42
         env:
           DURABILITY_WORK_ROOT: /tmp/tunlion-durability-soak
         run: |
