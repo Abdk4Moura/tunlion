@@ -26,13 +26,14 @@ internal object ConsentStrings {
     const val ACCEPTED = "Yes recorded. This phone takes that owner's mesh once they confirm it with their owner key."
     const val DECLINED = "No recorded. This phone stays outside that owner's mesh: they can still grant it access, but never control it."
     const val NOT_WAITING = "Nothing was recorded: the question is no longer waiting. This phone stays outside that owner's mesh."
+    const val ALREADY = "Yes was already recorded, so this answer changed nothing. This phone takes that owner's mesh once they confirm it with their owner key."
     const val FAILED = "Couldn't record your answer, so nothing was recorded. This phone stays outside that owner's mesh until you choose Yes."
     const val NOTHING = "Nothing is waiting for your answer."
     const val DONE = "Done"
 }
 
 /** Where the consent screen is. `FAILED` keeps the question and both buttons. */
-enum class ConsentOutcome { ACCEPTED, DECLINED, NOT_WAITING, FAILED }
+enum class ConsentOutcome { ACCEPTED, ALREADY, DECLINED, NOT_WAITING, FAILED }
 
 private val TERMINAL_PROMPT = Regex("""\s*\[y/N\]:?\s*$""")
 
@@ -42,6 +43,14 @@ private val TERMINAL_PROMPT = Regex("""\s*\[y/N\]:?\s*$""")
  * this screen the two buttons are the answer and No is the default.
  */
 internal fun consentQuestionText(core: String): String = core.trim().replace(TERMINAL_PROMPT, "").trim()
+
+/** The one true result line for what the core says an answer did. */
+internal fun consentOutcomeOf(outcome: CoreOwnerOutcome) = when (outcome) {
+    CoreOwnerOutcome.RECORDED -> ConsentOutcome.ACCEPTED
+    CoreOwnerOutcome.ALREADY_RECORDED -> ConsentOutcome.ALREADY
+    CoreOwnerOutcome.DECLINED -> ConsentOutcome.DECLINED
+    CoreOwnerOutcome.NOTHING_WAITING -> ConsentOutcome.NOT_WAITING
+}
 
 /**
  * The joiner's consent for a signed own-device invitation. Default No: only
@@ -57,6 +66,7 @@ internal fun OwnerConsentScreen(question: String?, outcome: ConsentOutcome?, bus
             ConsentOutcome.ACCEPTED -> ConsentStrings.ACCEPTED
             ConsentOutcome.DECLINED -> ConsentStrings.DECLINED
             ConsentOutcome.NOT_WAITING -> ConsentStrings.NOT_WAITING
+            ConsentOutcome.ALREADY -> ConsentStrings.ALREADY
             else -> ConsentStrings.NOTHING
         }
         Text(line, style = MaterialTheme.typography.bodyLarge,

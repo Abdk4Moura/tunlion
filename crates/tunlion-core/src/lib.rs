@@ -29,7 +29,7 @@ pub use devices::{
 };
 pub use enrollment::{
     CoreInvitationInput, CoreInvitationKind, CoreInvitationPreview, CoreInvitationReuse,
-    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship,
+    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship, OwnerAnswer,
 };
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,

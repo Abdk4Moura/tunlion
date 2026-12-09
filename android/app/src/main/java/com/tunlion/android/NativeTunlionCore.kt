@@ -21,6 +21,7 @@ import uniffi.tunlion_core.DevicePolicy as NativeDevicePolicy
 import uniffi.tunlion_core.EngineState as NativeEngineState
 import uniffi.tunlion_core.EnrollmentRelationship as NativeEnrollmentRelationship
 import uniffi.tunlion_core.EnrollmentSupport as NativeEnrollmentSupport
+import uniffi.tunlion_core.OwnerAnswer as NativeOwnerAnswer
 import uniffi.tunlion_core.PendingIdentity
 import uniffi.tunlion_core.RemovalReceipt as NativeRemovalReceipt
 
@@ -202,7 +203,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
     override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = withContext(Dispatchers.IO) {
         try {
-            CoreOwnerAnswer.Answered(session.answerOwner(devicePub, yes))
+            CoreOwnerAnswer.Answered(when (session.answerOwner(devicePub, yes)) {
+                NativeOwnerAnswer.RECORDED -> CoreOwnerOutcome.RECORDED
+                NativeOwnerAnswer.ALREADY_RECORDED -> CoreOwnerOutcome.ALREADY_RECORDED
+                NativeOwnerAnswer.DECLINED -> CoreOwnerOutcome.DECLINED
+                NativeOwnerAnswer.NOTHING_WAITING -> CoreOwnerOutcome.NOTHING_WAITING
+            })
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: CoreException) { CoreOwnerAnswer.Failed(coreFailure(error)) }
     }

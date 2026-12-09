@@ -250,7 +250,7 @@ impl CoreSession {
     /// control of this device. `device_pub` is the join result's; an answer
     /// for another join is refused. Yes lets this device take that owner's
     /// mesh once it is enrolled; no forgets it.
-    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<bool, CoreError> {
+    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<crate::OwnerAnswer, CoreError> {
         self.inner.answer_owner(device_pub, yes)
     }
 

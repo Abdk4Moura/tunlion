@@ -17,7 +17,7 @@ class OwnerConsentTextTest {
     @Test fun stringsFollowTheStandard() {
         val all = listOf(ConsentStrings.TITLE, ConsentStrings.HINT, ConsentStrings.NO, ConsentStrings.YES,
             ConsentStrings.NO_SPOKEN, ConsentStrings.YES_SPOKEN, ConsentStrings.ACCEPTED, ConsentStrings.DECLINED,
-            ConsentStrings.NOT_WAITING, ConsentStrings.FAILED, ConsentStrings.NOTHING, ConsentStrings.DONE)
+            ConsentStrings.NOT_WAITING, ConsentStrings.ALREADY, ConsentStrings.FAILED, ConsentStrings.NOTHING, ConsentStrings.DONE)
         for (s in all) {
             assertFalse(s, s.contains('\u2014'))
             assertFalse(s, Regex("""\b[A-Z]{3,}\b""").containsMatchIn(s))
@@ -27,7 +27,7 @@ class OwnerConsentTextTest {
         for (label in listOf(ConsentStrings.TITLE, ConsentStrings.NO, ConsentStrings.YES, ConsentStrings.DONE))
             assertFalse(label, label.endsWith("."))
         for (line in listOf(ConsentStrings.HINT, ConsentStrings.ACCEPTED, ConsentStrings.DECLINED,
-                ConsentStrings.NOT_WAITING, ConsentStrings.FAILED, ConsentStrings.NOTHING))
+                ConsentStrings.NOT_WAITING, ConsentStrings.ALREADY, ConsentStrings.FAILED, ConsentStrings.NOTHING))
             assertTrue(line, line.endsWith("."))
     }
 }
