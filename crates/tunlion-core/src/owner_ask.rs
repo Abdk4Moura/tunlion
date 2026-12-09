@@ -74,6 +74,9 @@ pub enum OwnerAskResult {
     AcceptedUndelivered,
     /// The chip did not sign this time; the card stays open to try again.
     ChipFailed,
+    /// The card changed (a newer request replaced it) a moment ago, or it
+    /// was never on screen: nothing was signed; check it and choose again.
+    NotYet,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -109,6 +112,7 @@ pub mod lines {
     pub const GONE: &str = "No longer waiting";
     pub const KEY_NOT_COUNTING: &str = "This phone's owner key doesn't count now. Nothing was signed.";
     pub const KEY_UNUSABLE: &str = "This phone's owner key needs setting up again.";
+    pub const NOT_YET: &str = "This request just changed. Check it, then choose again.";
     pub const CHIP_FAILED: &str = "This phone's security chip didn't sign. Nothing was signed. Try again.";
     pub const REPLACED: &str = "Replaced by a newer request";
     pub const WITHDRAWN: &str = "Withdrawn";
@@ -306,6 +310,11 @@ pub(crate) fn answer(
     if !b.open_to_me(&id, now) {
         return Ok(OwnerAskAnswer { result: OwnerAskResult::Gone, line: lines::GONE.into() });
     }
+    // Only a card that is on screen is answered, and not in the moment after
+    // it replaced another: a pick meant for the old card never applies here.
+    if !t.shown || b.just_replaced(&id, book::now_ms()) {
+        return Ok(OwnerAskAnswer { result: OwnerAskResult::NotYet, line: lines::NOT_YET.into() });
+    }
     let asker = key_of(&t.asker).ok_or_else(|| CoreError::Io("the book names no asker".into()))?;
     let who = name(dir, &asker);
     let done = |result, line: String| Ok(OwnerAskAnswer { result, line });
@@ -338,7 +347,12 @@ pub(crate) fn answer(
     // The prompt is the card as shown: the same function and the same offset.
     let offset = b.offset_minutes.unwrap_or(0);
     let card = oa::phone_card(dir, &me, &ask, offset).map_err(|_| CoreError::Refused("this phone can't show that change".into()))?;
-    let prompt = OwnerPrompt { title: card.title, detail: oa::prompt_detail(&card.detail), subtitle: card.sub };
+    // The last screen before signing carries the warning and the caution
+    // first, then the detail, within the prompt's line cap.
+    let mut lines_shown: Vec<String> = card.warn.iter().cloned().collect();
+    lines_shown.push(card.caution.clone());
+    lines_shown.extend(card.detail.iter().cloned());
+    let prompt = OwnerPrompt { title: card.title, detail: oa::prompt_detail(&lines_shown), subtitle: card.sub };
     let signer = Recording { inner: signer, last: std::sync::Mutex::new(None) };
     let signer = &signer;
     let key = PublicKey { alg: tunlion_objects::Alg::P256, key: public.to_vec() };
@@ -537,7 +551,25 @@ mod tests {
         let frames = link::due_frames(mac_dir, &[(phone, format!("p{}", rand_tag()))]);
         let frame = frames.iter().map(|(_, f)| f).find(|f| f["type"] == link::ASK).expect("an ask frame").clone();
         let title = |a: &Signed| oa::phone_card(phone_dir, &phone, a, 0).ok().map(|c| c.title);
-        link::on_ask(phone_dir, &phone, &mac, &frame, &device_sign(phone_dir), &title).1
+        let out = link::on_ask(phone_dir, &phone, &mac, &frame, &device_sign(phone_dir), &title).1;
+        // The app puts the card on screen; past the replacement grace.
+        show_all(phone_dir);
+        out
+    }
+
+    fn show_all(p: &Path) {
+        for c in asks(p, 0).unwrap().cards {
+            mark_shown(p, &c.ask_id).unwrap();
+        }
+        book::update(p, 0, |b| b.to_me.iter_mut().for_each(|t| t.shown_at_ms = t.shown_at_ms.saturating_sub(book::REPLACED_GRACE_MS))).unwrap();
+    }
+
+    /// The prompt's description for a card: warn, caution, then detail.
+    fn prompt_of(c: &OwnerAskCard) -> String {
+        let mut l: Vec<String> = c.warn.iter().cloned().collect();
+        l.push(c.caution.clone());
+        l.extend(c.detail.iter().cloned());
+        oa::prompt_detail(&l)
     }
 
     fn deliver_reply(phone_dir: &Path, phone: DeviceKey, mac_dir: &Path, mac: DeviceKey) {
@@ -584,7 +616,7 @@ mod tests {
         let prompts = chip.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "one touch");
         assert_eq!((prompts[0].title.as_str(), prompts[0].subtitle.as_str()), (card.title.as_str(), card.sub.as_str()));
-        assert_eq!(prompts[0].detail, oa::prompt_detail(&card.detail));
+        assert_eq!(prompts[0].detail, prompt_of(card));
 
         deliver_reply(p, phone, m, mac);
         match oa::poll_ask(m, &started.ask_id, now) {
@@ -684,7 +716,7 @@ mod tests {
         let card = asks(p, 330).unwrap().cards.remove(0);
         answer(p, &card.ask_id, started.number, true, &chip).unwrap();
         let prompt = chip.prompts.lock().unwrap()[0].clone();
-        assert_eq!(prompt.detail, oa::prompt_detail(&card.detail), "same words, same offset");
+        assert_eq!(prompt.detail, prompt_of(&card), "same words, same offset");
         let utc = asks(p, 0).unwrap();
         assert_ne!(utc.cards[0].detail, card.detail, "the offset is really applied");
     }
@@ -769,6 +801,45 @@ mod tests {
         let signer = CutDuring { chip: &chip, dir: p, mac, phrase_cut: &cut };
         assert_eq!(answer(p, &id, started.number, true, &signer).unwrap().result, OwnerAskResult::Gone);
         assert!(book::load(p).to_me.iter().all(|t| t.outbox.is_none()), "nothing to send");
+    }
+
+    /// Savant: no answer without the card on screen, none in the moment after
+    /// a newer ask replaced it, and the prompt carries the warning first.
+    #[test]
+    fn a_card_is_answered_only_once_shown_and_settled() {
+        let (phone_dir, phone, mac_dir, mac, chip) = pair();
+        let (p, m) = (phone_dir.path(), mac_dir.path());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        let key = Object::CredAdd {
+            cred: tunlion_objects::Credential {
+                kind: CredKind::Passkey,
+                key: PublicKey { alg: tunlion_objects::Alg::P256, key: chip.public().to_vec() },
+                label: "Touch ID".into(),
+                held_on: Some(mac),
+            },
+        };
+        let first = oa::start_ask(m, AskPayload::Object(Box::new(Object::Freeze { device: [4; 32] })), now).unwrap();
+        let frames = link::due_frames(m, &[(phone, "g1".into())]);
+        let title = |a: &Signed| oa::phone_card(p, &phone, a, 0).ok().map(|c| c.title);
+        link::on_ask(p, &phone, &mac, &frames[0].1, &device_sign(p), &title);
+        let id1 = asks(p, 0).unwrap().cards[0].ask_id.clone();
+        assert_eq!(answer(p, &id1, first.number, true, &chip).unwrap().result, OwnerAskResult::NotYet, "never shown");
+        mark_shown(p, &id1).unwrap();
+        // A newer ask from the same Mac replaces it.
+        let second = oa::start_ask(m, AskPayload::Object(Box::new(key)), now).unwrap();
+        let frames = link::due_frames(m, &[(phone, "g2".into())]);
+        let f = frames.iter().find(|(_, f)| f["type"] == link::ASK).unwrap();
+        link::on_ask(p, &phone, &mac, &f.1, &device_sign(p), &title);
+        let cards = asks(p, 0).unwrap().cards;
+        let new = cards.iter().find(|c| c.state == OwnerAskState::Open).unwrap().clone();
+        assert_eq!(answer(p, &id1, first.number, true, &chip).unwrap().result, OwnerAskResult::Gone, "the old card");
+        mark_shown(p, &new.ask_id).unwrap();
+        assert_eq!(answer(p, &new.ask_id, second.number, true, &chip).unwrap().result, OwnerAskResult::NotYet, "too soon");
+        assert!(chip.prompts.lock().unwrap().is_empty());
+        book::update(p, now, |b| b.to_me.iter_mut().for_each(|t| t.shown_at_ms = t.shown_at_ms.saturating_sub(book::REPLACED_GRACE_MS))).unwrap();
+        assert_eq!(answer(p, &new.ask_id, second.number, true, &chip).unwrap().result, OwnerAskResult::Accepted);
+        let prompt = chip.prompts.lock().unwrap()[0].clone();
+        assert!(prompt.detail.starts_with("An owner key can approve changes to all your devices.\nOnly accept what you just started on"), "{}", prompt.detail);
     }
 
     /// An expired card stays, reading Expired, instead of vanishing.
