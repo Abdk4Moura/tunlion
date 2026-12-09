@@ -172,12 +172,11 @@ pub fn one_touch_order(_q: &RouteQuery) -> Vec<AtHand> {
     todo!("M2: the model's sign_route order")
 }
 
-/// Whether the target is locked down. Lockdown is the target's own state
-/// and is W6's: until W6 lands this is always false. W6 changes only this
-/// body (and what it reads); every caller already passes it to [`route`]
-/// and to the decision.
-pub fn lockdown(_local: &Local) -> bool {
-    false
+/// Whether the target is locked down: its own local setting (`tunlion set
+/// lockdown`), which no object sets or clears. Every caller passes it to
+/// [`route`] and to the decision.
+pub fn lockdown(local: &Local) -> bool {
+    local.lockdown
 }
 
 /// Whether `target` shows the card itself. No signal for a live acceptance

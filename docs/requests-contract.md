@@ -110,7 +110,7 @@ decision refuses (W6).
 |---|---|---|
 | `route(&RouteQuery) -> Route` | the model's `route`, row for row | M2 |
 | `one_touch_order(&RouteQuery) -> Vec<AtHand>` | REQ-SIGN: primary key first, then passkeys; a failed or cancelled one is dropped and the ask routed again | M2 |
-| `lockdown(&Local) -> bool` | always false until W6; W6 changes only its body | here |
+| `lockdown(&Local) -> bool` | the target's own `Local.lockdown` (`tunlion set lockdown`) | here |
 | `target_ui(&str) -> TargetUi` | always `Unknown` (routes as headless) until a liveness signal exists (section 6) | here |
 | `ttl`, `ask_ttl`, `expires_at`, `SKEW`, `card_max_end`, `HeldRequest::{asked, same_thing, same_ask}` | the TTLs and the card bound | here |
 | `scope_fits(&HeldRequest, &[HeldRequest], &Scope) -> bool` | REQ-CARD, engine side (section 2) | M2 |
@@ -156,7 +156,7 @@ it). Where each comes from:
 | `status`, `granted_until` | `RequestState::word`; the accepted end |
 | `route` | `Route::word` of the row's route |
 | `target_headless` | `requests::target_ui`: null while unknown |
-| `target_lockdown` | `requests::lockdown` (false until W6) |
+| `target_lockdown` | `requests::lockdown` |
 | `holder_owner_name` | the holder's owner's name when someone else's and known, else null |
 | `holder_online` | null until a liveness signal exists |
 | `proofs`, `proof_unavailable` | the credentials at hand here for the target's owner, in `one_touch_order`: the CLI knows `owner_key_file` (a live owner-device key held here); `owner_key_touchid`, `owner_key_windows_hello` and `passkey` are filled in by the desktop (M5) where it can use them |
