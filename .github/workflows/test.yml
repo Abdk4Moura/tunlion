@@ -727,7 +727,7 @@ jobs:
     # fast, green, correctly named checks.
     if: ${{ !cancelled() }}
     name: build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON('["self-hosted","macOS","owner-mac"]') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -751,9 +751,24 @@ jobs:
         run: echo "Only browser or docs paths changed (see the changes job); nothing for the CLI build to check."
       - if: ${{ needs.changes.outputs.rust != 'false' }}
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - if: ${{ needs.changes.outputs.rust != 'false' }}
         name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+      # Owner Mac only: nothing is preinstalled for the ci-runner user,
+      # so install Rust into its home, show the Command Line Tools, and
+      # stop an sccache server a previous job may have left running (it
+      # would hold that job's expired cache token).
+      - name: Rust toolchain (owner Mac)
+        if: ${{ runner.environment == 'self-hosted' && needs.changes.outputs.rust != 'false' }}
+        uses: dtolnay/rust-toolchain@stable
+      - name: Command Line Tools and a fresh sccache server (owner Mac)
+        if: ${{ runner.environment == 'self-hosted' && needs.changes.outputs.rust != 'false' }}
+        shell: bash
+        run: |
+          xcode-select -p
+          sccache --stop-server >/dev/null 2>&1 || true
       - if: ${{ needs.changes.outputs.rust != 'false' }}
         name: Fall back to uncached builds if the cache backend is down
         shell: bash
@@ -877,6 +892,10 @@ jobs:
             tunlion-aarch64-apple-darwin-touchid.tar.gz.sha256
           if-no-files-found: error
           retention-days: 7
+      - name: Stop the sccache server (owner Mac)
+        if: ${{ always() && runner.environment == 'self-hosted' && needs.changes.outputs.rust != 'false' }}
+        shell: bash
+        run: sccache --stop-server >/dev/null 2>&1 || true
 
   # Keep the PR build fast. sccache's Actions cache is scoped by ref: a PR run
   # reads entries written on main but its own writes stay in the PR's scope.
@@ -890,7 +909,7 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.rust != 'false' }}
     name: warm pr-build cache (${{ matrix.target }})
     continue-on-error: true
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON('["self-hosted","macOS","owner-mac"]') || matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -904,8 +923,23 @@ jobs:
             os: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+      # Owner Mac only: nothing is preinstalled for the ci-runner user,
+      # so install Rust into its home, show the Command Line Tools, and
+      # stop an sccache server a previous job may have left running (it
+      # would hold that job's expired cache token).
+      - name: Rust toolchain (owner Mac)
+        if: ${{ runner.environment == 'self-hosted' }}
+        uses: dtolnay/rust-toolchain@stable
+      - name: Command Line Tools and a fresh sccache server (owner Mac)
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          xcode-select -p
+          sccache --stop-server >/dev/null 2>&1 || true
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
@@ -937,6 +971,10 @@ jobs:
       - name: Show sccache stats
         if: ${{ always() }}
         run: sccache --show-stats
+      - name: Stop the sccache server (owner Mac)
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: sccache --stop-server >/dev/null 2>&1 || true
 
   # Interactive flows through a real pty, including ConPTY on Windows.
   #

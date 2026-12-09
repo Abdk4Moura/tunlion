@@ -33,7 +33,7 @@ concurrency:
 jobs:
   descriptors:
     name: descriptors (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON('["self-hosted","macOS","owner-mac"]') || matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -41,8 +41,23 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+      # Owner Mac only: nothing is preinstalled for the ci-runner user,
+      # so install Rust into its home, show the Command Line Tools, and
+      # stop an sccache server a previous job may have left running (it
+      # would hold that job's expired cache token).
+      - name: Rust toolchain (owner Mac)
+        if: ${{ runner.environment == 'self-hosted' }}
+        uses: dtolnay/rust-toolchain@stable
+      - name: Command Line Tools and a fresh sccache server (owner Mac)
+        if: ${{ runner.environment == 'self-hosted' }}
+        shell: bash
+        run: |
+          xcode-select -p
+          sccache --stop-server >/dev/null 2>&1 || true
       - name: Fall back to uncached builds if the cache backend is down
         shell: bash
         run: |
@@ -65,3 +80,7 @@ jobs:
         shell: bash
         working-directory: cli
         run: cargo test --profile ci-test --locked --bin tunlion finished_exec_and_shell_sessions_leave_no_descriptors -- --nocapture
+      - name: Stop the sccache server (owner Mac)
+        if: ${{ always() && runner.environment == 'self-hosted' }}
+        shell: bash
+        run: sccache --stop-server >/dev/null 2>&1 || true
