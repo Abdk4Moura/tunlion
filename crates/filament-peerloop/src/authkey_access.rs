@@ -1005,6 +1005,28 @@ fn ephemeral_member(engine: &Engine<'_>, store: &Store, device: &DeviceKey, now:
     })
 }
 
+/// Whether `member` already signed a departure for `device` since the
+/// device's admission: a record is advisory and stays in force, so a member
+/// never signs a second one for the same admission (in its own view the
+/// device stays a member until its own window has passed).
+fn departure_recorded(engine: &Engine<'_>, store: &Store, member: &DeviceKey, device: &DeviceKey) -> bool {
+    let did = device_id(device);
+    let first = store
+        .of_kind(Kind::AuthKey)
+        .filter_map(|(_, s)| match &s.object {
+            Object::AuthKey { key_id, .. } => engine
+                .key_admitted(&key_id_str(key_id))
+                .and_then(|a| a.into_iter().find(|(d, _)| *d == did).map(|(_, t)| t)),
+            _ => None,
+        })
+        .min();
+    let Some(first) = first else { return false };
+    store.of_kind(Kind::Left).any(|(_, s)| {
+        s.signer.device_key().as_ref() == Some(member)
+            && matches!(&s.object, Object::Left { device: d, at } if d == device && (*at).min(i64::MAX as u64) as i64 >= first)
+    })
+}
+
 /// True when this device is currently a member only through an ephemeral key.
 pub fn is_self_ephemeral_key_joined(
     store: &Store,
@@ -1028,7 +1050,9 @@ pub fn should_record_departure(
     clock_now: u64,
 ) -> bool {
     with_engine(store, Some(self_key), local_state, clock_now, |e, now| {
-        e.owner_enrolled(&device_id(self_key)) && ephemeral_member(e, store, device, now)
+        e.owner_enrolled(&device_id(self_key))
+            && ephemeral_member(e, store, device, now)
+            && !departure_recorded(e, store, self_key, device)
     })
 }
 
@@ -1078,6 +1102,7 @@ pub fn due_ephemeral_departures(
                 if dk == *self_key
                     || due.contains(&dk)
                     || !ephemeral_member(e, store, &dk, now)
+                    || departure_recorded(e, store, self_key, &dk)
                     || attempted.iter().any(|n| crate::petname::key_name_matches(n, &dk))
                 {
                     continue;
@@ -1865,6 +1890,10 @@ mod tests {
         // Heard recently: not due.
         let seen = BTreeMap::from([(j, later - 60)]);
         assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &seen, &[], start, later).is_empty());
+        // Once recorded, never signed again for the same admission.
+        ps.insert_signed(&sign_ed(&a_kp, Object::Left { device: j, at: later })).unwrap();
+        assert!(due_ephemeral_departures(ps.store(), &a, ps.local_state(), &none, &[], start, later + 60).is_empty());
+        assert!(!should_record_departure(ps.store(), &a, ps.local_state(), &j, later + 60));
     }
 
     /// The 2026-12-09 incident: one member that did not hear a lease (asleep,
