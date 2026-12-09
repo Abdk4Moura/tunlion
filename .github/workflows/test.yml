@@ -945,9 +945,21 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
-      - if: ${{ needs.changes.outputs.rust != 'false' }}
+      # Only main saves this cache (see the shards above for why).
+      - if: ${{ needs.changes.outputs.rust != 'false' && github.event_name != 'pull_request' }}
         name: Cache cargo registry
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      - if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'pull_request' }}
+        name: Cache cargo registry (restore only on PRs)
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
