@@ -1523,6 +1523,30 @@ fn sign_with_owner_auth_for(
         return Ok((signed, None));
     }
 
+    // "Ask my phone" (design spec section 3): first in every owner-proof
+    // prompt whose object a passkey may sign, when one of the owner's phones
+    // can receive the ask. A served session never asks it (refused first,
+    // inside `offer`).
+    let phone_core = crate::phone_ask::core(config_dir);
+    let phone = crate::phone_ask::offer(
+        &*phone_core,
+        tunlion_objects::AskPayload::Object(Box::new(object.clone())),
+        allow_touchid,
+        crate::phone_ask::served_marked(),
+        now_utc_secs(),
+    );
+    if let Some(payload) = &phone {
+        let json = crate::exit_codes::json_mode();
+        if !json && interactive_allowed() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            return phone_first_at_terminal(config_dir, ps, self_dev, object, allow_rank1, allow_touchid, verifier, &*phone_core, payload);
+        }
+        if json {
+            return phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, payload);
+        }
+        // A pipe: nobody can read the number, so no ask is sent (C8).
+        return Err(crate::phone_ask::no_terminal_error());
+    }
+
     if interactive_allowed() {
         // A phrase-only operation must not offer Touch ID: accepting the
         // prompt would sign an object its rank cannot authorize, and the run
@@ -1581,6 +1605,105 @@ fn sign_with_owner_auth_for(
             "rank-2 owner proof required in non-interactive mode: pipe the phrase to --phrase-file -, or pass --assertion-file <path>"
         );
     }
+}
+
+/// The prompt at a terminal when the phone may be asked: the ask starts at
+/// once (D5); on Esc, expiry or a phone that cannot answer, the shared
+/// picker of the other ways, the phone row first. Picking a row is the
+/// question: no y/n comes before Touch ID (C11). A decline ends the action.
+#[allow(clippy::too_many_arguments)]
+fn phone_first_at_terminal(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    allow_rank1: bool,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+    core: &dyn crate::phone_ask::AskCore,
+    payload: &tunlion_objects::AskPayload,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    use crate::phone_ask::{Approval, Chosen, Way};
+    let touchid = if allow_touchid { offered_touchid_key(config_dir, ps, self_dev, verifier) } else { None };
+    let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
+    let mut others = Vec::new();
+    if touchid.is_some() {
+        others.push(Way::Chip);
+    }
+    if owner_device.is_some() {
+        others.push(Way::OwnerKey);
+    }
+    others.push(Way::Phrase);
+    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi)
+        .map_err(crate::phone_ask::stop_error)?;
+    match chosen {
+        Chosen::Phone(Approval::Object(signed)) => Ok((signed, None)),
+        Chosen::Phone(Approval::LockdownOff { .. }) => {
+            Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"))
+        }
+        Chosen::Way(Way::Chip) => {
+            match prompt_touchid(config_dir, &object, verifier, touchid.is_some(), || Ok(true), crate::touchid::sign_object)? {
+                Some(signed) => Ok((signed, None)),
+                // The failure line is printed; a cancelled presence prompt is
+                // a cancel, never a cue to offer a weaker key (C11).
+                None => Err(anyhow::Error::new(crate::exit_codes::Reported(ExitKind::Denied, None))),
+            }
+        }
+        Chosen::Way(Way::OwnerKey) => {
+            let kp = owner_device.ok_or_else(|| err(ExitKind::Denied, "this device's owner key is not usable here"))?;
+            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+            Ok((Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec()), None))
+        }
+        Chosen::Way(Way::Phrase | Way::Phone) => {
+            let words = Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?);
+            let phrase = RecoveryPhrase::parse(&words).map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+            let sk = phrase.signing_key();
+            Ok((Signed::sign(object, sk.public_key(), |m| sk.sign(m).to_vec()), None))
+        }
+    }
+}
+
+/// A `--json` run with no proof given (D9, v1.2): the proofs in section 3's
+/// order with no picker. The phone first; when its ask expires or someone
+/// else withdraws it (`requests deny <ask_id>`), Touch ID or Windows Hello,
+/// an OS prompt. Never the recovery phrase (that is `--phrase-file -`). A
+/// decline or a wrong number stops the run (exit 4, C11). SIGINT, SIGTERM
+/// or a closed stdin withdraw the ask, then exit 130.
+#[allow(clippy::too_many_arguments)]
+fn phone_first_unattended(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+    core: &dyn crate::phone_ask::AskCore,
+    payload: &tunlion_objects::AskPayload,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    use crate::phone_ask::{Approval, Unattended};
+    let stopped = crate::phone_ask::watch_parent();
+    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &stopped) {
+        Ok(o) => o,
+        Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
+            Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
+            None => return Err(e),
+        },
+    };
+    let failure = match outcome {
+        Unattended::Approved(Approval::Object(signed)) => return Ok((signed, None)),
+        Unattended::Approved(Approval::LockdownOff { .. }) => {
+            return Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"))
+        }
+        Unattended::Next(failure) => failure,
+    };
+    // The next proof: this device's chip key, an OS prompt that asks a
+    // person at every signature.
+    if allow_touchid && offered_touchid_key(config_dir, ps, self_dev, verifier).is_some() {
+        return crate::touchid::sign_object(config_dir, object, verifier)
+            .map(|signed| (signed, None))
+            .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}")));
+    }
+    Err(failure)
 }
 
 pub(crate) fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {

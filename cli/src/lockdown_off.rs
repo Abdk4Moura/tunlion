@@ -137,6 +137,10 @@ fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str) -> Result<
     if touch_id {
         return crate::touchid::sign_bytes(dir, message, &what, &verifier);
     }
+    phrase_approval(message, &what)
+}
+
+fn phrase_approval(message: &[u8], what: &str) -> Result<(PublicKey, Vec<u8>)> {
     let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
     let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
         .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
@@ -144,11 +148,88 @@ fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str) -> Result<
     Ok((sk.public_key(), sk.sign(message).to_vec()))
 }
 
+/// Whether a person can answer at this process's terminal: interactive, a
+/// terminal on stderr, no `--json`.
+fn at_terminal(json_out: bool) -> bool {
+    !json_out && crate::interactive_allowed() && std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// Whether one of the owner's phones may be asked from here at all (never
+/// from a served session), before a challenge is fetched.
+fn phone_possible(core: &dyn crate::phone_ask::AskCore) -> bool {
+    !crate::phone_ask::served_marked() && !core.receivers(filament_peerloop::access_store::now_utc_secs()).is_empty()
+}
+
+/// The approval, asking the owner's phone first when it may be asked for
+/// this challenge (design spec section 3): at a terminal the live line, Esc
+/// to the picker (Touch ID, the recovery phrase); with `--json` (D9, v1.2)
+/// the phone and then Touch ID, never the phrase. With no phone, as before.
+fn approve(
+    dir: &std::path::Path,
+    message: &[u8],
+    target: &str,
+    terminal: bool,
+    core: &dyn crate::phone_ask::AskCore,
+    payload: tunlion_objects::AskPayload,
+) -> Result<(PublicKey, Vec<u8>)> {
+    use crate::phone_ask::{Approval, Chosen, Unattended, Way};
+    let now = filament_peerloop::access_store::now_utc_secs();
+    let served = crate::phone_ask::served_marked();
+    let Some(payload) = crate::phone_ask::offer(core, payload, true, served, now) else {
+        if !terminal {
+            return Err(err(ExitKind::Denied, NEEDS_A_PERSON));
+        }
+        return sign_approval(dir, message, target);
+    };
+    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+    let touch_id = crate::touchid::available() && crate::touchid::stored_public_key(dir).is_some();
+    let what = approves(target);
+    let other_answer = || Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"));
+    if terminal {
+        let mut others = Vec::new();
+        if touch_id {
+            others.push(Way::Chip);
+        }
+        others.push(Way::Phrase);
+        return match crate::phone_ask::interactive(core, dir, &payload, &others, &mut crate::phone_ask::TermUi)
+            .map_err(crate::phone_ask::stop_error)?
+        {
+            Chosen::Phone(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
+            Chosen::Phone(Approval::Object(_)) => other_answer(),
+            Chosen::Way(Way::Chip) => crate::touchid::sign_bytes(dir, message, &what, &verifier),
+            Chosen::Way(_) => phrase_approval(message, &what),
+        };
+    }
+    let stopped = crate::phone_ask::watch_parent();
+    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &stopped) {
+        Ok(o) => o,
+        Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
+            Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
+            None => return Err(e),
+        },
+    };
+    match outcome {
+        Unattended::Approved(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
+        Unattended::Approved(Approval::Object(_)) => other_answer(),
+        Unattended::Next(_) if touch_id => crate::touchid::sign_bytes(dir, message, &what, &verifier),
+        Unattended::Next(failure) => Err(failure),
+    }
+}
+
+/// The `--json` result of an approved off.
+fn done_json(device: Option<&str>) -> Value {
+    json!({ "ok": true, "verb": "set", "key": "lockdown", "value": "off", "device": device })
+}
+
 /// `tunlion set lockdown off --device <name>`: turn lockdown off on another
 /// of the owner's own devices, approving here. The target verifies the
 /// approval against its own owner credentials.
 pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
-    if json_out || !crate::interactive_allowed() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+    let terminal = at_terminal(json_out);
+    let dir = crate::settings::config_dir();
+    let core = crate::phone_ask::core(&dir);
+    // Without a terminal only the owner's phone can approve (D9).
+    if !terminal && !(json_out && phone_possible(&*core)) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON_REMOTE));
     }
     if !crate::daemon_running() {
@@ -181,7 +262,8 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         return Err(err(ExitKind::Denied, format!("refused: nothing was signed: {why}")));
     }
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &target);
-    let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, device)?;
+    let payload = tunlion_objects::AskPayload::LockdownOff { challenge: nonce, device: target };
+    let (signer, sig) = approve(&dir, &message, device, terminal, &*core, payload)?;
     let approval = approval_json(&signer, &sig, &nonce);
     let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
         .await
@@ -189,6 +271,10 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     if done["ok"].as_bool() != Some(true) {
         let why = refused(&done).unwrap_or_else(|| "no answer".into());
         return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}")));
+    }
+    if json_out {
+        crate::ui::json_out(&done_json(Some(device)));
+        return Ok(());
     }
     crate::ui::say(&format!(
         "{} lockdown on {device}: on {} off",
@@ -216,7 +302,12 @@ pub(crate) const NEEDS_A_PERSON_REMOTE: &str = "refused: turning lockdown off on
 
 /// `tunlion set lockdown off` while lockdown is on.
 pub(crate) async fn run(json_out: bool) -> Result<()> {
-    if json_out || !crate::interactive_allowed() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+    let terminal = at_terminal(json_out);
+    let dir = crate::settings::config_dir();
+    let core = crate::phone_ask::core(&dir);
+    let phone = phone_possible(&*core);
+    // Without a terminal only the owner's phone can approve (D9).
+    if !terminal && !(json_out && phone) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON));
     }
     // A daemon on Unix answers on its control socket. Windows has none yet:
@@ -225,7 +316,9 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     let daemon = cfg!(unix) && crate::daemon_running();
     // The challenge: the daemon's, or this process's own when none runs.
     let (nonce, device) = if daemon {
-        let v = crate::ctl::try_reconfigure_to("lockdown-challenge", None)
+        // A challenge for the phone lives as long as the ask (D4, v1.1).
+        let key = if phone { "lockdown-challenge-ask" } else { "lockdown-challenge" };
+        let v = crate::ctl::try_reconfigure_to(key, None)
             .await
             .ok_or_else(|| err(ExitKind::Unreachable, "the running daemon did not answer on its control socket"))?;
         let nonce: [u8; 32] = hex::decode(v["nonce"].as_str().unwrap_or_default())
@@ -244,7 +337,16 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         (nonce, device)
     };
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &device);
-    let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, &crate::display_name())?;
+    // This process's own challenge lives 2 minutes: too short for a phone
+    // (D4), so without a daemon the phone is not asked.
+    let payload = tunlion_objects::AskPayload::LockdownOff { challenge: nonce, device };
+    let (signer, sig) = if daemon || !phone {
+        approve(&dir, &message, &crate::display_name(), terminal, &*core, payload)?
+    } else if terminal {
+        sign_approval(&dir, &message, &crate::display_name())?
+    } else {
+        return Err(err(ExitKind::Denied, NEEDS_A_PERSON));
+    };
     let approval = approval_json(&signer, &sig, &nonce);
     let refused = if daemon {
         let v = crate::ctl::try_reconfigure_with("lockdown", Some("off"), Some(&approval))
@@ -256,6 +358,10 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     };
     if let Some(why) = refused {
         return Err(err(ExitKind::Denied, format!("refused: lockdown stays on: {why}")));
+    }
+    if json_out {
+        crate::ui::json_out(&done_json(None));
+        return Ok(());
     }
     crate::ui::say(&format!(
         "{} lockdown: on {} off (global)",

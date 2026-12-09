@@ -645,6 +645,9 @@ pub(crate) fn interrupted_envelope(code: i32) -> Value {
 /// Under `--json`, print the interrupted failure object unless this command
 /// already printed its answer. Idempotent: the first caller prints.
 pub(crate) fn report_interrupted(code: i32) {
+    // An owner ask left waiting could still be accepted: withdraw it before
+    // the process goes (C10; the desktop's Cancel ends a `--json` run so).
+    crate::phone_ask::withdraw_on_exit();
     if json_mode() && !JSON_ANSWERED.swap(true, Ordering::SeqCst) {
         ui::json_out(&interrupted_envelope(code));
     }
@@ -694,6 +697,12 @@ fn arm_json_interrupt() {
         // installed that is now this task's job.
         interrupted_exit(TERMINATED);
     });
+}
+
+/// Whether the `--json` interrupt handler is installed (multi-thread
+/// runtime only): when it is not, a long wait watches the signals itself.
+pub(crate) fn interrupt_armed() -> bool {
+    INTERRUPT_ARMED.load(Ordering::SeqCst)
 }
 
 pub(crate) fn json_mode() -> bool {
