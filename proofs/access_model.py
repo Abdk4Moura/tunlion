@@ -146,9 +146,9 @@ Invariants:
   OWNADD      a device the owner adds as his own is owner-enrolled iff an owner
               credential signed its Enrol: one touch at the add, or the queued
               item confirmed later, ending with the device's access; the fleet
-              certificate and the introduction
-              enrol nothing, a person or runner is never enrolled by the add, and
-              a device recorded as an own-device join is offered once
+              certificate and the introduction enrol nothing, a person or
+              runner is never enrolled by the add, and a device recorded as an
+              own-device join is offered once
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
