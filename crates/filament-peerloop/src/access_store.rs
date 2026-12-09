@@ -3428,13 +3428,37 @@ fn write_local_state(path: &Path, state: &LocalState) -> Result<()> {
         .with_context(|| format!("write {}", path.display()))
 }
 
+/// Whether an object only takes authority away: a revocation, a removal, a
+/// freeze, a never, a key revocation, a departure, or a batch of only those.
+/// Pure.
+fn takes_authority_away(obj: &Object) -> bool {
+    match obj {
+        Object::Revoke { .. }
+        | Object::CredRm { .. }
+        | Object::Remove { .. }
+        | Object::Freeze { .. }
+        | Object::Never { .. }
+        | Object::KeyRevoke { .. }
+        | Object::Left { .. } => true,
+        Object::Batch { items } => !items.is_empty() && items.iter().all(|i| takes_authority_away(&i.object)),
+        _ => false,
+    }
+}
+
 /// Load a store's own log into `store`. A refusal is corruption (the
 /// caller bails), except where the policy changed under the log: an object
 /// whose signature is the signer's but that the verifier's policy no longer
 /// accepts (a passkey signature without user verification, from before that
-/// was required) is left in the log untouched, not loaded, and reported once
-/// on stderr, so a policy refusal never stops a store from opening. Returns
-/// how many objects were ignored.
+/// was required) does not stop the store from opening, and the log is left
+/// untouched. The rule, so the upgrade never fails open:
+///
+/// **A stored, integrity-valid restriction always stands.** Such an object
+/// that only takes authority away (a revocation, a removal, a freeze, ...)
+/// is loaded on its signature alone, so a key or device it cut stays cut.
+/// One that grants authority is ignored, reported once on stderr. This is
+/// the load path only: gossip still refuses every new such object.
+///
+/// Returns how many objects were ignored.
 fn load_own_log<B: AsRef<[u8]>>(
     store: &mut Store,
     raws: &[B],
@@ -3453,15 +3477,26 @@ fn load_own_log<B: AsRef<[u8]>>(
     if let Some(bad) = check.insert_many(&refs, integrity.as_ref()).first().copied() {
         return Err(bad);
     }
+    // A stored restriction stands on its signature alone.
+    let restrictions: Vec<&[u8]> = refused
+        .iter()
+        .map(|(i, _)| refs[*i])
+        .filter(|raw| Signed::decode(raw).is_ok_and(|s| takes_authority_away(&s.object)))
+        .collect();
+    let kept = if restrictions.is_empty() {
+        0
+    } else {
+        restrictions.len() - store.insert_many(&restrictions, integrity.as_ref()).len()
+    };
+    let ignored = refused.len() - kept;
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if ignored > 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         eprintln!(
-            "warning: {} owner object(s) in the access log were signed by a passkey without user verification (a PIN or \
-             fingerprint); they are ignored and kept in the log",
-            refused.len()
+            "warning: {ignored} owner object(s) in the access log were signed by a passkey without user verification (a \
+             PIN or fingerprint) and grant something; they are ignored and kept in the log"
         );
     }
-    Ok(refused.len())
+    Ok(ignored)
 }
 
 fn read_object_log_from(
@@ -4244,10 +4279,12 @@ mod tests {
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
     }
 
-    /// An owner object signed by a passkey with a touch alone (no user
-    /// verification), accepted before verification was required, does not
-    /// stop the store from opening: it is ignored and kept in the log, and
-    /// everything else loads. A broken signature is still corruption.
+    /// Owner objects signed by a passkey with a touch alone (no user
+    /// verification), accepted before verification was required, do not
+    /// stop the store from opening, and the log is left as it was. A stored
+    /// restriction (here a revocation) still stands, so the upgrade never
+    /// fails open; one that grants (a grant, a tag) is ignored. A broken
+    /// signature is still corruption.
     #[test]
     fn a_touch_only_passkey_object_is_ignored_and_the_store_opens() {
         use base64::Engine as _;
@@ -4300,6 +4337,17 @@ mod tests {
                 ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
             }
             ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
+            let shell = Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            };
+            let granted = sign_phrase(&phrase, Object::Grant(shell.clone()));
+            ps.insert_signed(&granted).unwrap();
+            ps.insert_signed(&by_passkey(Object::Revoke { grant: granted.hash() }, 0x01)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Grant(Grant { verb: GrantVerb::Use(Verb::Files), ..shell }), 0x01)).unwrap();
             ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "verified".into() }, 0x05)).unwrap();
         }
         let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
@@ -4315,7 +4363,21 @@ mod tests {
             })
             .collect();
         assert_eq!(groups, ["verified"], "the touch-only tag is ignored, the verified one kept");
-        assert_eq!(ps.store().len(), 5, "genesis, mesh, enrol, the passkey and the verified tag");
+        assert_eq!(ps.store().of_kind(Kind::Revoke).count(), 1, "the touch-only revocation still stands");
+        let grants: Vec<GrantVerb> = ps
+            .store()
+            .of_kind(Kind::Grant)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Grant(g) => Some(g.verb.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grants, [GrantVerb::Use(Verb::Shell)], "the touch-only grant is ignored; the phrase's grant stays");
+        assert_eq!(
+            ps.store().len(),
+            7,
+            "genesis, mesh, enrol, the passkey, the phrase's grant, the revocation and the verified tag"
+        );
         drop(ps);
         assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
 
