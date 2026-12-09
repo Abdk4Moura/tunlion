@@ -172,6 +172,7 @@ class DeviceAuthorityUiTest {
             actions = listOf(CoreAction(CoreActionKind.SEND, CoreAccessState.UNKNOWN, "Remote receiver authorization is not observed")))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("Stored laptop").performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("No action is confirmed effective by this snapshot.").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("UNKNOWN").assertExists()
         // The action row is tagged: the same label also appears in the revoke
@@ -200,6 +201,7 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("cut off").assertExists()
         compose.onNodeWithText("Stored laptop").performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("A stored relationship or recorded grant is not proof that an action currently works. This snapshot does not probe the remote device.").performScrollTo().assertExists()
         compose.onNodeWithText("PENDING").performScrollTo().assertExists()
         compose.onNodeWithText("BLOCKED").performScrollTo().assertExists()
@@ -227,6 +229,7 @@ class DeviceAuthorityUiTest {
         )
         open(DeviceCore(deviceStatus(peer), mapOf("Stored laptop" to policy)))
         compose.onNodeWithText("Stored laptop").performScrollTo().performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("PENDING").performScrollTo().assertExists()
         compose.onNodeWithText("Waiting for delivery: a grant or invitation ceiling is recorded on this phone, but delivery and live access are not confirmed. Pending is never working access.").performScrollTo().assertExists()
         // The core's reason is the authority and is shown verbatim.
@@ -248,6 +251,7 @@ class DeviceAuthorityUiTest {
         val core = DeviceCore(deviceStatus(peer), mapOf("Stored laptop" to policyOf(peer)))
         open(core)
         compose.onNodeWithText("Stored laptop").performScrollTo().performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("Forget this device").performScrollTo().performClick()
         // Nothing is called before the person confirms.
         assertNull("Forget must not run before confirmation", core.forgotten)
@@ -269,6 +273,7 @@ class DeviceAuthorityUiTest {
         val core = DeviceCore(deviceStatus(peer), mapOf("Rented phone" to policyOf(peer)))
         open(core)
         compose.onNodeWithText("Rented phone").performScrollTo().performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("Cut this device off").performScrollTo().performClick()
         assertNull(core.forgotten)
         compose.onNodeWithText("Cut off Rented phone?").assertExists()
@@ -292,6 +297,7 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
         compose.onNodeWithText("Send: available · Receive inbox: unknown").assertExists()
         compose.onNodeWithText("Stored laptop").performClick()
+        compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("EFFECTIVE").performScrollTo().assertExists()
         compose.onNodeWithText("Send a file").assertExists()
         compose.onNodeWithText("Try sending a file").assertDoesNotExist()

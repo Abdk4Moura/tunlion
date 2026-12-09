@@ -392,14 +392,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
-                            if (status.devices.isEmpty()) NoDevices()
+                            if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.PAIR) })
                             else DevicesPanel(status.devices) { device ->
                                 selectedDevice = device
                                 removalOutcome = null
                                 capabilityOutcome = null
                                 navigate(Screen.DEVICE)
                             }
-                            Column(Modifier.fillMaxWidth().panel().padding(horizontal = 16.dp)) {
+                            Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
                                 ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
                             }
@@ -572,6 +572,7 @@ private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, unsupportedReason: String?, codeSupported: Boolean, deviceName: String?,
     openedInvitation: ByteArray?, onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit) {
@@ -600,12 +601,18 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         if (next != "An invitation file" && relationship == "A temporary device") relationship = "One of my devices"
     }
     Title("Join with a code\nor an invitation", "Nothing is joined until you see who invited this phone and choose Join.")
+    val tl = LocalTl.current
     Eyebrow("What you have")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(carrier == "A code", { selectCarrier("A code") },
-            label = { Text("A code") }, enabled = !busy)
-        FilterChip(carrier == "An invitation file", { selectCarrier("An invitation file") },
-            label = { Text("An invitation file") }, enabled = !busy)
+    // One choice, two segments (the desktop's segmented control).
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        listOf("A code", "An invitation file").forEachIndexed { index, option ->
+            SegmentedButton(selected = carrier == option, onClick = { selectCarrier(option) }, enabled = !busy,
+                shape = SegmentedButtonDefaults.itemShape(index, 2, Radii.control),
+                colors = SegmentedButtonDefaults.colors(activeContainerColor = tl.ink, activeContentColor = tl.inv,
+                    inactiveContainerColor = tl.surf, inactiveContentColor = tl.ink, activeBorderColor = tl.ink,
+                    inactiveBorderColor = tl.rule),
+                icon = {}) { Text(option) }
+        }
     }
     SecondaryText(when (carrier) {
         "A code" -> "Type the code exactly as you were given it."
@@ -615,7 +622,7 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
     if (carrier == "A code") {
         OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text("Code") }, placeholder = { Text("brave-otter-3141") },
-            textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+            textStyle = TlType.mono.copy(fontSize = 20.sp, letterSpacing = 0.5.sp),
             shape = Radii.control, enabled = codeSupported && !busy,
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
         SecondaryText("A code can't make this phone a temporary device: that needs an invitation file.")
@@ -626,18 +633,22 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         readError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
     Eyebrow("Who it's for")
-    SecondaryText("For your reference only: the invitation itself says what this phone becomes.")
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 8.dp, vertical = 8.dp)) {
+    Text("For your reference only: the invitation itself says what this phone becomes.", style = TlType.small, color = tl.sub,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
     listOf("One of my devices", "Someone else", "A temporary device").forEach { choice ->
         val optionEnabled = !busy && (choice != "A temporary device" || carrier == "An invitation file")
         Row(Modifier.fillMaxWidth().clickable(enabled = optionEnabled) { relationship = choice }.padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(relationship == choice, onClick = { relationship = choice }, enabled = optionEnabled)
+            RadioButton(relationship == choice, onClick = { relationship = choice }, enabled = optionEnabled,
+                colors = RadioButtonDefaults.colors(selectedColor = tl.ink, unselectedColor = tl.sub))
             Text(choice, color = if (optionEnabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant)
             if (choice == "A temporary device" && carrier != "An invitation file") {
                 Spacer(Modifier.width(8.dp))
                 SecondaryText("invitation file only")
             }
         }
+    }
     }
     SecondaryText(when (relationship) {
         "One of my devices" -> "It finds your other devices and receives files from them. No shell or folders."
@@ -869,6 +880,30 @@ private fun DeviceDetails(
         catch (_: Exception) { CoreDevicePolicyResult.Failed(CoreResult.Failure(CoreErrorKind.INTERNAL,
             "The native core could not read this device's local policy. Nothing was changed.")) }
     }
+    val tl = LocalTl.current
+    // Verbs first (the window's device page): what you can do with it now.
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    if (device.route == "relayed") SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
+    if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
+    else if (device.canAttemptSend) {
+        SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
+        OutlinedButton(onClick = onSend, shape = Radii.control, border = BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Try sending a file", color = tl.ink) }
+    } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
+    if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
+    }
+    // Everything technical sits behind Details, folded by default (the window's "Details" row).
+    var detailsOpen by rememberSaveable(device.name) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().panel()) {
+    Row(Modifier.fillMaxWidth().clickable { detailsOpen = !detailsOpen }.padding(horizontal = 16.dp, vertical = 14.dp)
+        .semantics { stateDescription = if (detailsOpen) "shown" else "hidden" },
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("Details", style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink, modifier = Modifier.weight(1f))
+        val turn by animateFloatAsState(if (detailsOpen) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "details")
+        Icon(Icons.Outlined.ExpandMore, null, tint = tl.sub, modifier = Modifier.graphicsLayer { rotationZ = turn })
+    }
+    AnimatedVisibility(detailsOpen, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+        exit = shrinkVertically() + fadeOut()) {
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
     SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
     DetailRow("Relationship", relationshipLabel(device.relationship))
     device.expiry?.let { DetailRow("Expiry recorded by core", it) }
@@ -910,25 +945,23 @@ private fun DeviceDetails(
                         SecondaryText(accessStateChip(action.state) + " · " + policySourceLabel(action.source).lowercase())
                     }
                     OutlinedButton(onClick = { pendingRevoke = action.kind }, enabled = !busy,
-                        shape = Radii.control) { Text("Revoke") }
+                        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Revoke", color = tl.ink) }
                 }
             }
         }
     }
-    if (device.route == "relayed") SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
-    if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
-    else if (device.canAttemptSend) {
-        SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
-        OutlinedButton(onClick = onSend, shape = Radii.control) { Text("Try sending a file") }
-    } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
-    if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
-    Eyebrow("REMOVAL")
+    }
     SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
-    OutlinedButton(onClick = onRequestCutOff, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = Radii.control) { Text("Cut this device off") }
-    OutlinedButton(onClick = onRequestForget, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = Radii.control) { Text("Forget this device") }
     SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
+    }
+    }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    OutlinedButton(onClick = onRequestCutOff, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Cut this device off", color = tl.bad) }
+    OutlinedButton(onClick = onRequestForget, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Forget this device", color = tl.bad) }
+    }
     pendingRevoke?.let { kind ->
         AlertDialog(onDismissRequest = { pendingRevoke = null },
             title = { Text("Revoke ${actionShortLabel(kind)}?") },
@@ -1003,28 +1036,28 @@ private fun ActionPolicyRow(action: CoreActionPolicy) {
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(actionLabel(action.kind), fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Text(actionLabel(action.kind), style = TlType.body.copy(fontWeight = FontWeight.Medium), color = LocalTl.current.ink, modifier = Modifier.weight(1f))
             StateChip(action.state)
         }
         SecondaryText(policySourceLabel(action.source))
         // The core's reason is the authority. Shown verbatim, never re-worded.
-        Text(action.reason, fontSize = 14.sp, lineHeight = 21.sp)
+        Text(action.reason, style = TlType.small, color = LocalTl.current.sub)
     }
 }
 
+/** A state word in the doctor's manner: lowercase-looking, coloured by meaning, no fill (C2). */
 @Composable
 private fun StateChip(state: CoreAccessState) {
-    val colors = MaterialTheme.colorScheme
-    val (background, foreground) = when (state) {
-        CoreAccessState.AVAILABLE -> colors.primary to colors.onPrimary
-        CoreAccessState.PENDING -> colors.surfaceVariant to colors.onSurface
-        CoreAccessState.BLOCKED -> colors.error.copy(alpha = .14f) to colors.error
-        else -> colors.surfaceVariant to colors.onSurfaceVariant
+    val tl = LocalTl.current
+    val tone = when (state) {
+        CoreAccessState.AVAILABLE -> tl.ok
+        CoreAccessState.PENDING -> tl.warnText
+        CoreAccessState.BLOCKED -> tl.bad
+        else -> tl.sub
     }
-    Text(accessStateChip(state), color = foreground, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-        fontFamily = FontFamily.Monospace, modifier = Modifier
-            .background(background, RoundedCornerShape(5.dp))
-            .padding(horizontal = 7.dp, vertical = 2.dp)
+    Text(accessStateChip(state), color = tone, style = TlType.small.copy(fontWeight = FontWeight.SemiBold),
+        modifier = Modifier.border(1.dp, tone.copy(alpha = 0.45f), Radii.badge)
+            .padding(horizontal = 6.dp, vertical = 1.dp)
             .semantics { contentDescription = "Access ${accessStateChip(state)}" })
 }
 
@@ -1062,21 +1095,40 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
         "Choose files with Android's file picker. They stay on this phone until you send them.")
     if (device != null && !device.canSendFiles && device.canAttemptSend) SecondaryText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.")
     if (!sendable) SecondaryText("The current core snapshot does not allow a send attempt to this device. Nothing will be sent.")
-    sendCode?.let { code ->
-        Eyebrow("YOUR FILE CODE")
-        Text(code, fontFamily = FontFamily.Monospace, fontSize = 22.sp)
-        SecondaryText("Enter this code on the receiving device. Waiting for it to connect…")
-    }
-    if (names.isNotEmpty()) {
-        Eyebrow("SELECTED FILES · ${names.size}")
-        names.forEach { name ->
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.InsertDriveFile, null)
-                Text(name, modifier = Modifier.weight(1f))
+    val tl = LocalTl.current
+    AnimatedVisibility(sendCode != null, enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)), exit = fadeOut() + shrinkVertically()) {
+        val code = sendCode.orEmpty()
+        // The code is read out across a room: the one size above display (tokens.slint `code`).
+        Column(Modifier.fillMaxWidth().panel().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Eyebrow("Your file code")
+            Text(code, style = TlType.mono.copy(fontSize = 32.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp), color = tl.ink)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusDot(online = null, pulsing = true, size = 8.dp)
+                Text("Enter this code on the receiving device. Waiting for it to connect…", style = TlType.small, color = tl.sub)
             }
         }
     }
-    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = Radii.control) { Text(if (names.isEmpty()) "Choose files" else "Choose different files") }
+    if (names.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Eyebrow("Selected files · ${names.size}")
+            Column(Modifier.fillMaxWidth().panel().animateContentSize()) {
+                names.forEachIndexed { index, name ->
+                    if (index > 0) Hairline()
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.InsertDriveFile, null, tint = tl.sub, modifier = Modifier.size(20.dp))
+                        Text(name, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f), maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = Radii.control,
+        border = BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+        Text(if (names.isEmpty()) "Choose files" else "Choose different files", color = tl.ink)
+    }
     val sendLabel = when {
         !sendable -> "Sending unavailable"
         device == null -> "Make a file code"
