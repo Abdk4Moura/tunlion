@@ -26,7 +26,7 @@ class RecoveryCheckTest {
         assertEquals("Type words 2, 7 and 12 from your paper.", RecoveryStrings.checkSub(listOf(2, 7, 12)))
         for (s in listOf(RecoveryStrings.WRITTEN, RecoveryStrings.CHECK_TITLE, RecoveryStrings.FINISH, RecoveryStrings.SHOW_AGAIN,
                 RecoveryStrings.mismatch(4), RecoveryStrings.field(4))) {
-            assertFalse(s, s.contains('—'))
+            assertFalse(s, s.contains('\u2014'))
             assertFalse(s, Regex("""\b[A-Z]{3,}\b""").containsMatchIn(s))
         }
     }

@@ -31,7 +31,7 @@ class DemoCore : TunlionCore {
     override suspend fun receiveCode(code: String): CoreResult = no()
     override suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult = InvitationPreviewResult.Failed(no())
     override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome = CoreJoinOutcome.Failed(no())
-    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = CoreOwnerAnswer.Answered(yes)
+    override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = CoreOwnerAnswer.Answered(if (yes) CoreOwnerOutcome.RECORDED else CoreOwnerOutcome.DECLINED)
     override suspend fun devicePolicy(name: String): CoreDevicePolicyResult {
         val d = devices.firstOrNull { it.name == name } ?: return CoreDevicePolicyResult.Failed(no())
         return CoreDevicePolicyResult.Loaded(CoreDevicePolicy(d.name, null, d.relationship, null, d.revoked,
