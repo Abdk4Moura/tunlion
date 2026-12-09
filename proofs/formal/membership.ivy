@@ -80,8 +80,12 @@ relation cut_obj(C:cred, D:device)            # Remove / Freeze / KeyRevoke / Cr
 # only through ask_sign, after showing the card built from the object and the
 # person accepting it (right number, fingerprint).
 relation held(C:cred)                          # C is kept in a phone's chip (fixed)
-relation shown(C:cred, D:device)               # ghost: C's phone showed the card for the cut of D
-relation accepted(C:cred, D:device)            # ghost: the person accepted that card
+relation held_on(C:cred, P:device)             # C is kept on the phone P (fixed)
+relation ask_obj(A:device, D:device)           # A signed an ask carrying the cut of D
+relation displayed(S:device, A:device, D:device) # S's screen shows the number of A's ask for the cut of D
+relation shown(C:cred, A:device, D:device)     # ghost: C's phone showed the card for A's ask to cut D
+relation accepted(C:cred, A:device, D:device)  # ghost: the person matched the number and accepted
+relation accepted_at(C:cred, S:device, A:device, D:device) # ghost: ... reading the number on S's screen
 relation signed_cut(C:cred)                   # ghost: C signed some destructive object
 relation time_obj(C:cred, T:time)             # a credential-signed object carrying time T (floor source)
 
@@ -118,8 +122,11 @@ after init {
     left_obj(S,D,T) := false;
     cut_obj(C,D) := false;
     signed_cut(C) := false;
-    shown(C,D) := false;
-    accepted(C,D) := false;
+    ask_obj(A,D) := false;
+    displayed(S,A,D) := false;
+    accepted_at(C,S,A,D) := false;
+    shown(C,A,D) := false;
+    accepted(C,A,D) := false;
     time_obj(C,T) := false;
     holds_left(V,S,D,T) := false;
     owner_enr(V,S) := false;
@@ -231,18 +238,37 @@ action cred_cut(c:cred, d:device) = {
 # accept it. Then the chip key signs exactly that object. A phished approval
 # is still the owner's signature (owner_only_destruction is unchanged); what
 # this proves is that an honest chip key signs nothing it did not show.
-action ask_show(c:cred, d:device) = {
-    shown(c,d) := true;
+action ask(a:device, d:device) = {
+    ask_obj(a,d) := true;
+    if honest(a) { displayed(a,a,d) := true; }
 }
 
-action ask_accept(c:cred, d:device) = {
-    require shown(c,d);
-    accepted(c,d) := true;
+# A device the adversary holds may show any ask's number on its own screen.
+action adv_display(s:device, a:device, d:device) = {
+    require ~honest(s);
+    displayed(s,a,d) := true;
 }
 
-action ask_sign(c:cred, d:device) = {
+# The phone P shows a card only for an ask that exists, from a device its own
+# view holds as one of the owner's uncut devices; the card is built from the
+# asked object (here: the cut of d), never from the asker's words.
+action ask_show(c:cred, p:device, a:device, d:device) = {
+    require held_on(c,p) & ask_obj(a,d) & owner_enr(p,a);
+    shown(c,a,d) := true;
+}
+
+# Number matching: the person, looking at the device S they started on,
+# accepts only when S's screen shows the number of the ask on the card.
+action ask_accept(c:cred, s:device, a:device, d:device) = {
+    require shown(c,a,d) & displayed(s,a,d);
+    accepted(c,a,d) := true;
+    accepted_at(c,s,a,d) := true;
+}
+
+# The chip key signs exactly the accepted ask's object.
+action ask_sign(c:cred, a:device, d:device) = {
     require held(c) & ~compromised(c);
-    require accepted(c,d);
+    require accepted(c,a,d);
     cut_obj(c,d) := true;
     signed_cut(c) := true;
 }
@@ -375,6 +401,8 @@ export honest_left
 export go_down
 export adv_left
 export cred_cut
+export ask
+export adv_display
 export ask_show
 export ask_accept
 export ask_sign
@@ -472,11 +500,18 @@ invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
 
 # ONLY-SIGNS-WHAT-IT-SHOWED ("Ask my phone", ASK-SHOWN): an honest chip key
 # signs a cut only after its phone showed that cut and the person accepted it.
-invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> accepted(C,D) & shown(C,D)
+invariant [held_signs_only_shown] held(C) & ~compromised(C) & cut_obj(C,D) -> exists A. accepted(C,A,D) & shown(C,A,D) & ask_obj(A,D)
+
+# NUMBER-MATCH: a person who accepts while reading an honest device's screen
+# accepts that device's own ask: another device's ask cannot pass for it.
+invariant [honest_screen_own_ask] honest(S) & accepted_at(C,S,A,D) -> A = S & ask_obj(A,D)
 
 # ===========================================================================
 # Supporting inductive invariants
-invariant [accepted_was_shown] accepted(C,D) -> shown(C,D)
+invariant [accepted_was_shown] accepted(C,A,D) -> shown(C,A,D)
+invariant [accepted_at_read] accepted_at(C,S,A,D) -> displayed(S,A,D) & accepted(C,A,D)
+invariant [shown_was_asked] shown(C,A,D) -> ask_obj(A,D)
+invariant [honest_displays_own] honest(S) & displayed(S,A,D) -> A = S & ask_obj(A,D)
 
 invariant [heard_le_clk] le(heard(V,D), clk(V))
 invariant [contact_le_heard] contact(V,D,T) -> le(T, heard(V,D))

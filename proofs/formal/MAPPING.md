@@ -48,10 +48,10 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   and the model catches the real incident. (b) Each mutant's trace. (c) The
   control: the fixed design shows no trace for any property at depth 10
   (implied by the proof; it checks that BMC is not trivially failing).
-- **Mutants:** eleven single-rule reversions of the fixed design
+- **Mutants:** thirteen single-rule reversions of the fixed design
   (`self-left-counts`, `no-own-evidence`, `future-left`, `backdated-left`,
   `watch-start-once`, `refusal-is-silence`, `floor-from-any-signer`,
-  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`, `sign-unshown`); each must break
+  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`, `sign-unshown`, `show-unasked`, `accept-unnumbered`); each must break
   the unbounded proof AND give a reachable trace violating its headline
   property. `no_collateral` and `no_collateral_membership` hold on the current
   design too (the incident was not collateral), so their traces are checked
@@ -75,7 +75,8 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
 | `live_link_not_lapsed` | A device V heard at V's current clock is not evicted in V's view. |
 | `refusal_not_silence_sign` / `_count` | A refused attempt is contact: an honest member never signs, and a view never counts, a departure within the window after observing the device, live or refused. |
 | `sleep_safe` | An honest member signs no departure until a whole window after it woke. |
-| `held_signs_only_shown` | An honest chip key held in a phone signs a destructive object only after the phone showed it and the person accepted it (mutant `sign-unshown`). |
+| `held_signs_only_shown` | An honest chip key held in a phone signs a destructive object only after its phone showed a card for an existing ask of exactly that object, from a device the phone's own view holds as the owner's, and the person accepted it (mutants `sign-unshown`, `show-unasked`). |
+| `honest_screen_own_ask` | A person who accepts while reading an honest device's screen accepts that device's own ask: another device's ask cannot pass for it (number matching; mutant `accept-unnumbered`). A phished approval therefore needs the person to be reading a device the adversary holds. |
 | `owner_only_destruction` | An honest device's membership ends in an honest view only by a credential-signed object (counted under a credential that view holds live), its own expiry, its own `tunlion down`, or (third-party views only) that view's own liveness evidence. |
 | `identity_owner_only` | In its own view (where KEY-tier identity is derived from membership): only a credential, its own expiry, or its own `down`. |
 | `no_displacement` | An admitted device is never made a surplus use (`KEY_USED_UP`) by a later or backdated redemption of another device, in any honest view, its own included. |
@@ -127,8 +128,14 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   just started on {asker}." and by the asker's verified name and short key on
   the card. What the proof does show is `held_signs_only_shown`: an honest
   chip key (`held`, not `compromised`) signs a cut only after its phone showed
-  that cut and the person accepted it (`ask_show`, `ask_accept`, `ask_sign`);
-  `cred_cut` is never an honest chip key's action.
+  that cut for an existing ask from one of the owner's devices in its own view,
+  and the person accepted it (`ask`, `ask_show`, `ask_accept`, `ask_sign`);
+  `cred_cut` is never an honest chip key's action. `honest_screen_own_ask`
+  states number matching: the person accepts only the number the screen they
+  are reading shows, and an honest device shows only its own asks.
+  The number itself is derived from the ask's hash (outside the model), so
+  a device the adversary holds can choose an ask whose number collides; the
+  card's asker name and short key remain the gate there.
 
 ## Action to code (at `d109ccafc`; the fix PRs move these lines)
 
