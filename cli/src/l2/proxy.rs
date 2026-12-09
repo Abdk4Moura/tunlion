@@ -895,7 +895,11 @@ async fn serve_mesh_connect(
         // (killed, cut off), the same verdict the daemon's warm path and
         // `forward` reach. An offline peer is "host unreachable", not a
         // timeout of a peer that is there.
-        WarmOpen::Dead(_) => proto.fail(&mut sock, MeshFail::Unreachable).await?,
+        // A local sid refusal reaches the same answer: this link cannot
+        // carry the stream, and the mesh proxy has no other path to offer.
+        WarmOpen::Dead(_) | WarmOpen::Unavailable(_) => {
+            proto.fail(&mut sock, MeshFail::Unreachable).await?
+        }
     }
     Ok(())
 }
@@ -950,7 +954,9 @@ pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Se
                 activity.refused_once(&reason);
                 return;
             }
-            WarmOpen::Dead(_) => {
+            // A local sid refusal is retried the same bounded way: the next
+            // attempt allocates a fresh sid.
+            WarmOpen::Dead(_) | WarmOpen::Unavailable(_) => {
                 tries += 1;
                 if tries >= 3 || tokio::time::Instant::now() >= deadline {
                     activity.unreachable();

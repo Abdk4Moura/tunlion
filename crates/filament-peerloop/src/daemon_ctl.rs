@@ -806,6 +806,15 @@ pub async fn handle_warm_open(
                 ));
                 req.reject(&format!("refused: {reason}")).await;
             }
+            // This end refused its own fresh sid. Nothing was sent and the
+            // link says nothing about its health (it may carry live shells),
+            // so keep it; the client falls back to a fresh path.
+            crate::l2::WarmOpen::Unavailable(why) => {
+                log.debug(&format!(
+                    "tunlion: warm open to '{peer}':{rport} not possible on this link ({why}); keeping the link"
+                ));
+                req.reject(&format!("no warm path: {why}")).await;
+            }
             crate::l2::WarmOpen::Dead(e) => {
                 log.debug(&format!(
                     "tunlion: warm link to '{peer}' is a zombie ({e}); dropping + establishing fresh"
@@ -999,6 +1008,12 @@ pub async fn handle_warm_pty(
                     "tunlion: warm pty to '{peer}' refused by the peer ({reason})"
                 ));
                 req.reject(&format!("refused: {reason}")).await;
+            }
+            crate::l2::WarmPtyVerdict::Unavailable(why) => {
+                log.debug(&format!(
+                    "tunlion: warm pty to '{peer}' not possible on this link ({why}); keeping the link"
+                ));
+                req.reject(&format!("no warm path: {why}")).await;
             }
             crate::l2::WarmPtyVerdict::LinkDead => {
                 log.debug(&format!(

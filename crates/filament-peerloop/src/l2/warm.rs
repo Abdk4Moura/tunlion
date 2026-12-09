@@ -36,22 +36,45 @@ pub fn warm_verify_window() -> std::time::Duration {
 /// registers its OWN pipe up front so a server-speaks-first protocol (ssh
 /// banner) can't lose bytes.
 pub async fn open_stream(mux: &Arc<Mux>, rport: u16) -> Result<(u32, mpsc::Receiver<PipeItem>)> {
-    let sid = mux.alloc_sid();
-    // alloc_sid hands out a fresh sid, so register never collides here; guard
-    // anyway so a refusal can never be silently ignored (which would re-open the
-    // collision hole if this path ever shared sid space).
-    let rx = mux
-        .register(sid)
+    let (sid, rx) = reserve_stream(mux)
         .await
-        .ok_or_else(|| anyhow!("l2 open: sid {sid:#x} already in use"))?;
+        .map_err(|LocalRefusal(why)| anyhow!(why))?;
+    send_l2_open(mux, sid, rport).await?;
+    Ok((sid, rx))
+}
+
+/// This end could not register a fresh sid for a new stream. That is local
+/// bookkeeping (the stream table refused the sid), NOT evidence about the
+/// link: nothing was sent, and the link may be carrying live sessions.
+pub struct LocalRefusal(pub String);
+
+/// Allocate a fresh sid and register its inbound pipe. alloc_sid hands out a
+/// fresh sid, so register should never refuse; the refusal is still surfaced
+/// (never ignored, which would re-open the collision hole) but as a
+/// [`LocalRefusal`], so no caller mistakes it for a dead link.
+async fn reserve_stream(mux: &Arc<Mux>) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>), LocalRefusal> {
+    let sid = mux.alloc_sid();
+    match mux.register(sid).await {
+        Some(rx) => Ok((sid, rx)),
+        None => Err(LocalRefusal(format!("l2 open: sid {sid:#x} already in use"))),
+    }
+}
+
+async fn send_l2_open(mux: &Arc<Mux>, sid: u32, rport: u16) -> Result<()> {
     // The dial target is ALWAYS 127.0.0.1 in production (localhost-only is the
     // contract). TUNLION_L2_DIALHOST is a TEST-ONLY override so the SSRF gate
     // can drive a non-loopback open and observe the acceptor refuse it.
     let host = std::env::var("TUNLION_L2_DIALHOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-    mux.transport()
+    if let Err(e) = mux
+        .transport()
         .send_control(&json!({ "type": "l2-open", "sid": sid, "host": host, "rport": rport }))
-        .await?;
-    Ok((sid, rx))
+        .await
+    {
+        // The open never left: release the sid we registered for it.
+        mux.drop_stream(sid).await;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Confirm a just-opened warm stream (`sid` + its inbound `rx`) actually delivers,
@@ -102,6 +125,7 @@ pub async fn open_stream_verified(
     match open_stream_verified_reason(mux, rport, verify).await {
         WarmOpen::Opened(sid, first, rx) => Ok((sid, first, rx)),
         WarmOpen::Refused(reason) => Err(anyhow!("warm stream refused: {reason}")),
+        WarmOpen::Unavailable(why) => Err(anyhow!("warm stream unavailable: {why}")),
         WarmOpen::Dead(e) => Err(e),
     }
 }
@@ -110,9 +134,14 @@ pub async fn open_stream_verified(
 /// a peer's `l2-close{err}` to the same error as a zombie link, so the daemon
 /// dropped a healthy warm link every time a forward was refused, and the client
 /// fell to a cold path that refused again with nothing on its terminal.
+///
+/// `Unavailable` is this end's own refusal (the stream table would not take a
+/// fresh sid). Nothing was sent and the link says nothing about its health, so
+/// a caller must NOT drop the link for it; it may fall back to another path.
 pub enum WarmOpen {
     Opened(u32, PipeItem, mpsc::Receiver<PipeItem>),
     Refused(String),
+    Unavailable(String),
     Dead(anyhow::Error),
 }
 
@@ -121,10 +150,13 @@ pub async fn open_stream_verified_reason(
     rport: u16,
     verify: std::time::Duration,
 ) -> WarmOpen {
-    let (sid, rx) = match open_stream(mux, rport).await {
+    let (sid, rx) = match reserve_stream(mux).await {
         Ok(v) => v,
-        Err(e) => return WarmOpen::Dead(e),
+        Err(LocalRefusal(why)) => return WarmOpen::Unavailable(why),
     };
+    if let Err(e) = send_l2_open(mux, sid, rport).await {
+        return WarmOpen::Dead(e);
+    }
     match verify_first_frame(mux, sid, rx, verify).await {
         Ok((first, rx)) => WarmOpen::Opened(sid, first, rx),
         // on_close records the reason BEFORE it closes the pipe the verify
@@ -175,12 +207,11 @@ async fn open_pty_stream(
     term: &str,
     cmd: &str,
     ask: Option<crate::consent::Ask>,
-) -> Result<(u32, mpsc::Receiver<PipeItem>)> {
+) -> std::result::Result<(u32, mpsc::Receiver<PipeItem>), PtyOpenError> {
     let sid = mux.alloc_sid();
-    let rx = mux
-        .register(sid)
-        .await
-        .ok_or_else(|| anyhow!("pty open: sid {sid:#x} already in use"))?;
+    let Some(rx) = mux.register(sid).await else {
+        return Err(PtyOpenError::Local(format!("pty open: sid {sid:#x} already in use")));
+    };
     let mut ctl = json!({
         "type": "pty-open", "sid": sid, "session": session, "cols": cols, "rows": rows, "term": term
     });
@@ -190,8 +221,18 @@ async fn open_pty_stream(
     if let Some(ask) = ask {
         ctl["ask"] = ask.to_json();
     }
-    mux.transport().send_control(&ctl).await?;
+    if let Err(e) = mux.transport().send_control(&ctl).await {
+        mux.drop_stream(sid).await;
+        return Err(PtyOpenError::Send(e));
+    }
     Ok((sid, rx))
+}
+
+/// Why [`open_pty_stream`] did not open: a local sid refusal (link untouched)
+/// or a send failure (the link is gone).
+enum PtyOpenError {
+    Local(String),
+    Send(anyhow::Error),
 }
 
 /// Verdict of a verified warm pty open, decided where the sid is in scope
@@ -201,6 +242,9 @@ async fn open_pty_stream(
 /// - Refused: the peer answered with a close reason (definitive; report it).
 /// - LinkDead: our link died under the verify (or the open never left):
 ///   the caller drops it and falls back to cold, which re-verifies there.
+/// - Unavailable: this end refused its own fresh sid (stream-table
+///   bookkeeping). Nothing was sent; the link is NOT dropped, the caller
+///   falls back to a cold path.
 /// - Silent: stream closed with no reason on a live link. Every refusal
 ///   carries err, so this is a CLEAN session end with no output (fast
 ///   `true`), never a denial: the caller accepts and closes at once so
@@ -210,6 +254,7 @@ pub enum WarmPtyVerdict {
     Opened(u32, PipeItem, mpsc::Receiver<PipeItem>),
     Refused(String),
     LinkDead,
+    Unavailable(String),
     Silent,
 }
 
@@ -226,10 +271,11 @@ pub async fn open_pty_stream_verified(
 ) -> WarmPtyVerdict {
     let (sid, mut rx) = match open_pty_stream(mux, session, cols, rows, term, cmd, ask).await {
         Ok(v) => v,
-        // Local open failure (sid collision is ours; a send failure means the
-        // link is already gone): fall back rather than report a refusal the
-        // peer never sent.
-        Err(_) => return WarmPtyVerdict::LinkDead,
+        // A local sid refusal is bookkeeping on this end: fall back without
+        // touching the link (it may carry live shells). A send failure means
+        // the link is already gone. Neither is a refusal the peer sent.
+        Err(PtyOpenError::Local(why)) => return WarmPtyVerdict::Unavailable(why),
+        Err(PtyOpenError::Send(_)) => return WarmPtyVerdict::LinkDead,
     };
     // Same wait as verify_first_frame (kept inline so the verdict, which
     // needs the sid, is decided here; mount keeps the shared helper).
