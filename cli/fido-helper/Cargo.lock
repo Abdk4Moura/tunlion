@@ -3027,6 +3027,7 @@ name = "tunlion-fido"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "btleplug",
  "libwebauthn",
  "serde",
  "serde_cbor_2",

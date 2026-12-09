@@ -96,6 +96,10 @@ pub(crate) enum Event {
     Qr(String),
     PhoneConnected,
     PhoneError,
+    /// Bluetooth is off, or this terminal app may not use it (macOS): the
+    /// phone is not offered, the security key still is.
+    BluetoothOff,
+    BluetoothDenied,
     /// The system's own dialog is up (Windows): it asks for the PIN and the
     /// touch, and offers the phone.
     SystemPrompt,
@@ -116,6 +120,8 @@ pub(crate) fn parse_line(line: &str) -> Option<std::result::Result<Event, Value>
         "qr" => Event::Qr(v.get("url")?.as_str()?.to_string()),
         "phone_connected" => Event::PhoneConnected,
         "phone_error" => Event::PhoneError,
+        "bluetooth_off" => Event::BluetoothOff,
+        "bluetooth_denied" => Event::BluetoothDenied,
         _ => return None,
     }))
 }
@@ -546,6 +552,9 @@ mod tests {
         assert_eq!(parse_line(r#"{"event":"touch"}"#), Some(Ok(Event::Touch)));
         assert_eq!(parse_line(r#"{"event":"pin_needed","retries":7}"#), Some(Ok(Event::PinNeeded { retries: Some(7) })));
         assert_eq!(parse_line(r#"{"event":"qr","url":"FIDO:/123"}"#), Some(Ok(Event::Qr("FIDO:/123".into()))));
+        assert_eq!(parse_line(r#"{"event":"phone_connected"}"#), Some(Ok(Event::PhoneConnected)));
+        assert_eq!(parse_line(r#"{"event":"bluetooth_off"}"#), Some(Ok(Event::BluetoothOff)));
+        assert_eq!(parse_line(r#"{"event":"bluetooth_denied"}"#), Some(Ok(Event::BluetoothDenied)));
         assert!(matches!(parse_line(r#"{"ok":false,"reason":"timeout"}"#), Some(Err(_))));
         assert_eq!(parse_line("not json"), None);
         assert_eq!(parse_line(r#"{"event":"something new"}"#), None);

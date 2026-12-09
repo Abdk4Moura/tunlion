@@ -40,7 +40,7 @@ jobs:
       - name: Build the helper and the software key
         run: |
           set -euo pipefail
-          (cd cli/fido-helper && cargo build --release --locked)
+          (cd cli/fido-helper && cargo build --release --locked && cargo test --release --locked)
           (cd lab/roaming-keys/virt-key && cargo build --release --locked)
           ldd cli/fido-helper/target/release/tunlion-fido
           objdump -T cli/fido-helper/target/release/tunlion-fido | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
@@ -76,12 +76,22 @@ jobs:
           assert='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","transport":"usb","uv":"discouraged","timeout_ms":20000}'
           { echo "$assert"; sleep 25; } | "$h" | tee assert.json
           grep -q '"ok":true' assert.json; grep -q '"signature":"' assert.json
-          # The key was asked for a touch both times.
-          test "$(grep -c 'virt-key: touched' vk.log)" -ge 2
+          # A security key and a phone at once ("any"): with no Bluetooth on
+          # the runner the phone is left out without a word, and the key
+          # answers as before.
+          anyreq='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI","transport":"any","uv":"discouraged","timeout_ms":20000}'
+          { echo "$anyreq"; sleep 25; } | "$h" | tee any.json
+          grep -q '"ok":true' any.json; grep -q '"transport":"usb"' any.json
+          if grep -q '"event":"qr"' any.json; then echo "a code with no Bluetooth"; exit 1; fi
+          # The key was asked for a touch each time.
+          test "$(grep -c 'virt-key: touched' vk.log)" -ge 3
           # Closing stdin is the CLI's Esc: the helper cancels and says so.
           kill "$toucher" || true; rm -f vk/touch
           rc=0; { echo "$assert"; sleep 1; } | "$h" >esc.json || rc=$?
           cat esc.json; test "$rc" = 1; grep -q '"reason":"cancelled"' esc.json
+          # The same with both offered: Esc cancels the key and the phone side.
+          rc=0; { echo "$anyreq"; sleep 1; } | "$h" >esc-any.json || rc=$?
+          cat esc-any.json; test "$rc" = 1; grep -q '"reason":"cancelled"' esc-any.json
           sudo pkill -f virt-key/target/release/virt-key || true
       - name: The helper keeps the PIN out of argv and the environment
         run: |
@@ -112,3 +122,14 @@ jobs:
           rc=0; { echo "$req"; sleep 5; } | "$h" >none.json || rc=$?
           cat none.json
           test "$rc" = 1; grep -q '"reason":"timeout"' none.json
+      - name: Both at once with no key and no phone, it times out
+        run: |
+          set -euo pipefail
+          h=cli/fido-helper/target/aarch64-apple-darwin/release/tunlion-fido
+          req='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","transport":"any","uv":"required","timeout_ms":5000}'
+          rc=0; { echo "$req"; sleep 10; } | "$h" >any.json || rc=$?
+          cat any.json; echo "exit $rc"
+          # A runner may or may not have Bluetooth; either way, no result and
+          # a clean refusal, never a crash.
+          test "$rc" = 1; grep -q '"ok":false' any.json
+          if grep -q '"ok":true' any.json; then echo "a result with no key"; exit 1; fi

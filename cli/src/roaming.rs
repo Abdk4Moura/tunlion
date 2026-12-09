@@ -41,6 +41,32 @@ impl Transport {
     }
 }
 
+/// Whether a credential's authenticator data says it is synced: backup
+/// eligible (BE) or backed up (BS), as a passkey in a phone's password
+/// manager is. A security key sets neither. Pure.
+pub(crate) fn is_synced(auth_data: &[u8]) -> bool {
+    auth_data.get(32).is_some_and(|flags| flags & 0x18 != 0)
+}
+
+/// Whether the authenticator verified the person (UV: a PIN, a fingerprint,
+/// the phone's own lock). Every roaming key is asked for it. Pure.
+pub(crate) fn user_verified(auth_data: &[u8]) -> bool {
+    auth_data.get(32).is_some_and(|flags| flags & 0x04 != 0)
+}
+
+/// A new key's default label and the word sentences use for it, from how
+/// it was reached and what its own data says: a synced credential is a
+/// "synced passkey" (the phone's word when it came by phone), anything else
+/// a security key. Pure.
+pub(crate) fn kind_words(transport: Transport, synced: bool) -> (&'static str, &'static str) {
+    match (transport, synced) {
+        (Transport::Phone, true) => ("Phone", "synced passkey"),
+        (Transport::Phone, false) => ("Phone", "passkey"),
+        (Transport::SecurityKey, true) => ("Synced passkey", "synced passkey"),
+        (Transport::SecurityKey, false) => (Transport::SecurityKey.label(), "security key"),
+    }
+}
+
 /// The live roaming keys: rank-2 P-256 passkeys whose deciding declaration
 /// names no holder, in the order they are offered. `last_used` (from this
 /// device's local state) goes first; the rest keep the list's order. Pure.
@@ -60,8 +86,7 @@ pub(crate) fn live_roaming_keys<'c>(creds: &'c [CredentialSummary], last_used: O
 
 /// The label for a new roaming key: the kind's word, numbered when a live or
 /// recorded credential already carries it ("Security key 2"). Pure.
-pub(crate) fn new_label(transport: Transport, creds: &[CredentialSummary]) -> String {
-    let base = transport.label();
+pub(crate) fn new_label(base: &str, creds: &[CredentialSummary]) -> String {
     let taken = |l: &str| creds.iter().any(|c| c.label == l);
     if !taken(base) {
         return base.to_string();
@@ -255,8 +280,10 @@ use crate::exit_codes::{ExitKind, err};
 use crate::platform::fido::{self, Event, Outcome};
 use crate::ui;
 
-/// A touch, or the wait for a key to be plugged in, ends after this long.
-const TOUCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// The wait for a security key to be plugged in or a phone to connect, when
+/// both are offered: a phone needs time to scan the code and find this
+/// computer over Bluetooth. A key that is plugged in keeps its own window.
+const WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What the live line is for: adding a key, or approving an owner action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -277,6 +304,117 @@ pub(crate) fn live_line(purpose: Purpose, e: &Event) -> Option<&'static str> {
         (Purpose::Approve, Event::SystemPrompt) => "Follow the Windows prompt to approve with your security key or phone.",
         _ => return None,
     })
+}
+
+/// What the live block shows while a ceremony waits. Pure data, so the
+/// screen is tested without a terminal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveState {
+    /// The security key's last state: waiting for one, or for its touch.
+    pub(crate) key: Option<Event>,
+    /// The phone's code (a FIDO:/ URL) while it is offered.
+    pub(crate) qr: Option<String>,
+    /// The phone was offered at some point (the code was shown).
+    pub(crate) phone_offered: bool,
+    pub(crate) phone_connected: bool,
+    /// Why the phone is not offered, when the person can change that.
+    pub(crate) note: Option<&'static str>,
+}
+
+impl LiveState {
+    /// Take one event in. Pure.
+    pub(crate) fn apply(&mut self, e: &Event) {
+        match e {
+            Event::WaitingForKey | Event::Touch => self.key = Some(e.clone()),
+            Event::Qr(url) => {
+                self.qr = Some(url.clone());
+                self.phone_offered = true;
+            }
+            Event::PhoneConnected => {
+                self.qr = None;
+                self.phone_connected = true;
+            }
+            // The scan or the tunnel failed before the phone connected: the
+            // code is useless now; the security key is still offered.
+            Event::PhoneError if !self.phone_connected && self.qr.is_some() => {
+                self.qr = None;
+                self.note = Some("Your phone could not be reached. A security key can still be used.");
+            }
+            Event::BluetoothOff => {
+                self.note = Some("Bluetooth is off on this computer, so only a security key can be used. Turn it on to use your phone.")
+            }
+            Event::BluetoothDenied => {
+                self.note = Some(
+                    "This terminal app may not use Bluetooth, so only a security key can be used. To use your phone, allow it in \
+                     System Settings, Privacy & Security, Bluetooth.",
+                )
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The one live line while both a security key and a phone are offered, or
+/// the phone is connected. Pure.
+pub(crate) fn phone_line(purpose: Purpose, connected: bool) -> &'static str {
+    match (purpose, connected) {
+        (Purpose::Add, false) => "Touch your security key, or scan this code with your phone. Esc to go back.",
+        (Purpose::Approve, false) => "Touch your security key, or scan this code with your phone to approve. Esc to use another way.",
+        (Purpose::Add, true) => "Your phone is connected. Follow the steps on your phone. Esc to go back.",
+        (Purpose::Approve, true) => "Your phone is connected. Approve on your phone. Esc to use another way.",
+    }
+}
+
+/// The rows of the live block: the code (drawn by the caller, `qr_rows`,
+/// or nothing when it does not fit), then the one live line, then a note.
+/// Pure.
+pub(crate) fn live_rows(purpose: Purpose, st: &LiveState, qr_rows: Option<Vec<String>>) -> Vec<String> {
+    let mut rows = Vec::new();
+    if st.phone_connected {
+        rows.push(format!("  {}", phone_line(purpose, true)));
+    } else if st.qr.is_some() {
+        match qr_rows {
+            Some(code) => {
+                rows.extend(code);
+                rows.push(format!("  {}", phone_line(purpose, false)));
+                rows.push("  Keep the phone near this computer: they check over Bluetooth that they are close.".to_string());
+            }
+            // The code would be cut off: the security key alone, and how
+            // to get the code.
+            None => {
+                if let Some(line) = st.key.as_ref().and_then(|k| live_line(purpose, k)) {
+                    rows.push(format!("  {line}"));
+                }
+                rows.push("  Make this window taller to show the code for your phone.".to_string());
+            }
+        }
+    } else if let Some(line) = st.key.as_ref().and_then(|k| live_line(purpose, k)) {
+        rows.push(format!("  {line}"));
+    }
+    if let Some(note) = st.note {
+        rows.push(format!("  {note}"));
+    }
+    rows
+}
+
+/// The sentence for a refusal when a phone may have been offered: the
+/// phone's own reasons, and a timeout that names both. Otherwise the
+/// security key's sentence. Pure.
+pub(crate) fn refusal_text_offered(purpose: Purpose, reason: &str, phone_offered: bool) -> String {
+    let nothing = match purpose {
+        Purpose::Add => "Nothing was added.",
+        Purpose::Approve => "Nothing was signed.",
+    };
+    let what = match reason {
+        "timeout" if phone_offered => "Neither a security key nor your phone answered in time.",
+        "phone_declined" => "Cancelled on your phone.",
+        "phone_timeout" => "Your phone did not answer in time.",
+        "phone_no_credentials" => "Your phone holds none of your owner keys.",
+        "phone_unsupported" => "Your phone cannot hold this kind of key.",
+        "phone_failed" => "Your phone could not be reached. Keep it near this computer with Bluetooth on, and try again.",
+        _ => return refusal_text(purpose, reason),
+    };
+    format!("{what} {nothing}")
 }
 
 /// The sentence for a helper's refusal (outcome first, W6). Pure.
@@ -308,11 +446,23 @@ struct Terminal {
     purpose: Purpose,
     raw: Option<crate::codeentry::RawGuard>,
     pins_asked: u32,
+    live: LiveState,
 }
 
 impl Terminal {
     fn new(purpose: Purpose) -> Terminal {
-        Terminal { purpose, raw: crate::codeentry::RawGuard::enable_inline().ok(), pins_asked: 0 }
+        Terminal { purpose, raw: crate::codeentry::RawGuard::enable_inline().ok(), pins_asked: 0, live: LiveState::default() }
+    }
+
+    /// Redraw the live block from the state.
+    fn draw(&self) {
+        let code = self.live.qr.as_deref().filter(|url| ui::qr_fits(url, 4)).map(|url| {
+            ui::qr(url).lines().map(str::to_string).collect::<Vec<_>>()
+        });
+        let rows = live_rows(self.purpose, &self.live, code.filter(|c| !c.is_empty()));
+        if !rows.is_empty() {
+            ui::block_show(&rows);
+        }
     }
 }
 
@@ -330,9 +480,14 @@ impl fido::Screen for Terminal {
             self.raw = crate::codeentry::RawGuard::enable_inline().ok();
             return pin;
         }
-        if let Some(line) = live_line(self.purpose, e) {
-            ui::block_show(&[format!("  {line}")]);
+        if matches!(e, Event::SystemPrompt) {
+            if let Some(line) = live_line(self.purpose, e) {
+                ui::block_show(&[format!("  {line}")]);
+            }
+            return None;
         }
+        self.live.apply(e);
+        self.draw();
         None
     }
 
@@ -377,9 +532,12 @@ pub(crate) fn available() -> bool {
     fido::available()
 }
 
-/// `owner add-passkey`, security key: create a discoverable credential on
-/// the key (its PIN required, credProtect 3 so the key refuses to sign
-/// without it), then the recovery phrase approves `CredAdd { held_on: None }`.
+/// `owner add-passkey`, a security key or a phone, offered at once: create a
+/// discoverable credential (a security key's PIN required, credProtect 3 so
+/// the key refuses to sign without it; a phone verifies the person itself),
+/// then the recovery phrase approves `CredAdd { held_on: None }`. The phone
+/// is offered only where Bluetooth is usable; elsewhere this is the security
+/// key alone, worded as before.
 pub(crate) async fn add_cmd(
     config_dir: &Path,
     ps: &mut PersistentAccessStore,
@@ -401,14 +559,19 @@ pub(crate) async fn add_cmd(
         rp_id: rp_id.clone(),
         origin: format!("https://{rp_id}"),
         challenge: URL_SAFE_NO_PAD.encode(random::<32>()?),
-        transport: "usb",
+        transport: "any",
         uv: "required",
-        timeout_ms: TOUCH_TIMEOUT.as_millis() as u64,
+        timeout_ms: WAIT_TIMEOUT.as_millis() as u64,
         user_id: URL_SAFE_NO_PAD.encode(random::<16>()?),
     };
-    let created = match fido::run(&req, &mut Terminal::new(Purpose::Add))? {
+    let mut screen = Terminal::new(Purpose::Add);
+    let ran = fido::run(&req, &mut screen)?;
+    let phone_offered = screen.live.phone_offered;
+    let created = match ran {
         Outcome::Done(v) => v,
-        Outcome::Refused(reason) => return Err(err(ExitKind::Denied, refusal_text(Purpose::Add, &reason))),
+        Outcome::Refused(reason) => {
+            return Err(err(ExitKind::Denied, refusal_text_offered(Purpose::Add, &reason, phone_offered)));
+        }
         Outcome::Cancelled { .. } => return Err(err(ExitKind::Denied, "Cancelled. Nothing was added.")),
     };
     let transport = if created.get("transport").and_then(Value::as_str) == Some("phone") {
@@ -423,11 +586,9 @@ pub(crate) async fn add_cmd(
     let public = compressed_from_xy(&checked.x, &checked.y)?;
     let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
     let creds = crate::owner_proof::collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
-    let label = label.map(str::to_string).unwrap_or_else(|| new_label(transport, &creds));
-    let kind_word = match transport {
-        Transport::SecurityKey => "security key",
-        Transport::Phone => "phone",
-    };
+    // Named from the authenticator's own data: synced (BE or BS) or not.
+    let (base, kind_word) = kind_words(transport, is_synced(&auth_data));
+    let label = label.map(str::to_string).unwrap_or_else(|| new_label(base, &creds));
     let obj = Object::CredAdd {
         cred: Credential { kind: CredKind::Passkey, key: signer(&public), label: label.clone(), held_on: None },
     };
@@ -439,7 +600,7 @@ pub(crate) async fn add_cmd(
         .map_err(|e| {
             err(
                 ExitKind::Denied,
-                format!("Not added: the recovery phrase did not approve it ({e:#}). The key made on your security key stays unused."),
+                format!("Not added: the recovery phrase did not approve it ({e:#}). The key made on your {kind_word} stays unused."),
             )
         })?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -487,12 +648,14 @@ pub(crate) fn sign_offered(
             rp_id: rp_id.clone(),
             origin: format!("https://{rp_id}"),
             challenge: URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&signing_bytes)),
-            transport: "usb",
+            transport: "any",
             uv: "required",
-            timeout_ms: TOUCH_TIMEOUT.as_millis() as u64,
+            timeout_ms: WAIT_TIMEOUT.as_millis() as u64,
             user_id: String::new(),
         };
-        let ran = fido::run(&req, &mut Terminal::new(Purpose::Approve));
+        let mut screen = Terminal::new(Purpose::Approve);
+        let ran = fido::run(&req, &mut screen);
+        let phone_offered = screen.live.phone_offered;
         let got = match ran {
             // A helper that is not the pinned one, or that cannot start, fails
             // closed to the next way, in prose.
@@ -502,7 +665,7 @@ pub(crate) fn sign_offered(
             }
             Ok(Outcome::Done(v)) => v,
             Ok(Outcome::Refused(reason)) => {
-                ui::say(&format!("  {}", refusal_text(Purpose::Approve, &reason)));
+                ui::say(&format!("  {}", refusal_text_offered(Purpose::Approve, &reason, phone_offered)));
                 return Ok(None);
             }
             Ok(Outcome::Cancelled { interrupted: true }) => {
@@ -510,15 +673,25 @@ pub(crate) fn sign_offered(
                 std::process::exit(130);
             }
             Ok(Outcome::Cancelled { interrupted: false }) => {
-                ui::say("  Skipped the security key. Nothing was signed.");
+                ui::say(if phone_offered {
+                    "  Skipped the security key and the phone. Nothing was signed."
+                } else {
+                    "  Skipped the security key. Nothing was signed."
+                });
                 return Ok(None);
             }
         };
+        let by_phone = got.get("transport").and_then(Value::as_str) == Some("phone");
         let cdj = b64d(&got, "client_data_json")?;
         let answers = got.get("assertions").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut other = None;
         for a in &answers {
             let (ad, sig) = (b64d(a, "auth_data")?, b64d(a, "signature")?);
+            // Every roaming key is asked to verify the person; an answer
+            // without it signs nothing, whatever key made it.
+            if !user_verified(&ad) {
+                continue;
+            }
             let input = assertion_input(&public, &ad, &cdj, &sig);
             let key_hex = hex::encode(public);
             if let Ok((pk, encoded, next)) =
@@ -531,6 +704,10 @@ pub(crate) fn sign_offered(
             }
         }
         match other {
+            Some(o) if attempt == 0 && by_phone => {
+                ui::say(&format!("  That was your passkey '{}'. Scan the new code once more to approve with it.", o.label));
+                target = o;
+            }
             Some(o) if attempt == 0 => {
                 ui::say(&format!("  That was your key '{}'. Touch it once more to approve with it.", o.label));
                 target = o;
@@ -681,10 +858,10 @@ mod tests {
     fn a_new_key_is_named_for_its_kind_and_numbered_when_taken() {
         let (_, a) = key(1);
         let (_, b) = key(2);
-        assert_eq!(new_label(Transport::SecurityKey, &[]), "Security key");
+        assert_eq!(new_label("Security key", &[]), "Security key");
         let creds = [summary("Security key", &a, None, true), summary("Security key 2", &b, None, false)];
-        assert_eq!(new_label(Transport::SecurityKey, &creds), "Security key 3");
-        assert_eq!(new_label(Transport::Phone, &creds), "Phone");
+        assert_eq!(new_label("Security key", &creds), "Security key 3");
+        assert_eq!(new_label("Phone", &creds), "Phone");
     }
 
     /// The COSE key of a new credential is read from its authenticator data,
@@ -757,6 +934,120 @@ mod tests {
         // A phone verifies the person itself; credProtect is a security key's.
         check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x05, None), Transport::Phone).unwrap();
         assert!(check_created(TUNLION_RP_ID, &made(TUNLION_RP_ID, 0x01, None), Transport::Phone).is_err());
+    }
+
+    /// The kind and the default name come from the authenticator's own
+    /// data: BE or BS means synced; a phone is named for the phone.
+    #[test]
+    fn a_new_key_is_named_from_its_own_data() {
+        let flags = |f: u8| ctap_auth_data(TUNLION_RP_ID, f, 0);
+        assert!(!is_synced(&flags(0x45)), "a security key: neither BE nor BS");
+        assert!(is_synced(&flags(0x5D)), "a phone passkey: BE and BS");
+        assert!(is_synced(&flags(0x4D)), "backup eligible alone");
+        assert!(!is_synced(&[0; 10]));
+        assert_eq!(kind_words(Transport::Phone, true), ("Phone", "synced passkey"));
+        assert_eq!(kind_words(Transport::Phone, false), ("Phone", "passkey"));
+        assert_eq!(kind_words(Transport::SecurityKey, true), ("Synced passkey", "synced passkey"));
+        assert_eq!(kind_words(Transport::SecurityKey, false), ("Security key", "security key"));
+        assert!(user_verified(&flags(0x05)));
+        assert!(!user_verified(&flags(0x01)), "presence alone is not verification");
+    }
+
+    /// A synced phone passkey is created without credProtect (the phone
+    /// verifies the person itself) but never without UV.
+    #[test]
+    fn a_phone_passkey_is_accepted_with_verification_only() {
+        let (sk, _) = key(11);
+        let point = sk.verifying_key().to_encoded_point(false);
+        let mut a = ctap_auth_data(TUNLION_RP_ID, 0x5D, 0);
+        a.extend_from_slice(&[0; 16]);
+        a.extend_from_slice(&2u16.to_be_bytes());
+        a.extend_from_slice(&[4, 5]);
+        a.extend_from_slice(&[0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]);
+        a.extend_from_slice(point.x().unwrap());
+        a.extend_from_slice(&[0x22, 0x58, 0x20]);
+        a.extend_from_slice(point.y().unwrap());
+        let c = check_created(TUNLION_RP_ID, &a, Transport::Phone).unwrap();
+        assert_eq!(c.cred_protect, None);
+        assert!(is_synced(&a));
+        // The same over USB must report credProtect 3.
+        assert!(check_created(TUNLION_RP_ID, &a, Transport::SecurityKey).is_err());
+        let mut no_uv = a.clone();
+        no_uv[32] &= !0x04;
+        assert!(check_created(TUNLION_RP_ID, &no_uv, Transport::Phone).is_err());
+    }
+
+    fn rows(purpose: Purpose, events: &[Event], qr: Option<Vec<String>>) -> (LiveState, Vec<String>) {
+        let mut st = LiveState::default();
+        for e in events {
+            st.apply(e);
+        }
+        let r = live_rows(purpose, &st, qr);
+        (st, r)
+    }
+
+    /// With no Bluetooth the screen is the security key's, word for word as
+    /// before; nothing mentions a phone.
+    #[test]
+    fn without_bluetooth_only_the_security_key_is_shown() {
+        let (st, r) = rows(Purpose::Add, &[Event::WaitingForKey], None);
+        assert_eq!(r, ["  Insert your security key. Esc to go back."]);
+        assert!(!st.phone_offered);
+        let (_, r) = rows(Purpose::Approve, &[Event::WaitingForKey, Event::Touch], None);
+        assert_eq!(r, ["  Touch your security key to approve. Esc to use another way."]);
+        assert_eq!(refusal_text_offered(Purpose::Add, "timeout", false), refusal_text(Purpose::Add, "timeout"));
+    }
+
+    /// Both offered at once: the code, one line naming both, the proximity
+    /// note; the phone connecting replaces the code; a key's touch state
+    /// does not hide the code.
+    #[test]
+    fn a_security_key_and_a_phone_are_offered_at_once() {
+        let code = Some(vec!["  ##".to_string(), "  ##".to_string()]);
+        let qr = Event::Qr("FIDO:/1234".into());
+        let (st, r) = rows(Purpose::Add, &[Event::WaitingForKey, qr.clone()], code.clone());
+        assert!(st.phone_offered);
+        assert_eq!(&r[..2], ["  ##", "  ##"]);
+        assert_eq!(r[2], "  Touch your security key, or scan this code with your phone. Esc to go back.");
+        assert!(r[3].contains("over Bluetooth"));
+        let (_, r) = rows(Purpose::Approve, &[qr.clone(), Event::Touch], code.clone());
+        assert_eq!(r[2], "  Touch your security key, or scan this code with your phone to approve. Esc to use another way.");
+        let (st, r) = rows(Purpose::Add, &[qr.clone(), Event::PhoneConnected], code.clone());
+        assert_eq!(r, ["  Your phone is connected. Follow the steps on your phone. Esc to go back."]);
+        assert!(st.qr.is_none() && st.phone_offered);
+        // The code does not fit: the key alone, and how to see the code.
+        let (_, r) = rows(Purpose::Add, &[Event::WaitingForKey, qr.clone()], None);
+        assert_eq!(r, ["  Insert your security key. Esc to go back.", "  Make this window taller to show the code for your phone."]);
+        // The phone side failed before connecting: the code goes, the key stays.
+        let (st, r) = rows(Purpose::Add, &[Event::WaitingForKey, qr, Event::PhoneError], code);
+        assert!(st.qr.is_none());
+        assert_eq!(r[0], "  Insert your security key. Esc to go back.");
+        assert!(r[1].contains("could not be reached"), "{r:?}");
+    }
+
+    /// Bluetooth off or not allowed: the key alone, and prose saying how to
+    /// get the phone (C4: no command to run, the setting named).
+    #[test]
+    fn bluetooth_off_or_denied_says_how_to_get_the_phone() {
+        let (_, r) = rows(Purpose::Add, &[Event::BluetoothOff, Event::WaitingForKey], None);
+        assert_eq!(r[0], "  Insert your security key. Esc to go back.");
+        assert!(r[1].contains("Bluetooth is off") && r[1].contains("Turn it on"), "{r:?}");
+        let (_, r) = rows(Purpose::Approve, &[Event::BluetoothDenied, Event::Touch], None);
+        assert!(r[1].contains("Privacy & Security, Bluetooth"), "{r:?}");
+    }
+
+    #[test]
+    fn the_phone_reasons_are_said_as_the_phone() {
+        assert_eq!(refusal_text_offered(Purpose::Add, "phone_declined", true), "Cancelled on your phone. Nothing was added.");
+        assert_eq!(
+            refusal_text_offered(Purpose::Approve, "timeout", true),
+            "Neither a security key nor your phone answered in time. Nothing was signed."
+        );
+        assert!(refusal_text_offered(Purpose::Approve, "phone_failed", true).contains("Bluetooth on"));
+        assert_eq!(refusal_text_offered(Purpose::Add, "pin_wrong", true), refusal_text(Purpose::Add, "pin_wrong"));
+        for r in ["phone_declined", "phone_timeout", "phone_no_credentials", "phone_unsupported", "phone_failed"] {
+            assert!(!refusal_text_offered(Purpose::Add, r, true).contains("security key did not answer"), "{r}");
+        }
     }
 
     #[test]

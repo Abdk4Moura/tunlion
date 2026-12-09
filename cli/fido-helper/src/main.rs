@@ -14,7 +14,9 @@
 //! byte it returns with the fleet's verifier before anything is recorded.
 
 use std::io::BufRead as _;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -25,7 +27,6 @@ use libwebauthn::pin::PinNotSetReason;
 use libwebauthn::proto::CtapError;
 use libwebauthn::transport::hid::list_devices;
 use libwebauthn::transport::hybrid::channel::{HybridUxUpdate, PxpUpdate};
-use libwebauthn::transport::hybrid::is_available;
 use libwebauthn::transport::hybrid::qr_code_device::{PxpQrCodeDevice, PxpTransports, QrCodeOperationHint};
 use libwebauthn::transport::{Channel as _, ChannelSettings, Device};
 use libwebauthn::webauthn::{WebAuthn, WebAuthnError};
@@ -120,7 +121,10 @@ fn origin_and_settings(req: &Request) -> (RequestOrigin, RequestSettings<'static
     (origin, RequestSettings { origin: OriginValidation::Trust })
 }
 
-fn create_json(req: &Request) -> String {
+/// `cred_protect`: ask a security key for credProtect level 3. A phone is
+/// not asked: it verifies the person itself on every use, and a phone that
+/// does not offer the extension would refuse the whole request.
+fn create_json(req: &Request, cred_protect: bool) -> String {
     json!({
         "rp": {"id": req.rp_id, "name": "tunlion"},
         "user": {"id": req.user_id, "name": "tunlion owner", "displayName": "tunlion owner"},
@@ -129,7 +133,7 @@ fn create_json(req: &Request) -> String {
         "timeout": req.timeout_ms,
         "authenticatorSelection": {"residentKey": "required", "userVerification": req.uv},
         "attestation": "none",
-        "extensions": if req.uv == "required" {
+        "extensions": if cred_protect && req.uv == "required" {
             json!({"credProtect": {"policy": "userVerificationRequired", "enforcePolicy": true}})
         } else {
             json!({})
@@ -165,50 +169,253 @@ fn cose_xy(cose: &[u8]) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
     }
 }
 
-/// Run the ceremony on a connected channel and print the result line.
+/// A ceremony's end: the result line, or a reason and a detail.
+type Res = Result<Value, (&'static str, String)>;
+
+/// Run the ceremony on a connected channel; the result line, not printed.
 macro_rules! ceremony {
     ($channel:expr, $req:expr, $transport:expr) => {{
         let channel = &mut $channel;
         let req = $req;
         let (origin, settings) = origin_and_settings(req);
-        if req.op == "create" {
-            let mc = MakeCredentialRequest::prepare(&origin, &create_json(req), &settings)
-                .await
-                .unwrap_or_else(|e| fail("bad_request", &format!("{e:?}")));
-            match channel.webauthn_make_credential(&mc).await {
-                Ok(r) => {
-                    let ad = &r.authenticator_data;
-                    let Some(cred) = &ad.attested_credential else { fail("failed", "no new credential") };
-                    // Refuse early what the CLI would refuse; the CLI reads the
-                    // key from the authenticator data itself.
-                    cose_xy(&cred.credential_public_key).unwrap_or_else(|e| fail("unsupported", e));
-                    let raw = ad.raw.clone().unwrap_or_default();
-                    say(json!({"ok": true, "transport": $transport, "auth_data": b64(&raw)}));
-                }
-                Err(e) => fail(reason_of(&e), &e.to_string()),
+        let res: Res = if req.op == "create" {
+            match MakeCredentialRequest::prepare(&origin, &create_json(req, $transport == "usb"), &settings).await {
+                Err(e) => Err(("bad_request", format!("{e:?}"))),
+                Ok(mc) => match channel.webauthn_make_credential(&mc).await {
+                    Ok(r) => {
+                        let ad = &r.authenticator_data;
+                        match &ad.attested_credential {
+                            None => Err(("failed", "no new credential".to_string())),
+                            // Refuse early what the CLI would refuse; the CLI
+                            // reads the key from the authenticator data itself.
+                            Some(cred) => match cose_xy(&cred.credential_public_key) {
+                                Err(e) => Err(("unsupported", e.to_string())),
+                                Ok(_) => {
+                                    let raw = ad.raw.clone().unwrap_or_default();
+                                    Ok(json!({"ok": true, "transport": $transport, "auth_data": b64(&raw)}))
+                                }
+                            },
+                        }
+                    }
+                    Err(e) => Err((reason_of(&e), e.to_string())),
+                },
             }
         } else {
-            let ga = GetAssertionRequest::prepare(&origin, &assert_json(req), &settings)
-                .await
-                .unwrap_or_else(|e| fail("bad_request", &format!("{e:?}")));
-            match channel.webauthn_get_assertion(&ga).await {
-                Ok(r) => {
-                    let list: Vec<Value> = r
-                        .assertions
-                        .iter()
-                        .map(|a| {
-                            json!({"auth_data": b64(&a.authenticator_data.raw.clone().unwrap_or_default()),
-                                "signature": b64(&a.signature),
-                                "user_id": a.user.as_ref().map(|u| b64(&u.id))})
-                        })
-                        .collect();
-                    say(json!({"ok": true, "transport": $transport,
-                        "client_data_json": b64(ga.client_data_json().as_bytes()), "assertions": list}));
-                }
-                Err(e) => fail(reason_of(&e), &e.to_string()),
+            match GetAssertionRequest::prepare(&origin, &assert_json(req), &settings).await {
+                Err(e) => Err(("bad_request", format!("{e:?}"))),
+                Ok(ga) => match channel.webauthn_get_assertion(&ga).await {
+                    Ok(r) => {
+                        let list: Vec<Value> = r
+                            .assertions
+                            .iter()
+                            .map(|a| {
+                                json!({"auth_data": b64(&a.authenticator_data.raw.clone().unwrap_or_default()),
+                                    "signature": b64(&a.signature),
+                                    "user_id": a.user.as_ref().map(|u| b64(&u.id))})
+                            })
+                            .collect();
+                        Ok(json!({"ok": true, "transport": $transport,
+                            "client_data_json": b64(ga.client_data_json().as_bytes()), "assertions": list}))
+                    }
+                    Err(e) => Err((reason_of(&e), e.to_string())),
+                },
+            }
+        };
+        res
+    }};
+}
+
+/// A reason from the phone's side, so the CLI can say where it happened:
+/// `declined` becomes `phone_declined`, and so on.
+fn from_phone(reason: &'static str) -> &'static str {
+    match reason {
+        "declined" | "cancelled" => "phone_declined",
+        "timeout" => "phone_timeout",
+        "no_credentials" => "phone_no_credentials",
+        "unsupported" => "phone_unsupported",
+        "bad_request" => "bad_request",
+        _ => "phone_failed",
+    }
+}
+
+/// The security key side: wait for a key to be plugged in (saying so once),
+/// then run the ceremony on it. Dropping this future (the phone answered
+/// first, or Esc) drops the channel, which sends CTAPHID_CANCEL, so the key
+/// stops waiting for a touch.
+async fn usb_side(req: &Request, pins: Pins, engaged: &AtomicBool) -> Res {
+    let mut said = false;
+    let mut device = loop {
+        let found = list_devices().await.unwrap_or_default();
+        if let Some(d) = found.into_iter().next() {
+            break d;
+        }
+        if !said {
+            say(json!({"event": "waiting_for_key"}));
+            said = true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    // A key is here: from now on it keeps its own window for the touch.
+    engaged.store(true, Ordering::SeqCst);
+    let mut channel = device.channel(ChannelSettings::default()).await.map_err(|e| ("failed", e.to_string()))?;
+    let mut ux = channel.get_ux_update_receiver();
+    tokio::spawn(async move {
+        while let Ok(u) = ux.recv().await {
+            on_uv(u, &pins).await;
+        }
+    });
+    ceremony!(channel, req, "usb")
+}
+
+/// Whether a phone can be offered: a Bluetooth adapter that is on and that
+/// this process may use. Read through the same btleplug libwebauthn uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bluetooth {
+    Usable,
+    /// No adapter, or no Bluetooth service at all.
+    Absent,
+    Off,
+    /// macOS: the person declined Bluetooth for the terminal app.
+    Denied,
+}
+
+async fn bluetooth() -> Bluetooth {
+    use btleplug::api::{Central as _, CentralState, Manager as _};
+    let denied = |e: &btleplug::Error| matches!(e, btleplug::Error::PermissionDenied);
+    let manager = match btleplug::platform::Manager::new().await {
+        Ok(m) => m,
+        Err(e) if denied(&e) => return Bluetooth::Denied,
+        Err(_) => return Bluetooth::Absent,
+    };
+    let adapter = match manager.adapters().await {
+        Ok(list) => match list.into_iter().next() {
+            Some(a) => a,
+            None => return Bluetooth::Absent,
+        },
+        Err(e) if denied(&e) => return Bluetooth::Denied,
+        Err(_) => return Bluetooth::Absent,
+    };
+    match adapter.adapter_state().await {
+        Ok(CentralState::PoweredOff) => Bluetooth::Off,
+        // Unknown: try, the scan says the rest.
+        _ => Bluetooth::Usable,
+    }
+}
+
+/// How the phone side ended before a ceremony could run on it. Then only
+/// the security key is offered, and the race goes on without the phone.
+enum PhoneOut {
+    Done(Res),
+    Unavailable,
+}
+
+/// The phone side: when Bluetooth is usable, show the QR code (as an event;
+/// the CLI draws it), wait for the phone's proximity advert and tunnel, then
+/// run the ceremony on it. `required`: the request asked for the phone only,
+/// so a phone that cannot be offered is the result.
+async fn phone_side(req: &Request, required: bool, engaged: &AtomicBool) -> PhoneOut {
+    match bluetooth().await {
+        Bluetooth::Usable => {}
+        other => {
+            let (event, reason) = match other {
+                Bluetooth::Off => ("bluetooth_off", "bluetooth_off"),
+                Bluetooth::Denied => ("bluetooth_denied", "bluetooth_denied"),
+                _ => ("no_bluetooth", "no_bluetooth"),
+            };
+            if required {
+                return PhoneOut::Done(Err((reason, "Bluetooth is not usable".to_string())));
+            }
+            // No adapter: the security key alone, without a word. Off or
+            // denied: the CLI says how to get the phone back.
+            if other != Bluetooth::Absent {
+                say(json!({"event": event}));
+            }
+            return PhoneOut::Unavailable;
+        }
+    }
+    let hint = if req.op == "create" { QrCodeOperationHint::MakeCredential } else { QrCodeOperationHint::GetAssertionRequest };
+    let mut device = match PxpQrCodeDevice::new_transient(hint, PxpTransports::CloudAssistedOrLocal) {
+        Ok(d) => d,
+        Err(e) => {
+            if required {
+                return PhoneOut::Done(Err(("phone_failed", format!("{e:?}"))));
+            }
+            say(json!({"event": "phone_error", "detail": format!("{e:?}")}));
+            return PhoneOut::Unavailable;
+        }
+    };
+    say(json!({"event": "qr", "url": device.qr_code.to_string()}));
+    let mut channel = match device.channel(ChannelSettings::default()).await {
+        Ok(c) => c,
+        Err(e) => {
+            if required {
+                return PhoneOut::Done(Err(("phone_failed", format!("{e:?}"))));
+            }
+            // The scan or the tunnel failed: the security key is still
+            // offered; the phone is not.
+            say(json!({"event": "phone_error", "detail": format!("{e:?}")}));
+            return PhoneOut::Unavailable;
+        }
+    };
+    // The phone is connected: from now on it keeps its own window.
+    engaged.store(true, Ordering::SeqCst);
+    let mut ux = channel.get_ux_update_receiver();
+    tokio::spawn(async move {
+        while let Ok(u) = ux.recv().await {
+            match u {
+                // The phone verifies the person on its own screen; no PIN
+                // or touch is asked for here.
+                HybridUxUpdate::UvUpdate(_) => {}
+                HybridUxUpdate::PxpUpdate(PxpUpdate::Connected) => say(json!({"event": "phone_connected"})),
+                HybridUxUpdate::PxpUpdate(PxpUpdate::Error(e)) => say(json!({"event": "phone_error", "detail": e.to_string()})),
+                HybridUxUpdate::PxpUpdate(_) => {}
             }
         }
-    }};
+    });
+    let res = ceremony!(channel, req, "phone").map_err(|(r, d)| (from_phone(r), d));
+    channel.close().await;
+    PhoneOut::Done(res)
+}
+
+/// Which sides a request runs.
+fn sides(transport: &str) -> Option<(bool, bool)> {
+    match transport {
+        "usb" => Some((true, false)),
+        "phone" => Some((false, true)),
+        // A security key and a phone at once, as browsers offer them: the
+        // first to answer wins and the other is cancelled.
+        "any" => Some((true, true)),
+        _ => None,
+    }
+}
+
+/// Run the sides of a request until one answers. A phone side that cannot be
+/// offered leaves the security key alone; the security key side never ends
+/// on its own except with a ceremony's result.
+async fn race(req: &Request, pins: Pins, engaged: &AtomicBool) -> Res {
+    let Some((usb, phone)) = sides(&req.transport) else {
+        return Err(("bad_request", req.transport.clone()));
+    };
+    let usb_fut = async {
+        if usb {
+            usb_side(req, pins, engaged).await
+        } else {
+            std::future::pending::<Res>().await
+        }
+    };
+    let phone_fut = async {
+        if !phone {
+            return std::future::pending::<Res>().await;
+        }
+        match phone_side(req, !usb, engaged).await {
+            PhoneOut::Done(res) => res,
+            PhoneOut::Unavailable => std::future::pending::<Res>().await,
+        }
+    };
+    tokio::select! {
+        r = usb_fut => r,
+        r = phone_fut => r,
+    }
 }
 
 #[tokio::main]
@@ -223,6 +430,9 @@ async fn main() {
         fail("bad_request", "no request");
     }
     let req: Request = serde_json::from_str(&first).unwrap_or_else(|e| fail("bad_request", &e.to_string()));
+    if sides(&req.transport).is_none() {
+        fail("bad_request", &req.transport);
+    }
     let (pin_tx, pin_rx) = mpsc::unbounded_channel();
     // Stdin closing is the CLI's Esc: the ceremony is cancelled on the key.
     let (eof_tx, eof_rx) = tokio::sync::oneshot::channel::<()>();
@@ -234,91 +444,79 @@ async fn main() {
         }
         let _ = eof_tx.send(());
     });
+    // Registered before the ceremony starts, so a SIGTERM at any point
+    // (the QR on screen, a key not yet plugged in) cancels it cleanly.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .unwrap_or_else(|_| fail("failed", "no signal handler"));
     let cancelled = async move {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .unwrap_or_else(|_| fail("failed", "no signal handler"));
         tokio::select! {
             _ = eof_rx => {}
             _ = term.recv() => {}
         }
     };
     let pins: Pins = std::sync::Arc::new(Mutex::new(pin_rx));
-    let deadline = Instant::now() + Duration::from_millis(req.timeout_ms);
+    let deadline = Duration::from_millis(req.timeout_ms);
+    // The deadline is for the wait: no key plugged in and no phone
+    // connected. A key that was found, or a phone that connected, keeps its
+    // own window (a key's touch timeout, the phone's own screen).
+    let engaged = Arc::new(AtomicBool::new(false));
+    let waited = {
+        let engaged = engaged.clone();
+        async move {
+            tokio::time::sleep(deadline).await;
+            if engaged.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    // The losing side, and on Esc both, are dropped here, before the result
+    // is printed: a security key gets CTAPHID_CANCEL, a phone's tunnel and
+    // the Bluetooth scan close.
+    let res = tokio::select! {
+        r = race(&req, pins, &engaged) => r,
+        _ = waited => Err(("timeout", "no security key and no phone in time".to_string())),
+        _ = cancelled => Err(("cancelled", "cancelled here".to_string())),
+    };
+    match res {
+        Ok(v) => say(v),
+        Err((reason, detail)) => fail(reason, &detail),
+    }
+}
 
-    match req.transport.as_str() {
-        "usb" => {
-            // Wait for a key to be plugged in, saying so once.
-            let mut device = loop {
-                let found = list_devices().await.unwrap_or_default();
-                if let Some(d) = found.into_iter().next() {
-                    break d;
-                }
-                if Instant::now() > deadline {
-                    fail("timeout", "no security key");
-                }
-                say(json!({"event": "waiting_for_key"}));
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            };
-            let mut channel = device
-                .channel(ChannelSettings::default())
-                .await
-                .unwrap_or_else(|e| fail("failed", &e.to_string()));
-            let mut ux = channel.get_ux_update_receiver();
-            let p = pins.clone();
-            tokio::spawn(async move {
-                while let Ok(u) = ux.recv().await {
-                    on_uv(u, &p).await;
-                }
-            });
-            let handle = channel.get_handle();
-            let mut was_cancelled = false;
-            tokio::select! {
-                _ = async { ceremony!(channel, &req, "usb"); } => {}
-                _ = cancelled => { was_cancelled = true; }
-            }
-            if was_cancelled {
-                // CTAPHID_CANCEL, so the key stops waiting for a touch now
-                // rather than at the end of its own window; dropping the
-                // channel sends it again.
-                handle.cancel_ongoing_operation().await;
-                drop(channel);
-                fail("cancelled", "cancelled here");
-            }
-        }
-        "phone" => {
-            if !is_available().await {
-                fail("no_bluetooth", "no Bluetooth adapter, or it is off");
-            }
-            let hint = if req.op == "create" { QrCodeOperationHint::MakeCredential } else { QrCodeOperationHint::GetAssertionRequest };
-            let mut device = PxpQrCodeDevice::new_transient(hint, PxpTransports::CloudAssistedOrLocal)
-                .unwrap_or_else(|e| fail("failed", &format!("{e:?}")));
-            say(json!({"event": "qr", "url": device.qr_code.to_string()}));
-            let mut channel = device
-                .channel(ChannelSettings::default())
-                .await
-                .unwrap_or_else(|e| fail("failed", &format!("{e:?}")));
-            let mut ux = channel.get_ux_update_receiver();
-            let p = pins.clone();
-            tokio::spawn(async move {
-                while let Ok(u) = ux.recv().await {
-                    match u {
-                        HybridUxUpdate::UvUpdate(u) => on_uv(u, &p).await,
-                        HybridUxUpdate::PxpUpdate(PxpUpdate::Connected) => say(json!({"event": "phone_connected"})),
-                        HybridUxUpdate::PxpUpdate(PxpUpdate::Error(e)) => say(json!({"event": "phone_error", "detail": e.to_string()})),
-                        HybridUxUpdate::PxpUpdate(_) => {}
-                    }
-                }
-            });
-            let mut was_cancelled = false;
-            tokio::select! {
-                _ = async { ceremony!(channel, &req, "phone"); } => {}
-                _ = cancelled => { was_cancelled = true; }
-            }
-            channel.close().await;
-            if was_cancelled {
-                fail("cancelled", "cancelled here");
-            }
-        }
-        other => fail("bad_request", other),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_runs_the_sides_it_names() {
+        assert_eq!(sides("usb"), Some((true, false)));
+        assert_eq!(sides("phone"), Some((false, true)));
+        assert_eq!(sides("any"), Some((true, true)));
+        assert_eq!(sides("nfc"), None);
+    }
+
+    /// The phone's refusals keep their own names, so the CLI says "on your
+    /// phone" and never blames a security key.
+    #[test]
+    fn the_phone_reasons_name_the_phone() {
+        assert_eq!(from_phone("declined"), "phone_declined");
+        assert_eq!(from_phone("cancelled"), "phone_declined");
+        assert_eq!(from_phone("timeout"), "phone_timeout");
+        assert_eq!(from_phone("pin_wrong"), "phone_failed");
+    }
+
+    /// A phone is never asked for credProtect; a security key is, when
+    /// verification is required.
+    #[test]
+    fn only_a_security_key_is_asked_for_cred_protect() {
+        let req: Request = serde_json::from_str(
+            r#"{"op":"create","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AA","transport":"any","uv":"required","timeout_ms":1,"user_id":"AA"}"#,
+        )
+        .unwrap();
+        let usb: Value = serde_json::from_str(&create_json(&req, true)).unwrap();
+        assert_eq!(usb["extensions"]["credProtect"]["policy"], "userVerificationRequired");
+        let phone: Value = serde_json::from_str(&create_json(&req, false)).unwrap();
+        assert!(phone["extensions"].get("credProtect").is_none());
+        assert_eq!(phone["authenticatorSelection"]["userVerification"], "required");
     }
 }
