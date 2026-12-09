@@ -378,7 +378,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             }) { Text("Cancel action") }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
                     .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
-                    .padding(bottom = if (destination == Screen.HOME) 88.dp else 0.dp),
+                    .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
                         Screen.HOME -> {

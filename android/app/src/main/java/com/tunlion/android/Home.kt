@@ -78,15 +78,15 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
         LiveMark(on = on, busy = moving, modifier = Modifier.size(44.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(status.deviceName ?: android.os.Build.MODEL, style = TlType.title, color = tl.ink)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AnimatedContent(word, transitionSpec = {
-                    (fadeIn(tween(200, 60)) + slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 }) togetherWith
-                        (fadeOut(tween(120)) + slideOutVertically { -it / 2 })
-                }, label = "state") { text ->
-                    Text(text, style = TlType.small.copy(fontWeight = FontWeight.Medium), color = if (on) tl.ok else tl.sub,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                }
-                if (total > 0) Text("  ·  $online of $total online", style = TlType.small, color = tl.sub)
+            // One text, so at large font sizes it wraps as a sentence rather than as two columns.
+            AnimatedContent(word, transitionSpec = {
+                (fadeIn(tween(200, 60)) + slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 }) togetherWith
+                    (fadeOut(tween(120)) + slideOutVertically { -it / 2 })
+            }, label = "state") { text ->
+                Text(androidx.compose.ui.text.buildAnnotatedString {
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = if (on) tl.ok else tl.sub, fontWeight = FontWeight.Medium)) { append(text) }
+                    if (total > 0) withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of $total online") }
+                }, style = TlType.small, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
         Switch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
