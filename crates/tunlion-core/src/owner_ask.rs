@@ -744,7 +744,7 @@ mod tests {
             chip: &'a SoftChip,
             dir: &'a Path,
             mac: DeviceKey,
-            phrase_cut: &'a dyn Fn(&Path, DeviceKey),
+            phrase_cut: &'a (dyn Fn(&Path, DeviceKey) + Sync),
         }
         impl OwnerSigner for CutDuring<'_> {
             fn sign(&self, message: Vec<u8>, prompt: OwnerPrompt) -> Result<Vec<u8>, crate::owner_key::OwnerSignError> {
