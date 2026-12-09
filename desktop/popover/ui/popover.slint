@@ -57,6 +57,7 @@ export component Popover inherits Window {
     callback pick(int, int);
     callback accept-ask(int);
     callback decline-ask(int);
+    callback cancel-ask(int);
     // Ending soon, by its key: no more reminders; an hour more, through the tray.
     callback let-end(int);
     callback extend-ending(int);
@@ -207,7 +208,7 @@ export component Popover inherits Window {
                             accessible-label: root.note;
                         }
                         Button {
-                            text: "Try again";
+                            text: Words.try-again;
                             clicked => {
                                 root.try-again();
                             }
@@ -250,6 +251,9 @@ export component Popover inherits Window {
                                 }
                                 decline-ask => {
                                     root.decline-ask(a.id);
+                                }
+                                cancel => {
+                                    root.cancel-ask(a.id);
                                 }
                                 details => {
                                     root.open-view("window ask=" + a.id);

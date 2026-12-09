@@ -165,6 +165,13 @@ it). Where each comes from:
 **Names.** A device or person with no name here is `a device` (a person:
 `someone`), never a key, a fingerprint or a hash.
 
+**Text.** Every free-text field (`asker_name`, `note`, `target`,
+`holder_device`, `holder_owner_name`, `answered_on`) is sanitized before it is
+written: control characters (so no newline, tab or terminal escape),
+bidirectional controls and zero-width characters are dropped, and the length is
+capped. A producer that does not is non-conforming; the desktop filters the
+same characters again before drawing, because a store can have another writer.
+
 Listed: every request whose target is this device, or one of this mesh's
 owner-enrolled devices (its owner answers from anywhere), while `pending`; and
 every request this device asked (`mine`) until `expires_at`, in any status.

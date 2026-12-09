@@ -529,7 +529,7 @@ pub struct Signed {
 
 impl Signed {
     pub fn of(r: &tunlion_desktop_common::api_types::AccessRequest) -> Signed {
-        let capability = if r.as_root { ux::Verb::Shell { as_root: true } } else { ux::Verb::of(&r.capability).unwrap_or(ux::Verb::Shell { as_root: false }) };
+        let capability = if r.as_root { ux::Verb::Shell { as_root: true } } else { ux::Verb::any_of(&r.capability) };
         Signed {
             request_id: r.request_id.clone(),
             asker_name: r.asker_name.clone(),
@@ -570,7 +570,9 @@ impl Signed {
     /// owner's proofs are at hand. The asker's own requests show the waiting
     /// line, not a card.
     pub fn card_here(&self) -> bool {
-        self.pending() && !self.mine && (self.target_is_here || !self.proofs.is_empty())
+        // A refused route has no card and no request (spec 2.6), even if a
+        // row still says pending.
+        self.pending() && self.route != ux::Route::Refused && !self.mine && (self.target_is_here || !self.proofs.is_empty())
     }
 
     /// 0: this device answers for itself. 2: the owner answers with proof.
@@ -596,25 +598,28 @@ pub fn route_of(to: &str) -> ux::Route {
 
 /// The proof the card's button names, from `proofs` (one-touch order), and
 /// whether it is the file owner key (no prompt; the button names the
-/// length).
-pub fn proof_of(proofs: &[String]) -> (String, bool) {
+/// length). None for a value this build does not know: the card then waits
+/// with the fail-closed line, never a guessed prompt.
+pub fn proof_of(proofs: &[String]) -> Option<(String, bool)> {
     match proofs.first().map(String::as_str) {
-        Some("owner_key_touchid") => ("Touch ID".into(), false),
-        Some("owner_key_windows_hello") => ("Windows Hello".into(), false),
-        Some("owner_key_file") => ("the owner key".into(), true),
-        Some("passkey") => ("your passkey".into(), false),
-        // A kind 2 card always has a proof; this is a malformed row's.
-        _ => (proof_word().to_string(), false),
+        Some("owner_key_touchid") => Some(("Touch ID".into(), false)),
+        Some("owner_key_windows_hello") => Some(("Windows Hello".into(), false)),
+        Some("owner_key_file") => Some(("the owner key".into(), true)),
+        Some("passkey") => Some(("your passkey".into(), false)),
+        _ => None,
     }
 }
 
-/// `proof_unavailable`'s code, as the card's line.
-pub fn proof_unavailable_line(code: Option<&str>) -> &'static str {
+/// `proof_unavailable`'s code, as the card's line. None when the field is
+/// absent; an unknown code is a line too, and the card stays closed
+/// (REQ-STALE's fail-closed side).
+pub fn proof_unavailable_line(code: Option<&str>) -> Option<&'static str> {
     match code {
-        Some("touchid_unavailable") => "Touch ID isn't available right now.",
-        Some("windows_hello_unavailable") => "Windows Hello isn't available right now.",
-        Some("passkey_missing") => "Your passkey isn't connected.",
-        _ => "",
+        Some("touchid_unavailable") => Some("Touch ID isn't available right now."),
+        Some("windows_hello_unavailable") => Some("Windows Hello isn't available right now."),
+        Some("passkey_missing") => Some("Your passkey isn't connected."),
+        Some(_) => Some(ux::PROOF_UNKNOWN),
+        None => None,
     }
 }
 
@@ -635,26 +640,26 @@ pub fn signed_requests_report(report: &tunlion_desktop_common::api_types::Reques
     report.access_requests.iter().filter(|r| !r.request_id.is_empty()).map(Signed::of).collect()
 }
 
-/// The argv that answers a signed request: `requests approve <id> --for
-/// <len> -y`, `requests deny <id> -y` (on the asker's own request, deny is
-/// the withdraw). The CLI runs the owner proof; the window only names the
-/// answer. None for a request this device may not answer.
-pub fn signed_answer_args(r: &Signed, accept: bool, pick: &str) -> Option<Vec<String>> {
-    if !r.pending() {
+/// The argv that files a fresh ask for access: `shell <target> --request
+/// --for <wants or 1h>`. The original capability and asked length, so
+/// "Ask again" re-asks what was asked, never a shell the request did not
+/// name; None for a name the CLI would read as a flag, or a capability the
+/// CLI has no request path for yet (folders and files: cross-lane).
+pub fn ask_again_args(q: &Signed) -> Option<Vec<String>> {
+    if !matches!(q.verb, ux::Verb::Shell { as_root: false }) {
         return None;
     }
-    if r.mine {
-        return (!accept).then(|| vec!["requests".into(), "deny".into(), r.request_id.clone(), "-y".into()]);
-    }
-    if !(r.target_is_here || !r.proofs.is_empty()) {
+    ask_args(&q.target, q.wants.as_deref())
+}
+
+/// `shell <target> --request --for <wants or 1h>` for a plain target name.
+pub fn ask_args(target: &str, wants: Option<&str>) -> Option<Vec<String>> {
+    let target = target.trim();
+    if !plain_name(target) {
         return None;
     }
-    let mut a = vec!["requests".to_string(), if accept { "approve" } else { "deny" }.to_string(), r.request_id.clone()];
-    if accept {
-        a.extend(["--for".to_string(), pick.to_string()]);
-    }
-    a.push("-y".into());
-    Some(a)
+    let wants = wants.filter(|w| *w == "never" || tunlion_desktop_common::length::valid_duration(w)).unwrap_or("1h");
+    Some(vec!["shell".into(), target.into(), "--request".into(), "--for".into(), wants.into()])
 }
 
 /// The asker's line on a device page, and what the page offers next.
@@ -1403,23 +1408,26 @@ mod tests {
     #[test]
     fn signed_requests_read_the_contract_shape() {
         let rep = json!({"asks": [], "access_requests": [
-            {"request_id": "b20d64a7c1", "asker_name": "jane", "asker_device": "jane-thinkpad", "asker_kind": "person",
+            {"request_id": "b20d64a7c1000000000000000000000000000000000000000000000000000000", "asker_name": "jane", "asker_device": "jane-thinkpad", "asker_kind": "person",
              "capability": "shell", "target": "macbook", "target_is_here": true, "target_headless": null, "target_lockdown": false,
              "wants": "1h", "asked_at": 1000, "expires_at": 4600, "granted_until": null, "answered_on": null, "holds_until": null,
              "note": null, "mine": false, "route": "target_person", "holder_device": "macbook", "holder_is_mine": true,
              "holder_owner_name": null, "holder_online": null, "proofs": [], "proof_unavailable": null, "status": "pending",
              "accept": "1h"},
-            {"request_id": "e91c0f5300", "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
+            {"request_id": "e91c0f5300000000000000000000000000000000000000000000000000000000", "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
              "capability": "shell", "target": "studio", "target_is_here": false, "target_headless": true,
              "wants": null, "asked_at": 900, "expires_at": 9000, "note": "deploy", "mine": false, "route": "primary",
              "holder_device": "macbook", "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": "pending"},
-            {"request_id": "a1100b7c9e", "asker_name": "macbook", "asker_device": "macbook", "asker_kind": "your_device",
+            {"request_id": "a1100b7c9e000000000000000000000000000000000000000000000000000000", "asker_name": "macbook", "asker_device": "macbook", "asker_kind": "your_device",
              "capability": "folders", "target": "studio", "target_is_here": false, "mine": true, "route": "target_person",
              "holder_device": "studio", "holder_is_mine": true, "status": "pending"},
+            {"request_id": "ccc", "asker_name": "jane", "asker_device": "jane", "asker_kind": "person",
+             "capability": "shell", "target": "this", "target_is_here": true, "wants": "1h", "status": "pending",
+             "route": "refused_lockdown", "proofs": [], "mine": false},
             {"request_id": "", "asker_name": "a device"}
         ]});
         let s = signed_requests(&rep);
-        assert_eq!(s.len(), 3, "a request without an id is skipped");
+        assert_eq!(s.len(), 4, "a request without an id is skipped");
         assert_eq!(s[0].asker_name, "jane", "the person's name is the card's asker");
         assert_eq!(s[0].asker_device, "jane-thinkpad");
         assert_eq!(s[0].asker_kind, ux::Kind::Person);
@@ -1432,20 +1440,26 @@ mod tests {
         assert_eq!(s[1].kind(), 2);
         assert_eq!(s[1].route, ux::Route::Primary);
         assert!(!s[2].card_here(), "the asker's own request is a waiting line, not a card");
-        assert_eq!(signed_answer_args(&s[0], true, "1h").unwrap(), ["requests", "approve", "b20d64a7c1", "--for", "1h", "-y"]);
-        assert_eq!(signed_answer_args(&s[0], false, "1h").unwrap(), ["requests", "deny", "b20d64a7c1", "-y"]);
-        assert_eq!(signed_answer_args(&s[1], true, "1h").unwrap(), ["requests", "approve", "e91c0f5300", "--for", "1h", "-y"], "the owner answers as the owner");
-        assert_eq!(signed_answer_args(&s[2], true, "1h"), None, "the asker does not accept their own request");
-        assert_eq!(signed_answer_args(&s[2], false, "1h").unwrap(), ["requests", "deny", "a1100b7c9e", "-y"], "deny is the withdraw");
+        assert!(!s[3].card_here(), "a refused route has no card, even while the row says pending");
+        // Ask again re-asks the original capability and length; a verb the
+        // CLI has no request path for offers no button that cannot act.
+        assert_eq!(ask_again_args(&s[0]).unwrap(), ["shell", "macbook", "--request", "--for", "1h"]);
+        assert_eq!(ask_again_args(&s[1]).unwrap(), ["shell", "studio", "--request", "--for", "1h"], "no asked length: 1 hour");
+        assert_eq!(ask_again_args(&s[2]), None, "folders: no request path yet");
+        assert_eq!(ask_args("-rf", None), None, "a name that reads as a flag");
+        assert_eq!(ask_args("studio", Some("3d")).unwrap(), ["shell", "studio", "--request", "--for", "3d"], "the asked length, not always 1 hour");
         assert_eq!(s[1].note, "deploy");
         assert_eq!(route_of("refused_lockdown"), ux::Route::Refused);
         assert_eq!(kind_of("guest"), ux::Kind::Guest);
         assert!(signed_requests(&json!({"asks": []})).is_empty(), "no signed requests");
         // The proof the button names, from proofs in one-touch order.
-        assert_eq!(proof_of(&["owner_key_touchid".into()]), ("Touch ID".to_string(), false));
-        assert_eq!(proof_of(&["owner_key_file".into()]), ("the owner key".to_string(), true));
-        assert_eq!(proof_of(&["passkey".into()]), ("your passkey".to_string(), false));
-        assert_eq!(proof_unavailable_line(Some("passkey_missing")), "Your passkey isn't connected.");
+        assert_eq!(proof_of(&["owner_key_touchid".into()]), Some(("Touch ID".to_string(), false)));
+        assert_eq!(proof_of(&["owner_key_file".into()]), Some(("the owner key".to_string(), true)));
+        assert_eq!(proof_of(&["passkey".into()]), Some(("your passkey".to_string(), false)));
+        assert_eq!(proof_of(&["a_new_proof".into()]), None, "unknown: no guessed prompt");
+        assert_eq!(proof_unavailable_line(Some("passkey_missing")), Some("Your passkey isn't connected."));
+        assert_eq!(proof_unavailable_line(Some("a_new_code")), Some(ux::PROOF_UNKNOWN), "unknown: fail closed");
+        assert_eq!(proof_unavailable_line(None), None);
     }
 
     /// The asker's line (spec 2.5) names who has it, and what became of it.

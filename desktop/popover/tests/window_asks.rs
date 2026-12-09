@@ -110,10 +110,10 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     // What Accept would run: the request's own answer, with the length picked.
     assert_eq!(
         st.borrow().answer_argv(FIRST, true).unwrap(),
-        ["requests", "approve", "7f3a9c1e04ab", "--for", "7d", "-y"],
+        ["requests", "approve", "7f3a9c1e04ab0000000000000000000000000000000000000000000000000000", "--for", "7d", "-y"],
         "Accept writes the request answer"
     );
-    assert_eq!(st.borrow().answer_argv(FIRST, false).unwrap(), ["requests", "deny", "7f3a9c1e04ab", "-y"]);
+    assert_eq!(st.borrow().answer_argv(FIRST, false).unwrap(), ["requests", "deny", "7f3a9c1e04ab0000000000000000000000000000000000000000000000000000", "-y"]);
 
     // Return on the focused Accept does nothing; Space presses it.
     accept.mock_single_click(PointerEventButton::Left);
@@ -133,7 +133,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     assert!(by(&ui, "\"Need to check the deploy logs.\"", AccessibleRole::Text).is_some(), "the asker's note");
     let card = ui.get_asks().row_data(1).unwrap();
     assert!(card.until.starts_with("For 3 days, until "), "{}", card.until);
-    assert_eq!(st.borrow().answer_argv(FIRST + 1, true).unwrap(), ["requests", "approve", "b20d64a7c19e", "--for", "3d", "-y"]);
+    assert_eq!(st.borrow().answer_argv(FIRST + 1, true).unwrap(), ["requests", "approve", "b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901", "--for", "3d", "-y"]);
 
     // A kind 2 card: another device's request, answered as the owner with
     // its own id; the card names the proof and says why it came here.
@@ -143,7 +143,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     assert!(by(&ui, "Nobody answers on old-laptop, so it came to you.", AccessibleRole::Text).is_some(), "the context line");
     let proof = button_prefix(&ui, "Confirm with Touch ID: studio gets folders on old-laptop");
     assert_eq!(proof.accessible_enabled(), Some(true));
-    assert_eq!(st.borrow().answer_argv(FIRST + 3, true).unwrap(), ["requests", "approve", "4c8d2e10f7a2", "--for", "1h", "-y"]);
+    assert_eq!(st.borrow().answer_argv(FIRST + 3, true).unwrap(), ["requests", "approve", "4c8d2e10f7a20000000000000000000000000000000000000000000000000000", "--for", "1h", "-y"]);
     let calls = spy(&ui);
     proof.mock_single_click(PointerEventButton::Left);
     assert_eq!(calls.borrow().accept, [FIRST + 3], "the owner's card answers its request");
@@ -164,7 +164,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     let calls = spy(&ui);
     button(&ui, "Withdraw").mock_single_click(PointerEventButton::Left);
     assert_eq!(calls.borrow().withdraw, [FIRST + 4]);
-    assert_eq!(st.borrow().answer_argv(FIRST + 4, false).unwrap(), ["requests", "deny", "a1100b7c9e01", "-y"]);
+    assert_eq!(st.borrow().answer_argv(FIRST + 4, false).unwrap(), ["requests", "deny", "a1100b7c9e00e6df52c007fb40334536cae0fb359076ad26e4e155ac32024802", "-y"]);
 
     // The refused page offers Ask for 1 hour, which files the request.
     let ui = pop::AppWindow::new().unwrap();
@@ -176,7 +176,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     assert_eq!(calls.borrow().ask_hour, 1);
 
     // The asker's accepted and declined outcomes are sentences with the
-    // device that answered.
+    // device that answered; only a declined shell offers Ask again.
     for (state, text) in [
         ("A/askok", "nas accepted."),
         ("A/askno", "jane declined. Nothing was granted."),
@@ -185,6 +185,7 @@ fn requests_answer_only_on_accept_and_never_on_return() {
         pop::window::fixture(&ui, state, false).unwrap();
         show(&ui);
         assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Text).find_all().into_iter().any(|e| e.accessible_label().is_some_and(|l| l.starts_with(text))), "{state}: {text}");
+        assert_eq!(by(&ui, "Ask again", AccessibleRole::Button).is_some(), state == "A/askno", "{state}");
     }
 
     // Empty and error: the spec's sentences, and Try again.
@@ -204,12 +205,13 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "B/touch", true).unwrap();
     show(&ui);
-    assert!(by(&ui, "Touch ID…, waiting", AccessibleRole::Text).is_some());
-    assert!(by(&ui, "Cancel Touch ID, nothing is signed", AccessibleRole::Button).is_some());
+    let proof_word = pop::window_model::proof_word();
+    assert!(by(&ui, &format!("{proof_word}…, waiting"), AccessibleRole::Text).is_some());
+    assert!(by(&ui, &format!("Cancel {proof_word}, nothing is signed"), AccessibleRole::Button).is_some());
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "B/cancelledproof", true).unwrap();
     show(&ui);
-    assert!(by(&ui, "Touch ID was cancelled. Nothing was signed.", AccessibleRole::Text).is_some());
+    assert!(by(&ui, &format!("{proof_word} was cancelled. Nothing was signed."), AccessibleRole::Text).is_some());
     let ui = pop::AppWindow::new().unwrap();
     pop::window::fixture(&ui, "B/unavailable", true).unwrap();
     show(&ui);

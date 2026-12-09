@@ -196,9 +196,13 @@ pub fn build(c: &Ctx) -> Vec<Item> {
     }
     m.push(Item::Sep);
     if let Some(r) = &c.snap.requests {
-        let cards = r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count();
-        if !r.asks.is_empty() || cards > 0 {
-            m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards)));
+        let cards: Vec<&tunlion_desktop_common::api_types::AccessRequest> = r
+            .access_requests
+            .iter()
+            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .collect();
+        if !r.asks.is_empty() || !cards.is_empty() {
+            m.push(Item::Label(format!("Waiting on you ({})", r.asks.len() + cards.len())));
             for a in &r.asks {
                 // One-click Accept only for a window that passes the
                 // CLI's own check and is at most 30 days; otherwise
@@ -215,6 +219,19 @@ pub fn build(c: &Ctx) -> Vec<Item> {
                         Item::Sep,
                         Item::Action { label: "Details…".into(), cmd: Cmd::Open(View::Window("asks".into())) },
                     ],
+                });
+            }
+            // A signed card is answered with proof in the window; the tray
+            // opens its page, and never offers an Accept it cannot sign.
+            for q in &cards {
+                let verb = if q.as_root {
+                    tunlion_desktop_common::request_ux::Verb::Shell { as_root: true }
+                } else {
+                    tunlion_desktop_common::request_ux::Verb::any_of(&q.capability)
+                };
+                m.push(Item::Action {
+                    label: tunlion_desktop_common::request_ux::title(&q.asker_name, verb),
+                    cmd: Cmd::Open(View::Window("asks".into())),
                 });
             }
             m.push(Item::Sep);
@@ -289,7 +306,7 @@ pub fn build(c: &Ctx) -> Vec<Item> {
 
 /// A request row: the card's title ("jane asks to open a shell").
 pub fn ask_label(peer: &str, capability: &str) -> String {
-    let verb = tunlion_desktop_common::request_ux::Verb::of(capability).unwrap_or(tunlion_desktop_common::request_ux::Verb::Shell { as_root: false });
+    let verb = tunlion_desktop_common::request_ux::Verb::any_of(capability);
     tunlion_desktop_common::request_ux::title(peer, verb)
 }
 
@@ -377,6 +394,53 @@ mod tests {
         let attached = build(&Ctx { snap: &snap, mode: "cli", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false });
         assert_eq!(labels(&attached).last().unwrap(), "Quit app (tunlion keeps running)");
         assert!(!labels(&attached).contains(&"Add tunlion to the command line".to_string()));
+    }
+
+    /// A signed card is counted and has a menu row of its own: the tray
+    /// cannot sign, so the row opens the window's Requests page.
+    #[test]
+    fn a_signed_card_counts_and_opens_the_requests_page() {
+        use tunlion_desktop_common::api_types::AccessRequest;
+        let mut snap = Snapshot { status: Some(up()), me: Some("laptop".into()), now: 100, ..Default::default() };
+        let mut q = AccessRequest {
+            request_id: format!("{:0<64}", "dddd"),
+            asker_name: "jane".into(),
+            asker_device: "jane".into(),
+            asker_kind: "person".into(),
+            capability: "shell".into(),
+            target: "laptop".into(),
+            route: "primary".into(),
+            holder_device: Some("laptop".into()),
+            holder_is_mine: true,
+            proofs: vec!["owner_key_file".into()],
+            status: "pending".into(),
+            ..Default::default()
+        };
+        snap.requests = Some(RequestsReport {
+            access_requests: vec![q.clone()],
+            api_version: 1,
+            asks: vec![],
+            devices: DeviceCounts { online: Some(1), total: 1 },
+            ending_soon: vec![],
+            ok: true,
+            verb: "requests".into(),
+        });
+        let c = Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false };
+        let m = build(&c);
+        let l = labels(&m);
+        assert!(l.contains(&"Waiting on you (1)".to_string()), "{l:?}");
+        let row = m.iter().find_map(|i| match i {
+            Item::Action { label, cmd } if label == "jane asks to open a shell" => Some(cmd.clone()),
+            _ => None,
+        });
+        assert_eq!(row, Some(Cmd::Open(View::Window("asks".into()))), "no Accept the tray cannot sign");
+        drop(c);
+        // An unknown capability says what it is, never a shell it did not ask for.
+        q.capability = "route:10.0.0.0/8".into();
+        snap.requests.as_mut().unwrap().access_requests = vec![q];
+        let c = Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false };
+        let l = labels(&build(&c));
+        assert!(l.contains(&"jane asks to connect to a service".to_string()), "{l:?}");
     }
 
     #[test]

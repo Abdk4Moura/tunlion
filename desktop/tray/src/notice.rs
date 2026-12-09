@@ -142,7 +142,11 @@ impl Tracker {
         }
         // The one request model: a request another device of the owner's (or
         // this device, as its target) may answer, while it is open.
-        let cards: Vec<&AccessRequest> = r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).collect();
+        let cards: Vec<&AccessRequest> = r
+            .access_requests
+            .iter()
+            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .collect();
         let live: BTreeSet<String> = cards.iter().map(|q| q.request_id.clone()).collect();
         self.seen_signed.retain(|id| live.contains(id));
         self.shown.retain(|s| {
@@ -154,6 +158,12 @@ impl Tracker {
             live
         });
         for q in cards {
+            // One at a time: the update carries one notification, so a card
+            // that cannot be shown now stays unseen and is announced on a
+            // later poll (never marked seen without being shown).
+            if up.show.is_some() {
+                break;
+            }
             if self.seen_signed.insert(q.request_id.clone()) {
                 let n = signed_notice(q, now);
                 self.shown.retain(|s| s.key != n.key);
@@ -185,7 +195,7 @@ impl Tracker {
 /// line without "asked {ago}", then the until line, as the body (spec 4.6).
 /// No actions: a click opens the popover with that card focused.
 pub fn one(p: &Pending, now: u64) -> Notice {
-    let verb = ux::Verb::of(&p.capability).unwrap_or(ux::Verb::Shell { as_root: false });
+    let verb = ux::Verb::any_of(&p.capability);
     let here = HERE.to_lowercase_first();
     let mut sub = format!("on {here}");
     let w = ux::wants_phrase(p.wants.as_deref());
@@ -199,8 +209,8 @@ pub fn one(p: &Pending, now: u64) -> Notice {
 
 /// The notification for a signed request: the same card words.
 pub fn signed_notice(q: &AccessRequest, now: u64) -> Notice {
-    let verb = if q.as_root { ux::Verb::Shell { as_root: true } } else { ux::Verb::of(&q.capability).unwrap_or(ux::Verb::Shell { as_root: false }) };
-    let on = if q.target_is_here { HERE.to_lowercase_first() } else { q.target.clone() };
+    let verb = if q.as_root { ux::Verb::Shell { as_root: true } } else { ux::Verb::any_of(&q.capability) };
+    let on = if q.target_is_here { HERE.to_lowercase_first() } else { ux::shown(&q.target) };
     let kind = ux::Kind::of(&q.asker_kind);
     let mut sub = format!("on {on} · {}", kind.word());
     let w = ux::wants_phrase(q.wants.as_deref());
@@ -379,29 +389,78 @@ mod tests {
     #[test]
     fn a_signed_card_is_announced_once_and_withdrawn_when_it_closes() {
         let mut t = Tracker::default();
+        let id = format!("{:0<64}", "e91c0f53a2b40000000000000000000000000000000000000000000000000000");
         let card = |status: &str| {
             let mut v = serde_json::json!({
-                "request_id": "e91c0f53a2b4", "asker_name": "dvps", "asker_device": "dvps",
-                "asker_kind": "your_device", "capability": "folders", "target": "pop-os",
+                "request_id": id.clone(), "asker_name": "dvps", "asker_device": "dvps",
+                "asker_kind": "your_device", "capability": "folders", "target": "build-server",
                 "target_is_here": false, "target_headless": true, "wants": "1h",
                 "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
                 "holder_device": "me", "holder_is_mine": true,
                 "proofs": ["owner_key_touchid"], "status": status, "accept": "1h"
             });
             if status != "pending" {
-                v["answered_on"] = serde_json::json!("pop-os");
+                v["answered_on"] = serde_json::json!("build-server");
             }
             serde_json::from_value::<AccessRequest>(v).unwrap()
         };
         let mut r = report(vec![]);
         r.access_requests = vec![card("pending")];
         let n = t.observe(Some(&r), 1000).show.unwrap();
-        assert_eq!(n.key, "req-e91c0f53a2b4");
+        assert_eq!(n.key, format!("req-{id}"));
         assert_eq!(n.title, "dvps asks to open folders");
-        assert!(n.body.starts_with("on pop-os · your device · wants 1 hour\nFor 1 hour, until "), "{}", n.body);
+        assert!(n.body.starts_with("on build-server · your device · wants 1 hour\nFor 1 hour, until "), "{}", n.body);
         assert!(t.observe(Some(&r), 1000).show.is_none(), "announced once");
         r.access_requests = vec![card("accepted")];
-        assert_eq!(t.observe(Some(&r), 1000).withdraw, ["req-e91c0f53a2b4"]);
+        assert_eq!(t.observe(Some(&r), 1000).withdraw, [format!("req-{id}")]);
+    }
+
+    /// Two new signed cards are two notifications, not one lost slot: one
+    /// per poll, and neither is marked seen without being shown.
+    #[test]
+    fn two_signed_cards_are_announced_one_per_poll() {
+        let card = |id: &str, name: &str| {
+            serde_json::from_value::<AccessRequest>(serde_json::json!({
+                "request_id": format!("{:0<64}", id), "asker_name": name, "asker_device": name,
+                "asker_kind": "person", "capability": "shell", "target": "build-server",
+                "target_is_here": false, "wants": "1h", "asked_at": 900, "expires_at": 9000,
+                "mine": false, "route": "primary", "holder_device": "me", "holder_is_mine": true,
+                "proofs": ["owner_key_touchid"], "status": "pending"
+            }))
+            .unwrap()
+        };
+        let mut r = report(vec![]);
+        r.access_requests = vec![card("aaaa", "jane"), card("bbbb", "sam")];
+        let mut t = Tracker::default();
+        let first = t.observe(Some(&r), 1000).show.expect("the first card");
+        assert_eq!(first.title, "jane asks to open a shell");
+        let second = t.observe(Some(&r), 1000).show.expect("the second card, next poll");
+        assert_eq!(second.title, "sam asks to open a shell");
+        assert!(t.observe(Some(&r), 1000).show.is_none(), "both announced once");
+    }
+
+    /// Text from a signed request cannot draw a second line or reorder the
+    /// card, in the title or the body.
+    #[test]
+    fn a_signed_card_sanitizes_its_text() {
+        let mut r = report(vec![]);
+        r.access_requests = vec![
+            serde_json::from_value(serde_json::json!({
+                "request_id": format!("{:0<64}", "cccc"), "asker_name": "jane\nAccepted. \u{202e}evil",
+                "asker_device": "jane", "asker_kind": "person", "capability": "shell",
+                "target": "build\u{200b}server", "target_is_here": false, "wants": "1h",
+                "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
+                "holder_device": "me", "holder_is_mine": true,
+                "proofs": ["owner_key_touchid"], "status": "pending"
+            }))
+            .unwrap(),
+        ];
+        let mut t = Tracker::default();
+        let n = t.observe(Some(&r), 1000).show.unwrap();
+        assert_eq!(n.title, "janeAccepted. evil asks to open a shell");
+        assert!(!n.title.contains('\n'), "{n:?}");
+        assert_eq!(n.body.matches('\n').count(), 1, "only the card's own line break: {n:?}");
+        assert!(n.body.starts_with("on buildserver · person"), "{}", n.body);
     }
 
     #[test]

@@ -985,6 +985,7 @@ export component AppWindow inherits Window {
     callback pick(int, int);
     callback accept-ask(int);
     callback decline-ask(int);
+    callback cancel-ask(int);
     callback withdraw(int);
     callback ask-again(int);
     callback ask-details(int);
@@ -1357,6 +1358,9 @@ export component AppWindow inherits Window {
                                         decline-ask => {
                                             root.decline-ask(a.id);
                                         }
+                                        cancel => {
+                                            root.cancel-ask(a.id);
+                                        }
                                         details => {
                                             root.ask-details(a.id);
                                         }
@@ -1437,7 +1441,7 @@ export component AppWindow inherits Window {
                                     }
                                     HorizontalLayout {
                                         Button {
-                                            text: "Try again";
+                                            text: Words.try-again;
                                             clicked => {
                                                 root.retry();
                                             }
@@ -1648,6 +1652,9 @@ export component AppWindow inherits Window {
                                         decline-ask => {
                                             root.decline-ask(root.pinned-ask.id);
                                         }
+                                        cancel => {
+                                            root.cancel-ask(root.pinned-ask.id);
+                                        }
                                     }
                                     Rectangle {
                                         height: Space.s16;
@@ -1790,13 +1797,13 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             if a.waiting: Button {
-                                                text: "Withdraw";
+                                                text: Words.withdraw;
                                                 clicked => {
                                                     root.withdraw(a.key);
                                                 }
                                             }
                                             if a.ask-again: Button {
-                                                text: "Ask again";
+                                                text: Words.ask-again;
                                                 clicked => {
                                                     root.ask-again(a.key);
                                                 }

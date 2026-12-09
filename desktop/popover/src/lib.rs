@@ -238,7 +238,7 @@ pub fn ask_lengths(wants: Option<&str>) -> Vec<(String, String)> {
 /// (every row waits meanwhile); `now`, the clock the until line uses.
 pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Option<u64>, focused: bool, at: &AskPlace, now: u64) -> AskRow {
     let a = &r.ask;
-    let verb = ux::Verb::of(&a.capability).unwrap_or(ux::Verb::Shell { as_root: false });
+    let verb = ux::Verb::any_of(&a.capability);
     let lens = ask_lengths(a.wants.as_deref());
     let picked = picked.unwrap_or_else(|| model::default_pick(a.wants.as_deref())).min(lens.len().saturating_sub(1));
     let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
@@ -269,7 +269,7 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
     }
     AskRow {
         id: a.id as i32,
-        peer: a.peer.clone().into(),
+        peer: ux::shown(&a.peer).into(),
         what: verb.what().into(),
         title: ux::title(&a.peer, verb).into(),
         sub: sub.join("").into(),
@@ -313,17 +313,27 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
     let (pick, label) = lens.get(picked).cloned().unwrap_or_else(|| ("1h".into(), "1 hour".into()));
     let end = ux::pick_end(&pick, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
     // The proof the button names: the first at hand, or the next one when
-    // the first cannot run now. With none left, the button is disabled.
+    // the first cannot run now. With none left, or one this build does not
+    // know, the button is disabled and the row says why (fail closed).
     let unavailable = window_model::proof_unavailable_line(q.proof_unavailable.as_deref());
-    let (mut proof, mut proof_is_file) = window_model::proof_of(&q.proofs);
-    let mut owner_ready = kind == 0 || !q.proofs.is_empty();
-    if kind == 2 && !unavailable.is_empty() {
-        if q.proofs.len() > 1 {
-            (proof, proof_is_file) = window_model::proof_of(&q.proofs[1..]);
-        } else {
-            owner_ready = false;
-        }
+    let answerable = !q.verb.capability().is_empty();
+    let first = window_model::proof_of(&q.proofs);
+    let mut chosen = first.clone();
+    let mut owner_ready = answerable && (kind == 0 || chosen.is_some());
+    if kind == 2 && unavailable.is_some() {
+        chosen = q.proofs.get(1..).and_then(window_model::proof_of);
+        owner_ready = answerable && chosen.is_some();
     }
+    // The label names the first proof even when it cannot run (the line
+    // says which one is unavailable), else the next, else this OS's word.
+    let (proof, proof_is_file) = chosen.or(first).unwrap_or_else(|| (window_model::proof_word().to_string(), false));
+    let why = if !answerable {
+        ux::CANNOT_ANSWER
+    } else if owner_ready {
+        ""
+    } else {
+        unavailable.unwrap_or(ux::PROOF_UNKNOWN)
+    };
     let route = q.route;
     let context = if kind == 2 { ux::context_line(route, &q.target, q.target_headless.unwrap_or(true)) } else { String::new() };
     let holds = q.holds_until.map(|t| ux::holds_line(&q.asker_name, &ux::end_word(t, now))).unwrap_or_default();
@@ -346,7 +356,7 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
     let done_dot = done.starts_with("Accepted");
     AskRow {
         id: r.key,
-        peer: q.asker_name.clone().into(),
+        peer: ux::shown(&q.asker_name).into(),
         what: q.verb.what().into(),
         title: ux::title(&q.asker_name, q.verb).into(),
         sub: ux::sub(&on, q.asker_kind, &ago, q.wants.as_deref()).into(),
@@ -361,7 +371,7 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
             // name the length (D10).
             ux::accept_spoken(if proof_is_file { 0 } else { kind }, &proof, &q.asker_name, q.verb, &on, &label, &end)
         } else {
-            ux::accept_unavailable_spoken(&proof, if unavailable.is_empty() { ux::proof_unavailable(window_model::proof_word()) } else { unavailable })
+            ux::accept_unavailable_spoken(&proof, why)
         }
         .into(),
         decline_label: ux::decline_label(route).into(),
@@ -369,7 +379,7 @@ pub(crate) fn signed_ask_row(r: &model::SignedRow, picked: Option<usize>, in_fli
         change_spoken: ux::change_spoken(&q.asker_name, q.verb, &label).into(),
         kind,
         owner_ready,
-        owner_why: if owner_ready { SharedString::default() } else if unavailable.is_empty() { ux::proof_unavailable(window_model::proof_word()).into() } else { unavailable.into() },
+        owner_why: if owner_ready { SharedString::default() } else { why.into() },
         step: SharedString::default(),
         focused,
         lengths: ModelRc::new(VecModel::from(lens.iter().map(|(v, l)| Choice { value: v.clone().into(), label: l.clone().into() }).collect::<Vec<_>>())),
@@ -637,6 +647,12 @@ fn answer_request(s: &State, key: i32, accept: bool) -> Option<common::answer::A
     if key < 0 {
         let r = s.signed.iter().find(|r| r.key == key && r.done.is_none())?;
         let q = &r.req;
+        if !q.card_here() || !common::answer::request_id_ok(&q.request_id) || q.verb.capability().is_empty() {
+            return None;
+        }
+        if q.mine && accept {
+            return None;
+        }
         let lens = model::lengths(q.wants.as_deref());
         let p = s.picked.get(&(key as u64)).copied().unwrap_or_else(|| model::default_pick(q.wants.as_deref())).min(lens.len().saturating_sub(1));
         let pick = lens[p].0.clone();
@@ -651,6 +667,8 @@ fn answer_request(s: &State, key: i32, accept: bool) -> Option<common::answer::A
             pick,
             me: s.me.clone(),
             request: Some(q.request_id.clone()),
+            as_root: matches!(q.verb, ux::Verb::Shell { as_root: true }),
+            mine: q.mine,
         });
     }
     let r = s.rows.iter().find(|r| r.ask.id as i32 == key && r.done.is_none())?;
@@ -669,6 +687,8 @@ fn answer_request(s: &State, key: i32, accept: bool) -> Option<common::answer::A
         pick,
         me: s.me.clone(),
         request: None,
+        as_root: false,
+        mine: false,
     })
 }
 
@@ -925,7 +945,11 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
     ui.set_framed(framed);
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.set_first(o.first);
-    ui.global::<Words>().set_proof("Touch ID".into());
+    ui.global::<Words>().set_proof(window_model::proof_word().into());
+    ui.global::<Words>().set_accept(ux::ACCEPT.into());
+    ui.global::<Words>().set_withdraw(ux::WITHDRAW.into());
+    ui.global::<Words>().set_ask_again(ux::ASK_AGAIN.into());
+    ui.global::<Words>().set_try_again(ux::TRY_AGAIN.into());
     ui.global::<Words>().set_mono(window_model::mono_family().into());
     render(&ui, &st.borrow());
     {
@@ -951,6 +975,24 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
         } else {
             ui.on_decline_ask(f);
         }
+    }
+    {
+        let st2 = st.clone();
+        ui.on_cancel_ask(move |id| {
+            // The proof under way is drawn only in a fixture; a live proof
+            // runs in the CLI. Cancel clears that step and says nothing was
+            // signed.
+            let model = st2.borrow().model.clone();
+            for i in 0..model.row_count() {
+                let Some(mut row) = model.row_data(i) else { continue };
+                if row.id == id && row.step == "touch" {
+                    row.step = SharedString::default();
+                    row.owner_why = ux::proof_cancelled(window_model::proof_word()).into();
+                    model.set_row_data(i, row);
+                    break;
+                }
+            }
+        });
     }
     {
         let st2 = st.clone();
@@ -1197,7 +1239,11 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
     st.borrow_mut().now = now;
     ui.set_asks(ModelRc::from(st.borrow().model.clone()));
     ui.global::<Words>().set_mono(window_model::mono_family().into());
-    ui.global::<Words>().set_proof("Touch ID".into());
+    ui.global::<Words>().set_proof(window_model::proof_word().into());
+    ui.global::<Words>().set_accept(ux::ACCEPT.into());
+    ui.global::<Words>().set_withdraw(ux::WITHDRAW.into());
+    ui.global::<Words>().set_ask_again(ux::ASK_AGAIN.into());
+    ui.global::<Words>().set_try_again(ux::TRY_AGAIN.into());
     {
         // The signed requests this device may answer, in the fixture's order
         // (the one request model): the same cards a live popover shows.
@@ -1237,7 +1283,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
         && let Some(arr) = req["access_requests"].as_array_mut()
     {
         // The status line under the list is the state's point: one card.
-        arr.retain(|r| r["request_id"] == "7f3a9c1e04ab");
+        arr.retain(|r| r["request_id"] == "7f3a9c1e04ab0000000000000000000000000000000000000000000000000000");
     }
     let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
     // A signed request's key, by its id: the first is -1, in card order.
@@ -1247,13 +1293,13 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     };
     let key_of = |id: &str| card_ids.iter().position(|x| x == id).map(|i| (-(i as i64 + 1)) as u64);
     let focus = match key {
-        "notif" | "answered" => key_of("7f3a9c1e04ab"),
-        "person" | "choosing" => key_of("b20d64a7c19e"),
-        "override" => key_of("e91c0f53a2b4"),
-        "other" | "touch" | "cancelledproof" => key_of("4c8d2e10f7a2"),
-        "unavailable" => key_of("5d0e11c2aa77"),
+        "notif" | "answered" => key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000"),
+        "person" | "choosing" => key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"),
+        "override" => key_of("e91c0f53a2b40000000000000000000000000000000000000000000000000000"),
+        "other" | "touch" | "cancelledproof" => key_of("4c8d2e10f7a20000000000000000000000000000000000000000000000000000"),
+        "unavailable" => key_of("5d0e11c2aa770000000000000000000000000000000000000000000000000000"),
         "files" => None,
-        _ => key_of("7f3a9c1e04ab"),
+        _ => key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000"),
     };
     let status = (key == "answered").then(|| {
         let on = tunlion_desktop_common::request_ux::CaseFirst::to_lowercase_first(window_model::this_word());
@@ -1292,7 +1338,7 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
             a.choosing_open = true;
         }),
         "touch" => set_row(&asks, 3, |a| a.step = "touch".into()),
-        "cancelledproof" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled("Touch ID").into()),
+        "cancelledproof" => set_row(&asks, 3, |a| a.owner_why = ux::proof_cancelled(window_model::proof_word()).into()),
         "files" => {
             // A file offer (send-as-request, not built): drawn only in a
             // preview render.

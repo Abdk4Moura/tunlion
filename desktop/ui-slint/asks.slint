@@ -385,8 +385,8 @@ export component AskCard inherits Rectangle {
                 }
             }
             if root.ask.kind == 1: Button {
-                text: "Accept";
-                spoken: "Accept " + root.ask.what + " from " + root.ask.peer;
+                text: Words.accept;
+                spoken: Words.accept + " " + root.ask.what + " from " + root.ask.peer;
                 kind: root.ask.focused ? ButtonKind.primary : ButtonKind.secondary;
                 enabled: !root.ask.locked;
                 clicked => {

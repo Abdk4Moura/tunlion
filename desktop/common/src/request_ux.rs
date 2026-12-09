@@ -48,6 +48,9 @@ pub enum Verb {
     Shell { as_root: bool },
     Folders,
     Files,
+    /// A capability the cards do not know (a newer one, or a malformed
+    /// row). It is never named as a shell: it says "connect to a service".
+    Service,
 }
 
 impl Verb {
@@ -64,12 +67,14 @@ impl Verb {
     }
 
     /// The CLI's capability word (`shell`, `mount`, `transfer`), for the
-    /// answer's `--allow`.
+    /// answer's `--allow`. Empty for [`Verb::Service`]: it is a display
+    /// word, never an answer.
     pub fn capability(self) -> &'static str {
         match self {
             Verb::Shell { .. } => "shell",
             Verb::Folders => "mount",
             Verb::Files => "transfer",
+            Verb::Service => "",
         }
     }
 
@@ -79,26 +84,36 @@ impl Verb {
             Verb::Shell { .. } => "shell",
             Verb::Folders => "folders",
             Verb::Files => "files",
+            Verb::Service => "",
         }
     }
 
-    /// `open a shell`, `open a shell as root`, `open folders`, `send files`.
+    /// A display verb for any capability: a known one, else [`Verb::Service`]
+    /// (never a shell the ask did not name).
+    pub fn any_of(capability: &str) -> Verb {
+        Verb::of(capability).unwrap_or(Verb::Service)
+    }
+
+    /// `open a shell`, `open a shell as root`, `open folders`, `send files`,
+    /// `connect to a service`.
     pub fn words(self) -> String {
         match self {
             Verb::Shell { as_root: false } => "open a shell".into(),
             Verb::Shell { as_root: true } => "open a shell as root".into(),
             Verb::Folders => "open folders".into(),
             Verb::Files => "send files".into(),
+            Verb::Service => "connect to a service".into(),
         }
     }
 
-    /// `a shell`, `a root shell`, `folders`, `files`.
+    /// `a shell`, `a root shell`, `folders`, `files`, `a service`.
     pub fn what(self) -> String {
         match self {
             Verb::Shell { as_root: false } => "a shell".into(),
             Verb::Shell { as_root: true } => "a root shell".into(),
             Verb::Folders => "folders".into(),
             Verb::Files => "files".into(),
+            Verb::Service => "a service".into(),
         }
     }
 
@@ -132,17 +147,60 @@ pub enum Route {
 }
 
 // ---------------------------------------------------------------------------
+// Untrusted text.
+
+/// Longest text from an ask, a note or a signed request a card or a
+/// notification shows.
+pub const MAX_SHOWN: usize = 120;
+
+/// Text from a signed request, an ask or a note, made safe to draw: control
+/// characters (so no newline, tab or terminal escape), bidirectional
+/// controls and zero-width characters are dropped, and the length is capped
+/// (with `...`). The CLI's access screens apply the same rule to their
+/// output (`cli/src/access_target.rs`'s `shown`); the desktop applies it
+/// again before drawing, so a name or note cannot draw another line,
+/// reorder the text around it, or hide what it says, whatever wrote the
+/// store. Pure.
+pub fn shown(s: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{00ad}' // soft hyphen
+                    | '\u{061c}' // Arabic letter mark
+                    | '\u{180e}' // Mongolian vowel separator
+                    | '\u{200b}'..='\u{200f}' // zero-width space/joiners, LRM/RLM
+                    | '\u{202a}'..='\u{202e}' // bidi embeddings/overrides
+                    | '\u{2060}'..='\u{2069}' // word joiner, invisible operators, bidi isolates
+                    | '\u{feff}' // zero-width no-break space
+            )
+    };
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for c in s.chars().filter(|c| !hidden(*c)) {
+        kept += 1;
+        if kept <= MAX_SHOWN {
+            out.push(c);
+        }
+    }
+    if kept > MAX_SHOWN {
+        out.push_str("...");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // The card's lines (spec 2.3, order: title, sub, until, note, context,
 // holds, lockdown, warn, buttons).
 
 /// `{asker} asks to {verb}`.
 pub fn title(asker: &str, verb: Verb) -> String {
-    format!("{asker} asks to {}", verb.words())
+    format!("{} asks to {}", shown(asker), verb.words())
 }
 
 /// `on {on} · {kind_word} · asked {ago}` then ` · {wants}` when present.
 pub fn sub(on: &str, kind: Kind, ago: &str, wants: Option<&str>) -> String {
-    let mut s = format!("on {on} · {} · asked {ago}", kind.word());
+    let mut s = format!("on {} · {} · asked {ago}", shown(on), kind.word());
     let w = wants_phrase(wants);
     if !w.is_empty() {
         s.push_str(" · ");
@@ -155,7 +213,7 @@ pub fn sub(on: &str, kind: Kind, ago: &str, wants: Option<&str>) -> String {
 /// (no "asked": the refusal filed it a moment ago), plus wants when the ask
 /// named one.
 pub fn sub_one_touch(on: &str, wants: Option<&str>) -> String {
-    let mut s = format!("on {on} · your device · just now");
+    let mut s = format!("on {} · your device · just now", shown(on));
     let w = wants_phrase(wants);
     if !w.is_empty() {
         s.push_str(" · ");
@@ -167,7 +225,7 @@ pub fn sub_one_touch(on: &str, wants: Option<&str>) -> String {
 /// The target in a sentence: `this Mac` when the target is here, else its
 /// name.
 pub fn on(target: &str, target_is_here: bool, here: &str) -> String {
-    if target_is_here { here.to_lowercase_first() } else { target.to_string() }
+    if target_is_here { here.to_lowercase_first() } else { shown(target) }
 }
 
 /// `wants 3 days`, `wants no end`, `wants a length it named`; empty when the
@@ -195,30 +253,32 @@ pub fn until_line(len: &str, end: &str) -> String {
 
 /// `"{note}"`: the asker's words as theirs, on their own line (W8).
 pub fn note_line(note: &str) -> String {
-    format!("\"{note}\"")
+    // Straight quotes around the asker's words; a quote inside them is
+    // doubled so the note cannot end early and write outside its line.
+    format!("\"{}\"", shown(note).replace('"', "\"\""))
 }
 
 /// kind 2 only: why it came to you.
 pub fn context_line(route: Route, target: &str, target_headless: bool) -> String {
     match route {
-        Route::Primary if target_headless => format!("Nobody answers on {target}, so it came to you."),
+        Route::Primary if target_headless => format!("Nobody answers on {}, so it came to you.", shown(target)),
         // The owner's override, and a primary card whose target does have a
         // person: the target can answer it, and so can the owner.
-        Route::Primary | Route::TargetPerson => format!("{target} can answer this itself, or you confirm as the owner."),
+        Route::Primary | Route::TargetPerson => format!("{} can answer this itself, or you confirm as the owner.", shown(target)),
         _ => String::new(),
     }
 }
 
 /// `{asker} already has this until {holds_end}. Accepting moves the end.`
 pub fn holds_line(asker: &str, holds_end: &str) -> String {
-    format!("{asker} already has this until {holds_end}. Accepting moves the end.")
+    format!("{} already has this until {holds_end}. Accepting moves the end.", shown(asker))
 }
 
 /// The one inline warning, or none.
 pub fn warn(verb: Verb, asker: &str, on: &str, kind: Kind) -> String {
     match verb {
-        Verb::Shell { as_root: true } => format!("This shell runs as root: {asker} can change anything on {on}."),
-        Verb::Shell { as_root: false } if kind != Kind::YourDevice => format!("A shell lets {asker} do anything you can on {on}."),
+        Verb::Shell { as_root: true } => format!("This shell runs as root: {} can change anything on {}.", shown(asker), shown(on)),
+        Verb::Shell { as_root: false } if kind != Kind::YourDevice => format!("A shell lets {} do anything you can on {}.", shown(asker), shown(on)),
         _ => String::new(),
     }
 }
@@ -226,7 +286,7 @@ pub fn warn(verb: Verb, asker: &str, on: &str, kind: Kind) -> String {
 /// `{on} is in lockdown. If you accept, it counts once lockdown is off.`
 /// (first letter capitalised: `on` is `this Mac` in a sentence).
 pub fn lockdown_line(on: &str) -> String {
-    format!("{} is in lockdown. If you accept, it counts once lockdown is off.", on.to_uppercase_first())
+    format!("{} is in lockdown. If you accept, it counts once lockdown is off.", shown(on).to_uppercase_first())
 }
 
 /// `Decline`; `Cancel` on the asker's own one-touch card.
@@ -269,6 +329,15 @@ pub fn proof_unavailable(word: &str) -> &'static str {
     }
 }
 
+/// The fail-closed line when the card cannot name the proof at hand (an
+/// unknown `proofs` value, or none where one is needed): nothing can be
+/// confirmed here, and the button stays off.
+pub const PROOF_UNKNOWN: &str = "This device can't confirm this request right now.";
+
+/// The fail-closed line for a capability this build does not know how to
+/// answer: the card says so and its button stays off.
+pub const CANNOT_ANSWER: &str = "This version can't answer this request.";
+
 // ---------------------------------------------------------------------------
 // Outcomes (spec 2.4).
 
@@ -291,8 +360,8 @@ impl Done {
         match self {
             Done::Accepted { len } => format!("Accepted for {}", len_word(len)),
             Done::Declined => "Declined".into(),
-            Done::AcceptedOn { device } => format!("Accepted on {device}"),
-            Done::DeclinedOn { device } => format!("Declined on {device}"),
+            Done::AcceptedOn { device } => format!("Accepted on {}", shown(device)),
+            Done::DeclinedOn { device } => format!("Declined on {}", shown(device)),
             Done::Withdrawn => "Withdrawn".into(),
             Done::Expired => "Expired".into(),
             Done::Superseded => "Replaced by a newer request".into(),
@@ -308,7 +377,7 @@ impl Done {
 
 /// `Accepted. {asker} can {verb} on {on} until {end_granted}.`
 pub fn accepted_result(asker: &str, verb: Verb, on: &str, end_granted: &str) -> String {
-    format!("Accepted. {asker} can {} on {on} until {end_granted}.", verb.words())
+    format!("Accepted. {} can {} on {} until {end_granted}.", shown(asker), verb.words(), shown(on))
 }
 
 /// `Declined. Nothing was granted.`
@@ -316,7 +385,7 @@ pub const DECLINED_RESULT: &str = "Declined. Nothing was granted.";
 
 /// `{asker}'s request is no longer waiting. Nothing was granted.`
 pub fn gone_result(asker: &str) -> String {
-    format!("{asker}'s request is no longer waiting. Nothing was granted.")
+    format!("{}'s request is no longer waiting. Nothing was granted.", shown(asker))
 }
 
 /// The background service did not answer a read.
@@ -328,7 +397,7 @@ pub const SERVICE_READ_RESULT: &str = "The background service didn't answer, so 
 /// `Couldn't confirm that {asker}'s request was {accepted|declined}. Check
 /// the Requests page.`
 pub fn unconfirmed_result(asker: &str, accepted: bool) -> String {
-    format!("Couldn't confirm that {asker}'s request was {}. Check the Requests page.", if accepted { "accepted" } else { "declined" })
+    format!("Couldn't confirm that {}'s request was {}. Check the Requests page.", shown(asker), if accepted { "accepted" } else { "declined" })
 }
 
 // ---------------------------------------------------------------------------
@@ -337,22 +406,22 @@ pub fn unconfirmed_result(asker: &str, accepted: bool) -> String {
 /// `{holder}`, from the route and who owns it.
 pub fn holder(route: Route, target: &str, primary: &str, holder_is_mine: bool, holder_owner_name: Option<&str>) -> String {
     match route {
-        Route::Primary if holder_is_mine => format!("{primary} (your primary device)"),
+        Route::Primary if holder_is_mine => format!("{} (your primary device)", shown(primary)),
         Route::Primary => match holder_owner_name {
-            Some(n) => format!("{n}'s primary device"),
-            None => format!("the owner of {target}"),
+            Some(n) => format!("{}'s primary device", shown(n)),
+            None => format!("the owner of {}", shown(target)),
         },
-        _ if holder_is_mine => target.to_string(),
+        _ if holder_is_mine => shown(target),
         _ => match holder_owner_name {
-            Some(n) => format!("{n} on {target}"),
-            None => target.to_string(),
+            Some(n) => format!("{} on {}", shown(n), shown(target)),
+            None => shown(target),
         },
     }
 }
 
 /// `Waiting for {holder} to accept.`
 pub fn waiting_line(holder: &str) -> String {
-    format!("Waiting for {holder} to accept.")
+    format!("Waiting for {} to accept.", shown(holder))
 }
 
 /// The CLI's live line adds the key (C14):
@@ -363,29 +432,29 @@ pub fn waiting_line_cli(holder: &str) -> String {
 
 /// `{holder_device} is offline. It sees this request when it is back.`
 pub fn holder_offline(holder_device: &str) -> String {
-    format!("{holder_device} is offline. It sees this request when it is back.")
+    format!("{} is offline. It sees this request when it is back.", shown(holder_device))
 }
 
 /// `{holder} accepted. You can {verb} on {target} until {end_granted}.`
 pub fn accepted_asker(holder: &str, verb: Verb, target: &str, end_granted: &str) -> String {
-    format!("{holder} accepted. You can {} on {target} until {end_granted}.", verb.words())
+    format!("{} accepted. You can {} on {} until {end_granted}.", shown(holder), verb.words(), shown(target))
 }
 
 /// `{holder} accepted for {len_granted} (you asked for {dur}). You can
 /// {verb} on {target} until {end_granted}.`
 pub fn accepted_shorter(holder: &str, len_granted: &str, dur: &str, verb: Verb, target: &str, end_granted: &str) -> String {
-    format!("{holder} accepted for {len_granted} (you asked for {dur}). You can {} on {target} until {end_granted}.", verb.words())
+    format!("{} accepted for {len_granted} (you asked for {dur}). You can {} on {} until {end_granted}.", shown(holder), verb.words(), shown(target))
 }
 
 /// `{holder} accepted, but {target} is in lockdown, so it refuses this
 /// until lockdown is off there. To turn it off, run on {target}:  {cmd}`
 pub fn accepted_lockdown(holder: &str, target: &str, cmd: &str) -> String {
-    format!("{holder} accepted, but {target} is in lockdown, so it refuses this until lockdown is off there. To turn it off, run on {target}:  {cmd}")
+    format!("{} accepted, but {} is in lockdown, so it refuses this until lockdown is off there. To turn it off, run on {}:  {cmd}", shown(holder), shown(target), shown(target))
 }
 
 /// `{holder} declined. Nothing was granted.`
 pub fn declined_asker(holder: &str) -> String {
-    format!("{holder} declined. Nothing was granted.")
+    format!("{} declined. Nothing was granted.", shown(holder))
 }
 
 /// `Withdrawn. Nothing was granted.`
@@ -393,7 +462,7 @@ pub const WITHDRAWN_RESULT: &str = "Withdrawn. Nothing was granted.";
 
 /// `{holder} didn't answer within {ttl}. Nothing was granted.`
 pub fn expired_asker(holder: &str, ttl: &str) -> String {
-    format!("{holder} didn't answer within {ttl}. Nothing was granted.")
+    format!("{} didn't answer within {ttl}. Nothing was granted.", shown(holder))
 }
 
 /// `A newer request for this replaced it.`
@@ -405,21 +474,24 @@ pub const SUPERSEDED_RESULT: &str = "A newer request for this replaced it.";
 /// The lockdown refusal's first line (spec 2.6). Ships with W6, the
 /// lockdown-off command.
 pub fn lockdown_refusal(target: &str, cmd: &str) -> String {
-    format!("{target} is in lockdown, so it refuses shells and folders. Only someone at {target} can turn lockdown off, by running there:  {cmd}")
+    format!("{} is in lockdown, so it refuses shells and folders. Only someone at {} can turn lockdown off, by running there:  {cmd}", shown(target), shown(target))
 }
 
 /// `Sending files still works:  tunlion send <file> --to {target}`
 pub fn lockdown_files(target: &str) -> String {
-    format!("Sending files still works:  tunlion send <file> --to {target}")
+    format!("Sending files still works:  tunlion send <file> --to {}", shown(target))
 }
 
 /// The device page's refused line: `You can't {verb} on {target} yet.`
 pub fn cant_yet(verb: Verb, target: &str) -> String {
-    format!("You can't {} on {target} yet.", verb.words())
+    format!("You can't {} on {} yet.", verb.words(), shown(target))
 }
 
 pub const NOTHING_WAITING: &str = "Nothing is waiting on you.";
 pub const NOTHING_WAITING_SUB: &str = "New requests show here and as a notification.";
+pub const ACCEPT: &str = "Accept";
+pub const WITHDRAW: &str = "Withdraw";
+pub const ASK_AGAIN: &str = "Ask again";
 pub const TRY_AGAIN: &str = "Try again";
 
 /// `Lengths`, the length list's name.
@@ -429,12 +501,12 @@ pub const LENGTHS: &str = "Lengths";
 
 /// `Details for {asker}'s request, in the window`
 pub fn details_spoken(asker: &str) -> String {
-    format!("Details for {asker}'s request, in the window")
+    format!("Details for {}'s request, in the window", shown(asker))
 }
 
 /// `Decline {asker}'s request to {verb}`
 pub fn decline_spoken(asker: &str, verb: Verb) -> String {
-    format!("Decline {asker}'s request to {}", verb.words())
+    format!("Decline {}'s request to {}", shown(asker), verb.words())
 }
 
 /// `Cancel, nothing is signed`
@@ -442,7 +514,7 @@ pub const CANCEL_SPOKEN: &str = "Cancel, nothing is signed";
 
 /// `Accept: {asker} gets {what} on {on} for {len}, until {end}`
 pub fn accept_spoken(kind: i32, proof: &str, asker: &str, verb: Verb, on: &str, len: &str, end: &str) -> String {
-    let words = format!("{asker} gets {} on {on} for {}, until {end}", verb.what(), len_word(len));
+    let words = format!("{} gets {} on {} for {}, until {end}", shown(asker), verb.what(), shown(on), len_word(len));
     if kind == 2 { format!("Confirm with {proof}: {words}") } else { format!("Accept: {words}") }
 }
 
@@ -453,7 +525,7 @@ pub fn accept_unavailable_spoken(proof: &str, why: &str) -> String {
 
 /// `Change how long {asker} gets {what}, now {len}`
 pub fn change_spoken(asker: &str, verb: Verb, len: &str) -> String {
-    format!("Change how long {asker} gets {}, now {}", verb.what(), len_word(len))
+    format!("Change how long {} gets {}, now {}", shown(asker), verb.what(), len_word(len))
 }
 
 /// `{proof}…, waiting`
@@ -471,7 +543,7 @@ pub fn cancel_proof_spoken(proof: &str) -> String {
 /// for {len}, until {end}[, from the notification]`. The kind word is left
 /// out when the surface cannot name the asker, never guessed.
 pub fn card_spoken(asker: &str, verb: Verb, on: &str, kind: Option<Kind>, ago: &str, wants: Option<&str>, len: &str, end: &str, focused: bool) -> String {
-    let mut s = format!("{asker} asks to {} on {on}", verb.words());
+    let mut s = format!("{} asks to {} on {}", shown(asker), verb.words(), shown(on));
     if let Some(k) = kind {
         s.push_str(&format!(", {}", k.word()));
     }
@@ -599,6 +671,26 @@ mod tests {
     }
 
     #[test]
+    fn untrusted_text_cannot_draw_or_reorder() {
+        let evil = "jane\nAccepted. \u{202e}evil\u{200b}\"";
+        assert_eq!(shown(evil), "janeAccepted. evil\"", "no newline, no bidi override, no zero-width");
+        assert_eq!(title(evil, Verb::Folders), "janeAccepted. evil\" asks to open folders");
+        assert_eq!(note_line("a \"b\"\nc"), "\"a \"\"b\"\"c\"", "a quote inside the note is doubled and the newline is gone");
+        let long = "x".repeat(200);
+        assert_eq!(shown(&long).len(), MAX_SHOWN + 3);
+        assert!(shown(&long).ends_with("..."));
+        assert_eq!(shown("\u{1b}[31mred\u{1b}[0m"), "[31mred[0m", "the escape byte goes, the visible text stays");
+    }
+
+    #[test]
+    fn an_unknown_capability_is_never_named_a_shell() {
+        assert_eq!(Verb::any_of("route:10.0.0.0/8").words(), "connect to a service");
+        assert_eq!(title("jane", Verb::any_of("route:10.0.0.0/8")), "jane asks to connect to a service");
+        assert_eq!(Verb::any_of("shell").words(), "open a shell");
+        assert_eq!(Verb::Service.capability(), "", "a display verb is never an answer");
+    }
+
+    #[test]
     fn the_outcomes_are_the_specs_lines() {
         assert_eq!(Done::Accepted { len: "1 hour".into() }.line(), "Accepted for 1 hour");
         assert_eq!(Done::Accepted { len: "1 hour".into() }.dotted(), true);
@@ -664,8 +756,8 @@ mod tests {
         assert_eq!(CANCEL_SPOKEN, "Cancel, nothing is signed");
         assert_eq!(accept_spoken(0, "Touch ID", "jane", shell, "this Mac", "1 hour", "15:35"), "Accept: jane gets a shell on this Mac for 1 hour, until 15:35");
         assert_eq!(
-            accept_spoken(2, "Touch ID", "dvps", shell, "pop-os", "1 hour", "15:35"),
-            "Confirm with Touch ID: dvps gets a shell on pop-os for 1 hour, until 15:35"
+            accept_spoken(2, "Touch ID", "dvps", shell, "build-server", "1 hour", "15:35"),
+            "Confirm with Touch ID: dvps gets a shell on build-server for 1 hour, until 15:35"
         );
         assert_eq!(accept_unavailable_spoken("Touch ID", "Touch ID isn't available right now."), "Confirm with Touch ID, not available now: Touch ID isn't available right now.");
         assert_eq!(change_spoken("jane", shell, "1 hour"), "Change how long jane gets a shell, now 1 hour");
@@ -742,6 +834,12 @@ mod tests {
             NOTHING_WAITING.into(),
             NOTHING_WAITING_SUB.into(),
             TRY_AGAIN.into(),
+            ACCEPT.into(),
+            WITHDRAW.into(),
+            ASK_AGAIN.into(),
+            PROOF_UNKNOWN.into(),
+            CANNOT_ANSWER.into(),
+            title("jane", Verb::Service),
             details_spoken("jane"),
             decline_spoken("jane", shell),
             CANCEL_SPOKEN.into(),

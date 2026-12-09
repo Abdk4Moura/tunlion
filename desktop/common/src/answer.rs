@@ -50,6 +50,12 @@ pub struct AnswerRequest {
     /// `requests approve|deny <id> -y`, and `id` above is 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
+    /// The signed request asks for a root shell (never a different ask).
+    #[serde(default)]
+    pub as_root: bool,
+    /// The signed request is this device's own: deny is the withdraw.
+    #[serde(default)]
+    pub mine: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,16 +94,28 @@ pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
     crate::length::lengths(wants).iter().any(|(v, _)| v == pick)
 }
 
+/// Is `id` a signed request's id as `requests approve|deny` takes it: 64
+/// hex digits. A shorter, longer or non-hex string is never passed to the
+/// CLI (a `-` in it would read as a flag).
+pub fn request_id_ok(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Does a fresh read still list this signed request, pending, as the card
 /// saw it? The one request model's rule: `request_id`, `asker_device`,
-/// `capability` and the asked length, and still `pending`; anything else
-/// counts for nothing (REQ-STALE).
+/// `capability`, `as_root`, `mine` and the asked length, and still
+/// `pending`; anything else counts for nothing (REQ-STALE).
 fn same_signed(req: &AnswerRequest, id: &str, fresh: &RequestsReport) -> bool {
+    if !request_id_ok(id) {
+        return false;
+    }
     let Some(cap) = ux::Verb::of(&req.capability) else { return false };
     fresh.access_requests.iter().any(|r| {
         r.request_id == id
             && r.asker_device == req.peer
             && ux::Verb::of(&r.capability).map(ux::Verb::wire) == Some(cap.wire())
+            && r.as_root == req.as_root
+            && r.mine == req.mine
             && r.wants == req.wants
             && r.status == "pending"
     })
@@ -112,7 +130,7 @@ fn same_signed(req: &AnswerRequest, id: &str, fresh: &RequestsReport) -> bool {
 /// any length not on the card.
 pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
-        return Err(req.result(Outcome::Gone, format!("That press on {}'s request is too old to act on. Nothing was done.", req.peer)));
+        return Err(req.result(Outcome::Gone, format!("That press on {}'s request is too old to act on. Nothing was done.", ux::shown(&req.peer))));
     }
     let Some(fresh) = fresh else {
         return Err(req.result(Outcome::NoAnswer, ux::SERVICE_RESULT.into()));
@@ -121,11 +139,15 @@ pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today
         if !same_signed(req, id, fresh) {
             return Err(req.result(Outcome::Gone, ux::gone_result(&req.peer)));
         }
+        if req.mine && req.accept {
+            // The asker's own request has no accept: deny is the withdraw.
+            return Err(req.result(Outcome::Gone, ux::gone_result(&req.peer)));
+        }
         if !req.accept {
             return Ok(vec!["requests".into(), "deny".into(), id.to_string(), "-y".into()]);
         }
         if !pick_ok(req.wants.as_deref(), &req.pick) || req.pick == "never" {
-            return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", req.peer)));
+            return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", ux::shown(&req.peer))));
         }
         let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
         return Ok(vec!["requests".into(), "approve".into(), id.to_string(), "--for".into(), dur, "-y".into()]);
@@ -231,6 +253,7 @@ pub fn cap_word(c: &str) -> String {
     match c {
         "transfer" => "files".into(),
         "mount" => "folders".into(),
+        "" => "access".into(),
         _ if c.starts_with("route") => c.replacen(':', " ", 1),
         _ => c.into(),
     }
@@ -239,7 +262,7 @@ pub fn cap_word(c: &str) -> String {
 /// The confirmation when the CLI said nothing: what was asked for.
 pub fn applied_line(me: &str, peer: &str, cap: &str, pick: &str) -> String {
     let how = if pick == "today" { "until midnight".to_string() } else { format!("for {}", crate::length::window_words(pick)) };
-    format!("Applied on {me}. {peer} can use {} {how}.", cap_word(cap))
+    format!("Applied on {}. {} can use {} {how}.", ux::shown(me), ux::shown(peer), cap_word(cap))
 }
 
 pub const DECLINED_LINE: &str = ux::DECLINED_RESULT;
@@ -278,8 +301,8 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
                 "access_requests": [{
-                    "request_id": "9f2c0a1b7e", "asker_name": "dvps", "asker_device": "dvps",
-                    "asker_kind": "your_device", "capability": capability, "target": "pop-os",
+                    "request_id": "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "asker_name": "dvps", "asker_device": "dvps",
+                    "asker_kind": "your_device", "capability": capability, "target": "build-server",
                     "target_is_here": false, "wants": wants, "asked_at": 900, "expires_at": 9000,
                     "note": null, "mine": false, "route": "primary", "holder_device": "dvps",
                     "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": status,
@@ -291,14 +314,14 @@ mod tests {
         let pending = report("pending", "shell", Some("1h"));
         let mut r = req(true, "1h");
         r.id = 0;
-        r.request = Some("9f2c0a1b7e".into());
+        r.request = Some("9f2c0a1b7e000000000000000000000000000000000000000000000000000000".into());
         r.capability = "shell".into();
         r.wants = Some("1h".into());
         r.peer = "dvps".into();
-        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "approve", "9f2c0a1b7e", "--for", "1h", "-y"]);
+        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "approve", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "--for", "1h", "-y"]);
         assert_eq!(plan(&req(false, "1h"), Some(&pending), 1001, 60).unwrap_err().outcome, Outcome::Gone, "the unsigned shape names no ask");
         r.accept = false;
-        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e", "-y"]);
+        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "-y"]);
         // Answered, withdrawn or superseded elsewhere: nothing runs.
         for status in ["accepted", "declined", "withdrawn", "expired", "superseded"] {
             let e = plan(&req_with(&r, true), Some(&report(status, "shell", Some("1h"))), 1001, 60).unwrap_err();
@@ -317,6 +340,49 @@ mod tests {
         never.pick = "never".into();
         assert!(plan(&never, Some(&pending), 1001, 60).is_err());
         assert!(plan(&r, None, 1001, 60).is_err(), "no read, nothing run");
+    }
+
+    /// The same id, asker and capability is not the same ask when it is for
+    /// a root shell or when it is this device's own: nothing runs.
+    #[test]
+    fn root_and_mine_are_part_of_the_same_ask() {
+        let report = |root: bool, mine: bool| -> RequestsReport {
+            serde_json::from_value(serde_json::json!({
+                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
+                "access_requests": [{
+                    "request_id": "9f2c0a1b7e000000000000000000000000000000000000000000000000000000",
+                    "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
+                    "capability": "shell", "target": "build-server", "target_is_here": false,
+                    "wants": "1h", "asked_at": 900, "expires_at": 9000, "note": null,
+                    "as_root": root, "mine": mine, "route": "primary",
+                    "holder_device": "dvps", "holder_is_mine": true, "proofs": ["owner_key_touchid"],
+                    "status": "pending", "accept": null
+                }]
+            }))
+            .unwrap()
+        };
+        let mut r = req(true, "1h");
+        r.id = 0;
+        r.request = Some("9f2c0a1b7e000000000000000000000000000000000000000000000000000000".into());
+        r.capability = "shell".into();
+        r.wants = Some("1h".into());
+        r.peer = "dvps".into();
+        assert!(plan(&r, Some(&report(false, false)), 1001, 60).is_ok());
+        let mut root = req_with(&r, true);
+        root.as_root = true;
+        assert_eq!(plan(&root, Some(&report(false, false)), 1001, 60).unwrap_err().outcome, Outcome::Gone, "not the root ask");
+        root.as_root = false;
+        root.mine = true;
+        assert_eq!(plan(&root, Some(&report(false, false)), 1001, 60).unwrap_err().outcome, Outcome::Gone, "not this device's own ask");
+        assert!(plan(&root, Some(&report(false, true)), 1001, 60).is_err(), "the asker does not accept their own request");
+        root.accept = false;
+        assert_eq!(plan(&root, Some(&report(false, true)), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "-y"]);
+        // A short or non-hex id is never a request id the CLI takes.
+        for bad in ["9f2c0a1b7e", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000z", "-1"] {
+            let mut b = req_with(&r, true);
+            b.request = Some(bad.into());
+            assert_eq!(plan(&b, Some(&report(false, false)), 1001, 60).unwrap_err().outcome, Outcome::Gone, "{bad}");
+        }
     }
 
     fn req_with(r: &AnswerRequest, accept: bool) -> AnswerRequest {
@@ -354,6 +420,8 @@ mod tests {
             pick: pick.into(),
             me: "dvps".into(),
             request: None,
+            as_root: false,
+            mine: false,
         }
     }
 
