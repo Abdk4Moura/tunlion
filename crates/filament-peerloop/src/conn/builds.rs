@@ -165,6 +165,9 @@ pub(crate) enum BuildStart {
 struct StuckEpisode {
     attempts: u32,
     presence: Presence,
+    /// The no-offer count (`no_offer_once`): the rebuild's install drops the
+    /// old link, which ends it, but the ladder continues across the rebuild.
+    no_offer_once: bool,
     channel_absent: Option<u8>,
     room_absent: Option<u8>,
     digest_deferred: Option<Instant>,
@@ -613,7 +616,17 @@ impl Conn {
             ));
             return Ok(None);
         }
-        if self.direct_pending.contains_key(&peer_id) {
+        // A first establish yields to a direct attempt: the attempt owns the
+        // peer and builds WebRTC itself when it runs out. The retry ladder's
+        // rebuild does not: its WebRTC link already exists and the ladder owns
+        // it, and a direct attempt pending beside it is a parallel race (a
+        // sibling's re-dial re-arms one every few seconds). Declining here left
+        // the stuck link in place with its one-shot watchdog spent, so the
+        // ladder stopped until the direct budget ran out; where direct never
+        // works (a strict NAT or firewall) the link never came up.
+        if self.direct_pending.contains_key(&peer_id)
+            && (replace != Replace::StuckAttempt || test_hooks::disable_rebuild_beside_direct())
+        {
             return Ok(None);
         }
         if self.resil.relay_committed.contains(&peer_id) && self.links.contains_key(&peer_id) {
@@ -1209,6 +1222,7 @@ impl Conn {
         Some(StuckEpisode {
             attempts: l.attempts,
             presence: l.presence,
+            no_offer_once: self.builds.no_offer_once.contains(pid),
             channel_absent: self.digest.channel_digest_absent.get(pid).copied(),
             room_absent: self.digest.room_digest_absent.get(pid).copied(),
             digest_deferred: self.digest.digest_deferred.get(pid).copied(),
@@ -1219,6 +1233,9 @@ impl Conn {
         if let Some(l) = self.links.get_mut(pid) {
             l.attempts = episode.attempts;
             l.presence = episode.presence;
+        }
+        if episode.no_offer_once {
+            self.builds.no_offer_once.insert(pid.to_string());
         }
         if let Some(n) = episode.channel_absent {
             self.digest.channel_digest_absent.insert(pid.to_string(), n);
@@ -2199,6 +2216,17 @@ impl Conn {
                 l.attempts = attempts;
             }
             return self.on_stuck(pid, generation, "retry failed").await;
+        }
+        if !self.builds.builds.contains_key(pid)
+            && self.links.get(pid).is_some_and(|l| l.generation == generation)
+        {
+            // Nothing replaced the stuck link: the rebuild was declined. Say
+            // so, since the link's watchdog already fired and nothing else
+            // will move this ladder.
+            self.log.debug(&format!(
+                "tunlion: STALL-REBUILD-DECLINED peer={pid} attempts={attempts}: \
+                 no rebuild started for the stuck link"
+            ));
         }
         if self.builds.builds.contains_key(pid) {
             if let Some((name, secret)) = &secret {

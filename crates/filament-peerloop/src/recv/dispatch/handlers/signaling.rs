@@ -958,6 +958,17 @@ impl RecvLoop<'_> {
                 refuse_unrecognized_dial(&sio, &from, log.as_ref()).await;
                 return Ok(Step::NextPass);
             }
+            // Rig hook: hold a dialer's transport-offer for the stuck ladder
+            // instead of arming direct for it, the shape where the answering
+            // end's link sits next to a peer that dials only direct.
+            if crate::test_hooks::hold_transport_offers() && !conn.direct_pending.contains_key(&from) {
+                conn.buffer_offer(
+                    &from,
+                    (cands, srflx, peer_server_public, peer_proto, data["ch"].as_str().map(String::from)),
+                );
+                log.debug(&format!("buffering transport-offer from {from} (test hook)"));
+                return Ok(Step::NextPass);
+            }
             // Bug 2: the sender re-dialed after mid-transfer death.
             // If we don't have a DirectPending, buffer the offer and
             // replay it once start_direct creates one (same pattern as

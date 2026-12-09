@@ -2164,6 +2164,11 @@ impl Conn {
         self.digest.retired_at.remove(pid);
         if self.digest.suppressed_digest_adoptions.remove(pid) {
             self.log.debug(&format!("tunlion: retired sid {pid} signalled, adoptable again"));
+            // A retired sid that signals starts a fresh ladder. Only here:
+            // contact from a sid mid-ladder (a dialer re-sends transport-offers
+            // every few seconds) must not reset the ladder's own counts.
+            self.builds.no_offer_once.remove(pid);
+            self.builds.detour_attempts.remove(pid);
         }
     }
 
@@ -2402,6 +2407,16 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if old.is_some() {
+            // The ladder's marks end with the link that earned them, so a
+            // later link for the sid starts its own ladder. A stuck rebuild
+            // carries the no-offer count across (StuckEpisode), and a direct
+            // detour still pending keeps the rung it started from.
+            self.builds.no_offer_once.remove(pid);
+            if !self.direct_pending.contains_key(pid) {
+                self.builds.detour_attempts.remove(pid);
+            }
+        }
         if self.is_active(pid) {
             self.active = None;
         }
