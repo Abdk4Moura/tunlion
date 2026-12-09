@@ -89,10 +89,11 @@ jobs:
           kill "$toucher" || true; rm -f vk/touch
           rc=0; { echo "$assert"; sleep 1; } | "$h" >esc.json || rc=$?
           cat esc.json; test "$rc" = 1; grep -q '"reason":"cancelled"' esc.json
-          # The same with both offered: Esc cancels the key and the phone side.
+          sudo pkill -f virt-key/target/release/virt-key || true
+          # Both offered, no key plugged in: Esc ends the wait at once.
+          sleep 1
           rc=0; { echo "$anyreq"; sleep 1; } | "$h" >esc-any.json || rc=$?
           cat esc-any.json; test "$rc" = 1; grep -q '"reason":"cancelled"' esc-any.json
-          sudo pkill -f virt-key/target/release/virt-key || true
       - name: The helper keeps the PIN out of argv and the environment
         run: |
           set -euo pipefail
