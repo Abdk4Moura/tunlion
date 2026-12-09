@@ -1,0 +1,340 @@
+#lang ivy1.7
+
+# Membership and identity core of the access design: the CURRENT design at
+# d109ccafc. Identical to membership.ivy except the actions marked CURRENT,
+# which follow the code at that commit. proofs/formal/check.sh runs bounded
+# model checking here and REQUIRES each property below to be violated: the
+# model is faithful enough to find the incident.
+#
+# Checked with ivy_check (Z3). Every invariant below is proved inductive for
+# ANY number of devices, credentials, objects and steps: the model has no
+# bound, and its verification conditions fall in the decidable EPR fragment
+# (no function from time to device or credential, no function from device to
+# device), so each check ends in a proof or a concrete counterexample.
+#
+# proofs/formal/MAPPING.md maps every action to code and lists the
+# assumptions. membership_current.ivy is the design at d109ccafc, where
+# bounded model checking finds the self-eviction.
+
+# ---------------------------------------------------------------------------
+# Sorts
+
+type device      # a device key (honest or held by the adversary)
+type cred        # an owner credential (phrase, passkey, owner-device key)
+type time        # a point in time: totally ordered, unbounded, no arithmetic
+
+# ---------------------------------------------------------------------------
+# Time. No arithmetic: the unheard window and the clock-skew bound are
+# relations with exactly the monotonicity properties the argument needs, so
+# the proof holds for every window length and every skew bound.
+
+relation le(X:time, Y:time)
+axiom [le_refl] le(X,X)
+axiom [le_trans] le(X,Y) & le(Y,Z) -> le(X,Z)
+axiom [le_anti] le(X,Y) & le(Y,X) -> X = Y
+axiom [le_total] le(X,Y) | le(Y,X)
+
+individual zero : time
+axiom [zero_least] le(zero, X)
+
+# win(X,Y): Y is at least the unheard window W after X (Y >= X + W, W > 0).
+relation win(X:time, Y:time)
+axiom [win_strict] win(X,Y) -> le(X,Y) & X ~= Y
+axiom [win_later] win(X,Y) & le(Y,Z) -> win(X,Z)
+axiom [win_earlier] le(X0,X) & win(X,Y) -> win(X0,Y)
+
+# skew_ok(X,R): a clock reading X is at most real time R plus the skew bound.
+relation skew_ok(X:time, R:time)
+axiom [skew_le] le(X,R) -> skew_ok(X,R)
+axiom [skew_later] skew_ok(X,R) & le(R,R2) -> skew_ok(X,R2)
+axiom [skew_earlier] le(X0,X) & skew_ok(X,R) -> skew_ok(X0,R)
+
+# ---------------------------------------------------------------------------
+# Who is honest. The adversary holds the keys of every device that is not
+# honest (an arbitrary, unbounded subset, possibly owner-enrolled members)
+# and of every compromised credential, and it controls the network.
+# Signature unforgeability (assumption A1) is encoded by construction: an
+# object signed by a key is created only by an action of that key's holder.
+
+relation honest(D:device)
+relation compromised(C:cred)
+
+# ---------------------------------------------------------------------------
+# Global (ghost) state
+
+individual rt : time                      # real time
+function clk(D:device) : time             # D's effective now
+function heard(V:device, D:device) : time # V's own liveness evidence for D (V's clock)
+function watch(V:device) : time           # V's watch start (daemon start, wake, reconnect)
+function wake_at(V:device) : time         # ghost: when V last woke
+function expiry(D:device) : time          # D's own expiry (key or enrolment until), owner-signed
+relation asleep(D:device)
+relation down(D:device)                   # D ran `tunlion down` (ground truth)
+relation link_up(V:device, D:device)      # a live, proved link
+relation link_refused(V:device, D:device) # D reaches V but the link is refused (version, kx, proof, backoff)
+relation contact(V:device, D:device, T:time) # ghost: V observed D (live or refused) at V-time T
+relation cred_warp(V:device)              # ghost: V took a time from a compromised credential
+
+# Signed objects in existence. The network may deliver any of them to any
+# device, any number of times, in any order, after any delay, or never.
+relation left_obj(S:device, D:device, T:time) # Left{device D, at T} signed by device key S
+relation cut_obj(C:cred, D:device)            # Remove / Freeze / KeyRevoke / CredRm / Mesh-until ending D, signed by C
+relation signed_cut(C:cred)                   # ghost: C signed some destructive object
+relation time_obj(C:cred, T:time)             # a credential-signed object carrying time T (floor source)
+
+# Per-view state: what device V's engine holds and concludes.
+relation holds_left(V:device, S:device, D:device, T:time)
+relation owner_enr(V:device, S:device)  # V's rank engine: S owner-enrolled, uncut
+relation cred_live(V:device, C:cred)    # V's rank engine: C live
+relation admitted(V:device, D:device)   # D admitted (Enrol, or a recorded redemption) in V's view
+relation recorded(V:device, D:device, R:device) # R recorded D's redemption, in V's view
+relation evicted(V:device, D:device)    # membership ended by a peer departure record
+relation evicted_by(V:device, D:device, S:device, T:time) # ghost: which record did it
+relation self_departed(V:device, D:device) # ended by D's own departure (signed by D)
+relation cut(V:device, D:device)        # ended by a credential-signed object
+relation cut_by(V:device, D:device, C:cred) # ghost: which credential
+relation expired(V:device, D:device)    # ended by D's own expiry, by V's clock
+
+after init {
+    rt := zero;
+    clk(D) := zero;
+    heard(V,D) := zero;
+    watch(V) := zero;
+    wake_at(V) := zero;
+    asleep(D) := false;
+    down(D) := false;
+    link_up(V,D) := false;
+    link_refused(V,D) := false;
+    contact(V,D,T) := false;
+    cred_warp(V) := false;
+    left_obj(S,D,T) := false;
+    cut_obj(C,D) := false;
+    signed_cut(C) := false;
+    time_obj(C,T) := false;
+    holds_left(V,S,D,T) := false;
+    owner_enr(V,S) := false;
+    cred_live(V,C) := false;
+    admitted(V,D) := false;
+    recorded(V,D,R) := false;
+    evicted(V,D) := false;
+    evicted_by(V,D,S,T) := false;
+    self_departed(V,D) := false;
+    cut(V,D) := false;
+    cut_by(V,D,C) := false;
+    expired(V,D) := false;
+}
+
+# ---------------------------------------------------------------------------
+# Time and power
+
+action tick_real(t:time) = {
+    require le(rt, t);
+    rt := t;
+}
+
+# A local clock never goes back and never runs ahead of real time by more
+# than the skew bound (assumption A2). Clocks may run arbitrarily slow.
+action tick_clock(d:device, t:time) = {
+    require le(clk(d), t) & skew_ok(t, rt);
+    clk(d) := t;
+}
+
+action sleep(d:device) = {
+    asleep(d) := true;
+}
+
+# Waking takes time. FIX (HIGH-1): the watch window restarts on wake, on
+# signaling reconnect and on regaining any member link.
+action wake(d:device, t:time) = {
+    require asleep(d);
+    require le(clk(d), t) & clk(d) ~= t & skew_ok(t, rt);
+    asleep(d) := false;
+    clk(d) := t;
+    wake_at(d) := t;
+    # CURRENT: the watch start is set once at daemon start (dispatch.rs:1492).
+}
+
+# ---------------------------------------------------------------------------
+# The network: links come, go and are refused at the adversary's choice.
+
+action set_link(v:device, d:device, up:bool, refused:bool) = {
+    require ~(up & refused);
+    link_up(v,d) := up;
+    link_refused(v,d) := refused;
+}
+
+# V observes D, over a live link or as a refused attempt (D is running).
+# FIX (HIGH-2, REFUSAL-IS-NOT-SILENCE): a refused attempt is evidence of life,
+# exactly like a live link.
+action observe(v:device, d:device) = {
+    require v ~= d & ~asleep(v) & ~asleep(d) & ~down(d);
+    require link_up(v,d) | link_refused(v,d);
+    contact(v,d,clk(v)) := true;
+    # CURRENT: only a live, proved link feeds `seen` (upkeep.rs:439-446);
+    # a refused attempt leaves no trace.
+    if link_up(v,d) {
+        heard(v,d) := clk(v);
+        evicted(v,d) := false;
+        evicted_by(v,d,S,T) := false;
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Signing
+
+# An honest member's automatic departure record: its own evidence says D has
+# been unheard for the whole window, counted from its own watch start.
+action honest_left(m:device, d:device) = {
+    require honest(m) & m ~= d & ~asleep(m);
+    require win(heard(m,d), clk(m)) & win(watch(m), clk(m));
+    left_obj(m,d,clk(m)) := true;
+}
+
+# `tunlion down`: an honest device records and signs its own departure.
+action go_down(d:device) = {
+    require honest(d) & ~asleep(d);
+    down(d) := true;
+    left_obj(d,d,clk(d)) := true;
+    self_departed(d,d) := true;
+}
+
+# The adversary signs any Left with any key it holds, about anyone, at any
+# claimed time (past, present or future).
+action adv_left(a:device, d:device, t:time) = {
+    require ~honest(a);
+    left_obj(a,d,t) := true;
+}
+
+# A credential signs a destructive object about D (Remove, Freeze, KeyRevoke
+# covering D's key, CredRm of a credential D depends on, Mesh until). The
+# owner may do this at will; so may the adversary with a compromised one.
+action cred_cut(c:cred, d:device) = {
+    cut_obj(c,d) := true;
+    signed_cut(c) := true;
+}
+
+# A credential signs an object carrying a time. The owner's clock obeys A2;
+# a compromised credential may claim any time.
+action cred_time(c:cred, t:time) = {
+    require ~compromised(c) -> skew_ok(t, rt);
+    time_obj(c,t) := true;
+}
+
+# ---------------------------------------------------------------------------
+# Rank engine and admission (abstracted: any outcome). Which credentials and
+# enrolments are live under ranks is checked by proofs/access_model.py; this
+# model proves that no outcome of it lets a non-credential signer destroy.
+
+action set_owner_enr(v:device, s:device, b:bool) = {
+    owner_enr(v,s) := b;
+}
+
+action set_cred_live(v:device, c:cred, b:bool) = {
+    cred_live(v,c) := b;
+}
+
+# Enrolment with owner proof, or auth-key redemption recorded by an
+# owner-enrolled member (the adversary may record redemptions too). FIX (A9):
+# use counts are settled at first sight by the judge, so a later redemption
+# never displaces an admission.
+action admit(v:device, d:device, r:device) = {
+    require owner_enr(v,r);
+    admitted(v,d) := true;
+    recorded(v,d,r) := true;
+}
+
+# ---------------------------------------------------------------------------
+# Gossip delivery and evaluation in an honest view
+
+action deliver_left(v:device, s:device, d:device, t:time) = {
+    require left_obj(s,d,t);
+    holds_left(v,s,d,t) := true;
+}
+
+# A peer's departure record about D. FIX (CRITICAL-1/2/3): never about the
+# viewer itself; never dated after the viewer's clock; never at or before the
+# viewer's own last contact with D; and only when the viewer's own evidence
+# also says D has been unheard for the whole window.
+action evict(v:device, s:device, d:device, t:time) = {
+    require honest(v) & holds_left(v,s,d,t) & owner_enr(v,s) & s ~= d;
+    # CURRENT (engine.rs:756-760): counts when seen[d] <= at; the viewer has
+    # no seen entry for itself (access_store.rs:347-352), no bound on `at`,
+    # no window check of the viewer's own.
+    require le(heard(v,d), t);
+    evicted(v,d) := true;
+    evicted_by(v,d,s,t) := true;
+}
+
+# D's own departure record, signed by D's key: a device is believed about itself.
+action self_depart(v:device, d:device, t:time) = {
+    require honest(v) & holds_left(v,d,d,t);
+    self_departed(v,d) := true;
+}
+
+action deliver_cut(v:device, c:cred, d:device) = {
+    require honest(v) & cut_obj(c,d) & cred_live(v,c);
+    cut(v,d) := true;
+    cut_by(v,d,c) := true;
+}
+
+# A redemption stops counting when its recorder is cut (collateral, by design).
+action recorder_cut(v:device, d:device, r:device, c:cred) = {
+    require honest(v) & recorded(v,d,r) & cut_by(v,r,c);
+    cut(v,d) := true;
+    cut_by(v,d,c) := true;
+}
+
+action expire(v:device, d:device) = {
+    require honest(v) & le(expiry(d), clk(v));
+    expired(v,d) := true;
+}
+
+# Trusted time floor. FIX (MEDIUM-2): only from live credential-signed objects.
+action time_floor(v:device, c:cred, t:time) = {
+    require honest(v) & time_obj(c,t) & cred_live(v,c) & le(clk(v), t);
+    clk(v) := t;
+    if compromised(c) { cred_warp(v) := true; }
+}
+
+# CURRENT (access_store.rs:236-246): the trusted time floor also takes the
+# `at` of Left, Redeem and History objects signed by any owner-enrolled device.
+action member_floor(v:device, s:device, d:device, t:time) = {
+    require honest(v) & holds_left(v,s,d,t) & owner_enr(v,s) & le(clk(v), t);
+    clk(v) := t;
+}
+
+export tick_real
+export tick_clock
+export sleep
+export wake
+export set_link
+export observe
+export honest_left
+export go_down
+export adv_left
+export cred_cut
+export cred_time
+export set_owner_enr
+export set_cred_live
+export admit
+export deliver_left
+export evict
+export self_depart
+export deliver_cut
+export recorder_cut
+export expire
+export time_floor
+export member_floor
+
+
+# ===========================================================================
+# The same safety properties as membership.ivy, one per line. Each must FAIL.
+invariant [no_self_evict] honest(D) -> ~evicted(D,D)
+invariant [single_member_cannot_evict] honest(V) & evicted(V,D) -> V ~= D & win(heard(V,D), clk(V))
+invariant [live_link_not_lapsed] honest(V) & heard(V,D) = clk(V) -> ~evicted(V,D)
+invariant [refusal_not_silence_sign] honest(M) & M ~= D & left_obj(M,D,T) & contact(M,D,T0) & le(T0,T) & T0 ~= T -> win(T0,T)
+invariant [sleep_safe] honest(M) & M ~= D & left_obj(M,D,T) & le(wake_at(M),T) -> win(wake_at(M),T)
+invariant [identity_owner_only] honest(D) & (evicted(D,D) | self_departed(D,D) | cut(D,D) | expired(D,D)) -> (exists C. cut_by(D,D,C) & signed_cut(C)) | le(expiry(D), clk(D)) | down(D)
+invariant [no_future_or_backdated_left] honest(V) & evicted_by(V,D,S,T) -> le(T, clk(V)) & ~le(T, heard(V,D))
+invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
+invariant [no_self_evict_by_honest_member] honest(D) & honest(S) -> ~evicted_by(D,D,S,T)
