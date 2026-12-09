@@ -16,8 +16,17 @@ interface TunlionCore {
     suspend fun receiveCode(code: String): CoreResult
     /** Ask the shared core to read an invitation. Kotlin never parses or validates the bytes. */
     suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult
-    /** Join with the exact bytes the core previewed. Blocking work runs off the main thread. */
-    suspend fun joinInvitation(bytes: ByteArray, name: String): CoreResult
+    /**
+     * Join with the exact bytes the core previewed. Blocking work runs off the main thread.
+     * A signed own-device invitation returns the core's consent question, which the UI must
+     * put to this phone's person before anything else (see [answerOwner]).
+     */
+    suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
+    /**
+     * The person's answer to the join's consent question. Only an explicit yes lets this
+     * phone take that owner's mesh; anything else, including leaving the screen, is a no.
+     */
+    suspend fun answerOwner(yes: Boolean): CoreOwnerAnswer
     /** One device's typed local policy. Local read only; no network work. */
     suspend fun devicePolicy(name: String): CoreDevicePolicyResult
     /** Remove one device record on this phone. The core writes the key block first. Local only. */
@@ -218,6 +227,18 @@ enum class InvitationRelationship { ORDINARY_PAIR, OWN_DEVICE, OTHER_PERSON, TEM
 sealed interface InvitationPreviewResult {
     data class Previewed(val preview: InvitationPreview) : InvitationPreviewResult
     data class Failed(val failure: CoreResult.Failure) : InvitationPreviewResult
+}
+
+/** One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none is due. */
+sealed interface CoreJoinOutcome {
+    data class Joined(val ownerConsent: String?) : CoreJoinOutcome
+    data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
+}
+
+/** The core's receipt for an owner consent answer. `recorded` is true only after a yes it stored. */
+sealed interface CoreOwnerAnswer {
+    data class Answered(val recorded: Boolean) : CoreOwnerAnswer
+    data class Failed(val failure: CoreResult.Failure) : CoreOwnerAnswer
 }
 
 sealed interface CoreResult {

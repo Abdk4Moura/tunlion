@@ -180,12 +180,28 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
      * Join on the core's engine slot with the caller's exact bytes. The core
      * re-verifies the token and its expiry; this adapter decides nothing.
      */
-    override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreResult = runTransfer {
+    override suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome {
+        // The core's own question for a signed own-device invitation, verbatim.
+        var ownerConsent: String? = null
+        val result = runTransfer {
+            try {
+                ownerConsent = session.joinInvitation(bytes, name, null).ownerConsent
+                CoreResult.Success
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: CoreException) { coreFailure(error) }
+        }
+        return when (result) {
+            CoreResult.Success -> CoreJoinOutcome.Joined(ownerConsent)
+            is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
+        }
+    }
+
+    /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
+    override suspend fun answerOwner(yes: Boolean): CoreOwnerAnswer = withContext(Dispatchers.IO) {
         try {
-            session.joinInvitation(bytes, name, null)
-            CoreResult.Success
+            CoreOwnerAnswer.Answered(session.answerOwner(yes))
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: CoreException) { coreFailure(error) }
+        catch (error: CoreException) { CoreOwnerAnswer.Failed(coreFailure(error)) }
     }
 
     /** Invitation errors carry the core's own text. Show it verbatim. */
