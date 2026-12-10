@@ -271,6 +271,25 @@ impl RecvLoop<'_> {
             &pid,
             ports.identity.fleet_rv().as_deref(),
         );
+        // Asked only for another owner's hello on a fleet-shaped link: the key
+        // that hello proved on THIS link, when its certificate VERIFIES as
+        // another owner's (signed by the user key it names, which is not
+        // ours), and this device's access mesh counts that key. Read from the
+        // snapshot published off the loop: never the store or its file lock
+        // here. A hello of this owner never reaches this; an unverifiable
+        // certificate is not "another owner" and is handled as before.
+        let vouched_key: Option<[u8; 32]> = if sibling_link && cross_owner {
+            owner.as_ref().and_then(|mine| {
+                let now_s = identity::now_secs();
+                hello_cbs
+                    .iter()
+                    .find_map(|cb| fleet::other_owner_hello(&v, cb, mine, now_s).ok())
+                    .filter(|peer| access_cache.mesh_vouches_now(peer))
+            })
+        } else {
+            None
+        };
+        let mesh_vouched = vouched_key.is_some();
         match (cb, owner) {
             (Some(cb), Some(owner)) => {
                 let now_s = identity::now_secs();
@@ -774,11 +793,34 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                         );
                     }
+                    // Another owner's device that this device's access mesh
+                    // counts (a key member, or the mesh's own devices seen
+                    // from a key member): the mesh vouches for the link, not
+                    // the fleet. Nothing is admitted; the link stays.
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
+                        == crate::recv::fleet::RejectedHello::KeepForMesh =>
+                    {
+                        // The key the hello proved on this link goes on the
+                        // link (no fleet standing), so the cut and lapse
+                        // sweeps end the link when its membership ends.
+                        if let Some(proved) = vouched_key {
+                            conn.note_announced_key(&pid, proved);
+                            log.say_folded(&format!(
+                                "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
+                                &hex::encode(proved)[..16]
+                            ));
+                        }
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!("fhello-verdict {fhello_ctx} outcome=kept-for-mesh why={:?}", e.to_string()),
+                        );
+                    }
                     // A paired link carries its own, pairwise, authority: a
                     // hello that is not this owner's (a device of another
                     // owner, paired by code, answers every nonce) admits
                     // nothing and ends nothing there.
-                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
                         == crate::recv::fleet::RejectedHello::Ignore =>
                     {
                         log.debug(&format!("fleet-hello from {pid} ignored on a paired link: {e}"));
@@ -791,7 +833,7 @@ impl RecvLoop<'_> {
                             ),
                         );
                     }
-                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
                         == crate::recv::fleet::RejectedHello::Unadmit =>
                     {
                         log.debug(&format!("fleet-hello from {pid} failed on a paired link; its fleet standing ends: {e}"));

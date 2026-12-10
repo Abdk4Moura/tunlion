@@ -1497,6 +1497,19 @@
       ],
       "activation": "manual",
       "invoked_by": []
+    },
+    {
+      "path": "cli/tests/cross-owner-mesh-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/cross-owner-mesh-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
     }
   ],
   "verdict_debt": [
