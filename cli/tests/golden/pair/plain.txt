@@ -1,0 +1,31 @@
+# add --word brave-otter  (rc=0)
+## stdout
+## stderr
+  using your words: <code>
+
+      <CODE>
+
+  The device that joins will be paired
+  you can send each other files
+  On the other device: tunlion join
+  Enter this code there. Keep this window open.
+  works once · 10 min · or scan it in the Tunlion app
+  nearby: <n>  (compare with the other screen)
+  ✓ Code claimed
+  ✓ Connected to boxb
+  ✓ Verified end to end
+  ✓ boxb may send you files on this device until <time>
+  ✓ boxb connected · remembered on both devices
+  saved as 'boxb' · rename any time: tunlion devices rename boxb <new-name>
+  next: tunlion send <file> --to boxb
+# join <code>   (rc=0)
+## stdout
+## stderr
+  Joining with code <code>
+  ✓ Code accepted
+  ✓ Connected to boxa
+  ✓ Verified end to end
+  ✓ boxa may send you files on this device until <time>
+  ✓ boxa connected · remembered on both devices
+  saved as 'boxa' · rename any time: tunlion devices rename boxa <new-name>
+  next: tunlion send <file> --to boxa

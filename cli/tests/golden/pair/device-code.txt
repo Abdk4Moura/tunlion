@@ -1,0 +1,41 @@
+# add --for device --via code --word brave-otter --json  (rc=0)
+## stdout
+{"code":"<code>","event":"code"}
+{"name":"boxb","ok":true,"outcome":"external","verb":"add"}
+## stderr
+  Relationship: your device (requests fleet membership)
+  Certified siblings discover each other and can send files into their inboxes by default.
+  Requested permissions: transfer
+  This reviews the request; access is not confirmed until enrollment and the receiver's checks succeed.
+  using your words: <code>
+
+      <CODE>
+
+  The device that joins will be one of YOUR devices
+  certified with your owner key · it may send you files
+  On the other device: tunlion join
+  Enter this code there. Keep this window open.
+  works once · 10 min · or scan it in the Tunlion app
+  ✓ Code claimed
+  ✓ Connected to boxb
+  ✓ Verified end to end
+  ✓ boxb may send you files on this device until <time>
+⚠ 'boxb' was filed as EXTERNAL, not as one of your devices
+  'boxb' already has its own identity, different from this device's, so pairing could not make it yours. External devices are someone else's: time-boxed and deny-by-default.
+  to actually remove it:
+    • if 'boxb' is yours, on 'boxb' run: tunlion down --yes && tunlion reset
+    • then here: tunlion devices forget boxb -y && tunlion add boxb (and do what it prints on 'boxb')
+  ✓ boxb connected · remembered on both devices
+  saved as 'boxb' · rename any time: tunlion devices rename boxb <new-name>
+  next: tunlion send <file> --to boxb
+# join <code> --json  (rc=0)
+## stdout
+## stderr
+  Joining with code <code>
+  ✓ Code accepted
+  ✓ Connected to boxa
+  ✓ Verified end to end
+  ✓ boxa may send you files on this device until <time>
+  ✓ boxa connected · remembered on both devices
+  saved as 'boxa' · rename any time: tunlion devices rename boxa <new-name>
+  next: tunlion send <file> --to boxa

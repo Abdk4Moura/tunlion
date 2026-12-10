@@ -1,0 +1,5 @@
+# join not-a-code  (rc=1)
+## stdout
+## stderr
+  Joining with code not-a-code
+Error: code rejected: invalid, codes burn after one use; a failed setup needs a FRESH code (re-run `tunlion add`)
