@@ -29,6 +29,7 @@ DX="$WORK/again"
 DM="$WORK/mine"
 DN="$WORK/mine2"
 DK="$WORK/mine3"
+DL="$WORK/mine4"
 export TUNLION_NONINTERACTIVE=1
 export TUNLION_SHUTDOWN_GRACE_MS=1500
 
@@ -58,7 +59,7 @@ fi
 KEYTEXT=$(cat "$WORK/key")
 echo "## made a join key (not printed)"
 
-for d in "$DJ" "$DX" "$DM" "$DN" "$DK"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
+for d in "$DJ" "$DX" "$DM" "$DN" "$DK" "$DL"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
 
 # ------------------------------------------------------------------ K0 refusals
 printf 'not-a-key' >"$WORK/bad"
@@ -346,13 +347,13 @@ REQS13=""; DEVS13=""
 for _ in $(seq 1 60); do
   REQS13=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
   DEVS13=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
-  grep -qF -- "${ASK_K:-none}  Make a device" <<<"$REQS13" && DEVS="$DEVS13" PUB="${PUB_K:-}" "$PYV" -c '
+  grep -qF -- "${ASK_K:-none}  Make " <<<"$REQS13" && DEVS="$DEVS13" PUB="${PUB_K:-}" "$PYV" -c '
 import json, os, sys
 rows = json.loads(os.environ["DEVS"])["data"]["devices"]
 sys.exit(0 if any(r.get("key") == os.environ["PUB"] and r.get("online") is True for r in rows) else 1)' && break
   sleep 1
 done
-if [ -n "${ASK_K:-}" ] && grep -qF -- "$ASK_K  Make a device" <<<"$REQS13" && DEVS="$DEVS13" PUB="$PUB_K" "$PYV" -c '
+if [ -n "${ASK_K:-}" ] && grep -qF -- "$ASK_K  Make " <<<"$REQS13" && DEVS="$DEVS13" PUB="$PUB_K" "$PYV" -c '
 import json, os, sys
 rows = json.loads(os.environ["DEVS"])["data"]["devices"]
 sys.exit(0 if any(r.get("key") == os.environ["PUB"] and r.get("online") is True for r in rows) else 1)'; then
@@ -361,6 +362,36 @@ else
   echo "## core joiner: $(head -c 400 "$WORK/joink.out") $(tail -3 "$WORK/joink.err" | tr '\n' ' ')"
   echo "## owner requests: $REQS13"; echo "## owner devices: $DEVS13"
   bad "K13: a Core joiner's mine ask did not reach the owner"
+fi
+
+# ------------------------ K14 the same, with the engine started only later
+# The app's order: the Core joins choosing mine and the call ends; only later
+# does the availability service start the engine. The ask still reaches the
+# owner then.
+KEYJSON5=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate5.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON5" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key5" \
+  || { cat "$WORK/keycreate5.err"; bad "K14: the fifth key was not made"; }
+JOINEDL=$(timeout 90 "$CORE_BIN" --config-dir "$DL" --key-file "$WORK/key5" --name phone2 --timeout 60 --mine 2>"$WORK/joinl.err")
+read -r ASK_L PUB_L <<<"$(JOINEDL="$JOINEDL" "$PYV" -c '
+import json, os
+d = json.loads(os.environ["JOINEDL"]); print(d["approval"]["ask_id"][:12], d["device_pub"])' 2>/dev/null)"
+REQS14_EARLY=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+sleep 10
+timeout 200 "$CORE_BIN" --config-dir "$DL" --serve 120 >"$WORK/serve-l.out" 2>"$WORK/serve-l.err" &
+FIX_PIDS+=($!)
+REQS14=""
+for _ in $(seq 1 60); do
+  REQS14=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+  grep -qF -- "${ASK_L:-none}  Make" <<<"$REQS14" && break
+  sleep 1
+done
+if [ -n "${ASK_L:-}" ] && ! grep -qF -- "$ASK_L" <<<"$REQS14_EARLY" && grep -qF -- "$ASK_L  Make" <<<"$REQS14"; then
+  ok "K14: a Core that joined choosing mine and starts its engine only later still gets its ask to the owner"
+else
+  echo "## core joiner: $JOINEDL $(tail -3 "$WORK/joinl.err" "$WORK/serve-l.err" | tr '\n' ' ')"
+  echo "## owner requests: $REQS14"
+  bad "K14: the ask of a Core whose engine started later did not reach the owner"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
