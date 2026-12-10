@@ -147,7 +147,7 @@ fi
 # temporary and the joiner sees the decline.
 # A second one-use key: the first is used up by K1.
 KEYJSON2=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
-  key create --group ci --phrase-file - --json 2>"$WORK/keycreate2.err" <"$WORK/phrase")
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate2.err" <"$WORK/phrase")
 KEYJSON="$KEYJSON2" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key2" \
   || { cat "$WORK/keycreate2.err"; bad "K6: the second key was not made"; }
 JOINEDM=$(timeout 90 "$CORE_BIN" --config-dir "$DM" --key-file "$WORK/key2" --name lab --timeout 60 --mine 2>"$WORK/joinm.err")
@@ -232,7 +232,7 @@ owner_at_tty() {  # $1 = seconds, $2 = first answer, $3 = second answer, rest = 
   { sleep 4; printf '%s\r' "$first"; sleep 4; printf '%s\r' "$second"; sleep "$secs"; } | timeout "$secs" script -qec "$cmd" /dev/null
 }
 KEYJSON3=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
-  key create --group ci --phrase-file - --json 2>"$WORK/keycreate3.err" <"$WORK/phrase")
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate3.err" <"$WORK/phrase")
 KEYJSON="$KEYJSON3" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key3" \
   || { cat "$WORK/keycreate3.err"; bad "K10: the third key was not made"; }
 JOINEDN=$(timeout 90 "$CORE_BIN" --config-dir "$DN" --key-file "$WORK/key3" --name lab2 --timeout 60 --mine 2>"$WORK/joinn.err")
