@@ -132,6 +132,73 @@ mod tests {
         assert!(!include_str!("dispatch.rs").replace("\r\n", "\n").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
     }
 
+    /// The old verbs, flags and environment name are gone with no aliases, so
+    /// a script, gate, help line or UI string that still uses one fails for
+    /// real. This scans everything that invokes or prints them, so a branch
+    /// that brings one back is red here instead of broken on main. The
+    /// needles are built so this file does not match itself.
+    #[test]
+    fn no_source_uses_the_old_key_verbs_flags_or_env() {
+        let verbs = [concat!("key", " create"), concat!("key", " revoke")];
+        let exact = [
+            concat!("\"key\"", ", \"create\""),
+            concat!("\"key\"", ".into(), \"create\""),
+            concat!("\"key\"", ", \"revoke\""),
+            concat!("tunlion ", "keys --"),
+            concat!("tunlion ", "keys`"),
+            concat!("\"keys\"", ", \"--json\""),
+            concat!("--auth", "-key"),
+            concat!("TUNLION_", "AUTH_KEY"),
+        ];
+        let hits_in = |line: &str| -> Vec<&str> {
+            let mut h: Vec<&str> = exact.iter().copied().filter(|n| line.contains(n)).collect();
+            for v in verbs {
+                for (i, _) in line.match_indices(v) {
+                    let before = line[..i].chars().next_back().unwrap_or(' ');
+                    let after = line[i + v.len()..].chars().next().unwrap_or(' ');
+                    if " `'\"(".contains(before) && !after.is_alphanumeric() {
+                        h.push(v);
+                    }
+                }
+            }
+            h
+        };
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dirs = [
+            "cli/src", "cli/tests", "cli/skills", "crates", "desktop", "android/app/src", "lab", "scripts",
+            ".github/workflows", "docs", "frontend/src", "frontend/public",
+        ];
+        let exts = ["rs", "sh", "py", "md", "yml", "yaml", "slint", "kt", "ps1", "json", "html", "ts", "tsx"];
+        let skip = ["docs/archive", "target", "node_modules", "build", ".gradle"];
+        let (mut scanned, mut hits) = (0usize, Vec::new());
+        let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| repo.join(d)).filter(|p| p.exists()).collect();
+        stack.push(repo.join("README.md"));
+        while let Some(p) = stack.pop() {
+            let rel = p.strip_prefix(&repo).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                if skip.iter().any(|s| rel == *s || rel.ends_with(&format!("/{s}"))) {
+                    continue;
+                }
+                for e in std::fs::read_dir(&p).unwrap() {
+                    stack.push(e.unwrap().path());
+                }
+                continue;
+            }
+            if !p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            scanned += 1;
+            for (n, line) in text.lines().enumerate() {
+                for h in hits_in(line) {
+                    hits.push(format!("{rel}:{}: {h}", n + 1));
+                }
+            }
+        }
+        assert!(scanned > 500, "scanned only {scanned} files");
+        assert!(hits.is_empty(), "the old spelling is gone (use join-key, join-keys, --join-key, TUNLION_JOIN_KEY):\n{}", hits.join("\n"));
+    }
+
     #[test]
     fn an_empty_key_is_refused_rather_than_sent_as_a_join() {
         let err = clean("   \n".to_string()).unwrap_err().to_string();
