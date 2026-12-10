@@ -16,6 +16,7 @@ PORT="${PAIR_GOLDEN_PORT:-8197}"
 SERVER="http://127.0.0.1:$PORT"
 PYV="${TUNLION_TEST_VENV:-python3}"
 GOLD="$HERE/golden/pair"
+mkdir -p "$GOLD"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/pair-golden.XXXXXX")"
 export TUNLION_NONINTERACTIVE=1
 export TUNLION_SHUTDOWN_GRACE_MS=1500
@@ -58,7 +59,7 @@ pair() {
   A=$(fresh boxa); B=$(fresh boxb)
   if [ "$owner" = owner ]; then
     env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$A/phrase" --yes --json >/dev/null 2>&1 \
-      || { echo "setup failed"; exit 2; }
+      || { echo "setup failed"; env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$A/phrase2" --yes --json 2>&1 | tail -5; exit 2; }
   fi
   # shellcheck disable=SC2086
   env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" add $add_args >"$WORK/$name.a.out" 2>"$WORK/$name.a.err" &
