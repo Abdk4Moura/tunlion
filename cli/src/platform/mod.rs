@@ -16,6 +16,9 @@ mod service;
 mod utun_helper;
 /// The Touch ID helper process; its own arms live here, never in the caller.
 pub(crate) mod touchid;
+/// Catching SIGINT and SIGTERM for an open ask; whether stdin is a pipe.
+mod interrupts;
+pub(crate) use interrupts::{InterruptCatch, catch_interrupts, stdin_is_held_pipe};
 #[cfg(test)]
 mod tests;
 pub use control::{

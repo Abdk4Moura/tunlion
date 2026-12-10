@@ -616,8 +616,7 @@ pub(crate) fn stop_code() -> Option<i32> {
     }
 }
 
-#[cfg(unix)]
-extern "C" fn on_signal(sig: libc::c_int) {
+extern "C" fn on_signal(sig: i32) {
     // Async-signal-safe: one atomic store.
     STOP.store(128 + sig, std::sync::atomic::Ordering::SeqCst);
 }
@@ -625,40 +624,17 @@ extern "C" fn on_signal(sig: libc::c_int) {
 /// While an ask is open, SIGINT and SIGTERM set [`STOP`] instead of ending
 /// the process at once, so the ask is withdrawn first; the handlers before
 /// are restored when the guard drops. A no-op where the `--json` interrupt
-/// handler already catches them (it withdraws through [`withdraw_on_exit`])
-/// and on Windows (Ctrl-C reaches a terminal wait as a key).
+/// handler already catches them (it withdraws through [`withdraw_on_exit`]).
 pub(crate) struct SignalGuard {
-    #[cfg(unix)]
-    previous: Option<[libc::sighandler_t; 2]>,
+    _catch: Option<crate::platform::InterruptCatch>,
 }
 
 impl SignalGuard {
     pub(crate) fn install() -> SignalGuard {
-        #[cfg(unix)]
-        {
-            if crate::exit_codes::interrupt_armed() {
-                return SignalGuard { previous: None };
-            }
-            let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            // SAFETY: the handler only stores an atomic.
-            let previous = unsafe { [libc::signal(libc::SIGINT, handler), libc::signal(libc::SIGTERM, handler)] };
-            SignalGuard { previous: Some(previous) }
+        if crate::exit_codes::interrupt_armed() {
+            return SignalGuard { _catch: None };
         }
-        #[cfg(not(unix))]
-        SignalGuard {}
-    }
-}
-
-impl Drop for SignalGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some([int, term]) = self.previous {
-            // SAFETY: restoring the handlers the guard replaced.
-            unsafe {
-                libc::signal(libc::SIGINT, int);
-                libc::signal(libc::SIGTERM, term);
-            }
-        }
+        SignalGuard { _catch: Some(crate::platform::catch_interrupts(on_signal)) }
     }
 }
 
@@ -673,7 +649,7 @@ pub(crate) struct ParentWatch {
 impl ParentWatch {
     pub(crate) fn start() -> ParentWatch {
         let signals = SignalGuard::install();
-        if stdin_is_pipe() {
+        if crate::platform::stdin_is_held_pipe() {
             std::thread::spawn(|| {
                 use std::io::Read;
                 let mut sink = [0u8; 256];
@@ -688,31 +664,6 @@ impl ParentWatch {
     pub(crate) fn stopped(&self) -> Option<i32> {
         stop_code()
     }
-}
-
-#[cfg(unix)]
-fn stdin_is_pipe() -> bool {
-    use std::os::unix::fs::FileTypeExt;
-    std::fs::File::open("/dev/stdin")
-        .and_then(|f| f.metadata())
-        .map(|m| m.file_type().is_fifo() || m.file_type().is_socket())
-        .unwrap_or(false)
-}
-
-#[cfg(windows)]
-fn stdin_is_pipe() -> bool {
-    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
-    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
-    // SAFETY: a handle query and a type query on this process's own stdin.
-    unsafe {
-        let h = GetStdHandle(STD_INPUT_HANDLE);
-        !h.is_null() && GetFileType(h) == FILE_TYPE_PIPE
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn stdin_is_pipe() -> bool {
-    false
 }
 
 // ------------------------------------------------- no terminal: a pipe --
