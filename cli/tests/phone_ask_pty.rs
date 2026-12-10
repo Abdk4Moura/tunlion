@@ -412,9 +412,10 @@ fn t8_a_served_session_never_asks_the_phone() {
     let out = o.command(&args, &s).env("TUNLION_REMOTE_SESSION", "1").stdin(Stdio::null()).output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());
+    // At a terminal too: `key create` refuses a served session before any
+    // prompt (#1112), so the phone is never reached.
     let mut t = Term::start(&o, &s, &KC, 100, &[("TUNLION_REMOTE_SESSION", "1")]);
-    assert!(t.wait_for("recovery phrase", 20), "{}", t.text());
-    t.send("\x03");
+    assert!(t.wait_for("never from a remote session", 20), "{}", t.text());
     let _ = t.exit(10);
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());
     assert!(!t.text().contains("Ask my phone"));
