@@ -297,7 +297,7 @@ class DeviceAuthorityUiTest {
                 CoreAction(CoreActionKind.RECEIVE_INBOX, CoreAccessState.UNKNOWN, "Authenticated link facts are not available here"),
             ))
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, devices = listOf(peer)))
-        compose.onNodeWithText("Send: available · Receive inbox: unknown").assertExists()
+        // Home's row names the device only; what works with it is on its page (the redesign).
         compose.onNodeWithText("Stored laptop").performClick()
         compose.onNodeWithText("Details").performScrollTo().performClick()
         compose.onNodeWithText("EFFECTIVE").performScrollTo().assertExists()
