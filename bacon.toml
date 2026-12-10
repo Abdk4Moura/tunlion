@@ -1,0 +1,34 @@
+# bacon (https://dystroy.org/bacon): `cargo check` on every save.
+# Interactive: `bacon` (default job check), `bacon clippy`, `bacon access`.
+# Agents: `bacon --headless` keeps running and rewrites .bacon-locations after
+# every save; read that file instead of starting a build. See
+# docs/dev-fast-loop.md, "Errors before a build".
+
+default_job = "check"
+
+[jobs.check]
+command = ["cargo", "check", "--workspace", "--tests", "--color", "always"]
+need_stdout = false
+
+[jobs.check-cli]
+command = ["cargo", "check", "-p", "tunlion", "--tests", "--color", "always"]
+need_stdout = false
+
+[jobs.clippy]
+command = ["cargo", "clippy", "--workspace", "--tests", "--color", "always"]
+need_stdout = false
+
+# Unit tests through the fast-dev loop (scripts/dev.sh).
+[jobs.access]
+command = ["scripts/dev.sh", "test", "access"]
+need_stdout = true
+
+[jobs.peerloop]
+command = ["scripts/dev.sh", "test", "peerloop"]
+need_stdout = true
+
+# One line per error or warning: `error crates/x/src/y.rs:12:5 message`.
+[exports.locations]
+auto = true
+path = ".bacon-locations"
+line_format = "{kind} {path}:{line}:{column} {message}"
