@@ -1,7 +1,6 @@
 //! How long an access request asks for, or an approval grants: one parser for
-//! `exec --request --for`, the ask line's "custom" input, and
-//! `requests approve --for`, so the forms a person learns in one place work
-//! in the others.
+//! `exec --for`, the one-touch card's typed lengths, and `requests approve
+//! --for`, so the forms a person learns in one place work in the others.
 //!
 //! Forms: a duration (`30m`, `3h`, `2d`, `2w`), `never` (no end), or an end
 //! time: `until 2026-12-15`, `until 2026-12-15 18:00`, `until fri`,

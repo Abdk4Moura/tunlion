@@ -1280,7 +1280,7 @@ pub async fn pty_cmd(server: &str, peer: &str, relay: bool, cmd: Vec<String>) ->
                                     "to ask its owner for shell: {}",
                                     crate::ui::paint(
                                         crate::ui::Tone::Brand,
-                                        &format!("tunlion shell {} --request", crate::refusal::word(peer))
+                                        &format!("tunlion shell {}", crate::refusal::word(peer))
                                     )
                                 ),
                                 if facts.in_mesh {

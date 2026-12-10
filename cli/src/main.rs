@@ -695,6 +695,7 @@ mod api_types;
 #[cfg(test)]
 mod api_types_tests;
 mod requests_report;
+mod request_flow;
 mod daemon_version;
 #[cfg(test)]
 pub(crate) use cli_def::EXAMPLES;

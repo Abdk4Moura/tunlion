@@ -1089,13 +1089,10 @@ pub(crate) enum Cmd {
         /// PATH stays the daemon's search path unless overridden here.
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
-        /// If refused, ask the device's owner for shell access and wait up to
-        /// 2 minutes for the answer (a terminal offers this as a menu)
-        #[arg(long)]
-        request: bool,
-        /// With --request: how long to ask for. 30m, 3h, 2d, 2w, never, or
-        /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
-        #[arg(long = "for", value_name = "WINDOW", requires = "request")]
+        /// If refused, ask for this long: today, 30m, 3h, 2d, 2w, never, or
+        /// "until 2026-12-15" / "until fri 18:00" (UTC). The card preselects
+        /// 1 hour when it is not given
+        #[arg(long = "for", value_name = "WINDOW")]
         for_: Option<String>,
         /// The command and its arguments, passed exactly (trailing)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1147,13 +1144,10 @@ pub(crate) enum Cmd {
         /// Use your own ssh client (ProxyCommand over tunlion) instead of the native PTY
         #[arg(long, hide = true)]
         ssh: bool,
-        /// If refused, ask the device's owner for shell access and wait up to
-        /// 2 minutes for the answer (a terminal offers this as a menu)
-        #[arg(long)]
-        request: bool,
-        /// With --request: how long to ask for. 30m, 3h, 2d, 2w, never, or
-        /// "until 2026-12-15" / "until fri 18:00" (UTC). Default 1h
-        #[arg(long = "for", value_name = "WINDOW", requires = "request")]
+        /// If refused, ask for this long: today, 30m, 3h, 2d, 2w, never, or
+        /// "until 2026-12-15" / "until fri 18:00" (UTC). The card preselects
+        /// 1 hour when it is not given
+        #[arg(long = "for", value_name = "WINDOW")]
         for_: Option<String>,
         /// Extra args passed through to ssh (only with --ssh)
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1286,28 +1280,51 @@ pub(crate) enum RequestsAction {
         #[arg(long)]
         all: bool,
     },
-    /// Approve a pending request by id and grant the capability.
+    /// Approve a pending request and grant the capability.
     ///
-    /// With no flags it grants exactly what was asked, for the window the
-    /// asker asked for (1h when it named none), and says which window it
-    /// chose. An ask for NO END is never granted by a bare approve: a terminal
-    /// asks to confirm, and anything else needs `--for never`.
+    /// With no id it asks which one (a terminal), and with no flags it grants
+    /// exactly what was asked, for the length the asker asked for (1h when it
+    /// named none). A request never offers "no end": an answer has an end.
     Approve {
-        /// Request id (the number `tunlion requests` shows)
-        id: u64,
+        /// Request id: a signed request's hex id (a prefix is enough), or the
+        /// number an older tunlion's consent ask carries
+        id: Option<String>,
         /// Capability to grant (default: the one asked for; must match it)
         #[arg(long)]
         allow: Option<String>,
-        /// How long: 30m, 1h, 2d, 2w, never, "until fri 18:00" (default: what
-        /// was asked, else 1h)
+        /// How long: 30m, 1h, 3d, "until fri 18:00" (default: what was asked,
+        /// else 1h)
         #[arg(long = "for")]
         duration: Option<String>,
     },
-    /// Deny a pending request by id.
+    /// Deny a pending request, or withdraw your own.
     Deny {
-        /// Request id
-        id: u64,
+        /// Request id: a signed request's hex id (a prefix is enough), or the
+        /// number an older tunlion's consent ask carries
+        id: Option<String>,
     },
+}
+
+/// What a `requests approve|deny` argument names (docs/requests-contract.md
+/// 4): 1 to 20 decimal digits is the consent store's numeric id; anything
+/// else that is hex of at least 8 digits is a signed request's id prefix.
+/// `None`: neither, a usage error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestId<'a> {
+    Consent(u64),
+    Signed(&'a str),
+}
+
+/// The rule above, pure.
+pub(crate) fn request_id(input: &str) -> Option<RequestId<'_>> {
+    let t = input.trim();
+    if !t.is_empty() && t.len() <= 20 && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse().ok().map(RequestId::Consent);
+    }
+    if t.len() >= 8 && t.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(RequestId::Signed(t));
+    }
+    None
 }
 
 /// Petname management (C12): names are LOCAL aliases for pair secrets, the
@@ -1484,6 +1501,30 @@ pub(crate) enum PendingAction {
 #[cfg(test)]
 mod tests {
     use crate::{Cli, EXAMPLES};
+
+    /// The id rule of the requests contract: a consent ask's number or a
+    /// signed request's hex prefix, and nothing else.
+    #[test]
+    fn request_ids_are_consent_or_signed() {
+        use super::{RequestId, request_id};
+        assert_eq!(request_id("7"), Some(RequestId::Consent(7)));
+        assert_eq!(request_id("12345"), Some(RequestId::Consent(12345)));
+        assert_eq!(request_id("12345678901234567890"), Some(RequestId::Consent(12345678901234567890)));
+        // Seven digits are still a consent id (the bound is 20, not 8).
+        assert_eq!(request_id("1234567"), Some(RequestId::Consent(1234567)));
+        // Hex with a letter is a signed request, however short its digits run.
+        assert_eq!(request_id("0123abcd"), Some(RequestId::Signed("0123abcd")));
+        let hash = "e91c0f53a2b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e";
+        assert_eq!(request_id(hash), Some(RequestId::Signed(hash)));
+        // 21 decimal digits overflow a consent id; they are all hex, so a
+        // signed prefix.
+        assert!(matches!(request_id("123456789012345678901"), Some(RequestId::Signed(_))));
+        assert_eq!(request_id("1234abcd "), Some(RequestId::Signed("1234abcd")));
+        assert_eq!(request_id(""), None);
+        assert_eq!(request_id("xyz"), None);
+        assert_eq!(request_id("1234xyz"), None);
+        assert_eq!(request_id("abc"), None, "a signed id needs 8 hex digits");
+    }
 
     #[test]
     fn help_banner_agrees_with_clap_visibility() {

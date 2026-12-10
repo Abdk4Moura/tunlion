@@ -148,3 +148,15 @@ fn card_lengths_are_the_models() {
     assert_eq!(card_lengths(Some("45d"))[0].1, "45 days (asked)");
     assert_eq!(card_lengths(Some("3d"))[0].1, "3 days");
 }
+
+/// An ask that named `today` keeps it: the one-click length is today (the
+/// card preselects it), and the card's usual four are not rebuilt as hours.
+#[test]
+fn today_is_a_card_length() {
+    assert_eq!(accept_window(Some("today")).as_deref(), Some("today"));
+    assert_eq!(accept_window(Some(" today ")).as_deref(), Some("today"));
+    let values: Vec<String> = card_lengths(Some("today")).into_iter().map(|(v, _)| v).collect();
+    assert_eq!(values, ["1h", "today", "7d", "30d"]);
+    let labels: Vec<String> = card_lengths(Some("today")).into_iter().map(|(_, l)| l).collect();
+    assert_eq!(labels, ["1 hour", "Today", "7 days", "30 days"]);
+}

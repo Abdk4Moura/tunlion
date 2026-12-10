@@ -37,8 +37,9 @@ pub(crate) struct ExecOpts {
     pub(crate) tty: bool,
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) env: Vec<(String, String)>,
-    /// Ask for access if refused (`--request`, the ask menu). Rides the
-    /// open as `ask`; without it a refusal files nothing on the peer.
+    /// The ask the open carries, if any. The signed request model files a
+    /// signed `Request` from the asker's own store, so this stays None; the
+    /// field and its wire slot are kept until the consent path retires.
     pub(crate) ask: Option<filament_peerloop::consent::Ask>,
 }
 
@@ -214,7 +215,7 @@ const EXEC_PEER_SILENT: std::time::Duration = std::time::Duration::from_secs(12)
 pub(crate) fn ends_soon_line(peer: &str, ends: u64, now: u64) -> String {
     let mins = ends.saturating_sub(now).div_ceil(60).max(1);
     format!(
-        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec with --request after the device name, or {}",
+        "note: your shell access on '{peer}' ends in {mins} min, at {}. After that, ask again: the same exec again, or {}",
         filament_peerloop::consent::clock_text(ends, now),
         crate::access_ask::ask_cmd(peer)
     )

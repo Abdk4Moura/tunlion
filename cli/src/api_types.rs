@@ -72,6 +72,9 @@ pub const MAX_ONE_CLICK_SECS: u64 = 30 * 86400;
 pub fn accept_window(wants: Option<&str>) -> Option<String> {
     match wants.map(str::trim) {
         None | Some("") | Some("never") => Some(DEFAULT_ACCEPT.to_string()),
+        // `today` is one of the card's usual lengths: an ask that named it
+        // keeps it as the one-click length (a plain length of at most 30 days).
+        Some("today") => Some("today".to_string()),
         Some(w) if valid_duration(w) && length_secs(w).is_some_and(|s| s <= MAX_ONE_CLICK_SECS) => Some(w.to_string()),
         _ => None,
     }

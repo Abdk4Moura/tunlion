@@ -207,8 +207,8 @@ import json,sys
 try: r=json.load(open(sys.argv[1]))
 except Exception: r=[]
 print(sum(1 for x in r if x.get('peer')=='bravo' and x.get('status')=='pending'))" "$WORK/charlie/requests.json")
-if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q -- "--request" && [ "$S1_PENDING" = 0 ]; then
-  ok "gateS1: ungranted exec refused (rc=$rc), named --request, filed no request"
+if [ "$rc" = 4 ] && ! fs_out | grep -q EXEC-MARK-PRE && fs_out | grep -q "tunlion shell" && [ "$S1_PENDING" = 0 ]; then
+  ok "gateS1: ungranted exec refused (rc=$rc), named the command that asks, filed no request"
 else bad "gateS1: ungranted exec was not refused cleanly (rc=$rc, pending=$S1_PENDING): $(fs_out | tail -3)"; fi
 HOME="$WORK/home-charlie" access_allow "$WORK/charlie" "$WORK/bravo" shell files >"$WORK/grant-S.log" 2>&1 \
   || bad "gateS-setup: charlie could not grant bravo shell and files: $(tail -3 "$WORK/grant-S.log" | tr '\n' ' ')"
