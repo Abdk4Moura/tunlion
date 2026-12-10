@@ -35,6 +35,38 @@ FORBIDDEN_REDUCED_PACKAGES = {"tunlion"}
 # announce type and DTLS channel binding only; it comes in as a library, inert:
 # the L3/TUN sector it serves (`mesh`) stays forbidden above.
 INERT_REDUCED_PACKAGES = {"tunlion-overlay", "tunlion-fleet"}
+# tunlion-overlay stays a pure library in the Android graph: its own dependencies
+# are exactly these, so a TUN, socket or other data-plane dependency added to it
+# later fails here instead of riding into the shipped Core.
+OVERLAY_ALLOWED_DEPS = {"anyhow", "ring", "sha2", "base64", "serde_json"}
+# Data-plane crates that must never appear in the shipped Core's graph.
+DATA_PLANE_PACKAGES = {
+    "tun", "tun-rs", "tun2", "tokio-tun", "tun-tap", "wintun",
+    "rtnetlink", "netlink-sys", "netlink-packet-route", "pnet", "smoltcp",
+}
+
+
+def check_overlay_inert(target):
+    """tunlion-overlay comes in under `fleet` as a pure library, never a data plane."""
+    command = [
+        "cargo", "tree", "--locked", "--color", "never",
+        "-p", "tunlion-overlay", "--edges", "normal",
+        "--prefix", "none", "--format", "{p}", "--depth", "1",
+        "--target", target,
+    ]
+    graph = subprocess.check_output(command, cwd=ROOT, text=True)
+    deps = set()
+    for line in graph.splitlines():
+        name = line.split()[0] if line.strip() else ""
+        if name and name != "tunlion-overlay":
+            deps.add(name)
+    extra = deps - OVERLAY_ALLOWED_DEPS
+    if extra:
+        raise RuntimeError(
+            f"{target}: tunlion-overlay gained dependencies {sorted(extra)}; it rides into the "
+            "Android Core under `fleet` only as a pure library"
+        )
+    print(f"PASS: {target}: tunlion-overlay depends only on {sorted(deps)}")
 
 
 def check_fleet_graph():
@@ -107,7 +139,7 @@ def check_graph(target, cli):
             f"peerloop features are {sorted(peerloop_features)}"
         )
     leaked_features = FORBIDDEN_PEERLOOP_FEATURES & peerloop_features
-    leaked_packages = FORBIDDEN_REDUCED_PACKAGES & packages
+    leaked_packages = (FORBIDDEN_REDUCED_PACKAGES | DATA_PLANE_PACKAGES) & packages
     if leaked_features or leaked_packages:
         raise RuntimeError(
             f"{label}: reduced Core selected desktop/mesh sectors: "
@@ -138,6 +170,7 @@ if __name__ == "__main__":
     for android_target in ANDROID_TARGETS:
         check_graph(android_target, cli=False)
         check_graph(android_target, cli=True)
+        check_overlay_inert(android_target)
     # Match the existing Kotlin generator's host build as well.
     check_graph(None, cli=True)
     check_fleet_graph()
