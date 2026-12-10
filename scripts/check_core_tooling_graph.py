@@ -75,7 +75,7 @@ def check_fleet_graph():
         "cargo", "tree", "--locked", "--color", "never",
         "-p", "tunlion-core", "--edges", "normal,build",
         "--prefix", "none", "--format", "{p} [{f}]",
-        "--features", "tunlion-core/fleet",
+        "--features", "tunlion-core/mesh",
     ]
     graph = subprocess.check_output(command, cwd=ROOT, text=True)
     packages = set()

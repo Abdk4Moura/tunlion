@@ -22,9 +22,14 @@ required-features = ["cli"]
 
 [features]
 cli = ["uniffi/cli", "uniffi/cargo-metadata"]
-# Desktop/full composition only. The Android reduced profile leaves this off so
-# mesh, overlay and fleet code are absent from the shipped graph.
-fleet = ["filament-peerloop/fleet", "filament-peerloop/mesh"]
+# Default on, Android included: this device joins its owner's fleet rendezvous
+# and exchanges fleet hellos, the admission an own device needs to adopt its
+# owner's mesh. No L3 overlay.
+default = ["fleet"]
+fleet = ["filament-peerloop/fleet"]
+# Desktop/full composition only: the L3/overlay sector. The Android reduced
+# profile leaves it off.
+mesh = ["fleet", "filament-peerloop/mesh"]
 # Explicit embedding endpoint composition. The default reduced profile continues
 # to refuse service/folder activation instead of claiming unavailable backends.
 access-endpoints = ["filament-peerloop/forward-server", "filament-peerloop/mount-server"]
@@ -37,10 +42,7 @@ filament-id = { path = "../filament-id", version = "0.1.3" }
 filament-pair = { path = "../filament-pair", version = "0.1.3" }
 # The engine runtime the library owns. Reduced profile on purpose: an Android
 # library compiles no mount/forward/mesh server sectors it does not serve.
-# `fleet`: a fleet sibling's hello admits its link (on_fleet_hello), which an
-# own device needs to adopt its owner's mesh. The L3/overlay half (`mesh`)
-# stays out of the shipped graph.
-filament-peerloop = { package = "tunlion-peerloop", path = "../filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch", "fleet"] }
+filament-peerloop = { package = "tunlion-peerloop", path = "../filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch"] }
 secret-write = { path = "../secret-write", version = "0.1.4" }
 ring = "0.17"
 filament-cap = { path = "../filament-cap", version = "0.2.1" }
