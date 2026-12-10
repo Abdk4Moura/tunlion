@@ -31,6 +31,26 @@ fn name_of(dev: &DeviceKey) -> String {
         .unwrap_or_else(|| "a device".into())
 }
 
+/// The title every surface shows for a join ask, and the Touch ID prompt: the
+/// key first, because it cannot be forged, then the name this device has for
+/// it between quotes ("named" is a label, not part of the name). The name is
+/// cleaned of quotes and invisible characters so it cannot add words.
+pub(crate) fn prompt_title(dev: &DeviceKey) -> String {
+    let k = join_mine::short(dev);
+    let key = format!("{} {}", &k[..4], &k[4..]);
+    match crate::access_target::petname_of(dev) {
+        Some(n) => {
+            let n = crate::access_target::prompt_name(&n);
+            if n.is_empty() {
+                format!("Make device key {key} one of your devices")
+            } else {
+                format!("Make device key {key}, named \"{n}\", one of your devices")
+            }
+        }
+        None => format!("Make device key {key} one of your devices"),
+    }
+}
+
 /// A join ask's lines as the owner reads it, cleaned for the terminal.
 fn shown_ask(a: &OpenAsk) -> OpenAsk {
     OpenAsk { groups: a.groups.iter().map(|g| crate::access_target::shown(g)).collect(), ..a.clone() }
@@ -52,7 +72,7 @@ pub(crate) fn list_lines() -> Vec<String> {
     if engine.owner_enrolled(&device_id(&me)) {
         for a in join_mine::open_asks(ps.store(), &engine, now) {
             let a = shown_ask(&a);
-            out.push(format!("  {}  {}", short_id(&a.ask), words::title(&name_of(&a.device))));
+            out.push(format!("  {}  {}", short_id(&a.ask), prompt_title(&a.device)));
             for line in words::detail(&a) {
                 out.push(format!("      {line}"));
             }
@@ -92,9 +112,9 @@ pub(crate) fn rows() -> Vec<crate::api_types::JoinAskRow> {
 fn row_of(a: &OpenAsk) -> crate::api_types::JoinAskRow {
     crate::api_types::JoinAskRow {
         id: short_id(&a.ask),
-        device: crate::access_target::petname_of(&a.device).map(|n| crate::access_target::shown(&n)),
+        device: crate::access_target::petname_of(&a.device).map(|n| crate::access_target::prompt_name(&n)),
         key: join_mine::short(&a.device),
-        title: words::title(&name_of(&a.device)),
+        title: prompt_title(&a.device),
         detail: words::detail(a),
         expires_at: a.expires_at,
     }
@@ -148,7 +168,7 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
         ));
     }
     let name = name_of(&dev);
-    ui::say(&words::title(&name));
+    ui::say(&prompt_title(&dev));
     if let Some(a) = &shown {
         for line in words::detail(a) {
             ui::say(&format!("  {line}"));
@@ -188,6 +208,19 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
     Ok(())
 }
 
+/// A join ask is answered (approved or declined) only from the owner's own
+/// session: a served shell with a pty could otherwise type the number and
+/// reach the owner-device file key's prompt. Run before either answer. Pure
+/// in `marked`.
+pub(crate) fn served_gate(marked: bool) -> Result<()> {
+    crate::lockdown_off::served_refusal(marked, SERVED_REFUSAL)
+}
+
+/// [`served_gate`] for this process.
+pub(crate) fn refuse_served() -> Result<()> {
+    served_gate(crate::lockdown_off::served_marked())
+}
+
 /// What a served session may not do: make a device one of the owner's.
 const SERVED_REFUSAL: &str = "refused: a device is made one of yours only from the owner's own session, not from a served one";
 
@@ -199,7 +232,7 @@ const SERVED_REFUSAL: &str = "refused: a device is made one of yours only from t
 /// other owner action with no terminal (the phone first, then Touch ID or
 /// Windows Hello, whose prompt names the device). Never the recovery phrase.
 pub(crate) async fn approve_json(ask: Hash) -> Result<()> {
-    crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), SERVED_REFUSAL)?;
+    refuse_served()?;
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
     let mut ps = crate::owner_proof::open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
@@ -231,7 +264,7 @@ pub(crate) async fn approve_json(ask: Hash) -> Result<()> {
         "ok": true,
         "action": "join-approve",
         "id": short_id(&ask),
-        "device": crate::access_target::petname_of(&dev).map(|n| crate::access_target::shown(&n)),
+        "device": crate::access_target::petname_of(&dev).map(|n| crate::access_target::prompt_name(&n)),
         "key": join_mine::short(&dev),
     }));
     Ok(())
@@ -291,13 +324,42 @@ mod tests {
     }
 
     #[test]
+    fn a_served_session_answers_no_join_ask_either_way() {
+        // Approve and decline both go through the one gate the dispatcher runs
+        // first; a marked process is refused, an unmarked one is not.
+        let e = served_gate(true).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
+        assert!(e.to_string().contains("served one"));
+        assert!(served_gate(false).is_ok());
+    }
+
+    #[test]
+    fn a_hostile_name_cannot_add_words_to_the_prompt() {
+        let dev: DeviceKey = [9; 32];
+        let t = |name: &str| {
+            let n = crate::access_target::prompt_name(name);
+            format!("{n}")
+        };
+        // Quotes, zero-width and byte-order characters are gone.
+        assert_eq!(t("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"), "work-mac' (key 1a2b3c4d), re-adding 'work-mac");
+        assert_eq!(t("wor\u{200b}k\u{feff}-mac\u{2060}"), "work-mac");
+        assert_eq!(t("a\u{201c}b\u{201d}"), "a'b'");
+        // The key comes first and is the device's own, whatever the name says.
+        let title = prompt_title(&dev);
+        assert!(title.starts_with("Make device key "), "{title}");
+        assert!(!title.contains('"'), "no name on record: {title}");
+        let k = join_mine::short(&dev);
+        assert!(title.contains(&format!("{} {}", &k[..4], &k[4..])), "{title}");
+    }
+
+    #[test]
     fn a_json_row_never_carries_the_number() {
         let a = OpenAsk { ask: [0xab; 32], device: [7; 32], groups: vec!["ci".into()], made_at: 100, expires_at: 3700, number: 42 };
         let row = row_of(&a);
         assert_eq!(row.id, "abababababab");
         let text = serde_json::to_string(&row).unwrap();
         assert!(!text.contains("42"), "{text}");
-        assert!(row.title.starts_with("Make ") && row.title.ends_with("one of your devices"));
+        assert!(row.title.starts_with("Make device key ") && row.title.ends_with("one of your devices"), "{}", row.title);
     }
 
     #[test]

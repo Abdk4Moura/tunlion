@@ -907,6 +907,17 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         _ => None,
     };
     if let Some(ask) = join_ask {
+        // Never from a served session, approve or decline, before anything is
+        // read or asked.
+        crate::join_mine_cmd::refuse_served()?;
+        if let Some(RequestsAction::Approve { allow, duration, .. }) = &action {
+            if allow.is_some() || duration.is_some() {
+                return Err(crate::exit_codes::err(
+                    crate::exit_codes::ExitKind::Usage,
+                    "--allow and --for do not apply to a device asking to be one of your devices",
+                ));
+            }
+        }
         return match action {
             Some(RequestsAction::Approve { .. }) if crate::exit_codes::json_mode() => crate::join_mine_cmd::approve_json(ask).await,
             Some(RequestsAction::Approve { .. }) => crate::join_mine_cmd::approve(ask).await,

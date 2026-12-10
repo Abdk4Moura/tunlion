@@ -311,7 +311,7 @@ pub struct JoinAskRow {
     pub device: Option<String>,
     /// Its short key, the label the joining device shows too ("key 81eb37bf").
     pub key: String,
-    /// "Make "jane's laptop" one of your devices".
+    /// The title: "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices".
     pub title: String,
     /// Which device and what it becomes, as sentences.
     pub detail: Vec<String>,
