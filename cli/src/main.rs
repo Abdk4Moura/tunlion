@@ -185,7 +185,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -207,7 +207,13 @@ pub(crate) use identity_flow::{init_experience, join_cmd, local_device_cert, ope
 pub(crate) use identity_flow::principal_from_records;
 /// The inspect commands and their state helpers.
 mod status_cmd;
-pub(crate) use status_cmd::{detach_up, delegated_device_state, mesh_enrolment, requests_cmd, status_cmd, tour_cmd};
+pub(crate) use status_cmd::{detach_up, delegated_device_state, requests_cmd, status_cmd, tour_cmd};
+// The pairing driver (filament_peerloop::pair) makes these writes itself now;
+// the tests still pin the CLI-side shape of each.
+#[cfg(test)]
+pub(crate) use device_view::devices_store_v2;
+#[cfg(test)]
+pub(crate) use status_cmd::mesh_enrolment;
 /// Identity, principal and capability state helpers.
 mod identity_state;
 pub(crate) use identity_state::{capability_list_summary, cert_revoked_for, certify_local_device, effective_principal_deadline, mark_lapsed_now, mint_capability, persisted_principal_for_cert, principal_ceiling_for, require_known_device, revoke_recheck_interval, sanitize_device_name, set_device_cert_revoked, set_device_revoked};

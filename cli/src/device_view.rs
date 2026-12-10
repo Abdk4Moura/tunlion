@@ -10,6 +10,7 @@
 //! fifteen has a cfg attribute, a spawn, a nested fn or a function-local use.
 //! The fourteen that other files call are `pub(crate)` here because anyhow::{ Result };
 use crate::delegated_device_state;
+#[cfg(test)]
 use crate::devices_store::devices_upsert_atomic;
 use crate::fleet_ui;
 use crate::identity;
@@ -34,12 +35,14 @@ pub(crate) fn devices_store(name: &str, secret: &str) -> Result<String> {
 /// so the reconnect path (`devices_load`, which reads only name+secret) keeps
 /// working byte-for-byte, no regression.
 ///
-/// Owner re-pair: the ONLY caller is the owner-run `tunlion add` ceremony
-/// (pair_cmd.rs), where the local user ran the command and the PAKE confirmed
-/// the peer. That is the owner decision that may re-key an existing record of
+/// Owner re-pair: the owner-run `tunlion add` ceremony makes this same write
+/// (the pairing driver in `filament_peerloop::pair`), where the local user ran
+/// the command and the PAKE confirmed the peer; this copy stays for the tests
+/// that pin it. That is the owner decision that may re-key an existing record of
 /// the same name, so this passes `allow_reanchor`. A secret that arrives over
 /// the network without that decision goes through `devices_store` instead,
 /// which never overwrites.
+#[cfg(test)]
 pub(crate) fn devices_store_v2(name: &str, secret: &str, caps: &[String]) -> Result<()> {
     // Delegate to atomic upsert: secret + caps together, preserve cert
     devices_upsert_atomic(

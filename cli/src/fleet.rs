@@ -32,7 +32,9 @@ pub fn rv_load_or_create() -> Result<String> {
     service().rv_load_or_create()
 }
 
-/// Persist a fleet rendezvous secret received at enrollment.
+/// Persist a fleet rendezvous secret received at enrollment. The pairing
+/// driver stores it through the library store; the tests pin this path.
+#[cfg(test)]
 pub fn store_rv(hex_secret: &str) -> Result<()> {
     service().store_rv(hex_secret)
 }
