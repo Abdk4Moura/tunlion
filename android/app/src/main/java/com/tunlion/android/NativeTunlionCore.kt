@@ -117,6 +117,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         if (EngineState.phase.value != EnginePhase.OFF) return@guarded CoreResult.Failure(CoreErrorKind.DENIED,
             "Confirm the receiver is off before restarting it.")
         EngineState.phase.value = EnginePhase.STARTING
+        // The person's choice: an update or a reboot brings it back (AvailabilityRestart).
+        AvailabilityChoice.set(context, true)
         try {
             ContextCompat.startForegroundService(context, Intent(context, AvailabilityService::class.java))
             EngineState.phase.first { it == EnginePhase.AVAILABLE || it == EnginePhase.FAILED || it == EnginePhase.OFF }
@@ -132,6 +134,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     override suspend fun stop(): CoreResult = guarded {
+        AvailabilityChoice.set(context, false)
         if (EngineState.phase.value == EnginePhase.OFF) {
             withContext(Dispatchers.IO) { session.stop() }
             EngineState.error = null

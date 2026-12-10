@@ -20,6 +20,7 @@
 
 mod host;
 mod devices;
+mod engine_log;
 mod enrollment;
 mod join_codes;
 mod lifecycle;
@@ -65,7 +66,7 @@ use filament_id::{user_key_path, KeyStore, PendingIdentity, UserKey};
 use filament_peerloop::driver::{
     Cancellation, DriverOutcome, Engine, Readiness, ReadyWatch, StopError,
 };
-use filament_peerloop::host::{HostServices, LogSink, NoLog};
+use filament_peerloop::host::{HostServices, LogSink};
 use filament_peerloop::present::NoScreen;
 use filament_peerloop::recv::dispatch::{drive, DispatchFailure, DispatchFailureKind, RecvCleanup};
 use filament_peerloop::recv::identity::IdentityService;
@@ -1207,7 +1208,7 @@ impl Core {
                 .unwrap_or(0)
         );
         let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
-        let log: Arc<dyn LogSink> = Arc::new(NoLog);
+        let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&self.dir);
         let settle_ms = settings
             .u64("gate.settle_ms")
             .filter(|n| *n > 0)
@@ -1280,7 +1281,7 @@ impl Core {
         );
         let consent_token = new_consent_token()?;
         let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
-        let log: Arc<dyn LogSink> = Arc::new(NoLog);
+        let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&self.dir);
         let settle_ms = settings
             .u64("gate.settle_ms")
             .filter(|n| *n > 0)
