@@ -136,7 +136,7 @@ fn end_now_extend_and_undo_show_what_the_cli_did() {
     assert_eq!(ui.get_toast().as_str(), "Ended sam's access to this Mac.");
     // The read after the revoke shows it everywhere at once: the sidebar row
     // and the page's line, never the old grant beside the toast.
-    let sam_row = ui.get_people().iter().find(|d| d.name == "sam").expect("sam in the sidebar");
+    let sam_row = ui.get_side().iter().map(|i| i.device).find(|d| d.name == "sam").expect("sam in the sidebar");
     assert_eq!((sam_row.line.as_str(), sam_row.chip.as_str()), ("nothing here", ""), "the sidebar still shows the grant");
     let line = ui.get_device_lines().row_data(0).unwrap();
     assert_eq!(line.caps.as_str(), "nothing", "the page still shows the grant");

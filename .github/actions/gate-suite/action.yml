@@ -242,6 +242,27 @@ runs:
             exit 1
             ;;
         esac
+        # ORDER: on a pull request, the gates most likely to fail on THIS
+        # change run first (scripts/gate_risk.py order: a gate whose script
+        # changed, then one whose name shares a word with a changed module or
+        # crate, then the listed order). Only the order changes: the line below
+        # proves the set and the count are the same, and any difference falls
+        # back to the listed order. Main keeps the listed order.
+        if [ "${{ github.event_name }}" = pull_request ]; then
+          base="${{ github.event.pull_request.base.sha }}"
+          paths="$RUNNER_TEMP/changed-paths.txt"
+          : > "$paths"
+          if git fetch -q --depth=1 origin "$base" 2>/dev/null; then
+            git diff --name-only --no-renames "$base" HEAD > "$paths" 2>/dev/null || : > "$paths"
+          fi
+          mapfile -t ORDERED < <(python3 scripts/gate_risk.py order --paths "$paths" "${SHARD_GATES[@]}")
+          if [ "$(printf '%s\n' "${ORDERED[@]}" | sort)" = "$(printf '%s\n' "${SHARD_GATES[@]}" | sort)" ]; then
+            echo "gate order: ${#SHARD_GATES[@]} gates listed, ${#ORDERED[@]} to run, same set: ${ORDERED[*]}"
+            SHARD_GATES=("${ORDERED[@]}")
+          else
+            echo "::warning::gate_risk.py returned a different set; running the listed order"
+          fi
+        fi
         for g in "${SHARD_GATES[@]}"; do
           echo "::group::$g"
           [ -x "$g" ] || { echo "MISSING or not executable: $g"; rc=1; echo "::endgroup::"; continue; }

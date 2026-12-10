@@ -293,7 +293,14 @@ impl RecvLoop<'_> {
                 let device = self.host.device_pubkey_bytes();
                 let off = v["type"] == crate::lockdown_remote::OFF;
                 let answer = if !off {
-                    crate::lockdown_remote::challenge_answer(sibling, device, &pid, &v)
+                    // Bound to this link; the quota is per proven device
+                    // key, not per link: a sibling with several links
+                    // counts once.
+                    let requester = crate::lockdown_remote::requester(
+                        self.conn.link(&pid).and_then(|l| l.identity_device_pub),
+                        &pid,
+                    );
+                    crate::lockdown_remote::challenge_answer(sibling, device, &pid, &requester, &v)
                 } else {
                     // The challenge must be one issued to this link: a nonce
                     // another link drew cannot be spent here.
