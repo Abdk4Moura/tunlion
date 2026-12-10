@@ -31,3 +31,11 @@ diag +files:
 # Warm what the current change will need, in the background
 prefetch *args:
     python3 scripts/dev_prefetch.py --run {{args}}
+
+# evcxr REPL with workspace crates loaded: just repl access objects
+repl *targets:
+    scripts/dev.sh repl {{targets}}
+
+# Miri on a pure crate's tests: just miri access
+miri target *args:
+    scripts/dev.sh miri {{target}} {{args}}
