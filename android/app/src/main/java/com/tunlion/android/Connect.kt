@@ -29,6 +29,17 @@ import kotlinx.coroutines.delay
 /** Every string of the Connect screens, one table (spec §23). */
 internal object ConnectStrings {
     const val TITLE = "Connect a device or share access"
+    const val LEAD = "Which way? One device makes a code, the other enters it and joins."
+    const val IN_TITLE = "Another device joins"
+    const val IN_SUB = "This phone makes the code. The other device enters it."
+    const val IN_SPOKEN = "Another device joins through this phone"
+    const val IN_ELSEWHERE = "This phone can't make codes yet. Make one on a computer of yours instead:"
+    const val ADD_COMMAND = "tunlion add"
+    const val OUT_TITLE = "This phone joins"
+    const val OUT_SUB = "Another device made a code, a join key or an invitation."
+    const val OUT_SPOKEN = "This phone joins another device"
+    const val COPY = "Copy"
+    const val COPIED = "Copied"
     const val OWN = "Add one of my devices"
     const val OWN_SUB = "A laptop, a server or another phone of yours."
     const val PERSON = "Share with someone"
@@ -59,38 +70,126 @@ internal object ConnectStrings {
     const val LENGTH = "How long"
 }
 
-/** The person's intent first: the three ways in the main menu's own words, then the join for this phone. */
+/**
+ * Connect a device: the two directions side by side, with the same weight as
+ * the desktop's Connect sheet. Each panel draws which way the join goes, then
+ * the intents in the main menu's own words. This phone makes the code (another
+ * device joins through it), or another device made one (this phone joins).
+ */
 @Composable
 internal fun ConnectChooser(canInvite: Boolean, onPick: (CoreInviteKind) -> Unit, onHaveCode: () -> Unit) {
     val tl = LocalTl.current
-    Text(ConnectStrings.TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
-    if (canInvite) {
-        Column(Modifier.fillMaxWidth().soft()) {
-            ChoiceRow(Icons.Outlined.Devices, ConnectStrings.OWN, ConnectStrings.OWN_SUB) { onPick(CoreInviteKind.OWN_DEVICE) }
+    Column(verticalArrangement = Arrangement.spacedBy(Sp.s8)) {
+        Text(ConnectStrings.TITLE, style = TlType.display, color = tl.ink, modifier = Modifier.semantics { heading() })
+        Text(ConnectStrings.LEAD, style = TlType.body, color = tl.sub)
+    }
+    DirectionPanel(incoming = true, title = ConnectStrings.IN_TITLE, sub = ConnectStrings.IN_SUB) {
+        if (canInvite) {
+            IntentRow(Icons.Outlined.Devices, ConnectStrings.OWN, ConnectStrings.OWN_SUB) { onPick(CoreInviteKind.OWN_DEVICE) }
             Hairline()
-            ChoiceRow(Icons.Outlined.PersonAdd, ConnectStrings.PERSON, ConnectStrings.PERSON_SUB) { onPick(CoreInviteKind.PERSON) }
+            IntentRow(Icons.Outlined.PersonAdd, ConnectStrings.PERSON, ConnectStrings.PERSON_SUB) { onPick(CoreInviteKind.PERSON) }
             Hairline()
-            ChoiceRow(Icons.Outlined.Key, ConnectStrings.KEY, ConnectStrings.KEY_SUB) { onPick(CoreInviteKind.JOIN_KEY) }
+            IntentRow(Icons.Outlined.Key, ConnectStrings.KEY, ConnectStrings.KEY_SUB) { onPick(CoreInviteKind.JOIN_KEY) }
+        } else {
+            // Said where it can be done instead, with the one command (spec 11: a command only when the fix is elsewhere).
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(ConnectStrings.IN_ELSEWHERE, style = TlType.small, color = tl.sub)
+                CommandLine(ConnectStrings.ADD_COMMAND)
+            }
         }
     }
-    Column(Modifier.fillMaxWidth().soft()) {
-        ChoiceRow(Icons.Outlined.QrCodeScanner, ConnectStrings.HAVE, ConnectStrings.HAVE_SUB, onHaveCode)
+    DirectionPanel(incoming = false, title = ConnectStrings.OUT_TITLE, sub = ConnectStrings.OUT_SUB) {
+        IntentRow(Icons.Outlined.Password, ConnectStrings.HAVE, ConnectStrings.HAVE_SUB, onClick = onHaveCode)
     }
 }
 
+/** One direction: its drawing, its name and line, then its rows. */
 @Composable
-private fun ChoiceRow(icon: ImageVector, title: String, sub: String, onClick: () -> Unit) {
+private fun DirectionPanel(incoming: Boolean, title: String, sub: String, rows: @Composable ColumnScope.() -> Unit) {
     val tl = LocalTl.current
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-        Box(Modifier.size(40.dp).background(tl.soft, Radii.control), contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = tl.ink, modifier = Modifier.size(22.dp))
+    Column(Modifier.fillMaxWidth().panel()) {
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(title, style = TlType.heading, color = tl.ink, modifier = Modifier.semantics { heading() })
+                Text(sub, style = TlType.small, color = tl.sub)
+            }
+            DirectionDiagram(incoming, Modifier.size(width = 108.dp, height = 44.dp))
         }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
-            Text(sub, style = TlType.small, color = tl.sub)
+        HorizontalDivider(color = tl.rule)
+        rows()
+    }
+}
+
+/**
+ * Which way a join goes, drawn: this phone (the mark's block on it) and another
+ * device, and a short run of ink from the one that holds the code to the one
+ * that joins. It runs once as the screen opens, then rests; with animations
+ * off it is drawn at rest.
+ */
+@Composable
+internal fun DirectionDiagram(incoming: Boolean, modifier: Modifier = Modifier) {
+    val tl = LocalTl.current
+    val reduced = LocalReducedMotion.current
+    val run = remember { Animatable(if (reduced) 1f else 0f) }
+    LaunchedEffect(Unit) {
+        if (!reduced) { delay(if (incoming) 180 else 320); run.animateTo(1f, tween(760, easing = FastOutSlowInEasing)) }
+    }
+    Canvas(modifier.semantics { contentDescription = if (incoming) ConnectStrings.IN_SPOKEN else ConnectStrings.OUT_SPOKEN }) {
+        val u = size.height / 44f
+        val stroke = 1.6f * u
+        // This phone, at the left: a slim body with the mark's accent block.
+        val phone = androidx.compose.ui.geometry.Rect(Offset(2f * u, 4f * u), Size(20f * u, 36f * u))
+        drawRoundRect(tl.ink, phone.topLeft, phone.size, androidx.compose.ui.geometry.CornerRadius(4f * u),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
+        drawRect(tl.acc, Offset(phone.center.x - 3f * u, phone.bottom - 13f * u), Size(6f * u, 9f * u))
+        // Another device, at the right: a laptop's screen and base.
+        val right = size.width - 2f * u
+        val screen = androidx.compose.ui.geometry.Rect(Offset(right - 36f * u, 8f * u), Size(32f * u, 22f * u))
+        drawRoundRect(tl.ink, screen.topLeft, screen.size, androidx.compose.ui.geometry.CornerRadius(3f * u),
+            style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
+        drawLine(tl.ink, Offset(right - 40f * u, 34f * u), Offset(right, 34f * u), stroke * 1.2f,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        // The path between them, dotted, and the run along it toward the device that joins.
+        val y = 22f * u
+        val a = phone.right + 7f * u
+        val b = screen.left - 7f * u
+        var x = a
+        while (x < b) { drawCircle(tl.rule, 1.3f * u, Offset(x, y)); x += 6f * u }
+        val from = if (incoming) b else a
+        val to = if (incoming) a else b
+        val head = from + (to - from) * run.value
+        drawLine(tl.ink, Offset(from, y), Offset(head, y), stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+        // The arrowhead, at the run's tip.
+        val dir = if (to > from) 1f else -1f
+        val tip = Offset(head, y)
+        val path = androidx.compose.ui.graphics.Path().apply {
+            moveTo(tip.x - dir * 6f * u, y - 5f * u); lineTo(tip.x, y); lineTo(tip.x - dir * 6f * u, y + 5f * u)
         }
-        Icon(Icons.Outlined.ChevronRight, null, tint = tl.sub)
+        drawPath(path, tl.ink.copy(alpha = run.value), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke,
+            cap = androidx.compose.ui.graphics.StrokeCap.Round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
+    }
+}
+
+/** A command to run elsewhere, in mono with a quiet Copy (requests-ux-spec 2.6). Never a secret. */
+@Composable
+internal fun CommandLine(command: String) {
+    val tl = LocalTl.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val view = LocalView.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) { if (copied) { delay(1400); copied = false } }
+    Row(Modifier.fillMaxWidth().background(tl.soft, Radii.control).padding(start = 12.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(command, style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink, modifier = Modifier.weight(1f))
+        TextButton(onClick = {
+            val manager = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+            manager?.setPrimaryClip(android.content.ClipData.newPlainText("tunlion", command))
+            copied = true; tick(view, strong = true)
+        }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Copy $command" }) {
+            Text(if (copied) ConnectStrings.COPIED else ConnectStrings.COPY, color = if (copied) tl.ok else tl.sub,
+                style = TlType.small.copy(fontWeight = FontWeight.SemiBold))
+        }
     }
 }
 

@@ -106,6 +106,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "setup" -> navigation.navigate(Screen.SETUP.name)
             "files" -> navigation.navigate(Screen.FILES.name)
             "connect" -> navigation.navigate(Screen.CONNECT.name)
+            "join" -> navigation.navigate(Screen.PAIR.name)
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
@@ -186,13 +187,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
 
     // A join that may carry the core's owner question. The question comes
     // first: nothing else is shown until the person answers it.
-    fun performJoin(bytes: ByteArray, name: String) {
+    fun performJoin(join: suspend () -> CoreJoinOutcome) {
         if (busy) return
         busy = true
         notice = null
         operation = scope.launch {
             try {
-                when (val result = core.joinInvitation(bytes, name)) {
+                when (val result = join()) {
                     is CoreJoinOutcome.Joined -> {
                         // The question first: a failing refresh must not lose it.
                         val question = result.ownerConsent
@@ -367,7 +368,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Icon(Icons.Outlined.ArrowBack, "Back")
                 }
                 Text(when (destination) {
-                    Screen.PAIR -> "Connect a device"
+                    Screen.PAIR -> ""
                     Screen.FILES -> "Files"
                     Screen.SETTINGS -> "Settings"
                     Screen.DEVICE -> ""
@@ -448,14 +449,20 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             }
                         }
-                        Screen.PAIR -> PairScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, openedInvitation, onJoin = { code, remember ->
+                        Screen.PAIR -> JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
+                            status.deviceName, openedInvitation, onJoinCode = { code ->
                                 requestNotifications()
-                                perform({ core.joinCode(code, remember) }) { navigate(Screen.HOME) }
+                                perform({ core.joinCode(code, true) }) { navigate(Screen.HOME) }
+                            }, onJoinKey = { token, name ->
+                                requestNotifications()
+                                performJoin { core.joinKey(token, name) }
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
-                                performJoin(bytes, name)
+                                performJoin { core.joinInvitation(bytes, name) }
+                            }, onReceiveFile = { code ->
+                                requestNotifications()
+                                perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
                             })
                         Screen.SETUP -> {
                             Title("Make this phone yours.", "Your identity lives on this phone. No account or sign-in.")
@@ -625,188 +632,6 @@ private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
         Text("No account. Nothing uploaded to a cloud drive.", style = TlType.small, color = tl.sub,
             modifier = Modifier.padding(horizontal = 4.dp))
     }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, unsupportedReason: String?, codeSupported: Boolean, deviceName: String?,
-    openedInvitation: ByteArray?, onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val scope = rememberCoroutineScope()
-    var code by rememberSaveable { mutableStateOf("") }
-    // Read once per pick. This same instance goes to preview and to join.
-    var invitation by remember { mutableStateOf(openedInvitation) }
-    var readError by remember { mutableStateOf<String?>(null) }
-    val invitationPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            invitation = null
-            readError = null
-            scope.launch {
-                try {
-                    invitation = withContext(Dispatchers.IO) { readInvitationFile(context, uri) }
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { readError = "Could not read that file. Nothing was previewed or joined." }
-            }
-        }
-    }
-    var carrier by rememberSaveable { mutableStateOf(if (openedInvitation != null) "An invitation file" else "A code") }
-    var relationship by rememberSaveable { mutableStateOf("One of my devices") }
-    fun selectCarrier(next: String) {
-        carrier = next
-        if (next != "An invitation file" && relationship == "A temporary device") relationship = "One of my devices"
-    }
-    Title("Join with a code\nor an invitation", "Nothing is joined until you see who invited this phone and choose Join.")
-    val tl = LocalTl.current
-    Eyebrow("What you have")
-    // One choice, two segments (the desktop's segmented control).
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        listOf("A code", "An invitation file").forEachIndexed { index, option ->
-            SegmentedButton(selected = carrier == option, onClick = { selectCarrier(option) }, enabled = !busy,
-                shape = SegmentedButtonDefaults.itemShape(index, 2, Radii.control),
-                colors = SegmentedButtonDefaults.colors(activeContainerColor = tl.ink, activeContentColor = tl.inv,
-                    inactiveContainerColor = tl.surf, inactiveContentColor = tl.ink, activeBorderColor = tl.ink,
-                    inactiveBorderColor = tl.rule),
-                icon = {}) { Text(option) }
-        }
-    }
-    SecondaryText(when (carrier) {
-        "A code" -> "Type the code exactly as you were given it."
-        else -> if (supported) "Choose the file. You see who invited this phone, and what it may do, before anything is joined."
-            else "Invitations can't be opened in this version. Nothing is read or joined."
-    })
-    if (carrier == "A code") {
-        OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            label = { Text("Code") }, placeholder = { Text("brave-otter-3141") },
-            textStyle = TlType.mono.copy(fontSize = 20.sp, letterSpacing = 0.5.sp),
-            shape = Radii.control, enabled = codeSupported && !busy,
-            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
-        SecondaryText("A code can't make this phone a temporary device: that needs an invitation file.")
-        if (!codeSupported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
-    } else {
-        InvitationReview(core, invitation, deviceName, busy, enabled = supported,
-            onChooseFile = { invitationPicker.launch(arrayOf("*/*")) }, onJoin = onJoinInvitation)
-        readError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    }
-    Eyebrow("Who it's for")
-    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 8.dp, vertical = 8.dp)) {
-    Text("For your reference only: the invitation itself says what this phone becomes.", style = TlType.small, color = tl.sub,
-        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-    listOf("One of my devices", "Someone else", "A temporary device").forEach { choice ->
-        val optionEnabled = !busy && (choice != "A temporary device" || carrier == "An invitation file")
-        Row(Modifier.fillMaxWidth().clickable(enabled = optionEnabled) { relationship = choice }.padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(relationship == choice, onClick = { relationship = choice }, enabled = optionEnabled,
-                colors = RadioButtonDefaults.colors(selectedColor = tl.ink, unselectedColor = tl.sub))
-            Text(choice, color = if (optionEnabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (choice == "A temporary device" && carrier != "An invitation file") {
-                Spacer(Modifier.width(8.dp))
-                SecondaryText("invitation file only")
-            }
-        }
-    }
-    }
-    SecondaryText(when (relationship) {
-        "One of my devices" -> "It finds your other devices and receives files from them. No shell or folders."
-        "Someone else" -> "You share only what you both confirm. It doesn't join your devices."
-        else -> "Its access ends at a time the invitation sets. Invitation file only."
-    })
-    if (!supported) {
-        SecondaryText("Joining can't be reviewed in this version, so these choices record nothing. Use Files to receive with a one-time code.")
-        // The core's own reason. Not a client guess about why invitations are off.
-        unsupportedReason?.let { SecondaryText("Reason: $it") }
-    }
-    SecondaryText("What this phone becomes is shown from the signed invitation, before you join.")
-    if (carrier == "A code") PrimaryButton("Join with this code", busy, enabled = codeSupported && code.isNotBlank(),
-        onClick = { onJoin(code.trim(), true) })
-}
-
-/** Memory guard for the picker only. The core alone decides whether the bytes are an invitation. */
-private const val INVITATION_READ_LIMIT = 1 shl 20
-
-private fun readInvitationFile(context: android.content.Context, uri: android.net.Uri): ByteArray {
-    val input = checkNotNull(context.contentResolver.openInputStream(uri)) { "The selected file is not readable" }
-    return input.use { stream ->
-        val out = java.io.ByteArrayOutputStream()
-        val buffer = ByteArray(8 * 1024)
-        while (true) {
-            val count = stream.read(buffer)
-            if (count < 0) break
-            out.write(buffer, 0, count)
-            check(out.size() <= INVITATION_READ_LIMIT) { "The selected file is too large to read" }
-        }
-        out.toByteArray()
-    }
-}
-
-/**
- * Preview, then confirm. Renders only the fields the core returned. Join is
- * offered only after a successful core preview whose `expired` flag is false,
- * and it hands back the very array that was previewed.
- */
-@Composable
-internal fun InvitationReview(core: TunlionCore, invitation: ByteArray?, defaultName: String?, busy: Boolean,
-    enabled: Boolean, onChooseFile: () -> Unit, onJoin: (ByteArray, String) -> Unit) {
-    var result by remember(invitation) { mutableStateOf<InvitationPreviewResult?>(null) }
-    var name by rememberSaveable { mutableStateOf(defaultName.orEmpty()) }
-    LaunchedEffect(invitation) {
-        result = null
-        val bytes = invitation ?: return@LaunchedEffect
-        result = try { core.previewInvitation(bytes) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { InvitationPreviewResult.Failed(CoreResult.Failure(CoreErrorKind.INTERNAL,
-            "The invitation could not be previewed. Nothing was joined.")) }
-    }
-    OutlinedButton(onClick = onChooseFile, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = Radii.control) { Text(if (invitation == null) "Choose the invitation file" else "Choose another file") }
-    // The carrier text above already explains an unlinked build.
-    if (!enabled) return
-    val preview = (result as? InvitationPreviewResult.Previewed)?.preview
-    when (val current = result) {
-        null -> SecondaryText(if (invitation == null) "Nothing is joined until you see the invitation and choose Join."
-            else "Reading the invitation…")
-        is InvitationPreviewResult.Failed -> {
-            Eyebrow("Couldn't open this invitation")
-            Text(current.failure.message, color = MaterialTheme.colorScheme.error)
-        }
-        is InvitationPreviewResult.Previewed -> {
-            val facts = current.preview
-            Eyebrow("The invitation")
-            DetailRow("From", facts.ownerName)
-            DetailRow("This phone becomes", invitationRelationshipLabel(facts.relationship))
-            DetailRow("Access asked for",
-                if (facts.requestedCapabilities.isEmpty()) "Nothing beyond joining" else facts.requestedCapabilities.joinToString("\n"))
-            DetailRow("Invitation ends", whenWords(facts.expires))
-            DetailRow("Can be offline for", spanWords(facts.maxOffline))
-            DetailRow("Can be used", when {
-                facts.reusable -> "More than once"
-                facts.maxUses == 1L -> "Once"
-                facts.maxUses != null -> "${facts.maxUses} times"
-                else -> "Not stated"
-            })
-            DetailRow("Temporary", if (facts.ephemeral) "Yes" else "No")
-            if (facts.relationship == InvitationRelationship.TEMPORARY_WORKER)
-                SecondaryText("This phone would be a temporary device: its access ends when the invitation says.")
-            if (facts.expired) Text("This invitation has ended, so it can't be used. Ask its owner for a new one.",
-                color = MaterialTheme.colorScheme.error)
-            SecondaryText("This is what the invitation asks for, as signed. Each device still decides what it allows.")
-        }
-    }
-    OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        label = { Text("This phone's name") }, shape = Radii.control, enabled = !busy,
-        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
-    val joinable = preview != null && !preview.expired
-    PrimaryButton("Join", busy, enabled = joinable, onClick = {
-        val bytes = invitation
-        if (bytes != null && preview != null && !preview.expired) onJoin(bytes, name)
-    })
-}
-
-private fun invitationRelationshipLabel(relationship: InvitationRelationship) = when (relationship) {
-    InvitationRelationship.ORDINARY_PAIR -> "A paired device"
-    InvitationRelationship.OWN_DEVICE -> "One of their devices"
-    InvitationRelationship.OTHER_PERSON -> "A device they share access with"
-    InvitationRelationship.TEMPORARY_WORKER -> "A temporary device"
-    InvitationRelationship.UNKNOWN -> "Not stated"
 }
 
 private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) =

@@ -22,6 +22,14 @@ interface TunlionCore {
      * put to this phone's person before anything else (see [answerOwner]).
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
+    /** Whether [joinKey] joins in this build. The join screen still recognises a key when it doesn't, and says so. */
+    val canJoinWithKey: Boolean get() = false
+    /**
+     * Join with a join key (`tlk_` token), as `TUNLION_AUTH_KEY=… tunlion up` does. The key is a
+     * credential: never log it. The join screen only recognises its shape; the core decides.
+     */
+    suspend fun joinKey(token: String, name: String): CoreJoinOutcome =
+        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, JoinStrings.KEY_OFF))
     /**
      * The person's answer to the join's consent question, bound to that join by its
      * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything

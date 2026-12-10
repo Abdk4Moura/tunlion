@@ -42,19 +42,18 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
         compose.onNodeWithText("I have a code or an invitation").performClick()
-        compose.onNodeWithText("A code").assertExists()
-        compose.onNodeWithText("A temporary device").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("An invitation file").performScrollTo().performClick()
-        compose.onNodeWithText("Invitations can't be opened in this version. Nothing is read or joined.").assertExists()
-        compose.onNodeWithText("A temporary device").performScrollTo().performClick()
-        compose.onNodeWithText("Its access ends at a time the invitation sets. Invitation file only.").assertExists()
-        compose.onNodeWithText("Choose the invitation file").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Join").assertDoesNotExist()
-        compose.onNodeWithText("Someone else").performScrollTo().performClick()
-        compose.onNodeWithText("You share only what you both confirm. It doesn't join your devices.").assertExists()
-        compose.onNodeWithText("A code").performScrollTo().performClick()
-        compose.onNodeWithText("Join with this code").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Joining can't be reviewed in this version, so these choices record nothing. Use Files to receive with a one-time code.").assertExists()
+        compose.onNodeWithText(JoinStrings.EMPTY_HINT).assertExists()
+        compose.onNodeWithText(JoinStrings.FILE).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText(JoinStrings.INVITATION_OFF).performScrollTo().assertExists()
+        compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("join-field").performTextInput("Brave Otter 3141")
+        compose.onNodeWithText(JoinStrings.READY_NO_CODE_JOIN).assertExists()
+        compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
+        // A pasted invitation is recognised, and this build says it can't open it.
+        compose.onNodeWithTag("join-field").performTextClearance()
+        compose.onNodeWithTag("join-field").performTextInput("filament-invite:v2:opaque")
+        compose.onNodeWithText(JoinStrings.INVITATION_OFF).assertExists()
+        compose.onNodeWithText(JoinStrings.JOIN).assertDoesNotExist()
     }
 
     @Test fun linkedInvitationSurfaceOffersPickerButNotSpokenCodeEnrollment() {
@@ -62,22 +61,18 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
         compose.onNodeWithText("I have a code or an invitation").performClick()
-        compose.onNodeWithText("Join with this code").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.").assertExists()
-        compose.onNodeWithText("An invitation file").performScrollTo().performClick()
-        compose.onNodeWithText("Choose the file. You see who invited this phone, and what it may do, before anything is joined.").assertExists()
-        compose.onNodeWithText("Choose the invitation file").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText(JoinStrings.FILE).performScrollTo().assertIsEnabled()
         // No bytes have been previewed, so nothing can be joined.
-        compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("THE INVITATION").assertDoesNotExist()
+        compose.onNodeWithText(JoinStrings.JOIN).assertDoesNotExist()
+        compose.onNodeWithTag("invitation-preview").assertDoesNotExist()
     }
 
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
         compose.setContent {
             TunlionTheme {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
-                    InvitationReview(core, invitation, "Pixel test", busy = false, enabled = true,
-                        onChooseFile = {}, onJoin = onJoin)
+                    InvitationReview(core, invitation, "Pixel test", busy = false, onJoin = onJoin)
                 }
             }
         }
@@ -99,14 +94,13 @@ class DeviceAuthorityUiTest {
         val invitation = "filament-invite:v2:opaque-to-kotlin".toByteArray()
         val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("THE INVITATION").performScrollTo().assertExists()
-        compose.onNodeWithText("Ada's laptop").performScrollTo().assertExists()
-        compose.onNodeWithText("A temporary device").performScrollTo().assertExists()
-        compose.onNodeWithText("inbox\nroute:10.0.0.0/8").performScrollTo().assertExists()
+        compose.onNodeWithTag("invitation-preview").performScrollTo().assertExists()
+        compose.onNodeWithText(JoinStrings.invites("Ada's laptop")).performScrollTo().assertExists()
+        compose.onNodeWithText(JoinStrings.asTemporary(whenWords(1_893_456_000L))).performScrollTo().assertExists()
+        compose.onNodeWithText("send files\nroute:10.0.0.0/8").performScrollTo().assertExists()
         compose.onNodeWithText(whenWords(1_893_456_000L)).performScrollTo().assertExists()
         compose.onNodeWithText("1 day").performScrollTo().assertExists()
-        compose.onNodeWithText("This phone would be a temporary device: its access ends when the invitation says.").performScrollTo().assertExists()
-        compose.onNodeWithText("This invitation has ended, so it can't be used. Ask its owner for a new one.").assertDoesNotExist()
+        compose.onNodeWithText(JoinStrings.ended(whenWords(1_893_456_000L), "Ada's laptop")).assertDoesNotExist()
         assertEquals(1, core.previewCalls)
         assertSame(invitation, core.previewed)
         assertNull(core.joined)
@@ -125,9 +119,10 @@ class DeviceAuthorityUiTest {
         val invitation = "filament-invite:v2:expired".toByteArray()
         val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = true)))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("THE INVITATION").performScrollTo().assertExists()
-        compose.onNodeWithText("This invitation has ended, so it can't be used. Ask its owner for a new one.").performScrollTo().assertExists()
-        compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled().performClick()
+        compose.onNodeWithTag("invitation-preview").performScrollTo().assertExists()
+        compose.onNodeWithText(JoinStrings.ended(whenWords(1_893_456_000L), "Ada's laptop")).performScrollTo().assertExists()
+        // Spec 6.1: an ended invitation has no Join button at all.
+        compose.onNodeWithText("Join").assertDoesNotExist()
         compose.waitForIdle()
         assertSame(invitation, core.previewed)
         assertNull(core.joined)
@@ -139,9 +134,9 @@ class DeviceAuthorityUiTest {
         val core = InvitationCore(InvitationPreviewResult.Failed(
             CoreResult.Failure(CoreErrorKind.INVALID_INPUT, "invitation: unrecognised prefix")))
         review(core, invitation) { bytes, name -> runBlocking { core.joinInvitation(bytes, name) } }
-        compose.onNodeWithText("COULDN'T OPEN THIS INVITATION").performScrollTo().assertExists()
+        compose.onNodeWithText(JoinStrings.PREVIEW_FAILED).performScrollTo().assertExists()
         compose.onNodeWithText("invitation: unrecognised prefix").performScrollTo().assertExists()
-        compose.onNodeWithText("THE INVITATION").assertDoesNotExist()
+        compose.onNodeWithTag("invitation-preview").assertDoesNotExist()
         compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled().performClick()
         compose.waitForIdle()
         assertSame(invitation, core.previewed)
