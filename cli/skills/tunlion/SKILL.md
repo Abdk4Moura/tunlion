@@ -13,7 +13,7 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill requests setup owner pending key keys
+   set reach send receive sync doctor addr devices skill requests setup owner pending join-key join-keys
    grant grants revoke never enrol freeze unfreeze remove history`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
