@@ -23,7 +23,15 @@ use tunlion_desktop_common::answer::cap_word;
 /// One device from `devices --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Device {
+    /// The name exactly as tunlion knows it: what every action addresses
+    /// (never drawn as is).
     pub name: String,
+    /// The name as drawn ([`safe_text`]); [`Device::shown`] falls back to it.
+    pub label: String,
+    /// Set when the drawn name is not the whole name (hidden characters were
+    /// removed: "U+200B") or another row draws the same name: the row says
+    /// so, so look-alike rows stay apart.
+    pub mark: Option<String>,
     /// None: not known here (a device known only from the owner's roster).
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
@@ -62,6 +70,30 @@ pub fn safe_text(raw: &str) -> String {
     cleaned.trim().chars().take(64).collect()
 }
 
+/// The characters [`safe_text`] removes from `raw`, as code points
+/// ("U+200B, U+202E"), at most three named. Pure.
+pub fn hidden_chars(raw: &str) -> String {
+    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let mut seen: Vec<char> = vec![];
+    for c in raw.chars().filter(|c| c.is_control() || format(*c)) {
+        if !seen.contains(&c) {
+            seen.push(c);
+        }
+    }
+    let mut words: Vec<String> = seen.iter().take(3).map(|c| format!("U+{:04X}", *c as u32)).collect();
+    if seen.len() > 3 {
+        words.push(format!("{} more", seen.len() - 3));
+    }
+    words.join(", ")
+}
+
+impl Device {
+    /// The name to draw.
+    pub fn shown(&self) -> String {
+        if self.label.is_empty() { safe_text(&self.name) } else { self.label.clone() }
+    }
+}
+
 /// `devices --json` (`{"data":{"devices":[...]}}`).
 pub fn devices(v: &Value) -> Vec<Device> {
     let list = v.pointer("/data/devices").and_then(Value::as_array);
@@ -69,15 +101,20 @@ pub fn devices(v: &Value) -> Vec<Device> {
         .into_iter()
         .flatten()
         .filter_map(|d| {
-            let name = safe_text(d["name"].as_str()?);
+            let name = d["name"].as_str()?.to_string();
             if name.is_empty() {
                 return None;
             }
+            let label = safe_text(&name);
+            let removed = hidden_chars(&name);
+            let label = if label.is_empty() { "(unnamed)".to_string() } else { label };
             let mut cap_ends: Vec<(String, u64)> =
                 d["capEnds"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect();
             cap_ends.sort();
             Some(Device {
                 name,
+                label,
+                mark: (!removed.is_empty()).then(|| format!("Its name has hidden characters ({removed}).")),
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
                 tier: d["tier"].as_str().unwrap_or_default().to_string(),
@@ -94,9 +131,16 @@ pub fn devices(v: &Value) -> Vec<Device> {
             })
         })
         .collect();
+    // Two rows that draw the same name are both marked.
+    for i in 0..out.len() {
+        let same = out.iter().enumerate().any(|(j, o)| j != i && o.label.to_lowercase() == out[i].label.to_lowercase());
+        if same && out[i].mark.is_none() {
+            out[i].mark = Some("Another device shows the same name.".to_string());
+        }
+    }
     // Alphabetical and stable: rows never reorder on a poll, so the row
     // under the pointer and the focus never move (design section 4).
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()).then(a.name.cmp(&b.name)));
     out
 }
 
@@ -326,15 +370,15 @@ fn side_row(d: &Device, now: u64) -> SideRow {
     let line = row_line(d);
     SideRow {
         key: d.name.clone(),
-        name: d.name.clone(),
+        name: d.shown(),
         online: match d.online {
             Some(true) => 1,
             Some(false) => 0,
             None => -1,
         },
         kind: if is_mine(d) { 0 } else { 1 },
-        spoken: format!("{}, {status}, {line}", d.name),
-        line,
+        spoken: format!("{}, {status}, {line}", d.shown()),
+        line: d.mark.clone().unwrap_or(line),
         right: short_status(d, now),
         warn: d.lockdown == Some(true),
         chip: end_chip(d, now),
@@ -347,7 +391,7 @@ pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
     let f = filter.to_lowercase();
     let hit = |n: &str| f.is_empty() || n.to_lowercase().contains(&f);
     let mut sb = Sidebar::default();
-    for d in devs.iter().filter(|d| !is_key_member(d) && hit(&d.name)) {
+    for d in devs.iter().filter(|d| !is_key_member(d) && hit(&d.shown())) {
         let r = side_row(d, now);
         match d.tier.as_str() {
             "FLEET" | "MESH" if d.online == Some(false) => sb.own_off.push(r),
@@ -359,7 +403,7 @@ pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
         }
     }
     for g in key_groups(devs) {
-        if !(hit(&g.label()) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.name))) {
+        if !(hit(&g.label()) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.shown()))) {
             continue;
         }
         let r = g.row();
@@ -515,9 +559,9 @@ pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) 
         None => ("no end set".to_string(), String::new()),
         Some(&t) => (String::new(), format!("{}{}", until_word(t, now), if ending_soon(t, now) { " · ending soon" } else { "" })),
     };
-    out.push(Plain { subj: d.name.clone(), obj: here.to_lowercase_first(), caps: caps_words(&d.caps), extra, chip });
+    out.push(Plain { subj: d.shown(), obj: here.to_lowercase_first(), caps: caps_words(&d.caps), extra, chip });
     if let Some(t) = theirs {
-        out.push(Plain { subj: here.to_string(), obj: d.name.clone(), caps: caps_words(t), extra: String::new(), chip: String::new() });
+        out.push(Plain { subj: here.to_string(), obj: d.shown(), caps: caps_words(t), extra: String::new(), chip: String::new() });
     }
     out
 }
@@ -574,21 +618,21 @@ pub fn reach_sentence(d: &Device, here: &str, running: bool, paused: bool, now: 
     match d.online {
         Some(false) | None => {
             return match d.last_seen {
-                Some(t) => format!("{} has been offline since {}.", d.name, local(t, "%-d %b %H:%M")),
-                None => format!("{} hasn't been seen from {}.", d.name, here.to_lowercase_first()),
+                Some(t) => format!("{} has been offline since {}.", d.shown(), local(t, "%-d %b %H:%M")),
+                None => format!("{} hasn't been seen from {}.", d.shown(), here.to_lowercase_first()),
             };
         }
         Some(true) => {}
     }
     if paused {
-        return format!("{} is pausing outsiders: it hasn't heard from your devices lately.", d.name);
+        return format!("{} is pausing outsiders: it hasn't heard from your devices lately.", d.shown());
     }
     let _ = now;
     match d.route.as_deref() {
-        Some("relay") => format!("{} is online through the relay: it works, but slower.", d.name),
+        Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
         Some("lan") => "Reachable on your local network.".into(),
         Some(_) => "Reachable directly.".into(),
-        None => format!("{} is online. No link is held right now.", d.name),
+        None => format!("{} is online. No link is held right now.", d.shown()),
     }
 }
 
@@ -738,9 +782,9 @@ pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u6
                 names.push("your devices".into());
             }
             for d in holders.iter().filter(|d| !(all_mine && is_mine(d))) {
-                names.push(d.name.clone());
+                names.push(d.shown());
                 if let Some(t) = cap_end(d, c).filter(|t| *t > now && *t - now < 86_400) {
-                    chips.push((d.name.clone(), when_word(t, now)));
+                    chips.push((d.shown(), when_word(t, now)));
                 }
             }
             // The reason shell is closed comes from this device's own view
@@ -1446,12 +1490,41 @@ mod tests {
             "membership": {"groups": ["ci\u{feff}", "\u{200b}"]}
         }, {"name": "\u{202e}\u{200b}"}]}});
         let d = devices(&v);
-        assert_eq!(d.len(), 1, "a name that is only marks is dropped");
-        assert_eq!(d[0].name, "laptop[2J");
-        assert_eq!(d[0].mesh, "dvps.lion");
-        assert_eq!(d[0].groups, ["ci"]);
+        assert_eq!(d.len(), 2);
+        let lap = d.iter().find(|x| x.name.starts_with("lap")).unwrap();
+        assert_eq!(lap.shown(), "laptop[2J", "drawn cleaned");
+        assert_eq!(lap.name, "lap\u{200b}top\u{202e}\u{1b}[2J", "addressed by its whole name");
+        assert_eq!(lap.mark.as_deref(), Some("Its name has hidden characters (U+200B, U+202E, U+001B)."));
+        let marks_only = d.iter().find(|x| !x.name.starts_with("lap")).unwrap();
+        assert_eq!(marks_only.shown(), "(unnamed)");
+        assert_eq!(lap.mesh, "dvps.lion");
+        assert_eq!(lap.groups, ["ci"]);
         assert_eq!(view_groups(&serde_json::json!({"groups": ["a\u{202a}b", "\u{1b}"]})), "ab");
         assert_eq!(safe_text(&"x".repeat(100)).len(), 64);
+    }
+
+    /// A look-alike: "studio" and "studio" with a zero-width space. Both rows
+    /// draw "studio", both are marked, and each row's key, which every
+    /// action addresses, is its own device's whole name.
+    #[test]
+    fn a_look_alike_name_never_reaches_the_real_device() {
+        let v = serde_json::json!({"data": {"devices": [
+            {"name": "studio", "tier": "FLEET", "online": true},
+            {"name": "studio\u{200b}", "tier": "FLEET", "online": true}
+        ]}});
+        let d = devices(&v);
+        assert_eq!(d.len(), 2);
+        assert!(d.iter().all(|x| x.shown() == "studio"));
+        let real = d.iter().find(|x| x.name == "studio").unwrap();
+        let fake = d.iter().find(|x| x.name == "studio\u{200b}").unwrap();
+        assert_eq!(real.mark.as_deref(), Some("Another device shows the same name."));
+        assert_eq!(fake.mark.as_deref(), Some("Its name has hidden characters (U+200B)."));
+        let (r, f) = (side_row(real, 0), side_row(fake, 0));
+        assert_eq!(r.key, "studio", "the real row acts on the real studio");
+        assert_eq!(f.key, "studio\u{200b}", "the look-alike row acts on itself");
+        assert_ne!(r.line, f.line, "the rows read differently");
+        assert_eq!(r.name, "studio");
+        assert_eq!(f.name, "studio");
     }
     use serde_json::json;
 
