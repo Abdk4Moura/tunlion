@@ -1865,7 +1865,7 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
                 }
                 _ if asked && code == Some(130) => {}
                 bridge::join_ask::Outcome::NeedsTerminal => {
-                    c.say(2, format!("Approving needs your phone or {} on this device. Or in a terminal:  tl requests approve {id}", wm::proof_word()));
+                    c.say(2, format!("Approving needs your phone or {} on this device. Or in a terminal: tunlion requests approve {id}", wm::proof_word()));
                 }
                 bridge::join_ask::Outcome::Said(why) => c.say(2, wm::said_line(&why)),
             }
