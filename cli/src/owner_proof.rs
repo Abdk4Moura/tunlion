@@ -1536,6 +1536,30 @@ fn sign_with_owner_auth_for(
         return Ok((signed, None));
     }
 
+    // "Ask my phone" (design spec section 3): first in every owner-proof
+    // prompt whose object a passkey may sign, when one of the owner's phones
+    // can receive the ask. A served session never asks it (refused first,
+    // inside `offer`).
+    let phone_core = crate::phone_ask::core(config_dir);
+    let phone = crate::phone_ask::offer(
+        &*phone_core,
+        tunlion_objects::AskPayload::Object(Box::new(object.clone())),
+        allow_touchid,
+        crate::phone_ask::served_marked(),
+        now_utc_secs(),
+    );
+    if let Some(payload) = &phone {
+        let json = crate::exit_codes::json_mode();
+        if !json && interactive_allowed() && std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            return phone_first_at_terminal(config_dir, ps, self_dev, object, allow_rank1, allow_touchid, verifier, &*phone_core, payload);
+        }
+        if json {
+            return phone_first_unattended(config_dir, ps, self_dev, object, allow_touchid, verifier, &*phone_core, payload);
+        }
+        // A pipe: nobody can read the number, so no ask is sent (C8).
+        return Err(crate::phone_ask::no_terminal_error());
+    }
+
     if interactive_allowed() {
         // A phrase-only operation must not offer Touch ID: accepting the
         // prompt would sign an object its rank cannot authorize, and the run
@@ -1614,6 +1638,129 @@ fn sign_with_owner_auth_for(
             "rank-2 owner proof required in non-interactive mode: pipe the phrase to --phrase-file -, or pass --assertion-file <path>"
         );
     }
+}
+
+/// The prompt at a terminal when the phone may be asked: the ask starts at
+/// once (D5); on Esc, expiry or a phone that cannot answer, the shared
+/// picker of the other ways, the phone row first. Picking a row is the
+/// question: no y/n comes before Touch ID (C11). A decline ends the action.
+#[allow(clippy::too_many_arguments)]
+fn phone_first_at_terminal(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    allow_rank1: bool,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+    core: &dyn crate::phone_ask::AskCore,
+    payload: &tunlion_objects::AskPayload,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    use crate::phone_ask::{Approval, Chosen, Way};
+    let touchid = if allow_touchid { offered_touchid_key(config_dir, ps, self_dev, verifier) } else { None };
+    let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
+    let mut others = Vec::new();
+    if touchid.is_some() {
+        others.push(Way::Chip);
+    }
+    if owner_device.is_some() {
+        others.push(Way::OwnerKey);
+    }
+    others.push(Way::Phrase);
+    let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
+    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet)
+        .map_err(crate::phone_ask::stop_error)?;
+    match chosen {
+        Chosen::Phone(Approval::Object(signed)) => Ok((signed, None)),
+        Chosen::Phone(Approval::LockdownOff { .. }) => {
+            Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"))
+        }
+        Chosen::Way(Way::Chip) => {
+            match prompt_touchid(config_dir, &object, verifier, touchid.is_some(), || Ok(true), crate::touchid::sign_object)? {
+                Some(signed) => Ok((signed, None)),
+                // The failure line is printed; a cancelled presence prompt is
+                // a cancel, never a cue to offer a weaker key (C11).
+                None => Err(anyhow::Error::new(crate::exit_codes::Reported(ExitKind::Denied, None))),
+            }
+        }
+        Chosen::Way(Way::OwnerKey) => {
+            let kp = owner_device.ok_or_else(|| err(ExitKind::Denied, "this device's owner key is not usable here"))?;
+            let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
+            Ok((Signed::sign(object, PublicKey::ed25519(pub_bytes), |m| kp.sign(m).as_ref().to_vec()), None))
+        }
+        Chosen::Way(Way::Phrase | Way::Phone) => {
+            let words = Zeroizing::new(crate::prompt_secret("  Enter 12-word recovery phrase: ")?);
+            let phrase = RecoveryPhrase::parse(&words).map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+            let sk = phrase.signing_key();
+            Ok((Signed::sign(object, sk.public_key(), |m| sk.sign(m).to_vec()), None))
+        }
+    }
+}
+
+/// This device's own check of a phone's approval before it is claimed and
+/// published (defence in depth; the core checked it too): the exact object,
+/// a live rank-2 key held on the phone asked, a signature that verifies with
+/// user verification required. The owner credentials are read from disk at
+/// the check, after the wait: a key revoked or cut meanwhile does not count.
+pub(crate) fn phone_vet<'a>(
+    config_dir: &'a Path,
+    self_dev: Option<DeviceKey>,
+    verifier: &OwnerVerifier,
+    payload: &'a tunlion_objects::AskPayload,
+) -> impl Fn(&crate::phone_ask::Approval, &[crate::owner_ask_api::AskReceiver]) -> std::result::Result<(), String> + 'a {
+    // User verification pinned here, whatever the default becomes.
+    let uv = OwnerVerifier { rp: verifier.rp.clone(), check: UserCheck::Verification };
+    move |a: &crate::phone_ask::Approval, rx: &[crate::owner_ask_api::AskReceiver]| {
+        let ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(uv.clone()))
+            .map_err(|e| format!("the access store could not be read: {e}"))?;
+        let creds = collect_credentials(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
+        crate::phone_ask::vet_approval(&creds, rx, &uv, payload, a)
+    }
+}
+
+/// A `--json` run with no proof given (D9, v1.2): the proofs in section 3's
+/// order with no picker. The phone first; when its ask expires or someone
+/// else withdraws it (`requests deny <ask_id>`), Touch ID or Windows Hello,
+/// an OS prompt. Never the recovery phrase (that is `--phrase-file -`). A
+/// decline or a wrong number stops the run (exit 4, C11). SIGINT, SIGTERM
+/// or a closed stdin withdraw the ask, then exit 130.
+#[allow(clippy::too_many_arguments)]
+fn phone_first_unattended(
+    config_dir: &Path,
+    ps: &PersistentAccessStore,
+    self_dev: Option<&DeviceKey>,
+    object: Object,
+    allow_touchid: bool,
+    verifier: &OwnerVerifier,
+    core: &dyn crate::phone_ask::AskCore,
+    payload: &tunlion_objects::AskPayload,
+) -> Result<(Signed, Option<(String, u32)>)> {
+    use crate::phone_ask::{Approval, Unattended};
+    let watch = crate::phone_ask::ParentWatch::start();
+    let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
+    let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
+    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce) {
+        Ok(o) => o,
+        Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
+            Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
+            None => return Err(e),
+        },
+    };
+    let failure = match outcome {
+        Unattended::Approved(Approval::Object(signed)) => return Ok((signed, None)),
+        Unattended::Approved(Approval::LockdownOff { .. }) => {
+            return Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"))
+        }
+        Unattended::Next(failure) => failure,
+    };
+    // The next proof: this device's chip key, an OS prompt that asks a
+    // person at every signature.
+    if allow_touchid && offered_touchid_key(config_dir, ps, self_dev, verifier).is_some() {
+        return crate::touchid::sign_object(config_dir, object, verifier)
+            .map(|signed| (signed, None))
+            .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}")));
+    }
+    Err(failure)
 }
 
 pub(crate) fn persist_counter_update(config_dir: &Path, update: Option<(String, u32)>) -> Result<()> {
@@ -4865,6 +5012,10 @@ pub(crate) async fn pending_cmd(
     }
 }
 
+/// The passkey test signers, for lockdown_off's tests.
+#[cfg(test)]
+pub(crate) use tests::{gen_p256, sign_webauthn_assertion};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4962,7 +5113,7 @@ mod tests {
         (kp, pk)
     }
 
-    fn gen_p256() -> (EcdsaKeyPair, [u8; 33]) {
+    pub(crate) fn gen_p256() -> (EcdsaKeyPair, [u8; 33]) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
@@ -4976,7 +5127,7 @@ mod tests {
         (kp, comp)
     }
 
-    fn sign_webauthn_assertion(
+    pub(crate) fn sign_webauthn_assertion(
         kp: &EcdsaKeyPair,
         pub_comp: &[u8; 33],
         rp_id: &str,
@@ -5007,6 +5158,86 @@ mod tests {
             client_data_json: URL_SAFE_NO_PAD.encode(&cdj),
             signature: URL_SAFE_NO_PAD.encode(sig.as_ref()),
         }
+    }
+
+    /// A phone's approval is checked here before it is claimed: a chip key
+    /// held on the phone asked, signing the exact object, with user
+    /// verification (a touch alone is refused).
+    #[test]
+    fn a_phone_approval_needs_user_verification() {
+        use crate::owner_ask_api::AskReceiver;
+        use crate::phone_ask::{vet_approval, Approval};
+        let (kp, comp) = gen_p256();
+        let key = PublicKey { alg: Alg::P256, key: comp.to_vec() };
+        let phone: DeviceKey = [9; 32];
+        let creds = vec![CredentialSummary {
+            kind: CredKind::Passkey,
+            rank: 2,
+            label: "Phone security chip".into(),
+            key: key.clone(),
+            key_hex: hex::encode(comp),
+            alg: "p256",
+            held_on: Some(device_id(&phone)),
+            live: true,
+            removed: false,
+            state: "live",
+        }];
+        let rx = [AskReceiver { device: phone, name: "Pixel".into(), online: true }];
+        let obj = Object::KeyRevoke { key_id: [1; 8], at: 7 };
+        let asked = tunlion_objects::AskPayload::Object(Box::new(obj.clone()));
+        let sb = signing_bytes_for(&obj, &key);
+        let approval = |flags: u8| {
+            let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &challenge(&sb), flags, 3);
+            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence }, &sb, &a, 0).unwrap();
+            Approval::Object(Signed { object: obj.clone(), signer, sig })
+        };
+        let uv = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Verification };
+        assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x05)).is_ok(), "presence and verification");
+        assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x01)).is_err(), "a touch alone");
+        let other_phone = [AskReceiver { device: [8; 32], name: "Fold".into(), online: true }];
+        assert!(vet_approval(&creds, &other_phone, &uv, &asked, &approval(0x05)).is_err(), "a key on a phone not asked");
+    }
+
+    /// The phone's approval is checked against the owner credentials as
+    /// they are when it arrives, not as they were when the ask went out: a
+    /// chip key removed during the wait no longer counts.
+    #[test]
+    fn a_key_removed_during_the_wait_fails_the_check() {
+        use crate::owner_ask_api::AskReceiver;
+        use crate::phone_ask::Approval;
+        let dir = TempDir::new("phone-vet-revoke");
+        let (mut ps, phrase, dev) = phrase_store(&dir);
+        let (_pk, phone) = gen_ed();
+        ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: phone, until: None })).unwrap();
+        let (kp, comp) = gen_p256();
+        let key = PublicKey { alg: Alg::P256, key: comp.to_vec() };
+        let p256_sign = |obj: &Object, flags: u8, count: u32| {
+            let sb = signing_bytes_for(obj, &key);
+            let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &challenge(&sb), flags, count);
+            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence }, &sb, &a, 0).unwrap();
+            Signed { object: obj.clone(), signer, sig }
+        };
+        let add = Object::CredAdd {
+            cred: Credential { kind: CredKind::Passkey, key: key.clone(), label: "Phone security chip".into(), held_on: Some(phone) },
+        };
+        ps.insert_signed(&sign_phrase(&phrase, add.clone())).unwrap();
+        // The chip key declares itself (KEYDECL).
+        ps.insert_signed(&p256_sign(&add, 0x05, 1)).unwrap();
+        let live = collect_credentials(ps.store(), Some(&dev), ps.local_state(), now_utc_secs());
+        assert!(live.iter().any(|c| c.key == key && c.live), "setup: the chip key counts: {:?}", live.iter().map(|c| (c.label.clone(), c.state)).collect::<Vec<_>>());
+
+        drop(ps);
+        let obj = Object::KeyRevoke { key_id: [2; 8], at: 9 };
+        let asked = tunlion_objects::AskPayload::Object(Box::new(obj.clone()));
+        let rx = [AskReceiver { device: phone, name: "Pixel".into(), online: true }];
+        let vet = phone_vet(&dir.0, Some(dev), &OwnerVerifier::tunlion(), &asked);
+        let approval = Approval::Object(p256_sign(&obj, 0x05, 2));
+        assert_eq!(vet(&approval, &rx), Ok(()));
+        // Removed on disk while the ask waited (another process, the daemon).
+        let mut other = PersistentAccessStore::open(&dir.0).unwrap();
+        other.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: key.clone(), keep: vec![] })).unwrap();
+        drop(other);
+        assert!(vet(&approval, &rx).is_err(), "a key removed during the wait still counted");
     }
 
     fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {
