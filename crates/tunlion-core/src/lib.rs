@@ -21,7 +21,9 @@
 mod host;
 mod devices;
 mod enrollment;
+mod join_codes;
 mod lifecycle;
+mod recovery;
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
     DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
@@ -31,6 +33,11 @@ pub use enrollment::{
     CoreInvitationInput, CoreInvitationKind, CoreInvitationPreview, CoreInvitationReuse,
     CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship,
 };
+pub use join_codes::{
+    JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,
+    OwnerProofStep, MAX_WAIT_SECS, OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
+};
+pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,
     RemovalMode, RemovalReceipt, SessionsSummary,
@@ -466,6 +473,8 @@ pub struct Core {
     /// Monotonic id for the engine task. Incremented whenever this Core spawns
     /// an engine; a send job carries the id it belongs to.
     engine_seq: AtomicU64,
+    /// The join codes this Core made or was asked about (join_codes.rs).
+    join_codes: join_codes::JoinCodes,
 }
 
 /// The live completion handle for one `create_code` call.
@@ -691,6 +700,7 @@ impl Core {
             runtime: Mutex::new(None),
             send_job: Mutex::new(None),
             engine_seq: AtomicU64::new(0),
+            join_codes: join_codes::JoinCodes::default(),
         })
     }
 
