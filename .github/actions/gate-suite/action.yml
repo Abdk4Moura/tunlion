@@ -75,7 +75,7 @@ runs:
       run: |
         npm ci --no-audit --no-fund
         VITE_TUNLION_API= npm run build
-        npx playwright install --with-deps chromium
+        bash "$GITHUB_WORKSPACE/scripts/ci-playwright.sh" chromium
 
     # The mount arm mounts a real FUSE filesystem and unmounts it in its trap.
     # (mold+clang moved to the build job with the build.)
