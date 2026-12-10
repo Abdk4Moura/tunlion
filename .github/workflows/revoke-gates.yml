@@ -353,12 +353,12 @@ jobs:
             # + H1-H3 (a file edit, a removed latch and a set without a
             # terminal leave lockdown on) + F (off with the owner's approval:
             # the granted shell runs again).
-            [cli/tests/lockdown-gates.sh]=14
+            [cli/tests/lockdown-gates.sh]=17
             # 5 = S1/S2 (an own device's lockdown shows in devices --json)
             # + R1 (an approval that is not the target's owner credential is
             # refused) + R2 (no terminal: refused) + R3 (off from another own
             # device with the owner's phrase).
-            [cli/tests/lockdown-remote-gates.sh]=5
+            [cli/tests/lockdown-remote-gates.sh]=7
           )
           rc=0
           case "${{ matrix.shard }}" in
