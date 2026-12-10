@@ -33,7 +33,7 @@ class AskMyPhoneTest {
     // D1: overlays hidden and obscured touches dropped while any open ask is on screen.
     @Test fun guardHoldsUntilTheLastCardLeaves() {
         val calls = mutableListOf<String>()
-        val guard = AskGuard(object : AskGuard.Shield {
+        val guard = TouchGuard(object : TouchGuard.Shield {
             override fun hideOverlays(on: Boolean) { calls += "hide=$on" }
             override fun filterObscured(on: Boolean) { calls += "filter=$on" }
         })

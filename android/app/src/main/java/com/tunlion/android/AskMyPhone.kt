@@ -13,7 +13,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalView
@@ -144,38 +143,6 @@ internal fun shownByNotice(cards: List<CoreOwnerAskCard>, postedTags: Set<String
     cards.filter { it.state == CoreOwnerAskState.OPEN && it.askerKey in postedTags }.map { it.askId }
 
 /**
- * Tapjacking guard (D1) while an open ask is on screen: overlay windows from other apps
- * are hidden (API 31+) and touches that pass through or under another window are
- * dropped. Counted, so two cards on screen keep it on until the last one leaves.
- */
-internal class AskGuard(private val shield: Shield) {
-    interface Shield {
-        fun hideOverlays(on: Boolean)
-        fun filterObscured(on: Boolean)
-    }
-    private var holders = 0
-    val active: Boolean get() = holders > 0
-    @Synchronized fun acquire() { if (holders++ == 0) { shield.hideOverlays(true); shield.filterObscured(true) } }
-    @Synchronized fun release() { if (holders > 0 && --holders == 0) { shield.hideOverlays(false); shield.filterObscured(false) } }
-}
-
-/** The guard for one activity's window. */
-internal fun windowShield(activity: android.app.Activity) = object : AskGuard.Shield {
-    override fun hideOverlays(on: Boolean) {
-        if (android.os.Build.VERSION.SDK_INT >= 31) activity.window.setHideOverlayWindows(on)
-    }
-    override fun filterObscured(on: Boolean) { activity.window.decorView.filterTouchesWhenObscured = on }
-}
-
-private val guards = java.util.WeakHashMap<android.app.Activity, AskGuard>()
-private fun guardFor(activity: android.app.Activity) = synchronized(guards) { guards.getOrPut(activity) { AskGuard(windowShield(activity)) } }
-
-/** A touch that came through or under another app's window, which an ask must not take. */
-internal fun obscured(flags: Int): Boolean =
-    (flags and android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED) != 0 ||
-        (flags and android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0
-
-/**
  * Home's "Waiting on you" (android spec 3): the open asks as cards, then any
  * flood row, then closed cards with the core's line. Nothing when empty.
  */
@@ -202,12 +169,8 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
     var busy by remember(card.askId) { mutableStateOf(false) }
     var line by remember(card.askId) { mutableStateOf<String?>(null) }
     val open = card.state == CoreOwnerAskState.OPEN
-    val activity = androidx.compose.ui.platform.LocalContext.current as? android.app.Activity
-    if (open && activity != null) DisposableEffect(card.askId) {
-        val guard = guardFor(activity)
-        guard.acquire()
-        onDispose { guard.release() }
-    }
+    // D1: the shared tapjacking guard (TouchGuard.kt) while an open ask is on screen.
+    if (open) GuardWindowWhileShown(card.askId)
     // Shown means on screen: laid out inside the window with the app resumed, not just composed.
     var onScreen by remember(card.askId) { mutableStateOf(false) }
     val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
@@ -265,9 +228,6 @@ internal fun AskCard(core: TunlionCore, card: CoreOwnerAskCard, onChanged: () ->
     }
 }
 
-/** Swallows any touch that arrived obscured by another window, before the button sees it. */
-@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-private fun Modifier.dropObscured(): Modifier = pointerInteropFilter { event -> obscured(event.flags) }
 
 /**
  * The flood row (spec section 5): the core's line, and the freeze it offers. The
