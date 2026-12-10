@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import uniffi.tunlion_core.ActionKind as NativeActionKind
 import uniffi.tunlion_core.CapabilityReceipt as NativeCapabilityReceipt
 import uniffi.tunlion_core.CoreException
+import uniffi.tunlion_core.CoreJoinAs as NativeJoinAs
 import uniffi.tunlion_core.CoreSession
 import uniffi.tunlion_core.DeviceAccess as NativeDeviceAccess
 import uniffi.tunlion_core.DevicePolicy as NativeDevicePolicy
@@ -223,7 +224,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val result = try {
             runTransfer {
                 try {
-                    devicePub = session.joinWithKey(key, name, null).devicePub
+                    // Temporary until onboarding offers the own-device choice and its approval wait.
+                    devicePub = session.joinWithKey(key, name, null, NativeJoinAs.TEMPORARY).devicePub
                     CoreResult.Success
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: CoreException) { coreFailure(error) }
