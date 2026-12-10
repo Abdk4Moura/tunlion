@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use filament_peerloop::access_store::{device_id, is_owner_enrolled, now_utc_secs, PersistentAccessStore};
 use serde_json::Value;
-use tunlion_objects::{DeviceKey, Object};
+use tunlion_objects::{AskPayload, DeviceKey, Object};
 use tunlion_owner_proof::OwnerVerifier;
 
 use crate::cli_def::OwnerAuthArgs;
@@ -242,10 +242,14 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     };
     let object = enrol_for(joined);
     // One touch: a key at hand here (Touch ID, this device's owner-device
-    // key). The phrase is never at hand: it is not asked for here.
-    let at_hand = offered_touchid_key(&config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some()
-        || offered_owner_device_key(&config_dir, &ps, Some(&me)).is_some();
-    let signed = if at_hand {
+    // key), or the owner's phone, asked with the number on this screen (the
+    // person at this prompt reads it). The phrase is never at hand: it is
+    // not asked for here.
+    let touchid = offered_touchid_key(&config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some();
+    let owner_key = offered_owner_device_key(&config_dir, &ps, Some(&me)).is_some();
+    let phone = crate::phone_ask::phone_can_receive(&config_dir)
+        && crate::phone_ask::core(&config_dir).offered(&AskPayload::Object(Box::new(object.clone())));
+    let signed = if proof_at_hand(touchid, owner_key, phone) {
         enrol_screen(name, &device_id(&dev), EnrolFrom::Invited);
         let auth = OwnerAuthArgs::default();
         owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await
@@ -255,12 +259,64 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     mark_offered(&config_dir, &[dev])?;
     match signed {
         Ok(_) => ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok"))),
-        Err(e) => {
-            owner_sign::queue(std::slice::from_ref(&object), me)?;
-            ui::say(&format!("  {}", queued_line(name, &format!("{e:#}"))));
-        }
+        Err(e) => match after_no_proof(&e) {
+            AfterNoProof::Declined(line) => {
+                ui::say(&format!("  {line}"));
+                ui::say(&format!("  {}", declined_line(name)));
+            }
+            AfterNoProof::Queue => {
+                if let Some(crate::exit_codes::Reported(_, Some(line))) = e.downcast_ref() {
+                    ui::say(&format!("  {line}"));
+                }
+                owner_sign::queue(std::slice::from_ref(&object), me)?;
+                ui::say(&format!("  {}", queued_line(name, &why_not_signed(&e))));
+            }
+        },
     }
     Ok(())
+}
+
+/// Whether the add signs the `Enrol` at once: some owner proof is at hand
+/// here, a key on this device or a phone that can be asked. Pure.
+pub(crate) fn proof_at_hand(touchid: bool, owner_key: bool, phone: bool) -> bool {
+    touchid || owner_key || phone
+}
+
+/// What follows an `Enrol` the add could not sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AfterNoProof {
+    /// The phone declined (or the wrong number was picked): final for this
+    /// action, so nothing is queued (no weaker way after a decline, C11).
+    Declined(String),
+    /// Cancelled, expired, interrupted, or no proof here: it waits in the
+    /// pending queue.
+    Queue,
+}
+
+/// Pure: sort the error the signing ended with.
+pub(crate) fn after_no_proof(e: &anyhow::Error) -> AfterNoProof {
+    match e.downcast_ref::<crate::exit_codes::Reported>() {
+        Some(crate::exit_codes::Reported(crate::exit_codes::ExitKind::Denied, Some(line)))
+            if line != crate::phone_ask::CANCELLED_LINE =>
+        {
+            AfterNoProof::Declined(line.clone())
+        }
+        _ => AfterNoProof::Queue,
+    }
+}
+
+/// The reason a queued line gives: the error's own words, or for a reported
+/// cancel, a plain one. Pure.
+fn why_not_signed(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<crate::exit_codes::Reported>() {
+        Some(crate::exit_codes::Reported(_, Some(_))) => "nothing was signed".to_string(),
+        _ => format!("{e:#}"),
+    }
+}
+
+/// The line after a phone declined an own device's enrolment. Pure.
+pub(crate) fn declined_line(name: &str) -> String {
+    format!("{name} joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol {name}")
 }
 
 /// The line after an add whose `Enrol` waits in the pending queue. Pure.
@@ -353,6 +409,28 @@ mod tests {
         let me = [9u8; 32];
         let cands = vec![cand(1), Candidate { name: "again".into(), ..cand(1) }];
         assert_eq!(names(to_offer(&cands, &me, &BTreeSet::new(), 100)), ["d1"]);
+    }
+
+    #[test]
+    fn the_phone_counts_as_proof_at_hand() {
+        assert!(proof_at_hand(false, false, true), "a phone that can be asked signs at the add");
+        assert!(proof_at_hand(true, false, false));
+        assert!(proof_at_hand(false, true, false));
+        assert!(!proof_at_hand(false, false, false), "nothing here: it queues");
+    }
+
+    #[test]
+    fn a_phone_decline_is_final_and_a_cancel_queues() {
+        use crate::exit_codes::{ExitKind, Reported};
+        let declined = anyhow::Error::new(Reported(ExitKind::Denied, Some("Declined on Pixel. Nothing was signed.".into())));
+        assert_eq!(after_no_proof(&declined), AfterNoProof::Declined("Declined on Pixel. Nothing was signed.".into()));
+        let cancelled = anyhow::Error::new(Reported(ExitKind::Denied, Some(crate::phone_ask::CANCELLED_LINE.into())));
+        assert_eq!(after_no_proof(&cancelled), AfterNoProof::Queue);
+        assert_eq!(after_no_proof(&anyhow::anyhow!("no owner key is at hand on this device")), AfterNoProof::Queue);
+        assert_eq!(
+            declined_line("pixel"),
+            "pixel joined, but it is not enrolled in your mesh, and nothing was queued. To enrol it later:  tunlion enrol pixel"
+        );
     }
 
     #[test]
