@@ -322,28 +322,34 @@ impl RecvLoop<'_> {
         {
             return;
         }
-        let devices = crate::recv::store::DeviceStore::open(&config_dir);
-        let adoption = crate::own_enrol::Adoption {
-            owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
-            inviter: crate::own_enrol::recorded_inviter(&config_dir),
-            own_fleet_user: devices.local_device_cert(Some(&self_key), "").map(|c| c.user_pub),
-            sender,
-            sender_fleet_user,
-            answers_ask,
-        };
         let cache = self.reads.access_cache.clone();
         let log = self.log.clone();
         self.reads.store_lane.write(move || {
-            let res = cache.with_store(&config_dir, |ps| {
-                let now = crate::access_store::now_utc_secs();
-                crate::own_enrol::adopt(ps, &self_key, &adoption, &v, now)?;
-                crate::own_enrol::close_ask(&sender);
-                Ok(crate::access_store::build_gossip_fingerprints(
-                    ps,
-                    Some(self_key),
-                    &[(pid.clone(), sender)],
-                    now,
-                ))
+            // Read who this device is under the identity lock, the lock a new
+            // owner key is created under, and adopt while holding it: a key
+            // made after the bundle arrived is seen, and none can appear
+            // between the check and the write.
+            let devices = crate::recv::store::DeviceStore::open(&config_dir);
+            let res = devices.with_identity_lock(|devices| {
+                let adoption = crate::own_enrol::Adoption {
+                    owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
+                    inviter: crate::own_enrol::recorded_inviter(&config_dir),
+                    own_fleet_user: devices.local_device_cert(Some(&self_key), "").map(|c| c.user_pub),
+                    sender,
+                    sender_fleet_user,
+                    answers_ask,
+                };
+                cache.with_store(&config_dir, |ps| {
+                    let now = crate::access_store::now_utc_secs();
+                    crate::own_enrol::adopt(ps, &self_key, &adoption, &v, now)?;
+                    crate::own_enrol::close_ask(&sender);
+                    Ok(crate::access_store::build_gossip_fingerprints(
+                        ps,
+                        Some(self_key),
+                        &[(pid.clone(), sender)],
+                        now,
+                    ))
+                })
             });
             let messages = match res {
                 Ok(m) => {

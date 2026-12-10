@@ -868,7 +868,9 @@ impl Invitation {
     /// token's (a different domain than the legacy canonical); nothing re-verifies
     /// it after enrollment, so this is for carrying the ceiling forward.
     pub fn to_auth_key(&self, owner_pub: &[u8; 32]) -> AuthKey {
-        let kind_tag = if self.caps.iter().any(|c| c == "mount") { "join-device" } else { "join-person" };
+        // The signed kind, not the ceiling: a person's invitation may carry
+        // mount, and the owner's own device may not.
+        let kind_tag = if self.person { "join-person" } else { "join-device" };
         // Carry the route SCOPE into the caps themselves: `route:10.0.0.0/24`
         // rather than a bare `route`. The prefixes arrived inside the signed
         // invitation, and this is the one conversion between the invitation and
