@@ -1245,9 +1245,10 @@ async fn recv_run(
     let store_lane = StoreLane::start(tx.clone());
     // Receive completions run off the loop too, on their own lane.
     let recv_lane = StoreLane::start(tx.clone());
-    // Identity proofs are recorded on their own lane, never queued behind the
-    // store lane's other writes (StoreReads::proof_lane).
-    let proof_lane = StoreLane::start(tx.clone());
+    // Identity proofs, access changes (cuts, freezes) and rosters, on their
+    // own lane, never queued behind the store lane's other writes
+    // (StoreReads::priority_lane).
+    let priority_lane = StoreLane::start(tx.clone());
     // Store READS the loop decides on (the devices scan, the held events'
     // reads), on a lane of their own: one at a time and applied in order, so
     // no applied read is older than one applied before it, and never queued
@@ -1349,6 +1350,7 @@ async fn recv_run(
     // The read lane's running job, watched: one that does not come back is
     // reported (log, `cap-status`), never replaced.
     let lane_watch = held_reads::LaneWatch::default();
+    let priority_watch = held_reads::WriteLaneWatch::default();
     // How long an offer may wait for its sender to prove itself before we decide
     // anyway. Bounded on purpose: waiting forever for a hello that never comes
     // would turn a clean decline into the 45s timeout it replaced.
@@ -1654,7 +1656,7 @@ async fn recv_run(
         reads: StoreReads {
             store_lane,
             recv_lane,
-            proof_lane,
+            priority_lane,
             read_lane,
             scan_in_flight,
             warm_in_flight,
@@ -1665,6 +1667,7 @@ async fn recv_run(
             ctl_reads,
             read_losses,
             lane_watch,
+            priority_watch,
             access_cache,
             gossip_rate,
             safety_probe_rate,

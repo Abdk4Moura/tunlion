@@ -64,7 +64,7 @@ impl RecvLoop<'_> {
             reads: StoreReads {
                 ref store_lane,
                 ref recv_lane,
-                ref proof_lane,
+                ref priority_lane,
                 ref read_lane,
                 ref mut scan_in_flight,
                 ref mut warm_in_flight,
@@ -104,7 +104,7 @@ impl RecvLoop<'_> {
         for done in store_lane
             .take_done()
             .into_iter()
-            .chain(proof_lane.take_done())
+            .chain(priority_lane.take_done())
             .chain(recv_lane.take_done())
             .chain(read_lane.take_done())
         {
@@ -1388,6 +1388,22 @@ async fn end_device_sessions<'a>(
     }
 }
 
+/// The links a cut closes: every link that names a cut key, proved or merely
+/// claimed (a teardown errs toward closing, `access_gate::link_named_keys`).
+/// Pure.
+pub(in crate::recv::dispatch) fn cut_links<'a>(
+    links: impl IntoIterator<Item = (&'a String, &'a crate::conn::Link)>,
+    cut_keys: &[[u8; 32]],
+) -> Vec<String> {
+    let mut out: Vec<String> = links
+        .into_iter()
+        .filter(|(_, l)| crate::access_gate::link_named_keys(l).any(|k| cut_keys.contains(&k)))
+        .map(|(pid, _)| pid.clone())
+        .collect();
+    out.sort();
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn retire_cut_devices(
     cut_keys: &[[u8; 32]],
@@ -1407,16 +1423,12 @@ async fn retire_cut_devices(
     #[cfg(feature = "mesh")] l3: Option<&Arc<dyn MeshTunnel>>,
 ) -> usize {
     let mut doomed: Vec<(String, String, Value)> = Vec::new();
-    for (pid, l) in &conn.links {
-        // Every key the link names, proved or merely claimed: a teardown
-        // errs toward closing (`access_gate::link_named_keys`).
-        let named: Vec<[u8; 32]> = crate::access_gate::link_named_keys(l).collect();
-        if named.iter().any(|k| cut_keys.contains(k)) {
-            let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
-            let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
-            refusal.annotate(&mut f);
-            doomed.push((pid.clone(), l.shown().to_string(), f));
-        }
+    for pid in cut_links(conn.links.iter(), cut_keys) {
+        let Some(l) = conn.links.get(&pid) else { continue };
+        let refusal = crate::refusal::Refusal::new(crate::refusal::Code::CertRevoked, None);
+        let mut f = json!({ "type": "link-revoked", "reason": refusal.reason });
+        refusal.annotate(&mut f);
+        doomed.push((pid.clone(), l.shown().to_string(), f));
     }
     #[cfg(feature = "pty-server")]
     end_device_sessions(ports, cut_keys.iter(), log, "frozen or removed in access store").await;

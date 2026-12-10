@@ -1416,18 +1416,19 @@ impl RecvLoop<'_> {
         let RecvLoop {
             ref mut ports,
             reads: StoreReads {
-                ref store_lane,
+                ref priority_lane,
                 ..
             },
             ..
         } = *self;
         // A newer roster is stored (a tmp write, an fsync and a
-        // rename) before it counts: off the loop, in order
-        // (StoreLane). What it means for the loop is applied when
+        // rename) before it counts: off the loop, in order, on the
+        // priority lane (a roster that drops a device revokes it, so it
+        // never waits behind gossip or LAN work on the store lane). What it means for the loop is applied when
         // the write is done. The certificate it is checked
         // against is read there too.
         let (identity, v, now) = (ports.identity.clone(), v.clone(), identity::now_secs());
-        store_lane.write(move || StoreDone::RosterStored {
+        priority_lane.write(move || StoreDone::RosterStored {
             epoch: v["epoch"].as_u64().unwrap_or(0),
             // No certificate here: nothing to check it against,
             // and nothing is stored (as before).
