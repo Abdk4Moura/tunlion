@@ -1134,13 +1134,13 @@ impl Ctx {
     fn say(&self, kind: i32, text: impl Into<String>) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_status(kind);
-            ui.set_status_text(text.into().into());
+            ui.set_status_text(tunlion_desktop_common::plain_keys(&text.into()).into());
         }
     }
 
     fn toast(&self, text: impl Into<String>, action: &str, ok: bool) {
         if let Some(ui) = self.ui.upgrade() {
-            ui.set_toast(text.into().into());
+            ui.set_toast(tunlion_desktop_common::plain_keys(&text.into()).into());
             ui.set_toast_action(action.into());
             ui.set_toast_ok(ok);
             ui.set_toast_count("".into());
