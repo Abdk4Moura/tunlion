@@ -329,6 +329,48 @@ stands; this answer changed nothing), `Declined`, or `NothingWaiting`, so the
 app's result line is always true. The app defaults to no: leaving the
 question unanswered answers no.
 
+This phone's security chip as an owner key:
+
+`set_owner_signer(signer)`, where the app implements `OwnerSigner { sign(message,
+prompt) -> signature }`: show `prompt` (title and one detail line) in the
+system's strong-biometric prompt and sign `message` with the hardware P-256 key
+(ECDSA with SHA-256, DER). The core calls it only for an owner action it built
+and named, on the calling thread; a cancel is `OwnerSignError::Cancelled`.
+The core builds the same WebAuthn-shaped assertion the Mac's Touch ID key signs
+(authenticatorData with UP and UV for `tunlion.autumated.com`, a `webauthn.get`
+clientDataJSON) and verifies it with the fleet's owner verifier, UV required,
+before anything is recorded.
+
+`owner_key_status() -> OwnerKeyStatus`
+
+`NoMesh` (not one of the owner's devices with a rooted access store),
+`NotSetUp`, `Ready` (a live owner key held on this phone), `OtherKeyHere` (one
+owner key per device) or `NotCounting` (removed, or this phone was cut off).
+
+`owner_key_enrol(public_key, recovery_words) -> OwnerKeyReceipt`
+
+Records `CredAdd { kind: Passkey, label: "Phone security chip", held_on: this
+phone }` (rank 2), signed by the recovery phrase as `tunlion owner add-passkey`
+requires for a key held elsewhere, then the key's own declaration, signed by
+the chip through the signer (the one biometric). The words are checked against
+the mesh's genesis before any prompt (`PhraseMismatch`). The app checks the
+key's hardware attestation once, before this call.
+
+`owner_enrol_device(device_key) -> EnrolReceipt`
+
+The signing engine for adding a device as one of the owner's devices: the chip
+key signs `Enrol { device }` after the prompt "Add <name> (<key>) as one of
+your devices", which the core builds from the object and this phone's own
+records (`prompt_for`; a kind with no sentence is never signed). Refused before
+any prompt when the chip key does not count, or the mesh already holds an
+`Enrol`, freeze or removal naming the device. Its caller is the request card
+("ask my phone", over the requests engine, #1075); the core discovers nothing.
+
+Accepted residual: the recovery words cross the binding as a Kotlin `String`
+and a Rust `String`. The core wipes its copies (`Zeroizing`), but the JVM
+string and the text field's buffer cannot be wiped; they are dropped when the
+screen goes and left to the garbage collector.
+
 `invitations() -> Vec<OutstandingInvitation>` and
 `withdraw_invitation(selector) -> Vec<String>`
 

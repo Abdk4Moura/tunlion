@@ -23,6 +23,7 @@ import uniffi.tunlion_core.EnrollmentRelationship as NativeEnrollmentRelationshi
 import uniffi.tunlion_core.EnrollmentSupport as NativeEnrollmentSupport
 import uniffi.tunlion_core.LinkProbe as NativeLinkProbe
 import uniffi.tunlion_core.OwnerAnswer as NativeOwnerAnswer
+import uniffi.tunlion_core.OwnerKeyState as NativeOwnerKeyState
 import uniffi.tunlion_core.PendingIdentity
 import uniffi.tunlion_core.RemovalReceipt as NativeRemovalReceipt
 
@@ -39,7 +40,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     private val root = File(context.filesDir, "tunlion")
     private val config = if (File(root, "identity.ed25519").exists() || File(root, "identity/device-cert.json").exists()) root else File(root, "state")
     private val inbox = File(config, "inbox").apply { mkdirs() }
-    private val session by lazy { CoreSession.open(config.absolutePath) }
+    private val session by lazy { CoreSession.open(config.absolutePath).also { it.setOwnerSigner(ChipSigner()) } }
     private val worker = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val transfer = Mutex()
     private var pending: PendingIdentity? = null
@@ -251,6 +252,39 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: CoreException) { null }
+    }
+
+    override suspend fun ownerKey(): CoreOwnerKeyState = withContext(Dispatchers.IO) {
+        try {
+            when (session.ownerKeyStatus().state) {
+                NativeOwnerKeyState.NO_MESH -> CoreOwnerKeyState.NO_MESH
+                NativeOwnerKeyState.NOT_SET_UP -> CoreOwnerKeyState.NOT_SET_UP
+                NativeOwnerKeyState.READY -> CoreOwnerKeyState.READY
+                NativeOwnerKeyState.OTHER_KEY_HERE -> CoreOwnerKeyState.OTHER_KEY_HERE
+                NativeOwnerKeyState.NOT_COUNTING -> CoreOwnerKeyState.NOT_COUNTING
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { CoreOwnerKeyState.UNAVAILABLE }
+    }
+
+    override suspend fun enrolOwnerKey(publicKey: ByteArray, words: String): CoreResult = withContext(Dispatchers.IO) {
+        try {
+            session.ownerKeyEnrol(publicKey, words)
+            CoreResult.Success
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException.PhraseMismatch) { CoreResult.Failure(CoreErrorKind.INVALID_INPUT, "the recovery words did not match") }
+        catch (_: CoreException.Cancelled) { CoreResult.Failure(CoreErrorKind.CANCELLED, "cancelled") }
+        catch (_: CoreException.AlreadyExists) { CoreResult.Success }
+        catch (error: CoreException) { coreFailure(error) }
+    }
+
+    override suspend fun enrolDevice(deviceKey: String): CoreResult = withContext(Dispatchers.IO) {
+        try {
+            session.ownerEnrolDevice(deviceKey)
+            CoreResult.Success
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException.Cancelled) { CoreResult.Failure(CoreErrorKind.CANCELLED, "cancelled") }
+        catch (error: CoreException) { coreFailure(error) }
     }
 
     /** Invitation errors carry the core's own text. Show it verbatim. */

@@ -63,7 +63,7 @@ private fun LegacyTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY }
 
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
@@ -93,6 +93,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
     var showActions by rememberSaveable { mutableStateOf(false) }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
+    // This phone's security chip as an owner key: the core's word, read when Settings opens.
+    var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
             "consent" -> core.demoConsentQuestion?.let { sample ->
@@ -105,6 +107,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "files" -> navigation.navigate(Screen.FILES.name)
             "connect" -> navigation.navigate(Screen.CONNECT.name)
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
+            "settings" -> navigation.navigate(Screen.SETTINGS.name)
+            "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
         }
     }
     val scope = rememberCoroutineScope()
@@ -372,6 +376,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.RECOVERY -> "Recovery words"
                     Screen.CONSENT -> ConsentStrings.TITLE
                     Screen.CONNECT, Screen.INVITE -> ""
+                    Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
                     else -> "Tunlion"
                 }, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -540,6 +545,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             requestNotifications()
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
+                        Screen.OWNER_KEY -> OwnerKeyScreen(core, onSensitiveScreen,
+                            onChanged = { scope.launch { ownerKey = core.ownerKey() } })
                         Screen.SETTINGS -> {
                             val openNotifications = {
                                 context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -558,6 +565,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 SettingRow("Notifications", if (notificationsEnabled) "Allowed" else "Off",
                                     detail = if (notificationsEnabled) null else "Files and requests can't reach you while they're off.",
                                     onClick = openNotifications)
+                            }
+                            LaunchedEffect(Unit) { ownerKey = core.ownerKey() }
+                            if (ownerKey != CoreOwnerKeyState.UNAVAILABLE) SettingGroup(OwnerKeyStrings.GROUP) {
+                                SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(ownerKey), onClick = { navigate(Screen.OWNER_KEY) })
                             }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
                             if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup(onSensitiveScreen)
