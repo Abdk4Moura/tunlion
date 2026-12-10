@@ -286,7 +286,16 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     }
     // Without a terminal the prompt is all the person sees: it names a
     // device this one has on record, by a plain name.
-    let recorded = crate::owner_proof::resolve_expose_peer_device_key(device);
+    // The key on record for that name: only from a certificate this owner
+    // signed, never a self-cert (#1099).
+    let owner = crate::load_owner_key()
+        .map(|k| k.public_key_bytes())
+        .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
+    let recorded = verified_record_key(
+        crate::device_view::device_cert_for(device).as_ref(),
+        owner.as_ref(),
+        crate::identity::now_secs(),
+    );
     if !terminal && (prompt_name(device).is_none() || recorded.is_none()) {
         return Err(err(ExitKind::Denied, format!("{NEEDS_A_PERSON_REMOTE} (without a terminal, only a device with a plain name on record here)")));
     }
@@ -338,6 +347,26 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         crate::ui::glyph_arrow()
     ));
     Ok(())
+}
+
+/// The key this device's record of a device names, but only from a
+/// certificate THIS owner signed (`verify_chain` against `owner`, the owner
+/// key here or the one this device's own certificate names) that has not
+/// expired, and never a self-certificate: `verify` alone checks a certificate
+/// against its own `user_pub`, so any self-signed one would pass. Never an
+/// unsigned `devicePub` field either. A consistency check only: the real
+/// binding is the key the link to the device proved, which the daemon checks
+/// first. Pure.
+pub(crate) fn verified_record_key(
+    cert: Option<&filament_id::DeviceCert>,
+    owner: Option<&[u8; 32]>,
+    now: u64,
+) -> Option<[u8; 32]> {
+    let (cert, owner) = (cert?, owner?);
+    if cert.is_self_cert() || cert.verify_chain(owner, now).is_err() {
+        return None;
+    }
+    Some(cert.device_pub)
 }
 
 /// Whether a challenge from `device` names it: `target` (the key in the
@@ -476,6 +505,35 @@ mod tests {
         assert_eq!(approval_nonce(&by_phrase), Some(nonce));
     }
 
+    /// The record check uses only a certificate this owner signed: a
+    /// self-certificate, another owner's certificate, an expired one or a
+    /// tampered one names nothing.
+    #[test]
+    fn the_record_key_comes_only_from_a_verified_certificate() {
+        use ring::signature::KeyPair;
+        let now = crate::identity::now_secs();
+        let owner = crate::identity::UserKey::from_seed(&[1; 32]).unwrap();
+        let other = crate::identity::UserKey::from_seed(&[2; 32]).unwrap();
+        let owner_pub = owner.public_key_bytes();
+        let device = [7u8; 32];
+        let mine = filament_id::DeviceCert::certify(&owner, device, now, 3600).unwrap();
+        assert_eq!(verified_record_key(Some(&mine), Some(&owner_pub), now), Some(device));
+        let theirs = filament_id::DeviceCert::certify(&other, device, now, 3600).unwrap();
+        assert_eq!(verified_record_key(Some(&theirs), Some(&owner_pub), now), None, "another owner's certificate");
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let selfish = filament_id::DeviceCert::self_certify(&kp, now, 3600).unwrap();
+        assert!(selfish.verify(now).is_ok(), "premise: a self-certificate verifies against itself");
+        assert_eq!(verified_record_key(Some(&selfish), Some(&owner_pub), now), None, "a self-certificate");
+        let self_key: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        assert_eq!(verified_record_key(Some(&selfish), Some(&self_key), now), None, "a self-certificate, even as owner");
+        let mut forged = mine.clone();
+        forged.device_pub = [6; 32];
+        assert_eq!(verified_record_key(Some(&forged), Some(&owner_pub), now), None, "an unsigned key names nothing");
+        assert_eq!(verified_record_key(Some(&mine), Some(&owner_pub), now + 3600), None, "expired");
+        assert_eq!(verified_record_key(Some(&mine), None, now), None, "no owner known");
+        assert_eq!(verified_record_key(None, Some(&owner_pub), now), None);
+    }
+
     /// A challenge relayed from another device (its key is not the one the
     /// link proved, or not the one on record) is never signed.
     #[test]
@@ -575,7 +633,7 @@ mod tests {
     /// to one link is unknown to an approval arriving over another.
     #[test]
     fn garbage_before_the_real_approval_spends_nothing() {
-        let nonce = filament_peerloop::access_gate::new_lockdown_challenge_for("link-a").unwrap();
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge_for("link-a", "link-a").unwrap();
         let approval = json!({ "alg": "ed25519", "key": "00", "sig": "00", "nonce": hex::encode(nonce) });
         let bad = |_: &[u8; 32]| Err::<(), String>("the approval's signature does not verify".into());
         assert!(take_after_check(&approval, Some("link-a"), bad).unwrap_err().contains("does not verify"));

@@ -120,9 +120,22 @@ fn unreadable(req: &Value) -> Option<&'static str> {
     None
 }
 
+/// Who a challenge request counts against: the sibling's proven device key
+/// (every link of one device counts as one requester), or the link itself
+/// when no key is proven (such a link is never a sibling, so it gets none).
+/// Pure.
+pub fn requester(proven: Option<[u8; 32]>, pid: &str) -> String {
+    match proven {
+        Some(key) => format!("key:{}", hex::encode(key)),
+        None => format!("link:{pid}"),
+    }
+}
+
 /// The frame a target answers a challenge request `req` from link `pid`
-/// with. Pure but for issuing the challenge.
-pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>, pid: &str, req: &Value) -> Value {
+/// with: the challenge is bound to that link (only it can spend it) and
+/// counts against `requester`'s quota (the device, however many links it
+/// has). Pure but for issuing the challenge.
+pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>, pid: &str, requester: &str, req: &Value) -> Value {
     let mut a = answer(CHALLENGE, req);
     if !sibling {
         a["refused"] = json!(NOT_A_SIBLING);
@@ -132,7 +145,7 @@ pub fn challenge_answer(sibling: bool, device: Option<[u8; 32]>, pid: &str, req:
         a["refused"] = json!(why);
         return a;
     }
-    match crate::access_gate::new_lockdown_challenge_for(pid) {
+    match crate::access_gate::new_lockdown_challenge_for(pid, requester) {
         Some(nonce) => {
             a["nonce"] = json!(hex::encode(nonce));
             a["device"] = json!(device.map(hex::encode));
@@ -262,7 +275,7 @@ mod tests {
     #[test]
     fn a_non_sibling_gets_no_challenge_and_no_hearing() {
         let r = req(CHALLENGE_REQ, "i1");
-        assert_eq!(challenge_answer(false, Some([1; 32]), "p", &r)["refused"], NOT_A_SIBLING);
+        assert_eq!(challenge_answer(false, Some([1; 32]), "p", "p", &r)["refused"], NOT_A_SIBLING);
         let mut checked = false;
         let a = off_answer(false, Some([1; 32]), &r, || {
             checked = true;
@@ -276,7 +289,7 @@ mod tests {
             true
         });
         assert!(a.get("lockdown").is_none() && a.get("device").is_none() && !read, "a non-sibling learns neither: {a}");
-        let c = challenge_answer(true, Some([1; 32]), "p", &r);
+        let c = challenge_answer(true, Some([1; 32]), "p", "p", &r);
         assert_eq!(c["nonce"].as_str().map(str::len), Some(64));
         assert_eq!((c["id"].as_str(), c["v"].as_u64()), (Some("i1"), Some(V)), "the answer echoes the id");
         assert_eq!(off_answer(true, Some([1; 32]), &r, || Err("no".into()), || true)["refused"], "no");
@@ -290,7 +303,7 @@ mod tests {
     #[test]
     fn a_request_of_another_version_is_refused() {
         let old = json!({ "type": CHALLENGE_REQ });
-        assert_eq!(challenge_answer(true, Some([1; 32]), "p-old", &old)["refused"], OTHER_VERSION);
+        assert_eq!(challenge_answer(true, Some([1; 32]), "p-old", "p-old", &old)["refused"], OTHER_VERSION);
         let mut checked = false;
         let a = off_answer(true, Some([1; 32]), &json!({ "type": OFF, "v": V }), || {
             checked = true;
@@ -342,6 +355,35 @@ mod tests {
         assert_eq!(check_named(&own, Some(x)), Ok(()));
         assert!(check_named(&relayed, Some(x)).unwrap_err().contains("another device's challenge"));
         assert!(check_named(&own, None).is_err());
+    }
+
+    /// The quota counts a device, not its links: two links of one sibling
+    /// share its two challenges, so it cannot fill the siblings' share by
+    /// opening more links.
+    #[test]
+    fn the_quota_counts_a_device_not_its_links() {
+        let key = [9; 32];
+        assert_eq!(requester(Some(key), "link-a"), requester(Some(key), "link-b"));
+        assert_ne!(requester(Some(key), "link-a"), requester(Some([8; 32]), "link-a"));
+        let r = requester(Some(key), "link-a");
+        let req = |i: u32| serde_json::json!({ "type": CHALLENGE_REQ, "v": V, "id": format!("q{i}") });
+        let mut issued = vec![];
+        for i in 0..4 {
+            for link in ["quota-link-a", "quota-link-b"] {
+                let a = challenge_answer(true, Some([1; 32]), link, &r, &req(i));
+                if let Some(n) = a["nonce"].as_str() {
+                    issued.push((link, n.to_string()));
+                }
+            }
+        }
+        assert_eq!(issued.len(), 2, "one device, however many links, holds two at once");
+        // Each challenge stays bound to the link that drew it (#1132).
+        for (link, n) in &issued {
+            let nonce: [u8; 32] = hex::decode(n).unwrap().try_into().unwrap();
+            let other = if *link == "quota-link-a" { "quota-link-b" } else { "quota-link-a" };
+            assert!(!crate::access_gate::lockdown_challenge_pending(&nonce, Some(other)), "another link of the same device spent it");
+            assert!(crate::access_gate::take_lockdown_challenge(&nonce, Some(link)));
+        }
     }
 
     /// The state goes to siblings only, never to another peer.
