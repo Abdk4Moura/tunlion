@@ -274,6 +274,19 @@ Runs the real shared join driver on this Core's engine slot from a blank config
 directory. It mints no owner identity. The acknowledgement persistence checks
 every signed bound, verifies the invitation against the owner certificate, and
 writes the local certificate last. Blocking; call it off the UI thread.
+For a signed own-device invitation, `JoinResult.owner_consent` carries the
+question the app must put to this device's person, word for word; `None`
+otherwise. The join holds the inviter without recording it.
+
+`answer_owner(device_pub, yes) -> OwnerAnswer`
+
+The person's answer to `owner_consent`, bound to the join it was asked about
+by that join result's `device_pub`. Yes records the held inviter, so the
+device may take that owner's mesh once the owner enrols it; no forgets it.
+Returns what the answer did: `Recorded`, `AlreadyRecorded` (an earlier yes
+stands; this answer changed nothing), `Declined`, or `NothingWaiting`, so the
+app's result line is always true. The app defaults to no: leaving the
+question unanswered answers no.
 
 `invitations() -> Vec<OutstandingInvitation>` and
 `withdraw_invitation(selector) -> Vec<String>`

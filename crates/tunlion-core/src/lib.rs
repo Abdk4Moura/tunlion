@@ -31,7 +31,7 @@ pub use devices::{
 };
 pub use enrollment::{
     CoreInvitationInput, CoreInvitationKind, CoreInvitationPreview, CoreInvitationReuse,
-    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship,
+    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship, OwnerAnswer, PendingOwnerConsent,
 };
 pub use join_codes::{
     JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,

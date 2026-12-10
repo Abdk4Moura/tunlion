@@ -16,8 +16,23 @@ interface TunlionCore {
     suspend fun receiveCode(code: String): CoreResult
     /** Ask the shared core to read an invitation. Kotlin never parses or validates the bytes. */
     suspend fun previewInvitation(bytes: ByteArray): InvitationPreviewResult
-    /** Join with the exact bytes the core previewed. Blocking work runs off the main thread. */
-    suspend fun joinInvitation(bytes: ByteArray, name: String): CoreResult
+    /**
+     * Join with the exact bytes the core previewed. Blocking work runs off the main thread.
+     * A signed own-device invitation returns the core's consent question, which the UI must
+     * put to this phone's person before anything else (see [answerOwner]).
+     */
+    suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
+    /**
+     * The person's answer to the join's consent question, bound to that join by its
+     * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything
+     * else, including leaving the screen, is a no.
+     */
+    suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer
+    /**
+     * A join's owner question still waiting for the person (the app was closed, or failed,
+     * after the join): the app asks it again on launch. Null when nothing is waiting.
+     */
+    suspend fun pendingOwnerConsent(): CorePendingConsent? = null
     /** One device's typed local policy. Local read only; no network work. */
     suspend fun devicePolicy(name: String): CoreDevicePolicyResult
     /** Remove one device record on this phone. The core writes the key block first. Local only. */
@@ -220,6 +235,24 @@ sealed interface InvitationPreviewResult {
     data class Failed(val failure: CoreResult.Failure) : InvitationPreviewResult
 }
 
+/**
+ * One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none
+ * is due. `devicePub` binds the answer to this join (the core's hex public key, never a secret).
+ */
+sealed interface CoreJoinOutcome {
+    data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
+    data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
+}
+
+/** What the core says an owner consent answer did. Each maps to one true result line. */
+enum class CoreOwnerOutcome { RECORDED, ALREADY_RECORDED, DECLINED, NOTHING_WAITING }
+
+/** The core's receipt for an owner consent answer. */
+sealed interface CoreOwnerAnswer {
+    data class Answered(val outcome: CoreOwnerOutcome) : CoreOwnerAnswer
+    data class Failed(val failure: CoreResult.Failure) : CoreOwnerAnswer
+}
+
 sealed interface CoreResult {
     data object Success : CoreResult
     data class Failure(val kind: CoreErrorKind, val message: String) : CoreResult
@@ -232,3 +265,6 @@ enum class CoreErrorKind {
     INTERNAL,
     UNKNOWN_DEVICE, DENIED, UNREACHABLE, NETWORK, PARTIAL, NO_IDENTITY, LOCAL_RESOURCE, CANCELLED,
 }
+
+/** A join's owner question still waiting, with the join it belongs to. */
+data class CorePendingConsent(val devicePub: String, val question: String)

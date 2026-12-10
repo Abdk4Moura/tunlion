@@ -208,7 +208,7 @@ pub(crate) fn consent_and_record(
 ) -> Result<bool> {
     let question = filament_peerloop::own_enrol::consent_question(owner_name, &inviter.fleet_user, by);
     let name = filament_peerloop::own_enrol::claimed_name(owner_name);
-    if !confirm_yes_no(&question, false)? {
+    if !confirm_yes_no(&format!("  {question} [y/N]: "), false)? {
         ui::say(&format!(
             "  This device stays outside \"{name}\"'s mesh: that owner can still grant it access, but never controls it."
         ));
