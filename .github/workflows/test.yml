@@ -72,7 +72,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -82,8 +86,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -207,7 +237,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -217,8 +251,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -333,7 +393,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -343,8 +407,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -462,7 +552,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -472,8 +566,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -565,7 +685,11 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -575,8 +699,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -624,7 +774,11 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -634,8 +788,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -765,9 +945,21 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
-      - if: ${{ needs.changes.outputs.rust != 'false' }}
+      # Only main saves this cache (see the shards above for why).
+      - if: ${{ needs.changes.outputs.rust != 'false' && github.event_name != 'pull_request' }}
         name: Cache cargo registry
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      - if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'pull_request' }}
+        name: Cache cargo registry (restore only on PRs)
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -906,8 +1098,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
