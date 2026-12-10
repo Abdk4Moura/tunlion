@@ -796,15 +796,35 @@ pub fn route_via_in(
 /// [`route_via_in`] against the store this device holds. No store or no
 /// authenticated key for `via`: not allowed.
 pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option<DeviceKey>, cidr: &str) -> bool {
-    let (Some(via), Some(self_key)) = (via, host.device_pubkey_bytes()) else { return false };
+    routes_via(host, cache, via, &[cidr.to_string()]).ok().and_then(|g| g.first().copied()).unwrap_or(false)
+}
+
+/// [`route_via`] for every prefix a peer advertises, in ONE wait for the
+/// store (at most `DECISION_WAIT`), so an announce of N prefixes never holds
+/// the caller N times over. `Err(StoreBusy)` when the store was not free:
+/// that is no answer, and the caller keeps the routes it has installed (an
+/// empty list would withdraw them, an exit route included). An unreadable
+/// store grants nothing.
+pub fn routes_via(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    via: Option<DeviceKey>,
+    cidrs: &[String],
+) -> std::result::Result<Vec<bool>, StoreBusy> {
+    let none = || vec![false; cidrs.len()];
+    let (Some(via), Some(self_key)) = (via, host.device_pubkey_bytes()) else { return Ok(none()) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return false;
+        return Ok(none());
     }
     let now = host.now_secs();
-    cache
-        .with_store_within(&dir, access_store::DECISION_WAIT, |ps| Ok(route_via_in(ps.store(), ps.local_state(), &self_key, &via, cidr, now)))
-        .unwrap_or(false)
+    match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+        Ok(cidrs.iter().map(|c| route_via_in(ps.store(), ps.local_state(), &self_key, &via, c, now)).collect())
+    }) {
+        Ok(granted) => Ok(granted),
+        Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
+        Err(_) => Ok(none()),
+    }
 }
 
 /// Ask the store this device holds. No store, no device key, a store that

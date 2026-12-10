@@ -19,8 +19,8 @@
 #
 #   H0  premise: the owner reaches the box (exec runs) before the hold
 #   H1  the runner's event loop never stalls during the hold
-#   H2  no exec during the hold waits for the lock: each ends within 15 s,
-#       run or refused
+#   H2  every exec during the hold is REFUSED, and none waits for the lock:
+#       each ends, refused, within 15 s
 #   H3  the runner's link to the owner does not die during the hold
 #   H4  POSITIVE once the lock is free, an exec runs again
 
@@ -86,7 +86,8 @@ fi
 # ============================================================== GATES H1-H3 ==
 say "H1-H3: the box's access lock is held for ${HOLD}s"
 probe() {
-  local end=$(( $(date +%s) + HOLD ))
+  # Stop well before the release, so no probe straddles it.
+  local end=$(( $(date +%s) + HOLD - 6 ))
   while [ "$(date +%s)" -lt "$end" ]; do
     local t0 t1 rc
     t0=$(date +%s%N)
@@ -115,11 +116,12 @@ else
   ok "gateH1: the box's event loop kept running through the hold"
 fi
 SLOW=$(awk -F'ms=' '$2 > 15000' "$WORK/probe.log" | wc -l)
+RAN=$(grep -c '^rc=0 ' "$WORK/probe.log")
 N=$(wc -l <"$WORK/probe.log")
-if [ "$N" -ge 3 ] && [ "$SLOW" = 0 ]; then
-  ok "gateH2: every exec during the hold ended within 15 s ($N probes)"
+if [ "$N" -ge 3 ] && [ "$SLOW" = 0 ] && [ "$RAN" = 0 ]; then
+  ok "gateH2: every exec during the hold was refused within 15 s ($N probes)"
 else
-  bad "gateH2: $SLOW of $N execs during the hold took over 15 s (they waited for the lock)"
+  bad "gateH2: of $N execs during the hold, $RAN ran and $SLOW took over 15 s (they must be refused, fast)"
 fi
 if printf '%s\n' "$DURING" | grep -q "died, dropping so it can re-connect"; then
   printf '%s\n' "$DURING" | grep "died, dropping"

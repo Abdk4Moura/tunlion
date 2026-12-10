@@ -296,6 +296,96 @@ mod tests {
         assert!(!rig.gate(Some(key()), Some(rig.peer)).await.allowed());
     }
 
+    /// Hold the rig's `access.lock` as another process would.
+    fn hold_lock(rig: &Rig) -> crate::access_store::AccessLock {
+        crate::access_store::AccessLock::acquire(&rig.mesh.dir.join("access").join("access.lock")).unwrap()
+    }
+
+    /// The same granted store: allowed while free, refused while busy (so the
+    /// refusal is the busy store's, not an empty one's), allowed again once
+    /// free; a recheck while busy gets no answer, so an open terminal stays.
+    #[tokio::test]
+    async fn a_granted_admission_is_refused_only_while_the_store_is_busy() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        assert!(rig.gate(Some(rig.peer), None).await.allowed(), "granted, store free: allowed");
+        let host = rig.host();
+        let (conn, _far) = conn_with(host.clone(), link(host.clone(), Some(rig.peer), None)).await;
+        let scope = TerminalSessionScope::capture(&conn, PID);
+        let held = hold_lock(&rig);
+        let at = std::time::Instant::now();
+        assert!(!rig.gate(Some(rig.peer), None).await.allowed(), "granted, store busy: refused");
+        assert!(at.elapsed() < crate::access_store::DECISION_WAIT + std::time::Duration::from_secs(2), "{:?}", at.elapsed());
+        assert!(!scope.withdrawn(host.as_ref()), "a recheck while busy keeps the terminal");
+        drop(held);
+        assert!(rig.gate(Some(rig.peer), None).await.allowed(), "store free again: allowed");
+        assert!(!scope.withdrawn(host.as_ref()));
+    }
+
+    /// A revoke written by the lock's holder: no recheck while the lock is
+    /// held ends the terminal (no answer), and the first one after it is
+    /// released does.
+    #[tokio::test]
+    async fn a_revoke_written_under_a_held_lock_ends_the_terminal_on_the_first_recheck_after() {
+        let rig = Rig::new();
+        let grant = rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let host = rig.host();
+        let (conn, _far) = conn_with(host.clone(), link(host.clone(), Some(rig.peer), None)).await;
+        let scope = TerminalSessionScope::capture(&conn, PID);
+        assert!(!scope.withdrawn(host.as_ref()));
+        let held = hold_lock(&rig);
+        assert!(!scope.withdrawn(host.as_ref()), "busy: no answer, the terminal stays");
+        // The holder writes the revoke and lets go.
+        drop(held);
+        rig.mesh.owner(Object::Revoke { grant });
+        assert!(scope.withdrawn(host.as_ref()), "the first recheck after the release ends it");
+    }
+
+    /// A temporary session's veto on a busy store: an admission refuses
+    /// (`NoChain`), a recheck has no answer (`Err`), and no veto once free.
+    #[tokio::test]
+    async fn the_agreement_veto_refuses_an_admission_and_gives_a_recheck_no_answer_while_busy() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let host = rig.host();
+        let cache = crate::access_store::SharedAccessStore::new();
+        let verb = Some(tunlion_access::Verb::Shell);
+        assert_eq!(crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb), None);
+        let held = hold_lock(&rig);
+        assert_eq!(
+            crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb),
+            Some(tunlion_access::Reason::NoChain),
+            "an admission refuses on a busy store"
+        );
+        assert_eq!(
+            crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb),
+            Err(crate::access_gate::StoreBusy),
+            "a recheck has no answer"
+        );
+        drop(held);
+        assert_eq!(crate::access::agreement_veto_or_busy(host.as_ref(), &cache, &rig.peer, verb), Ok(None));
+    }
+
+    /// Every prefix of an announce is decided in ONE wait for the store: N
+    /// prefixes on a busy store cost one bound, not N, and answer busy (the
+    /// caller keeps its routes) rather than "none granted".
+    #[tokio::test]
+    async fn every_advertised_prefix_is_decided_in_one_bounded_wait() {
+        let rig = Rig::new();
+        let host = rig.host();
+        let cache = crate::access_store::SharedAccessStore::new();
+        let cidrs: Vec<String> = (0..8).map(|i| format!("10.{i}.0.0/24")).collect();
+        let free = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
+        assert_eq!(free, Ok(vec![false; 8]), "no route grant: none granted");
+        let held = hold_lock(&rig);
+        let at = std::time::Instant::now();
+        let busy = crate::access_gate::routes_via(host.as_ref(), &cache, Some(rig.peer), &cidrs);
+        let took = at.elapsed();
+        assert_eq!(busy, Err(crate::access_gate::StoreBusy), "busy is no answer, not none granted");
+        assert!(took < crate::access_store::DECISION_WAIT + std::time::Duration::from_secs(2), "one bound for all eight: {took:?}");
+        drop(held);
+    }
+
     #[tokio::test]
     async fn a_terminal_is_withdrawn_when_its_grant_is_revoked() {
         let rig = Rig::new();
