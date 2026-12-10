@@ -20,8 +20,8 @@ at the time of writing, so items drawn from them are marked "to confirm".
    Touch ID instead" ends the run today; build the in-process path so that choosing
    Touch ID goes on to a Touch ID prompt that names the action. Security surface:
    waits for app-1b's review.
-3. Join key wording (#1079): every string, label and spoken label says "join key".
-   Scan desktop/ for "auth key" once #1079 merges.
+3. Join key wording (#1079 merged): DONE. The desktop already runs `join-key create` and
+   `join-keys`, and a scan of desktop/ finds no "auth key" or em dash.
 4. Join as: "One of my devices" or "Temporary" chosen at join, and owner approval of
    a key join (#1155, once merged). Security surface.
 5. Pending owner changes as sentences with device names, never hex keys or Unix
