@@ -34,7 +34,8 @@ concurrency:
 
 jobs:
   establishment-proof:
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -98,7 +99,8 @@ jobs:
   # properties need) the model explores about 6M states per active scenario,
   # several minutes and about 4 GB, which does not fit the 10-minute job above.
   channel-data-gate-proof:
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

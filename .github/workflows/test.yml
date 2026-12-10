@@ -231,7 +231,8 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false' }}
     name: crate tests (linux, peerloop)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -332,7 +333,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -405,7 +406,8 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.crates_rest != 'false' }}
     name: crate tests (linux, rest)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -506,7 +508,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -582,7 +584,8 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false' }}
     name: l3 library tests (linux)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -681,7 +684,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
