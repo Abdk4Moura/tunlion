@@ -578,12 +578,33 @@ pub fn decide_in_at(
     clock_now: u64,
     own: &OwnAddrs,
 ) -> Verdict {
-    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
-        return Verdict::refused(Reason::FailClosed);
-    };
+    // A Route ask that cannot reach this host needs no engine, but a store
+    // with no time still refuses it as fail-closed first.
     if matches!(ask, Ask::Route(_)) && !own.known {
-        return Verdict::refused(Reason::NoGrant);
+        return match engine_now(clock_now, store, Some(self_key), local) {
+            None => Verdict::refused(Reason::FailClosed),
+            Some(_) => Verdict::refused(Reason::NoGrant),
+        };
     }
+    with_decider(store, local, self_key, clock_now, own, |decide| decide(peer, ask))
+}
+
+/// [`decide_in_at`] for many asks from one snapshot: the engine is built once
+/// and `f` asks it as often as it likes. Building it is the costly part (it
+/// walks every object in the store), so a view that decides for every device
+/// it lists asks here rather than building one engine per answer. Each answer
+/// is the one [`decide_in_at`] gives for the same peer and ask. Pure.
+pub fn with_decider<R>(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    clock_now: u64,
+    own: &OwnAddrs,
+    f: impl FnOnce(&dyn Fn(&DeviceKey, &Ask) -> Verdict) -> R,
+) -> R {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
+        return f(&|_, _| Verdict::refused(Reason::FailClosed));
+    };
     let me = access_store::device_id(self_key);
     let listening = BTreeMap::from([(me.clone(), Ports::Any)]);
     let interfaces =
@@ -599,20 +620,25 @@ pub fn decide_in_at(
     );
     apply_lockdown(&mut b.local, &me);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    let them = access_store::device_id(peer);
-    let (allowed, reason) = engine.decide(&me, &them, ask);
-    // Only an allow can end, and only a refusal for want of a grant can have
-    // ended: neither query runs for the other answer.
-    let until = allowed
-        .then(|| engine.grant_until(&me, &them, ask))
-        .flatten()
-        .filter(|t| *t != tunlion_access::FOREVER)
-        .map(|t| t.max(0) as u64);
-    let ended = (!allowed && reason == Reason::NoGrant)
-        .then(|| engine.ended_at(&me, &them, ask))
-        .flatten()
-        .map(|t| t.max(0) as u64);
-    Verdict { allowed, reason, until, ended }
+    f(&|peer: &DeviceKey, ask: &Ask| {
+        if matches!(ask, Ask::Route(_)) && !own.known {
+            return Verdict::refused(Reason::NoGrant);
+        }
+        let them = access_store::device_id(peer);
+        let (allowed, reason) = engine.decide(&me, &them, ask);
+        // Only an allow can end, and only a refusal for want of a grant can
+        // have ended: neither query runs for the other answer.
+        let until = allowed
+            .then(|| engine.grant_until(&me, &them, ask))
+            .flatten()
+            .filter(|t| *t != tunlion_access::FOREVER)
+            .map(|t| t.max(0) as u64);
+        let ended = (!allowed && reason == Reason::NoGrant)
+            .then(|| engine.ended_at(&me, &them, ask))
+            .flatten()
+            .map(|t| t.max(0) as u64);
+        Verdict { allowed, reason, until, ended }
+    })
 }
 
 /// The device key this link authenticated, or `None`.
@@ -826,6 +852,27 @@ pub fn held_until_in_dir(
     let ps = PersistentAccessStore::open(config_dir).ok()?;
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
+}
+
+/// [`held_until_in_dir`] for many `(subject, verb)` pairs from one opened
+/// store: one engine answers them all, in order. A listing that asks for
+/// every device it shows opened and verified the whole store, and built the
+/// engine, once per answer. Pure over the opened store.
+pub fn held_until_many(
+    ps: &PersistentAccessStore,
+    self_key: DeviceKey,
+    queries: &[(DeviceKey, Verb)],
+    clock_now: u64,
+) -> Vec<Option<Option<u64>>> {
+    with_decider(ps.store(), ps.local_state(), &self_key, clock_now, &OwnAddrs::default(), |decide| {
+        queries
+            .iter()
+            .map(|(subject, verb)| {
+                let v = decide(subject, &use_ask(*verb));
+                v.allowed.then_some(v.until)
+            })
+            .collect()
+    })
 }
 
 /// Does the store in `config_dir` hold any grant of a shell that could name

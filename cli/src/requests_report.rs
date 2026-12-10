@@ -144,12 +144,18 @@ pub(crate) fn report(
 pub(crate) async fn requests_json() -> anyhow::Result<()> {
     let now = crate::capability::now_secs();
     let all = crate::devices_store::devices_load();
-    let devices = crate::dispatch::devices_json_rows(&all).await;
-    let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
-    // An ask the device's access already covers is settled, not waiting
-    // (read-only here: left in the store, out of the answer).
-    let requests: Vec<crate::PendingRequest> =
-        crate::load_requests().into_iter().filter(|r| r.status != "pending" || !crate::request_covered(r, now)).collect();
+    // The rows, the perms and the settled asks all read the device and
+    // access stores through one snapshot (`listing_snapshot`).
+    let listing = crate::listing_snapshot::Listing::new();
+    let devices = crate::dispatch::devices_json_rows_in(&all, &listing).await;
+    let (perms, requests) = listing.run(|| {
+        let perms = crate::device_access::perms_json(&crate::device_access::row_names(&devices));
+        // An ask the device's access already covers is settled, not waiting
+        // (read-only here: left in the store, out of the answer).
+        let requests: Vec<crate::PendingRequest> =
+            crate::load_requests().into_iter().filter(|r| r.status != "pending" || !crate::request_covered(r, now)).collect();
+        (perms, requests)
+    });
     let r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
     crate::ui::json_out(&serde_json::to_value(&r)?);
     Ok(())
