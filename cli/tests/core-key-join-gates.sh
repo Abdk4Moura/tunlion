@@ -27,6 +27,7 @@ DA="$WORK/owner"
 DJ="$WORK/joiner"
 DX="$WORK/again"
 DM="$WORK/mine"
+DN="$WORK/mine2"
 export TUNLION_NONINTERACTIVE=1
 export TUNLION_SHUTDOWN_GRACE_MS=1500
 
@@ -56,7 +57,7 @@ fi
 KEYTEXT=$(cat "$WORK/key")
 echo "## made a join key (not printed)"
 
-for d in "$DJ" "$DX" "$DM"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
+for d in "$DJ" "$DX" "$DM" "$DN"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
 
 # ------------------------------------------------------------------ K0 refusals
 printf 'not-a-key' >"$WORK/bad"
@@ -211,12 +212,73 @@ done
 echo "## joiner requests: $JREQ"
 OUT9B=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" 2>&1)
 rc9b=$?
-if [ "$rc9" = 0 ] && grep -qF "stays temporary" <<<"$OUT9" && grep -qF "The owner declined. This device stays temporary." <<<"$JREQ" \
+if [ "$rc9" = 0 ] && grep -qF "stays temporary" <<<"$OUT9" && grep -qF "The owner declined. This device stays temporary" <<<"$JREQ" \
    && [ "$rc9b" != 0 ] && grep -qF "declined; nothing was signed" <<<"$OUT9B"; then
   ok "K9: a decline reaches the joiner, it stays temporary, and the declined ask cannot be approved"
 else
   echo "## approve after decline rc=$rc9b: $OUT9B"
   bad "K9: the decline did not close the ask everywhere"
+fi
+
+# ------------------------------------------ K10 approval makes an own device
+# A third device joins with a third key, choosing mine. The owner approves at
+# a real terminal (a pty): types the number the device shows, then the
+# recovery phrase. The owner's devices list it as one of the owner's devices,
+# and the device lists the owner's devices as its own.
+owner_at_tty() {  # $1 = seconds, $2 = first answer, $3 = second answer, rest = tunlion arguments
+  local secs="$1" first="$2" second="$3"; shift 3
+  local cmd; cmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$DA" NO_COLOR=1 "$BIN" --server "$SERVER" "$@")
+  # Each answer once its prompt is up, ended by Enter (a carriage return).
+  { sleep 4; printf '%s\r' "$first"; sleep 4; printf '%s\r' "$second"; sleep "$secs"; } | timeout "$secs" script -qec "$cmd" /dev/null
+}
+KEYJSON3=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  key create --group ci --phrase-file - --json 2>"$WORK/keycreate3.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON3" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key3" \
+  || { cat "$WORK/keycreate3.err"; bad "K10: the third key was not made"; }
+JOINEDN=$(timeout 90 "$CORE_BIN" --config-dir "$DN" --key-file "$WORK/key3" --name lab2 --timeout 60 --mine 2>"$WORK/joinn.err")
+read -r ASK_N NUM_N PUB_N <<<"$(JOINEDN="$JOINEDN" "$PYV" -c '
+import json, os
+d = json.loads(os.environ["JOINEDN"]); a = d["approval"]
+print(a["ask_id"][:12], a["number"], d["device_pub"])' 2>/dev/null)"
+env TUNLION_CONFIG_DIR="$DN" "$BIN" --server "$SERVER" up --dir "$WORK/Ndrop" >"$WORK/upn.log" 2>&1 &
+FIX_PIDS+=($!)
+for _ in $(seq 1 45); do
+  timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1 | grep -qF -- "$ASK_N" && break
+  sleep 1
+done
+OUT10=$(owner_at_tty 60 "$NUM_N" "$(cat "$WORK/phrase")" requests approve "$ASK_N" 2>&1)
+echo "## approve at a terminal: $(printf '%s' "$OUT10" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tr '\r' ' ' | tail -4)"
+own_row() {  # $1 = devices --json, $2 = key: a FLEET row (one of your devices) with that key
+  DEVS="$1" PUB="$2" "$PYV" -c '
+import json, os, sys
+rows = json.loads(os.environ["DEVS"])["data"]["devices"]
+pub = os.environ["PUB"]
+sys.exit(0 if any(r.get("tier") == "FLEET" and (not pub or r.get("key") == pub) for r in rows) else 1)'
+}
+DEVS10=""; JDEVS10=""
+for _ in $(seq 1 45); do
+  DEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+  JDEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DN" "$BIN" devices --json 2>/dev/null)
+  own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" && break
+  sleep 1
+done
+JREQ10=$(timeout 20 env TUNLION_CONFIG_DIR="$DN" "$BIN" requests 2>&1)
+if grep -qF "is one of your devices now" <<<"$OUT10" && own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" \
+   && grep -qF "This is one of your devices now." <<<"$JREQ10"; then
+  ok "K10: after approval the owner lists it as one of its devices, and it lists the owner's as its own"
+else
+  echo "## owner devices: $DEVS10"; echo "## joiner devices: $JDEVS10"; echo "## joiner requests: $JREQ10"
+  bad "K10: an approved device is not listed as one of the owner's devices on both sides"
+fi
+
+# ------------------------------- K11 enrol of a key member lists it the same
+OUT11=$(owner_at_tty 60 y "$(cat "$WORK/phrase")" enrol "$JOIN_PUB" 2>&1)
+DEVS11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB"; then
+  ok "K11: a key member enrolled with tunlion enrol is listed as one of the owner's devices"
+else
+  echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"
+  bad "K11: an enrolled key member is not listed as one of the owner's devices"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

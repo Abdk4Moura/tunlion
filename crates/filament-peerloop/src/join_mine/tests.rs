@@ -151,6 +151,20 @@ fn a_decline_leaves_it_temporary_and_closes_the_ask() {
     assert!(e.contains("declined"), "{e}");
     assert!(!owner_enrolled(&m, &m.joiner));
     assert_eq!(mine(m.joiner_dir.path(), NOW).map(|(_, s)| s), Some(AskState::Declined));
+    // The decline sticks to the device: it does not file again, and a newer
+    // ask it signs anyway is neither listed nor approvable.
+    let e = file(m.joiner_dir.path(), NOW + 10).unwrap_err().to_string();
+    assert!(e.contains("declined this device"), "{e}");
+    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join("overlay.ed25519")).keypair().unwrap();
+    let again = sign_ask(m.joiner, NOW + 20, &|b| jk.sign(b).as_ref().to_vec()).unwrap();
+    insert(&m, &again);
+    assert_eq!(judged(&m, &again.hash(), NOW + 20), Some(AskState::Declined));
+    assert!(approval_of(&m, &again.hash(), NOW + 20).is_err());
+    {
+        let ps = PersistentAccessStore::open(m.joiner_dir.path()).unwrap();
+        let (b, now) = bridged(ps.store(), Some(&m.mac), ps.local_state(), NOW + 20);
+        assert!(open_asks(ps.store(), &engine_of(&b, now), now).is_empty());
+    }
 
     let m = mesh(false);
     let filed = file(m.joiner_dir.path(), NOW).unwrap();
@@ -241,6 +255,11 @@ fn gossip_carries_a_join_ask_only_between_the_joiner_and_owner_devices() {
     let lone_ask = sign_ask(lone, NOW, &|b| lone_kp.sign(b).as_ref().to_vec()).unwrap();
     let raw2 = vec![lone_ask.encode()];
     assert_eq!(filter_gossip_incoming_objects(mac_ps.store(), GossipPeerScope::KeyJoined(lone), &raw2, false, NOW, &v).len(), 0);
+    // An ask dated beyond the receiver's clock plus SKEW is not taken.
+    let jk = crate::recv::store::OverlayKey::new(m.joiner_dir.path().join("overlay.ed25519")).keypair().unwrap();
+    let ahead = sign_ask(m.joiner, NOW + SKEW + 60, &|b| jk.sign(b).as_ref().to_vec()).unwrap();
+    let raw3 = vec![ahead.encode()];
+    assert_eq!(filter_gossip_incoming_objects(mac_ps.store(), GossipPeerScope::KeyJoined(m.joiner), &raw3, false, NOW, &v).len(), 0);
 }
 
 /// The owner's screen names the exact device and what it becomes.

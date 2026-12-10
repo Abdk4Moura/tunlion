@@ -681,8 +681,9 @@ its use count and expiry. It is a first-class way to join, alongside the code.
   devices" joins as a temporary member, then asks the owner: the device signs
   one ask carrying exactly its own `Enrol`, which only owner-enrolled devices
   see. The owner approves it on one of their devices (`tunlion requests`, or
-  the phone's card with number matching) with the usual owner proof, which
-  signs that `Enrol`; a decline or an hour of silence leaves it temporary. A
+  the phone's card) by entering the number the device shows, then the usual
+  owner proof, which signs that `Enrol`. A decline sticks to the device until
+  it joins again; an hour of silence leaves it temporary. A
   leaked key alone never yields an own device. An ephemeral key never asks.
 - **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
   the devices they enrolled. Revoking a key stops new joins; removing the

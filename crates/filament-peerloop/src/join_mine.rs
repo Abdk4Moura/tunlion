@@ -120,8 +120,39 @@ fn answers(store: &Store, engine: &Engine, ask: &Hash, asker: &DeviceKey) -> (bo
     (declined, withdrawn)
 }
 
+/// When `dev`'s current key membership began: its latest redemption's time.
+fn joined_at(store: &Store, dev: &DeviceKey) -> u64 {
+    store
+        .of_kind(Kind::Redeem)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Redeem { device, at, .. } if device == dev => Some(*at),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether an owner device declined an ask `dev` made during its current
+/// membership. A decline sticks to the device, not to one ask: no later ask
+/// from it is shown or approved until its membership ends and it joins
+/// again (a newer redemption), or the owner enrols it directly (`tunlion
+/// enrol`, which needs no ask).
+pub fn declined_device(store: &Store, engine: &Engine, dev: &DeviceKey) -> bool {
+    let since = joined_at(store, dev);
+    store.of_kind(Kind::OwnerAsk).any(|(h, s)| {
+        subject(s) == Some(*dev) && made_at(s) >= since && answers(store, engine, h, dev).0
+    })
+}
+
 /// The state of the join ask `ask` in this store at `now` (this device's
 /// effective clock). `None` when `ask` is not a held join ask.
+///
+/// Precedence: a live owner-signed `Enrol` of the device is `Approved` even
+/// when a decline is also held (the owner's signed yes, and `tunlion enrol`,
+/// stand). That is sound only because both approval paths check the ask
+/// against a freshly read store after the person's answer and again after
+/// the owner proof returns, just before publishing: an approval signed while
+/// a decline was already held here is never published by this device.
 pub fn state(store: &Store, engine: &Engine, ask: &Hash, now: u64) -> Option<AskState> {
     let s = store.get(ask)?;
     let dev = subject(s)?;
@@ -130,7 +161,7 @@ pub fn state(store: &Store, engine: &Engine, ask: &Hash, now: u64) -> Option<Ask
         return Some(AskState::Approved);
     }
     let (declined, withdrawn) = answers(store, engine, ask, &dev);
-    if declined {
+    if declined || declined_device(store, engine, &dev) {
         return Some(AskState::Declined);
     }
     let at = made_at(s);
@@ -193,6 +224,12 @@ pub fn approval(store: &Store, engine: &Engine, ask: &Hash, now: u64) -> Result<
         bail!("that request is dated ahead of this device's clock; nothing was signed");
     }
     Ok((dev, Object::Enrol { device: dev, until: None }))
+}
+
+/// Whether `picked` is the number the joining device shows for `ask`: the
+/// one matching rule every approving surface uses (phone and terminal).
+pub fn number_matches(ask: &Hash, picked: u8) -> bool {
+    tunlion_access::owner_ask::matches(ask, picked)
 }
 
 /// Find the held join ask an id names: its full 64-hex hash, or a unique
@@ -260,6 +297,9 @@ pub fn file(dir: &Path, clock_now: u64) -> Result<Filed> {
     if crate::authkey_access::is_self_ephemeral_key_joined(ps.store(), &me, ps.local_state(), clock_now) {
         bail!("this join key makes temporary devices only, so it cannot make one of your devices");
     }
+    if declined_device(ps.store(), &engine, &me) {
+        bail!("the owner declined this device, so it does not ask again until it joins again");
+    }
     if let Some((h, at)) = latest_open(ps.store(), &engine, &me, now) {
         return Ok(Filed { ask: h, number: number(&h), device: short(&me), expires_at: at.saturating_add(TTL) });
     }
@@ -324,10 +364,18 @@ pub fn decline(dir: &Path, ask: &Hash, clock_now: u64) -> Result<DeviceKey> {
 
 /// Gossip: whether a join ask arriving from a member peer is taken. Only a
 /// join ask ([`subject`]) whose device is a temporary member in this view,
-/// sent by that device itself or by one of the owner's devices passing it on.
-pub fn gossip_takes(s: &Signed, engine: &Engine, from_owner_device: bool, from_key_member: Option<&DeviceKey>) -> bool {
+/// dated no more than [`SKEW`] past `now`, sent by that device itself or by
+/// one of the owner's devices passing it on.
+pub fn gossip_takes(
+    s: &Signed,
+    engine: &Engine,
+    now: u64,
+    from_owner_device: bool,
+    from_key_member: Option<&DeviceKey>,
+) -> bool {
     let Some(dev) = subject(s) else { return false };
-    if !temporary_member(engine, &dev) {
+    // The joiner chooses `at`: never one dated beyond this device's clock.
+    if (now > 0 && made_at(s) > now.saturating_add(SKEW)) || !temporary_member(engine, &dev) {
         return false;
     }
     from_owner_device || from_key_member == Some(&dev)
@@ -354,11 +402,17 @@ pub mod words {
         match st {
             AskState::Waiting => waiting(f),
             AskState::Approved => "This is one of your devices now.".into(),
-            AskState::Declined => "The owner declined. This device stays temporary.".into(),
+            AskState::Declined => "The owner declined. This device stays temporary and does not ask again.".into(),
             AskState::Expired => "Nobody approved it within an hour. This device stays temporary.".into(),
             AskState::Closed => "The request closed. This device stays temporary.".into(),
         }
     }
+
+    /// The question above the number on every owner surface.
+    pub const NUMBER_QUESTION: &str = "Which number does it show?";
+
+    /// A wrong number: the ask is declined, nothing signed.
+    pub const WRONG_NUMBER: &str = "That isn't the number on that device. Nothing was signed, and it stays temporary.";
 
     /// The owner's card title.
     pub fn title(name: &str) -> String {

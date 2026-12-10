@@ -440,6 +440,18 @@ fn device_label(dir: &Path, key: &DeviceKey) -> String {
 /// mesh is not rooted here, the device is this phone, or the mesh already
 /// holds an `Enrol`, a freeze or a removal naming it.
 pub(crate) fn enrol_device(dir: &Path, key: &DeviceKey, signer: &dyn OwnerSigner) -> Result<EnrolReceipt, CoreError> {
+    enrol_device_checked(dir, key, signer, &|_| Ok(()))
+}
+
+/// [`enrol_device`], with `still_valid` run on the store read again after
+/// the chip prompt returned and before the signed `Enrol` is recorded: the
+/// person may take a while at the sensor. An error from it records nothing.
+pub(crate) fn enrol_device_checked(
+    dir: &Path,
+    key: &DeviceKey,
+    signer: &dyn OwnerSigner,
+    still_valid: &dyn Fn(&PersistentAccessStore) -> Result<(), CoreError>,
+) -> Result<EnrolReceipt, CoreError> {
     let me = self_device(dir).ok_or_else(|| CoreError::Identity("this phone has no device key yet".into()))?;
     let mut ps = open_rooted(dir)
         .ok_or_else(|| CoreError::Refused("this phone is not one of your devices yet".into()))?;
@@ -455,6 +467,8 @@ pub(crate) fn enrol_device(dir: &Path, key: &DeviceKey, signer: &dyn OwnerSigner
     let shown = device_label(dir, key);
     let label = |d: &DeviceKey| (d == key).then(|| shown.clone());
     let signed = sign_owner_action(dir, Object::Enrol { device: *key, until: None }, signer, &label)?;
+    ps.reload_incremental().map_err(|e| CoreError::Engine(e.to_string()))?;
+    still_valid(&ps)?;
     ps.insert_signed(&signed).map_err(|e| CoreError::Refused(format!("the addition was not recorded: {e}")))?;
     Ok(EnrolReceipt { name: shown, object_hash: filament_peerloop::access_store::hash_id(&signed.hash()) })
 }
@@ -686,9 +700,9 @@ mod tests {
             key_id, public: ak_pub, uses: None, expires: now + 86_400, ephemeral: false, groups: vec!["lab".into()],
         }))
         .unwrap();
-        // Two devices join with the key, each recorded by this phone, and ask.
+        // Three devices join with the key, each recorded by this phone, and ask.
         let mut joiners = Vec::new();
-        for n in 1..=2u64 {
+        for n in 1..=3u64 {
             let kp = ed();
             let dev: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
             let proof: [u8; 64] = ak.sign(&tunlion_objects::redeem_bytes(&key_id, &dev, n, now - 10)).as_ref().try_into().unwrap();
@@ -704,7 +718,7 @@ mod tests {
         };
         assert!(!enrolled(&joiners[0].0) && !enrolled(&joiners[1].0), "a key and an ask alone: temporary");
         let cards = asks(dir.path()).unwrap();
-        assert_eq!(cards.len(), 2);
+        assert_eq!(cards.len(), 3);
         let card = cards.iter().find(|c| c.ask_id == hex::encode(joiners[0].1)).unwrap();
         assert_eq!(card.title, "Make a device one of your devices");
         assert!(card.detail[0].contains(&hex::encode(joiners[0].0)[..8]) && card.detail[0].contains("join key for lab"), "{:?}", card.detail);
@@ -731,6 +745,24 @@ mod tests {
         assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Add a device ("));
         assert!(enrolled(&joiners[1].0));
         assert!(!enrolled(&joiners[0].0), "the declined one stays temporary");
+
+        // A decline that lands while the fingerprint prompt is up (another
+        // owner device answered): the signature is dropped, nothing recorded.
+        struct DeclinesMidPrompt<'a> {
+            chip: &'a SoftChip,
+            dir: &'a std::path::Path,
+            ask: tunlion_objects::Hash,
+        }
+        impl OwnerSigner for DeclinesMidPrompt<'_> {
+            fn sign(&self, message: Vec<u8>, prompt: OwnerPrompt) -> Result<Vec<u8>, OwnerSignError> {
+                filament_peerloop::join_mine::decline(self.dir, &self.ask, filament_id::now_secs()).unwrap();
+                self.chip.sign(message, prompt)
+            }
+        }
+        let late = DeclinesMidPrompt { chip: &chip, dir: dir.path(), ask: joiners[2].1 };
+        let r = answer(dir.path(), &hex::encode(joiners[2].1), tunlion_access::owner_ask::number(&joiners[2].1), true, &late);
+        assert!(matches!(r, Err(CoreError::Refused(_))), "{r:?}");
+        assert!(!enrolled(&joiners[2].0), "a signature made after a decline is never recorded");
         assert!(asks(dir.path()).unwrap().is_empty());
     }
 

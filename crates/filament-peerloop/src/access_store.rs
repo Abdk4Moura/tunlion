@@ -870,6 +870,38 @@ pub fn is_owner_enrolled(
     engine.owner_enrolled(&device_id(peer))
 }
 
+/// Every device enrolled with owner proof, live and not cut, in `store`, in
+/// key order: the owner's devices as the signed objects say, whichever
+/// device signed the `Enrol` (an approval on the phone, `enrol` on the Mac).
+pub fn owner_enrolled_devices(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let named: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Enrol)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Enrol { device, .. } => Some(*device),
+            _ => None,
+        })
+        .chain(store.of_kind(Kind::Batch).flat_map(|(_, s)| match &s.object {
+            Object::Batch { items } => items
+                .iter()
+                .filter_map(|i| match &i.object {
+                    Object::Enrol { device, .. } => Some(*device),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }))
+        .collect();
+    named.into_iter().filter(|d| engine.owner_enrolled(&device_id(d))).collect()
+}
+
 /// Return every device key in `candidates` that is currently cut (frozen or
 /// removed) in `store`.
 pub fn cut_devices(
@@ -2671,6 +2703,7 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
                 Object::OwnerAsk { .. } => crate::join_mine::gossip_takes(
                     &decoded,
                     &engine,
+                    eval_now,
                     matches!(scope, GossipPeerScope::OwnerEnrolled),
                     match scope {
                         GossipPeerScope::KeyJoined(ref peer) => Some(peer),

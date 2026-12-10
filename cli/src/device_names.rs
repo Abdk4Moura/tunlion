@@ -130,6 +130,46 @@ pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMe
     members
 }
 
+/// The owner's devices by the access store's signed `Enrol`s, other than
+/// this device, listed only when this device is one of them itself (a
+/// temporary member is not shown the owner's devices as its own). Empty when
+/// this device holds no active access store.
+pub(crate) fn enrolled_members_here() -> Vec<[u8; 32]> {
+    use filament_peerloop::access_store::{is_owner_enrolled, owner_enrolled_devices, PersistentAccessStore};
+    let now = crate::identity::now_secs();
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return Vec::new() };
+    let read = |ps: &PersistentAccessStore| {
+        if !is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &me, now) {
+            return Vec::new();
+        }
+        let mut all = owner_enrolled_devices(ps.store(), Some(&me), ps.local_state(), now);
+        all.retain(|d| *d != me);
+        all
+    };
+    if let Some(got) = crate::listing_snapshot::with_active_access(read) {
+        return got.unwrap_or_default();
+    }
+    let dir = crate::platform::Paths::config_dir();
+    if !PersistentAccessStore::exists(&dir) {
+        return Vec::new();
+    }
+    PersistentAccessStore::open(&dir).map(|ps| read(&ps)).unwrap_or_default()
+}
+
+/// Of `enrolled`, the ones no row lists yet: no record holds their key (as
+/// `deviceCert.devicePub`) and no roster row names their key. Pure.
+pub(crate) fn enrolled_unlisted(enrolled: &[[u8; 32]], records: &[serde_json::Value], roster_pubs: &[String]) -> Vec<[u8; 32]> {
+    enrolled
+        .iter()
+        .filter(|d| {
+            let hex = hex::encode(d);
+            !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
+                && !roster_pubs.iter().any(|p| p == &hex)
+        })
+        .copied()
+        .collect()
+}
+
 /// Every device this machine knows, from `records` (the device store), the
 /// names of paired devices, the owner-signed roster and the key members.
 /// A key member with a record is known once, by the record's name. Pure.

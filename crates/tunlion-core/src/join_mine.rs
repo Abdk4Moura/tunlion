@@ -205,10 +205,19 @@ pub(crate) fn answer(dir: &Path, ask_id: &str, number: u8, accept: bool, signer:
     if !accept {
         return decline(JoinAskResult::Declined, "Declined. It stays temporary.");
     }
-    if !tunlion_access::owner_ask::matches(&ask, number) {
-        return decline(JoinAskResult::WrongNumber, "That isn't the number on that device. Nothing was signed.");
+    if !jm::number_matches(&ask, number) {
+        return decline(JoinAskResult::WrongNumber, words::WRONG_NUMBER);
     }
-    let receipt = crate::owner_key::enrol_device(dir, &dev, signer)?;
+    // After the touch, before recording: the ask must still be open in a
+    // fresh read (a decline from another device, a withdraw, the expiry).
+    let still_open = |ps: &PersistentAccessStore| -> Result<(), CoreError> {
+        let (b, now) = bridged(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
+        match jm::approval(ps.store(), &engine_of(&b, now), &ask, now) {
+            Ok((d, _)) if d == dev => Ok(()),
+            _ => Err(CoreError::Refused("the request closed before it was used; nothing was published".into())),
+        }
+    };
+    let receipt = crate::owner_key::enrol_device_checked(dir, &dev, signer, &still_open)?;
     Ok(JoinAskAnswer { result: JoinAskResult::Approved, line: format!("Done. {} is one of your devices now.", receipt.name) })
 }
 

@@ -2848,9 +2848,76 @@ def keymine_answer(objs, local, ask, answer, cred, approver, now, mutant=None):
     if any(o[0] == "ask_answer" and o[1] == ask and e.owner_enrolled(o[2]) for o in objs) \
             and mutant != "approve-after-decline":
         return objs
+    # a decline sticks to the device for its membership: a re-ask is refused
+    if any(o[0] == "ask_answer" and o[1][1] == subject and o[1][2] >= keymine_joined_at(objs, subject)
+           and e.owner_enrolled(o[2]) for o in objs) and mutant not in ("reask-after-decline", "approve-after-decline"):
+        return objs
     if now > at + KEYMINE_TTL and mutant != "approve-expired":
         return objs
     return objs + [("enrol", subject, FOREVER, cred)]
+
+
+def keymine_joined_at(objs, dev):
+    return max([o[4] for o in objs if o[0] == "redeem" and o[2] == dev], default=0)
+
+
+def keymine_number(ask):
+    """The two-digit number both screens derive from an ask (a stand-in hash)."""
+    return 10 + sum(map(ord, repr(ask))) % 90
+
+
+def keymine_typed(objs, local, typed, cred, now, mutant=None):
+    """The owner types the number the device he is setting up shows: only
+    the open ask with that number is approved."""
+    asks = [o for o in objs if o[0] == "join_ask"]
+    for ask in asks:
+        if keymine_number(ask) == typed or mutant == "number-unbound":
+            return keymine_answer(objs, local, ask, "yes", cred, "mac", now, mutant)
+    return objs
+
+
+def keymine_extra(objs, local, cred, owner, mutant=None):
+    """Two joiners at once (number binding), a decline published elsewhere
+    while the approver's view is stale (checked again at sign time), and a
+    re-ask after a decline."""
+    n = 0
+    base = objs + [("authkey", "k1", ("ci",), None, 10, False, "pub-k1", "phrase")]
+    # ci1 (a holder of a leaked key) asks first; the owner sets up x1.
+    o = keymine_join(keymine_join(base, "ci1", True, 1, cred), "x1", True, 1, cred)
+    asks = [x for x in o if x[0] == "join_ask"]
+    assert len({keymine_number(a) for a in asks}) == 2
+    real = [a for a in asks if a[1] == "x1"][0]
+    n += 1
+    o = keymine_typed(o, local, keymine_number(real), cred, 2, mutant)
+    e = Engine(o, local, 2)
+    if e.owner_enrolled("ci1"):
+        return n, "KEYMINE violated: ci1 became one of the owner's devices though the person typed x1's number"
+    if not e.owner_enrolled("x1"):
+        return n, "KEYMINE violated: the device whose number was typed was not approved"
+    # Stale view: the phone declined x1's ask; the Mac's screen still shows it
+    # open. The Mac checks a fresh read after the person's answer and the
+    # owner proof, before publishing.
+    n += 1
+    o = keymine_join(base, "x1", True, 1, cred)
+    ask = [x for x in o if x[0] == "join_ask"][0]
+    stale = list(o)
+    fresh = o + [("ask_answer", ask, "phone")]
+    signed = keymine_answer(stale, local, ask, "yes", cred, "mac", 2, mutant)[len(stale):]
+    seen = stale if mutant == "stale-view-approve" else fresh
+    if keymine_answer(seen, local, ask, "yes", cred, "mac", 2, mutant) == seen:
+        signed = []
+    if Engine(fresh + signed, local, 2).owner_enrolled("x1"):
+        return n, "KEYMINE violated: an approval was published after a decline held before publishing"
+    # Re-ask after a decline: the decline sticks to the device.
+    n += 1
+    o = keymine_join(base, "x1", True, 1, cred)
+    first = [x for x in o if x[0] == "join_ask"][0]
+    o = keymine_answer(o, local, first, "no", cred, "mac", 2, mutant)
+    second = ("join_ask", "x1", 2, "x1")
+    o = keymine_answer(o + [second], local, second, "yes", cred, "mac", 2, mutant)
+    if Engine(o, local, 2).owner_enrolled("x1"):
+        return n, "KEYMINE violated: a re-ask after a decline made x1 one of the owner's devices"
+    return n, None
 
 
 def keymine_check(mutant=None):
@@ -2893,6 +2960,10 @@ def keymine_check(mutant=None):
                                 return n, "KEYMINE violated: an approved ask did not make x1 one of the owner's devices"
                             if not enrolled and not e.key_join("x1"):
                                 return n, "KEYMINE violated: an unanswered or declined ask cost x1 its temporary membership"
+        k, err = keymine_extra(objs, local, cred, owner, mutant)
+        n += k
+        if err:
+            return n, err
     return n, None
 
 
@@ -2903,6 +2974,9 @@ KEYMINE_MUTANTS = [
     ("approve-unbound", "an ask signed by another device is approved for x1"),
     ("approve-after-decline", "a declined ask is approved later"),
     ("approve-expired", "an ask is approved after its end"),
+    ("number-unbound", "the owner's typed number does not pick the ask: another joiner's is approved"),
+    ("stale-view-approve", "the approver publishes from the view it showed, not a fresh read"),
+    ("reask-after-decline", "a declined device's next ask is approvable"),
 ]
 
 

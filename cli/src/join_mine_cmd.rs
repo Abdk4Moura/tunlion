@@ -98,8 +98,12 @@ fn open_for_answer(ps: &PersistentAccessStore, me: &DeviceKey, ask: &Hash) -> Re
     Ok((dev, object, shown))
 }
 
-/// `tunlion requests approve <id>` for a join ask: the screen, the person's
-/// yes (default no), then the owner proof signs exactly the asked `Enrol`.
+/// `tunlion requests approve <id>` for a join ask: the screen, then the
+/// person types the number the joining device shows (the phone's matching
+/// rule; Enter cancels, a wrong number declines), then the owner proof signs
+/// exactly the asked `Enrol`. The ask is checked against the store read
+/// again after the number and again after the owner proof returns, before
+/// anything is recorded.
 pub(crate) async fn approve(ask: Hash) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let me = crate::overlay::overlay_pubkey_bytes()?;
@@ -122,16 +126,30 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
         }
         ui::say(&format!("  {}", words::caution(a)));
     }
-    if !crate::owner_proof::confirm_yes_no("  Make it one of your devices? [y/N]: ", false)? {
+    let typed = crate::prompt_line(&format!("  {} Type it, or press Enter to cancel: ", words::NUMBER_QUESTION))?;
+    let Some(picked) = parse_number(&typed) else {
         return Err(err(ExitKind::Denied, "Nothing was signed. It stays temporary."));
-    }
-    // The ask may have closed while the person read the screen.
+    };
+    // The ask may have closed while the person read the screen (a decline on
+    // the phone): read the store again.
+    ps.reload_incremental()?;
     let (dev_now, object_now, _) = open_for_answer(&ps, &me, &ask)?;
     if dev_now != dev || object_now != object {
         return Err(err(ExitKind::Denied, "The request changed. Nothing was signed."));
     }
+    if !join_mine::number_matches(&ask, picked) {
+        join_mine::decline(&config_dir, &ask, now_utc_secs()).map_err(|e| err(ExitKind::Denied, format!("{e:#}")))?;
+        return Err(err(ExitKind::Denied, words::WRONG_NUMBER));
+    }
     let auth = crate::cli_def::OwnerAuthArgs::default();
-    crate::owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await?;
+    let recheck = |ps: &PersistentAccessStore| -> Result<()> {
+        match open_for_answer(ps, &me, &ask) {
+            Ok((d, o, _)) if d == dev && o == object => Ok(()),
+            Ok(_) => Err(err(ExitKind::Denied, "The request changed. Nothing was published.")),
+            Err(e) => Err(err(ExitKind::Denied, format!("{e:#} Nothing was published."))),
+        }
+    };
+    crate::owner_sign::sign_now_checked(&mut ps, std::slice::from_ref(&object), me, &auth, true, recheck).await?;
     ui::say(&format!(
         "{} {} ({}) is one of your devices now",
         ui::paint(ui::Tone::Ok, "ok"),
@@ -139,6 +157,11 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
         join_mine::short(&dev)
     ));
     Ok(())
+}
+
+/// A typed number, 10 to 99; `None` for an empty or other answer. Pure.
+pub(crate) fn parse_number(typed: &str) -> Option<u8> {
+    typed.trim().parse::<u8>().ok().filter(|n| (10..=99).contains(n))
 }
 
 /// `tunlion requests deny <id>` for a join ask: this device's signed decline.
@@ -162,5 +185,13 @@ mod tests {
     fn a_short_id_is_twelve_hex() {
         let h: Hash = [0xab; 32];
         assert_eq!(short_id(&h), "abababababab");
+    }
+
+    #[test]
+    fn only_a_two_digit_number_is_an_answer() {
+        assert_eq!(parse_number(" 42\n"), Some(42));
+        for no in ["", "y", "yes", "9", "100", "4 2", "-42"] {
+            assert_eq!(parse_number(no), None, "{no:?}");
+        }
     }
 }
