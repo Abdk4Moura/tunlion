@@ -638,6 +638,13 @@ impl RecvLoop<'_> {
                     cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
                         cuts.iter().copied().collect(),
                     ));
+                    // The member just admitted is vouched for at once.
+                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
+                        ps.store(),
+                        Some(&self_key),
+                        ps.local_state(),
+                        now,
+                    )));
                     newly_cut_devices = cuts;
                     let live: Vec<(String, [u8; 32])> = connected
                         .into_iter()
@@ -749,6 +756,13 @@ impl RecvLoop<'_> {
                 cache.set_cut_snapshot(crate::access_store::CutSnapshot::Active(
                     cuts.iter().copied().collect(),
                 ));
+                // The departed device is no longer vouched for.
+                cache.set_mesh_members(Some(crate::access_store::mesh_members(
+                    ps.store(),
+                    Some(&self_key),
+                    ps.local_state(),
+                    now,
+                )));
                 newly_cut_devices = cuts;
                 let live: Vec<(String, [u8; 32])> = connected
                     .into_iter()
