@@ -12,8 +12,8 @@ import java.util.Locale
  * `format_code_input` (its golden cases are in the test).
  */
 internal object JoinEntry {
-    /** Every invitation starts with this (filament-cap INVITE_PREFIX). */
-    const val INVITE_PREFIX = "filament-invite:"
+    /** Every invitation starts with this (filament-cap INVITE_PREFIX; JoinInput's). */
+    const val INVITE_PREFIX = com.tunlion.android.INVITE_PREFIX
 
     /** `norm_code` caps a code at 48 characters; anything longer is not a code. */
     const val MAX_CODE = 48
@@ -43,7 +43,7 @@ internal object JoinEntry {
     fun canonical(raw: String): String = format(raw).trimEnd('-')
 
     /** Every join key starts with this (filament-peerloop TLK_PREFIX): base58 of 24 bytes after it. */
-    const val KEY_PREFIX = "tlk_"
+    const val KEY_PREFIX = AUTH_KEY_PREFIX
 
     fun isInvitation(raw: String): Boolean = raw.trimStart().startsWith(INVITE_PREFIX)
 
@@ -72,21 +72,6 @@ internal object JoinEntry {
         return t.startsWith(KEY_PREFIX) && base58Length(t.removePrefix(KEY_PREFIX)) == 24
     }
 
-    /** `token_is_pairing_code`: three or more groups, the last four digits. */
-    fun isPairingCode(code: String): Boolean {
-        val parts = code.split('-')
-        return parts.size >= 3 && parts.all { it.isNotEmpty() } &&
-            parts.last().length == PAIR_DIGITS && parts.last().all { it in '0'..'9' }
-    }
-
-    /** `regex_lite_code`: word, word, a number of two digits or more (what `tunlion send` prints). */
-    fun isFileCode(code: String): Boolean {
-        val parts = code.split('-')
-        return parts.size == 3 && parts[0].isNotEmpty() && parts[0].all { it in 'a'..'z' } &&
-            parts[1].isNotEmpty() && parts[1].all { it in 'a'..'z' } &&
-            parts[2].length >= 2 && parts[2].all { it in '0'..'9' }
-    }
-
     /** What the input is, decided the way `classify_join_input` decides it. */
     sealed interface Input {
         data object Empty : Input
@@ -98,19 +83,23 @@ internal object JoinEntry {
         data class Partial(val hint: String) : Input
     }
 
+    /**
+     * What the input is. The kind is [joinText]'s (the routing [joinRoute] acts on), decided on
+     * the cleaned code so a pasted "Brave Otter 3141" routes as the core would read it; this adds
+     * only what the field draws: the cleaned code, a key cut short, and the hint while typing.
+     */
     fun classify(raw: String): Input {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return Input.Empty
-        if (trimmed.startsWith(INVITE_PREFIX)) return Input.Invitation(trimmed)
-        if (trimmed.startsWith(KEY_PREFIX)) return if (isJoinKey(trimmed)) Input.JoinKey(trimmed)
-            else Input.Partial(JoinStrings.KEY_CUT)
-        val code = canonical(trimmed)
+        val code = if (isSecret(trimmed)) trimmed else canonical(trimmed)
         if (code.isEmpty()) return Input.Empty
-        if (code.length > MAX_CODE) return Input.Partial(JoinStrings.TOO_LONG)
-        if (isPairingCode(code)) return Input.PairingCode(code)
-        // A minted file code ends in 3 digits; with 2 the person is still typing.
-        if (isFileCode(code) && code.substringAfterLast('-').length == 3) return Input.FileCode(code)
-        return Input.Partial(partialHint(code))
+        return when (joinText(code)) {
+            JoinText.INVITATION -> Input.Invitation(trimmed)
+            JoinText.AUTH_KEY -> if (isJoinKey(trimmed)) Input.JoinKey(trimmed) else Input.Partial(JoinStrings.KEY_CUT)
+            JoinText.PAIRING_CODE -> Input.PairingCode(code)
+            JoinText.TRANSFER_CODE -> Input.FileCode(code)
+            JoinText.UNKNOWN -> if (code.length > MAX_CODE) Input.Partial(JoinStrings.TOO_LONG) else Input.Partial(partialHint(code))
+        }
     }
 
     /** The CLI's claim steer (codeentry.rs `judge`, Claim), in the app's sentence case. */
@@ -155,8 +144,8 @@ internal object JoinEntry {
         // A code is short; a long paste that is not an invitation is something else (a link, a note).
         if (text.length > MAX_CODE + 16) return Paste.Refuse(JoinStrings.CLIP_NOT_CODE)
         val code = canonical(text)
-        return when {
-            isPairingCode(code) || isFileCode(code) -> Paste.Fill(code)
+        return when (joinText(code)) {
+            JoinText.PAIRING_CODE, JoinText.TRANSFER_CODE -> Paste.Fill(code)
             else -> Paste.Refuse(JoinStrings.CLIP_NOT_CODE)
         }
     }

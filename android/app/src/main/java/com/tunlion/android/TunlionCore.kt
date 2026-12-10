@@ -22,24 +22,21 @@ interface TunlionCore {
      * put to this phone's person before anything else (see [answerOwner]).
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
-    /** Whether [joinKey] joins in this build. The join screen still recognises a key when it doesn't, and says so. */
+    /** Whether [joinWithKey] joins in this build. The join screen still recognises a key when it doesn't, and says so. */
     val canJoinWithKey: Boolean get() = false
     /**
-     * Join with a join key (`tlk_` token), as `TUNLION_AUTH_KEY=… tunlion up` does, as [joinAs]
-     * chose. The key is a credential: never log it. The join screen only recognises its shape;
-     * the core decides. One of the owner's devices may come back [CoreJoinOutcome.AwaitingApproval].
+     * Whether the core takes "One of my devices" or "Temporary" for a code or a key join. Until it
+     * does, the join screen doesn't offer the choice: offering one the core ignores would be a lie.
      */
-    suspend fun joinKey(token: String, name: String, joinAs: JoinAs): CoreJoinOutcome =
-        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, JoinStrings.KEY_OFF))
+    val joinAsChoice: Boolean get() = false
+    /** A key join as the person chose ([joinAsChoice]); until the core takes it, the key alone decides. */
+    suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome = joinWithKey(key, name)
     /**
-     * Join with a pairing code as [joinAs] chose. Until the core takes the choice, this is
-     * [joinCode] (which ignores it); a core that links it overrides this.
+     * Join a mesh with a join key (`tlk_...`), given as bytes so the caller's copy can be wiped.
+     * The same outcome as [joinInvitation]; a key join never carries an owner question.
      */
-    suspend fun joinCodeAs(code: String, name: String, joinAs: JoinAs): CoreJoinOutcome =
-        when (val result = joinCode(code, true)) {
-            is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
-            else -> CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "")
-        }
+    suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome =
+        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't join with a key"))
     /**
      * The person's answer to the join's consent question, bound to that join by its
      * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything

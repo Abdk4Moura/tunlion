@@ -47,7 +47,7 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText(JoinStrings.INVITATION_OFF).performScrollTo().assertExists()
         compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
         compose.onNodeWithTag("join-field").performTextInput("Brave Otter 3141")
-        compose.onNodeWithText(JoinStrings.READY_NO_CODE_JOIN).assertExists()
+        compose.onNodeWithText(JoinTextStrings.CODE_NOT_YET).assertExists()
         compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
         // A pasted invitation is recognised, and this build says it can't open it.
         compose.onNodeWithTag("join-field").performTextClearance()
@@ -66,6 +66,40 @@ class DeviceAuthorityUiTest {
         // No bytes have been previewed, so nothing can be joined.
         compose.onNodeWithText(JoinStrings.JOIN).assertDoesNotExist()
         compose.onNodeWithTag("invitation-preview").assertDoesNotExist()
+    }
+
+    /** Invitation text pasted into the code field goes through the core's preview, then Join, like a file. */
+    @Test fun pastedInvitationTextIsPreviewedAndJoinedByTheCore() {
+        val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
+        open(core)
+        // A phone with no identity yet: the first screen leads to the join.
+        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
+        // The one field recognises invitation text as it lands and the core previews it at once.
+        compose.onNodeWithTag("join-field").performTextInput("filament-invite:v2:pasted-text")
+        compose.waitForIdle()
+        assertEquals("filament-invite:v2:pasted-text", core.previewed?.toString(Charsets.UTF_8))
+        compose.onNodeWithTag("invitation-preview").performScrollTo().assertExists()
+        compose.onNodeWithText(JoinStrings.JOIN).performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals("filament-invite:v2:pasted-text", checkNotNull(core.joined).first.toString(Charsets.UTF_8))
+    }
+
+    @Test fun aPastedJoinKeyJoinsThroughTheCoreAndTheFieldLetsGo() {
+        // A real token's shape: tlk_ and base58 of 24 bytes.
+        val key = "tlk_fG94cPF6QuesCJLeFYz1ghNdA2NFxhkM"
+        val core = KeyCore()
+        open(core)
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
+        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
+        compose.onNodeWithTag("join-field").performTextInput(key)
+        compose.onNodeWithText(JoinStrings.KEY_READY).assertExists()
+        // The key is never drawn, only what it is and its length.
+        compose.onNodeWithText(key, substring = true).assertDoesNotExist()
+        compose.onNodeWithText(JoinStrings.JOIN_KEY).performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals(key to "Pixel test", core.joined)
+        compose.onNodeWithText(OnboardingStrings.JOINED).assertExists()
     }
 
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
@@ -406,6 +440,21 @@ private fun receipt(mode: CoreRemovalMode, name: String) = when (mode) {
 }
 
 /** Returns a fixed core preview and records the exact arrays it is handed. */
+private class KeyCore : FakeCore() {
+    var joined: Pair<String, String>? = null
+    var wiped = false
+    override val canJoinWithKey: Boolean get() = true
+    override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, fingerprint = "12345678",
+        engineLinked = true, enrollmentSupported = true, deviceName = "Pixel test")
+    override suspend fun refresh() = status()
+    override suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome {
+        joined = String(key, Charsets.UTF_8) to name
+        // The native core wipes the array; the UI must not hold another copy it would need.
+        key.fill(0); wiped = true
+        return CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "00".repeat(32))
+    }
+}
+
 private class InvitationCore(private val result: InvitationPreviewResult) : FakeCore() {
     var previewCalls = 0
     var previewed: ByteArray? = null

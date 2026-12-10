@@ -455,10 +455,15 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
                             status.deviceName, openedInvitation, waitingForApproval = joinWaiting, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
-                                performJoin(joinAs) { core.joinCodeAs(code, name, joinAs) }
+                                performJoin(joinAs) {
+                                    when (val result = core.joinCode(code, true)) {
+                                        is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
+                                        else -> CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "")
+                                    }
+                                }
                             }, onJoinKey = { token, name, joinAs ->
                                 requestNotifications()
-                                performJoin(joinAs) { core.joinKey(token, name, joinAs) }
+                                performJoin(joinAs) { core.joinWithKey(token, name, joinAs) }
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.

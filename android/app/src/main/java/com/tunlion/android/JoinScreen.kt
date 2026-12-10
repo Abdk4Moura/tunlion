@@ -61,7 +61,7 @@ import kotlinx.coroutines.withContext
 @Composable
 internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: Boolean, unsupportedReason: String?,
     codeSupported: Boolean, deviceName: String?, openedInvitation: ByteArray?,
-    onJoinCode: (String, String, JoinAs) -> Unit, onJoinKey: (String, String, JoinAs) -> Unit,
+    onJoinCode: (String, String, JoinAs?) -> Unit, onJoinKey: (ByteArray, String, JoinAs?) -> Unit,
     onJoinInvitation: (ByteArray, String) -> Unit, onReceiveFile: (String) -> Unit,
     /** A code or key join as one of the owner's devices is waiting on the owner's approval. */
     waitingForApproval: Boolean = false, onWaitingDone: () -> Unit = {},
@@ -121,7 +121,7 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
             is JoinEntry.Input.Partial -> Hint(input.hint,
                 if (input.hint == JoinStrings.TOO_LONG || input.hint == JoinStrings.KEY_CUT) HintTone.BAD else HintTone.QUIET)
             is JoinEntry.Input.PairingCode -> if (codeSupported) Hint(JoinStrings.READY, HintTone.OK)
-                else Hint(JoinStrings.READY_NO_CODE_JOIN, HintTone.WARN)
+                else Hint(JoinTextStrings.CODE_NOT_YET, HintTone.WARN)
             is JoinEntry.Input.FileCode -> Hint(JoinStrings.FILE_CODE, HintTone.QUIET)
             is JoinEntry.Input.JoinKey -> if (core.canJoinWithKey) Hint(JoinStrings.KEY_READY, HintTone.OK)
                 else Hint(JoinStrings.KEY_OFF, HintTone.WARN)
@@ -133,7 +133,16 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
     var joinAs by rememberSaveable(input.javaClass) { mutableStateOf(initialJoinAs) }
     var name by rememberSaveable { mutableStateOf(deviceName.orEmpty()) }
     val submitCode = (input as? JoinEntry.Input.PairingCode)?.code?.takeIf { codeSupported && fileBytes == null }
-    fun joinCode() { val code = submitCode; val chosen = joinAs; if (code != null && chosen != null) onJoinCode(code, name, chosen) }
+    // The choice is offered only where the core takes it; elsewhere the credential decides.
+    val choosing = core.joinAsChoice
+    fun joinCode() { val code = submitCode; if (code != null && (!choosing || joinAs != null)) onJoinCode(code, name, joinAs) }
+    fun joinKey(token: String) {
+        if (choosing && joinAs == null) return
+        // As bytes, which the core wipes once it has its copy; the field lets go of the key at once.
+        val key = token.toByteArray(Charsets.UTF_8)
+        setText("")
+        onJoinKey(key, name, joinAs)
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         CodeField(text, onValue = ::setText,
@@ -164,16 +173,14 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
         invitation != null && invitationsSupported -> InvitationReview(core, invitation, deviceName, busy, onJoin = onJoinInvitation)
         invitation != null -> unsupportedReason?.let { Details(it) }
         input is JoinEntry.Input.JoinKey -> {
-            JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
+            if (choosing) JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
             NameField(name, { name = it }, enabled = !busy)
-            PrimaryButton(JoinStrings.JOIN_KEY, busy, enabled = core.canJoinWithKey && joinAs != null) {
-                joinAs?.let { onJoinKey(input.token, name, it) }
-            }
+            PrimaryButton(JoinStrings.JOIN_KEY, busy, enabled = core.canJoinWithKey && (!choosing || joinAs != null)) { joinKey(input.token) }
         }
         input is JoinEntry.Input.PairingCode -> {
-            JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
+            if (choosing) JoinAsChoice(joinAs, enabled = !busy) { joinAs = it }
             NameField(name, { name = it }, enabled = !busy)
-            PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = submitCode != null && joinAs != null, onClick = ::joinCode)
+            PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = submitCode != null && (!choosing || joinAs != null), onClick = ::joinCode)
         }
         else -> {
             PrimaryButton(JoinStrings.JOIN_CODE, busy, enabled = false) { }

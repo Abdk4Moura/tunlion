@@ -42,15 +42,17 @@ class JoinEntryTest {
     @Test fun aPairingCodeIsWordsThenFourDigits() {
         assertEquals(Input.PairingCode("brave-otter-3141"), JoinEntry.classify("Brave Otter 3141"))
         assertEquals(Input.PairingCode("brave-otter-ruby-3141"), JoinEntry.classify("brave-otter-ruby-3141"))
-        assertTrue(JoinEntry.isPairingCode("brave-otter-3141"))
-        assertFalse(JoinEntry.isPairingCode("brave-3141"))
-        assertFalse(JoinEntry.isPairingCode("brave-otter-31415"))
+        assertTrue(isPairingCode("brave-otter-3141"))
+        assertFalse(isPairingCode("brave-3141"))
+        assertFalse(isPairingCode("brave-otter-31415"))
+        // The kind is JoinInput's, after the core's cleanup: a messy paste still routes as a code.
+        assertEquals(JoinRoute.CODE, joinRoute(joinText(JoinEntry.canonical("brave@@@otter###3141")), codeSupported = true))
     }
 
     @Test fun aThreeDigitCodeIsAFileCodeNotAJoin() {
         assertEquals(Input.FileCode("brave-otter-314"), JoinEntry.classify("brave otter 314"))
-        // Two digits: still typing, not yet anything.
-        assertEquals(Input.Partial(JoinStrings.NUMBER_SHORT), JoinEntry.classify("brave-otter-31"))
+        // Two digits is a file code shape too (the CLI's regex_lite_code); the hint says keep going if it has four.
+        assertEquals(Input.FileCode("brave-otter-31"), JoinEntry.classify("brave-otter-31"))
     }
 
     @Test fun partialInputSteersLikeTheCli() {
@@ -60,6 +62,7 @@ class JoinEntryTest {
         assertEquals(Input.Partial(JoinStrings.ADD_WORDS), JoinEntry.classify("3141"))
         assertEquals(Input.Partial(JoinStrings.ENDS_IN_NUMBER), JoinEntry.classify("brave-otter"))
         assertEquals(Input.Partial(JoinStrings.NUMBER_SHORT), JoinEntry.classify("brave-otter-3"))
+        assertEquals(Input.Partial(JoinStrings.NUMBER_SHORT), JoinEntry.classify("brave-otter-ruby-31"))
         assertEquals(Input.Partial(JoinStrings.NUMBER_TOO_LONG), JoinEntry.classify("brave-otter-31415"))
         assertEquals(Input.Partial(JoinStrings.TOO_LONG), JoinEntry.classify("a".repeat(49)))
     }
