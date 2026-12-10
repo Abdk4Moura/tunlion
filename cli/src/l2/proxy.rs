@@ -895,10 +895,16 @@ async fn serve_mesh_connect(
         // (killed, cut off), the same verdict the daemon's warm path and
         // `forward` reach. An offline peer is "host unreachable", not a
         // timeout of a peer that is there.
-        // A local sid refusal reaches the same answer: this link cannot
-        // carry the stream, and the mesh proxy has no other path to offer.
-        WarmOpen::Dead(_) | WarmOpen::Unavailable(_) => {
-            proto.fail(&mut sock, MeshFail::Unreachable).await?
+        WarmOpen::Dead(_) => proto.fail(&mut sock, MeshFail::Unreachable).await?,
+        // This side could not register a sid for the stream: nothing was
+        // sent, and the peer is not at fault, so it is not "unreachable".
+        // This is already the cold path; there is nothing further to fall
+        // back to, so the connection fails at once as a local error.
+        WarmOpen::Unavailable(why) => {
+            crate::ui::debug(&format!(
+                "tunlion: proxy: {peer}:{dport} not opened on this side ({why})"
+            ));
+            proto.fail(&mut sock, MeshFail::General).await?
         }
     }
     Ok(())
@@ -954,9 +960,15 @@ pub(super) async fn serve_cold_connection<S: AsyncRead + AsyncWrite + Unpin + Se
                 activity.refused_once(&reason);
                 return;
             }
-            // A local sid refusal is retried the same bounded way: the next
-            // attempt allocates a fresh sid.
-            WarmOpen::Dead(_) | WarmOpen::Unavailable(_) => {
+            // This side could not register a sid on this mux. Nothing was
+            // sent and the peer is reachable, so do not retry the same mux or
+            // report the peer unreachable: close this connection now and say
+            // why. The listener and the link stay up.
+            WarmOpen::Unavailable(why) => {
+                activity.refused_once(&format!("this side could not open the stream ({why})"));
+                return;
+            }
+            WarmOpen::Dead(_) => {
                 tries += 1;
                 if tries >= 3 || tokio::time::Instant::now() >= deadline {
                     activity.unreachable();

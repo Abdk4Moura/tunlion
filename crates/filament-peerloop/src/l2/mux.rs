@@ -62,6 +62,18 @@ fn sid_half(sid: u32) -> usize {
 /// The role bit `alloc_sid` sets on the answerer's sids.
 const SID_ANSWERER_BIT: u32 = 0x4000_0000;
 
+/// May the PEER open a stream with `sid` on link `t`? Only an L2 sid in the
+/// peer's half: the two ends allocate from disjoint halves (see
+/// [`Mux::alloc_sid`]), so an open naming a sid in THIS end's half is a
+/// buggy or hostile peer. Admitting it would raise this end's PTY watermark
+/// (fencing every sid it could still allocate) or collide with its own
+/// streams. Every inbound open (pty, exec, l2, mount, sync, access) must pass
+/// this before it registers anything.
+#[inline]
+pub fn is_peer_sid(t: &dyn Transport, sid: u32) -> bool {
+    is_l2_sid(sid) && ((sid & SID_ANSWERER_BIT != 0) != t.sid_answerer())
+}
+
 /// The honest refusal sent for an inbound `l2-open` when this build has no
 /// inbound forward server compiled (`forward-server` off). It is a named
 /// protocol refusal, not a silent accept or a bare drop.
@@ -630,7 +642,12 @@ impl Mux {
     /// answerer), and the peer allocates with the opposite bit, so the bit
     /// names the opener without any per-open record.
     fn opened_here(&self, sid: u32) -> bool {
-        is_l2_sid(sid) && ((sid & 0x4000_0000 != 0) == self.transport.sid_answerer())
+        is_l2_sid(sid) && !is_peer_sid(self.transport.as_ref(), sid)
+    }
+
+    /// May the peer open `sid` on this link? See [`is_peer_sid`].
+    pub fn is_peer_sid(&self, sid: u32) -> bool {
+        is_peer_sid(self.transport.as_ref(), sid)
     }
 
     /// Inbound l2-close. `err` set = RST/abort (drop, do NOT deliver clean EOF);
@@ -1283,8 +1300,10 @@ impl Mux {
                 let Some(sid) = wire_sid(v) else {
                     return OpenVerdict::Ignore;
                 };
-                if !is_l2_sid(sid) {
-                    return OpenVerdict::Ignore; // not in the high half, not ours
+                if !is_peer_sid(self.transport.as_ref(), sid) {
+                    // Not in the high half, or in OUR half: the peer cannot
+                    // name a sid this end allocates.
+                    return OpenVerdict::Ignore;
                 }
                 // Idempotency: a duplicate open for a live sid is ignored.
                 {
@@ -1528,6 +1547,7 @@ mod tests {
         controls: StdMutex<Vec<Value>>,
         alive: bool,
         answerer: bool,
+        fail_send: bool,
     }
     impl MockTransport {
         fn new() -> Arc<Self> {
@@ -1538,6 +1558,16 @@ mod tests {
                 controls: StdMutex::new(Vec::new()),
                 alive,
                 answerer: false,
+                fail_send: false,
+            })
+        }
+        /// A live link whose control sends fail (the open never leaves).
+        fn new_failing_send() -> Arc<Self> {
+            Arc::new(MockTransport {
+                controls: StdMutex::new(Vec::new()),
+                alive: true,
+                answerer: false,
+                fail_send: true,
             })
         }
         /// A live link on which THIS end is the sid answerer (allocates with
@@ -1547,12 +1577,16 @@ mod tests {
                 controls: StdMutex::new(Vec::new()),
                 alive: true,
                 answerer: true,
+                fail_send: false,
             })
         }
     }
     #[async_trait]
     impl Transport for MockTransport {
         async fn send_control(&self, msg: &Value) -> Result<()> {
+            if self.fail_send {
+                anyhow::bail!("send failed");
+            }
             self.controls.lock().unwrap().push(msg.clone());
             Ok(())
         }
@@ -1691,6 +1725,76 @@ mod tests {
             .await;
             assert!(matches!(verdict, crate::l2::WarmPtyVerdict::Unavailable(_)));
             assert!(t.controls.lock().unwrap().is_empty());
+        }
+
+        // The watermark path (the incident's path): this end's own half is
+        // fenced by a retired PTY sid above the next allocation, so register
+        // refuses a fresh sid. Still Unavailable, still nothing sent, and the
+        // daemon keeps the link.
+        let t = MockTransport::new();
+        let mux = Mux::new(t.clone(), Arc::new(NoHost));
+        let _p = mux
+            .register_pty_stream(L2_SID_BASE | 9, "old".into())
+            .await
+            .expect("pty");
+        mux.drop_stream(L2_SID_BASE | 9).await;
+        assert!(mux.pty_sid_retired(L2_SID_BASE));
+        let verdict =
+            crate::l2::open_stream_verified_reason(&mux, 22, Duration::from_millis(50)).await;
+        assert!(matches!(verdict, crate::l2::WarmOpen::Unavailable(_)));
+        assert!(t.controls.lock().unwrap().is_empty());
+        assert!(crate::daemon_ctl::warm_open_keeps_link(&verdict));
+        #[cfg(unix)]
+        {
+            let verdict = crate::l2::open_pty_stream_verified(
+                &mux, "s", 80, 24, "xterm", "", None, Duration::from_millis(50),
+            )
+            .await;
+            assert!(matches!(verdict, crate::l2::WarmPtyVerdict::Unavailable(_)));
+            assert!(crate::daemon_ctl::warm_pty_keeps_link(&verdict));
+            assert!(t.controls.lock().unwrap().is_empty());
+        }
+    }
+
+    /// The daemon drops a warm link only when it failed to deliver. A refusal
+    /// (the peer answered) and a local sid refusal both keep it.
+    #[tokio::test]
+    async fn daemon_drops_the_warm_link_only_when_it_is_dead() {
+        use crate::daemon_ctl::warm_open_keeps_link;
+        use crate::l2::WarmOpen;
+        assert!(warm_open_keeps_link(&WarmOpen::Refused("no".into())));
+        assert!(warm_open_keeps_link(&WarmOpen::Unavailable("sid".into())));
+        assert!(!warm_open_keeps_link(&WarmOpen::Dead(anyhow::anyhow!("zombie"))));
+        #[cfg(unix)]
+        {
+            use crate::daemon_ctl::warm_pty_keeps_link;
+            use crate::l2::WarmPtyVerdict;
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Refused("no".into())));
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Unavailable("sid".into())));
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Silent));
+            assert!(!warm_pty_keeps_link(&WarmPtyVerdict::LinkDead));
+        }
+    }
+
+    /// An open whose send fails releases the sid it registered: nothing is
+    /// left in the table for a stream that never left.
+    #[tokio::test]
+    async fn a_failed_open_send_releases_its_sid() {
+        let mux = Mux::new(MockTransport::new_failing_send(), Arc::new(NoHost));
+        let verdict =
+            crate::l2::open_stream_verified_reason(&mux, 22, Duration::from_millis(50)).await;
+        assert!(matches!(verdict, crate::l2::WarmOpen::Dead(_)), "the link is gone");
+        assert_eq!(mux.live_streams().await, 0);
+        assert!(crate::l2::open_stream(&mux, 22).await.is_err());
+        assert_eq!(mux.live_streams().await, 0);
+        #[cfg(unix)]
+        {
+            let verdict = crate::l2::open_pty_stream_verified(
+                &mux, "s", 80, 24, "xterm", "", None, Duration::from_millis(50),
+            )
+            .await;
+            assert!(matches!(verdict, crate::l2::WarmPtyVerdict::LinkDead));
+            assert_eq!(mux.live_streams().await, 0);
         }
     }
 
@@ -2323,7 +2427,9 @@ mod tests {
     #[cfg(feature = "forward-server")]
     #[tokio::test]
     async fn per_link_stream_cap_refuses_over_limit() {
-        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        // This end answers, so the peer's opens (L2_SID_BASE | n) are in the
+        // peer's half and pass the half check.
+        let mux = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
         // Fill to the cap with accepted opens (they register pipes).
         for i in 0..MAX_STREAMS_PER_LINK as u32 {
             let sid = L2_SID_BASE | (i + 1);
@@ -2508,7 +2614,9 @@ mod tests {
     #[cfg(feature = "forward-server")]
     #[tokio::test]
     async fn accept_control_denies_open_on_live_foreign_sid() {
-        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        // This end answers, so the peer's open (L2_SID_BASE | 7) is in the
+        // peer's half and reaches the collision rule.
+        let mux = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
         let sid = L2_SID_BASE | 7;
         // A pty/mount claims S via register_stream (a path that never touches the
         // `accepted` map, so the l2-open acceptor cannot see it there).

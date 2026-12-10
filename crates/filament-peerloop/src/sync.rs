@@ -396,7 +396,7 @@ pub async fn admit_sync_open(
     let Some(sid) = l2::wire_sid(v) else {
         return SyncAdmission::Ignored;
     };
-    if !l2::is_l2_sid(sid) {
+    if !l2::is_peer_sid(t.as_ref(), sid) {
         return SyncAdmission::Ignored;
     }
 
@@ -1269,6 +1269,10 @@ pub mod serving {
             fn max_payload(&self) -> usize { 64 * 1024 }
             fn is_alive(&self) -> bool { true }
             fn is_dead(&self) -> bool { false }
+            // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+            fn sid_answerer(&self) -> bool {
+                true
+            }
             fn as_any(&self) -> &dyn std::any::Any { self }
         }
 
@@ -2301,6 +2305,10 @@ mod tests {
         }
         fn is_dead(&self) -> bool {
             false
+        }
+        // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+        fn sid_answerer(&self) -> bool {
+            true
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self

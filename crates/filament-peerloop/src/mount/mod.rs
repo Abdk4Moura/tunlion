@@ -48,7 +48,7 @@ pub async fn handle_mount_open(
     let Some(sid) = l2::wire_sid(v) else {
         return None;
     };
-    if !l2::is_l2_sid(sid) {
+    if !l2::is_peer_sid(t.as_ref(), sid) {
         return None;
     }
     // Decode and confine before authorization.

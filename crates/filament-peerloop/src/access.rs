@@ -757,7 +757,7 @@ impl AgreementEngine {
             use crate::shell::standard_account::{ShellAccountError, StandardLocalExecProcess};
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
             let err_sid = request.err_sid;
-            if !crate::l2::is_l2_sid(sid) || !crate::l2::is_l2_sid(err_sid)
+            if !mux.is_peer_sid(sid) || !mux.is_peer_sid(err_sid)
                 || err_sid == sid {
                 return Err(AccessError::InvalidSpec);
             }
@@ -866,7 +866,7 @@ impl AgreementEngine {
             use crate::recv::servers::shell::attach_pty;
             use crate::shell::standard_account::ShellAccountError;
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
-            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now = host.now_secs();
             self.check_veto(host.as_ref(), &peer, Some(tunlion_access::Verb::Shell))?;
             let (cancel, lifetime) = self.admit_shell(id, revision, peer, now)?;
@@ -973,7 +973,7 @@ impl AgreementEngine {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::OpenOptionsExt;
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
-            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now=host.now_secs();
             self.check_veto(host.as_ref(),&peer,Some(tunlion_access::Verb::Folders))?;
             let (folder,cancel,lifetime)=self.admit_folder(id,revision,peer,resource,now)?;
@@ -1060,7 +1060,7 @@ impl AgreementEngine {
         #[cfg(all(feature = "mount-server", target_os = "windows"))]
         {
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
-            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now=host.now_secs();
             self.check_veto(host.as_ref(),&peer,Some(tunlion_access::Verb::Folders))?;
             let (folder,cancel,lifetime)=self.admit_folder(id,revision,peer,resource,now)?;
@@ -1162,7 +1162,7 @@ impl AgreementEngine {
         #[cfg(feature = "forward-server")]
         {
             if mux.access_delegated_principal(&peer.0){return Err(AccessError::Unsupported);}
-            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
             let now = host.now_secs();
             self.check_veto(host.as_ref(), &peer, None)?;
             let (service, cancel, lifetime) = self.admit_tcp(id, revision, peer, resource, now)?;
@@ -1499,6 +1499,8 @@ mod tests {
             fn max_payload(&self) -> usize { 65536 }
             fn is_dead(&self) -> bool { false }
             fn is_alive(&self) -> bool { true }
+            // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+            fn sid_answerer(&self) -> bool { true }
             fn as_any(&self) -> &dyn std::any::Any { self }
         }
 
@@ -1555,6 +1557,18 @@ mod tests {
             let s = offer(&e, p);
             let mux = crate::l2::Mux::new(Arc::new(NullTransport), Arc::new(Host));
             let sid = crate::l2::L2_SID_BASE | 61;
+            // A sid (or stderr sid) in THIS end's half is never the peer's to
+            // open: refused before anything else is consulted.
+            let ours = sid | 0x4000_0000;
+            let result = e.serve_shell(&s.id, 1, p, ours, request(), mux.clone(),
+                Arc::new(Host), Arc::new(NeverProcess), Arc::new(crate::host::NoLog)).await;
+            assert_eq!(result, Err(AccessError::InvalidSpec));
+            let mut bad_err = request();
+            bad_err.err_sid |= 0x4000_0000;
+            let result = e.serve_shell(&s.id, 1, p, sid, bad_err, mux.clone(),
+                Arc::new(Host), Arc::new(NeverProcess), Arc::new(crate::host::NoLog)).await;
+            assert_eq!(result, Err(AccessError::InvalidSpec));
+            assert!(!mux.has_stream(ours).await);
             let result = e.serve_shell(&s.id, 1, p, sid, request(), mux.clone(),
                 Arc::new(Host), Arc::new(NeverProcess), Arc::new(crate::host::NoLog)).await;
             assert_eq!(result, Err(AccessError::NotAccepted));
@@ -1579,6 +1593,11 @@ mod tests {
             let request = crate::shell::admit::PtyOpenFields {
                 term: "xterm-256color".into(), cmd: String::new(), cols: 100, rows: 40,
             };
+            let ours = sid | 0x4000_0000;
+            let result = e.serve_pty(&s.id, 1, p, ours, request.clone(), mux.clone(),
+                Arc::new(Host), Arc::new(NeverPty)).await;
+            assert_eq!(result, Err(AccessError::InvalidSpec), "a sid in our half is refused");
+            assert!(!mux.has_stream(ours).await);
             let result = e.serve_pty(&s.id, 1, p, sid, request.clone(), mux.clone(),
                 Arc::new(Host), Arc::new(NeverPty)).await;
             assert_eq!(result, Err(AccessError::NotAccepted));
@@ -1589,6 +1608,29 @@ mod tests {
                 Arc::new(Host), Arc::new(NeverPty)).await;
             assert_eq!(result, Err(AccessError::WrongPeer));
             assert!(!mux.has_stream(sid).await);
+        }
+
+        /// Forward and folder serving refuse a sid in THIS end's half before
+        /// the agreement is consulted: the peer cannot name a sid we allocate.
+        #[cfg(feature = "forward-server")]
+        #[tokio::test]
+        async fn forward_and_folder_serving_refuse_a_sid_in_our_half() {
+            let e = engine(); let k = key(); let p = peer(&k);
+            let s = offer(&e, p);
+            let mux = crate::l2::Mux::new(Arc::new(NullTransport), Arc::new(Host));
+            let ours = crate::l2::L2_SID_BASE | 0x4000_0000 | 70;
+            let result = e.serve_forward(&s.id, 1, p, "web", ours, mux.clone(), Arc::new(Host)).await;
+            assert_eq!(result, Err(AccessError::InvalidSpec));
+            #[cfg(all(feature = "mount-server", any(target_os = "linux", target_os = "windows")))]
+            {
+                let result = e.serve_folder(&s.id, 1, p, "folder", ours, mux.clone(), Arc::new(Host)).await;
+                assert_eq!(result, Err(AccessError::InvalidSpec));
+            }
+            assert!(!mux.has_stream(ours).await);
+            // The same sid in the peer's half gets past the check.
+            let theirs = crate::l2::L2_SID_BASE | 70;
+            let result = e.serve_forward(&s.id, 1, p, "web", theirs, mux.clone(), Arc::new(Host)).await;
+            assert_ne!(result, Err(AccessError::InvalidSpec));
         }
     }
     #[test]
@@ -1707,6 +1749,8 @@ mod tests {
             fn max_payload(&self)->usize { 65536 }
             fn is_dead(&self)->bool { false }
             fn is_alive(&self)->bool { true }
+            // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+            fn sid_answerer(&self) -> bool { true }
             fn as_any(&self)->&dyn std::any::Any { self }
         }
         fn transport(cut:Option<(Arc<AgreementEngine>,String)>)->(Arc<Capture>,mpsc::UnboundedReceiver<Value>,mpsc::UnboundedReceiver<Vec<u8>>) {
@@ -1829,6 +1873,8 @@ mod tests {
             struct Bridge {
                 peer:std::sync::Mutex<std::sync::Weak<crate::l2::Mux>>,
                 controls:mpsc::UnboundedSender<Value>,
+                // Opposite on the two ends, as on a real link.
+                answerer:bool,
             }
             #[async_trait::async_trait]
             impl filament_transport::net::Transport for Bridge {
@@ -1847,6 +1893,7 @@ mod tests {
                 fn max_payload(&self)->usize{65536}
                 fn is_dead(&self)->bool{false}
                 fn is_alive(&self)->bool{true}
+                fn sid_answerer(&self)->bool{self.answerer}
                 fn as_any(&self)->&dyn std::any::Any{self}
             }
             let fixture=Fixture::new();
@@ -1868,8 +1915,8 @@ mod tests {
             e.accept(&s.id,1,proven,recipient.sign(&review.acceptance_message().unwrap()).as_ref().try_into().unwrap(),10).unwrap();
 
             let (control_tx,mut controls)=mpsc::unbounded_channel();
-            let ht=Arc::new(Bridge{peer:std::sync::Mutex::new(std::sync::Weak::new()),controls:control_tx.clone()});
-            let rt=Arc::new(Bridge{peer:std::sync::Mutex::new(std::sync::Weak::new()),controls:control_tx});
+            let ht=Arc::new(Bridge{peer:std::sync::Mutex::new(std::sync::Weak::new()),controls:control_tx.clone(),answerer:true});
+            let rt=Arc::new(Bridge{peer:std::sync::Mutex::new(std::sync::Weak::new()),controls:control_tx,answerer:false});
             let hmux=crate::l2::Mux::new(ht.clone(),Arc::new(crate::host::NoHost));let rmux=crate::l2::Mux::new(rt.clone(),Arc::new(crate::host::NoHost));
             *ht.peer.lock().unwrap()=Arc::downgrade(&rmux);*rt.peer.lock().unwrap()=Arc::downgrade(&hmux);
             let unrelated=crate::l2::L2_SID_BASE|50;let _unrelated_rx=rmux.register_stream(unrelated).await.unwrap();
@@ -1962,6 +2009,8 @@ mod tests {
             fn max_payload(&self)->usize { 65536 }
             fn is_dead(&self)->bool { false }
             fn is_alive(&self)->bool { true }
+            // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+            fn sid_answerer(&self) -> bool { true }
             fn as_any(&self)->&dyn std::any::Any { self }
         }
         fn transport()->(Arc<Capture>,mpsc::UnboundedReceiver<Value>,mpsc::UnboundedReceiver<Vec<u8>>) {
@@ -2127,6 +2176,8 @@ mod tests {
             fn max_payload(&self) -> usize { 1024 }
             fn is_dead(&self) -> bool { false }
             fn is_alive(&self) -> bool { true }
+            // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+            fn sid_answerer(&self) -> bool { true }
             fn as_any(&self) -> &dyn std::any::Any { self }
         }
         let (controls,mut control_rx) = tokio::sync::mpsc::unbounded_channel();
