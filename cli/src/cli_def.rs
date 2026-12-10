@@ -58,7 +58,7 @@ COMMANDS
     join-key create        a key any device joins with: your laptop, a server, a runner
     join-keys              list join keys, their uses and the devices they joined
     requests               approve or deny access others asked for
-    add --for runner       a key a device joins with, no one at it; it runs `tunlion join <file>` (--reuse N for several)
+    add --for runner       an invitation an unattended device claims: it runs `tunlion join <file>` (--reuse N for several)
     status                 what the daemon is doing / recently received
   Mesh
     addr                   show your overlay address (or a device's)
@@ -298,7 +298,9 @@ pub(crate) enum Cmd {
     },
     /// Create or revoke join keys: any device that presents one (your own
     /// laptop, a server, a CI runner) joins your mesh into the key's groups
-    /// only (`tunlion up --join-key-file <file>`).
+    /// only (`tunlion up --join-key-file <file>`). At the join, the person
+    /// there picks One of my devices (it becomes one once you approve it; your
+    /// phone, if you have one, is asked first) or Temporary (Enter, a pipe and `--json`).
     ///
     ///   tunlion join-key create --group laptops --expires 1d
     ///   tunlion join-key create --group ci --reusable --ephemeral --expires 30d
