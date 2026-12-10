@@ -904,4 +904,96 @@ mod tests {
         assert_eq!(lines::outcome("not_shown:rate_limited"), "Not shown: asked too often");
         assert_eq!(lines::flood("Mac", 7), "Mac asked 7 times in 10 minutes. If that wasn't you, Mac may not be in your hands.");
     }
+
+    /// TEST-ONLY: the phone's person, for the two-daemon gate
+    /// (cli/tests/ask-phone-daemons.sh). Never shipped: it is an ignored test
+    /// the gate runs from the test binary, with a software chip key in place
+    /// of the phone's Keystore key. `TL_ASK_HARNESS` picks what it does:
+    /// - `seed`: one owner store for the asker and the phone
+    ///   (`TL_ASKER_DIR`, `TL_PHONE_DIR`): the phrase, both devices enrolled,
+    ///   the phone's chip key enrolled through the core as the app does;
+    /// - `answer`: wait for an open card on `TL_PHONE_DIR` (up to `TL_WAIT`
+    ///   seconds), put it on screen, and answer it: `TL_ACTION` = accept,
+    ///   decline or wrong (a wrong number);
+    /// - `cards`: print each card's id and state.
+    #[test]
+    #[ignore = "driven by cli/tests/ask-phone-daemons.sh"]
+    fn two_daemon_harness() {
+        use std::path::PathBuf;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let chip = SoftChip::new(9);
+        match env("TL_ASK_HARNESS").as_str() {
+            "seed" => {
+                let (asker_dir, phone_dir) = (PathBuf::from(env("TL_ASKER_DIR")), PathBuf::from(env("TL_PHONE_DIR")));
+                let dev = |dir: &Path| {
+                    filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap()
+                };
+                let (asker, phone) = (dev(&asker_dir), dev(&phone_dir));
+                let phrase = RecoveryPhrase::generate().unwrap();
+                let sk = phrase.signing_key();
+                let pk = sk.public_key();
+                let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+                let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+                let base = [
+                    Object::Genesis { cred },
+                    Object::Mesh { window: 7 * 24 * 3600, until: None },
+                    Object::Enrol { device: phone, until: None },
+                    Object::Enrol { device: asker, until: None },
+                ];
+                for d in [&phone_dir, &asker_dir] {
+                    let mut ps = PersistentAccessStore::open(d).unwrap();
+                    ps.set_root(tunlion_objects::owner_fingerprint(&pk)).unwrap();
+                    for o in base.clone() {
+                        ps.insert_signed(&by_owner(o)).unwrap();
+                    }
+                }
+                owner_key::enrol(&phone_dir, &chip.public(), &phrase.words().join(" "), &chip).unwrap();
+                let objs: Vec<Signed> = PersistentAccessStore::open(&phone_dir).unwrap().store().iter().map(|(_, s)| s.clone()).collect();
+                let mut ps = PersistentAccessStore::open(&asker_dir).unwrap();
+                for s in objs {
+                    let _ = ps.insert_signed(&s);
+                }
+                for (d, me) in [(&phone_dir, phone), (&asker_dir, asker)] {
+                    let mut ps = PersistentAccessStore::open(d).unwrap();
+                    ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
+                    // As `setup` leaves a device's store: in force.
+                    ps.mark_setup_complete_and_activate(&me).unwrap();
+                }
+                println!("seeded asker={} phone={}", hex::encode(asker), hex::encode(phone));
+            }
+            "answer" => {
+                let dir = PathBuf::from(env("TL_PHONE_DIR"));
+                let wait: u64 = env("TL_WAIT").parse().unwrap();
+                let action = env("TL_ACTION");
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                let card = loop {
+                    if let Some(c) = asks(&dir, 0).unwrap().cards.into_iter().find(|c| c.state == OwnerAskState::Open) {
+                        break c;
+                    }
+                    assert!(std::time::Instant::now() < until, "no open card on the phone within {wait} s");
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                };
+                // The card is on screen (the asker hears "seen"), past the
+                // replacement grace, as a person reads it before they pick.
+                mark_shown(&dir, &card.ask_id).unwrap();
+                book::update(&dir, 0, |b| {
+                    b.to_me.iter_mut().for_each(|t| t.shown_at_ms = t.shown_at_ms.saturating_sub(book::REPLACED_GRACE_MS))
+                })
+                .unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let id = parse_id(&card.ask_id).unwrap();
+                let right = tunlion_access::owner_ask::number(&id);
+                let pick = if action == "wrong" { *card.choices.iter().find(|n| **n != right).unwrap() } else { right };
+                let a = answer(&dir, &card.ask_id, pick, action != "decline", &chip).unwrap();
+                println!("answered {} {:?}: {}", card.ask_id, a.result, a.line);
+            }
+            "cards" => {
+                let dir = PathBuf::from(env("TL_PHONE_DIR"));
+                for c in asks(&dir, 0).unwrap().cards {
+                    println!("card {} {:?}", c.ask_id, c.state);
+                }
+            }
+            other => panic!("unknown TL_ASK_HARNESS {other}"),
+        }
+    }
 }
