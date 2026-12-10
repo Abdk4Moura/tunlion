@@ -238,6 +238,25 @@ Invariants:
               at or before now; the time is the latest such end (a refusal says
               the access ended, not that there never was any). It never changes
               a decision.
+  ASK-BIND    "Ask my phone": an approval counts only as a signature by the
+              receiving key on the ask's exact object; the asker publishes
+              nothing else
+  ASK-SHOWN   the card a phone shows is a function of the asked object and the
+              phone's own store only, never of the asker's words; it signs only
+              after showing that card and the person picking the asker's number
+  ASK-RANK    an ask never yields more than a receiver's rank allows: an object
+              only the recovery phrase may sign never routes to a phone, and a
+              phone never signs one
+  ASK-ROUTE   only an owner-enrolled, uncut device asks, in the phone's own
+              view; only a device holding a live rank-2 key held on itself
+              receives (rank-1 keys, unheld and removed keys never do)
+  ASK-CLOSE   an honest asker publishes nothing after it holds a withdraw, a
+              decline or its ask's expiry
+  ASK-SILENCE no answer is never a decline and never a consent; a decline ends
+              the action, and never leads to a weaker credential
+  ASK-ONCE    one answer per ask per receiver, however often the ask arrives
+  ASK-FLOOD   per asker one open ask and at most 5 shown per 10 minutes; at most
+              20 open asks per phone
 """
 
 import hashlib
@@ -3740,6 +3759,346 @@ def request_route_check(mutant=None):
     return n, None
 
 
+# --- "Ask my phone" (ASK-*) ------------------------------------------------------
+#
+# One of the owner's devices that needs owner proof signs an OwnerAsk carrying
+# the exact object it will publish; it goes to every device holding a live
+# rank-2 key held on itself (the owner's phones). The phone shows a card built
+# from the object and its own store, the person picks the number the asker
+# shows, and the chip key signs exactly that object. A decline is the phone's
+# signed Answer; an approval goes back to the asker over the link only, and
+# the asker publishes it only while its ask is open.
+#
+# Time is in ticks: an ask lives ASK_TTL_TICKS from each side's own receipt.
+ASK_TTL_TICKS = 2
+ASK_SHOWN_PER_WINDOW = 5
+ASK_WINDOW_TICKS = 2
+ASK_OPEN_PER_PHONE = 20
+
+# The phone's view of the devices that might ask: (owner-enrolled, cut).
+ASK_ASKERS = {"mac": (True, False), "lost_mac": (True, True), "ana_laptop": (False, False),
+              "guest": (False, False)}
+# The phone's view of the owner keys: (rank, held on, live).
+ASK_KEYS = {"chip_phone": (2, "phone", True), "chip_tablet": (2, "tablet", True),
+            "file_key": (1, "pc", True), "roaming": (2, None, True), "old_chip": (2, "old_phone", False),
+            "chip_mac": (2, "mac", True)}
+ASK_DEVICES = ("phone", "tablet", "pc", "old_phone", "mac")
+# What an ask may carry, with the least rank that may sign it; None: a phone
+# cannot show it (no card), so it never signs it. "cred_add_here" is a key
+# held on the asking device (owner decision D8); any other key needs the
+# phrase, as do removing a key and lifting a rank-2 freeze.
+ASK_PAYLOADS = {"enrol": 2, "freeze": 2, "remove": 2, "grant": 2, "exception": 2, "authkey": 2,
+                "batch": 2, "lockdown_off": 2, "cred_add_here": 2, "cred_add_other": 3, "cred_rm": 3,
+                "unfreeze_rank2": 3, "meshname": None}
+# What the phone's store names each device (its own names, never the asker's).
+ASK_NAMES = {"mac": "Mac", "lost_mac": "old Mac", "ana_laptop": "a device", "guest": "a device"}
+
+
+def ask_receivers(asker, mutant=None):
+    """ASK-ROUTE: the devices an ask from `asker` goes to, in the phone's view:
+    each device holding a live rank-2 key held on itself, but the asker."""
+    enrolled, cut = ASK_ASKERS[asker]
+    if not enrolled or cut:
+        if mutant != "outsider-asks":
+            return ()
+    out = []
+    for rank, holder, live in ASK_KEYS.values():
+        if holder is None or not live or holder == asker:
+            continue
+        if rank == 2 or mutant == "rank1-receives":
+            out.append(holder)
+    return tuple(sorted(set(out)))
+
+
+def ask_routes(payload, mutant=None):
+    """ASK-RANK: whether the asker offers the phone at all for `payload`."""
+    need = ASK_PAYLOADS[payload]
+    if need is None:
+        return False
+    return need <= 2 or mutant == "phone-signs-phrase-only"
+
+
+def ask_card(payload, asker, words, mutant=None):
+    """ASK-SHOWN: the card, from the object and the phone's names only. `words`
+    is whatever the asker says about itself (its claimed name); the honest
+    card never reads them, except to quote a device the phone does not name."""
+    name = words if mutant == "card-from-ask-text" else ASK_NAMES[asker]
+    return (payload, name)
+
+
+def ask_phone_takes(asker, receiver, payload, answered, mutant=None):
+    """What the phone does with an ask arriving: 'card', or why not. A phone
+    that already answered it drops it (ASK-ONCE)."""
+    if (asker, payload) in answered and mutant != "answer-twice":
+        return "answered"
+    enrolled, cut = ASK_ASKERS[asker]
+    if (not enrolled or cut) and mutant != "outsider-asks":
+        return "unknown_asker"
+    if receiver not in ask_receivers(asker, mutant):
+        return "not_receiver"
+    need = ASK_PAYLOADS[payload]
+    if need is None:
+        return "unsupported"
+    if need > 2 and mutant != "phone-signs-phrase-only":
+        return "unsupported"
+    return "card"
+
+
+def ask_signed_object(payload, mutant=None):
+    """What the chip key signs on accept: exactly the asked object (ASK-BIND)."""
+    return payload + "+wider" if mutant == "sign-other-object" else payload
+
+
+# One ask's life. State: (now, asker_status, phone states, wire, held,
+# published, signatures, picker).
+#   asker_status: open | withdrawn | declined | expired | published
+#   phones: per receiver (status, card); status none | card | accepted | declined
+#   wire: answers sent but not yet held by the asker: (receiver, kind, object)
+#   held: answers the asker holds; published: objects it published
+#   signs: (receiver, object, shown card, number right) for every signature
+#   answers: per receiver, how many answers it made
+#   picker: whether the asker offered other ways
+def ask_life(asker, payload, words, honest, mutant=None):
+    receivers = ask_receivers(asker, mutant)
+    if not ask_routes(payload, mutant) and honest:
+        return 0, None
+    targets = ASK_DEVICES if not honest else receivers
+    truth = ask_card(payload, asker, None)
+    start = (0, "open", tuple((r, "none", None) for r in ASK_DEVICES), frozenset(), frozenset(),
+             frozenset(), frozenset(), tuple((r, 0) for r in ASK_DEVICES), False)
+    seen, stack = {start}, [start]
+    while stack:
+        st = stack.pop()
+        now, status, phones, wire, held, published, signs, answers, picker = st
+        ph = dict((r, (s_, c)) for r, s_, c in phones)
+        ans = dict(answers)
+        succ = []
+
+        def mk(**kw):
+            v = dict(now=now, status=status, phones=phones, wire=wire, held=held, published=published,
+                     signs=signs, answers=answers, picker=picker)
+            v.update(kw)
+            return (v["now"], v["status"], v["phones"], v["wire"], v["held"], v["published"], v["signs"],
+                    v["answers"], v["picker"])
+
+        def set_phone(r, s_, c):
+            return tuple((x, s_, c) if x == r else (x, a, b) for x, a, b in phones)
+
+        # the clock: past the TTL the asker's open ask expires and it offers
+        # other ways; the phone's card closes (from its own receipt)
+        if now < ASK_TTL_TICKS + 1:
+            n_status, n_picker = status, picker
+            if now + 1 >= ASK_TTL_TICKS and status == "open":
+                n_status = "declined" if mutant == "silence-is-decline" else "expired"
+                n_picker = n_status == "expired"
+            closed = tuple((r, "none" if s_ == "card" and now + 1 >= ASK_TTL_TICKS else s_, c) for r, s_, c in phones)
+            succ.append((("tick",), mk(now=now + 1, status=n_status, picker=n_picker, phones=closed)))
+        # Esc: the asker withdraws and offers other ways
+        if status == "open":
+            succ.append((("withdraw",), mk(status="withdrawn", picker=True)))
+        # the ask arrives at a device (gossip or link, any number of times)
+        if now < ASK_TTL_TICKS:
+            for r in targets:
+                done = frozenset((asker, payload) for _ in [0] if ph[r][0] in ("accepted", "declined"))
+                took = ask_phone_takes(asker, r, payload, done, mutant)
+                if took == "card":
+                    succ.append((("arrive", r), mk(phones=set_phone(r, "card", ask_card(payload, asker, words, mutant)))))
+                elif took == "unsupported" and ph[r][0] == "none":
+                    sig = ("decline", None)
+                    succ.append((("arrive", r), mk(phones=set_phone(r, "declined", None),
+                                                    wire=wire | {(r, "decline", None)},
+                                                    answers=tuple((x, n + (x == r)) for x, n in answers))))
+        # the person on a phone with a card: the right number and the
+        # fingerprint, a wrong number, or Decline
+        for r in ASK_DEVICES:
+            s_, card = ph[r]
+            if s_ != "card":
+                continue
+            counted = tuple((x, n + (x == r)) for x, n in answers)
+            obj = ask_signed_object(payload, mutant)
+            succ.append((("accept", r), mk(phones=set_phone(r, "accepted", card), wire=wire | {(r, "approve", obj)},
+                                           signs=signs | {(r, obj, card, True)}, answers=counted)))
+            succ.append((("wrong", r), mk(phones=set_phone(r, "declined", card), wire=wire | {(r, "decline", None)},
+                                          answers=counted)))
+            succ.append((("decline", r), mk(phones=set_phone(r, "declined", card), wire=wire | {(r, "decline", None)},
+                                            answers=counted)))
+        # an answer reaches the asker (the link, or gossip for a decline)
+        for a in wire:
+            n_status, n_picker = status, picker
+            if a[1] == "decline" and status == "open":
+                n_status = "declined"
+                n_picker = mutant == "fallback-after-decline"
+            succ.append((("hold", a), mk(wire=wire - {a}, held=held | {a}, status=n_status, picker=n_picker)))
+        # the asker publishes an approval it holds: verified (signed by a live
+        # receiver, on the exact object) and only while its ask is open
+        for a in held:
+            r, kind, obj = a
+            if kind != "approve":
+                continue
+            if honest:
+                ok = status == "open" or (mutant == "publish-after-decline" and status in ("declined", "withdrawn", "expired"))
+                ok = ok and r in receivers and (obj == payload or mutant == "sign-other-object")
+            else:
+                ok = True  # a compromised asker publishes what it holds
+            if ok and (a not in published):
+                succ.append((("publish", a), mk(published=published | {a},
+                                                status="published" if status == "open" else status)))
+        for ev, n in succ:
+            err = ask_violation(asker, payload, words, honest, receivers, truth, st, ev, n, mutant)
+            if err:
+                return len(seen), err
+            if n not in seen:
+                seen.add(n)
+                stack.append(n)
+    return len(seen), None
+
+
+def ask_violation(asker, payload, words, honest, receivers, truth, prev, ev, st, mutant):
+    now, status, phones, wire, held, published, signs, answers, picker = st
+    for r, obj, card, right in signs:
+        # ASK-RANK: never a signature on what only the phrase may sign
+        need = ASK_PAYLOADS[payload]
+        if need is None or need > 2:
+            return f"ASK-RANK violated: {r} signed {payload}, which needs rank {need}"
+        # ASK-ROUTE: only a receiver of an ask from an owner-enrolled, uncut device
+        enrolled, cut = ASK_ASKERS[asker]
+        if not enrolled or cut:
+            return f"ASK-ROUTE violated: {r} signed for {asker}, which is not one of the owner's devices"
+        if r not in receivers:
+            return f"ASK-ROUTE violated: {r} signed though it is not a receiver"
+        # ASK-SHOWN: after showing the object's own card and the right number
+        if card != truth or not right:
+            return f"ASK-SHOWN violated: {r} signed after showing {card}, not {truth}"
+        # ASK-BIND: the signature is on the exact object
+        if obj != payload:
+            return f"ASK-BIND violated: {r} signed {obj}, not the asked {payload}"
+    for r, s_, card in phones:
+        if s_ == "card":
+            enrolled, cut = ASK_ASKERS[asker]
+            if not enrolled or cut:
+                return f"ASK-ROUTE violated: {r} shows a card for {asker}, not one of the owner's devices"
+            if card != truth:
+                return f"ASK-SHOWN violated: {r} shows {card}, not {truth}, the object's own card"
+    for r, n in answers:
+        if n > 1:
+            return f"ASK-ONCE violated: {r} answered one ask {n} times"
+    for r, kind, obj in published:
+        if obj != payload:
+            return f"ASK-BIND violated: {obj} was published for an ask of {payload}"
+    if honest and ev[0] == "publish":
+        p_status = prev[1]
+        if p_status != "open":
+            return f"ASK-CLOSE violated: published after the ask was {p_status}"
+    if status == "declined" and not any(k == "decline" for _, k, _ in held):
+        return "ASK-SILENCE violated: the ask counts as declined with no decline held"
+    if status == "declined" and picker:
+        return "ASK-SILENCE violated: a decline offered a weaker way"
+    if status == "expired" and published:
+        pass
+    return None
+
+
+def ask_flood(mutant=None):
+    """ASK-FLOOD: a phone receiving asks. Per asker, one open (a new one
+    replaces the old) and at most 5 shown per window; at most 20 open asks in
+    all. `asks` is the arrivals, each (asker, tick)."""
+    def phone(asks):
+        open_, shown = {}, []
+        for asker, t in asks:
+            recent = [x for x in shown if x[0] == asker and t - x[1] < ASK_WINDOW_TICKS]
+            if len(recent) >= ASK_SHOWN_PER_WINDOW and mutant != "unbounded-asks":
+                continue  # collapsed into the one "asked n times" row
+            if mutant != "unbounded-asks":
+                open_.pop(asker, None)
+                if asker not in open_ and len(open_) >= ASK_OPEN_PER_PHONE:
+                    continue
+            open_.setdefault(asker, []).append(t)
+            shown.append((asker, t))
+        return open_, shown
+    cases = []
+    cases.append([("mac", 0)] * 7)
+    cases.append([("mac", t) for t in range(6)])
+    cases.append([(f"dev{i}", 0) for i in range(25)])
+    cases.append([("mac", 0)] * 6 + [("mac", ASK_WINDOW_TICKS)])
+    n = 0
+    for asks in cases:
+        n += 1
+        open_, shown = phone(asks)
+        if any(len(v) > 1 for v in open_.values()):
+            return n, f"ASK-FLOOD violated: an asker has {max(len(v) for v in open_.values())} open asks"
+        if len(open_) > ASK_OPEN_PER_PHONE:
+            return n, f"ASK-FLOOD violated: {len(open_)} open asks on one phone"
+        for asker, t in shown:
+            k = sum(1 for a, u in shown if a == asker and t - ASK_WINDOW_TICKS < u <= t)
+            if k > ASK_SHOWN_PER_WINDOW:
+                return n, f"ASK-FLOOD violated: {asker} shown {k} times in one window"
+        # the flood is bounded, not deaf: a new window shows again
+        if asks == [("mac", 0)] * 6 + [("mac", ASK_WINDOW_TICKS)] and shown[-1] != ("mac", ASK_WINDOW_TICKS):
+            return n, "ASK-FLOOD violated: an ask in a new window was not shown"
+    return n, None
+
+
+def ask_route_cases(mutant=None):
+    """ASK-ROUTE and ASK-RANK, as tables."""
+    n = 0
+    for asker, (enrolled, cut) in ASK_ASKERS.items():
+        n += 1
+        got = ask_receivers(asker, mutant)
+        if (not enrolled or cut) and got:
+            return n, f"ASK-ROUTE violated: {asker}, not one of the owner's uncut devices, asks {got}"
+        for rank, holder, live in ASK_KEYS.values():
+            if holder in got and (rank != 2 or not live):
+                return n, f"ASK-ROUTE violated: {holder} receives with a rank {rank} key (live {live})"
+        if enrolled and not cut and got != ("phone", "tablet"):
+            return n, f"ASK-ROUTE violated: {asker}'s ask goes to {got}, not the owner's phones"
+    for payload, need in ASK_PAYLOADS.items():
+        n += 1
+        if ask_routes(payload, mutant) != (need is not None and need <= 2):
+            return n, f"ASK-RANK violated: {payload} (rank {need}) routes {ask_routes(payload, mutant)}"
+    return n, None
+
+
+ASK_SETUPS = tuple((asker, payload, words, honest)
+                   for asker in ASK_ASKERS
+                   for payload in ASK_PAYLOADS
+                   for words, honest in ((None, True), ("Ana's phone", False))
+                   if honest or asker in ("mac", "lost_mac", "ana_laptop"))
+
+
+def ask_check(mutant=None):
+    """ASK-*: the routing tables, the flood bound, then every ask's life."""
+    n = 0
+    k, err = ask_route_cases(mutant)
+    n += k
+    if err:
+        return n, err
+    k, err = ask_flood(mutant)
+    n += k
+    if err:
+        return n, err
+    for asker, payload, words, honest in ASK_SETUPS:
+        w = ASK_NAMES[asker] if honest else words
+        k, err = ask_life(asker, payload, w, honest, mutant)
+        n += k
+        if err:
+            return n, err
+    return n, None
+
+
+ASK_MUTANTS = [
+    ("sign-other-object", "ASK-BIND", "the phone signs an object other than the asked one"),
+    ("card-from-ask-text", "ASK-SHOWN", "the card shows the asker's words, not the object's own card"),
+    ("phone-signs-phrase-only", "ASK-RANK", "a phrase-only object routes to the phone and is signed"),
+    ("outsider-asks", "ASK-ROUTE", "a device that is not one of the owner's uncut devices asks"),
+    ("rank1-receives", "ASK-ROUTE", "a rank-1 key's device receives asks"),
+    ("publish-after-decline", "ASK-CLOSE", "the asker publishes an approval after a decline, withdraw or expiry"),
+    ("silence-is-decline", "ASK-SILENCE", "an unanswered ask counts as declined"),
+    ("fallback-after-decline", "ASK-SILENCE", "a decline offers a weaker way"),
+    ("answer-twice", "ASK-ONCE", "a phone answers the same ask again when it arrives again"),
+    ("unbounded-asks", "ASK-FLOOD", "asks are shown without the per-asker and per-phone bounds"),
+]
+
+
 # The codec's row sets: a plain asker, each single credential, and two sets
 # with both a primary key and a passkey at hand, so the signing order and a
 # passkey on a device that is not the asker's own primary are replayed.
@@ -4943,7 +5302,7 @@ def main(argv):
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
               ("firstsight", first_sight_check), ("collateral", collateral_check),
               ("batch", lambda: (0, batch_check())),
-              ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
+              ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check)]
     for name, fn in checks:
@@ -5033,6 +5392,8 @@ def main(argv):
             ok &= report(m, "REQUEST", what, request_check(m)[1])
         for m, expect, what in REQ_MUTANTS:
             ok &= report(m, expect, what, request_route_check(m)[1])
+        for m, expect, what in ASK_MUTANTS:
+            ok &= report(m, expect, what, ask_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
         for m, what in ITEMNAME_MUTANTS:
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])

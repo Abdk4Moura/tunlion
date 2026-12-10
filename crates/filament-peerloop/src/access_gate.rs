@@ -1420,6 +1420,28 @@ mod tests {
         assert!(take_lockdown_challenge(&local, None));
     }
 
+    /// A signature for lockdown off is never a signature on an object, and
+    /// back: the two signed messages start with different domains, neither a
+    /// prefix of the other, so no bytes are both. An ask for the owner's
+    /// phone can carry either (ASK-BIND), so the phone's one key signs both.
+    #[test]
+    fn the_lockdown_and_object_domains_never_collide() {
+        use tunlion_objects::{AskPayload, OBJECT_DOMAIN};
+        let lock = lockdown_off_message(&[0; 32], &[0; 32]);
+        let purpose = &lock[..lock.len() - 64];
+        let n = purpose.len().min(OBJECT_DOMAIN.len());
+        assert_ne!(purpose[..n], OBJECT_DOMAIN[..n], "the domains differ within the shorter one");
+        let ask = Object::OwnerAsk {
+            at: 1,
+            nonce: [0; 16],
+            ask: AskPayload::LockdownOff { challenge: [0; 32], device: [0; 32] },
+        };
+        let signed = Signed::sign(ask, PublicKey::ed25519([0; 32]), |_| vec![]);
+        let bytes = signed.signing_bytes();
+        assert!(bytes.starts_with(OBJECT_DOMAIN) && !bytes.starts_with(purpose));
+        assert!(lock.starts_with(purpose) && !lock.starts_with(OBJECT_DOMAIN));
+    }
+
     /// An approval that races `set lockdown on` is spent when lockdown is
     /// (re)applied: a later edit to off does not use it.
     #[test]
