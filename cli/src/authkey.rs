@@ -139,7 +139,7 @@ mod tests {
     /// needles are built so this file does not match itself.
     #[test]
     fn no_source_uses_the_old_key_verbs_flags_or_env() {
-        let verbs = [concat!("key", " create"), concat!("key", " revoke")];
+        let verbs = [concat!("key", " create"), concat!("key", " revoke"), concat!("keys", " --json")];
         let exact = [
             concat!("\"key\"", ", \"create\""),
             concat!("\"key\"", ".into(), \"create\""),
