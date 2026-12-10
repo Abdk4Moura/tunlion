@@ -314,6 +314,13 @@ pub(crate) fn touch_reason(obj: &Object) -> String {
         Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
             crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
         }
+        // A join ask's approval: the prompt names the device, as the card did.
+        Object::Enrol { device, until: None } => {
+            let name = crate::access_target::petname_of(device)
+                .map(|n| format!("\"{}\"", crate::access_target::shown(&n)))
+                .unwrap_or_else(|| "a device".into());
+            format!("Make {name} one of your devices (key {})", filament_peerloop::join_mine::short(device))
+        }
         other => describe_object(other),
     }
 }
@@ -5304,8 +5311,9 @@ mod tests {
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
         let enrol = Object::Enrol { device: [3; 32], until: None };
-        assert_eq!(touch_reason(&enrol), describe_object(&enrol));
-        assert!(!touch_reason(&enrol).is_empty());
+        // An enrolment's prompt names the device and its short key, never the
+        // full key: "Make a device one of your devices (key 03030303)".
+        assert_eq!(touch_reason(&enrol), "Make a device one of your devices (key 03030303)");
         let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
         let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
         assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");

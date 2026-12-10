@@ -908,9 +908,13 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
     };
     if let Some(ask) = join_ask {
         return match action {
+            Some(RequestsAction::Approve { .. }) if crate::exit_codes::json_mode() => crate::join_mine_cmd::approve_json(ask).await,
             Some(RequestsAction::Approve { .. }) => crate::join_mine_cmd::approve(ask).await,
             _ => crate::join_mine_cmd::deny(ask),
         };
+    }
+    if crate::exit_codes::json_mode() && matches!(action, Some(RequestsAction::Approve { .. })) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, "--json answers only a device asking to be one of your devices; approve a request without it"));
     }
     let join_lines = if matches!(action, None | Some(RequestsAction::List { .. })) {
         crate::join_mine_cmd::list_lines()

@@ -71,6 +71,35 @@ pub(crate) fn list_lines() -> Vec<String> {
     out
 }
 
+/// The join asks as `requests --json` carries them: no number, which the
+/// person reads on the joining device and types.
+pub(crate) fn rows() -> Vec<crate::api_types::JoinAskRow> {
+    let config_dir = crate::settings::config_dir();
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return Vec::new() };
+    if !PersistentAccessStore::has_files(&config_dir) {
+        return Vec::new();
+    }
+    let Ok(ps) = PersistentAccessStore::open(&config_dir) else { return Vec::new() };
+    let (b, now) = bridged(ps.store(), Some(&me), ps.local_state(), now_utc_secs());
+    let engine = engine_of(&b, now);
+    if !engine.owner_enrolled(&device_id(&me)) {
+        return Vec::new();
+    }
+    join_mine::open_asks(ps.store(), &engine, now).iter().map(|a| row_of(&shown_ask(a))).collect()
+}
+
+/// One ask as a `--json` row. Pure but for the petname lookup.
+fn row_of(a: &OpenAsk) -> crate::api_types::JoinAskRow {
+    crate::api_types::JoinAskRow {
+        id: short_id(&a.ask),
+        device: crate::access_target::petname_of(&a.device).map(|n| crate::access_target::shown(&n)),
+        key: join_mine::short(&a.device),
+        title: words::title(&name_of(&a.device)),
+        detail: words::detail(a),
+        expires_at: a.expires_at,
+    }
+}
+
 /// The join ask `id` names here, if any: a full hash, or a unique prefix of
 /// at least 8 hex of an open one. A request number (`7`) is never one.
 pub(crate) fn resolve(id: &str) -> Option<Hash> {
@@ -159,6 +188,70 @@ pub(crate) async fn approve(ask: Hash) -> Result<()> {
     Ok(())
 }
 
+/// What a served session may not do: make a device one of the owner's.
+const SERVED_REFUSAL: &str = "refused: a device is made one of yours only from the owner's own session, not from a served one";
+
+/// `requests approve <id> --json`: the window's path, with no terminal. One
+/// line on stdin, `<id> <number>`: the ask's id as the person was shown it and
+/// the number the joining device shows. Then the same as at a terminal: a
+/// wrong number declines, the ask is read again after the number and again
+/// after the owner proof, and the owner proof runs in the order of every
+/// other owner action with no terminal (the phone first, then Touch ID or
+/// Windows Hello, whose prompt names the device). Never the recovery phrase.
+pub(crate) async fn approve_json(ask: Hash) -> Result<()> {
+    crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), SERVED_REFUSAL)?;
+    let config_dir = crate::settings::config_dir();
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let mut ps = crate::owner_proof::open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
+    let (dev, object, _) = open_for_answer(&ps, &me, &ask)?;
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)?;
+    let Some(picked) = parse_answer(&line, &ask) else {
+        return Err(err(ExitKind::Usage, "give the ask's id and the number it shows on one line: <id> <number>. Nothing was signed."));
+    };
+    ps.reload_incremental()?;
+    let (dev_now, object_now, _) = open_for_answer(&ps, &me, &ask)?;
+    if dev_now != dev || object_now != object {
+        return Err(err(ExitKind::Denied, "The request changed. Nothing was signed."));
+    }
+    if !join_mine::number_matches(&ask, picked) {
+        join_mine::decline(&config_dir, &ask, now_utc_secs()).map_err(|e| err(ExitKind::Denied, format!("{e:#}")))?;
+        return Err(err(ExitKind::Denied, words::WRONG_NUMBER));
+    }
+    let auth = crate::cli_def::OwnerAuthArgs::default();
+    let recheck = |ps: &PersistentAccessStore| -> Result<()> {
+        match open_for_answer(ps, &me, &ask) {
+            Ok((d, o, _)) if d == dev && o == object => Ok(()),
+            Ok(_) => Err(err(ExitKind::Denied, "The request changed. Nothing was published.")),
+            Err(e) => Err(err(ExitKind::Denied, format!("{e:#} Nothing was published."))),
+        }
+    };
+    crate::owner_sign::sign_now_checked(&mut ps, std::slice::from_ref(&object), me, &auth, true, recheck).await?;
+    crate::ui::json_out(&serde_json::json!({
+        "ok": true,
+        "action": "join-approve",
+        "id": short_id(&ask),
+        "device": crate::access_target::petname_of(&dev).map(|n| crate::access_target::shown(&n)),
+        "key": join_mine::short(&dev),
+    }));
+    Ok(())
+}
+
+/// The stdin line `<id> <number>`: the id must be the ask being answered
+/// (its 12 hex, or the full hash) and the number two digits. Pure.
+pub(crate) fn parse_answer(line: &str, ask: &Hash) -> Option<u8> {
+    let mut it = line.split_whitespace();
+    let (id, number) = (it.next()?, it.next()?);
+    if it.next().is_some() {
+        return None;
+    }
+    let full = hex::encode(ask);
+    if id.len() < 12 || !full.starts_with(&id.to_ascii_lowercase()) {
+        return None;
+    }
+    parse_number(number)
+}
+
 /// A typed number, 10 to 99; `None` for an empty or other answer. Pure.
 pub(crate) fn parse_number(typed: &str) -> Option<u8> {
     typed.trim().parse::<u8>().ok().filter(|n| (10..=99).contains(n))
@@ -185,6 +278,26 @@ mod tests {
     fn a_short_id_is_twelve_hex() {
         let h: Hash = [0xab; 32];
         assert_eq!(short_id(&h), "abababababab");
+    }
+
+    #[test]
+    fn the_stdin_line_names_the_ask_and_gives_a_number() {
+        let ask: Hash = [0xab; 32];
+        assert_eq!(parse_answer("abababababab 42\n", &ask), Some(42));
+        assert_eq!(parse_answer(&format!("{} 17", hex::encode(ask)), &ask), Some(17));
+        for no in ["", "abababababab", "abababababab 9", "cdcdcdcdcdcd 42", "abab 42", "abababababab 42 7", "42"] {
+            assert_eq!(parse_answer(no, &ask), None, "{no:?}");
+        }
+    }
+
+    #[test]
+    fn a_json_row_never_carries_the_number() {
+        let a = OpenAsk { ask: [0xab; 32], device: [7; 32], groups: vec!["ci".into()], made_at: 100, expires_at: 3700, number: 42 };
+        let row = row_of(&a);
+        assert_eq!(row.id, "abababababab");
+        let text = serde_json::to_string(&row).unwrap();
+        assert!(!text.contains("42"), "{text}");
+        assert!(row.title.starts_with("Make ") && row.title.ends_with("one of your devices"));
     }
 
     #[test]
