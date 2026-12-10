@@ -1460,6 +1460,19 @@
           "topology": "unit"
         }
       ]
+    },
+    {
+      "path": "cli/tests/ask-phone-daemons.sh",
+      "disposition": "operational",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/ask-phone-daemons.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
     }
   ],
   "verdict_debt": [
