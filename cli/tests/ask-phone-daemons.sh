@@ -10,7 +10,7 @@
 #   TUNLION_BIN=/path/to/tunlion TL_CORE_TEST_BIN=/path/to/tunlion_core-<hash> ./ask-phone-daemons.sh
 #
 # Gates:
-#   P0 the asker's `key create --json` announces its ask first (owner_ask
+#   P0 the asker's `join-key create --json` announces its ask first (owner_ask
 #      event), and `requests --json` shows the same ask's row
 #   P1 accepted on the phone: the run makes the key (exit 0, one result)
 #   P2 declined on the phone: exit 4, "Declined on", nothing made
@@ -48,11 +48,11 @@ harness() { # harness ACTION [ENV...]
   local a="$1"; shift
   env TL_ASK_HARNESS="$a" "$@" "$CORE" --ignored --exact owner_ask::tests::two_daemon_harness --nocapture 2>&1
 }
-# Start `key create --json` on the laptop with stdin a pipe this script
+# Start `join-key create --json` on the laptop with stdin a pipe this script
 # holds open (fd 7); its stdout goes to $WORK/$1.out, rc to $WORK/$1.rc.
 start_ask() { # start_ask TAG
   rm -f "$WORK/$1.fifo"; mkfifo "$WORK/$1.fifo"
-  ( as_node laptop key create --group ci --json <"$WORK/$1.fifo" >"$WORK/$1.out" 2>"$WORK/$1.err"; echo $? >"$WORK/$1.rc" ) &
+  ( as_node laptop join-key create --group ci --json <"$WORK/$1.fifo" >"$WORK/$1.out" 2>"$WORK/$1.err"; echo $? >"$WORK/$1.rc" ) &
   exec 7<>"$WORK/$1.fifo"
 }
 event_field() { # event_field TAG FIELD: from the run's first stdout line
