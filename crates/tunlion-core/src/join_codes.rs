@@ -13,7 +13,8 @@
 //!   proof ([`OwnerProofStep`]).
 //! - person: `add --for person`. The kind `person` is signed into the token,
 //!   so the joiner is never asked to hand over control.
-//! - join key: the main menu's "Make a join key" (`add --for runner`).
+//! - unattended device: the main menu's "An unattended device" (`add --for
+//!   runner`), an invitation a device claims on its own. Not a `tlk_` join key.
 //!   Ephemeral, transfer only by default, one box unless reuse is asked for.
 //!
 //! The state of a code is read from the same durable files the CLI reads: the
@@ -55,7 +56,9 @@ pub enum JoinCodeKind {
     OwnDevice,
     /// Another person (`add --for person`).
     Person,
-    /// A join key: any device, temporary (`add --for runner`, "Make a join key").
+    /// An unattended device: an invitation any device claims on its own, as a
+    /// temporary member (`add --for runner`, "An unattended device"). Not a
+    /// `tlk_` join key, which `join-key create` makes.
     JoinKey,
 }
 
@@ -230,7 +233,7 @@ pub(crate) struct Tracked {
 pub(crate) struct JoinCodes(Mutex<HashMap<String, Tracked>>);
 
 const NO_OWNER: &str = "This device has no owner identity, so it cannot bring anyone in. Create or restore your identity first. Nothing was made.";
-const ONE_USE: &str = "A code for one device or one person is used once. Make a join key to let more than one device join. Nothing was made.";
+const ONE_USE: &str = "A code for one device or one person is used once. Choose An unattended device to let more than one device join. Nothing was made.";
 const UNKNOWN_CODE: &str = "No code with that id can be followed here: it ended, or it was never made on this device.";
 const CLAIM_FAILED: &str = "Someone used this code, but their device did not join: it was refused after the code was counted. Make a new code. Nothing else changed.";
 

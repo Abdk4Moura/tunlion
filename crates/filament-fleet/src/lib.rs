@@ -85,6 +85,31 @@ pub fn verify_hello(
     bind_cert_to_possession(&cert, ann.pubkey, my_owner_pub, now, name)
 }
 
+/// For a `fleet-hello` that is ANOTHER owner's: the device key it proves on
+/// THIS link, only when its certificate verifies. That is, possession of the
+/// announced key is bound to `cb`, the certificate names that key, it is
+/// signed by (chains to) the user key it names, it has not expired, and that
+/// user key is not `my_owner_pub`. Anything that does not verify is an
+/// error: an unverifiable or forged certificate is never "another owner".
+/// It admits nothing; a caller only asks whether its access mesh counts the
+/// returned key.
+pub fn other_owner_hello(v: &Value, cb: &[u8], my_owner_pub: &[u8; 32], now: u64) -> Result<[u8; 32]> {
+    let ann = Announce::from_json(&v["announce"])?;
+    ann.verify(cb)?;
+    let cert = DeviceCert::from_json(&v["cert"]).ok_or_else(|| anyhow!("fleet-hello carried no certificate"))?;
+    other_owner_cert(&cert, ann.pubkey, my_owner_pub, now)?;
+    Ok(ann.pubkey)
+}
+
+/// The certificate half of [`other_owner_hello`]. Pure but for the signature.
+fn other_owner_cert(cert: &DeviceCert, proven_pubkey: [u8; 32], my_owner_pub: &[u8; 32], now: u64) -> Result<()> {
+    ensure_same_device_key(cert.device_pub, proven_pubkey)?;
+    if cert.user_pub == *my_owner_pub {
+        bail!("the certificate is this owner's, not another owner's");
+    }
+    cert.verify_chain(&cert.user_pub, now)
+}
+
 /// The non-crypto half, split out so the binding rule is unit-testable without
 /// forging signatures over a channel binding.
 fn bind_cert_to_possession(
@@ -113,6 +138,27 @@ mod tests {
 
     fn cert(device_pub: [u8; 32], user_pub: [u8; 32]) -> DeviceCert {
         DeviceCert { device_pub, user_pub, expires: u64::MAX, issued: 0, sig: [0; 64] }
+    }
+
+    /// "Another owner" is decided only by a certificate that verifies: a
+    /// genuine other owner's cert is; a forged one (another owner's key
+    /// written over a removed sibling's cert), this owner's own, one naming
+    /// another device, and an expired one are not.
+    #[test]
+    fn another_owner_is_only_a_verified_certificate() {
+        let me = filament_id::UserKey::from_seed(&[1; 32]).unwrap();
+        let other = filament_id::UserKey::from_seed(&[2; 32]).unwrap();
+        let dev = [7u8; 32];
+        let genuine = DeviceCert::certify(&other, dev, 1_000, 10_000).unwrap();
+        assert!(other_owner_cert(&genuine, dev, &me.public_key_bytes(), 2_000).is_ok());
+        // A removed sibling's real cert (this owner's), its owner rewritten.
+        let mut forged = DeviceCert::certify(&me, dev, 1_000, 10_000).unwrap();
+        forged.user_pub = other.public_key_bytes();
+        assert!(other_owner_cert(&forged, dev, &me.public_key_bytes(), 2_000).is_err(), "a forged owner");
+        let mine = DeviceCert::certify(&me, dev, 1_000, 10_000).unwrap();
+        assert!(other_owner_cert(&mine, dev, &me.public_key_bytes(), 2_000).is_err(), "this owner's own");
+        assert!(other_owner_cert(&genuine, [8; 32], &me.public_key_bytes(), 2_000).is_err(), "another device's cert");
+        assert!(other_owner_cert(&genuine, dev, &me.public_key_bytes(), 20_000).is_err(), "expired");
     }
 
     #[test]

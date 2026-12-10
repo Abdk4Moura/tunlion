@@ -392,6 +392,25 @@ impl OneShotArgs {
     }
 }
 
+/// Bootstrap this device's internal identity for a mutation, except on a
+/// device that joined a mesh with a join key and holds no identity: it stays
+/// without one, as the CLI's `up` serves such a device. Minting one there made
+/// the device the owner of a fleet of its own, so every fleet hello from the
+/// mesh's owner devices named "another owner" and the link was dropped: no
+/// presence, and no join ask ever reached the owner.
+pub(crate) fn ensure_identity_unless_key_joined(dir: &Path, store: &DeviceStore) -> Result<(), CoreError> {
+    if key_joined_without_identity(dir, store) {
+        return Ok(());
+    }
+    store.ensure_identity_on_mutation().map_err(id_err)
+}
+
+/// Whether this device is in an access mesh (joined with a key) and holds no
+/// owner key and no certificate.
+fn key_joined_without_identity(dir: &Path, store: &DeviceStore) -> bool {
+    filament_peerloop::access_store::PersistentAccessStore::exists(dir) && !store.has_identity()
+}
+
 /// Validate and normalize a receive claim exactly like the CLI's code entry:
 /// a well-formed claim is words followed by a trailing 3-5 digit nameplate
 /// (`brave-otter-ruby-3141`). Malformed input never reaches the network.
@@ -1227,7 +1246,7 @@ impl Core {
         let settings =
             CoreSettings::load(&self.dir).map_err(|e| CoreError::Config(e.to_string()))?;
         let server = resolve_server(&settings)?;
-        store.ensure_identity_on_mutation().map_err(id_err)?;
+        ensure_identity_unless_key_joined(&self.dir, &store)?;
         let relay = settings.relay_only();
         let lease = store
             .try_acquire_engine_lease()
@@ -1299,7 +1318,7 @@ impl Core {
         let settings =
             CoreSettings::load(&self.dir).map_err(|e| CoreError::Config(e.to_string()))?;
         let server = resolve_server(&settings)?;
-        store.ensure_identity_on_mutation().map_err(id_err)?;
+        ensure_identity_unless_key_joined(&self.dir, &store)?;
         let lease = store
             .try_acquire_engine_lease()
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
@@ -3584,6 +3603,29 @@ mod tests {
         let unreadable = tempfile::tempdir().unwrap();
         std::fs::create_dir(unreadable.path().join("config")).unwrap();
         assert!(CoreSettings::load(unreadable.path()).is_err());
+    }
+
+    /// A device that joined a mesh with a join key holds no identity, and
+    /// starting its engine (or a send) mints none: an owner key of its own
+    /// made every owner hello "another owner's" and dropped the link.
+    #[test]
+    fn a_key_joined_device_mints_no_identity_when_its_engine_starts() {
+        let joiner = core();
+        // A key join leaves an active access store (the joiner holds the
+        // mesh) and no identity; only the store's active marker matters here.
+        std::fs::create_dir_all(joiner.dir.join("access")).unwrap();
+        std::fs::write(joiner.dir.join("access").join(filament_peerloop::access_store::ACTIVE_MARKER), b"").unwrap();
+        assert!(filament_peerloop::access_store::PersistentAccessStore::exists(&joiner.dir));
+        let (_parts, lease) = joiner.prepare_engine(joiner.dir.join("inbox")).unwrap();
+        drop(lease);
+        assert_eq!(joiner.fingerprint().unwrap(), None, "the engine minted no owner key");
+        let (_parts, lease) = joiner.prepare_send().unwrap();
+        drop(lease);
+        assert_eq!(joiner.fingerprint().unwrap(), None, "a send minted no owner key");
+        // Without a mesh, the engine still bootstraps one (unchanged).
+        let other = core();
+        let (_parts, _lease) = other.prepare_engine(other.dir.join("inbox")).unwrap();
+        assert!(other.fingerprint().unwrap().is_some());
     }
 
     #[test]

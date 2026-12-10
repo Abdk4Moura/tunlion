@@ -208,6 +208,12 @@ impl RecvLoop<'_> {
                                 now,
                             );
                             let held = crate::access_store::held_hashes_from_store(ps.store());
+                            cache.set_mesh_members(Some(crate::access_store::mesh_members(
+                                ps.store(),
+                                self_key.as_ref(),
+                                ps.local_state(),
+                                now,
+                            )));
                             let live: Vec<(String, [u8; 32])> = connected
                                 .iter()
                                 .filter(|(_, k)| !newly_cut_devices.contains(k))

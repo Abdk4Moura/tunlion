@@ -78,7 +78,7 @@ fn free_port() -> u16 {
 /// Test that PAC file from live proxy contains the correct SOCKS5 port.
 /// This is a real end-to-end test that starts the proxy and queries it.
 /// Hermetic: its own ports and config dir, and a readiness poll bounded at
-/// 2 s (startup measured at about 24 ms) instead of a fixed sleep.
+/// 30 s (startup measured at about 24 ms) instead of a fixed sleep.
 #[test]
 fn pac_file_returns_correct_socks_port() {
     let bin = filament_bin();
@@ -86,7 +86,12 @@ fn pac_file_returns_correct_socks_port() {
     while socks_port == 1080 {
         socks_port = free_port(); // Never the default: this catches a hardcoded 1080
     }
-    let http_port = free_port();
+    // free_port releases what it bound, so the kernel may hand the same port out
+    // twice in a row: the two listeners must differ.
+    let mut http_port = free_port();
+    while http_port == socks_port {
+        http_port = free_port();
+    }
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let config_dir = std::env::temp_dir().join(format!("tunlion-pac-test-{}-{unique}", std::process::id()));
     std::fs::create_dir_all(&config_dir).unwrap();
@@ -108,11 +113,14 @@ fn pac_file_returns_correct_socks_port() {
         .spawn()
         .expect("failed to start tunlion proxy");
 
-    // Ready when the PAC endpoint answers, within 2 s.
+    // Ready when the PAC endpoint answers. The loop leaves the moment it does,
+    // so a long deadline costs nothing on a pass; it is long because a single
+    // curl start on a loaded or Windows runner can take many seconds, and a
+    // 2 s window then ended on one stalled call with the proxy already up.
     let pac_url = format!("http://127.0.0.1:{http_port}/proxy.pac");
     let started = std::time::Instant::now();
     let mut pac_content = String::new();
-    while started.elapsed() < std::time::Duration::from_secs(2) {
+    while started.elapsed() < std::time::Duration::from_secs(30) {
         let output = std::process::Command::new("curl")
             .args(["-s", "--max-time", "1"])
             .arg(&pac_url)

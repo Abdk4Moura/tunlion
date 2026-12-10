@@ -22,6 +22,21 @@ interface TunlionCore {
      * put to this phone's person before anything else (see [answerOwner]).
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
+    /** Whether [joinWithKey] joins in this build. The join screen still recognises a key when it doesn't, and says so. */
+    val canJoinWithKey: Boolean get() = false
+    /**
+     * Whether the core takes "One of my devices" or "Temporary" for a code or a key join. Until it
+     * does, the join screen doesn't offer the choice: offering one the core ignores would be a lie.
+     */
+    val joinAsChoice: Boolean get() = false
+    /**
+     * A key join as the person chose ([joinAsChoice]). One of my devices joins as a temporary
+     * member and asks the owner: the outcome is [CoreJoinOutcome.AwaitingApproval], then poll
+     * [joinApproval]. Until a core takes the choice, the key alone decides.
+     */
+    suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome = joinWithKey(key, name)
+    /** Where this phone's ask to be one of the owner's devices stands; null when it never asked. Local. */
+    suspend fun joinApproval(): CoreJoinApproval? = null
     /**
      * Join a mesh with a join key (`tlk_...`), given as bytes so the caller's copy can be wiped.
      * The same outcome as [joinInvitation]; a key join never carries an owner question.
@@ -403,8 +418,24 @@ sealed interface InvitationPreviewResult {
  * One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none
  * is due. `devicePub` binds the answer to this join (the core's hex public key, never a secret).
  */
+/** How a code or a join key joins this phone: chosen at join time. An invitation carries its own. */
+enum class JoinAs { OWN_DEVICE, TEMPORARY }
+
+/** Where the ask to be one of the owner's devices stands (the core's JoinApprovalState). */
+enum class CoreApprovalState { WAITING, APPROVED, DECLINED, EXPIRED, CLOSED }
+
+/**
+ * The "waiting for your approval" state, as the core gives it: the number the owner's screen
+ * asks for (0 when no ask was filed), this phone's short key, when the ask ends, and the line
+ * to show word for word.
+ */
+data class CoreJoinApproval(val number: Int, val deviceShort: String, val expiresAt: Long,
+    val state: CoreApprovalState, val line: String)
+
 sealed interface CoreJoinOutcome {
     data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
+    /** Joined as a temporary member, asking to be one of the owner's devices: waiting on the owner. */
+    data class AwaitingApproval(val devicePub: String, val approval: CoreJoinApproval) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
 }
 

@@ -55,14 +55,10 @@ internal fun RecoveryCheck(phrase: String, busy: Boolean, onShowAgain: () -> Uni
     }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         positions.forEachIndexed { i, n ->
-            OutlinedTextField(answers[n].orEmpty(), { answers[n] = it; wrong = emptyList() },
-                modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !busy,
-                label = { Text(RecoveryStrings.field(n)) }, isError = n in wrong,
-                supportingText = if (n in wrong) ({ Text(RecoveryStrings.mismatch(n)) }) else null,
-                textStyle = TlType.mono.copy(fontSize = 17.sp),
-                shape = Radii.control,
+            TlField(answers[n].orEmpty(), { answers[n] = it; wrong = emptyList() }, RecoveryStrings.field(n), enabled = !busy,
+                error = if (n in wrong) RecoveryStrings.mismatch(n) else null, mono = true,
                 // No suggestions, no autocorrect, no capitals: the keyboard must not learn these words.
-                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
+                keyboard = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false,
                     keyboardType = KeyboardType.Password, imeAction = if (i < 2) ImeAction.Next else ImeAction.Done))
         }
     }
@@ -70,7 +66,7 @@ internal fun RecoveryCheck(phrase: String, busy: Boolean, onShowAgain: () -> Uni
         val miss = mismatchedPositions(phrase, positions.associateWith { answers[it].orEmpty() })
         if (miss.isEmpty()) onConfirm() else wrong = miss
     }
-    TextButton(onClick = onShowAgain, enabled = !busy) { Text(RecoveryStrings.SHOW_AGAIN, color = tl.ink) }
+    QuietLink(RecoveryStrings.SHOW_AGAIN, Modifier.fillMaxWidth()) { if (!busy) onShowAgain() }
 }
 
 
@@ -85,13 +81,10 @@ internal fun SealOffer(phrase: String, busy: Boolean, onDone: () -> Unit) {
     Text(SealStrings.OFFER_BODY, style = TlType.body, color = tl.sub)
     line?.let { Text(it, style = TlType.small, color = tl.ink, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     PrimaryButton(SealStrings.NOT_NOW, busy || sealing, onClick = onDone)
-    OutlinedButton(onClick = {
-        val a = activity ?: return@OutlinedButton
+    SecondaryButton(SealStrings.KEEP, enabled = !busy && !sealing && activity != null) {
+        val a = activity ?: return@SecondaryButton
         sealing = true
         SealedPhrase.seal(a, phrase) { ok -> sealing = false; if (ok) onDone() else line = SealStrings.CANCELLED }
-    }, enabled = !busy && !sealing && activity != null, shape = Radii.control,
-        border = androidx.compose.foundation.BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
-        Text(SealStrings.KEEP, color = tl.ink)
     }
 }
 
