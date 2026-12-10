@@ -203,10 +203,253 @@ pub mod join_key {
     }
 }
 
+/// Asking your phone (ask-my-phone-spec 10.5, D9). An owner action run
+/// with `--json` and no proof sends the ask to the owner's phone and waits;
+/// it prints one JSON document when the ask closes. Meanwhile
+/// `requests --json` carries this device's own asks (`owner_asks`): the
+/// number to match, the phones, the state, and the core's words for it. The
+/// window shows those words and composes none.
+pub mod owner_ask {
+    use super::*;
+
+    /// One of this device's own asks, open or just closed.
+    #[derive(Debug, Clone, PartialEq, Eq, Default)]
+    pub struct OwnerAskRow {
+        pub ask_id: String,
+        pub number: u8,
+        pub phones: Vec<String>,
+        /// waiting, seen, accepted, declined, expired, withdrawn.
+        pub state: String,
+        /// declined, wrong_number, cannot_show, key_not_counting,
+        /// key_unusable, or "" (none).
+        pub reason: String,
+        pub line: String,
+        pub second_line: String,
+        pub expires_at: u64,
+    }
+
+    impl OwnerAskRow {
+        pub fn open(&self) -> bool {
+            matches!(self.state.as_str(), "waiting" | "seen")
+        }
+        /// The phones as the waiting line names them.
+        pub fn phone(&self) -> String {
+            self.phones.join(", ")
+        }
+    }
+
+    /// From `requests --json` (absent when there are none). Pure.
+    pub fn rows(report: &Value) -> Vec<OwnerAskRow> {
+        report["owner_asks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                Some(OwnerAskRow {
+                    ask_id: r["ask_id"].as_str()?.to_string(),
+                    number: r["number"].as_u64().and_then(|n| u8::try_from(n).ok())?,
+                    phones: r["phones"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_string)).collect(),
+                    state: r["state"].as_str()?.to_string(),
+                    reason: r["reason"].as_str().unwrap_or_default().to_string(),
+                    // The card's words (v1.2 `_ui`: no keyboard hint); `line`
+                    // is the terminal's and is never shown here.
+                    line: r["line_ui"].as_str().unwrap_or_default().to_string(),
+                    second_line: r["second_line_ui"].as_str().unwrap_or_default().to_string(),
+                    expires_at: r["expires_at"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+
+    /// The ask a run started, as the run itself announced it on stdout
+    /// (`{"event":"owner_ask","ask_id":..,"number":..}`) before it waited.
+    /// Only this, never a row read from a file another process could
+    /// write, says which ask is the window's own.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Asked {
+        pub ask_id: String,
+        pub number: u8,
+    }
+
+    /// The run's announcement, from one stdout line. Pure.
+    pub fn asked_event(line: &str) -> Option<Asked> {
+        let v: Value = serde_json::from_str(line.trim()).ok()?;
+        (v["event"] == "owner_ask").then_some(())?;
+        let ask_id = v["ask_id"].as_str()?.to_string();
+        (ask_id.len() == 64 && ask_id.chars().all(|c| c.is_ascii_hexdigit())).then_some(())?;
+        let number = v["number"].as_u64().and_then(|n| u8::try_from(n).ok())?;
+        Some(Asked { ask_id, number })
+    }
+
+    /// This run's own row: the one with the announced id, nothing before
+    /// the announcement. Pure.
+    pub fn mine<'a>(rows: &'a [OwnerAskRow], asked: Option<&Asked>) -> Option<&'a OwnerAskRow> {
+        let asked = asked?;
+        rows.iter().find(|r| r.ask_id == asked.ask_id)
+    }
+
+    /// Another ask from this device is open besides the run's own: then the
+    /// window shows no number at all (the person reads it in the terminal or
+    /// declines on the phone). Pure.
+    pub fn others_open(rows: &[OwnerAskRow], asked: Option<&Asked>) -> bool {
+        rows.iter().any(|r| r.open() && asked.is_none_or(|a| r.ask_id != a.ask_id))
+    }
+
+    /// The window's words when it shows no number.
+    pub const NO_NUMBER_LINE: &str =
+        "Another request from this device is open on your phone, so no number is shown here. Decline on your phone, or use a terminal.";
+
+    /// A phone can be asked here (v1.2 `phone_available`, true when the core
+    /// has receivers, with or without a request waiting).
+    pub fn phone_offered(report: &Value) -> bool {
+        report["phone_available"].as_bool() == Some(true)
+    }
+
+    /// Withdraw an ask as its asker (v1.2): the same `--json` run then goes
+    /// on to the next proof (Touch ID or Windows Hello, then a security key).
+    pub fn withdraw_argv(ask_id: &str) -> Option<Vec<String>> {
+        (ask_id.len() == 64 && ask_id.chars().all(|c| c.is_ascii_hexdigit())).then(|| vec!["requests".into(), "deny".into(), "--".into(), ask_id.into()])
+    }
+
+    /// An owner action that may wait on the phone: running, cancellable.
+    /// Cancel closes the CLI's stdin first (on every OS the CLI then
+    /// withdraws its ask and exits, v1.2, 4), and ends it only if it is still
+    /// there after `common::STOP_GRACE`.
+    pub struct ProofRun {
+        child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+        /// Held open while the run waits; closing it is the Cancel every OS
+        /// carries (the CLI withdraws its ask, then exits).
+        stdin: std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Option<Asked>>>,
+        rx: std::sync::mpsc::Receiver<(Option<i32>, String)>,
+    }
+
+    impl ProofRun {
+        pub fn start(argv: &[String]) -> std::io::Result<ProofRun> {
+            let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let mut cmd = common::cli_command(&a);
+            cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut child = common::spawn_tied(cmd)?;
+            let out = child.stdout.take();
+            let err = child.stderr.take();
+            let stdin = std::sync::Arc::new(std::sync::Mutex::new(child.stdin.take()));
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (s2, a2) = (slot.clone(), asked.clone());
+            std::thread::spawn(move || {
+                use std::io::{BufRead, Read};
+                let e = std::thread::spawn(move || {
+                    let mut s = String::new();
+                    if let Some(mut e) = err {
+                        let _ = e.read_to_string(&mut s);
+                    }
+                    s
+                });
+                // Line by line: the run's own ask is announced before it
+                // waits, and only the first announcement counts.
+                let mut said = String::new();
+                if let Some(o) = out {
+                    let mut r = std::io::BufReader::new(o);
+                    let mut line = String::new();
+                    while matches!(r.read_line(&mut line), Ok(n) if n > 0) {
+                        if let Some(a) = asked_event(&line) {
+                            let mut g = a2.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.is_none() {
+                                *g = Some(a);
+                            }
+                        }
+                        said.push_str(&line);
+                        line.clear();
+                    }
+                }
+                said.push_str(&e.join().unwrap_or_default());
+                let code = loop {
+                    let mut g = s2.lock().unwrap_or_else(|p| p.into_inner());
+                    match g.as_mut().map(|c| c.try_wait()) {
+                        Some(Ok(Some(st))) => {
+                            g.take();
+                            break st.code();
+                        }
+                        Some(Ok(None)) => {}
+                        _ => {
+                            g.take();
+                            break None;
+                        }
+                    }
+                    drop(g);
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let _ = tx.send((code, said));
+            });
+            Ok(ProofRun { child: slot, stdin, asked, rx })
+        }
+
+        /// The ask this run announced, once it did.
+        pub fn asked(&self) -> Option<Asked> {
+            self.asked.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+
+        /// Its exit and everything it said, once it ended.
+        pub fn done(&self) -> Option<(Option<i32>, String)> {
+            self.rx.try_recv().ok()
+        }
+
+        /// Close the run's stdin first (the CLI withdraws its ask and exits,
+        /// on every OS), then, off this thread, end it if it is still there.
+        pub fn cancel(&self) {
+            drop(self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take());
+            let child = self.child.clone();
+            std::thread::spawn(move || {
+                let until = std::time::Instant::now() + common::STOP_GRACE;
+                while std::time::Instant::now() < until {
+                    let ended = child.lock().unwrap_or_else(|p| p.into_inner()).as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))));
+                    if ended {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if let Some(c) = child.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                    common::stop(c);
+                }
+            });
+        }
+    }
+
+    impl Drop for ProofRun {
+        fn drop(&mut self) {
+            self.cancel();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// F1: the window shows the number of its own run's ask only, as the run
+    /// announced it; another open ask from this device (any process can
+    /// start one) means no number at all.
+    #[test]
+    fn only_the_runs_own_ask_shows_a_number() {
+        let id = |c: char| c.to_string().repeat(64);
+        let line = format!(r#"{{"event":"owner_ask","ask_id":"{}","number":42,"phones":["Pixel"],"expires_at":1}}"#, id('a'));
+        let asked = owner_ask::asked_event(&line).unwrap();
+        assert_eq!(asked, owner_ask::Asked { ask_id: id('a'), number: 42 });
+        assert!(owner_ask::asked_event(r#"{"ok":true}"#).is_none());
+        assert!(owner_ask::asked_event(r#"{"event":"owner_ask","ask_id":"-x","number":42}"#).is_none());
+        let row = |i: char, n: u64, state: &str| json!({"ask_id": id(i), "number": n, "phones": ["Pixel"], "state": state, "line_ui": format!("Asking Pixel. Choose {n} on your phone."), "expires_at": 1});
+        // An attacker's ask, newer, its row written to the same file.
+        let rows = owner_ask::rows(&json!({"owner_asks": [row('a', 42, "waiting"), row('b', 77, "waiting")]}));
+        assert_eq!(owner_ask::mine(&rows, Some(&asked)).unwrap().number, 42, "never the other ask's number");
+        assert!(owner_ask::others_open(&rows, Some(&asked)), "two open: show no number");
+        assert!(owner_ask::mine(&rows, None).is_none(), "nothing before the announcement");
+        let alone = owner_ask::rows(&json!({"owner_asks": [row('a', 42, "seen"), row('b', 77, "withdrawn")]}));
+        assert!(!owner_ask::others_open(&alone, Some(&asked)));
+        assert!(owner_ask::NO_NUMBER_LINE.contains("no number is shown"));
+        assert!(!owner_ask::NO_NUMBER_LINE.chars().any(|c| c.is_ascii_digit()));
+    }
 
     #[test]
     fn the_adapters_speak_the_clis_json() {
@@ -237,6 +480,21 @@ mod tests {
         assert!(!shown.contains("tlk_") && !shown.contains("SECRET"), "{shown}");
         let e = join_key::parse(r#"{"ok":false,"error":"refused: without a terminal, a join key is made only with Touch ID"}"#).unwrap_err();
         assert!(e.contains("only with Touch ID"));
+        let report = json!({"owner_asks": [
+            {"ask_id": "a1", "number": 42, "phones": ["phone"], "state": "seen", "reason": null, "line": "phone is showing it. Choose 42 on your phone. Esc for other ways.", "line_ui": "phone is showing it. Choose 42 on your phone.", "second_line": null, "second_line_ui": null, "expires_at": 1600},
+            {"ask_id": "a0", "number": 17, "phones": ["phone"], "state": "withdrawn", "reason": null, "line_ui": "Withdrawn. Nothing was signed.", "expires_at": 900}
+        ], "phone_available": true});
+        let rows = owner_ask::rows(&report);
+        assert_eq!(rows.len(), 2);
+        let asked = owner_ask::Asked { ask_id: "a1".into(), number: 42 };
+        let cur = owner_ask::mine(&rows, Some(&asked)).unwrap();
+        assert_eq!((cur.number, cur.open(), cur.second_line.as_str()), (42, true, ""));
+        assert!(!cur.line.contains("Esc"), "the card's words, never the terminal's: {}", cur.line);
+        assert_eq!(owner_ask::withdraw_argv(&"a".repeat(64)).unwrap(), ["requests", "deny", "--", &"a".repeat(64)]);
+        assert!(owner_ask::withdraw_argv("-x").is_none());
+        assert!(owner_ask::mine(&rows, None).is_none(), "no row before the run announced its ask");
+        assert!(owner_ask::phone_offered(&report));
+        assert!(!owner_ask::phone_offered(&json!({})));
         assert_eq!(join_key::argv("ci", true, true, "30d"), ["key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
     }
 }
