@@ -803,34 +803,70 @@ pub fn route_via(host: &dyn HostServices, cache: &SharedAccessStore, via: Option
     }
     let now = host.now_secs();
     cache
-        .with_store(&dir, |ps| Ok(route_via_in(ps.store(), ps.local_state(), &self_key, &via, cidr, now)))
+        .with_store_within(&dir, access_store::DECISION_WAIT, |ps| Ok(route_via_in(ps.store(), ps.local_state(), &self_key, &via, cidr, now)))
         .unwrap_or(false)
 }
 
 /// Ask the store this device holds. No store, no device key, a store that
 /// cannot be read, or no trusted time: refused.
+///
+/// The store is waited for at most `DECISION_WAIT`: a lock held elsewhere
+/// (another process) never holds the calling thread, which may be the
+/// daemon's event loop. A busy store refuses, as an unreadable one does.
 pub fn decide_for(
     host: &dyn HostServices,
     cache: &SharedAccessStore,
     peer: Option<DeviceKey>,
     ask: &Ask,
 ) -> Verdict {
-    let Some(peer) = peer else { return Verdict::refused(Reason::NoChain) };
+    decide_or_busy(host, cache, peer, ask).unwrap_or(Verdict::refused(Reason::NoChain))
+}
+
+/// A RECHECK of something already admitted: `None` when the store is busy,
+/// so the caller keeps its last answer and asks again on its next recheck. A
+/// lock held for a moment must not end a live session; a cut written under
+/// that lock is seen by the first recheck after it is released. Every other
+/// answer, a refusal included, is `decide_for`'s.
+pub fn decide_for_recheck(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+    ask: &Ask,
+) -> Option<Verdict> {
+    decide_or_busy(host, cache, peer, ask).ok()
+}
+
+/// `Err(Busy)` only when the store was not free within `DECISION_WAIT`.
+fn decide_or_busy(
+    host: &dyn HostServices,
+    cache: &SharedAccessStore,
+    peer: Option<DeviceKey>,
+    ask: &Ask,
+) -> std::result::Result<Verdict, StoreBusy> {
+    let Some(peer) = peer else { return Ok(Verdict::refused(Reason::NoChain)) };
     if locally_refused(host, &peer) {
-        return Verdict::refused(Reason::Freeze);
+        return Ok(Verdict::refused(Reason::Freeze));
     }
-    let Some(self_key) = host.device_pubkey_bytes() else { return Verdict::refused(Reason::NoChain) };
+    let Some(self_key) = host.device_pubkey_bytes() else { return Ok(Verdict::refused(Reason::NoChain)) };
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return Verdict::refused(Reason::NoChain);
+        return Ok(Verdict::refused(Reason::NoChain));
     }
     let now = host.now_secs();
     // Only a Route ask needs this host's addresses; enumerate them live.
     let own = if matches!(ask, Ask::Route(_)) { OwnAddrs::live() } else { OwnAddrs::default() };
-    cache
-        .with_store(&dir, |ps| Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own)))
-        .unwrap_or(Verdict::refused(Reason::NoChain))
+    match cache.with_store_within(&dir, access_store::DECISION_WAIT, |ps| {
+        Ok(decide_in_at(ps.store(), ps.local_state(), &self_key, &peer, ask, now, &own))
+    }) {
+        Ok(v) => Ok(v),
+        Err(e) if access_store::is_busy(&e) => Err(StoreBusy),
+        Err(_) => Ok(Verdict::refused(Reason::NoChain)),
+    }
 }
+
+/// The access store was not free within `DECISION_WAIT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreBusy;
 
 /// The engine verb an approved request names, in the request queue's words
 /// (`transfer`, `mount`, `shell`). Pure.
@@ -1189,7 +1225,7 @@ pub fn grant_here(
     let sign = |m: &[u8]| host.device_sign_bytes(m);
     let now = host.now_secs();
     cache
-        .with_store(&dir, |ps| grant_here_in(ps, self_key, &sign, subject, verb, until, now).map_err(anyhow::Error::msg))
+        .with_store_within(&dir, access_store::DECISION_WAIT, |ps| grant_here_in(ps, self_key, &sign, subject, verb, until, now).map_err(anyhow::Error::msg))
         .map_err(|e| e.to_string())
 }
 
@@ -1828,6 +1864,29 @@ mod tests {
         assert!(!bound(false, true, false, true), "trusted alone does not bind an inferred key");
         assert!(!bound(false, true, true, false), "an untrusted link does not bind it");
         assert!(!bound(false, false, true, true), "no binding at all");
+    }
+
+    /// A store whose lock is held elsewhere: an admission refuses within
+    /// `DECISION_WAIT`, never waiting for the lock; a recheck of something
+    /// already admitted gets no answer (`None`), so a live session is not
+    /// ended by a lock held for a moment.
+    #[test]
+    fn a_busy_store_refuses_an_admission_fast_and_gives_a_recheck_no_answer() {
+        let dir = std::env::temp_dir().join(format!("tl-busy-decide-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("access")).unwrap();
+        std::fs::write(dir.join("access").join("active"), b"1").unwrap();
+        let host = crate::shell_gate::link_fixture::StoreHost { dir: dir.clone(), me: [9; 32] };
+        let cache = SharedAccessStore::new();
+        let held = access_store::AccessLock::acquire(&dir.join("access").join("access.lock")).unwrap();
+        let at = std::time::Instant::now();
+        let v = decide_for(&host, &cache, Some([1; 32]), &use_ask(Verb::Shell));
+        assert!(!v.allowed, "a busy store refuses an admission");
+        assert!(at.elapsed() < access_store::DECISION_WAIT + std::time::Duration::from_secs(1), "{:?}", at.elapsed());
+        assert_eq!(decide_for_recheck(&host, &cache, Some([1; 32]), &use_ask(Verb::Shell)), None, "a recheck gets no answer");
+        drop(held);
+        assert!(decide_for_recheck(&host, &cache, Some([1; 32]), &use_ask(Verb::Shell)).is_some(), "an answer once the lock is free");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

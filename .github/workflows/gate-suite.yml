@@ -208,6 +208,7 @@ on:
       - 'cli/tests/prompt-tty-gates.sh'
       - 'cli/tests/invite-withdraw-gates.sh'
       - 'cli/tests/ephemeral-runner-gates.sh'
+      - 'cli/tests/access-lock-hold-gates.sh'
       - 'cli/tests/lockdown-gates.sh'
       - 'cli/tests/lockdown-remote-gates.sh'
       - 'cli/tests/fleet-automesh-gates.sh'
@@ -620,6 +621,9 @@ jobs:
             # it + E5 down removes it + E6 second box + E8 cert ends at lease
             # + E7 lease end removes a running box.
             [cli/tests/ephemeral-runner-gates.sh]=9
+            # 5 = H0 exec before + H1 loop never stalls + H2 no exec waits for
+            # the lock + H3 links stay up + H4 exec after the hold.
+            [cli/tests/access-lock-hold-gates.sh]=5
             # 11 = G (lockdown off refused inside a served shell) + A control +
             # B0 (the remote shell is dead when set returns) + B1 (a process
             # it left behind with setsid is gone too) + B (lockdown
@@ -664,6 +668,7 @@ jobs:
                 cli/tests/prompt-tty-gates.sh
                 cli/tests/invite-withdraw-gates.sh
                 cli/tests/ephemeral-runner-gates.sh
+                cli/tests/access-lock-hold-gates.sh
                 cli/tests/lockdown-gates.sh
                 cli/tests/lockdown-remote-gates.sh
               )

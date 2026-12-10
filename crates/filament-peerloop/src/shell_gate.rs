@@ -70,9 +70,12 @@ impl TerminalSessionScope {
         access_gate::decide_for(host, &self.cache, self.device, &access_gate::use_ask(Verb::Shell))
     }
 
-    /// The engine no longer allows this terminal's device a shell here.
+    /// The engine no longer allows this terminal's device a shell here. A
+    /// busy store is no answer: the terminal stays, and the next recheck asks
+    /// again (`decide_for_recheck`).
     pub fn withdrawn(&self, host: &dyn HostServices) -> bool {
-        !self.verdict(host).allowed
+        access_gate::decide_for_recheck(host, &self.cache, self.device, &access_gate::use_ask(Verb::Shell))
+            .is_some_and(|v| !v.allowed)
     }
 
     /// Why a withdrawn terminal closes, in the engine's words.

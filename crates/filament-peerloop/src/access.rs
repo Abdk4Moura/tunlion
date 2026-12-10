@@ -371,27 +371,37 @@ pub(crate) fn agreement_veto(
     peer: &[u8; 32],
     verb: Option<tunlion_access::Verb>,
 ) -> Option<tunlion_access::Reason> {
+    agreement_veto_or_busy(host, access, peer, verb).unwrap_or(Some(tunlion_access::Reason::NoChain))
+}
+
+/// [`agreement_veto`], with a store not free within `DECISION_WAIT` told apart
+/// (`Err`): admission refuses on it, a recheck keeps its last answer.
+pub(crate) fn agreement_veto_or_busy(
+    host: &dyn HostServices,
+    access: &crate::access_store::SharedAccessStore,
+    peer: &[u8; 32],
+    verb: Option<tunlion_access::Verb>,
+) -> Result<Option<tunlion_access::Reason>, crate::access_gate::StoreBusy> {
     use crate::access_gate::{decide_in, use_ask};
     use crate::access_store::PersistentAccessStore;
     use tunlion_access::{Reason, Verb};
     // A key this device forgot or revoked in place refuses before the store.
     if host.cert_revoked_for(Some(peer)) {
-        return Some(Reason::Freeze);
+        return Ok(Some(Reason::Freeze));
     }
     // Lockdown refuses temporary access too, with or without a store: every
     // verb but files, and a port (`None`). The revoke watch re-asks, so
     // turning it on ends a live temporary session.
     if crate::access_gate::lockdown() && verb != Some(Verb::Files) {
-        return Some(Reason::Lockdown);
+        return Ok(Some(Reason::Lockdown));
     }
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
-        return None;
+        return Ok(None);
     }
-    let Some(me) = host.device_pubkey_bytes() else { return Some(Reason::NoChain) };
+    let Some(me) = host.device_pubkey_bytes() else { return Ok(Some(Reason::NoChain)) };
     let now = host.now_secs();
-    access
-        .with_store(&dir, |ps| {
+    match access.with_store_within(&dir, crate::access_store::DECISION_WAIT, |ps| {
             // A freeze or removal of either side is the engine's first answer
             // to any ask between them.
             let ask = use_ask(verb.unwrap_or(Verb::Files));
@@ -410,8 +420,11 @@ pub(crate) fn agreement_veto(
                 }
             }
             Ok(None)
-        })
-        .unwrap_or(Some(Reason::NoChain))
+        }) {
+        Ok(veto) => Ok(veto),
+        Err(e) if crate::access_store::is_busy(&e) => Err(crate::access_gate::StoreBusy),
+        Err(_) => Ok(Some(Reason::NoChain)),
+    }
 }
 
 /// Resolves when [`agreement_veto`] refuses, re-asked on the host's revoke
@@ -435,7 +448,9 @@ async fn vetoed_later(
             _ = tokio::time::sleep(every) => {}
             _ = served.lockdown_began() => {}
         }
-        if agreement_veto(host, access, &peer, verb).is_some() {
+        // A recheck: a busy store is no answer, not a veto (the next pass
+        // asks again).
+        if matches!(agreement_veto_or_busy(host, access, &peer, verb), Ok(Some(_))) {
             return;
         }
     }
