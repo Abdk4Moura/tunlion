@@ -1984,7 +1984,7 @@ fn audit_unlocked_config_read() {
     };
     if free {
         if audit {
-            eprintln!("CFG-AUDIT-UNLOCKED {name}");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("CFG-AUDIT-UNLOCKED {name}\n").as_bytes());
         } else {
             panic!("test {name} reads the config dir without holding the config lock; take crate::tests::scratch_config_dir(..)");
         }
