@@ -761,7 +761,7 @@ async fn run_code_join(
     };
     signaling.shutdown().await;
     match ended {
-        Ok(end) => Ok((end, env.overlay)),
+        Ok(end) => Ok((end, env.overlay.clone())),
         Err(e) => Err(map_pair_error(&format!("{e:#}"))),
     }
 }
