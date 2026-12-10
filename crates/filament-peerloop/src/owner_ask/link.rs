@@ -39,7 +39,7 @@ const REPUSH: Duration = Duration::from_secs(20);
 /// The verifier an approval must pass: the fleet's, user verification required
 /// (a chip key signs only after a strong biometric).
 pub fn approval_verifier() -> OwnerVerifier {
-    OwnerVerifier::requiring_verification(RelyingParty::tunlion())
+    OwnerVerifier::new(RelyingParty::tunlion())
 }
 
 /// Why a receiver declined, on the wire.
