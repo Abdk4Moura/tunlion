@@ -17,7 +17,7 @@
 #   Q2 an enrolment queued, then signed another way (`enrol` at the prompt,
 #      the phone accepts): the next `pending` says it is done and drops it
 #   Q3 `add --for device` with no owner key here: when the device joins, the
-#      add screen asks the phone with the number line, as `key create` does;
+#      add screen asks the phone with the number line, as `join-key create` does;
 #      accepted, the device is enrolled and nothing is queued
 #   Q4 the same add, declined on the phone: final, nothing is queued
 #   Q5 the same add, Esc and Esc at the other ways: cancelled, it is queued
