@@ -505,9 +505,26 @@ pub fn spawn_tied(mut cmd: Command) -> std::io::Result<std::process::Child> {
     Ok(child)
 }
 
-/// End a child the way `tunlion down` ends a daemon: SIGTERM on Unix, so it
-/// can run its own exit path; on Windows, the kill (there is no SIGTERM).
+/// How long a child gets to end by itself once its stdin is closed, before
+/// it is ended (Windows has no SIGTERM: the kill runs no exit path).
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// End a child the way `tunlion down` ends a daemon. First its stdin closes,
+/// which a waiting CLI reads as Cancel on every OS (it withdraws an ask, then
+/// exits). Then SIGTERM on Unix, so it can run its own exit path; on
+/// Windows, a short wait for it to end by itself, then the kill.
 pub fn stop(child: &mut std::process::Child) {
+    drop(child.stdin.take());
+    #[cfg(windows)]
+    {
+        let until = std::time::Instant::now() + STOP_GRACE;
+        while std::time::Instant::now() < until {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
     #[cfg(unix)]
     {
         // SAFETY: a signal to our own child's pid, which is not reaped yet.
