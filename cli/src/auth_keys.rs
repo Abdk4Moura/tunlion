@@ -1,6 +1,6 @@
-//! Auth keys (docs/design-access.md section 9): `tunlion key create`,
-//! `tunlion keys`, `tunlion key revoke`, and joining with
-//! `tunlion up --auth-key <token>`.
+//! Join keys (docs/design-access.md section 9): `tunlion join-key create`,
+//! `tunlion join-keys`, `tunlion join-key revoke`, and joining with
+//! `tunlion up --join-key <token>`.
 //!
 //! A key is an owner-signed `AuthKey` record held in the mesh. Its token
 //! (`tlk_` plus base58 of an 8-byte key ID and a 16-byte secret) is shown once
@@ -28,7 +28,7 @@ use crate::{bail_usage, ui};
 /// How long a key lives when `--expires` is not given.
 pub(crate) const DEFAULT_EXPIRES: &str = "90d";
 
-/// How long `up --auth-key` waits for an owner-enrolled member to admit it.
+/// How long `up --join-key` waits for an owner-enrolled member to admit it.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The use count a key is created with: `--uses N`, `--reusable` (no count),
@@ -121,7 +121,7 @@ fn state_text(k: &AuthKeySummary) -> &'static str {
     }
 }
 
-/// What the Touch ID prompt names for `key create` without a terminal.
+/// What the Touch ID prompt names for `join-key create` without a terminal.
 pub(crate) const KEY_REASON: &str = "make a join key";
 
 /// The Touch ID prompt's words for this key: the action, its groups, how many
@@ -155,10 +155,10 @@ pub(crate) fn key_reason(groups: &[String], uses: Option<u64>, expires: u64, eph
     format!("{KEY_REASON} for {}: {who}{temporary}, until {until}", names.join(", "))
 }
 
-/// `key create` without a terminal, where this device holds no Touch ID key.
-pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion key create` at its terminal, or pass --phrase-file -";
+/// `join-key create` without a terminal, where this device holds no Touch ID key.
+pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion join-key create` at its terminal, or pass --phrase-file -";
 
-/// `key create` from a served shell or exec.
+/// `join-key create` from a served shell or exec.
 pub(crate) const KEY_SERVED: &str = "refused: a join key is made only by someone at this device, never from a remote session";
 
 /// No proof was named on the command line: without a terminal, Touch ID is
@@ -167,7 +167,7 @@ pub(crate) fn touch_id_only(auth: &OwnerAuthArgs) -> bool {
     auth.phrase_file.is_none() && auth.assertion_file.is_none() && !auth.owner_device
 }
 
-/// `tunlion key create`.
+/// `tunlion join-key create`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
     groups: Vec<String>,
@@ -187,7 +187,7 @@ pub(crate) async fn key_create_cmd(
     let expires_at = key_expiry(expires.as_deref().unwrap_or(DEFAULT_EXPIRES), now)?;
     if auth.challenge {
         bail_usage!(
-            "key create cannot print a passkey challenge ahead of time (the record carries a key made at signing); confirm interactively, or pass --phrase-file or --assertion-file"
+            "join-key create cannot print a passkey challenge ahead of time (the record carries a key made at signing); confirm interactively, or pass --phrase-file or --assertion-file"
         );
     }
     // A key enrols devices: like enrolment, it needs a person present. The
@@ -196,7 +196,7 @@ pub(crate) async fn key_create_cmd(
     if auth.owner_device && !can_prompt {
         return Err(err(
             ExitKind::Denied,
-            "key create without a terminal cannot sign with the on-disk --primary-device key; run it interactively, or pass --phrase-file or --assertion-file",
+            "join-key create without a terminal cannot sign with the on-disk --primary-device key; run it interactively, or pass --phrase-file or --assertion-file",
         ));
     }
     let config_dir = crate::settings::config_dir();
@@ -219,7 +219,28 @@ pub(crate) async fn key_create_cmd(
     // refused before any prompt; the phrase and the key held in a file are
     // never prompted for here (`--phrase-file -` and `--assertion-file` still
     // sign when passed explicitly).
-    let (signed, counter) = if !can_prompt && touch_id_only(&auth) {
+    // The owner's phone, when one can receive this ask: with --json it is
+    // asked first and Touch ID follows (D9, v1.2); in a plain pipe with no
+    // Touch ID here, the one line that says to run it in a terminal. Owner
+    // proof's own path does both.
+    let phone = !can_prompt
+        && touch_id_only(&auth)
+        && crate::phone_ask::offer(
+            &*crate::phone_ask::core(&config_dir),
+            tunlion_objects::AskPayload::Object(Box::new(object.clone())),
+            true,
+            crate::phone_ask::served_marked(),
+            now,
+        )
+        .is_some();
+    let use_phone = phone
+        && (json_output || {
+            let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+            crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none()
+        });
+    let (signed, counter) = if use_phone {
+        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+    } else if !can_prompt && touch_id_only(&auth) {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
@@ -252,7 +273,7 @@ pub(crate) async fn key_create_cmd(
         }));
     } else {
         ui::say(&format!(
-            "{} Auth key {key_id} for {} ({}, expires {}{})",
+            "{} Join key {key_id} for {} ({}, expires {}{})",
             ui::paint(ui::Tone::Ok, "ok"),
             groups.join(", "),
             match uses {
@@ -263,14 +284,14 @@ pub(crate) async fn key_create_cmd(
             if ephemeral { ", ephemeral" } else { "" },
         ));
         ui::say("  It is shown once. On the joining device:");
-        ui::say("    TUNLION_AUTH_KEY=<token> tunlion up");
-        ui::say("    or: tunlion up --auth-key-file <file>");
+        ui::say("    TUNLION_JOIN_KEY=<token> tunlion up");
+        ui::say("    or: tunlion up --join-key-file <file>");
         crate::outln!("{}", tlk.as_str());
     }
     Ok(())
 }
 
-/// `tunlion keys`.
+/// `tunlion join-keys`.
 pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let ps = open_initialized_store(&config_dir, OwnerVerifier::tunlion())?;
@@ -284,7 +305,7 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
         return Ok(());
     }
     if keys.is_empty() {
-        ui::say("No auth keys. Create one with `tunlion key create --group <new-group>`.");
+        ui::say("No join keys. Create one with `tunlion join-key create --group <new-group>`.");
         return Ok(());
     }
     for k in &keys {
@@ -304,18 +325,18 @@ pub(crate) fn keys_cmd(json_output: bool) -> Result<()> {
     Ok(())
 }
 
-/// `tunlion key revoke <key-id>`: stops new joins. Devices that already joined
+/// `tunlion join-key revoke <key-id>`: stops new joins. Devices that already joined
 /// stay until removed (a separate choice).
 pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_output: bool) -> Result<()> {
     let kid = parse_key_id(key_id.trim())
-        .ok_or_else(|| err(ExitKind::Usage, "key ID must be 16 hex characters (see `tunlion keys`)"))?;
+        .ok_or_else(|| err(ExitKind::Usage, "key ID must be 16 hex characters (see `tunlion join-keys`)"))?;
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(&auth)?;
     let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
     let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
     let known = list_auth_keys(ps.store(), self_dev.as_ref(), ps.local_state(), now_utc_secs());
     if !known.iter().any(|k| k.key_id == filament_peerloop::access_store::key_id_str(&kid)) {
-        return Err(err(ExitKind::Usage, format!("no auth key {} here (see `tunlion keys`)", key_id.trim())));
+        return Err(err(ExitKind::Usage, format!("no join key {} here (see `tunlion join-keys`)", key_id.trim())));
     }
     let object = Object::KeyRevoke { key_id: kid, at: now_utc_secs() };
     if auth.challenge {
@@ -335,7 +356,7 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
         }));
     } else {
         ui::say(&format!(
-            "{} Auth key {} revoked: no new device can join with it. Devices it already joined stay until you remove them.",
+            "{} Join key {} revoked: no new device can join with it. Devices it already joined stay until you remove them.",
             ui::paint(ui::Tone::Ok, "ok"),
             key_id.trim()
         ));
@@ -343,19 +364,19 @@ pub(crate) async fn key_revoke_cmd(key_id: String, auth: OwnerAuthArgs, json_out
     Ok(())
 }
 
-/// The key `up` was given: `--auth-key`, else `--auth-key-file` (`-` for
-/// stdin), else `TUNLION_AUTH_KEY`. A `tlk_` token joins the access mesh; any
+/// The key `up` was given: `--join-key`, else `--join-key-file` (`-` for
+/// stdin), else `TUNLION_JOIN_KEY`. A `tlk_` token joins the access mesh; any
 /// other material is an invitation. `Ok(None)` when none was given.
 pub(crate) fn up_token(flag: Option<&str>, file: Option<&Path>) -> Result<Option<Zeroizing<String>>> {
     if let Some(raw) = flag {
         // argv is readable by every local user for as long as `up` runs.
-        ui::say(&ui::paint(ui::Tone::Warn, "  the token is visible in the process list while `up` runs; prefer TUNLION_AUTH_KEY or `--auth-key-file -`"));
+        ui::say(&ui::paint(ui::Tone::Warn, "  the token is visible in the process list while `up` runs; prefer TUNLION_JOIN_KEY or `--join-key-file -`"));
         return crate::authkey::clean(raw.to_string()).map(Some);
     }
     crate::authkey::from_env_or_file(file)
 }
 
-/// Whether this device is a member only through an ephemeral auth key, so
+/// Whether this device is a member only through an ephemeral join key, so
 /// `tunlion down` should tell the mesh it is leaving.
 pub(crate) fn self_ephemeral() -> bool {
     let config_dir = crate::settings::config_dir();
@@ -407,7 +428,7 @@ pub(crate) fn departed_at() -> Option<u64> {
     PersistentAccessStore::open(&config_dir).ok()?.local_state().departed_at
 }
 
-/// Was this device ever a mesh member here (owner enrolment, an auth key, or
+/// Was this device ever a mesh member here (owner enrolment, a join key, or
 /// a recorded departure)? False without an access store.
 pub(crate) fn ever_a_member() -> bool {
     let config_dir = crate::settings::config_dir();
@@ -443,9 +464,9 @@ pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::Se
 /// `up` was given a key it could not use where it would have mattered: said,
 /// and a nonzero exit, rather than serving as if the key had done something.
 /// (A key for the mesh this device is already in is just not needed.)
-pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+pub(crate) const KEY_NOT_USED_IN_MESH: &str = "this device already belongs to another mesh than this key's, so the key was not used and nothing was joined; drop --join-key / --join-key-file or unset TUNLION_JOIN_KEY";
 pub(crate) const KEY_NOT_USED_NOT_A_MEMBER: &str = "this device holds this key's mesh but is not a member of it, so the key was not used and nothing was joined; to join again, run `tunlion reset` here first";
-pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --auth-key / --auth-key-file or unset TUNLION_AUTH_KEY";
+pub(crate) const KEY_NOT_USED_HAS_IDENTITY: &str = "this device already has an identity, so the invitation was not used and nothing was joined; drop --join-key / --join-key-file or unset TUNLION_JOIN_KEY";
 
 /// Whether some auth material is a `tlk_` token rather than an invitation.
 pub(crate) fn is_tlk(material: &str) -> bool {
@@ -482,7 +503,7 @@ pub(crate) fn existing_store_verdict(
 pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_output: bool) -> Result<()> {
     let config_dir = crate::settings::config_dir();
     let token = AuthKeyToken::parse(material)
-        .map_err(|_| err(ExitKind::Usage, "the auth key is not a valid tlk_ token"))?;
+        .map_err(|_| err(ExitKind::Usage, "the join key is not a valid tlk_ token"))?;
     if PersistentAccessStore::exists(&config_dir) {
         existing_store_verdict(
             PersistentAccessStore::open(&config_dir),
@@ -491,7 +512,7 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
             now_utc_secs(),
         )?;
         if !json_output {
-            ui::say("  already a member of this key's mesh; the auth key is not needed");
+            ui::say("  already a member of this key's mesh; the join key is not needed");
         }
         return Ok(());
     }
@@ -499,7 +520,7 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
     // No key, device or mesh ID in this output: `up` runs in CI logs. `status
     // --json` names them for a caller that needs them.
     if !json_output {
-        ui::say("  joining with an auth key");
+        ui::say("  joining with a join key");
     }
     let outcome = filament_peerloop::recv::join_authkey::join_with_authkey(
         server,
@@ -514,7 +535,7 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         crate::host_impl::cli_log(),
     )
     .await
-    .map_err(|e| err(ExitKind::Denied, format!("auth key join refused: {e}")))?;
+    .map_err(|e| err(ExitKind::Denied, format!("key join refused: {e}")))?;
     if !json_output {
         ui::say(&format!(
             "  {} joined the key's mesh (groups: {}{})",

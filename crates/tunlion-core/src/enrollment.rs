@@ -521,6 +521,95 @@ impl Core {
         }
     }
 
+    /// Join a mesh with a join key (a `tlk_` key, as `up --join-key` takes),
+    /// through the shared join-key driver the CLI uses. The key arrives
+    /// as bytes, is held in zeroized memory, and never reaches a log, an error
+    /// or the result. A key join never makes this device one of an owner's
+    /// own devices, so the result has no owner question. Blocking, like
+    /// [`Self::join_invitation`], with the same budget; call it off the UI
+    /// thread. A device that already holds a mesh is refused before anything
+    /// is sent.
+    pub fn join_with_key(
+        &self,
+        key: Vec<u8>,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<CoreJoinResult, CoreError> {
+        let key = zeroize::Zeroizing::new(key);
+        let token = parse_join_key(&key)?;
+        let proposed_name = sanitize_device_name(&name);
+        if proposed_name.is_empty() {
+            return Err(CoreError::Usage("a device name cannot be empty".into()));
+        }
+        if filament_peerloop::access_store::PersistentAccessStore::exists(&self.dir) {
+            return Err(CoreError::Refused(
+                "this device already belongs to a mesh, so the join key was not used".into(),
+            ));
+        }
+        let timeout = timeout.unwrap_or(JOIN_BUDGET.as_secs()).max(1);
+
+        let mut claim = crate::StartClaim::acquire(self)?;
+        let (parts, lease) = self.prepare_join()?;
+        let JoinParts { server, relay, transport_context, log, host, overlay, .. } = parts;
+        let self_key = overlay
+            .public_key_bytes()
+            .map_err(|e| CoreError::Identity(format!("this device's key: {e}")))?;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<CoreJoinResult, CoreError>>();
+        let dir = self.dir.clone();
+        let dispatch = move |stop: Cancellation, _readiness: filament_peerloop::driver::Readiness| async move {
+            let run = filament_peerloop::recv::join_authkey::join_with_authkey(
+                &server,
+                &token,
+                &dir,
+                self_key,
+                &proposed_name,
+                relay,
+                Duration::from_secs(timeout),
+                transport_context,
+                host,
+                log,
+            );
+            let mapped = match stop.run(run).await {
+                filament_peerloop::driver::DriverOutcome::Cancelled => Err(CoreError::Cancelled),
+                filament_peerloop::driver::DriverOutcome::Returned(Ok(outcome)) => Ok(CoreJoinResult {
+                    name: proposed_name.clone(),
+                    owner_name: String::new(),
+                    device_pub: hex::encode(self_key),
+                    ceiling: outcome.groups,
+                    expires: key_member_until(&dir, &self_key),
+                    ephemeral: outcome.ephemeral,
+                    owner_consent: None,
+                }),
+                // The driver's words name no key material (the token is
+                // never formatted), so they are safe to show.
+                filament_peerloop::driver::DriverOutcome::Returned(Err(e)) => {
+                    Err(CoreError::Refused(format!("join key refused: {e:#}")))
+                }
+            };
+            drop(token);
+            let _ = done_tx.send(mapped);
+            Ok::<(), String>(())
+        };
+
+        let generation = claim.generation();
+        let (_handle, engine, _watch) = self.spawn_engine(dispatch)?;
+        claim.install(engine)?;
+        let published = self.publish_one_shot(lease);
+        let result = done_rx.recv().unwrap_or_else(|_| {
+            Err(CoreError::Engine("the join dispatch ended without a result".into()))
+        });
+        let settled = self.settle_one_shot(generation);
+        match result {
+            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+            other => {
+                published?;
+                settled?;
+                other
+            }
+        }
+    }
+
     fn prepare_join(&self) -> Result<(JoinParts, CoreLease), CoreError> {
         let store = DeviceStore::open(&self.dir);
         let settings =
@@ -563,6 +652,32 @@ impl Core {
     }
 }
 
+/// The longest join key accepted: a `tlk_` key is 4 + about 33 characters.
+pub const MAX_JOIN_KEY_BYTES: usize = 128;
+
+/// When this device's key membership ends, from its own store right after the
+/// join: the engine's `until` for it. 0 when it has no end or cannot be read.
+fn key_member_until(dir: &std::path::Path, self_key: &[u8; 32]) -> u64 {
+    use filament_peerloop::authkey_access::{self_membership, SelfMembership};
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return 0 };
+    let now = filament_peerloop::access_store::now_utc_secs();
+    match self_membership(ps.store(), self_key, ps.local_state(), now) {
+        Some(SelfMembership::Key(m)) if m.until > 0 && m.until < i64::MAX / 2 => m.until as u64,
+        _ => 0,
+    }
+}
+
+/// A join key from the app's bytes: bounded, UTF-8, `tlk_` and 24 bytes of
+/// payload. The error never repeats the input.
+fn parse_join_key(key: &[u8]) -> Result<filament_peerloop::authkey_access::AuthKeyToken, CoreError> {
+    if key.is_empty() || key.len() > MAX_JOIN_KEY_BYTES {
+        return Err(CoreError::Usage("that is not a join key".into()));
+    }
+    let text = std::str::from_utf8(key).map_err(|_| CoreError::Usage("that is not a join key".into()))?;
+    filament_peerloop::authkey_access::AuthKeyToken::parse(text)
+        .map_err(|_| CoreError::Usage("that is not a join key".into()))
+}
+
 struct JoinParts {
     server: String,
     relay: bool,
@@ -576,6 +691,32 @@ struct JoinParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_key_is_bounded_and_never_echoed() {
+        let root = [7u8; 32];
+        let token = filament_peerloop::authkey_access::AuthKeyToken::generate(&root).unwrap();
+        let text = token.encode();
+        let parsed = parse_join_key(text.as_bytes()).unwrap();
+        assert_eq!(parsed, token);
+        // surrounding whitespace, as pasted
+        assert!(parse_join_key(format!("  {text}\n").as_bytes()).is_ok());
+        for bad in [
+            Vec::new(),
+            b"tlk_".to_vec(),
+            b"tlinv1-abc".to_vec(),
+            vec![0xff, 0xfe, 0x00],
+            vec![b'x'; MAX_JOIN_KEY_BYTES + 1],
+            format!("{text}{}", "1".repeat(MAX_JOIN_KEY_BYTES)).into_bytes(),
+        ] {
+            let e = parse_join_key(&bad).unwrap_err().to_string();
+            assert_eq!(e, "that is not a join key");
+        }
+        // the error for a near-miss names nothing of the input
+        let near = format!("{}X", &text[..text.len() - 1]);
+        let e = parse_join_key(near.as_bytes()).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains(&text[4..12]), "{e}");
+    }
 
     fn input(kind: CoreInvitationKind) -> CoreInvitationInput {
         CoreInvitationInput {

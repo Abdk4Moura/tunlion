@@ -108,6 +108,32 @@ pub(crate) fn check_approval(
 /// What an approval whose challenge is not pending for its requester is told.
 const STALE_CHALLENGE: &str = "the approval's challenge is unknown, already used or expired";
 
+/// The verifier a lockdown-off approval must pass: user verification
+/// required for a passkey (a touch alone, or a passkey that signs with no
+/// biometric or PIN, is no person at this device), as for an ask to the
+/// phone.
+pub(crate) fn approval_verifier() -> tunlion_owner_proof::OwnerVerifier {
+    tunlion_owner_proof::OwnerVerifier { rp: tunlion_owner_proof::webauthn::RelyingParty::tunlion(), check: tunlion_owner_proof::webauthn::UserCheck::Verification }
+}
+
+/// Check `approval` for this device `me`, in [`take_after_check`]'s order:
+/// the challenge must be pending for `requester`, then the approval must
+/// verify with `verifier`, and only then is the challenge used up. An
+/// approval that does not verify leaves the challenge as it was. Pure but
+/// for the challenge table and the verifier.
+pub(crate) fn approve_with(
+    approval: &Value,
+    creds: &[CredentialSummary],
+    me: &tunlion_objects::DeviceKey,
+    verifier: &dyn Verifier,
+    requester: Option<&str>,
+) -> Result<(), String> {
+    take_after_check(approval, requester, |nonce| {
+        let message = filament_peerloop::access_gate::lockdown_off_message(nonce, me);
+        check_approval(creds, verifier, &message, approval)
+    })
+}
+
 /// Verify `approval` in this process and, when it holds, turn lockdown off:
 /// the challenge is used up, the settings file says off, the latch goes. The
 /// challenge must be one issued to `requester` (`None`: a process on this
@@ -117,23 +143,20 @@ const STALE_CHALLENGE: &str = "the approval's challenge is unknown, already used
 /// daemon runs.
 pub(crate) fn approve_here(approval: Option<&Value>, requester: Option<&str>) -> Result<(), String> {
     let approval = approval.ok_or("no approval was sent")?;
-    take_after_check(approval, requester, |nonce| {
-        let me = crate::overlay::overlay_pubkey_bytes().map_err(|_| "this device's key could not be read")?;
-        let dir = crate::settings::config_dir();
-        let ps = filament_peerloop::access_store::PersistentAccessStore::open_with_verifier(
-            &dir,
-            std::sync::Arc::new(tunlion_owner_proof::OwnerVerifier::tunlion()),
-        )
-        .map_err(|e| format!("the access store could not be read: {e}"))?;
-        let creds = crate::owner_proof::collect_credentials(
-            ps.store(),
-            Some(&me),
-            ps.local_state(),
-            filament_peerloop::access_store::now_utc_secs(),
-        );
-        let message = filament_peerloop::access_gate::lockdown_off_message(nonce, &me);
-        check_approval(&creds, &tunlion_owner_proof::OwnerVerifier::tunlion(), &message, approval)
-    })?;
+    let me = crate::overlay::overlay_pubkey_bytes().map_err(|_| "this device's key could not be read")?;
+    let dir = crate::settings::config_dir();
+    let ps = filament_peerloop::access_store::PersistentAccessStore::open_with_verifier(
+        &dir,
+        std::sync::Arc::new(tunlion_owner_proof::OwnerVerifier::tunlion()),
+    )
+    .map_err(|e| format!("the access store could not be read: {e}"))?;
+    let creds = crate::owner_proof::collect_credentials(
+        ps.store(),
+        Some(&me),
+        ps.local_state(),
+        filament_peerloop::access_store::now_utc_secs(),
+    );
+    approve_with(approval, &creds, &me, &approval_verifier(), requester)?;
     crate::settings::write_lockdown_off().map_err(|e| format!("the settings file could not be written: {e}"))?;
     filament_peerloop::access_gate::approve_lockdown_off();
     Ok(())
@@ -203,6 +226,14 @@ pub(crate) fn dispatch_approval<T>(
     }
 }
 
+fn phrase_approval(message: &[u8], what: &str) -> Result<(PublicKey, Vec<u8>)> {
+    let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
+    let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
+        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+    let sk = phrase.signing_key();
+    Ok((sk.public_key(), sk.sign(message).to_vec()))
+}
+
 /// Whether this Mac holds the Touch ID owner key, with the helper this build
 /// pinned.
 fn touch_id_here(dir: &std::path::Path) -> bool {
@@ -269,10 +300,85 @@ pub(crate) fn served_refusal(marked: bool, why: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the phone may be waited on for another device's challenge: its
+/// 2-minute life, less a margin for the round trips around it.
+const REMOTE_CHALLENGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(100);
+
 /// The `--json` result of an approved off.
 fn done_json(device: Option<&str>) -> Value {
     json!({ "ok": true, "verb": "set", "key": "lockdown", "value": "off", "device": device })
 }
+
+
+/// Whether one of the owner's phones may be asked from here at all (never
+/// from a served session), before a challenge is fetched.
+fn phone_possible(core: &dyn crate::phone_ask::AskCore) -> bool {
+    !crate::phone_ask::served_marked() && !core.receivers(filament_peerloop::access_store::now_utc_secs()).is_empty()
+}
+
+/// The approval, asking the owner's phone first when it may be asked for
+/// this challenge (design spec section 3): at a terminal the live line, Esc
+/// to the picker (Touch ID, the recovery phrase); with `--json` (D9, v1.2)
+/// the phone and then Touch ID, never the phrase. With no phone, as before.
+fn approve(
+    dir: &std::path::Path,
+    message: &[u8],
+    target: &str,
+    terminal: bool,
+    core: &dyn crate::phone_ask::AskCore,
+    payload: tunlion_objects::AskPayload,
+    deadline: Option<std::time::Instant>,
+) -> Result<(PublicKey, Vec<u8>)> {
+    use crate::phone_ask::{Approval, Chosen, Unattended, Way};
+    let now = filament_peerloop::access_store::now_utc_secs();
+    let served = crate::phone_ask::served_marked();
+    let Some(payload) = crate::phone_ask::offer(core, payload, true, served, now) else {
+        // No phone: as before (#1112): Touch ID or the Mac password, or the
+        // phrase at a terminal.
+        return sign_approval(dir, message, target, terminal);
+    };
+    let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
+    let touch_id = touch_id_here(dir);
+    let what = approves(target);
+    let other_answer = || Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"));
+    // This device's own check of the phone's approval (defence in depth).
+    let vet = crate::owner_proof::phone_vet(dir, crate::overlay::overlay_pubkey_bytes().ok(), &verifier, &payload);
+    if terminal {
+        let mut others = Vec::new();
+        if touch_id {
+            others.push(Way::Chip);
+        }
+        others.push(Way::Phrase);
+        return match crate::phone_ask::interactive(core, dir, &payload, &others, &mut crate::phone_ask::TermUi, &vet, deadline)
+            .map_err(crate::phone_ask::stop_error)?
+        {
+            Chosen::Phone(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
+            Chosen::Phone(Approval::Object(_)) => other_answer(),
+            Chosen::Way(Way::Chip) => crate::touchid::sign_bytes(dir, message, &what, &verifier),
+            Chosen::Way(_) => phrase_approval(message, &what),
+        };
+    }
+    let watch = crate::phone_ask::ParentWatch::start();
+    let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
+    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce, deadline) {
+        Ok(o) => o,
+        Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
+            Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
+            None => return Err(e),
+        },
+    };
+    match outcome {
+        Unattended::Approved(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
+        Unattended::Approved(Approval::Object(_)) => other_answer(),
+        // Never over a dead challenge: past its end, nothing more is asked.
+        Unattended::Next(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
+            Err(err(ExitKind::Unreachable, crate::phone_ask::WINDOW_CLOSED_LINE))
+        }
+        Unattended::Next(_) if touch_id => crate::touchid::sign_bytes(dir, message, &what, &verifier),
+        Unattended::Next(failure) => Err(failure),
+    }
+}
+
 
 /// `tunlion set lockdown off --device <name>`: turn lockdown off on another
 /// of the owner's own devices, approving here. The target verifies the
@@ -281,7 +387,11 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     refuse_served()?;
     let terminal = at_terminal(json_out);
     let dir = crate::settings::config_dir();
-    if !terminal && !touch_id_here(&dir) {
+    let core = crate::phone_ask::core(&dir);
+    let phone = phone_possible(&*core);
+    // Without a terminal: Touch ID or the Mac password (#1112), or the
+    // owner's phone with --json (D9).
+    if !terminal && !touch_id_here(&dir) && !(json_out && phone) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON_REMOTE));
     }
     // Without a terminal the prompt is all the person sees: it names a
@@ -328,7 +438,11 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         return Err(err(ExitKind::Denied, format!("refused: nothing was signed: {why}")));
     }
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &target);
-    let (signer, sig) = sign_approval(&dir, &message, device, terminal)?;
+    let payload = tunlion_objects::AskPayload::LockdownOff { challenge: nonce, device: target };
+    // The target's challenge lives CHALLENGE_TTL (2 minutes) from when it
+    // drew it: the phone is waited on only while it can still be spent.
+    let deadline = std::time::Instant::now() + REMOTE_CHALLENGE_WINDOW;
+    let (signer, sig) = approve(&dir, &message, device, terminal, &*core, payload, Some(deadline))?;
     let approval = approval_json(&signer, &sig, &nonce);
     let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
         .await
@@ -405,7 +519,11 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     refuse_served()?;
     let terminal = at_terminal(json_out);
     let dir = crate::settings::config_dir();
-    if !terminal && !touch_id_here(&dir) {
+    let core = crate::phone_ask::core(&dir);
+    let phone = phone_possible(&*core);
+    // Without a terminal: Touch ID or the Mac password (#1112), or the
+    // owner's phone with --json (D9).
+    if !terminal && !touch_id_here(&dir) && !(json_out && phone) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON));
     }
     // A daemon on Unix answers on its control socket. Windows has none yet:
@@ -414,7 +532,9 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     let daemon = cfg!(unix) && crate::daemon_running();
     // The challenge: the daemon's, or this process's own when none runs.
     let (nonce, device) = if daemon {
-        let v = crate::ctl::try_reconfigure_to("lockdown-challenge", None)
+        // A challenge for the phone lives as long as the ask (D4, v1.1).
+        let key = if phone { "lockdown-challenge-ask" } else { "lockdown-challenge" };
+        let v = crate::ctl::try_reconfigure_to(key, None)
             .await
             .ok_or_else(|| err(ExitKind::Unreachable, "the running daemon did not answer on its control socket"))?;
         let nonce: [u8; 32] = hex::decode(v["nonce"].as_str().unwrap_or_default())
@@ -433,8 +553,16 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         (nonce, device)
     };
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &device);
+    // This process's own challenge lives 2 minutes: too short for a phone
+    // (D4), so without a daemon the phone is not asked.
+    let payload = tunlion_objects::AskPayload::LockdownOff { challenge: nonce, device };
     // The prompt names this device as a sentence does: "this Mac".
-    let (signer, sig) = sign_approval(&dir, &message, crate::forward_view::this_machine(), terminal)?;
+    let here = crate::forward_view::this_machine();
+    let (signer, sig) = if daemon || !phone {
+        approve(&dir, &message, here, terminal, &*core, payload, None)?
+    } else {
+        sign_approval(&dir, &message, here, terminal)?
+    };
     let approval = approval_json(&signer, &sig, &nonce);
     let refused = if daemon {
         let v = crate::ctl::try_reconfigure_with("lockdown", Some("off"), Some(&approval))
@@ -621,11 +749,64 @@ mod tests {
     /// time, and one this process never issued is unknown.
     #[test]
     fn a_replayed_approval_is_refused() {
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let creds = [cred(CredKind::Phrase, sk.public_key())];
+        let me = [1; 32];
         let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
-        let approval = json!({ "alg": "ed25519", "key": "00", "sig": "00", "nonce": hex::encode(nonce) });
-        assert!(filament_peerloop::access_gate::take_lockdown_challenge(&nonce, None));
-        let e = approve_here(Some(&approval), None).unwrap_err();
+        let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
+        let approval = approval_json(&sk.public_key(), &sk.sign(&msg), &nonce);
+        assert_eq!(approve_with(&approval, &creds, &me, &approval_verifier(), None), Ok(()));
+        let e = approve_with(&approval, &creds, &me, &approval_verifier(), None).unwrap_err();
         assert!(e.contains("already used or expired"), "{e}");
+        let unknown = approval_json(&sk.public_key(), &sk.sign(&msg), &[7; 32]);
+        assert!(approve_with(&unknown, &creds, &me, &approval_verifier(), None).is_err(), "a challenge never issued");
+    }
+
+    /// An approval that does not verify never touches the challenge: the
+    /// person can still approve with it afterwards.
+    #[test]
+    fn a_bad_approval_leaves_the_challenge_unspent() {
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::generate().unwrap();
+        let sk = phrase.signing_key();
+        let creds = [cred(CredKind::Phrase, sk.public_key())];
+        let me = [1; 32];
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
+        let other = filament_peerloop::access_gate::lockdown_off_message(&nonce, &[2; 32]);
+        let bad = approval_json(&sk.public_key(), &sk.sign(&other), &nonce);
+        assert!(approve_with(&bad, &creds, &me, &approval_verifier(), None).is_err());
+        assert!(filament_peerloop::access_gate::lockdown_challenge_pending(&nonce, None), "a bad approval spent the challenge");
+        let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
+        let good = approval_json(&sk.public_key(), &sk.sign(&msg), &nonce);
+        assert_eq!(approve_with(&good, &creds, &me, &approval_verifier(), None), Ok(()), "the challenge still works after a bad try");
+        // Another requester never gets this device's own challenge.
+        let other_nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
+        let other_msg = filament_peerloop::access_gate::lockdown_off_message(&other_nonce, &me);
+        let by_link = approval_json(&sk.public_key(), &sk.sign(&other_msg), &other_nonce);
+        assert!(approve_with(&by_link, &creds, &me, &approval_verifier(), Some("link-a")).is_err());
+    }
+
+    /// A passkey approves lockdown off only with user verification: a touch
+    /// alone (a synced or software passkey with no biometric or PIN) is
+    /// refused, as on the phone's ask path.
+    #[test]
+    fn lockdown_off_needs_user_verification() {
+        use crate::owner_proof::{gen_p256, sign_webauthn_assertion};
+        let (kp, comp) = gen_p256();
+        let key = PublicKey { alg: tunlion_objects::Alg::P256, key: comp.to_vec() };
+        let creds = [CredentialSummary { alg: "p256", ..cred(CredKind::Passkey, key.clone()) }];
+        let me = [1; 32];
+        let nonce = [4; 32];
+        let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
+        let approval = |flags: u8| {
+            let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &tunlion_owner_proof::challenge(&msg), flags, 1);
+            let (signer, sig, _) =
+                crate::owner_proof::verify_and_encode_assertion(&tunlion_owner_proof::OwnerVerifier { rp: tunlion_owner_proof::webauthn::RelyingParty::tunlion(), check: tunlion_owner_proof::webauthn::UserCheck::Presence }, &msg, &a, 0).unwrap();
+            approval_json(&signer, &sig, &nonce)
+        };
+        assert_eq!(check_approval(&creds, &approval_verifier(), &msg, &approval(0x05)), Ok(()), "presence and verification");
+        let e = check_approval(&creds, &approval_verifier(), &msg, &approval(0x01)).unwrap_err();
+        assert!(e.contains("does not verify"), "a touch alone: {e}");
     }
 
     /// Garbage sent before the real approval spends nothing: the challenge

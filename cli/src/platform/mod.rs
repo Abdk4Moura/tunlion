@@ -16,6 +16,9 @@ mod service;
 mod utun_helper;
 /// The Touch ID helper process; its own arms live here, never in the caller.
 pub(crate) mod touchid;
+/// Catching SIGINT and SIGTERM for an open ask; whether stdin is a pipe.
+mod interrupts;
+pub(crate) use interrupts::{InterruptCatch, catch_interrupts, stdin_is_held_pipe};
 /// The roaming key helper process (security keys and phones), Linux and macOS.
 pub(crate) mod fido;
 #[cfg(test)]
@@ -149,6 +152,8 @@ fn daemon_login_env() -> (Option<String>, Option<PathBuf>, Option<String>) {
 impl Paths {
     /// Config directory root.
     pub fn config_dir() -> PathBuf {
+        #[cfg(test)]
+        audit_unlocked_config_read();
         if let Ok(d) = std::env::var("TUNLION_CONFIG_DIR") {
             return PathBuf::from(d);
         }
@@ -1957,4 +1962,34 @@ pub fn install_updated_helpers(exe: &std::path::Path, helpers: Vec<(&'static str
     }
     #[cfg(not(unix))]
     let _ = (exe, helpers);
+}
+
+/// Test guard: a test must not read the process config directory unless it holds
+/// the config lock (`lock_test_config` / `scratch_config_dir`). Another test's
+/// config would otherwise leak in and flake it. Only a test-harness thread is
+/// checked (its name is the test path); background threads run while their test
+/// still holds the lock. Detection is best-effort in parallel runs, where a lock
+/// held by another test hides a miss, and exact with `TUNLION_CFG_AUDIT=1` and
+/// `--test-threads=1` (the main thread then runs the tests; the audit prints
+/// each unlocked read instead of panicking). a test that re-runs this binary as a helper
+/// sets `TUNLION_TEST_SUBPROCESS` for the child, which has its own config dir.
+#[cfg(test)]
+fn audit_unlocked_config_read() {
+    let audit = std::env::var_os("TUNLION_CFG_AUDIT").is_some();
+    let thread = std::thread::current();
+    let Some(name) = thread.name().filter(|n| n.contains("::") || (audit && *n == "main")) else { return };
+    if std::env::var_os("TUNLION_TEST_SUBPROCESS").is_some() {
+        return;
+    }
+    let free = match crate::tests::TEST_CONFIG_LOCK.get() {
+        None => true,
+        Some(m) => !matches!(m.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+    };
+    if free {
+        if audit {
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("CFG-AUDIT-UNLOCKED {name}\n").as_bytes());
+        } else {
+            panic!("test {name} reads the config dir without holding the config lock; take crate::tests::scratch_config_dir(..)");
+        }
+    }
 }

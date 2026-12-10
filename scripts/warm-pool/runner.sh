@@ -55,7 +55,7 @@ export CARGO_TARGET_DIR="$POOL/target"
 export CARGO_INCREMENTAL=1
 export CARGO_TERM_COLOR=never
 unset CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG
-# nextest: stop after a minute on a hung test instead of the job timeout.
+# A hung test is killed by nextest after WARM_POOL_TEST_TIMEOUT_S (fast_lane_exec.py).
 export NEXTEST_HIDE_PROGRESS_BAR=1
 
 now() { date +%s.%N; }

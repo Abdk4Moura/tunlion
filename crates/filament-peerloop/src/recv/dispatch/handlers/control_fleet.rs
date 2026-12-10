@@ -2,9 +2,21 @@
 
 use super::*;
 
+/// A link nonce as peers send it: standard base64, padding optional (what
+/// `filament_overlay::unb64` reads), decoded here so fleet admission does not
+/// need the overlay crate.
+#[cfg(any(feature = "mesh", feature = "fleet"))]
+fn nonce_from_b64(s: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(s.trim_end_matches('='))
+        .map_err(|e| anyhow!("bad base64 nonce: {e}"))
+}
+
 impl RecvLoop<'_> {
-    /// `Some("l3-nonce")`.
-    #[cfg(feature = "mesh")]
+    /// `Some("l3-nonce")`: the challenge a fleet hello is bound to on a link
+    /// without an exporter. Fleet admission needs it with or without the L3
+    /// overlay; only the announce below is the overlay's.
+    #[cfg(any(feature = "mesh", feature = "fleet"))]
     pub(in crate::recv::dispatch) async fn on_l3_nonce(
         &mut self,
         pid: String,
@@ -27,13 +39,14 @@ impl RecvLoop<'_> {
                 ..
             },
             mesh: MeshState {
+                #[cfg_attr(not(feature = "mesh"), allow(unused_variables))]
                 ref l3,
                 ..
             },
             ..
         } = *self;
         let conn = &mut **conn;
-        match v["nonce"].as_str().map(unb64) {
+        match v["nonce"].as_str().map(nonce_from_b64) {
             // A challenge is answered only when the peer chose it:
             // one equal to a nonce we issued is refused and nothing
             // is bound or signed from it (recv/fleet_bind.rs).
@@ -274,13 +287,15 @@ impl RecvLoop<'_> {
                     }
                 }
                 #[cfg(feature = "mesh")]
-                let own_device_pub: Option<[u8; 32]> = host.overlay_pubkey().ok();
+                let own_overlay: Option<[u8; 32]> = host.overlay_pubkey().ok();
                 #[cfg(not(feature = "mesh"))]
-                let own_device_pub: Option<[u8; 32]> = None;
+                let own_overlay: Option<[u8; 32]> = None;
+                // Known in every build, the fleet-only Android core included.
+                let own_cert_key: Option<[u8; 32]> = ports.identity.local_device_cert().map(|c| c.device_pub);
                 match verdict {
                     // A verified hello carrying this device's own key
                     // is never admitted as a peer.
-                    Ok(ok) if fleet_bind::is_own_device(&ok.device_pub, own_device_pub) => {
+                    Ok(ok) if fleet_bind::is_own_hello(&ok.device_pub, own_overlay, own_cert_key) => {
                         fleet_unlisted_hellos.remove(&pid);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: {}",
@@ -1473,5 +1488,21 @@ mod tests {
 
         assert!(record_verified_announce_if(&mut l3_verified, &pid, &ann, good_cb, true));
         assert_eq!(l3_verified.get(&pid).copied(), Some(id.public_key_bytes()));
+    }
+}
+
+#[cfg(all(test, any(feature = "mesh", feature = "fleet")))]
+mod nonce_tests {
+    use super::nonce_from_b64;
+    use base64::Engine as _;
+
+    #[test]
+    fn a_nonce_reads_padded_or_not() {
+        let n: Vec<u8> = (0u8..32).collect();
+        let padded = base64::engine::general_purpose::STANDARD.encode(&n[..31]);
+        assert!(padded.ends_with('='));
+        assert_eq!(nonce_from_b64(&padded).unwrap(), n[..31].to_vec());
+        assert_eq!(nonce_from_b64(padded.trim_end_matches('=')).unwrap(), n[..31].to_vec());
+        assert!(nonce_from_b64("not base64!").is_err());
     }
 }

@@ -47,6 +47,8 @@ fn routes(arm: &str, call: &str) {
     assert_eq!(src().matches(call).count(), 1, "{call} is called once");
 }
 const OWN_GUARD: &str = concat!("is_own", "_device(");
+// The fleet-hello arm's own-key guard also checks this device's certificate key.
+const HELLO_OWN_GUARD: &str = concat!("is_own", "_hello(");
 // Admission in the hello arm goes through `admit_verified_fleet_hello`,
 // which is the only caller of `admit_fleet` in this module.
 const ADMIT: &str = concat!("admit_verified", "_fleet_hello(");
@@ -140,7 +142,7 @@ fn a_reflected_challenge_is_refused_before_it_is_stored() {
 fn our_own_key_is_refused_before_admission() {
     routes(HELLO_ARM, HELLO_CALL);
     let (arm, body) = method(HELLO_FN);
-    let guard = arm + body.find(OWN_GUARD).expect("own-key guard in the fleet-hello arm");
+    let guard = arm + body.find(HELLO_OWN_GUARD).expect("own-key guard in the fleet-hello arm");
     let admit = arm + body.find(ADMIT).expect("admission in the fleet-hello arm");
     assert!(guard < admit, "the own-key guard must precede admission");
     // And nothing in this module admits a link any other way: the one

@@ -136,6 +136,8 @@ pub(crate) fn report(
         devices: api::DeviceCounts { online, total: counted.len() as u32 },
         ending_soon,
         ok: true,
+        owner_asks: vec![],
+        phone_available: false,
         verb: "requests".to_string(),
     }
 }
@@ -156,7 +158,17 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
             crate::load_requests().into_iter().filter(|r| r.status != "pending" || !crate::request_covered(r, now)).collect();
         (perms, requests)
     });
-    let r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
+    let mut r = report(&requests, crate::devices_store_snapshot().as_deref(), &devices, &perms, now);
+    // "Ask my phone": this device's own asks, and whether a phone can
+    // receive one (design spec 10.5, 10.9).
+    let dir = crate::settings::config_dir();
+    r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
+    r.phone_available = crate::phone_ask::phone_can_receive(&dir);
+    // A request this device can answer as the owner lists the phone first
+    // when a phone can receive the ask (10.5).
+    for a in r.access_requests.iter_mut().filter(|a| !a.proofs.is_empty()) {
+        a.proofs = crate::phone_ask::proofs_with_phone(std::mem::take(&mut a.proofs), r.phone_available);
+    }
     crate::ui::json_out(&serde_json::to_value(&r)?);
     Ok(())
 }

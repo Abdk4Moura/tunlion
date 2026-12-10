@@ -221,7 +221,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --profile ci-test --locked --test cli_integration l3_state_cli:: -- --nocapture | tee "$RUNNER_TEMP/l3-state-cli.log"
-          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/l3-state-cli.log"
+          grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/l3-state-cli.log"
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -704,6 +704,24 @@ jobs:
           set -euo pipefail
           cargo nextest run --cargo-profile ci-test --locked --no-fail-fast -p tunlion-peerloop --features l3
           cargo test --profile ci-test --locked --doc -p tunlion-peerloop --features l3
+      # A published port must answer on the IPv4 AND the IPv6 overlay address
+      # on a real kernel TUN: mesh DNS answers a device name with both, and a
+      # client tries the IPv4 answer first. Root and /dev/net/tun, so the test
+      # is `#[ignore]` above; only the built test binary runs under sudo (no
+      # root-owned files in target/). `--exact` plus the "1 passed" check stop
+      # a renamed test from turning this into an empty, green filter.
+      - name: Expose on both overlay families on a real kernel (root, TUN)
+        run: |
+          set -euo pipefail
+          exe=$(cargo test --profile ci-test --locked -p tunlion-peerloop --features l3 --lib --no-run --message-format=json \
+                | jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .executable!=null) | .executable' \
+                | tail -1)
+          echo "test binary: $exe"
+          [ -x "$exe" ]
+          sudo env TUNLION_KERNEL_RIG=1 "$exe" --ignored --exact --nocapture \
+            l3::peerlink_tests::a_published_port_answers_on_both_families_on_a_real_kernel 2>&1 | tee /tmp/kernel-expose.log
+          grep -q 'test result: ok. 1 passed' /tmp/kernel-expose.log
+          grep -c 'published port answered on' /tmp/kernel-expose.log | grep -qx 2
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats

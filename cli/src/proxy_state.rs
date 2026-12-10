@@ -118,6 +118,7 @@ mod tests {
 
     #[test]
     fn the_curl_line_names_the_token_path_and_never_a_token() {
+        let _cfg = crate::tests::scratch_config_dir("the_curl_line_names_the_token_path_and_n");
         let i = info();
         let line = curl_line(&i);
         assert!(line.starts_with("curl -x \"socks5h://tunlion:$(cat '"), "{line}");
@@ -136,6 +137,7 @@ mod tests {
 
     #[test]
     fn status_and_hint_lines_say_how_to_use_it() {
+        let _cfg = crate::tests::scratch_config_dir("status_and_hint_lines_say_how_to_use_it");
         let i = info();
         let lines = status_lines(&i).join("\n");
         assert!(lines.contains("127.0.0.1:1080"), "{lines}");
