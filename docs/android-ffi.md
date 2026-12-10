@@ -319,6 +319,30 @@ For a signed own-device invitation, `JoinResult.owner_consent` carries the
 question the app must put to this device's person, word for word; `None`
 otherwise. The join holds the inviter without recording it.
 
+`join_code(code, name, timeout) -> JoinResult`
+
+Joins by a spoken pairing code another device shows (`tunlion add`), as the
+claimer, through the shared pairing driver (`filament-peerloop::pair`) on this
+Core's engine slot. Blocking; call it off the UI thread. `timeout` is the
+whole budget in seconds and defaults to 300: when the other side asks its
+person whether this phone is one of their devices, the phone waits for that
+answer. The code is checked before any network work (at most 128 characters,
+words and a nameplate of at least four digits; an invitation or a 2 or 3 digit
+transfer code is refused with `Usage`), and it never appears in an error or a
+log line. `name` is the name this phone shows the other device.
+
+A plain code pairs the two devices: `JoinResult.name` is the name the other
+device is filed under here, `ceiling` and `expires` are what this phone lets
+it do and until when, `owner_name` is empty and `owner_consent` is `None`. An
+own-device code (`add --for device` on the owner's device) certifies this
+phone with that owner's key: `owner_consent` then carries the question worded
+as the other device's claim ("The other device says its owner is ..."), held
+until the person answers it through `answer_owner` with this result's
+`device_pub`. The inviter it holds is only the device the ceremony ran with:
+a grant naming another device of the same owner is never held. A wrong or
+spent code is `Refused`; no answer in time is `Unreachable`; `cancel` is
+`Cancelled`. A code that grants temporary access is refused: this API pairs.
+
 `answer_owner(device_pub, yes) -> OwnerAnswer`
 
 The person's answer to `owner_consent`, bound to the join it was asked about

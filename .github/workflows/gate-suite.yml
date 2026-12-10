@@ -99,6 +99,14 @@
 #                              and a blank Core joins it through
 #                              `Core::join_invitation`: preview, stored transfer
 #                              ceiling, local cert/name, and the owner's record
+#   pair-golden-gates.sh       both sides of a code pairing print exactly
+#                              the recorded goldens (cli/tests/golden/pair):
+#                              the guard on the pairing driver's move
+#   core-code-join-gates.sh    a Core joins a real CLI creator's spoken code
+#                              through `Core::join_code`: a plain pair recorded
+#                              on both sides, an own-device code held for the
+#                              person's answer, a wrong code refused, and the
+#                              code nowhere in the joiner's output or files
 #   promote-mbb-gates.sh       a code transfer starts on the WebRTC link the
 #                              ceremony authenticated instead of waiting for
 #                              direct QUIC, moves to QUIC mid-file at a frame
@@ -176,6 +184,9 @@ on:
       - 'cli/tests/core-receive-relay-nat-gates.sh'
       - 'cli/tests/core-send-e2e-gates.sh'
       - 'cli/tests/core-invitation-join-gates.sh'
+      - 'cli/tests/core-code-join-gates.sh'
+      - 'cli/tests/pair-golden-gates.sh'
+      - 'cli/tests/golden/pair/**'
       - 'cli/tests/demo-gates.sh'
       - 'cli/tests/pair-bystander-gates.sh'
       - 'cli/tests/promote-mbb-gates.sh'
@@ -336,15 +347,15 @@ jobs:
         run: cargo build --profile ci-test --locked
 
       # The library receiver, sender and joiner arms of the core E2E gates
-      # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`);
-      # the core-web shard runs them.
+      # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`,
+      # `join-code`); the core-web shard runs them.
       - name: Build Core E2E helpers
-        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation
+        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-code
 
       - name: Stage
         run: |
           mkdir -p gate-bins
-          for b in tunlion receive-code send-code join-invitation; do
+          for b in tunlion receive-code send-code join-invitation join-code; do
             cp "target/ci-test/$b" "gate-bins/$b"
           done
           sha256sum gate-bins/*
