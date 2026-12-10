@@ -60,6 +60,10 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
     // BiometricPrompt with a Keystore CryptoObject (the sealed recovery copy).
     implementation("androidx.biometric:biometric:1.1.0")
+    // biometric 1.1.0 brings fragment 1.2.5, whose FragmentActivity refuses the Activity Result
+    // API's request codes ("Can only use lower 16 bits"): every picker and permission launcher
+    // crashed. A current fragment hands them to the activity's result registry.
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
     // The recovery sheet goes to the system print dialog, nowhere else.
     implementation("androidx.print:print:1.0.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")

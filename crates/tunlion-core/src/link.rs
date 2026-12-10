@@ -102,6 +102,83 @@ impl Core {
     }
 }
 
+/// How long `devices` waits for the engine's link snapshot: an in-process
+/// read of the link table, so a slow answer means a busy loop, not a peer.
+const LIVE_SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The devices the running engine holds a present link to, by authenticated
+/// device key (hex) and by verified name: the engine's passive snapshot
+/// (`ListWarm`), the one `tunlion devices` reads for "online". It probes no
+/// peer and sends nothing. Empty when no engine runs or it does not answer
+/// within [`LIVE_SNAPSHOT_WAIT`]: unknown, never offline.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveLinks {
+    pub keys: std::collections::BTreeSet<String>,
+    pub names: std::collections::BTreeSet<String>,
+}
+
+impl Core {
+    pub(crate) fn live_links(&self) -> LiveLinks {
+        #[cfg(unix)]
+        {
+            let Some(tx) = self.control.sender() else { return LiveLinks::default() };
+            let handle = self
+                .runtime
+                .lock()
+                .ok()
+                .and_then(|runtime| runtime.as_ref().map(|runtime| runtime.handle().clone()));
+            let Some(handle) = handle else { return LiveLinks::default() };
+            list_warm_through(&tx, &handle).map(|line| live_links_from_reply(&line)).unwrap_or_default()
+        }
+        #[cfg(not(unix))]
+        {
+            LiveLinks::default()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn list_warm_through(
+    tx: &tokio::sync::mpsc::UnboundedSender<filament_peerloop::control::Req>,
+    handle: &tokio::runtime::Handle,
+) -> Option<String> {
+    use filament_peerloop::control::{Req, ReqKind};
+    use std::io::{BufRead, Read};
+
+    let (mine, theirs) = std::os::unix::net::UnixStream::pair().ok()?;
+    theirs.set_nonblocking(true).ok()?;
+    let sock = {
+        let _entered = handle.enter();
+        tokio::net::UnixStream::from_std(theirs).ok()?
+    };
+    tx.send(Req { kind: ReqKind::ListWarm, sock }).ok()?;
+    mine.set_read_timeout(Some(LIVE_SNAPSHOT_WAIT)).ok()?;
+    let mut line = String::new();
+    match std::io::BufReader::new(mine).take(1 << 20).read_line(&mut line) {
+        Ok(n) if n > 0 => Some(line),
+        _ => None,
+    }
+}
+
+/// The engine's `ListWarm` reply as the keys and names it lists. Pure.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn live_links_from_reply(line: &str) -> LiveLinks {
+    let mut out = LiveLinks::default();
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return out };
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        return out;
+    }
+    for link in v.get("links").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(k) = link.get("key").and_then(Value::as_str) {
+            out.keys.insert(k.to_ascii_lowercase());
+        }
+        if let Some(n) = link.get("name").and_then(Value::as_str) {
+            out.names.insert(n.to_string());
+        }
+    }
+    out
+}
+
 /// Hand the engine loop on `tx` one `Ping` for `name` and read its one-line
 /// reply. `None` when the loop is gone. The engine's half of the socket is
 /// registered on `handle`, the runtime the loop runs on.
@@ -166,6 +243,17 @@ mod tests {
         let core = Core::open(root.path()).unwrap();
         assert_eq!(core.probe("beta").unwrap(), LinkProbe::NotRunning);
         assert_eq!(core.status().unwrap().engine, EngineState::NotLinked);
+    }
+
+    #[test]
+    fn a_link_snapshot_reads_keys_and_names_and_nothing_else() {
+        let line = r#"{"ok":true,"links":[{"name":"dovm","warm":true,"key":"AB12"},{"name":"nas","warm":true,"key":null}]}"#;
+        let live = live_links_from_reply(line);
+        assert!(live.keys.contains("ab12"));
+        assert!(live.names.contains("dovm") && live.names.contains("nas"));
+        assert_eq!(live.keys.len(), 1);
+        assert_eq!(live_links_from_reply(r#"{"ok":false,"error":"x"}"#), LiveLinks::default());
+        assert_eq!(live_links_from_reply("not json"), LiveLinks::default());
     }
 
     #[test]

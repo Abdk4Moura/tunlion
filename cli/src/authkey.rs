@@ -1,4 +1,4 @@
-//! Reading an auth key without putting it in argv.
+//! Reading a join key without putting it in argv.
 //!
 //! `tunlion add --for runner --out key` still works, and a file on disk is the
 //! right answer when a secret manager mounts one. The friction is that a CI box
@@ -8,8 +8,8 @@
 //! command without making the key an argument: argv lands in `ps` output and in
 //! shell history, and env vars do not.
 //!
-//! Precedence: an explicit `--auth-key-file` (or `-` for stdin) wins, then
-//! `TUNLION_AUTH_KEY`. The value is trimmed and held in `Zeroizing` so it does
+//! Precedence: an explicit `--join-key-file` (or `-` for stdin) wins, then
+//! `TUNLION_JOIN_KEY`. The value is trimmed and held in `Zeroizing` so it does
 //! not linger in a freed buffer.
 
 use anyhow::{bail, Context, Result};
@@ -17,9 +17,9 @@ use std::io::Read;
 use std::path::Path;
 use zeroize::Zeroizing;
 
-/// The one environment variable a key (an auth key or an invitation) is read
+/// The one environment variable a key (a join key or an invitation) is read
 /// from when no file is named.
-pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_AUTH_KEY";
+pub(crate) const AUTH_KEY_ENV: &str = "TUNLION_JOIN_KEY";
 
 /// The material, if any, from the explicit path (or stdin for `-`), else from
 /// the environment. `Ok(None)` means "no key was offered", not an error.
@@ -29,11 +29,11 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
             let mut s = String::new();
             std::io::stdin()
                 .read_to_string(&mut s)
-                .context("read the auth key from stdin")?;
+                .context("read the join key from stdin")?;
             s
         } else {
             std::fs::read_to_string(path)
-                .with_context(|| format!("read the auth key from {}", path.display()))?
+                .with_context(|| format!("read the join key from {}", path.display()))?
         };
         return Ok(Some(clean(raw)?));
     }
@@ -44,7 +44,7 @@ pub(crate) fn from_env_or_file(explicit: Option<&Path>) -> Result<Option<Zeroizi
 /// The key `main` took out of the environment, if any.
 static TAKEN_FROM_ENV: std::sync::OnceLock<Option<Zeroizing<String>>> = std::sync::OnceLock::new();
 
-/// Read `TUNLION_AUTH_KEY` once and remove it from this process's
+/// Read `TUNLION_JOIN_KEY` once and remove it from this process's
 /// environment, so no daemon or child started from here inherits it
 /// (`/proc/<pid>/environ` of a detached daemon would hold it for its life).
 /// Called first thing in `main_inner`, before any runtime or other thread
@@ -73,7 +73,7 @@ pub(crate) fn from_env_value(raw: Option<String>) -> Result<Option<Zeroizing<Str
 pub(crate) fn clean(raw: String) -> Result<Zeroizing<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("the auth key is empty");
+        bail!("the join key is empty");
     }
     Ok(Zeroizing::new(trimmed.to_string()))
 }
@@ -89,14 +89,14 @@ mod tests {
     }
 
     #[test]
-    fn only_tunlion_auth_key_is_read_from_the_environment() {
-        assert_eq!(super::AUTH_KEY_ENV, "TUNLION_AUTH_KEY");
+    fn only_tunlion_join_key_is_read_from_the_environment() {
+        assert_eq!(super::AUTH_KEY_ENV, "TUNLION_JOIN_KEY");
         assert!(super::from_env_value(None).unwrap().is_none());
         assert!(super::from_env_value(Some("  ".into())).unwrap().is_none());
         // No source file in the CLI or the peer loop names an older spelling
         // outside its test module. The needles are built so this file does
         // not match itself.
-        let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE")];
+        let old = [concat!("TUNLION_", "AUTHKEY"), concat!("TUNLION_", "INVITE"), concat!("TUNLION_", "AUTH_KEY")];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut scanned = 0usize;
         let mut hits = Vec::new();
@@ -130,6 +130,73 @@ mod tests {
         let entry = main.find("fn main_inner()").unwrap();
         assert!(entry < take && take < rt, "taken in main_inner before the runtime");
         assert!(!include_str!("dispatch.rs").replace("\r\n", "\n").contains(concat!("remove_var(crate::authkey::", "AUTH_KEY_ENV)")));
+    }
+
+    /// The old verbs, flags and environment name are gone with no aliases, so
+    /// a script, gate, help line or UI string that still uses one fails for
+    /// real. This scans everything that invokes or prints them, so a branch
+    /// that brings one back is red here instead of broken on main. The
+    /// needles are built so this file does not match itself.
+    #[test]
+    fn no_source_uses_the_old_key_verbs_flags_or_env() {
+        let verbs = [concat!("key", " create"), concat!("key", " revoke"), concat!("keys", " --json")];
+        let exact = [
+            concat!("\"key\"", ", \"create\""),
+            concat!("\"key\"", ".into(), \"create\""),
+            concat!("\"key\"", ", \"revoke\""),
+            concat!("tunlion ", "keys --"),
+            concat!("tunlion ", "keys`"),
+            concat!("\"keys\"", ", \"--json\""),
+            concat!("--auth", "-key"),
+            concat!("TUNLION_", "AUTH_KEY"),
+        ];
+        let hits_in = |line: &str| -> Vec<&str> {
+            let mut h: Vec<&str> = exact.iter().copied().filter(|n| line.contains(n)).collect();
+            for v in verbs {
+                for (i, _) in line.match_indices(v) {
+                    let before = line[..i].chars().next_back().unwrap_or(' ');
+                    let after = line[i + v.len()..].chars().next().unwrap_or(' ');
+                    if " `'\"(".contains(before) && !after.is_alphanumeric() {
+                        h.push(v);
+                    }
+                }
+            }
+            h
+        };
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let dirs = [
+            "cli/src", "cli/tests", "cli/skills", "crates", "desktop", "android/app/src", "lab", "scripts",
+            ".github/workflows", "docs", "frontend/src", "frontend/public",
+        ];
+        let exts = ["rs", "sh", "py", "md", "yml", "yaml", "slint", "kt", "ps1", "json", "html", "ts", "tsx"];
+        let skip = ["docs/archive", "target", "node_modules", "build", ".gradle"];
+        let (mut scanned, mut hits) = (0usize, Vec::new());
+        let mut stack: Vec<std::path::PathBuf> = dirs.iter().map(|d| repo.join(d)).filter(|p| p.exists()).collect();
+        stack.push(repo.join("README.md"));
+        while let Some(p) = stack.pop() {
+            let rel = p.strip_prefix(&repo).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                if skip.iter().any(|s| rel == *s || rel.ends_with(&format!("/{s}"))) {
+                    continue;
+                }
+                for e in std::fs::read_dir(&p).unwrap() {
+                    stack.push(e.unwrap().path());
+                }
+                continue;
+            }
+            if !p.extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            scanned += 1;
+            for (n, line) in text.lines().enumerate() {
+                for h in hits_in(line) {
+                    hits.push(format!("{rel}:{}: {h}", n + 1));
+                }
+            }
+        }
+        assert!(scanned > 500, "scanned only {scanned} files");
+        assert!(hits.is_empty(), "the old spelling is gone (use join-key, join-keys, --join-key, TUNLION_JOIN_KEY):\n{}", hits.join("\n"));
     }
 
     #[test]

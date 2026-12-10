@@ -96,7 +96,7 @@ pub(crate) struct Known {
     pub(crate) name: String,
     pub(crate) key: Option<[u8; 32]>,
     /// The name a request for this device is sent under, when it is not
-    /// `name`: the key name of a member through an auth key that a local
+    /// `name`: the key name of a member through a join key that a local
     /// record names but no pairing proves (the daemon places it by its key).
     pub(crate) addr: Option<String>,
 }
@@ -107,7 +107,7 @@ impl Known {
     }
 }
 
-/// The access store's members through an auth key, other than this device;
+/// The access store's members through a join key, other than this device;
 /// empty when this device holds no access store.
 pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMember> {
     use filament_peerloop::access_store::PersistentAccessStore;
@@ -169,7 +169,7 @@ pub(crate) fn known_from(
 
 /// Every device this machine knows: each stored record (with or without a
 /// pair secret), each sibling on the owner-signed roster, and each device
-/// that is a member of this mesh through an auth key.
+/// that is a member of this mesh through a join key.
 pub(crate) fn known_devices() -> Vec<Known> {
     let records: Vec<serde_json::Value> = std::fs::read_to_string(crate::devices_store::devices_path())
         .ok()
@@ -239,7 +239,7 @@ pub(crate) fn resolve_arg_in(input: &str, known: &[Known]) -> Result<String> {
 }
 
 /// Is `name` (as resolved) a device known here only as a member through an
-/// auth key: no pair secret, no roster entry? Such a device is reached only
+/// join key: no pair secret, no roster entry? Such a device is reached only
 /// over the link the daemon holds with it.
 pub(crate) fn is_key_member_only(name: &str) -> bool {
     if crate::devices_load().iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {

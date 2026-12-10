@@ -70,7 +70,7 @@ pub mod files;
 pub mod fleet;
 #[cfg(feature = "dispatch")]
 pub mod fleet_bind;
-#[cfg(all(feature = "dispatch", feature = "mesh", feature = "fleet"))]
+#[cfg(all(feature = "dispatch", feature = "fleet"))]
 pub mod fleet_rv;
 #[cfg(feature = "dispatch")]
 pub mod identity;

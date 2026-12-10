@@ -214,10 +214,10 @@ impl AuthKeyToken {
         let trimmed = raw.trim();
         let body = trimmed
             .strip_prefix(TLK_PREFIX)
-            .ok_or_else(|| anyhow!("auth key must start with {TLK_PREFIX}"))?;
-        let bytes = b58_decode(body).context("decode auth key token")?;
+            .ok_or_else(|| anyhow!("join key must start with {TLK_PREFIX}"))?;
+        let bytes = b58_decode(body).context("decode join key token")?;
         if bytes.len() != 24 {
-            bail!("auth key payload must be 24 bytes, got {}", bytes.len());
+            bail!("join key payload must be 24 bytes, got {}", bytes.len());
         }
         let mut key_id = [0u8; 8];
         let mut secret = [0u8; 16];
@@ -229,7 +229,7 @@ impl AuthKeyToken {
     pub fn keypair(&self) -> Result<Ed25519KeyPair> {
         let seed = authkey_seed(&self.key_id, &self.secret);
         Ed25519KeyPair::from_seed_unchecked(&seed)
-            .map_err(|_| anyhow!("failed to derive Ed25519 key from auth key secret"))
+            .map_err(|_| anyhow!("failed to derive Ed25519 key from join key secret"))
     }
 
     pub fn public_key(&self) -> Result<[u8; 32]> {
@@ -379,7 +379,7 @@ impl AuthKeySummary {
     /// Why a new device may not redeem this key, if it may not.
     pub fn refusal(&self) -> Option<&'static str> {
         if !self.signer_live {
-            Some("unknown auth key")
+            Some("unknown join key")
         } else if self.revoked {
             Some("this key was revoked")
         } else if self.expired {
@@ -584,7 +584,7 @@ fn key_refusal(
 ) -> Option<&'static str> {
     with_engine(store, Some(self_key), local_state, clock_now, |engine, now| {
         if !engine.owner_enrolled(&device_id(self_key)) {
-            return Some("this device cannot admit auth keys");
+            return Some("this device cannot admit join keys");
         }
         let kid = key_id_str(key_id);
         let summary = summarize_keys(store, engine, now)
@@ -592,7 +592,7 @@ fn key_refusal(
             .filter(|k| k.key_id == kid)
             .find(|k| k.signer_live);
         match summary {
-            None => Some("unknown auth key"),
+            None => Some("unknown join key"),
             Some(k) => k.refusal(),
         }
     })
@@ -639,10 +639,10 @@ impl AdmitterState {
     ) -> Value {
         self.prune(now);
         let Some(key_id) = v.get("key_id").and_then(Value::as_str).and_then(parse_key_id) else {
-            return make_deny_msg("malformed auth key request");
+            return make_deny_msg("malformed join key request");
         };
         let Some(device) = v.get("device").and_then(Value::as_str).and_then(parse_device_id) else {
-            return make_deny_msg("malformed auth key request");
+            return make_deny_msg("malformed join key request");
         };
         // Only a token holder gets a challenge (and so a slot), or learns
         // anything about the key's standing: the hello must verify against
@@ -700,7 +700,7 @@ impl AdmitterState {
     ) -> Value {
         self.prune(now);
         let Some(ch) = self.pending.remove(pid) else {
-            return make_deny_msg("no pending auth key challenge");
+            return make_deny_msg("no pending join key challenge");
         };
         let key_id = v.get("key_id").and_then(Value::as_str).and_then(parse_key_id);
         let nonce = v.get("nonce").and_then(Value::as_u64);
@@ -1162,7 +1162,7 @@ pub fn due_ephemeral_departures(
 pub const KEY_USED_UP: &str = "this key was used up";
 /// Why a key-joined device's membership ended: it left, its key expired or
 /// was revoked, or its admission lapsed.
-pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its auth key ended";
+pub const KEY_MEMBERSHIP_ENDED: &str = "this device's membership through its join key ended";
 /// Why a key-joined device's membership ended: a member recorded its departure
 /// (it left, or it went unheard long enough for a member to record the leave).
 pub const KEY_LEFT: &str = "this device left the mesh";
@@ -1740,7 +1740,7 @@ mod tests {
         ps.insert_signed(&rec2).unwrap();
         ps.insert_signed(&sign_phrase(&mesh.phrase, Object::Freeze { device: adm })).unwrap();
         let (deny, _) = redeem(&mut state, &mut ps, (&adm_kp, &adm), &tok2, (&j_kp, &j), "f", 1200);
-        assert_eq!(deny["reason"], "this device cannot admit auth keys");
+        assert_eq!(deny["reason"], "this device cannot admit join keys");
         assert!(active_authkey_channels(ps.store(), Some(&adm), ps.local_state(), 1200).is_empty());
     }
 

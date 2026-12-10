@@ -176,6 +176,13 @@ pub fn is_own_device(device_pub: &[u8; 32], own: Option<[u8; 32]>) -> bool {
     own.is_some_and(|o| &o == device_pub)
 }
 
+/// A verified hello naming this device itself: its key equals this device's
+/// overlay key (known when the mesh runs) or the device key in this device's
+/// own certificate (known in every build, the Android core included).
+pub fn is_own_hello(device_pub: &[u8; 32], overlay: Option<[u8; 32]>, cert: Option<[u8; 32]>) -> bool {
+    is_own_device(device_pub, overlay) || is_own_device(device_pub, cert)
+}
+
 /// The bindings a hello on the CURRENT link may verify against, in order: the
 /// current challenge, then live retired nonces. `bind` computes a binding from
 /// a nonce over the current link's inputs (exporter or DTLS fingerprint pair);
@@ -285,6 +292,18 @@ impl Standing {
 
 #[cfg(test)]
 mod tests {
+    /// A hello signed with this device's own key is refused also without the
+    /// mesh, where only the certificate names this device's key.
+    #[test]
+    fn a_hello_with_this_devices_own_key_is_refused_with_or_without_the_overlay() {
+        let me = [7u8; 32];
+        let other = [8u8; 32];
+        assert!(super::is_own_hello(&me, None, Some(me)), "fleet-only: the certificate's key");
+        assert!(super::is_own_hello(&me, Some(me), None), "mesh: the overlay key");
+        assert!(!super::is_own_hello(&other, None, Some(me)));
+        assert!(!super::is_own_hello(&me, None, None), "nothing known: no claim");
+    }
+
     use super::*;
     use sha2::{Digest, Sha256};
 
@@ -437,18 +456,17 @@ mod tests {
         assert!(!is_own_device(&[8u8; 32], None));
     }
 
-    /// Shipped builds carry the local overlay key wherever fleet admission is
-    /// compiled: the daemon's own-key refusals read it through the `mesh`
-    /// host API. The peerloop feature graph does NOT make `fleet` imply `mesh`;
-    /// the CLI default and tunlion-core's `fleet` enable both. A peerloop build
-    /// with `fleet` and without `mesh` fails here on purpose.
+    /// Wherever fleet admission is compiled, a hello naming this device itself
+    /// is refused: with `mesh` the overlay key names this device, and without
+    /// it (the Android core: `fleet` alone) the key in this device's own
+    /// certificate does (`is_own_hello`). The fleet-hello arm calls it before
+    /// admission (signing_call_sites::our_own_key_is_refused_before_admission).
     #[test]
-    fn fleet_builds_carry_the_local_overlay_key() {
+    fn fleet_builds_refuse_their_own_key_with_or_without_the_overlay() {
         if cfg!(feature = "fleet") {
-            assert!(
-                cfg!(feature = "mesh"),
-                "fleet without mesh: the own-key refusals have no local key and are inert"
-            );
+            let me = [5u8; 32];
+            assert!(is_own_hello(&me, None, Some(me)), "fleet without mesh: the certificate's key refuses");
+            assert!(is_own_hello(&me, Some(me), Some(me)), "fleet with mesh: refused either way");
         }
     }
 

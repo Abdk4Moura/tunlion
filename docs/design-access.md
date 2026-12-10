@@ -43,7 +43,7 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
      use (spoken or typed). For a delayed or remote guest, a device without
      owner proof makes a **long code** (the same mechanism, more words, a
      longer life and one use). It pairs the guest with that device only.
-  2. **An auth key** (section 9): pasted, one-use or reusable, created with
+  2. **A join key** (section 9): pasted, one-use or reusable, created with
      owner proof. It **enrols** whoever presents it into the key's groups.
 
   Pairing a person or guest is device layer (the device signs it). Enrolling
@@ -333,7 +333,7 @@ Pending changes (3)
 |---|---|---|
 | Let someone shell into or use *this* device; pair a guest with it | Device | access to it |
 | Answer a request for *this* device | Device | access to it (or passkey) |
-| Add or remove devices, auth keys, fleet-wide rules, link meshes | Fleet | owner proof |
+| Add or remove devices, join keys, fleet-wide rules, link meshes | Fleet | owner proof |
 | Freeze a lost device | Fleet | owner proof (Face ID on your phone) |
 | Add an owner key | Fleet | owner proof of at least its rank (never batched) |
 | Remove a passkey or the primary key; hand the owner role to a new primary | Fleet | the recovery phrase |
@@ -365,7 +365,7 @@ Freeze work-macbook-pro?
   until you decide (keep or remove each one when you remove it).
   Only your recovery phrase can lift this; to use this Mac again otherwise,
   you add it back as a new device.
-  It created 1 auth key (ci, reusable). ☑ Revoke it too
+  It created 1 join key (ci, reusable). ☑ Revoke it too
                                      [ Cancel ]  [ Freeze with Face ID ]
 ```
 
@@ -419,7 +419,7 @@ Remove work-macbook-pro
 - **Gossip.** Each device keeps a fingerprint of what it holds and compares it
   with one or two neighbours in rotation, exchanging only the differences:
   O(n) per round. Every device passes on every object it accepts (enrolments,
-  auth keys, redemptions, grants, revokes, freezes), so an object shown to one
+  join keys, redemptions, grants, revokes, freezes), so an object shown to one
   device reaches all, and detection never depends on the sender.
 
 ## 7. Posture, groups and the device view
@@ -602,11 +602,16 @@ Connect with Ana's laptop
     host answers only over LLMNR or mDNS; there, both may answer.
 - **Clock-bound expiry everywhere** ("until 21 Dec 08:27").
 
-## 9. Auth keys
+## 9. Join keys
 
-An auth key is an introduction with a lifetime, created once with owner proof.
+A join key is an introduction with a lifetime, created once with owner proof.
 A device presenting it is **enrolled** into the groups the key names, within
 its use count and expiry. It is a first-class way to join, alongside the code.
+It is for any device, your own laptop as much as a server or a CI runner: it
+lets a device join with no one at it. Whether that device becomes one of
+yours or a temporary one is a choice made when it joins, not a property of
+the key. Today a device that joins by key is a member of the key's groups,
+not one of yours; joining as one of yours by key is not built yet.
 
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.
@@ -676,15 +681,15 @@ its use count and expiry. It is a first-class way to join, alongside the code.
     sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
-- **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
+- **Lifecycle.** The key is shown once. `tl join-keys` lists keys, their uses, and
   the devices they enrolled. Revoking a key stops new joins; removing the
   devices already joined is a separate choice. Freezing a device offers to
   revoke the keys created on it.
 - **Agent flow:**
 
 ```
-tl key create --group ci --reusable --ephemeral --expires 30d   # one passkey confirmation
-tunlion up --auth-key "$TLK"                                    # no prompts
+tl join-key create --group ci --reusable --ephemeral --expires 30d   # one passkey confirmation
+tunlion up --join-key "$TLK"                                    # no prompts
 ```
 
 ## 10. Requests
@@ -827,7 +832,7 @@ meaning; flags mirror the prompts:
 
 ```
 tl join 4-river-coat
-tunlion up --auth-key "$TLK"
+tunlion up --join-key "$TLK"
 tl pair --long-code --for 1d               # a code to send a guest later
 tl allow laptops shell servers --until "2026-12-21 08:27"
 tl ask jellyfin.alice --for 2h --note "movie night"
@@ -887,7 +892,7 @@ shell into servers.
 10:04  `tl shell iphone` / `ssh` to the iPhone over the mesh → refused (an owner
        device: no grant opens a shell there, and it is explicit-only, so nothing
        unshared is reachable).
-10:05  The thief copies an auth key saved in the Mac's shell history or a CI
+10:05  The thief copies a join key saved in the Mac's shell history or a CI
        config, and starts a runner with it → it joins only the key's group (ci),
        which reaches only what ci is granted.
 10:06  Thief tries to enrol "x1" or make a new key (owner actions) → the primary
@@ -896,7 +901,7 @@ shell into servers.
        of its own and freeze your other devices (the honest risk of the
        password fallback), but it can never remove the phrase or your iPhone's
        passkey.
-10:20  Your phone: Face ID → Freeze work-macbook-pro, with "revoke the auth keys
+10:20  Your phone: Face ID → Freeze work-macbook-pro, with "revoke the join keys
        created on it" ticked → its sessions close everywhere; anything it added,
        and any key the thief added through its key, stops counting for routine
        work. A spite freeze the thief signed with the Mac's key still holds,
@@ -905,7 +910,7 @@ shell into servers.
        freeze, removal and key the thief signed with the Mac's key lapses, for
        good.
 Later  Remove permanently, choosing keep or remove for each thing it added;
-       revoke the copied auth key if it was made elsewhere, and remove the runner
+       revoke the copied join key if it was made elsewhere, and remove the runner
        it joined. Hand the owner role to the new Mac with the phrase. studio's
        history shows 10:02-10:25, so you check studio for anything planted
        inside the shell (tunlion can't undo what happens inside a shell). If the
@@ -957,7 +962,7 @@ engine:
   - no chaining, cascade, fail-closed;
   - grant witnesses, including route prefixes;
   - revoke (a strip check);
-  - auth-key joins against an independent ground truth;
+  - join-key joins against an independent ground truth;
   - liveness.
 
   The thief may take the Mac and sign with its keys, including credentials it
@@ -969,7 +974,7 @@ engine:
   removals and enrolments.
 - **Exhaustive:**
   - stolen-key enrolments, cut and kept;
-  - auth-key redemptions (forged proofs, unenrolled or cut recorders, expiry,
+  - join-key redemptions (forged proofs, unenrolled or cut recorders, expiry,
     use counts settled by recorder time);
   - batches;
   - requests (3,656 states);
@@ -1023,11 +1028,11 @@ No compatibility is kept; there are no other users.
 | The capability store (`caps.json`), CapOps, cap header and ratchet | `Grant`, `Revoke` and the engine |
 | Fleet grant sets (15-minute) and `fleet.owner_grants` | grants with lifetimes; the never switch |
 | Pair secrets as access | `Pair` is an introduction only |
-| Invitation files (`add --for … --out`, `join --invite-file`) and their joined-device refusals and hints | codes (short or long) and auth keys |
+| Invitation files (`add --for … --out`, `join --invite-file`) and their joined-device refusals and hints | codes (short or long) and join keys |
 | Roster v1 and DeviceCert v1 | `Enrol`, `Remove`, `Freeze`, credentials |
 | The ask/requests store | `Request` / `Answer` objects |
 | `identity.ed25519` on an online server | passkeys, primary devices, phrase on paper |
-| Helpers (and the earlier "admin" role) | nothing: passkeys make them unnecessary; runners join by auth key |
+| Helpers (and the earlier "admin" role) | nothing: passkeys make them unnecessary; runners join by join key |
 | The "multiple primaries" design | this document |
 | The PIN/PAKE gate, 2-of-3 voting, keep-list timelines, `tl why`, built-in groups, yearly renewals, attestation and key badges, "most restrictive wins", a general "two stories" claim | cut |
 
@@ -1088,7 +1093,7 @@ simpler.
    by QR, CTAP security keys, platform passkeys in the app), `tl pending`.
    Demo: `tl setup`; an agent queues, a human confirms.
 3. **Primitives.** The object store and gossip. It also brings:
-   - enrol, short and long codes, **auth keys** (mesh-held records, ~35-character
+   - enrol, short and long codes, **join keys** (mesh-held records, ~35-character
      tokens, redemption proofs, use counts);
    - grant, revoke, never, freeze (with its confirmation screen and key
      revocation) and unfreeze, removal with keep/remove;
@@ -1097,7 +1102,7 @@ simpler.
      them.
 
    Demo: the stolen-laptop walkthrough on the two-machine rig;
-   `tl key create` plus `tunlion up --auth-key` from an agent.
+   `tl join-key create` plus `tunlion up --join-key` from an agent.
 4. **Migration.** `tl setup` on today's fleet (section 16) and deletion of
    section 17's mechanisms. Demo: the owner's fleet migrated; the line count.
    Acceptance items from the proof models, each with a Rust test:
@@ -1185,7 +1190,7 @@ simpler.
   - **The rule:** a reconstructed key is trusted only after it has worked in a
     handshake, the immediate proof. ECQV reconstruction always yields some
     key, even from a forged certificate.
-  - **Why not for auth keys:** the holder's private key is d_U = e·k_U + r, and
+  - **Why not for join keys:** the holder's private key is d_U = e·k_U + r, and
     r depends on the issuer's private key d_CA. So a self-contained bearer token
     must carry 32 secret bytes. A mesh-held record needs only a 16-byte secret.
 
@@ -1193,4 +1198,4 @@ simpler.
 |---|---|
 | ECQV, self-contained | ~105 characters |
 | Ed25519 public key plus signature, self-contained | ~126 characters |
-| Mesh-held record (chosen for auth keys) | ~35 characters |
+| Mesh-held record (chosen for join keys) | ~35 characters |

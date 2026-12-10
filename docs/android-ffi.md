@@ -321,8 +321,8 @@ otherwise. The join holds the inviter without recording it.
 
 `join_with_key(key, name, timeout) -> JoinResult`
 
-Joins a mesh with a join key (`tlk_...`, as `tunlion up --auth-key` takes),
-through the shared auth-key join driver. The key is passed as bytes. The core
+Joins a mesh with a join key (`tlk_...`, as `tunlion up --join-key` takes),
+through the shared join-key driver. The key is passed as bytes. The core
 holds its copy in zeroized memory and never puts it in an error, a log or the
 result; the copies the binding layer makes (UniFFI, JNA) are not wiped, so the
 app should hold the key no longer than the call. A key longer than 128 bytes, or not a join key, is

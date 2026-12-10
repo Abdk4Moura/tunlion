@@ -1,6 +1,6 @@
 //! Process adapter for one `Core::join_with_key` call.
 //!
-//! Tiny on purpose: the auth-key join is the library's
+//! Tiny on purpose: the key join is the library's
 //! `recv::join_authkey::join_with_authkey`, reached through `Core`. This
 //! binary exists so a shell gate can run the real Core joiner against a real
 //! CLI owner and assert on the JSON facts.

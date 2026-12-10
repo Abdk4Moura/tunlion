@@ -55,10 +55,10 @@ COMMANDS
     unfreeze <device>      undo a freeze you did not make
     remove <device>        remove it for good, keeping what you choose of what it added
     history [device]       who used a device, checked against its hash chain
-    key create             an auth key; a device joins with `up --auth-key <token>`
-    keys                   list auth keys, their uses and the devices they joined
+    join-key create        a key any device joins with: your laptop, a server, a runner
+    join-keys              list join keys, their uses and the devices they joined
     requests               approve or deny access others asked for
-    add --for runner       a temporary key for a CI or borrowed box; it runs `tunlion join <file>` (--reuse N for several)
+    add --for runner       a key a device joins with, no one at it; it runs `tunlion join <file>` (--reuse N for several)
     status                 what the daemon is doing / recently received
   Mesh
     addr                   show your overlay address (or a device's)
@@ -193,7 +193,7 @@ pub(crate) struct Cli {
     pub(crate) color: Option<String>,
     /// JSON output (structured, parseable) where a command supports it: init,
     /// add, join, id, status, set, reach, send, receive, sync, doctor, addr,
-    /// devices, skill, requests, setup, owner, pending, key, keys, grant, grants, revoke,
+    /// devices, skill, requests, setup, owner, pending, join-key, join-keys, grant, grants, revoke,
     /// never, enrol, freeze, unfreeze, remove, history and update. Any other command refuses
     /// --json rather than mixing human text into it (update takes it with
     /// --check only).
@@ -296,16 +296,20 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         action: Option<PendingAction>,
     },
-    /// Create or revoke auth keys: a device presenting one joins your mesh
-    /// into the key's groups only (`tunlion up --auth-key <token>`).
+    /// Create or revoke join keys: any device that presents one (your own
+    /// laptop, a server, a CI runner) joins your mesh into the key's groups
+    /// only (`tunlion up --join-key-file <file>`).
     ///
-    ///   tunlion key create --group ci --reusable --ephemeral --expires 30d
-    ///   tunlion key revoke <key-id>
+    ///   tunlion join-key create --group laptops --expires 1d
+    ///   tunlion join-key create --group ci --reusable --ephemeral --expires 30d
+    ///   tunlion join-key revoke <key-id>
+    #[command(name = "join-key")]
     Key {
         #[command(subcommand)]
         action: KeyAction,
     },
-    /// List auth keys: groups, uses, expiry, and the devices each one joined.
+    /// List join keys: groups, uses, expiry, and the devices each one joined.
+    #[command(name = "join-keys")]
     Keys,
     // ── Share ───────────────────────────────────────────────────────
     /// Send files or directories to a peer (browser or CLI).
@@ -344,8 +348,8 @@ pub(crate) enum Cmd {
         /// shows no presence at all fails sooner, with exit 6 (offline).
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
-        /// Enroll as delegated principal using an auth key file before sending
-        #[arg(long, hide = true)]
+        /// Enroll as delegated principal using a join key file before sending
+        #[arg(long = "join-key-file", hide = true)]
         auth_key: Option<PathBuf>,
     },
     /// Receive files from a peer (browser or CLI).
@@ -433,8 +437,9 @@ pub(crate) enum Cmd {
         #[arg(long)]
         word: Option<String>,
         /// Who is joining: `device` (one of yours, enrolled into your mesh),
-        /// `person` (someone else, paired only), or `runner` (unattended: CI, a
-        /// borrowed box; a temporary key, not a member). A device name is
+        /// `person` (someone else, paired only), or `runner` (any device that
+        /// joins with no one at it: your laptop, a server, a CI box; today it
+        /// joins as a temporary member). A device name is
         /// accepted and means `device`.
         ///
         /// With `--out` this is delivered as a bounded invitation file. Without
@@ -593,17 +598,17 @@ pub(crate) enum Cmd {
         /// Drop directory (default: `tunlion config dir`, else ~/Tunlion)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Join with a key, then serve: a tlk_ auth key (from `tunlion key
+        /// Join with a key, then serve: a tlk_ join key (from `tunlion join-key
         /// create`) joins your access mesh when this device is in none; an
         /// invitation joins when this device has no identity yet. Prefer
-        /// `--auth-key-file -` (stdin) or TUNLION_AUTH_KEY: a key given here
+        /// `--join-key-file -` (stdin) or TUNLION_JOIN_KEY: a key given here
         /// shows in the process list while `up` runs. Never printed and never
         /// passed on to the daemon.
-        #[arg(long, value_name = "TOKEN", conflicts_with = "auth_key_file")]
+        #[arg(long = "join-key", value_name = "TOKEN", conflicts_with = "auth_key_file")]
         auth_key: Option<String>,
-        /// Read the key (a tlk_ auth key or an invitation) from this file, or
+        /// Read the key (a tlk_ join key or an invitation) from this file, or
         /// `-` for stdin.
-        #[arg(long, value_name = "PATH")]
+        #[arg(long = "join-key-file", value_name = "PATH")]
         auth_key_file: Option<PathBuf>,
         /// The shell program to spawn for PTY sessions (overrides platform default).
         /// Can carry args: `--shell-program "bash -l"`, `"pwsh -NoLogo"`.
@@ -1351,10 +1356,10 @@ pub(crate) struct OwnerAuthArgs {
     pub(crate) passkey: Option<String>,
 }
 
-/// `tunlion key ...`: auth keys (owner proof).
+/// `tunlion join-key ...`: join keys (owner proof).
 #[derive(Subcommand, Clone, Debug)]
 pub(crate) enum KeyAction {
-    /// Create an auth key with owner proof. Prints its tlk_ token once.
+    /// Create a join key with owner proof. Prints its tlk_ token once.
     Create {
         /// A group the joining devices go into (repeatable). Key-joined
         /// devices are in these groups only, never in Everyone.
@@ -1377,10 +1382,10 @@ pub(crate) enum KeyAction {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Revoke an auth key: no new device can join with it. Devices it already
+    /// Revoke a join key: no new device can join with it. Devices it already
     /// joined stay until you remove them.
     Revoke {
-        /// The key ID (16 hex characters, from `tunlion keys`).
+        /// The key ID (16 hex characters, from `tunlion join-keys`).
         #[arg(value_name = "KEY_ID")]
         key_id: String,
         #[command(flatten)]
@@ -1616,7 +1621,7 @@ mod tests {
                 "sync" => vec!["sync", ".", "laptop:dir"],
                 "skill" => vec!["skill", "show"],
                 "update" => vec!["update", "--check"],
-                "key" => vec!["key", "revoke", "0011223344556677"],
+                "join-key" => vec!["join-key", "revoke", "0011223344556677"],
                 "grant" => vec!["grant", "laptop", "shell"],
                 "revoke" => vec!["revoke", "abcdef12"],
                 "never" => vec!["never", "studio", "shell"],
@@ -1696,7 +1701,7 @@ mod tests {
         assert!(step.ends_with("tunlion join runner-invite.txt"), "{step}");
         assert!(Cli::try_parse_from(["tunlion", "join", "runner-invite.txt"]).is_ok());
         assert!(
-            Cli::try_parse_from(["tunlion", "ephemeral", "enroll", "--auth-key-file", "k"]).is_err(),
+            Cli::try_parse_from(["tunlion", "ephemeral", "enroll", "--join-key-file", "k"]).is_err(),
             "a second claim verb for the same file must not exist"
         );
     }

@@ -467,7 +467,7 @@ pub(crate) fn verb_exit_codes(verb: &str) -> &'static [i32] {
         "logs" => LOGS_CODES,
         "down" => DOWN_CODES,
         "init" | "add" | "join" | "pair" | "depart" | "enroll" => PAIRING_CODES,
-        "setup" | "owner" | "pending" | "key" | "keys" | "grants" | "history" => ACCESS_CODES,
+        "setup" | "owner" | "pending" | "join-key" | "join-keys" | "grants" | "history" => ACCESS_CODES,
         "grant" | "revoke" | "never" | "enrol" | "freeze" | "unfreeze" | "remove" => OWNER_CHANGE_CODES,
         "set" | "addr" | "id" | "config" | "completions" | "man" => LOCAL_CODES,
         "skill" => SKILL_CODES,
