@@ -288,6 +288,20 @@ impl State {
         !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
+    /// The device or group on show is gone from the list (removed or revoked
+    /// elsewhere): go to this device's page, not a blank one.
+    fn leave_gone_page(&mut self) {
+        let gone = if self.is_group() {
+            !wm::key_groups(&self.devices).iter().any(|g| g.key == self.sel)
+        } else {
+            self.is_device() && !self.devices.iter().any(|d| d.name == self.sel)
+        };
+        if gone {
+            self.sel = "this".into();
+            self.pinned = None;
+        }
+    }
+
     /// A group of join-key members is shown (`group:...`).
     fn is_group(&self) -> bool {
         self.sel.starts_with("group:")
@@ -1011,6 +1025,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
+            s.leave_gone_page();
         }
         None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
     }
@@ -2920,6 +2935,7 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/this", false),
     ("A/pinned", false),
     ("A/stopped", false),
+    ("C/first", false),
     ("A/readfail", false),
     ("A/settings", false),
     ("A/adv", false),
@@ -3036,6 +3052,13 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
         }
         "stopped" => status["running"] = Value::Bool(false),
+        // First run: no device but this one, nothing waiting, nothing sent.
+        "first" => {
+            devices["data"]["devices"] = Value::Array(vec![]);
+            requests["asks"] = Value::Array(vec![]);
+            requests["access_requests"] = Value::Array(vec![]);
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
         "files" => pv["offer_live"] = pv["offer"].clone(),
         "joined" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
@@ -3418,6 +3441,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device page whose device is gone from the list falls back to this
+    /// device's page; one still there stays.
+    #[test]
+    fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
+        let mut s = State::new("laptop".into(), 1000);
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.sel = "studio".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "studio");
+        s.devices.clear();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "this");
+        s.sel = "settings".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "settings", "a page that is not a device stays");
+    }
 
     #[test]
     fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
