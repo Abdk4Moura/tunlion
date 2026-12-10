@@ -447,7 +447,11 @@ fn ask_once(core: &dyn AskCore, dir: &Path, payload: &AskPayload, ui: &mut dyn A
                 },
                 AskEvent::Declined { reason: DeclineReason::Declined | DeclineReason::WrongNumber, .. } => AskEnd::Final(words),
                 AskEvent::Declined { .. } => AskEnd::Fallback { phone_again: false },
-                AskEvent::Expired | AskEvent::Withdrawn => AskEnd::Fallback { phone_again: true },
+                // Withdrawn from outside this process (`requests deny`, another
+                // device): ended, nothing signed. Only the person's own Esc
+                // here goes on to the other ways.
+                AskEvent::Withdrawn => AskEnd::Final(words),
+                AskEvent::Expired => AskEnd::Fallback { phone_again: true },
                 AskEvent::Waiting { .. } | AskEvent::Seen { .. } => AskEnd::Fallback { phone_again: true },
             }
         }
@@ -1730,6 +1734,19 @@ mod tests {
         withdraw_by_id_as(&core, &d.0, &id, false).unwrap();
         assert_eq!(core.calls().last().unwrap(), "withdraw");
         assert_eq!(rows::report_for(&d.0, now(), false)[0].state, "withdrawn");
+    }
+
+    /// At a terminal, a withdraw from outside (`requests deny`, another
+    /// device) ends the run, nothing signed and no picker; the person's own
+    /// Esc is what opens the other ways.
+    #[test]
+    fn an_outside_withdraw_ends_a_terminal_run() {
+        let d = dir();
+        let core = phone(vec![vec![ev(2, "withdrawn")]]);
+        let mut ui = Script2 { picks: vec![Pick::Row(Way::Chip)], ..Default::default() };
+        let stop = interactive(&core, &d.0, &payload(), &[Way::Chip, Way::Phrase], &mut ui, OK_VET, None).unwrap_err();
+        assert_eq!(stop, Stop::Declined("Withdrawn. Nothing was signed.".to_string()));
+        assert!(ui.pickers.is_empty(), "no other way after an outside withdraw");
     }
 
     /// F2: a challenge another device issued lives shorter than an ask. Past
