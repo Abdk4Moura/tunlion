@@ -218,6 +218,66 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
     }
 
+    // Codes are signed by the owner identity: only a phone that holds it (a fingerprint) makes one.
+    override val canInvite: Boolean get() = cached.fingerprint != null
+    @Volatile private var inviteId: String? = null
+
+    /** The core's make_join_code, after this phone's receiver is on (the app's own start, with its service). */
+    override suspend fun invite(kind: CoreInviteKind, lengthSecs: Long): CoreInviteResult {
+        if (EngineState.phase.value != EnginePhase.AVAILABLE) {
+            val started = start()
+            if (started is CoreResult.Failure) return CoreInviteResult.Failed(started)
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                inviteId?.let { old -> try { session.endJoinCode(old) } catch (_: CoreException) { } }
+                // One of my devices takes the CLI's own default (30 days); the others the person's pick.
+                val secs: Long? = if (kind == CoreInviteKind.OWN_DEVICE) null else if (lengthSecs > 0) lengthSecs else untilMidnight()
+                val code = session.makeJoinCode(when (kind) {
+                    CoreInviteKind.OWN_DEVICE -> uniffi.tunlion_core.JoinCodeKind.OWN_DEVICE
+                    CoreInviteKind.PERSON -> uniffi.tunlion_core.JoinCodeKind.PERSON
+                    CoreInviteKind.JOIN_KEY -> uniffi.tunlion_core.JoinCodeKind.JOIN_KEY
+                }, uniffi.tunlion_core.JoinCodeRequest(secs?.toULong(), null, emptyList(), false, null))
+                inviteId = code.id
+                val text = String(code.token, Charsets.UTF_8)
+                code.token.fill(0)
+                CoreInviteResult.Made(CoreInvite(text, text, code.expiresAt.toLong()))
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: CoreException) { CoreInviteResult.Failed(coreFailure(error)) }
+        }
+    }
+
+    /** Follows the current code until someone joins or it ends (repeated waits, as the core asks). */
+    override suspend fun waitInvite(): CoreInviteEnd = withContext(Dispatchers.IO) {
+        val id = inviteId ?: return@withContext CoreInviteEnd.Expired
+        while (true) {
+            val status = try { session.waitJoinCode(id, 60uL) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: CoreException) { return@withContext CoreInviteEnd.Expired }
+            status.joined.firstOrNull()?.let { joined ->
+                val device = try { refresh().devices.firstOrNull { it.id == joined.devicePub || it.name == joined.name } }
+                    catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                return@withContext CoreInviteEnd.Joined(device ?: CoreDevice(joined.devicePub, joined.name, null, null, "", false, false))
+            }
+            when (status.state) {
+                uniffi.tunlion_core.JoinCodeState.Waiting, uniffi.tunlion_core.JoinCodeState.NotListening -> Unit
+                else -> return@withContext CoreInviteEnd.Expired
+            }
+        }
+        CoreInviteEnd.Expired
+    }
+
+    override suspend fun endInvite() {
+        val id = inviteId ?: return
+        inviteId = null
+        withContext(Dispatchers.IO) { try { session.endJoinCode(id) } catch (_: CoreException) { } }
+    }
+
+    private fun untilMidnight(): Long {
+        val now = java.time.ZonedDateTime.now()
+        return java.time.Duration.between(now, now.toLocalDate().plusDays(1).atStartOfDay(now.zone)).seconds.coerceAtLeast(60)
+    }
+
     override val canJoinWithKey: Boolean get() = true
     // The core takes One of my devices or Temporary for a key join (CoreJoinAs).
     override val joinAsChoice: Boolean get() = true
