@@ -300,6 +300,10 @@ pub(crate) fn served_refusal(marked: bool, why: &str) -> Result<()> {
     Ok(())
 }
 
+/// How long the phone may be waited on for another device's challenge: its
+/// 2-minute life, less a margin for the round trips around it.
+const REMOTE_CHALLENGE_WINDOW: std::time::Duration = std::time::Duration::from_secs(100);
+
 /// The `--json` result of an approved off.
 fn done_json(device: Option<&str>) -> Value {
     json!({ "ok": true, "verb": "set", "key": "lockdown", "value": "off", "device": device })
@@ -323,6 +327,7 @@ fn approve(
     terminal: bool,
     core: &dyn crate::phone_ask::AskCore,
     payload: tunlion_objects::AskPayload,
+    deadline: Option<std::time::Instant>,
 ) -> Result<(PublicKey, Vec<u8>)> {
     use crate::phone_ask::{Approval, Chosen, Unattended, Way};
     let now = filament_peerloop::access_store::now_utc_secs();
@@ -344,7 +349,7 @@ fn approve(
             others.push(Way::Chip);
         }
         others.push(Way::Phrase);
-        return match crate::phone_ask::interactive(core, dir, &payload, &others, &mut crate::phone_ask::TermUi, &vet)
+        return match crate::phone_ask::interactive(core, dir, &payload, &others, &mut crate::phone_ask::TermUi, &vet, deadline)
             .map_err(crate::phone_ask::stop_error)?
         {
             Chosen::Phone(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
@@ -355,7 +360,7 @@ fn approve(
     }
     let watch = crate::phone_ask::ParentWatch::start();
     let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
-    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce) {
+    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce, deadline) {
         Ok(o) => o,
         Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
             Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
@@ -365,6 +370,10 @@ fn approve(
     match outcome {
         Unattended::Approved(Approval::LockdownOff { key, sig }) => Ok((key, sig)),
         Unattended::Approved(Approval::Object(_)) => other_answer(),
+        // Never over a dead challenge: past its end, nothing more is asked.
+        Unattended::Next(_) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
+            Err(err(ExitKind::Unreachable, crate::phone_ask::WINDOW_CLOSED_LINE))
+        }
         Unattended::Next(_) if touch_id => crate::touchid::sign_bytes(dir, message, &what, &verifier),
         Unattended::Next(failure) => Err(failure),
     }
@@ -430,7 +439,10 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     }
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &target);
     let payload = tunlion_objects::AskPayload::LockdownOff { challenge: nonce, device: target };
-    let (signer, sig) = approve(&dir, &message, device, terminal, &*core, payload)?;
+    // The target's challenge lives CHALLENGE_TTL (2 minutes) from when it
+    // drew it: the phone is waited on only while it can still be spent.
+    let deadline = std::time::Instant::now() + REMOTE_CHALLENGE_WINDOW;
+    let (signer, sig) = approve(&dir, &message, device, terminal, &*core, payload, Some(deadline))?;
     let approval = approval_json(&signer, &sig, &nonce);
     let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
         .await
@@ -547,7 +559,7 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     // The prompt names this device as a sentence does: "this Mac".
     let here = crate::forward_view::this_machine();
     let (signer, sig) = if daemon || !phone {
-        approve(&dir, &message, here, terminal, &*core, payload)?
+        approve(&dir, &message, here, terminal, &*core, payload, None)?
     } else {
         sign_approval(&dir, &message, here, terminal)?
     };
