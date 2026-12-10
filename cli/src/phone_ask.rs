@@ -1896,6 +1896,7 @@ mod bridge_e2e {
             by_phrase(Object::Genesis {
                 cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
             }),
+            by_phrase(Object::Mesh { window: 86_400, until: None }),
             by_phrase(Object::Enrol { device: asker, until: None }),
             by_phrase(Object::Enrol { device: phone, until: None }),
             by_phrase(Object::CredAdd {
@@ -1913,6 +1914,10 @@ mod bridge_e2e {
             for o in &objects {
                 ps.insert_signed(o).unwrap();
             }
+            // Each device has heard its mesh just now and takes every
+            // enrolled device, as a running daemon records.
+            ps.update_local_settings(|l| l.explicit_only = Some(false)).unwrap();
+            ps.record_heard(filament_peerloop::access_store::now_utc_secs()).unwrap();
         }
         Two { asker_dir, phone_dir, asker, phone, chip }
     }
