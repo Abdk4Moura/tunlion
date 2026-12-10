@@ -82,6 +82,17 @@ export struct EndingRow {
     done: string,
 }
 
+// The asker's own request on a device page (spec 4.7): the waiting line or
+// its outcome, and the one button that applies.
+export struct AwaitRow {
+    key: int,
+    line: string,
+    // The holder is offline: it sees the request when it is back.
+    offline: string,
+    waiting: bool,
+    ask-again: bool,
+}
+
 export struct Override {
     device: string,
     value: string,
@@ -113,6 +124,8 @@ export struct SettingRow {
 component PageHead inherits VerticalLayout {
     in property <string> title;
     in property <string> sub;
+    // The first read: the subtitle area shows the pulse mark only (G6).
+    in property <bool> busy: false;
     spacing: Space.s4;
     Text {
         text: root.title;
@@ -122,7 +135,15 @@ component PageHead inherits VerticalLayout {
         overflow: elide;
         accessible-role: AccessibleRole.text;
     }
-    if root.sub != "": Text {
+    if root.busy: HorizontalLayout {
+        height: 18px;
+        alignment: start;
+        Mark {
+            size: 16px;
+            pulse: true;
+        }
+    }
+    if !root.busy && root.sub != "": Text {
         text: root.sub;
         font-size: TypeSize.small;
         color: Theme.sub;
@@ -171,6 +192,8 @@ component Why inherits HorizontalLayout {
         color: Theme.sub;
         vertical-alignment: center;
         wrap: word-wrap;
+        accessible-role: AccessibleRole.text;
+        accessible-label: root.text;
     }
     if root.cmd != "": VerticalLayout {
         alignment: center;
@@ -1230,7 +1253,9 @@ export component AppWindow inherits Window {
     // An ask pinned on top of its asker's page (Details from an ask).
     in property <bool> pinned;
     in property <AskRow> pinned-ask;
-    in property <string> pinned-cmd;
+    // The requests this device filed for the device shown (spec 4.7): the
+    // waiting line, or its outcome.
+    in property <[AwaitRow]> awaiting;
     // An outgoing send: 0 none, 1 waiting for them to accept, 2 accepted
     // without asking (their choice), 3 accepted, sending, 4 declined.
     in property <int> send;
@@ -1248,6 +1273,9 @@ export component AppWindow inherits Window {
     in property <[Fact]> here-recent;
 
     in property <[AskRow]> asks;
+    // The last `requests --json` did not answer: the page says so and
+    // offers Try again.
+    in property <bool> requests-failed;
     in property <int> waiting;
     in property <[EndingRow]> ending;
     in property <[Fact]> activity;
@@ -1360,9 +1388,10 @@ export component AppWindow inherits Window {
     callback filter-edited(string);
     callback pick(int, int);
     callback accept-ask(int);
-    // "Yes, no end", the second step of Accept with no end.
-    callback accept-no-end(int);
     callback decline-ask(int);
+    callback cancel-ask(int);
+    callback withdraw(int);
+    callback ask-again(int);
     callback ask-details(int);
     callback always-accept(string);
     callback open-shell();
@@ -1716,10 +1745,11 @@ export component AppWindow inherits Window {
                             if root.sel == "requests": VerticalLayout {
                                 PageHead {
                                     title: "Requests";
-                                    sub: root.waiting > 0 ? root.waiting + " waiting on you" : "Nothing waiting";
+                                    sub: !root.requests-failed && root.waiting > 0 ? root.waiting + " waiting on you" : "";
+                                    busy: root.loading;
                                 }
                                 if root.asks.length > 0: SectionLabel {
-                                    text: "WAITING ON YOU · " + root.waiting;
+                                    text: "Waiting on you · " + root.waiting;
                                     spoken: "Waiting on you, " + root.waiting;
                                 }
                                 VerticalLayout {
@@ -1734,11 +1764,11 @@ export component AppWindow inherits Window {
                                         accept-ask => {
                                             root.accept-ask(a.id);
                                         }
-                                        accept-no-end => {
-                                            root.accept-no-end(a.id);
-                                        }
                                         decline-ask => {
                                             root.decline-ask(a.id);
+                                        }
+                                        cancel => {
+                                            root.cancel-ask(a.id);
                                         }
                                         details => {
                                             root.ask-details(a.id);
@@ -1748,14 +1778,8 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.asks.length > 0: Text {
-                                    text: "Accept gives the length you pick. A file send asks once, for that transfer. Return never accepts.";
-                                    font-size: TypeSize.small;
-                                    color: Theme.sub;
-                                    wrap: word-wrap;
-                                }
                                 if root.ending.length > 0: SectionLabel {
-                                    text: "ENDING SOON";
+                                    text: "Ending soon";
                                     spoken: "Ending soon";
                                 }
                                 for e in root.ending: VerticalLayout {
@@ -1814,17 +1838,43 @@ export component AppWindow inherits Window {
                                     color: Theme.sub;
                                     wrap: word-wrap;
                                 }
-                                if root.asks.length == 0 && root.ending.length == 0 && !root.loading: VerticalLayout {
+                                if root.requests-failed && root.asks.length == 0: VerticalLayout {
+                                    padding-top: Space.s24;
+                                    spacing: Space.s8;
+                                    Text {
+                                        text: "The background service didn't answer, so nothing was shown. Try again.";
+                                        color: Theme.ink;
+                                        wrap: word-wrap;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "The background service didn't answer, so nothing was shown. Try again.";
+                                    }
+                                    HorizontalLayout {
+                                        Button {
+                                            text: Words.try-again;
+                                            clicked => {
+                                                root.retry();
+                                            }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                        }
+                                    }
+                                }
+                                if root.asks.length == 0 && root.ending.length == 0 && !root.loading && !root.requests-failed: VerticalLayout {
                                     padding-top: Space.s24;
                                     spacing: Space.s4;
                                     Text {
                                         text: "Nothing is waiting on you.";
                                         color: Theme.ink;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "Nothing is waiting on you.";
                                     }
                                     Text {
-                                        text: "New asks show here and as a notification.";
+                                        text: "New requests show here and as a notification.";
                                         font-size: TypeSize.small;
                                         color: Theme.sub;
+                                        accessible-role: AccessibleRole.text;
+                                        accessible-label: "New requests show here and as a notification.";
                                     }
                                 }
                             }
@@ -2106,11 +2156,6 @@ export component AppWindow inherits Window {
                             // A device.
                             if root.is-device: VerticalLayout {
                                 if root.pinned: VerticalLayout {
-                                    SectionLabel {
-                                        padding-top: 0px;
-                                        text: "ASKING NOW";
-                                        spoken: "Asking now";
-                                    }
                                     AskCard {
                                         ask: root.pinned-ask;
                                         show-details: false;
@@ -2121,19 +2166,11 @@ export component AppWindow inherits Window {
                                         accept-ask => {
                                             root.accept-ask(root.pinned-ask.id);
                                         }
-                                        accept-no-end => {
-                                            root.accept-no-end(root.pinned-ask.id);
-                                        }
                                         decline-ask => {
                                             root.decline-ask(root.pinned-ask.id);
                                         }
-                                    }
-                                    Why {
-                                        text: "In the terminal:";
-                                        cmd: root.pinned-cmd;
-                                        action: "Copy";
-                                        act => {
-                                            root.copy(root.pinned-cmd);
+                                        cancel => {
+                                            root.cancel-ask(root.pinned-ask.id);
                                         }
                                     }
                                     Rectangle {
@@ -2290,6 +2327,64 @@ export component AppWindow inherits Window {
                                 if root.why-kind == 3: Why {
                                     text: root.why;
                                     cmd: root.why-cmd;
+                                }
+                                // The asker's own requests (spec 4.7): one
+                                // line naming who has it, or what became of
+                                // it, and the one button that applies.
+                                for a in root.awaiting: Rectangle {
+                                    accessible-role: none;
+                                    VerticalLayout {
+                                        padding-top: Space.s12 + Space.s8;
+                                        padding-bottom: 10px;
+                                        spacing: Space.s8;
+                                        HorizontalLayout {
+                                            spacing: Space.s8;
+                                            accessible-role: AccessibleRole.text;
+                                            accessible-label: a.line;
+                                            if a.waiting: VerticalLayout {
+                                                alignment: center;
+                                                Mark {
+                                                    size: 16px;
+                                                    pulse: true;
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: Space.s2;
+                                                horizontal-stretch: 1;
+                                                Text {
+                                                    text: a.line;
+                                                    color: Theme.ink;
+                                                    wrap: word-wrap;
+                                                    accessible-role: none;
+                                                }
+                                                if a.offline != "": Text {
+                                                    text: a.offline;
+                                                    font-size: TypeSize.small;
+                                                    color: Theme.sub;
+                                                    wrap: word-wrap;
+                                                    accessible-role: AccessibleRole.text;
+                                                    accessible-label: a.offline;
+                                                }
+                                            }
+                                            if a.waiting: Button {
+                                                text: Words.withdraw;
+                                                clicked => {
+                                                    root.withdraw(a.key);
+                                                }
+                                            }
+                                            if a.ask-again: Button {
+                                                text: Words.ask-again;
+                                                clicked => {
+                                                    root.ask-again(a.key);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Theme.rule;
+                                    }
                                 }
                                 // An outgoing send is an offer until they accept.
                                 if root.send != 0: Rectangle {

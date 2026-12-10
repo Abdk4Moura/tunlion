@@ -104,15 +104,16 @@ export component Popover inherits Window {
     // By ask id, never by row index.
     callback pick(int, int);
     callback accept-ask(int);
-    // "Yes, no end": the second, explicit press of Accept with no end.
-    callback accept-no-end(int);
     callback decline-ask(int);
+    callback cancel-ask(int);
     // Ending soon, by its key: no more reminders; an hour more, through the tray.
     callback let-end(int);
     callback extend-ending(int);
     // `window ROUTE`, `send` or `code`: the tray opens it.
     callback open-view(string);
     callback receive-now();
+    // The last read failed: read again, in place.
+    callback try-again();
     // The fold line was pressed.
     callback fold-more(bool);
     callback dismiss();
@@ -226,37 +227,65 @@ export component Popover inherits Window {
                             }
                         }
                     }
-                    if root.phase == "loading": Text {
-                        text: "Loading";
-                        font-size: TypeSize.small;
-                        color: Theme.sub;
+                    if root.phase == "loading": HorizontalLayout {
                         height: 36px;
-                        vertical-alignment: center;
+                        alignment: start;
+                        spacing: Space.s8;
+                        Mark {
+                            size: 16px;
+                            pulse: true;
+                        }
+                        // G6 allows one line while loading; it is the line the
+                        // popover has always shown.
+                        Text {
+                            text: "Loading";
+                            font-size: TypeSize.body;
+                            color: Theme.ink;
+                            vertical-alignment: center;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Loading";
+                        }
                     }
-                    if root.note != "": Text {
-                        text: root.note;
-                        font-size: TypeSize.small;
-                        color: Theme.sub;
-                        wrap: word-wrap;
+                    if root.note != "": HorizontalLayout {
+                        spacing: Space.s8;
+                        Text {
+                            text: root.note;
+                            font-size: TypeSize.small;
+                            color: Theme.sub;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: root.note;
+                        }
+                        Button {
+                            text: Words.try-again;
+                            clicked => {
+                                root.try-again();
+                            }
+                        }
                     }
                     if root.phase == "ok" && !root.first && root.asks.length == 0 && root.ending.length == 0 && root.note == "": VerticalLayout {
                         padding-top: Space.s16;
                         padding-bottom: Space.s4;
                         spacing: Space.s4;
                         Text {
-                            text: "Nothing is waiting on you";
+                            text: "Nothing is waiting on you.";
                             font-size: TypeSize.body;
                             color: Theme.ink;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "Nothing is waiting on you.";
                         }
                         Text {
-                            text: "New asks show here and as a notification";
+                            text: "New requests show here and as a notification.";
                             font-size: TypeSize.small;
                             color: Theme.sub;
+                            accessible-role: AccessibleRole.text;
+                            accessible-label: "New requests show here and as a notification.";
                         }
                     }
                     if root.asks.length > 0: VerticalLayout {
-                        SectionLabel {
-                            text: "WAITING ON YOU · " + root.waiting;
+                        if root.waiting > 0: SectionLabel {
+                            text: "Waiting on you · " + root.waiting;
                             spoken: "Waiting on you, " + root.waiting;
                         }
                         VerticalLayout {
@@ -270,11 +299,11 @@ export component Popover inherits Window {
                                 accept-ask => {
                                     root.accept-ask(a.id);
                                 }
-                                accept-no-end => {
-                                    root.accept-no-end(a.id);
-                                }
                                 decline-ask => {
                                     root.decline-ask(a.id);
+                                }
+                                cancel => {
+                                    root.cancel-ask(a.id);
                                 }
                                 details => {
                                     root.open-view("window ask=" + a.id);
@@ -286,7 +315,7 @@ export component Popover inherits Window {
                     if root.ending.length > 0: VerticalLayout {
                         padding-top: root.asks.length > 0 ? Space.s16 : 0px;
                         SectionLabel {
-                            text: "ENDING SOON";
+                            text: "Ending soon";
                             spoken: "Ending soon";
                         }
                         for e in root.ending: VerticalLayout {

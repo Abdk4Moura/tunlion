@@ -388,7 +388,7 @@ impl Core {
         if std::env::var_os("TUNLION_DESKTOP_NO_NOTICES").is_some() {
             return;
         }
-        let up = self.notices.observe(snap.requests.as_ref());
+        let up = self.notices.observe(snap.requests.as_ref(), snap.now);
         if up.show.is_none() && up.withdraw.is_empty() {
             return;
         }
@@ -578,8 +578,14 @@ impl Core {
         common::state_file(common::BUSY).exists()
     }
 
+    /// The waiting count the menu shows: the asks, and every signed request
+    /// this device may answer (the one request model's kind 2 card).
     pub fn asks(&self) -> usize {
-        self.snap.requests.as_ref().map(|r| r.asks.len()).unwrap_or(0)
+        self.snap
+            .requests
+            .as_ref()
+            .map(|r| r.asks.len() + r.access_requests.iter().filter(|q| q.status == "pending" && !q.mine && (q.target_is_here || !q.proofs.is_empty())).count())
+            .unwrap_or(0)
     }
 
     /// Every 250 ms. Returns false when the app should exit.
