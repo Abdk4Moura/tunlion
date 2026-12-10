@@ -67,7 +67,7 @@ doc = json.loads(os.environ["PREVIEW"])
 caps = doc["requested_capabilities"]
 assert caps == ["transfer"], caps
 assert "mount" not in caps and "shell" not in caps, caps
-assert doc["relationship"] == "Unknown", doc
+assert doc["relationship"] == "OwnDevice", doc  # the signed kind
 assert doc["expired"] is False, doc
 assert "filament-invite:" not in os.environ["PREVIEW"], "preview leaked the token"
 PY
@@ -82,7 +82,7 @@ fi
 JOINED=$(timeout 90 "$CORE_BIN" --config-dir "$DG" --invite-file "$INV" --name guest --timeout 60 2>"$WORK/join.err")
 rcJ=$?
 echo "## join rc=$rcJ $JOINED"
-if [ "$rcJ" = 0 ] && JOINED="$JOINED" "$PYV" - <<'PY'
+if [ "$rcJ" = 0 ] && JOINED="$JOINED" DG="$DG" "$PYV" - <<'PY'
 import json, os
 doc = json.loads(os.environ["JOINED"])
 assert doc["name"] == "guest", doc
@@ -91,9 +91,13 @@ assert doc["ceiling"] == ["transfer"], doc
 assert doc["ephemeral"] is False, doc
 assert len(doc["device_pub"]) == 64, doc
 assert "filament-invite:" not in os.environ["JOINED"], "join leaked the token"
+# An own-device invitation: the app must ask, and nothing is recorded yet.
+q = doc["owner_consent"]
+assert q and '"alpha"' in q and "full control of this device" in q and q.endswith("Continue?") and "[y/N]" not in q, doc
+assert not os.path.exists(os.path.join(os.environ["DG"], "own-inviter.json")), "recorded before any answer"
 PY
 then
-  ok "J1: Core join completed with the stored transfer ceiling"
+  ok "J1: Core join completed with the stored transfer ceiling, and asks before taking the owner's mesh"
 else
   cat "$WORK/join.err"
   bad "J1: Core join did not complete"

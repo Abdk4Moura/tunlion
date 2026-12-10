@@ -24,6 +24,16 @@ mod enrollment;
 mod join_codes;
 mod lifecycle;
 mod recovery;
+mod owner_ask;
+mod owner_key;
+pub use owner_ask::{
+    OwnerAskAnswer, OwnerAskCard, OwnerAskFlood, OwnerAskHistoryRow, OwnerAskNotice, OwnerAskResult, OwnerAskState,
+    OwnerAsks,
+};
+pub use owner_key::{
+    EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
+    PHONE_CHIP_LABEL,
+};
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
     DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
@@ -31,7 +41,7 @@ pub use devices::{
 };
 pub use enrollment::{
     CoreInvitationInput, CoreInvitationKind, CoreInvitationPreview, CoreInvitationReuse,
-    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship,
+    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship, OwnerAnswer,
 };
 pub use join_codes::{
     JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,
