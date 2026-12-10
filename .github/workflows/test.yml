@@ -1341,3 +1341,15 @@ jobs:
         working-directory: cli
         shell: bash
         run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
+
+  # Fail fast on a red push, and re-run what that cancelled once a re-run
+  # passes (fail-fast.yml says why this removes nothing a merge needs). The
+  # only job here with actions: write; it runs no pull request code.
+  fail-fast:
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/fail-fast.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') }}
