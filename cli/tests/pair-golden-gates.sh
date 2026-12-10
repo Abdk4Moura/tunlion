@@ -54,10 +54,11 @@ fresh() { # fresh NAME -> a new device dir with that name
 # pair SCENARIO "ADD ARGS" "JOIN ARGS" [owner]
 # The creator runs `add ARGS`; once its code is out, the joiner runs `join CODE JOIN-ARGS`.
 pair() {
-  local name="$1" add_args="$2" join_args="$3" owner="${4:-}"
+  local name="$1" add_args="$2" join_args="$3" owner="${4:-}" joiner="${5:-}"
   [ -n "${PAIR_GOLDEN_ONLY:-}" ] && [ "$PAIR_GOLDEN_ONLY" != "$name" ] && return 0
   local A B out
-  A=$(fresh boxa); B=$(fresh boxb)
+  A=$(fresh boxa)
+  if [ "$joiner" = blank ]; then B="$WORK/blank-$RANDOM"; mkdir -p "$B"; else B=$(fresh boxb); fi
   if [ "$owner" = owner ]; then
     env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$A.phrase" --yes --json >/dev/null 2>&1 \
       || { echo "setup failed"; exit 2; }
@@ -116,8 +117,9 @@ pair allow-shell     '--word brave-otter --allow shell'    ''
 pair expires         '--word brave-otter --expires 2h'     ''
 pair person-code     '--for person --via code --word brave-otter --json' '--json'
 pair device-code     '--for device --via code --word brave-otter --json' '--json' owner
-join_only wrong-code   'quiet-lamp-1234 --timeout 8'
-join_only malformed    'not a code'
+pair device-blank    '--for device --via code --word brave-otter --json' '--name boxb --json' owner blank
+join_only wrong-code   'quiet-lamp-1234 --timeout-secs 8'
+join_only malformed    'not-a-code'
 
 if [ "$FAIL" -ne 0 ]; then echo "FAILED:${FAILED}"; exit 1; fi
 exit 0
