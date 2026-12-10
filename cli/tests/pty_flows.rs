@@ -1498,3 +1498,50 @@ fn esc_cancels_a_line_prompt_and_ctrl_c_still_interrupts() {
     let screen = t.text()[at..].to_string();
     assert!(screen.contains("icanon echo") && !screen.contains("-icanon") && !screen.contains("-echo "), "terminal not restored: {screen}");
 }
+
+/// `expose <port>` with no `--peer` at a terminal asks who can reach it. The
+/// everyone row starts unticked and the finish row refuses with nothing
+/// ticked; ticking everyone asks a [y/N] before anything is saved, and Esc
+/// publishes nothing. (Own devices are preselected: unit-tested in
+/// src/expose.rs, since a fixture with an own device needs an owner key.)
+#[cfg(unix)]
+#[test]
+fn expose_without_peer_asks_who_can_reach_it() {
+    let (mut t, exe) = fresh_term("expose-pick");
+    let dir = std::env::temp_dir().join(format!("tunlion-pty-expose-pick-{}", std::process::id()));
+    let saved = || std::fs::read_to_string(dir.join("expose.json")).unwrap_or_default();
+
+    // Esc: nothing published.
+    let at = t.text().len();
+    t.send(&format!("\"{exe}\" expose 4096; echo RC=$?\r"));
+    assert!(t.wait_for_from(at, "Who can reach it", 20), "no picker; screen:\n{}", tail(&t.text()));
+    let screen = t.text()[at..].to_string();
+    assert!(screen.contains("127.0.0.1:4096 on this device's mesh address"), "screen:\n{}", tail(&screen));
+    assert!(screen.contains("[ ] Everyone in this mesh, including CI runners"), "everyone must start unticked; screen:\n{}", tail(&screen));
+    t.settle(300, 3);
+    t.send("\u{1b}");
+    assert!(rc_after(&t, at, 8).is_some_and(|rc| rc != 0), "Esc must not succeed; screen:\n{}", tail(&t.text()));
+    assert!(t.text()[at..].contains("Nothing was published"), "screen:\n{}", tail(&t.text()));
+    assert!(saved().is_empty(), "Esc saved something: {}", saved());
+
+    // Tick everyone (row 1), publish (row 2), answer the [y/N] with y.
+    let at = t.text().len();
+    t.send(&format!("\"{exe}\" expose 4096; echo RC=$?\r"));
+    assert!(t.wait_for_from(at, "Who can reach it", 20), "no picker; screen:\n{}", tail(&t.text()));
+    t.settle(300, 3);
+    let mark = t.text().len();
+    t.send("1");
+    assert!(t.wait_for_from(mark, "[x] Everyone in this mesh", 10), "row did not tick; screen:\n{}", tail(&t.text()));
+    t.settle(300, 3);
+    let mark = t.text().len();
+    t.send("2");
+    assert!(t.wait_for_from(mark, "[y/N]", 10), "widening to everyone must ask; screen:\n{}", tail(&t.text()));
+    t.settle(300, 3);
+    t.send("y");
+    assert!(rc_after(&t, at, 15).is_some(), "expose never finished; screen:\n{}", tail(&t.text()));
+    let screen = t.text()[at..].to_string();
+    assert!(screen.contains("reachable by everyone incl. 0 runners"), "screen:\n{}", tail(&screen));
+    let v: serde_json::Value = serde_json::from_str(&saved()).expect("expose.json saved");
+    assert_eq!(v[0]["port"], 4096);
+    assert_eq!(v[0]["peers"], serde_json::json!(["all"]), "{v}");
+}

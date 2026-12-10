@@ -106,7 +106,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    and that includes a `forward` to a loopback target. A port the device
    relays from its overlay address to such a service (`tl expose`) is the same
    question: `expose <port> --peer a,b` publishes the port and grants exactly
-   the devices it names (every member when it names none), and `unexpose`
+   the devices it names (`mine` names the owner's own devices, `all`
+   everyone; with no `--peer` it asks at a terminal and refuses elsewhere,
+   and a port saved before that rule stays everyone), and `unexpose`
    revokes those grants. The one exception: a
    device that may open a shell there (a shell grant, or a passkey exception
    for shell, with the same end) may also connect to its localhost ports,
