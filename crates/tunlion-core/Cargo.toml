@@ -37,7 +37,10 @@ filament-id = { path = "../filament-id", version = "0.1.3" }
 filament-pair = { path = "../filament-pair", version = "0.1.3" }
 # The engine runtime the library owns. Reduced profile on purpose: an Android
 # library compiles no mount/forward/mesh server sectors it does not serve.
-filament-peerloop = { package = "tunlion-peerloop", path = "../filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch"] }
+# `fleet`: a fleet sibling's hello admits its link (on_fleet_hello), which an
+# own device needs to adopt its owner's mesh. The L3/overlay half (`mesh`)
+# stays out of the shipped graph.
+filament-peerloop = { package = "tunlion-peerloop", path = "../filament-peerloop", version = "0.2.0", default-features = false, features = ["dispatch", "fleet"] }
 secret-write = { path = "../secret-write", version = "0.1.4" }
 ring = "0.17"
 filament-cap = { path = "../filament-cap", version = "0.2.1" }

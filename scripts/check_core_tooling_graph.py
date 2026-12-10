@@ -18,10 +18,11 @@ TOOLING_FEATURES = {"bindgen", "cli", "cargo-metadata"}
 # The shipped Core is a receive/transfer/shell-client engine. Desktop server
 # sectors and mesh/fleet route state must not be selected by this library root,
 # even when another workspace member or a host tooling build enables them.
-REDUCED_PEERLOOP_FEATURES = {"dispatch"}
+# `fleet` admits a fleet sibling's link, which an own device needs to adopt its
+# owner's mesh; the L3/overlay sector (`mesh`) stays forbidden.
+REDUCED_PEERLOOP_FEATURES = {"dispatch", "fleet"}
 FORBIDDEN_PEERLOOP_FEATURES = {
     "mesh",
-    "fleet",
     "mount-server",
     "mount-daemon",
     "forward-server",
@@ -29,9 +30,11 @@ FORBIDDEN_PEERLOOP_FEATURES = {
     "pty-server",
     "ssh-bootstrap",
 }
-FORBIDDEN_REDUCED_PACKAGES = {"tunlion-overlay", "tunlion-fleet", "tunlion"}
-# The reduced graph has nothing inert to allow here.
-INERT_REDUCED_PACKAGES = set()
+FORBIDDEN_REDUCED_PACKAGES = {"tunlion"}
+# tunlion-fleet (needed for `fleet` admission) depends on tunlion-overlay for its
+# announce type and DTLS channel binding only; it comes in as a library, inert:
+# the L3/TUN sector it serves (`mesh`) stays forbidden above.
+INERT_REDUCED_PACKAGES = {"tunlion-overlay", "tunlion-fleet"}
 
 
 def check_fleet_graph():
