@@ -1526,7 +1526,7 @@ mod tests {
             local += 1;
         }
         assert_eq!(local, MAX_CHALLENGES - MAX_REMOTE);
-        assert!(table.iter().any(|(c, _, _)| *c == first), "the owner's pending challenge survived the burst");
+        assert!(table.iter().any(|(c, _, _, _)| *c == first), "the owner's pending challenge survived the burst");
     }
 
     /// A restart after the latch and the settings line were both removed, with
