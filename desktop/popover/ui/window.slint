@@ -121,6 +121,85 @@ export struct SettingRow {
 }
 
 // A page's title, and a line under it.
+// A device that joined with a join key and asks to be one of yours
+// (requests --json `join_asks`). The text is the CLI's; the number is read
+// from the joining device and typed here, never shown.
+export struct JoinRow {
+    id: string,
+    title: string,
+    detail: string,
+}
+
+component JoinCard inherits VerticalLayout {
+    in property <JoinRow> item;
+    // An answer for this ask is running (the phone, or the Touch ID prompt).
+    in property <bool> busy;
+    in property <string> approve-label: "Approve";
+    callback approve(string);
+    callback decline();
+    property <string> typed;
+    padding-top: Space.s12;
+    padding-bottom: Space.s12;
+    spacing: Space.s8;
+    accessible-role: list-item;
+    accessible-label: root.item.title + ". " + root.item.detail;
+    Text {
+        text: root.item.title;
+        font-weight: 600;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+    Text {
+        text: root.item.detail;
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+    Text {
+        text: "Which number does it show?";
+        accessible-role: none;
+    }
+    HorizontalLayout {
+        spacing: Space.s8;
+        TextField {
+            text <=> root.typed;
+            enabled: !root.busy;
+            placeholder: "Two digits";
+            spoken: "The number the device shows";
+            max-width: 160px;
+            accepted => {
+                root.approve(root.typed);
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+    @children
+    HorizontalLayout {
+        spacing: Space.s8;
+        Button {
+            text: "Decline";
+            enabled: !root.busy;
+            clicked => {
+                root.decline();
+            }
+        }
+        Button {
+            text: root.approve-label;
+            kind: ButtonKind.primary;
+            enabled: !root.busy && root.typed != "";
+            clicked => {
+                root.approve(root.typed);
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+}
+
 component PageHead inherits VerticalLayout {
     in property <string> title;
     in property <string> sub;
@@ -1273,6 +1352,10 @@ export component AppWindow inherits Window {
     in property <[Fact]> here-recent;
 
     in property <[AskRow]> asks;
+    in property <[JoinRow]> joins;
+    // The join ask whose answer is running (its id), else "".
+    in property <string> join-busy;
+    in property <string> join-approve-label: "Approve";
     // The last `requests --json` did not answer: the page says so and
     // offers Try again.
     in property <bool> requests-failed;
@@ -1389,6 +1472,8 @@ export component AppWindow inherits Window {
     callback pick(int, int);
     callback accept-ask(int);
     callback decline-ask(int);
+    callback join-approve(string, string);
+    callback join-decline(string);
     callback cancel-ask(int);
     callback withdraw(int);
     callback ask-again(int);
@@ -1778,6 +1863,42 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                                if root.joins.length > 0: SectionLabel {
+                                    text: "Asking to be one of your devices";
+                                    spoken: "Asking to be one of your devices";
+                                }
+                                VerticalLayout {
+                                    accessible-role: list;
+                                    accessible-label: "Asking to be one of your devices";
+                                    for j in root.joins: JoinCard {
+                                        item: j;
+                                        busy: root.join-busy == j.id;
+                                        approve-label: root.join-approve-label;
+                                        approve(n) => {
+                                            root.join-approve(j.id, n);
+                                        }
+                                        decline => {
+                                            root.join-decline(j.id);
+                                        }
+                                        if root.join-busy == j.id && root.phone-for == "join:" + j.id: PhoneWait {
+                                            again-button: false;
+                                            state: root.phone-state;
+                                            reason: root.phone-reason;
+                                            phone: root.phone-name;
+                                            number: root.phone-number;
+                                            line: root.phone-line;
+                                            second: root.phone-second;
+                                            ways: root.phone-ways;
+                                            running: root.phone-running;
+                                            cancel => {
+                                                root.phone-cancel();
+                                            }
+                                            ask-again => {
+                                                root.phone-again();
+                                            }
+                                        }
+                                    }
+                                }
                                 if root.ending.length > 0: SectionLabel {
                                     text: "Ending soon";
                                     spoken: "Ending soon";
@@ -1860,7 +1981,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if root.asks.length == 0 && root.ending.length == 0 && !root.loading && !root.requests-failed: VerticalLayout {
+                                if root.asks.length == 0 && root.joins.length == 0 && root.ending.length == 0 && !root.loading && !root.requests-failed: VerticalLayout {
                                     padding-top: Space.s24;
                                     spacing: Space.s4;
                                     Text {

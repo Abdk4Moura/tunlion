@@ -135,6 +135,19 @@ fn requests_answer_only_on_accept_and_never_on_return() {
     assert!(card.until.starts_with("For 3 days, until "), "{}", card.until);
     assert_eq!(st.borrow().answer_argv(FIRST + 1, true).unwrap(), ["requests", "approve", "b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901", "--for", "3d", "-y"]);
 
+    // A device that joined with a key asks to be one of yours: the CLI's
+    // title, a field for the number it shows (never shown here), Decline,
+    // and an Approve that waits for a number.
+    let ui = pop::AppWindow::new().unwrap();
+    pop::window::fixture(&ui, "B/joinask", false).unwrap();
+    show(&ui);
+    assert_eq!(ui.get_joins().row_count(), 1);
+    let j = ui.get_joins().row_data(0).unwrap();
+    assert_eq!(j.title.as_str(), "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices");
+    assert!(by(&ui, "The number the device shows", AccessibleRole::TextInput).is_some(), "the number field");
+    assert_eq!(button(&ui, "Decline").accessible_enabled(), Some(true));
+    assert_eq!(button_prefix(&ui, "Approve").accessible_enabled(), Some(false), "no number typed yet");
+
     // A kind 2 card: another device's request, answered as the owner with
     // its own id; the card names the proof and says why it came here.
     let ui = pop::AppWindow::new().unwrap();
