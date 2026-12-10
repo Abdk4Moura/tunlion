@@ -28,8 +28,25 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The security key helper for the Linux artifact, built on an older glibc
+  # base so it runs on older desktops. The musl CLI pins this exact file.
+  fido-helper-linux:
+    name: security key helper (linux)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+      - name: Build
+        run: (cd cli/fido-helper && cargo build --release --locked)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunlion-fido-linux
+          path: cli/fido-helper/target/release/tunlion-fido
+          if-no-files-found: error
+
   build:
     name: build (${{ matrix.target }})
+    needs: fido-helper-linux
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -65,11 +82,28 @@ jobs:
           # built with this file pinned below, so the two must be the same bytes.
           mkdir -p out
           bash cli/macos/touchid/build.sh helper "${{ matrix.target }}" out/tunlion-touchid
+      - name: Build the security key helper (macOS)
+        if: contains(matrix.target, 'apple-darwin')
+        shell: bash
+        run: |
+          # The PIN of a security key passes through this helper, so the CLI
+          # built below pins these exact bytes. Signed ad hoc (the Intel build
+          # is cross-built and the linker does not sign it).
+          (cd cli/fido-helper && cargo build --release --locked --target "${{ matrix.target }}")
+          cp "cli/fido-helper/target/${{ matrix.target }}/release/tunlion-fido" out/tunlion-fido
+          codesign --force --sign - out/tunlion-fido
+      - name: The security key helper (Linux)
+        if: contains(matrix.target, 'linux')
+        uses: actions/download-artifact@v4
+        with:
+          name: tunlion-fido-linux
+          path: out
       - name: Build
         working-directory: cli
         shell: bash
         env:
           TUNLION_TOUCHID_HELPER: ${{ contains(matrix.target, 'apple-darwin') && format('{0}/out/tunlion-touchid', github.workspace) || '' }}
+          TUNLION_FIDO_HELPER: ${{ (contains(matrix.target, 'apple-darwin') || contains(matrix.target, 'linux')) && format('{0}/out/tunlion-fido', github.workspace) || '' }}
         run: |
           export TUNLION_BUILD_SHA="${GITHUB_SHA::7}"
           export TUNLION_BUILD_DATE="$(date -u +%Y-%m-%d)"
@@ -101,10 +135,11 @@ jobs:
           fi
           mkdir -p out
           cp "target/${{ matrix.target }}/release/tunlion" out/
+          chmod 755 out/tunlion-fido
           if [[ "${{ matrix.target }}" == *apple-darwin ]]; then
-            tar -C out -czf "tunlion-${{ matrix.target }}.tar.gz" tunlion tunlion-touchid
+            tar -C out -czf "tunlion-${{ matrix.target }}.tar.gz" tunlion tunlion-touchid tunlion-fido
           else
-            tar -C out -czf "tunlion-${{ matrix.target }}.tar.gz" tunlion
+            tar -C out -czf "tunlion-${{ matrix.target }}.tar.gz" tunlion tunlion-fido
           fi
       - name: Package (windows)
         if: runner.os == 'Windows'

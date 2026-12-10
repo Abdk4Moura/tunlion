@@ -1343,9 +1343,6 @@ pub(crate) struct OwnerAuthArgs {
     /// Additional allowed WebAuthn origin URL.
     #[arg(long, value_name = "URL")]
     pub(crate) origin: Option<String>,
-    /// Require WebAuthn user verification (PIN/biometric) in addition to touch.
-    #[arg(long)]
-    pub(crate) require_uv: bool,
     /// Print the WebAuthn challenge for this action without modifying the store.
     #[arg(long)]
     pub(crate) challenge: bool,

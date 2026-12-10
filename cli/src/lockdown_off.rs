@@ -96,6 +96,9 @@ pub(crate) fn check_approval(
     Ok(())
 }
 
+/// What an approval whose challenge is not pending for its requester is told.
+const STALE_CHALLENGE: &str = "the approval's challenge is unknown, already used or expired";
+
 /// The verifier a lockdown-off approval must pass: user verification
 /// required for a passkey (a touch alone, or a passkey that signs with no
 /// biometric or PIN, is no person at this device), as for an ask to the
@@ -104,31 +107,33 @@ pub(crate) fn approval_verifier() -> tunlion_owner_proof::OwnerVerifier {
     tunlion_owner_proof::OwnerVerifier::requiring_verification(tunlion_owner_proof::webauthn::RelyingParty::tunlion())
 }
 
-/// Check `approval` for this device `me`, and only when it holds, use up its
-/// challenge (`take`): an approval that does not verify leaves the challenge
-/// as it was. Pure but for `take` and the verifier.
+/// Check `approval` for this device `me`, in [`take_after_check`]'s order:
+/// the challenge must be pending for `requester`, then the approval must
+/// verify with `verifier`, and only then is the challenge used up. An
+/// approval that does not verify leaves the challenge as it was. Pure but
+/// for the challenge table and the verifier.
 pub(crate) fn approve_with(
     approval: &Value,
     creds: &[CredentialSummary],
     me: &tunlion_objects::DeviceKey,
     verifier: &dyn Verifier,
-    take: impl FnOnce(&[u8; 32]) -> bool,
+    requester: Option<&str>,
 ) -> Result<(), String> {
-    let nonce = approval_nonce(approval).ok_or("the approval names no challenge")?;
-    let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, me);
-    check_approval(creds, verifier, &message, approval)?;
-    if !take(&nonce) {
-        return Err("the approval's challenge is unknown, already used or expired".into());
-    }
-    Ok(())
+    take_after_check(approval, requester, |nonce| {
+        let message = filament_peerloop::access_gate::lockdown_off_message(nonce, me);
+        check_approval(creds, verifier, &message, approval)
+    })
 }
 
 /// Verify `approval` in this process and, when it holds, turn lockdown off:
 /// the challenge is used up, the settings file says off, the latch goes. The
-/// daemon runs this for `set`; `set` runs it itself when no daemon runs.
-pub(crate) fn approve_here(approval: Option<&Value>) -> Result<(), String> {
+/// challenge must be one issued to `requester` (`None`: a process on this
+/// device; `Some(pid)`: the sibling on that link), and it is used up only
+/// once the signature verified, so a bad approval sent first does not spend
+/// the owner's. The daemon runs this for `set`; `set` runs it itself when no
+/// daemon runs.
+pub(crate) fn approve_here(approval: Option<&Value>, requester: Option<&str>) -> Result<(), String> {
     let approval = approval.ok_or("no approval was sent")?;
-    approval_nonce(approval).ok_or("the approval names no challenge")?;
     let me = crate::overlay::overlay_pubkey_bytes().map_err(|_| "this device's key could not be read")?;
     let dir = crate::settings::config_dir();
     let ps = filament_peerloop::access_store::PersistentAccessStore::open_with_verifier(
@@ -142,9 +147,29 @@ pub(crate) fn approve_here(approval: Option<&Value>) -> Result<(), String> {
         ps.local_state(),
         filament_peerloop::access_store::now_utc_secs(),
     );
-    approve_with(approval, &creds, &me, &approval_verifier(), filament_peerloop::access_gate::take_lockdown_challenge)?;
+    approve_with(approval, &creds, &me, &approval_verifier(), requester)?;
     crate::settings::write_lockdown_off().map_err(|e| format!("the settings file could not be written: {e}"))?;
     filament_peerloop::access_gate::approve_lockdown_off();
+    Ok(())
+}
+
+/// The order [`approve_here`] keeps: the challenge must be pending for
+/// `requester`, then `check` must pass, and only then is the challenge used
+/// up. Two copies of one good approval race at the take; only one finds it.
+/// Pure but for the challenge table.
+pub(crate) fn take_after_check(
+    approval: &Value,
+    requester: Option<&str>,
+    check: impl FnOnce(&[u8; 32]) -> Result<(), String>,
+) -> Result<(), String> {
+    let nonce = approval_nonce(approval).ok_or("the approval names no challenge")?;
+    if !filament_peerloop::access_gate::lockdown_challenge_pending(&nonce, requester) {
+        return Err(STALE_CHALLENGE.into());
+    }
+    check(&nonce)?;
+    if !filament_peerloop::access_gate::take_lockdown_challenge(&nonce, requester) {
+        return Err(STALE_CHALLENGE.into());
+    }
     Ok(())
 }
 
@@ -294,8 +319,8 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
         .await
         .ok_or_else(|| err(ExitKind::Unreachable, "this device's daemon did not answer on its control socket"))?;
-    if done["ok"].as_bool() != Some(true) {
-        let why = refused(&done).unwrap_or_else(|| "no answer".into());
+    if let Err(why) = off_confirmed(&done, &target) {
+        let why = refused(&done).unwrap_or(why);
         return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}")));
     }
     if json_out {
@@ -319,6 +344,21 @@ pub(crate) fn challenge_names(asked: &Value, target: &[u8; 32], recorded: Option
     }
     if recorded.is_some_and(|r| r != target) {
         return Err("the answer names another device than the one on record for that name".into());
+    }
+    Ok(())
+}
+
+/// Whether the daemon's reply to an approval shows lockdown off on `target`:
+/// `ok`, the target's key and its lockdown now, off. Pure.
+pub(crate) fn off_confirmed(done: &Value, target: &[u8; 32]) -> Result<(), String> {
+    if done["ok"].as_bool() != Some(true) {
+        return Err("no answer".into());
+    }
+    if done["device"].as_str() != Some(hex::encode(target).as_str()) {
+        return Err("the answer does not name that device".into());
+    }
+    if done["lockdown"].as_bool() != Some(false) {
+        return Err("the device did not say its lockdown is off".into());
     }
     Ok(())
 }
@@ -380,7 +420,7 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
             .ok_or_else(|| err(ExitKind::Unreachable, "the running daemon did not answer on its control socket"))?;
         v["refused"].as_str().map(str::to_string)
     } else {
-        approve_here(Some(&approval)).err()
+        approve_here(Some(&approval), None).err()
     };
     if let Some(why) = refused {
         return Err(err(ExitKind::Denied, format!("refused: lockdown stays on: {why}")));
@@ -457,6 +497,18 @@ mod tests {
         assert!(challenge_names(&own, &x, Some(&t)).is_err());
     }
 
+    /// Success is printed only for a reply that names the target and says
+    /// its lockdown is off; a bare `ok` is not enough.
+    #[test]
+    fn a_bare_ok_is_not_success() {
+        let t = [4u8; 32];
+        assert!(off_confirmed(&json!({ "ok": true }), &t).is_err());
+        assert!(off_confirmed(&json!({ "ok": true, "device": hex::encode([5u8; 32]), "lockdown": false }), &t).is_err());
+        assert!(off_confirmed(&json!({ "ok": true, "device": hex::encode(t), "lockdown": true }), &t).is_err());
+        assert!(off_confirmed(&json!({ "ok": false, "device": hex::encode(t), "lockdown": false }), &t).is_err());
+        assert_eq!(off_confirmed(&json!({ "ok": true, "device": hex::encode(t), "lockdown": false }), &t), Ok(()));
+    }
+
     /// A replayed approval is refused: its challenge was used up the first
     /// time, and one this process never issued is unknown.
     #[test]
@@ -468,12 +520,11 @@ mod tests {
         let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
         let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
         let approval = approval_json(&sk.public_key(), &sk.sign(&msg), &nonce);
-        let take = filament_peerloop::access_gate::take_lockdown_challenge;
-        assert_eq!(approve_with(&approval, &creds, &me, &approval_verifier(), take), Ok(()));
-        let e = approve_with(&approval, &creds, &me, &approval_verifier(), take).unwrap_err();
+        assert_eq!(approve_with(&approval, &creds, &me, &approval_verifier(), None), Ok(()));
+        let e = approve_with(&approval, &creds, &me, &approval_verifier(), None).unwrap_err();
         assert!(e.contains("already used or expired"), "{e}");
         let unknown = approval_json(&sk.public_key(), &sk.sign(&msg), &[7; 32]);
-        assert!(approve_with(&unknown, &creds, &me, &approval_verifier(), take).is_err(), "a challenge never issued");
+        assert!(approve_with(&unknown, &creds, &me, &approval_verifier(), None).is_err(), "a challenge never issued");
     }
 
     /// An approval that does not verify never touches the challenge: the
@@ -487,20 +538,16 @@ mod tests {
         let nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
         let other = filament_peerloop::access_gate::lockdown_off_message(&nonce, &[2; 32]);
         let bad = approval_json(&sk.public_key(), &sk.sign(&other), &nonce);
-        let taken = std::cell::Cell::new(0);
-        let counting = |n: &[u8; 32]| {
-            taken.set(taken.get() + 1);
-            filament_peerloop::access_gate::take_lockdown_challenge(n)
-        };
-        assert!(approve_with(&bad, &creds, &me, &approval_verifier(), counting).is_err());
-        assert_eq!(taken.get(), 0, "a bad approval spent the challenge");
+        assert!(approve_with(&bad, &creds, &me, &approval_verifier(), None).is_err());
+        assert!(filament_peerloop::access_gate::lockdown_challenge_pending(&nonce, None), "a bad approval spent the challenge");
         let msg = filament_peerloop::access_gate::lockdown_off_message(&nonce, &me);
         let good = approval_json(&sk.public_key(), &sk.sign(&msg), &nonce);
-        assert_eq!(
-            approve_with(&good, &creds, &me, &approval_verifier(), filament_peerloop::access_gate::take_lockdown_challenge),
-            Ok(()),
-            "the challenge still works after a bad try"
-        );
+        assert_eq!(approve_with(&good, &creds, &me, &approval_verifier(), None), Ok(()), "the challenge still works after a bad try");
+        // Another requester never gets this device's own challenge.
+        let other_nonce = filament_peerloop::access_gate::new_lockdown_challenge().unwrap();
+        let other_msg = filament_peerloop::access_gate::lockdown_off_message(&other_nonce, &me);
+        let by_link = approval_json(&sk.public_key(), &sk.sign(&other_msg), &other_nonce);
+        assert!(approve_with(&by_link, &creds, &me, &approval_verifier(), Some("link-a")).is_err());
     }
 
     /// A passkey approves lockdown off only with user verification: a touch
@@ -521,10 +568,34 @@ mod tests {
                 crate::owner_proof::verify_and_encode_assertion(&tunlion_owner_proof::OwnerVerifier::tunlion(), &msg, &a, 0).unwrap();
             approval_json(&signer, &sig, &nonce)
         };
-        let never = |_: &[u8; 32]| true;
-        assert_eq!(approve_with(&approval(0x05), &creds, &me, &approval_verifier(), never), Ok(()), "presence and verification");
-        let e = approve_with(&approval(0x01), &creds, &me, &approval_verifier(), never).unwrap_err();
+        assert_eq!(check_approval(&creds, &approval_verifier(), &msg, &approval(0x05)), Ok(()), "presence and verification");
+        let e = check_approval(&creds, &approval_verifier(), &msg, &approval(0x01)).unwrap_err();
         assert!(e.contains("does not verify"), "a touch alone: {e}");
+    }
+
+    /// Garbage sent before the real approval spends nothing: the challenge
+    /// is used up only by an approval that verified. And a challenge issued
+    /// to one link is unknown to an approval arriving over another.
+    #[test]
+    fn garbage_before_the_real_approval_spends_nothing() {
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge_for("link-a").unwrap();
+        let approval = json!({ "alg": "ed25519", "key": "00", "sig": "00", "nonce": hex::encode(nonce) });
+        let bad = |_: &[u8; 32]| Err::<(), String>("the approval's signature does not verify".into());
+        assert!(take_after_check(&approval, Some("link-a"), bad).unwrap_err().contains("does not verify"));
+        assert!(
+            filament_peerloop::access_gate::lockdown_challenge_pending(&nonce, Some("link-a")),
+            "a refused approval leaves the challenge for the real one"
+        );
+        let mut checked = false;
+        let e = take_after_check(&approval, Some("link-b"), |_| {
+            checked = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(e.contains("already used or expired") && !checked, "another link is not even checked: {e}");
+        assert_eq!(take_after_check(&approval, Some("link-a"), |n| if *n == nonce { Ok(()) } else { Err("n".into()) }), Ok(()));
+        let e = take_after_check(&approval, Some("link-a"), |_| Ok(())).unwrap_err();
+        assert!(e.contains("already used or expired"), "single use: {e}");
     }
 
     /// Without a terminal the refusal is prose with a command that carries no

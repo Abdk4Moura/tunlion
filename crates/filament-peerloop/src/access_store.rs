@@ -3189,16 +3189,12 @@ impl PersistentAccessStore {
             read_object_log_from(&objects_path, 0, true)?;
         let loaded_log_ino = file_ino(&objects_path);
         let mut store = Store::new(root);
-        if !raws.is_empty() {
-            let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
-            let refused = store.insert_many(&refs, verifier.as_ref());
-            if let Some((idx, reason)) = refused.first() {
-                bail!(
-                    "corrupt access object log {}: object {idx} refused ({})",
-                    objects_path.display(),
-                    reason.as_str()
-                );
-            }
+        if let Err((idx, reason)) = load_own_log(&mut store, &raws, verifier.as_ref()) {
+            bail!(
+                "corrupt access object log {}: object {idx} refused ({})",
+                objects_path.display(),
+                reason.as_str()
+            );
         }
         if dir.join(ACTIVE_MARKER).exists()
             && (store.of_kind(Kind::Genesis).next().is_none()
@@ -3272,16 +3268,12 @@ impl PersistentAccessStore {
             let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
             self.last_truncated_bytes = truncated;
             let mut store = Store::new(new_root);
-            if !raws.is_empty() {
-                let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
-                let refused = store.insert_many(&refs, self.verifier.as_ref());
-                if let Some((idx, reason)) = refused.first() {
-                    bail!(
-                        "corrupt access object log {}: object {idx} refused ({})",
-                        self.objects_path.display(),
-                        reason.as_str()
-                    );
-                }
+            if let Err((idx, reason)) = load_own_log(&mut store, &raws, self.verifier.as_ref()) {
+                bail!(
+                    "corrupt access object log {}: object {idx} refused ({})",
+                    self.objects_path.display(),
+                    reason.as_str()
+                );
             }
             self.store = store;
             self.cached_store = Arc::new(self.store.clone());
@@ -3343,15 +3335,8 @@ impl PersistentAccessStore {
         let (raws, new_offset, truncated) = read_object_log_from(&self.objects_path, 0, true)?;
         self.last_truncated_bytes = truncated;
         let mut store = Store::new(root);
-        if !raws.is_empty() {
-            let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_slice()).collect();
-            let refused = store.insert_many(&refs, self.verifier.as_ref());
-            if let Some((idx, reason)) = refused.first() {
-                bail!(
-                    "re-root access store failed at object {idx} ({})",
-                    reason.as_str()
-                );
-            }
+        if let Err((idx, reason)) = load_own_log(&mut store, &raws, self.verifier.as_ref()) {
+            bail!("re-root access store failed at object {idx} ({})", reason.as_str());
         }
         self.store = store;
         self.cached_store = Arc::new(self.store.clone());
@@ -3574,13 +3559,8 @@ impl PersistentAccessStore {
             .with_context(|| format!("compact {}", self.objects_path.display()))?;
         let next_gen = bump_log_gen(&self.log_gen_path, &self.dir)?;
         let mut new_store = Store::new(root);
-        let refs: Vec<&[u8]> = kept_frames.iter().map(|b| b.as_slice()).collect();
-        let refused = new_store.insert_many(&refs, self.verifier.as_ref());
-        if let Some((idx, reason)) = refused.first() {
-            bail!(
-                "history compaction reload failed at {idx} ({})",
-                reason.as_str()
-            );
+        if let Err((idx, reason)) = load_own_log(&mut new_store, &kept_frames, self.verifier.as_ref()) {
+            bail!("history compaction reload failed at {idx} ({})", reason.as_str());
         }
         self.store = new_store;
         self.cached_store = Arc::new(self.store.clone());
@@ -3950,6 +3930,97 @@ fn write_local_state(path: &Path, state: &LocalState) -> Result<()> {
     let raw = serde_json::to_string_pretty(state)?;
     SecretFile::write_str(path, &raw)
         .with_context(|| format!("write {}", path.display()))
+}
+
+/// Whether an object only takes authority away: a revocation, a removal, a
+/// freeze, a never, a key revocation, a departure, or a batch of only those.
+/// A credential removal that keeps keys can rescue them, so it counts as a
+/// grant here. Pure.
+fn takes_authority_away(obj: &Object) -> bool {
+    match obj {
+        Object::CredRm { keep, .. } => keep.is_empty(),
+        Object::Revoke { .. }
+        | Object::Remove { .. }
+        | Object::Freeze { .. }
+        | Object::Never { .. }
+        | Object::KeyRevoke { .. }
+        | Object::Left { .. } => true,
+        Object::Batch { items } => !items.is_empty() && items.iter().all(|i| takes_authority_away(&i.object)),
+        _ => false,
+    }
+}
+
+/// Load a store's own log into `store`. A refusal is corruption (the
+/// caller bails), except where the policy changed under the log: an object
+/// whose signature is the signer's but that the verifier's policy no longer
+/// accepts (a passkey signature without user verification, from before that
+/// was required) does not stop the store from opening, and the log is left
+/// untouched. The rule, so the upgrade never fails open:
+///
+/// **A stored, integrity-valid restriction always stands.** Such an object
+/// that only takes authority away (a revocation, a removal, a freeze, ...)
+/// is loaded on its signature alone, so a key or device it cut stays cut.
+/// One that grants authority is ignored, reported once on stderr. This is
+/// the load path only: gossip still refuses every new such object.
+///
+/// Returns how many objects were ignored.
+fn load_own_log<B: AsRef<[u8]>>(
+    store: &mut Store,
+    raws: &[B],
+    verifier: &(dyn Verifier + Send + Sync),
+) -> std::result::Result<usize, (usize, tunlion_objects::Refusal)> {
+    if raws.is_empty() {
+        return Ok(0);
+    }
+    let refs: Vec<&[u8]> = raws.iter().map(|b| b.as_ref()).collect();
+    let refused = store.insert_many(&refs, verifier);
+    let Some(first) = refused.first().copied() else { return Ok(0) };
+    let Some(integrity) = verifier.integrity_only() else { return Err(first) };
+    // Every object must still load when only signatures are checked: then
+    // each refusal above is the policy's (or rests on an object that is).
+    let mut check = Store::new(*store.root());
+    if let Some(bad) = check.insert_many(&refs, integrity.as_ref()).first().copied() {
+        return Err(bad);
+    }
+    // A stored restriction stands on its signature alone, and so do the
+    // credential declarations its signer rests on (the key that froze a
+    // device must still be a key, or the freeze would count for nothing):
+    // a restriction stands whenever its signer was ever valid on integrity.
+    let decoded: Vec<(usize, Signed)> =
+        refused.iter().filter_map(|(i, _)| Signed::decode(refs[*i]).ok().map(|s| (*i, s))).collect();
+    let mut keep: BTreeSet<usize> =
+        decoded.iter().filter(|(_, s)| takes_authority_away(&s.object)).map(|(i, _)| *i).collect();
+    let mut signers: BTreeSet<PublicKey> =
+        decoded.iter().filter(|(i, _)| keep.contains(i)).map(|(_, s)| s.signer.clone()).collect();
+    loop {
+        let mut grew = false;
+        for (i, s) in &decoded {
+            if let Object::CredAdd { cred } = &s.object {
+                if signers.contains(&cred.key) && keep.insert(*i) {
+                    signers.insert(s.signer.clone());
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let kept_raws: Vec<&[u8]> = keep.iter().map(|i| refs[*i]).collect();
+    let kept = if kept_raws.is_empty() {
+        0
+    } else {
+        kept_raws.len() - store.insert_many(&kept_raws, integrity.as_ref()).len()
+    };
+    let ignored = refused.len() - kept;
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ignored > 0 && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "warning: {ignored} owner object(s) in the access log were signed by a passkey without user verification (a \
+             PIN or fingerprint) and grant something; they are ignored and kept in the log"
+        );
+    }
+    Ok(ignored)
 }
 
 fn read_object_log_from(
@@ -4730,6 +4801,278 @@ mod tests {
         let sk = phrase.signing_key();
         let pk = sk.public_key();
         Signed::sign(obj, pk, |m| sk.sign(m).to_vec())
+    }
+
+    /// Owner objects signed by a passkey with a touch alone (no user
+    /// verification), accepted before verification was required, do not
+    /// stop the store from opening, and the log is left as it was. A stored
+    /// restriction (here a revocation) still stands, so the upgrade never
+    /// fails open; one that grants (a grant, a tag) is ignored. A broken
+    /// signature is still corruption.
+    #[test]
+    fn a_touch_only_passkey_object_is_ignored_and_the_store_opens() {
+        use base64::Engine as _;
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        use sha2::{Digest as _, Sha256};
+        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let un = kp.public_key().as_ref();
+        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
+        compressed.extend_from_slice(&un[1..33]);
+        let passkey = PublicKey { alg: Alg::P256, key: compressed };
+        let by_passkey = |obj: Object, flags: u8| {
+            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
+            let cdj = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
+                "origin": format!("https://{TUNLION_RP_ID}"),
+                "crossOrigin": false,
+            }))
+            .unwrap();
+            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
+            ad.push(flags);
+            ad.extend_from_slice(&0u32.to_be_bytes());
+            let mut m = ad.clone();
+            m.extend_from_slice(&Sha256::digest(&cdj));
+            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
+            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
+            Signed { object: obj, signer: passkey.clone(), sig: enc }
+        };
+
+        let dir = TempDir::new("touch-only");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, dev) = gen_ed25519();
+        // Written under the old policy: a verifier that takes a touch alone.
+        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+        {
+            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
+            for o in [
+                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: dev, until: None },
+                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "touched".into() }, 0x01)).unwrap();
+            let shell = Grant {
+                intro: None,
+                from: Grantee::All,
+                verb: GrantVerb::Use(Verb::Shell),
+                target: Target::All,
+                until: None,
+            };
+            let granted = sign_phrase(&phrase, Object::Grant(shell.clone()));
+            ps.insert_signed(&granted).unwrap();
+            ps.insert_signed(&by_passkey(Object::Revoke { grant: granted.hash() }, 0x01)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Grant(Grant { verb: GrantVerb::Use(Verb::Files), ..shell }), 0x01)).unwrap();
+            ps.insert_signed(&by_passkey(Object::Tag { device: dev, group: "verified".into() }, 0x05)).unwrap();
+        }
+        let log_before = fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap();
+
+        // The current policy (UV required) opens it, without the touch-only tag.
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        let groups: Vec<String> = ps
+            .store()
+            .of_kind(Kind::Tag)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Tag { group, .. } => Some(group.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups, ["verified"], "the touch-only tag is ignored, the verified one kept");
+        assert_eq!(ps.store().of_kind(Kind::Revoke).count(), 1, "the touch-only revocation still stands");
+        let grants: Vec<GrantVerb> = ps
+            .store()
+            .of_kind(Kind::Grant)
+            .filter_map(|(_, s)| match &s.object {
+                Object::Grant(g) => Some(g.verb.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(grants, [GrantVerb::Use(Verb::Shell)], "the touch-only grant is ignored; the phrase's grant stays");
+        assert_eq!(
+            ps.store().len(),
+            7,
+            "genesis, mesh, enrol, the passkey, the phrase's grant, the revocation and the verified tag"
+        );
+        drop(ps);
+        assert_eq!(fs::read(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG)).unwrap(), log_before, "the log is untouched");
+
+        // A broken signature is corruption, as before: flip a byte of the last
+        // frame's signature and the store refuses to open.
+        let mut broken = log_before.clone();
+        let n = broken.len();
+        broken[n - 3] ^= 1;
+        fs::write(dir.0.join(ACCESS_DIR).join(OBJECTS_LOG), &broken).unwrap();
+        let e = PersistentAccessStore::open(dir.0.as_path()).err().expect("a broken signature does not load");
+        assert!(e.to_string().contains("corrupt access object log"), "{e}");
+    }
+
+    /// A stored restriction stands even when its signer was added by a
+    /// touch-only passkey: owner key D, added by passkey P with a touch
+    /// alone, froze device Y; after the upgrade Y is still frozen.
+    #[test]
+    fn a_stored_freeze_by_a_key_a_touch_only_passkey_added_still_stands() {
+        use base64::Engine as _;
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        use sha2::{Digest as _, Sha256};
+        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let un = kp.public_key().as_ref();
+        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
+        compressed.extend_from_slice(&un[1..33]);
+        let passkey = PublicKey { alg: Alg::P256, key: compressed };
+        let touch_only = |obj: Object| {
+            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
+            let cdj = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
+                "origin": format!("https://{TUNLION_RP_ID}"),
+                "crossOrigin": false,
+            }))
+            .unwrap();
+            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
+            ad.push(0x01);
+            ad.extend_from_slice(&0u32.to_be_bytes());
+            let mut m = ad.clone();
+            m.extend_from_slice(&Sha256::digest(&cdj));
+            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
+            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
+            Signed { object: obj, signer: passkey.clone(), sig: enc }
+        };
+
+        let dir = TempDir::new("touch-only-chain");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (_, x) = gen_ed25519();
+        let (_, y) = gen_ed25519();
+        let (d_kp, d_pub) = gen_ed25519();
+        let d = PublicKey::ed25519(d_pub);
+        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+        {
+            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            let cred = |kind, key, held_on| Credential { kind, key, label: "k".into(), held_on };
+            for o in [
+                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone(), None) },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: x, until: None },
+                Object::Enrol { device: y, until: None },
+                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone(), None) },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            // P adds owner key D (held on X) with a touch alone; D declares
+            // itself; D freezes Y.
+            let d_cred = Object::CredAdd { cred: cred(CredKind::Device, d.clone(), Some(x)) };
+            ps.insert_signed(&touch_only(d_cred.clone())).unwrap();
+            ps.insert_signed(&sign_ed(&d_kp, d_cred)).unwrap();
+            ps.insert_signed(&sign_ed(&d_kp, Object::Freeze { device: y })).unwrap();
+            let b = ps.bridge(Some(&x), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+            assert!(Engine::new(&b.objects, &b.local, &b.world, 2500).is_frozen(&device_id(&y)), "frozen before");
+        }
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        let b = ps.bridge(Some(&x), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+        assert!(
+            Engine::new(&b.objects, &b.local, &b.world, 2500).is_frozen(&device_id(&y)),
+            "after the upgrade the freeze still stands"
+        );
+        assert_eq!(ps.store().of_kind(Kind::Freeze).count(), 1);
+    }
+
+    /// A stored revocation by a device whose enrolment was a touch-only
+    /// passkey object (ignored after the upgrade) still revokes: a device's
+    /// revocation of a grant that opens it rests on the device not being cut,
+    /// not on its enrolment, so the walk need not keep the enrolment.
+    #[test]
+    fn a_stored_revoke_by_a_device_a_touch_only_passkey_enrolled_still_revokes() {
+        use base64::Engine as _;
+        use ring::signature::{EcdsaKeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
+        use sha2::{Digest as _, Sha256};
+        use tunlion_owner_proof::webauthn::{Assertion, RelyingParty, UserCheck, TUNLION_RP_ID};
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let un = kp.public_key().as_ref();
+        let mut compressed = vec![if un[64] & 1 == 1 { 0x03 } else { 0x02 }];
+        compressed.extend_from_slice(&un[1..33]);
+        let passkey = PublicKey { alg: Alg::P256, key: compressed };
+        let touch_only = |obj: Object| {
+            let sb = Signed::sign(obj.clone(), passkey.clone(), |_| Vec::new()).signing_bytes();
+            let cdj = serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.get",
+                "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tunlion_owner_proof::challenge(&sb)),
+                "origin": format!("https://{TUNLION_RP_ID}"),
+                "crossOrigin": false,
+            }))
+            .unwrap();
+            let mut ad = Sha256::digest(TUNLION_RP_ID.as_bytes()).to_vec();
+            ad.push(0x01);
+            ad.extend_from_slice(&0u32.to_be_bytes());
+            let mut m = ad.clone();
+            m.extend_from_slice(&Sha256::digest(&cdj));
+            let sig = kp.sign(&rng, &m).unwrap().as_ref().to_vec();
+            let enc = Assertion { authenticator_data: ad, client_data_json: cdj, signature: sig }.encode().unwrap();
+            Signed { object: obj, signer: passkey.clone(), sig: enc }
+        };
+
+        let dir = TempDir::new("touch-only-enrol");
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let (x_kp, x) = gen_ed25519();
+        let (_, y) = gen_ed25519();
+        let old_policy = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence };
+        let revoked_here = |ps: &PersistentAccessStore| {
+            let b = ps.bridge(Some(&y), BTreeMap::new(), BTreeMap::new(), Vec::new(), 2500);
+            let e = Engine::new(&b.objects, &b.local, &b.world, 2500);
+            b.objects.iter().any(|o| matches!(o, tunlion_access::Object::Grant(g) if e.is_revoked(g)))
+        };
+        {
+            let mut ps = PersistentAccessStore::open_with_verifier(dir.0.as_path(), Arc::new(old_policy)).unwrap();
+            ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+            let cred = |kind, key| Credential { kind, key, label: "k".into(), held_on: None };
+            for o in [
+                Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk.clone()) },
+                Object::Mesh { window: 3600, until: None },
+                Object::Enrol { device: y, until: None },
+                Object::CredAdd { cred: cred(CredKind::Passkey, passkey.clone()) },
+            ] {
+                ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+            }
+            // P enrols X with a touch alone; the phrase grants a shell on X;
+            // X revokes that grant.
+            ps.insert_signed(&touch_only(Object::Enrol { device: x, until: None })).unwrap();
+            let granted = sign_phrase(
+                &phrase,
+                Object::Grant(Grant {
+                    intro: None,
+                    from: Grantee::All,
+                    verb: GrantVerb::Use(Verb::Shell),
+                    target: Target::Device(x),
+                    until: None,
+                }),
+            );
+            ps.insert_signed(&granted).unwrap();
+            ps.insert_signed(&sign_ed(&x_kp, Object::Revoke { grant: granted.hash() })).unwrap();
+            assert!(revoked_here(&ps), "revoked before the upgrade");
+        }
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        assert!(
+            !ps.store().of_kind(Kind::Enrol).any(|(_, s)| matches!(s.object, Object::Enrol { device, .. } if device == x)),
+            "the touch-only enrolment is ignored"
+        );
+        assert!(revoked_here(&ps), "after the upgrade the device's revocation still stands");
     }
 
     /// A device holding a hardware passkey (rank 2) is an owner device, like

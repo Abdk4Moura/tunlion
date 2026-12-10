@@ -58,6 +58,9 @@ Invariants:
               phrase declared changes nothing, so a rank-2 thief cannot touch
               the owner's other keys; its declarations die with it, and only
               live declarations make a device an owner device
+  ROAM        a passkey the phrase declared held on no device (a security key
+              or a phone) counts the same on every device and whatever devices
+              are cut, at any rank; only the phrase's removal ends it
   HELD        a key held on a device (an owner-device key, or a passkey made in
               that device's hardware) counts for nothing while the device is cut
               at any rank: a rank-1 freeze of the primary suspends its rank-2
@@ -609,6 +612,8 @@ class Engine:
                 if eff is None:
                     continue
                 r, holder, anchors = eff
+                if MUTANT == "unheld-passkey-bound-to-signer" and holder is None and r == 2:
+                    holder = "mac"                  # bound to the device it was first used from
                 if holder in cut and MUTANT != "freeze-partial" and not (
                         MUTANT == "held-passkey-survives-device-cut" and r >= 2):
                     continue
@@ -723,6 +728,9 @@ class Engine:
         if c in self.r3:
             return True
         if c in self.s2 or c in self.s1:
+            if MUTANT == "roaming-ends-with-any-cut" and c not in HELD_ON and CHECK_KIND.get(c) == "passkey" \
+                    and self.cut:
+                return False                        # held on no device read as held on every device
             return self.live(c, self.cut, self.gone)
         return False
 
@@ -1913,6 +1921,17 @@ def rank_check(e, objs):
             return f"HELD violated: {c} still signs while {HELD_ON[c]}, which holds it, is cut"
         if e.cred_ok(c) and e.holder_of(c) not in (None, HELD_ON.get(c)):
             return f"HELD violated: {c} is held on {e.holder_of(c)}, not where it was enrolled ({HELD_ON.get(c)})"
+    # ROAM: a passkey the phrase declared held on no device (a security key
+    # or a phone) counts the same whatever devices are cut, at any rank: no
+    # device's freeze or removal ends it; only the phrase's removal does.
+    for c in sorted(e.r2_all - e.gone):
+        if c in HELD_ON or CHECK_KIND.get(c) != "passkey":
+            continue
+        eff = e.deciding(c, e.anchor_set(set(), e.gone))
+        if not eff or eff[1] is not None or eff[2] != "genesis":
+            continue
+        if c in e.live_set(set(), e.gone) and (c not in e.live_set(e.cut, e.gone) or not e.cred_ok(c)):
+            return f"ROAM violated: {c}, held on no device, stopped counting when {sorted(e.cut)} were cut"
     # REMOVED, from raw objects: a key every adder of which the phrase removed
     # without keeping it (by every removal) does not count
     rm3 = {}
@@ -4662,6 +4681,8 @@ ADVERSARIAL_MUTANTS = [
     ("foreign-only-live", "KEYDECL", "a key only other keys declared counts, though it never declared itself"),
     ("self-decl-overrides-admitter", "KEYDECL|HELD", "a key's own declaration decides its holder though no live admitter agrees"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
+    ("unheld-passkey-bound-to-signer", "ROAM|ESCALATE", "a passkey held on no device ends when the device it was used from is cut"),
+    ("roaming-ends-with-any-cut", "ROAM", "a passkey held on no device stops signing while any device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
     ("allowance-by-rank1", "a rank-1 owner-device key opens an allowance"),

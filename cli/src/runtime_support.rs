@@ -235,7 +235,7 @@ pub(crate) fn resolve_for_kind(
                 let choices = vec![
                     "Another device I own \u{b7} it becomes one of your devices".to_string(),
                     "Someone else's device \u{b7} you send each other files".to_string(),
-                    "A CI runner or borrowed machine (temporary key)".to_string(),
+                    "A join key \u{b7} a device joins on its own, until the key ends".to_string(),
                 ];
                 match codeentry::pick("WHO IS IT FOR", &choices)? {
                     Some(0) => Ok(("device".to_string(), None)),

@@ -2408,6 +2408,9 @@ impl Conn {
         }
         let old = self.links.remove(pid);
         if old.is_some() {
+            // Its lockdown waiters wake now, and what it said of its lockdown
+            // goes with it.
+            crate::lockdown_remote::forget_link(pid);
             // The ladder's marks end with the link that earned them, so a
             // later link for the sid starts its own ladder. A stuck rebuild
             // carries the no-offer count across (StuckEpisode), and a direct

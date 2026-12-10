@@ -137,7 +137,11 @@ jobs:
         shell: bash
         run: python3 experiments/py/hairpin_probe.py
 
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -147,9 +151,36 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
 
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/release/.fingerprint/
+            target/release/deps/
+            target/release/build/
+            target/release/libtunlion_cli*
+          key: ${{ runner.os }}-target-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-
+      - name: Cache target dir (deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/release/.fingerprint/
@@ -651,12 +682,34 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      # The app build and Chromium install are their own step with their own
+      # bound. They used to share the gate's 12 minutes, and on 2026-12-09 the
+      # runner's Ubuntu mirror stalled for minutes at a time inside
+      # `playwright install --with-deps` (fonts and mesa packages): about 10.5
+      # of the 12 minutes went to apt, and the gate was cut off after its
+      # assertions had passed so far (three PRs red, no product failure). A slow
+      # mirror now costs time here, with one retry, and never eats the gate's
+      # own bound.
+      - name: Temporary access browser gate, app build and Chromium (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd frontend
+          npm ci --no-audit --no-fund
+          VITE_TUNLION_API= npm run build
+          ok=0
+          for attempt in 1 2; do
+            if npx playwright install --with-deps chromium; then ok=1; break; fi
+            echo "::warning::playwright install attempt $attempt failed; retrying"
+          done
+          [ "$ok" = 1 ]
+        timeout-minutes: 25
       - name: Temporary access browser gate (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          ( cd frontend && npm ci --no-audit --no-fund && VITE_TUNLION_API= npm run build && npx playwright install --with-deps chromium )
           TA_OUT="$RUNNER_TEMP/temporary-access" node frontend/tests/temporary-access.spec.cjs
         env:
           TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
@@ -747,8 +800,23 @@ jobs:
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
 
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
