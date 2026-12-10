@@ -87,8 +87,9 @@ fn rarer_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
             ("Invite with a file they claim later", "add --for"),
             // A join key is a THIRD thing, not pairing: it lets any device
             // (your laptop, a server, a runner) join with no one at it. Whether
-            // that device becomes one of yours or a temporary one is chosen at
-            // join, not by the key. Named for what it makes, never as if it
+            // that device becomes one of yours (once the owner approves) or a
+            // temporary one is chosen at join, not by the key: `up` with a
+            // `tlk_` key asks. Named for what it makes, never as if it
             // were for CI alone.
             ("Make a join key", "add --for runner"),
             // The way back from the two entries above: an invitation file that

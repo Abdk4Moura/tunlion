@@ -559,13 +559,32 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
     Ok(())
 }
 
-/// The join-time question (`join_mine::words::QUESTION`), only with a person
-/// at the prompt. Default no: temporary.
+/// The join-time choice, only with a person at the prompt: one of my devices
+/// or temporary. Enter picks Temporary, as a key join always was; Esc too.
 fn ask_mine() -> Result<bool> {
     if !crate::policy::interactive_allowed() {
         return Ok(false);
     }
-    crate::owner_proof::confirm_yes_no(&format!("  {} [y/N]: ", filament_peerloop::join_mine::words::QUESTION), false)
+    let items = mine_choices();
+    let picked = crate::codeentry::pick_opts(MINE_HEADER, &items, crate::codeentry::PickOpts { initial: 1, ..Default::default() })
+        .context("the join-time choice")?;
+    match picked {
+        crate::codeentry::Picked::Item(i) => Ok(i == 0),
+        crate::codeentry::Picked::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
+        _ => Ok(false),
+    }
+}
+
+/// The join-time choice's heading.
+const MINE_HEADER: &str = "THIS DEVICE IS";
+
+/// The join-time choice's two answers, in this order: one of my devices,
+/// then Temporary (the default). Pure.
+fn mine_choices() -> Vec<String> {
+    vec![
+        "One of my devices \u{b7} once the owner approves it, asked on their phone first".to_string(),
+        "Temporary \u{b7} a member of the key's groups only".to_string(),
+    ]
 }
 
 /// Whether this device is a temporary member with no join ask waiting.
@@ -591,6 +610,19 @@ fn file_mine(config_dir: &std::path::Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_join_time_choice_offers_mine_then_temporary_and_enter_is_temporary() {
+        let items = super::mine_choices();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].starts_with("One of my devices"), "{items:?}");
+        assert!(items[0].contains("owner approves"), "{items:?}");
+        assert!(items[1].starts_with("Temporary"), "{items:?}");
+        // `ask_mine` opens the picker on row 1: Enter alone keeps a key join
+        // temporary, as it always was.
+        let src = include_str!("auth_keys.rs").replace("\r\n", "\n");
+        assert!(src.contains(concat!("PickOpts { initial", ": 1,")), "Enter must pick Temporary");
+    }
+
     use super::*;
 
     /// Without a terminal, Touch ID is the only signer unless the command

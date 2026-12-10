@@ -298,7 +298,9 @@ pub(crate) enum Cmd {
     },
     /// Create or revoke join keys: any device that presents one (your own
     /// laptop, a server, a CI runner) joins your mesh into the key's groups
-    /// only (`tunlion up --join-key-file <file>`).
+    /// only (`tunlion up --join-key-file <file>`). At the join, the person
+    /// there picks One of my devices (it becomes one once you approve it; your
+    /// phone, if you have one, is asked first) or Temporary (Enter, a pipe and `--json`).
     ///
     ///   tunlion join-key create --group laptops --expires 1d
     ///   tunlion join-key create --group ci --reusable --ephemeral --expires 30d
