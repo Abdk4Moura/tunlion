@@ -193,6 +193,8 @@ internal fun OwnerKeyScreen(core: TunlionCore, onSensitiveScreen: (Boolean) -> U
             }
         }
     }
+    // Asks this phone answered or did not show, kept here for 30 days.
+    AskHistory(core)
 }
 
 /**

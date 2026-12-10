@@ -23,6 +23,9 @@ import uniffi.tunlion_core.EnrollmentRelationship as NativeEnrollmentRelationshi
 import uniffi.tunlion_core.EnrollmentSupport as NativeEnrollmentSupport
 import uniffi.tunlion_core.LinkProbe as NativeLinkProbe
 import uniffi.tunlion_core.OwnerAnswer as NativeOwnerAnswer
+import uniffi.tunlion_core.OwnerAskCard as NativeOwnerAskCard
+import uniffi.tunlion_core.OwnerAskResult as NativeOwnerAskResult
+import uniffi.tunlion_core.OwnerAskState as NativeOwnerAskState
 import uniffi.tunlion_core.OwnerKeyState as NativeOwnerKeyState
 import uniffi.tunlion_core.PendingIdentity
 import uniffi.tunlion_core.RemovalReceipt as NativeRemovalReceipt
@@ -318,6 +321,69 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     /** Invitation errors carry the core's own text. Show it verbatim. */
+    /** Ask my phone: the core's asks, every word the core's (frozen API v1, 10.3 and 10.11). */
+    override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = withContext(Dispatchers.IO) {
+        try {
+            val a = session.ownerAsks(utcOffsetMinutes)
+            CoreOwnerAsks(a.cards.map(::askCard),
+                a.floods.map { CoreOwnerAskFlood(it.askerKey, it.line, it.freezeLabel) },
+                a.notices.map { CoreOwnerAskNotice(it.tag, it.title, it.body, it.publicText) },
+                a.generation.toLong())
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { null }
+    }
+
+    private fun askCard(c: NativeOwnerAskCard) = CoreOwnerAskCard(c.askId, c.title, c.sub, c.detail, c.warn, c.caution,
+        c.question, c.choices.map { it.toInt() }, askState(c.state), c.stateLine, c.expiresAt.toLong(), c.askerKey)
+
+    private fun askState(s: NativeOwnerAskState) = when (s) {
+        NativeOwnerAskState.OPEN -> CoreOwnerAskState.OPEN
+        NativeOwnerAskState.REPLACED -> CoreOwnerAskState.REPLACED
+        NativeOwnerAskState.WITHDRAWN -> CoreOwnerAskState.WITHDRAWN
+        NativeOwnerAskState.EXPIRED -> CoreOwnerAskState.EXPIRED
+        NativeOwnerAskState.ANSWERED_ELSEWHERE -> CoreOwnerAskState.ANSWERED_ELSEWHERE
+        NativeOwnerAskState.ACCEPTED -> CoreOwnerAskState.ACCEPTED
+        NativeOwnerAskState.DECLINED -> CoreOwnerAskState.DECLINED
+    }
+
+    override suspend fun ownerAskGeneration(): Long = withContext(Dispatchers.IO) { session.ownerAskGeneration().toLong() }
+
+    override suspend fun markOwnerAskShown(askId: String) = withContext(Dispatchers.IO) {
+        try { session.markOwnerAskShown(askId) } catch (_: CoreException) { }
+    }
+
+    /** Blocking: a right pick waits on the chip key's fingerprint prompt. */
+    override suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean): CoreOwnerAskAnswer = withContext(Dispatchers.IO) {
+        try {
+            val a = session.answerOwnerAsk(askId, number.coerceIn(0, 255).toUByte(), accept)
+            CoreOwnerAskAnswer(when (a.result) {
+                NativeOwnerAskResult.ACCEPTED -> CoreOwnerAskResult.ACCEPTED
+                NativeOwnerAskResult.DECLINED -> CoreOwnerAskResult.DECLINED
+                NativeOwnerAskResult.WRONG_NUMBER -> CoreOwnerAskResult.WRONG_NUMBER
+                NativeOwnerAskResult.CANCELLED -> CoreOwnerAskResult.CANCELLED
+                NativeOwnerAskResult.GONE -> CoreOwnerAskResult.GONE
+                NativeOwnerAskResult.KEY_NOT_COUNTING -> CoreOwnerAskResult.KEY_NOT_COUNTING
+                NativeOwnerAskResult.KEY_UNUSABLE -> CoreOwnerAskResult.KEY_UNUSABLE
+                NativeOwnerAskResult.ACCEPTED_UNDELIVERED -> CoreOwnerAskResult.ACCEPTED_UNDELIVERED
+                NativeOwnerAskResult.CHIP_FAILED -> CoreOwnerAskResult.CHIP_FAILED
+                NativeOwnerAskResult.NOT_YET -> CoreOwnerAskResult.NOT_YET
+            }, a.line)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { CoreOwnerAskAnswer(CoreOwnerAskResult.GONE, coreFailure(error).message) }
+    }
+
+    override suspend fun ownerAskHistory(utcOffsetMinutes: Int): List<CoreOwnerAskHistoryRow> = withContext(Dispatchers.IO) {
+        try { session.ownerAskHistory(utcOffsetMinutes).map { CoreOwnerAskHistoryRow(it.title, it.outcome, it.at.toLong(), it.atText) } }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { emptyList() }
+    }
+
+    override suspend fun ownerFreezeDevice(deviceKey: String): String? = withContext(Dispatchers.IO) {
+        try { session.ownerFreezeDevice(deviceKey) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { coreFailure(error).message }
+    }
+
     private fun coreFailure(error: CoreException): CoreResult.Failure {
         val text = when (error) {
             is CoreException.Io -> error.v1
