@@ -81,7 +81,15 @@ pub(crate) struct Candidate {
     /// When its access ends (the record's `principalExpires`), if bounded:
     /// its Enrol ends then too, never later.
     pub(crate) access_end: Option<u64>,
+    /// When it was last seen (unix seconds; 0 when never).
+    pub(crate) last_seen: u64,
+    /// Its certificate was revoked: it is never offered nor asked about.
+    pub(crate) revoked: bool,
 }
+
+/// How long a device may have been away and still be asked "is this yours?"
+/// at `pending confirm`. One away longer is asked when it is back.
+pub(crate) const ASK_IF_SEEN_WITHIN: u64 = 7 * 86_400;
 
 /// Whether `pending` offers the own-device Enrols in this run: only to a
 /// person at the prompt, never under `--json` or `--yes`, where a script
@@ -104,11 +112,13 @@ pub(crate) fn is_own(c: &Candidate, me: &DeviceKey) -> bool {
 
 /// The devices to ask "is this yours?" about: certified by this owner, with
 /// no invited kind recorded, not ephemeral, not this device, not enrolled,
-/// never offered, access not ended. Pure.
+/// never offered, access not ended, not revoked, and seen within
+/// [`ASK_IF_SEEN_WITHIN`]. Pure.
 pub(crate) fn to_ask<'a>(cands: &'a [Candidate], me: &DeviceKey, offered: &BTreeSet<String>, now: u64) -> Vec<&'a Candidate> {
     cands
         .iter()
-        .filter(|c| c.own_cert && c.unmarked && !c.ephemeral && c.key != *me && !c.enrolled)
+        .filter(|c| c.own_cert && c.unmarked && !c.ephemeral && c.key != *me && !c.enrolled && !c.revoked)
+        .filter(|c| c.last_seen > 0 && now.saturating_sub(c.last_seen) <= ASK_IF_SEEN_WITHIN)
         .filter(|c| c.access_end.is_none_or(|end| end > now) && !offered.contains(&device_id(&c.key)))
         .collect()
 }
@@ -124,7 +134,7 @@ pub(crate) fn to_offer<'a>(
     let mut seen = BTreeSet::new();
     cands
         .iter()
-        .filter(|c| is_own(c, me) && !c.enrolled && c.access_end.is_none_or(|end| end > now))
+        .filter(|c| is_own(c, me) && !c.enrolled && !c.revoked && c.access_end.is_none_or(|end| end > now))
         .filter(|c| !offered.contains(&device_id(&c.key)))
         .filter(|c| seen.insert(c.key))
         .collect()
@@ -154,6 +164,8 @@ fn candidates(ps: &PersistentAccessStore, me: &DeviceKey) -> Vec<Candidate> {
                 ephemeral: filament_peerloop::recv::store::record_is_ephemeral(r),
                 enrolled: is_owner_enrolled(ps.store(), Some(me), ps.local_state(), &cert.device_pub, now),
                 access_end: r["principalExpires"].as_u64().filter(|e| *e > 0),
+                last_seen: r["lastSeen"].as_u64().unwrap_or(0),
+                revoked: r["certRevoked"].as_bool().unwrap_or(false),
                 name,
             })
         })
@@ -173,10 +185,13 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let now = now_utc_secs();
     // A device with no invited kind on record is someone's only if the owner
     // says so, here, at the prompt; a no is remembered (offered once).
-    let asked: Vec<(String, DeviceKey)> =
-        to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key)).collect();
-    for (name, key) in asked {
-        if confirm_yes_no(&format!("  Is {name} one of your own devices? [y/N]: "), false)? {
+    let asked: Vec<(String, DeviceKey, u64)> =
+        to_ask(&cands, &me, &offered, now).iter().map(|c| (c.name.clone(), c.key, c.last_seen)).collect();
+    if !asked.is_empty() {
+        ui::say(ASK_INTRO);
+    }
+    for (name, key, seen) in asked {
+        if confirm_yes_no(&ask_question(&name, seen, now), false)? {
             crate::devices_store::store().devices_mark_invited_as(&name, "device")?;
             if let Some(c) = cands.iter_mut().find(|c| c.key == key) {
                 c.recorded_own = true;
@@ -195,6 +210,21 @@ pub(crate) fn backfill(config_dir: &Path) -> Result<Vec<String>> {
     let keys: Vec<DeviceKey> = offer.iter().map(|c| c.key).collect();
     mark_offered(config_dir, &keys)?;
     Ok(offer.iter().map(|c| c.name.clone()).collect())
+}
+
+/// The line above the "is this yours?" questions. Pure.
+pub(crate) const ASK_INTRO: &str =
+    "  These devices joined with your certificate before whose they are was recorded. Say yes for each one that is yours, and it is enrolled in your mesh after you confirm.";
+
+/// The question for one such device, with when it was last seen. Pure.
+pub(crate) fn ask_question(name: &str, last_seen: u64, now: u64) -> String {
+    let name = crate::access_target::shown(name);
+    let seen = if now.saturating_sub(last_seen) < 300 {
+        "online now".to_string()
+    } else {
+        format!("last seen {}", crate::pending_view::ago_words(last_seen, now))
+    };
+    format!("  Is {name} ({seen}) one of your own devices? [y/N]: ")
 }
 
 /// Ask this device's person whether it joins as one of `owner_name`'s
@@ -246,7 +276,7 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     let at_hand = offered_touchid_key(&config_dir, &ps, Some(&me), &OwnerVerifier::tunlion()).is_some()
         || offered_owner_device_key(&config_dir, &ps, Some(&me)).is_some();
     let signed = if at_hand {
-        enrol_screen(name, &device_id(&dev), EnrolFrom::Invited);
+        enrol_screen(name, &dev, EnrolFrom::Invited);
         let auth = OwnerAuthArgs::default();
         owner_sign::sign_now(&mut ps, std::slice::from_ref(&object), me, &auth, true).await
     } else {
@@ -284,6 +314,8 @@ mod tests {
             ephemeral: false,
             enrolled: false,
             access_end: None,
+            last_seen: 1_000,
+            revoked: false,
         }
     }
 
@@ -336,6 +368,33 @@ mod tests {
         assert_eq!(names(to_ask(&cands, &me, &BTreeSet::new(), 100)), ["d1"], "only the unmarked, unenrolled one is asked about");
         let said_no: BTreeSet<String> = [device_id(&[1u8; 32])].into_iter().collect();
         assert!(to_ask(&cands, &me, &said_no, 100).is_empty(), "a no is asked once");
+    }
+
+    #[test]
+    fn a_revoked_or_long_offline_device_is_not_asked_about() {
+        let me = [9u8; 32];
+        let now = 1_000 + 30 * 86_400;
+        let unmarked = |seed| Candidate { recorded_own: false, unmarked: true, last_seen: now - 3600, ..cand(seed) };
+        let cands = vec![
+            unmarked(1),
+            Candidate { revoked: true, ..unmarked(2) },
+            Candidate { last_seen: now - 8 * 86_400, ..unmarked(3) },
+            Candidate { last_seen: 0, ..unmarked(4) },
+            Candidate { last_seen: now - 6 * 86_400, ..unmarked(5) },
+        ];
+        assert_eq!(names(to_ask(&cands, &me, &BTreeSet::new(), now)), ["d1", "d5"]);
+        assert!(to_offer(&[Candidate { revoked: true, ..cand(6) }], &me, &BTreeSet::new(), now).is_empty());
+    }
+
+    #[test]
+    fn golden_the_question_says_when_the_device_was_seen() {
+        let now = 1_000_000;
+        assert_eq!(ask_question("build-1", now - 10, now), "  Is build-1 (online now) one of your own devices? [y/N]: ");
+        assert_eq!(
+            ask_question("colab-a100", now - 2 * 86_400 - 60, now),
+            "  Is colab-a100 (last seen 2 days ago) one of your own devices? [y/N]: "
+        );
+        assert_eq!(ask_question("pop-os", now - 3 * 3600, now), "  Is pop-os (last seen 3 hours ago) one of your own devices? [y/N]: ");
     }
 
     #[test]

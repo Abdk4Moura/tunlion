@@ -79,7 +79,7 @@ pub(crate) async fn freeze_cmd(device: String, auth: OwnerAuthArgs, json_out: bo
     let name = label(&dev);
     let mut revoke_keys = true;
     if mode == Mode::Sign {
-        ui::say(&format!("Freeze {name}? ({})", device_id(&dev)));
+        ui::say(&format!("Freeze {name}? ({})", crate::pending_view::fingerprint(&dev)));
         ui::say("  Its sessions close everywhere now, and everything it added stops counting");
         ui::say("  until you decide (keep or remove each one when you remove it).");
         ui::say("  This is final: to use this device again later, you add it back as a new device.");
@@ -160,10 +160,11 @@ pub(crate) enum EnrolFrom {
     Invited,
 }
 
-/// The enrol screen: what owner proof signs, by name and full key. One
-/// screen for `enrol` and for adding your own device, so both read the same.
-pub(crate) fn enrol_screen(name: &str, id: &str, from: EnrolFrom) {
-    ui::say(&format!("Enrol this device into your mesh?\n  {name}  {id}"));
+/// The enrol screen: what owner proof signs, by name and a fingerprint long
+/// enough to compare with the one `tunlion join` shows. One screen for
+/// `enrol` and for adding your own device, so both read the same.
+pub(crate) fn enrol_screen(name: &str, dev: &DeviceKey, from: EnrolFrom) {
+    ui::say(&format!("Enrol this device into your mesh?\n  {name}  ({})", crate::pending_view::fingerprint_long(dev)));
     ui::say(match from {
         EnrolFrom::Named => "  Compare the key with the one `tunlion join` shows on it. It becomes one of your devices.",
         EnrolFrom::Invited => "  It joined just now. Your owner proof makes it a member of your mesh.",
@@ -196,13 +197,22 @@ pub(crate) async fn enrol_cmd(device: String, until: Option<String>, auth: Owner
                     "added": added, "pending": count, "needs_review": review,
                 }));
             } else {
-                ui::say(&format!("{} enrol {id}", ui::paint(ui::Tone::Ok, "ok")));
+                ui::say(&format!("{} enrol {name} ({})", ui::paint(ui::Tone::Ok, "ok"), crate::pending_view::fingerprint(&dev)));
+                if added == 0 {
+                    ui::say(&format!(
+                        "  {name} was already queued for enrolment; one entry is kept, with the shorter time limit."
+                    ));
+                }
                 ui::say(&format!("  {}", owner_sign::queued_text(added, count)));
             }
             Err(owner_sign::queued_exit())
         }
         Mode::Sign => {
-            enrol_screen(&name, &id, EnrolFrom::Named);
+            enrol_screen(&name, &dev, EnrolFrom::Named);
+            ui::say(&format!(
+                "  It stays one of your devices {}.",
+                crate::pending_view::until_words(until, now_utc_secs(), &crate::pending_view::local_tz())
+            ));
             if !confirm_yes_no("  Enrol it? [y/N]: ", false)? {
                 return Err(err(ExitKind::Usage, "cancelled"));
             }
@@ -254,7 +264,7 @@ pub(crate) async fn unfreeze_cmd(device: String, auth: OwnerAuthArgs, json_out: 
             Err(owner_sign::queued_exit())
         }
         Mode::Sign => {
-            ui::say(&format!("Unfreeze {name}? ({})", device_id(&dev)));
+            ui::say(&format!("Unfreeze {name}? ({})", crate::pending_view::fingerprint(&dev)));
             ui::say("  Undo only a freeze you did not make (a stolen device's spite freeze).");
             ui::say("  A device you lost stays frozen: remove it instead.");
             if !confirm_yes_no("  Unfreeze it? [y/N]: ", false)? {
@@ -396,15 +406,17 @@ pub(crate) async fn remove_cmd(
     let protected = protected_devices(&ps, &me);
     let mut keeps = plan_keep(&items, &keep, &protected, mode == Mode::Sign);
     if mode == Mode::Sign {
-        ui::say(&format!("Remove {name} ({})", device_id(&dev)));
+        ui::say(&format!("Remove {name} ({})", crate::pending_view::fingerprint(&dev)));
         ui::say("  Removal is permanent. A recovered device comes back only as a new device.");
         if items.is_empty() {
             ui::say("  It added nothing with an owner key.");
         } else {
             ui::say("  It added (with its owner key):");
         }
+        let names = crate::pending_view::Names::for_objects(items.iter().map(|it| &it.object), crate::access_target::petname_of);
+        let (now, tz) = (now_utc_secs(), crate::pending_view::local_tz());
         for (it, k) in items.iter().zip(keeps.iter_mut()) {
-            let what = describe_object(&it.object);
+            let what = crate::pending_view::sentence(&it.object, &names, now, &tz);
             if !keepable(&it.object) {
                 let why = match &it.object {
                     Object::CredAdd { cred } => {
