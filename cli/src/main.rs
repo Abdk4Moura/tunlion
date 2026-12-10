@@ -338,6 +338,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc};
 use std::time::Duration;
+// The tests module reads these through `use super::*`.
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
