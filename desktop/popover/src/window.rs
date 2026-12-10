@@ -208,6 +208,15 @@ struct Proof {
 }
 
 impl State {
+    /// The Fleet page belongs to the primary device only: when this device
+    /// is not (or is no longer) the primary, its own page shows instead of
+    /// an empty list.
+    fn leave_fleet_page(&mut self) {
+        if self.sel == "fleet" && !self.fleet.here {
+            self.sel = "this".into();
+        }
+    }
+
     fn new(me: String, now: u64) -> State {
         State {
             me,
@@ -1061,6 +1070,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some(owner) = r.owner {
         let here = s.here.clone();
         s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
+        s.leave_fleet_page();
     }
     if let Some((n, v)) = r.view {
         s.view = v.map(|v| (n, v));
@@ -3484,6 +3494,16 @@ mod tests {
         assert_eq!(signed_lengths(&signed("x", "me")).iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(), ["1h", "today", "7d", "30d"]);
         let asked = wm::Signed { wants: Some("3d".into()), ..signed("y", "me") };
         assert_eq!(signed_lengths(&asked)[0], ("3d".to_string(), "3 days".to_string()));
+    }
+
+    #[test]
+    fn the_fleet_page_is_left_when_this_device_is_not_the_primary() {
+        let mut s = State::new("me".into(), 10_000);
+        s.sel = "fleet".into();
+        s.fleet = wm::fleet(Some(&serde_json::json!({"credentials": []})), None, None, "This Mac");
+        assert!(!s.fleet.here);
+        s.leave_fleet_page();
+        assert_eq!(s.sel, "this");
     }
 
     fn rid(id: &str) -> String {
