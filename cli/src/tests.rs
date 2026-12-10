@@ -2439,6 +2439,7 @@ pub(crate) fn hint_problems(text: &str) -> Vec<String> {
 
 #[test]
 fn printed_hints_parse_as_typed() {
+    let _cfg = crate::tests::scratch_config_dir("printed_hints_parse_as_typed");
     // The two scanners below each check ONE property of a printed hint: that
     // its verb exists, and that it carries the subcommand's required flags.
     // Neither asks the question a user asks, which is whether the command as
@@ -3914,6 +3915,7 @@ fn noninteractive_ui() -> UiCapability {
 
 #[test]
 fn direct_mount_plan_is_read_only_by_default() {
+    let _cfg = crate::tests::scratch_config_dir("direct_mount_plan_is_read_only_by_defaul");
     let plan = resolve_mount_plan(
         &noninteractive_ui(),
         Some("jade".into()),
@@ -3930,6 +3932,7 @@ fn direct_mount_plan_is_read_only_by_default() {
 
 #[test]
 fn colon_mount_form_builds_the_same_plan() {
+    let _cfg = crate::tests::scratch_config_dir("colon_mount_form_builds_the_same_plan");
     let plan = resolve_mount_plan(
         &noninteractive_ui(),
         Some("jade:photos".into()),
@@ -4898,6 +4901,7 @@ fn a_detached_up_never_follows_its_own_log() {
 /// says where it was decided and carries the re-enrolment that widens it.
 #[test]
 fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
+    let _cfg = crate::tests::scratch_config_dir("a_local_ceiling_refusal_says_it_was_deci");
     let caps = vec!["transfer".to_string(), "mount".to_string()];
     let m = crate::identity_state::ceiling_refusal_here("exec", "bravo", "shell", &caps);
     assert!(

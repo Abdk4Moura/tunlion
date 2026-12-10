@@ -916,6 +916,7 @@ mod already_up_tests {
     /// built by `launch_report` confirms an ask for exactly what it reports.
     #[test]
     fn the_launch_report_answers_the_ask_it_describes() {
+        let _cfg = crate::tests::scratch_config_dir("the_launch_report_answers_the_ask_it_des");
         let dir = std::path::absolute("drop-for-the-report-test").unwrap();
         let rep = launch_report("https://sig.example", &dir, false, Some("guest"), true);
         let ask = LaunchAsk {

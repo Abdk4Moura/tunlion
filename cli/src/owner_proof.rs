@@ -5448,6 +5448,7 @@ mod tests {
 
     #[test]
     fn repair_store_recovers_valid_objects_and_restores_active_marker() {
+        let _cfg = crate::tests::scratch_config_dir("repair_store_recovers_valid_objects_and_");
         let dir = TempDir::new("repair");
         let phrase = RecoveryPhrase::generate().unwrap();
         let pk = phrase.signing_key().public_key();
