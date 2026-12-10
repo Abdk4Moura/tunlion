@@ -84,9 +84,14 @@ jobs:
             case "$st" in C/sheet|C/shell|C/code|C/long|C/remote|C/rwait|C/rcode|C/make|C/making|C/mcode|C/mdone|C/cancelled|C/connect|C/key|C/keymaking|C/keyshow|C/keyshown|F/keyask|F/keydeclined|A/join|A/rename) name="sheet-$name" ;; esac
             for t in light dark; do
               TZ=UTC $bin --window --png "../window-renders/$name-$t.png" --theme "$t" --state "$st" $flag
-              case "$st" in B/*)
+              case "$st" in B/loading)
+                # The popover's first-read state is a pulse and one line; the
+                # window's render is the evidence (render-check's ink floor
+                # is for panels with content).
+                ;;
+              B/*)
                 pflag=""
-                case "$st" in B/files|B/other|B/touch) pflag=--preview ;; esac
+                case "$st" in B/files|B/other|B/touch|B/cancelledproof) pflag=--preview ;; esac
                 TZ=UTC $bin --png "../popover-renders/pop-${st#B/}-$t.png" --theme "$t" --state "$st" $pflag ;;
               esac
             done
@@ -313,18 +318,20 @@ jobs:
           Stop-Process $p -ErrorAction SilentlyContinue
           $tree | Set-Content uia-popover.txt
           $tree
+          # The card's own labels (requests-ux-spec.md 4.5). The until time
+          # follows the clock, so the check matches up to it.
           $want = @(
-            "ListItem 'jane asks to open a shell on this PC, asked 1m ago, from the notification'",
+            "ListItem 'jane asks to open a shell on this PC, asked 1m ago, for 1 hour, until ",
             "Text 'A shell lets jane do anything you can on this PC.'",
-            "Button 'Decline jane's ask for shell'",
-            "Button 'Accept jane for shell for 1 hour'",
-            "Button 'Change how long jane gets shell, now 1 hour'",
-            "ListItem 'phone asks to send files on this PC, asked 4m ago, wants 3 days'",
-            "Button 'Accept phone for files for 3 days'",
+            "Button 'Decline jane's request to open a shell'",
+            "Button 'Accept: jane gets a shell on this PC for 1 hour, until ",
+            "Button 'Change how long jane gets a shell, now 1 hour'",
+            "ListItem 'phone asks to send files on this PC, asked 4m ago, wants 3 days, for 3 days, until ",
+            "Button 'Accept: phone gets files on this PC for 3 days, until ",
             "Button 'Change how long phone gets files, now 3 days'",
-            "ListItem 'web asks to open folders on this PC, asked 9m ago, wants no end'",
-            "Button 'Accept web for folders for 1 hour'",
-            "Button 'Details for jane's ask, in the window'"
+            "ListItem 'web asks to open folders on this PC, asked 9m ago, wants no end, for 1 hour, until ",
+            "Button 'Accept: web gets folders on this PC for 1 hour, until ",
+            "Button 'Details for jane's request, in the window'"
           )
           $missing = $want | Where-Object { -not ($tree | Select-String -SimpleMatch $_) }
           if ($missing) { throw "missing from the UIA tree: $($missing -join '; ')" }

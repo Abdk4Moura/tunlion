@@ -557,12 +557,19 @@ pub(crate) fn started_event(s: &AskStarted) -> serde_json::Value {
 /// is claimed: `Some(code)` when the process must end (SIGINT, SIGTERM, or
 /// stdin closed by the parent, the desktop's Cancel): the ask is withdrawn
 /// first, nothing is published, and the error is [`Stopped`].
+///
+/// `chose_other` is the person's own choice of another proof, made through
+/// this process's stdin (the desktop's "Use Touch ID instead", see
+/// [`ParentWatch`]): the ask is withdrawn here and the run goes on to the
+/// next proof. It is never read from the ask's state, so a withdraw from
+/// outside (`requests deny`, another device) still ends the run.
 pub(crate) fn unattended(
     core: &dyn AskCore,
     dir: &Path,
     payload: &AskPayload,
     mut sleep: impl FnMut(Duration),
     stopped: &dyn Fn() -> Option<i32>,
+    chose_other: &dyn Fn() -> bool,
     vet: Vet<'_>,
     announce: &mut dyn FnMut(&AskStarted),
     deadline: Option<std::time::Instant>,
@@ -587,6 +594,11 @@ pub(crate) fn unattended(
             withdraw(core, dir, &started);
             set_open(None);
             return Err(err(ExitKind::Unreachable, WINDOW_CLOSED_LINE));
+        }
+        if chose_other() {
+            withdraw(core, dir, &started);
+            set_open(None);
+            return Ok(Unattended::Next(err(ExitKind::Denied, CHOSE_OTHER_LINE)));
         }
         let ev = core.poll(&started.ask_id, now());
         rows::record(dir, &started, &ev, now());
@@ -613,6 +625,13 @@ pub(crate) fn unattended(
     out
 }
 
+/// The line kept for a run that has no next proof after the person chose one.
+const CHOSE_OTHER_LINE: &str = "You chose another way instead of your phone. Nothing was signed.";
+
+/// The one line a parent writes on stdin to say "not the phone, the next
+/// proof" (the desktop's "Use Touch ID instead").
+pub(crate) const CHOICE_LINE: &str = "next-proof";
+
 /// An unattended wait ended by its parent: the exit code to end with (130
 /// for SIGINT or a closed stdin, 143 for SIGTERM). The ask is withdrawn.
 #[derive(Debug, PartialEq, Eq)]
@@ -629,6 +648,9 @@ impl std::error::Error for Stopped {}
 /// Set by the signal handler [`SignalGuard`] installs, or by the stdin
 /// watcher: the exit code to stop with.
 static STOP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Set by the stdin watcher when the parent writes [`CHOICE_LINE`].
+static CHOSE_OTHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An interrupt the `--json` handler caught: recorded here too, so a run
 /// between an accept and its claim sees it and publishes nothing.
@@ -674,7 +696,8 @@ impl SignalGuard {
 /// What ends an unattended wait from outside: SIGINT and SIGTERM (the
 /// guard), and stdin closing when it is a pipe (the desktop holds it open
 /// while it waits; `</dev/null` is not a pipe and never stops the wait), on
-/// every OS.
+/// every OS. A line `next-proof` on that stdin is the person's own choice of the
+/// next proof over the phone ([`CHOICE_LINE`]).
 pub(crate) struct ParentWatch {
     _signals: SignalGuard,
 }
@@ -684,10 +707,14 @@ impl ParentWatch {
         let signals = SignalGuard::install();
         if crate::platform::stdin_is_held_pipe() {
             std::thread::spawn(|| {
-                use std::io::Read;
-                let mut sink = [0u8; 256];
-                let mut stdin = std::io::stdin();
-                while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
+                use std::io::BufRead;
+                for line in std::io::stdin().lock().lines() {
+                    match line {
+                        Ok(l) if l.trim() == CHOICE_LINE => CHOSE_OTHER.store(true, std::sync::atomic::Ordering::SeqCst),
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
                 let _ = STOP.compare_exchange(0, crate::exit_codes::INTERRUPTED, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
             });
         }
@@ -696,6 +723,11 @@ impl ParentWatch {
 
     pub(crate) fn stopped(&self) -> Option<i32> {
         stop_code()
+    }
+
+    /// The parent chose the next proof over the phone (stdin line).
+    pub(crate) fn chose_other(&self) -> bool {
+        CHOSE_OTHER.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -1407,7 +1439,7 @@ mod tests {
         assert_eq!(core.calls().last().unwrap(), "claim refused");
 
         let core = phone(vec![vec![Ev { decline_held: true, ..ev(2, "accepted") }]]);
-        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, None).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
         assert_eq!(e.to_string(), NOT_CLAIMED_LINE, "a refused claim stops the run");
     }
 
@@ -1509,36 +1541,36 @@ mod tests {
         let d = dir();
         let core = phone(vec![vec![ev(2, "seen"), ev(4, "accepted")]]);
         let mut slept = 0;
-        let got = unattended(&core, &d.0, &payload(), |_| slept += 1, &|| None, OK_VET, &mut |_| {}, None).unwrap();
+        let got = unattended(&core, &d.0, &payload(), |_| slept += 1, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap();
         assert_eq!(slept, 3);
         assert!(matches!(got, Unattended::Approved(Approval::Object(Signed { object: Object::KeyRevoke { .. }, .. }))));
 
         // A decline or a wrong number stops the run: no next proof (C11).
         for reason in ["declined", "wrong_number"] {
             let core = phone(vec![vec![declined(2, reason)]]);
-            let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, None).unwrap_err();
+            let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
             assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
         }
 
         // Expired, or withdrawn by someone else: the next proof (v1.2),
         // with the failure kept for a run that has none.
         let core = phone(vec![vec![ev(2, "expired")]]);
-        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, None).unwrap() else { panic!("not next") };
+        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap() else { panic!("not next") };
         assert_eq!(crate::exit_codes::classify(&e), ExitKind::Unreachable);
         assert_eq!(e.to_string(), "Pixel didn't answer within 10 minutes. Nothing was signed.");
         // Withdrawn by anyone ends the run with nothing signed: a withdraw is
         // never a way to the next proof's prompt.
         let core = phone(vec![vec![ev(2, "withdrawn")]]);
-        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, None).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
         assert_eq!(e.to_string(), "Withdrawn. Nothing was signed.");
         assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
         // Only "the phone could not be asked" goes on: the ask not sent, a
         // phone that cannot show it, or one whose key does not count.
         let none = Scripted::new(Script { receivers: vec![Rx { name: "Pixel".into(), online: true }], asks: vec![], ..Default::default() });
-        assert!(matches!(unattended(&none, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, None).unwrap(), Unattended::Next(_)), "not sent");
+        assert!(matches!(unattended(&none, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap(), Unattended::Next(_)), "not sent");
         for reason in ["cannot_show", "key_not_counting", "key_unusable"] {
             let core = phone(vec![vec![declined(2, reason)]]);
-            assert!(matches!(unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, None).unwrap(), Unattended::Next(_)), "{reason}");
+            assert!(matches!(unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap(), Unattended::Next(_)), "{reason}");
         }
     }
 
@@ -1550,7 +1582,7 @@ mod tests {
             let d = dir();
             let core = phone(vec![vec![ev(1, "waiting"), ev(50, "accepted")]]);
             let polls = std::cell::Cell::new(0);
-            let e = unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| (polls.get() >= 2).then_some(code), OK_VET, &mut |_| {}, None).unwrap_err();
+            let e = unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| (polls.get() >= 2).then_some(code), &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
             assert_eq!(e.downcast_ref::<Stopped>(), Some(&Stopped(code)));
             assert_eq!(core.calls().last().unwrap(), "withdraw");
             assert_eq!(rows::report(&d.0, now())[0].state, "withdrawn");
@@ -1570,7 +1602,7 @@ mod tests {
             // is the one after the accept.
             (checks.get() >= 3).then_some(143)
         };
-        let e = unattended(&core, &d.0, &payload(), |_| {}, &stopped, OK_VET, &mut |_| {}, None).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &stopped, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
         assert_eq!(e.downcast_ref::<Stopped>(), Some(&Stopped(143)));
         let calls = core.calls();
         assert_eq!(calls.last().unwrap(), "withdraw", "{calls:?}");
@@ -1593,7 +1625,7 @@ mod tests {
         assert!(calls.contains(&"withdraw".to_string()) && !calls.contains(&"published".to_string()), "{calls:?}");
 
         let core = phone(vec![vec![ev(2, "accepted")]]);
-        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, refuse, &mut |_| {}, None).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, refuse, &mut |_| {}, None).unwrap_err();
         assert_eq!(e.to_string(), UNVERIFIED_LINE);
         assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
         assert!(!core.calls().contains(&"published".to_string()));
@@ -1655,7 +1687,7 @@ mod tests {
         let polled_before = std::cell::Cell::new(None);
         let mut announced = Vec::new();
         let polls = std::cell::Cell::new(0);
-        unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| None, OK_VET, &mut |s| {
+        unattended(&core, &d.0, &payload(), |_| polls.set(polls.get() + 1), &|| None, &|| false, OK_VET, &mut |s| {
             polled_before.set(Some(polls.get()));
             announced.push(started_event(s));
         }, None)
@@ -1763,6 +1795,27 @@ mod tests {
         assert!(ui.pickers.is_empty(), "no other way after an outside withdraw");
     }
 
+    /// The person's own choice of the next proof (the desktop's "Use Touch ID
+    /// instead", a line on stdin) withdraws the ask and goes on to the next
+    /// proof; the same withdraw from outside still ends the run.
+    #[test]
+    fn the_persons_choice_goes_on_but_an_outside_withdraw_ends() {
+        let d = dir();
+        let core = phone(vec![vec![ev(1, "waiting")]]);
+        let chose = std::cell::Cell::new(false);
+        let Unattended::Next(e) = unattended(&core, &d.0, &payload(), |_| chose.set(true), &|| None, &|| chose.get(), OK_VET, &mut |_| {}, None).unwrap() else {
+            panic!("not next")
+        };
+        assert_eq!(e.to_string(), CHOSE_OTHER_LINE);
+        assert!(core.calls().contains(&"withdraw".to_string()), "the ask is withdrawn by this run");
+        assert_eq!(rows::report_for(&d.0, now(), false)[0].state, "withdrawn");
+        // Withdrawn on the wire, with no choice made: the run ends.
+        let d2 = dir();
+        let core = phone(vec![vec![ev(2, "withdrawn")]]);
+        let e = unattended(&core, &d2.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
+    }
+
     /// F2: a challenge another device issued lives shorter than an ask. Past
     /// its end the run withdraws the ask and ends, nothing signed, at a
     /// terminal and without one; nothing else is offered over it.
@@ -1771,7 +1824,7 @@ mod tests {
         let past = Some(std::time::Instant::now());
         let d = dir();
         let core = phone(vec![vec![ev(1, "waiting")]]);
-        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, OK_VET, &mut |_| {}, past).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, past).unwrap_err();
         assert_eq!(e.to_string(), WINDOW_CLOSED_LINE);
         assert_eq!(core.calls().last().unwrap(), "withdraw");
         let core = phone(vec![vec![ev(1, "waiting")]]);
@@ -1790,7 +1843,7 @@ mod tests {
         let core = phone(vec![vec![ev(2, "seen"), ev(3, "accepted")]]);
         let mut seen_rows = Vec::new();
         let dir_path = d.0.clone();
-        unattended(&core, &d.0, &payload(), |_| seen_rows.push(rows::report(&dir_path, now())), &|| None, OK_VET, &mut |_| {}, None).unwrap();
+        unattended(&core, &d.0, &payload(), |_| seen_rows.push(rows::report(&dir_path, now())), &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap();
         let first = &seen_rows[0][0];
         assert_eq!(first.state, "waiting");
         assert_eq!(first.phones, ["Pixel"]);
@@ -2104,6 +2157,7 @@ mod bridge_e2e {
                 }
             },
             &|| None,
+            &|| false,
             &vet,
             &mut |_| {},
             None,
@@ -2138,6 +2192,7 @@ mod bridge_e2e {
                 }
             },
             &|| None,
+            &|| false,
             &vet,
             &mut |_| {},
             None,
@@ -2168,6 +2223,7 @@ mod bridge_e2e {
                 }
             },
             &|| delivered.get().map(|_| 130),
+            &|| false,
             &vet,
             &mut |_| {},
             None,

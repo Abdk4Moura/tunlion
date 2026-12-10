@@ -101,13 +101,14 @@ EOF
 never '^requests approve' "a request that did not come from the tray's own popover is ignored"
 
 # Where the controls are, in logical px from the window's corner: the
-# centres the real Popover reports for the fake CLI's three asks at 340 px
-# (a probe through Slint's testing backend). Row 1 is the clicked ask
-# (marked, 8 px inset), rows 2 and 3 follow, 90 px apart. Answered rows
-# keep their place and height. Row 3's lengths open below it, 28 px apart.
-ROW1_ACCEPT="181 184"; ROW1_DECLINE="61 184"
-ROW2_ACCEPT="166 274"; ROW2_DECLINE="53 274"; ROW2_DETAILS="303 228"
-ROW3_ACCEPT="166 364"; ROW3_LENGTHS="248 364"; ROW3_SEVEN_DAYS="170 462"
+# centres measured from the headless render of the same three asks at 340 px
+# (scale 2, halved; `popover-renders/light.png`). Row 1 is the clicked ask
+# (marked, 8 px inset), rows 2 and 3 follow, 112 px apart (the until line is
+# in every card). Answered rows keep their place and height. Row 3's lengths
+# open below it, 28 px apart.
+ROW1_ACCEPT="179 206"; ROW1_DECLINE="60 206"
+ROW2_ACCEPT="166 318"; ROW2_DECLINE="52 318"; ROW2_DETAILS="303 249"
+ROW3_ACCEPT="165 430"; ROW3_LENGTHS="248 430"; ROW3_SEVEN_DAYS="170 528"
 start stays
 echo "popover window: $(xdotool getwindowgeometry "$win" | sed -n 's/.*Geometry: //p')"
 click $ROW1_ACCEPT   # row 1 (jane, shell, asked nothing): Accept

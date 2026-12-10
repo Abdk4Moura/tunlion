@@ -12,7 +12,8 @@
 use crate::model::{Cmd, accept_window, window_words};
 pub use crate::model::window_secs;
 use std::collections::{BTreeMap, BTreeSet};
-use tunlion_desktop_common::api_types::{Ask, RequestsReport};
+use tunlion_desktop_common::api_types::{AccessRequest, Ask, RequestsReport};
+use tunlion_desktop_common::request_ux::{self as ux, CaseFirst};
 
 /// Where the asks are answered, in words.
 pub const HERE: &str = if cfg!(target_os = "macos") {
@@ -101,20 +102,28 @@ pub struct Tracker {
     /// to the asks still pending. An ask re-filed under the same id with
     /// another peer, capability or window is announced again.
     seen: BTreeMap<u64, Pending>,
+    /// The signed request cards already announced, by hex id.
+    seen_signed: BTreeSet<String>,
     shown: Vec<Shown>,
 }
 
 impl Tracker {
     /// Fold in one poll. `None` (the CLI did not answer) changes nothing: a
-    /// missing answer is not an empty list.
-    pub fn observe(&mut self, report: Option<&RequestsReport>) -> Update {
+    /// missing answer is not an empty list. The signed requests this device
+    /// can answer are announced too, one notification per card, and taken
+    /// down when they are no longer open.
+    pub fn observe(&mut self, report: Option<&RequestsReport>, now: u64) -> Update {
         let Some(r) = report else { return Update::default() };
         let mut up = Update::default();
         let ids: BTreeSet<u64> = r.asks.iter().map(|a| a.id).collect();
         let new: Vec<Pending> = r.asks.iter().map(Pending::from).filter(|p| self.seen.get(&p.id) != Some(p)).collect();
         self.seen = r.asks.iter().map(|a| (a.id, Pending::from(a))).collect();
-        // Answered elsewhere: take the notification down.
+        // Answered elsewhere: take the ask notification down. A signed
+        // request's notification is judged below, by its own id.
         self.shown.retain(|s| {
+            if s.key.starts_with("req-") {
+                return true;
+            }
             let live = s.asks.iter().any(|a| ids.contains(&a.id));
             if !live {
                 up.withdraw.push(s.key.clone());
@@ -123,13 +132,44 @@ impl Tracker {
         });
         let n = match new.len() {
             0 => None,
-            1 => Some(one(&new[0])),
+            1 => Some(one(&new[0], now)),
             _ => Some(many(&new)),
         };
         if let Some(n) = n {
             self.shown.retain(|s| s.key != n.key);
             self.shown.push(Shown { key: n.key.clone(), asks: new });
             up.show = Some(n);
+        }
+        // The one request model: a request another device of the owner's (or
+        // this device, as its target) may answer, while it is open.
+        let cards: Vec<&AccessRequest> = r
+            .access_requests
+            .iter()
+            .filter(|q| q.status == "pending" && !q.mine && q.route != "refused_lockdown" && (q.target_is_here || !q.proofs.is_empty()))
+            .collect();
+        let live: BTreeSet<String> = cards.iter().map(|q| q.request_id.clone()).collect();
+        self.seen_signed.retain(|id| live.contains(id));
+        self.shown.retain(|s| {
+            let is_card = s.key.starts_with("req-");
+            let live = !is_card || live.contains(&s.key["req-".len()..]);
+            if !live {
+                up.withdraw.push(s.key.clone());
+            }
+            live
+        });
+        for q in cards {
+            // One at a time: the update carries one notification, so a card
+            // that cannot be shown now stays unseen and is announced on a
+            // later poll (never marked seen without being shown).
+            if up.show.is_some() {
+                break;
+            }
+            if self.seen_signed.insert(q.request_id.clone()) {
+                let n = signed_notice(q, now);
+                self.shown.retain(|s| s.key != n.key);
+                self.shown.push(Shown { key: n.key.clone(), asks: vec![] });
+                up.show = Some(n);
+            }
         }
         up
     }
@@ -151,47 +191,51 @@ impl Tracker {
     }
 }
 
-/// The notification for one ask: who, what, how long, Decline, and Accept
-/// when one click may grant what was asked.
-pub fn one(p: &Pending) -> Notice {
-    let window = accept_window(p.wants.as_deref());
-    let body = match p.wants.as_deref() {
-        Some("never") => format!("With no end on {HERE}"),
-        Some(w) if !w.is_empty() => format!("For {} on {HERE}", window_words(w)),
-        _ => format!("On {HERE}"),
-    };
-    // The button says how long whenever that is not what was asked: an ask
-    // for no end, or one that named no time, is granted 1 hour.
-    let accept = window.map(|w| if p.wants.as_deref() == Some(w.as_str()) { "Accept".to_string() } else { format!("Accept for {}", window_words(&w)) });
-    Notice { key: format!("ask-{}", p.id), title: format!("{} asks for {}", p.peer, p.capability), body, accept, decline: true }
+/// The notification for one ask: the card's title as the title, and its sub
+/// line without "asked {ago}", then the until line, as the body (spec 4.6).
+/// No actions: a click opens the popover with that card focused.
+pub fn one(p: &Pending, now: u64) -> Notice {
+    let verb = ux::Verb::any_of(&p.capability);
+    let here = HERE.to_lowercase_first();
+    let mut sub = format!("on {here}");
+    let w = ux::wants_phrase(p.wants.as_deref());
+    if !w.is_empty() {
+        sub.push_str(" · ");
+        sub.push_str(&w);
+    }
+    let (label, end) = card_end(p.wants.as_deref(), now);
+    Notice::info(&format!("ask-{}", p.id), ux::title(&p.peer, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
 }
 
-/// One notification for a burst. No buttons: each ask is answered on its own.
+/// The notification for a signed request: the same card words.
+pub fn signed_notice(q: &AccessRequest, now: u64) -> Notice {
+    let verb = if q.as_root { ux::Verb::Shell { as_root: true } } else { ux::Verb::any_of(&q.capability) };
+    let on = if q.target_is_here { HERE.to_lowercase_first() } else { ux::shown(&q.target) };
+    let kind = ux::Kind::of(&q.asker_kind);
+    let mut sub = format!("on {on} · {}", kind.word());
+    let w = ux::wants_phrase(q.wants.as_deref());
+    if !w.is_empty() {
+        sub.push_str(" · ");
+        sub.push_str(&w);
+    }
+    let (label, end) = card_end(q.wants.as_deref(), now);
+    Notice::info(&format!("req-{}", q.request_id), ux::title(&q.asker_name, verb), format!("{sub}\n{}", ux::until_line(&label, &end)))
+}
+
+/// The card's first length and its end at `now`.
+fn card_end(wants: Option<&str>, now: u64) -> (String, String) {
+    let lens = tunlion_desktop_common::length::lengths(wants);
+    let pick = tunlion_desktop_common::length::default_pick(wants).min(lens.len().saturating_sub(1));
+    let label = lens.get(pick).map(|(_, l)| l.clone()).unwrap_or_else(|| "1 hour".into());
+    let end = tunlion_desktop_common::length::lengths(wants).get(pick).and_then(|(v, _)| ux::pick_end(v, now)).map(|t| ux::end_word(t, now)).unwrap_or_default();
+    (label, end)
+}
+
+/// One notification for a burst: the count, and where to answer them. No
+/// buttons: each request is answered on its own card.
 pub fn many(asks: &[Pending]) -> Notice {
-    let mut peers: Vec<&str> = Vec::new();
-    for a in asks {
-        if !peers.contains(&a.peer.as_str()) {
-            peers.push(&a.peer);
-        }
-    }
-    let title = if peers.len() == 1 {
-        let caps: Vec<&str> = asks.iter().map(|a| a.capability.as_str()).collect();
-        format!("{} asks for {}", peers[0], and_list(&caps))
-    } else {
-        format!("{} devices ask for access", peers.len())
-    };
-    let body = if peers.len() == 1 { format!("On {HERE}") } else { and_list(&peers) };
-    Notice { key: format!("asks-{}", asks[0].id), title, body, accept: None, decline: false }
-}
-
-/// `a`, `a and b`, `a, b and c`, `a, b, c and 2 more`.
-fn and_list(xs: &[&str]) -> String {
-    match xs {
-        [] => String::new(),
-        [a] => a.to_string(),
-        _ if xs.len() > 4 => format!("{} and {} more", xs[..3].join(", "), xs.len() - 3),
-        _ => format!("{} and {}", xs[..xs.len() - 1].join(", "), xs[xs.len() - 1]),
-    }
+    let n = asks.len();
+    Notice::info(&format!("asks-{}", asks[0].id), if n == 1 { "1 request is waiting.".to_string() } else { format!("{n} requests are waiting.") }, "Open tunlion to answer them.")
 }
 
 /// What a press comes to, once the asks have been read again.
@@ -277,28 +321,28 @@ mod tests {
     fn each_ask_is_announced_once() {
         let mut t = Tracker::default();
         let r = report(vec![ask(1, "studio", "shell", Some("1h"))]);
-        let u = t.observe(Some(&r));
+        let u = t.observe(Some(&r), 1000);
         assert_eq!(u.show.as_ref().unwrap().key, "ask-1");
-        assert_eq!(t.observe(Some(&r)), Update::default());
+        assert_eq!(t.observe(Some(&r), 1000), Update::default());
         // A poll the CLI did not answer is not "no asks": nothing is withdrawn
         // and nothing is announced again after it.
-        assert_eq!(t.observe(None), Update::default());
-        assert_eq!(t.observe(Some(&r)), Update::default());
+        assert_eq!(t.observe(None, 1000), Update::default());
+        assert_eq!(t.observe(Some(&r), 1000), Update::default());
         // A second ask later gets its own notification.
         let r2 = report(vec![ask(1, "studio", "shell", Some("1h")), ask(2, "jade", "mount", None)]);
-        assert_eq!(t.observe(Some(&r2)).show.unwrap().key, "ask-2");
+        assert_eq!(t.observe(Some(&r2), 1000).show.unwrap().key, "ask-2");
     }
 
     #[test]
     fn a_burst_is_one_notification_without_buttons() {
         let mut t = Tracker::default();
         let r = report(vec![ask(1, "studio", "shell", None), ask(2, "jade", "mount", None), ask(3, "web", "shell", Some("2h"))]);
-        let n = t.observe(Some(&r)).show.unwrap();
-        assert_eq!(n.title, "3 devices ask for access");
-        assert_eq!(n.body, "studio, jade and web");
+        let n = t.observe(Some(&r), 1000).show.unwrap();
+        assert_eq!(n.title, "3 requests are waiting.");
+        assert_eq!(n.body, "Open tunlion to answer them.");
         assert_eq!(n.accept, None);
         let same = many(&[Pending::from(&ask(4, "studio", "shell", None)), Pending::from(&ask(5, "studio", "mount", None))]);
-        assert_eq!(same.title, "studio asks for shell and mount");
+        assert_eq!(same.title, "2 requests are waiting.");
         // Its buttons-less notification cannot accept anything.
         let s = t.take("asks-1").unwrap();
         assert!(matches!(resolve("asks-1", Some(&s), Act::Accept, Some(&r)), Resolution::Refuse(_)));
@@ -308,26 +352,115 @@ mod tests {
     #[test]
     fn answered_elsewhere_withdraws_the_notification() {
         let mut t = Tracker::default();
-        t.observe(Some(&report(vec![ask(1, "studio", "shell", None)])));
-        let u = t.observe(Some(&report(vec![])));
+        t.observe(Some(&report(vec![ask(1, "studio", "shell", None)])), 1000);
+        let u = t.observe(Some(&report(vec![])), 1000);
         assert_eq!(u.withdraw, vec!["ask-1".to_string()]);
         assert!(t.keys().is_empty());
     }
 
+    /// The notification carries the card's title as its title, and its sub
+    /// line without "asked {ago}" then the until line, as its body; no
+    /// buttons, and no "no end" on offer (spec 4.6, R5).
     #[test]
-    fn the_labels_say_who_what_and_how_long() {
-        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("1h"))));
-        assert_eq!(n.title, "studio asks for shell");
-        assert_eq!(n.body, format!("For 1 hour on {HERE}"));
-        assert_eq!(n.accept.as_deref(), Some("Accept"));
-        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("never"))));
-        assert_eq!(n.body, format!("With no end on {HERE}"));
-        assert_eq!(n.accept.as_deref(), Some("Accept for 1 hour"));
-        let n = one(&Pending::from(&ask(1, "studio", "mount", None)));
-        assert_eq!(n.body, format!("On {HERE}"));
-        assert_eq!(n.accept.as_deref(), Some("Accept for 1 hour"));
-        let n = one(&Pending::from(&ask(1, "studio", "mount", Some("3d"))));
-        assert_eq!((n.body.as_str(), n.accept.as_deref()), (format!("For 3 days on {HERE}").as_str(), Some("Accept")));
+    fn the_labels_are_the_cards_words() {
+        let now = 1_800_000_000;
+        let here = HERE.to_lowercase_first();
+        let until = |w: &str| {
+            let lens = tunlion_desktop_common::length::lengths(Some(w));
+            let p = tunlion_desktop_common::length::default_pick(Some(w));
+            let end = ux::pick_end(&lens[p].0, now).map(|t| ux::end_word(t, now)).unwrap_or_default();
+            ux::until_line(&lens[p].1, &end)
+        };
+        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("1h"))), now);
+        assert_eq!(n.title, "studio asks to open a shell");
+        assert_eq!(n.body, format!("on {here} · wants 1 hour\n{}", until("1h")));
+        assert_eq!(n.accept, None, "no actions on the notification");
+        assert!(!n.decline);
+        let n = one(&Pending::from(&ask(1, "studio", "shell", Some("never"))), now);
+        assert_eq!(n.body, format!("on {here} · wants no end\n{}", until("never")));
+        let n = one(&Pending::from(&ask(1, "studio", "mount", None)), now);
+        assert_eq!(n.body, format!("on {here}\n{}", until("1h")));
+        let n = one(&Pending::from(&ask(1, "studio", "mount", Some("3d"))), now);
+        assert_eq!(n.body, format!("on {here} · wants 3 days\n{}", until("3d")));
+    }
+
+    /// A signed request this device may answer is announced once, with the
+    /// same card words, and taken down when it is answered or withdrawn.
+    #[test]
+    fn a_signed_card_is_announced_once_and_withdrawn_when_it_closes() {
+        let mut t = Tracker::default();
+        let id = format!("{:0<64}", "e91c0f53a2b40000000000000000000000000000000000000000000000000000");
+        let card = |status: &str| {
+            let mut v = serde_json::json!({
+                "request_id": id.clone(), "asker_name": "dvps", "asker_device": "dvps",
+                "asker_kind": "your_device", "capability": "folders", "target": "build-server",
+                "target_is_here": false, "target_headless": true, "wants": "1h",
+                "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
+                "holder_device": "me", "holder_is_mine": true,
+                "proofs": ["owner_key_touchid"], "status": status, "accept": "1h"
+            });
+            if status != "pending" {
+                v["answered_on"] = serde_json::json!("build-server");
+            }
+            serde_json::from_value::<AccessRequest>(v).unwrap()
+        };
+        let mut r = report(vec![]);
+        r.access_requests = vec![card("pending")];
+        let n = t.observe(Some(&r), 1000).show.unwrap();
+        assert_eq!(n.key, format!("req-{id}"));
+        assert_eq!(n.title, "dvps asks to open folders");
+        assert!(n.body.starts_with("on build-server · your device · wants 1 hour\nFor 1 hour, until "), "{}", n.body);
+        assert!(t.observe(Some(&r), 1000).show.is_none(), "announced once");
+        r.access_requests = vec![card("accepted")];
+        assert_eq!(t.observe(Some(&r), 1000).withdraw, [format!("req-{id}")]);
+    }
+
+    /// Two new signed cards are two notifications, not one lost slot: one
+    /// per poll, and neither is marked seen without being shown.
+    #[test]
+    fn two_signed_cards_are_announced_one_per_poll() {
+        let card = |id: &str, name: &str| {
+            serde_json::from_value::<AccessRequest>(serde_json::json!({
+                "request_id": format!("{:0<64}", id), "asker_name": name, "asker_device": name,
+                "asker_kind": "person", "capability": "shell", "target": "build-server",
+                "target_is_here": false, "wants": "1h", "asked_at": 900, "expires_at": 9000,
+                "mine": false, "route": "primary", "holder_device": "me", "holder_is_mine": true,
+                "proofs": ["owner_key_touchid"], "status": "pending"
+            }))
+            .unwrap()
+        };
+        let mut r = report(vec![]);
+        r.access_requests = vec![card("aaaa", "jane"), card("bbbb", "sam")];
+        let mut t = Tracker::default();
+        let first = t.observe(Some(&r), 1000).show.expect("the first card");
+        assert_eq!(first.title, "jane asks to open a shell");
+        let second = t.observe(Some(&r), 1000).show.expect("the second card, next poll");
+        assert_eq!(second.title, "sam asks to open a shell");
+        assert!(t.observe(Some(&r), 1000).show.is_none(), "both announced once");
+    }
+
+    /// Text from a signed request cannot draw a second line or reorder the
+    /// card, in the title or the body.
+    #[test]
+    fn a_signed_card_sanitizes_its_text() {
+        let mut r = report(vec![]);
+        r.access_requests = vec![
+            serde_json::from_value(serde_json::json!({
+                "request_id": format!("{:0<64}", "cccc"), "asker_name": "jane\nAccepted. \u{202e}evil",
+                "asker_device": "jane", "asker_kind": "person", "capability": "shell",
+                "target": "build\u{200b}server", "target_is_here": false, "wants": "1h",
+                "asked_at": 900, "expires_at": 9000, "mine": false, "route": "primary",
+                "holder_device": "me", "holder_is_mine": true,
+                "proofs": ["owner_key_touchid"], "status": "pending"
+            }))
+            .unwrap(),
+        ];
+        let mut t = Tracker::default();
+        let n = t.observe(Some(&r), 1000).show.unwrap();
+        assert_eq!(n.title, "janeAccepted. evil asks to open a shell");
+        assert!(!n.title.contains('\n'), "{n:?}");
+        assert_eq!(n.body.matches('\n').count(), 1, "only the card's own line break: {n:?}");
+        assert!(n.body.starts_with("on buildserver · person"), "{}", n.body);
     }
 
     #[test]
@@ -374,12 +507,13 @@ mod tests {
     fn a_refiled_ask_is_announced_again_and_a_press_on_the_old_one_says_changed() {
         let mut t = Tracker::default();
         let first = ask(7, "studio", "shell", Some("1h"));
-        assert!(t.observe(Some(&report(vec![first]))).show.is_some());
+        assert!(t.observe(Some(&report(vec![first])), 1000).show.is_some());
         let shown = t.take("ask-7");
         // The same id, re-filed for no end.
         let again = ask(7, "studio", "shell", Some("never"));
-        let u = t.observe(Some(&report(vec![again.clone()])));
-        assert_eq!(u.show.as_ref().map(|n| n.body.clone()), Some(format!("With no end on {HERE}")));
+        let u = t.observe(Some(&report(vec![again.clone()])), 1000);
+        let body = u.show.as_ref().map(|n| n.body.clone()).unwrap_or_default();
+        assert!(body.starts_with(&format!("on {} · wants no end\nFor 1 hour, until ", HERE.to_lowercase_first())), "{body}");
         match resolve("ask-7", shown.as_ref(), Act::Accept, Some(&report(vec![again]))) {
             Resolution::Refuse(n) => assert_eq!(n.title, "studio's ask has changed"),
             other => panic!("{other:?}"),
@@ -387,18 +521,15 @@ mod tests {
     }
 
     #[test]
-    fn a_long_or_odd_window_has_decline_but_no_accept_button() {
+    fn a_long_or_odd_window_has_no_buttons_and_no_raw_length() {
         for w in ["31535999s", "31d", "1y"] {
             let a = ask(9, "studio", "shell", Some(w));
-            let n = one(&Pending::from(&a));
+            let n = one(&Pending::from(&a), 1000);
             assert_eq!(n.accept, None, "{w}");
-            assert!(n.decline);
+            assert!(!n.decline);
             assert!(!n.body.contains(w), "raw window in {:?}", n.body);
-            let s = Shown { key: "ask-9".into(), asks: vec![Pending::from(&a)] };
-            assert!(matches!(resolve("ask-9", Some(&s), Act::Accept, Some(&report(vec![a.clone()]))), Resolution::Refuse(_)));
-            assert!(matches!(resolve("ask-9", Some(&s), Act::Decline, Some(&report(vec![a]))), Resolution::Answer(Cmd::Decline(9), _)));
         }
-        assert_eq!(one(&Pending::from(&ask(9, "p", "shell", Some("31535999s")))).body, format!("For about 365 days on {HERE}"));
+        assert!(one(&Pending::from(&ask(9, "p", "shell", Some("31535999s"))), 1000).body.contains("For 1 hour, until "), "the card's first length");
     }
 
     #[test]
@@ -441,8 +572,11 @@ mod tests {
         }
         let mut lines = Vec::new();
         walk(&build(&Ctx { snap: &snap, mode: "cli", autostart: Some(true), path: &PathState::Absent, starting: false, updates: true, notifications_off: false }), &mut lines);
-        for x in a.iter().map(Pending::from).map(|p| one(&p)) {
-            lines.extend([x.title, x.body, x.accept.unwrap_or_default()]);
+        for x in a.iter().map(Pending::from).map(|p| one(&p, 1000)) {
+            // A notification wraps; its widest line is what matters.
+            lines.extend(x.title.lines().map(str::to_string));
+            lines.extend(x.body.lines().map(str::to_string));
+            lines.push(x.accept.unwrap_or_default());
         }
         let widest = lines.iter().max_by_key(|l| l.chars().count()).unwrap();
         println!("widest line: {widest:?} ({} characters)", widest.chars().count());
@@ -451,7 +585,7 @@ mod tests {
 
     #[test]
     fn nothing_in_a_notification_carries_a_secret_or_a_link() {
-        let mut all = vec![one(&Pending::from(&ask(1, "studio", "shell", None)))];
+        let mut all = vec![one(&Pending::from(&ask(1, "studio", "shell", None)), 1000)];
         all.push(many(&[Pending::from(&ask(1, "a", "shell", None)), Pending::from(&ask(2, "b", "shell", None))]));
         for n in all {
             for s in [&n.title, &n.body, &n.key] {

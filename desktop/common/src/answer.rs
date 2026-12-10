@@ -13,11 +13,14 @@
 //!
 //! The rules here are pure, so they are tested here:
 //! - act only on the same ask (id, peer, capability, asked length), still
-//!   pending in a fresh read;
-//! - a length is one the CLI takes, or `today`;
+//!   pending in a fresh read; a signed request is acted on only while the
+//!   read lists it `open`, with the same asker, verb and asked length;
+//! - a length is one the card offers (`length::lengths`), or `today`; never
+//!   no end;
 //! - say what happened, and never "Nothing changed" when something may have.
 
 use crate::api_types::RequestsReport;
+use crate::request_ux as ux;
 use serde::{Deserialize, Serialize};
 
 /// Files an earlier version used for this; the tray removes them at start
@@ -32,20 +35,27 @@ pub struct AnswerRequest {
     pub nonce: String,
     /// When it was pressed, Unix seconds.
     pub at: u64,
+    /// The consent store's numeric ask (0 when the answer names `request`).
     pub id: u64,
     pub peer: String,
     pub capability: String,
-    /// What the ask asked for, as the popover saw it.
+    /// What the ask asked for, as the card saw it.
     pub wants: Option<String>,
     pub accept: bool,
     /// The length picked: a `--for` value or `today`. Ignored for Decline.
     pub pick: String,
     /// This device's name, for the confirmation.
     pub me: String,
-    /// "Yes, no end" was pressed: the second, explicit press of the no-end
-    /// two-step. Only then is `pick` "never" granted.
+    /// The signed request's id, hex (the one request model): the answer is
+    /// `requests approve|deny <id> -y`, and `id` above is 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
+    /// The signed request asks for a root shell (never a different ask).
     #[serde(default)]
-    pub no_end_confirmed: bool,
+    pub as_root: bool,
+    /// The signed request is this device's own: deny is the withdraw.
+    #[serde(default)]
+    pub mine: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,24 +89,69 @@ impl AnswerRequest {
 }
 
 /// Is a pick one the cards offer for this ask (`length::lengths`): never
-/// more than they offer. No end is not a pick: see [`plan`].
+/// more than they offer, and never no end.
 pub fn pick_ok(wants: Option<&str>, pick: &str) -> bool {
     crate::length::lengths(wants).iter().any(|(v, _)| v == pick)
 }
 
-/// What to run for `req`, given a fresh read of the asks (None: the CLI did
-/// not answer) and, for `today`, the minutes until local midnight. Either
-/// the CLI's arguments or the result to report without running anything.
-/// The popover (through the tray) and the window both offer "No end" as two
-/// steps in place: `never` is granted only with `no_end_confirmed`, set by
-/// the second, explicit press ("Yes, no end"), never by a single press.
+/// Is `id` a signed request's id as `requests approve|deny` takes it: 64
+/// hex digits. A shorter, longer or non-hex string is never passed to the
+/// CLI (a `-` in it would read as a flag).
+pub fn request_id_ok(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Does a fresh read still list this signed request, pending, as the card
+/// saw it? The one request model's rule: `request_id`, `asker_device`,
+/// `capability`, `as_root`, `mine` and the asked length, and still
+/// `pending`; anything else counts for nothing (REQ-STALE).
+fn same_signed(req: &AnswerRequest, id: &str, fresh: &RequestsReport) -> bool {
+    if !request_id_ok(id) {
+        return false;
+    }
+    let Some(cap) = ux::Verb::of(&req.capability) else { return false };
+    fresh.access_requests.iter().any(|r| {
+        r.request_id == id
+            && r.asker_device == req.peer
+            && ux::Verb::of(&r.capability).map(ux::Verb::wire) == Some(cap.wire())
+            && r.as_root == req.as_root
+            && r.mine == req.mine
+            && r.wants == req.wants
+            && r.status == "pending"
+    })
+}
+
+/// What to run for `req`, given a fresh read of the requests (None: the CLI
+/// did not answer) and, for `today`, the minutes until local midnight.
+/// Either the CLI's arguments or the result to report without running
+/// anything. A signed request answers with `requests approve <id> --for
+/// <len> -y` or `requests deny <id> -y`; on the asker's own request `deny`
+/// is the withdraw. No end is never offered, so `plan` refuses `never` like
+/// any length not on the card.
 pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today_minutes: u64) -> Result<Vec<String>, AnswerResult> {
     if now.saturating_sub(req.at) > MAX_AGE_SECS || req.at > now + MAX_AGE_SECS {
-        return Err(req.result(Outcome::Gone, format!("That press on {}'s ask is too old to act on. Nothing changed.", req.peer)));
+        return Err(req.result(Outcome::Gone, format!("That press on {}'s request is too old to act on. Nothing was done.", ux::shown(&req.peer))));
     }
     let Some(fresh) = fresh else {
-        return Err(req.result(Outcome::NoAnswer, "The background service didn't answer, so nothing was done. Try again.".into()));
+        return Err(req.result(Outcome::NoAnswer, ux::SERVICE_RESULT.into()));
     };
+    if let Some(id) = req.request.as_deref().filter(|s| !s.is_empty()) {
+        if !same_signed(req, id, fresh) {
+            return Err(req.result(Outcome::Gone, ux::gone_result(&req.peer)));
+        }
+        if req.mine && req.accept {
+            // The asker's own request has no accept: deny is the withdraw.
+            return Err(req.result(Outcome::Gone, ux::gone_result(&req.peer)));
+        }
+        if !req.accept {
+            return Ok(vec!["requests".into(), "deny".into(), id.to_string(), "-y".into()]);
+        }
+        if !pick_ok(req.wants.as_deref(), &req.pick) || req.pick == "never" {
+            return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", ux::shown(&req.peer))));
+        }
+        let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
+        return Ok(vec!["requests".into(), "approve".into(), id.to_string(), "--for".into(), dur, "-y".into()]);
+    }
     let same = fresh.asks.iter().any(|a| a.id == req.id && a.peer == req.peer && a.capability == req.capability && a.wants == req.wants);
     if !same {
         return Err(req.result(Outcome::Gone, gone_line(&req.peer)));
@@ -105,7 +160,7 @@ pub fn plan(req: &AnswerRequest, fresh: Option<&RequestsReport>, now: u64, today
     if !req.accept {
         return Ok(vec!["requests".into(), "deny".into(), id]);
     }
-    if !(pick_ok(req.wants.as_deref(), &req.pick) || (req.no_end_confirmed && req.pick == "never")) {
+    if !pick_ok(req.wants.as_deref(), &req.pick) {
         return Err(req.result(Outcome::Gone, format!("That length can't be granted. Nothing changed for {}.", req.peer)));
     }
     let dur = if req.pick == "today" { format!("{}m", today_minutes.max(1)) } else { req.pick.clone() };
@@ -150,10 +205,7 @@ pub fn outcome(req: &AnswerRequest, cli: Option<(i32, String)>) -> AnswerResult 
             req.result(Outcome::Applied, text)
         }
         Some((0, _)) => req.result(Outcome::Declined, DECLINED_LINE.into()),
-        _ => req.result(
-            Outcome::Unconfirmed,
-            format!("Couldn't confirm that {}'s ask was {}; check tunlion.", req.peer, if req.accept { "accepted" } else { "declined" }),
-        ),
+        _ => req.result(Outcome::Unconfirmed, ux::unconfirmed_result(&req.peer, req.accept)),
     }
 }
 
@@ -201,6 +253,7 @@ pub fn cap_word(c: &str) -> String {
     match c {
         "transfer" => "files".into(),
         "mount" => "folders".into(),
+        "" => "access".into(),
         _ if c.starts_with("route") => c.replacen(':', " ", 1),
         _ => c.into(),
     }
@@ -209,46 +262,131 @@ pub fn cap_word(c: &str) -> String {
 /// The confirmation when the CLI said nothing: what was asked for.
 pub fn applied_line(me: &str, peer: &str, cap: &str, pick: &str) -> String {
     let how = if pick == "today" { "until midnight".to_string() } else { format!("for {}", crate::length::window_words(pick)) };
-    format!("Applied on {me}. {peer} can use {} {how}.", cap_word(cap))
+    format!("Applied on {}. {} can use {} {how}.", ux::shown(me), ux::shown(peer), cap_word(cap))
 }
 
-pub const DECLINED_LINE: &str = "Declined. Nothing changed.";
+pub const DECLINED_LINE: &str = ux::DECLINED_RESULT;
 
 pub fn gone_line(peer: &str) -> String {
-    format!("{peer}'s ask is no longer waiting. Nothing changed.")
+    ux::gone_result(peer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// No end is two steps on every surface: a single press (a pick of
-    /// "never" without the second, explicit "Yes, no end") never grants it,
-    /// whatever arrives on the tray's pipe; the confirmed second press does.
+    /// No end is never offered: a press that names it is refused like any
+    /// length not on the card, whatever arrives on the tray's pipe.
     #[test]
-    fn no_end_is_granted_only_by_the_second_press() {
+    fn no_end_is_never_granted() {
         let fresh: RequestsReport = serde_json::from_value(serde_json::json!({
             "api_version": 1, "ok": true, "verb": "requests", "devices": {"online": 1, "total": 1}, "ending_soon": [],
             "asks": [{"ago": "1m ago", "capability": "transfer", "id": 7, "peer": "phone", "wants": "3d"}]
         }))
         .unwrap();
-        let r = req(true, "never");
-        let mut r = AnswerRequest { id: 7, at: 1000, ..r };
+        let mut r = AnswerRequest { id: 7, at: 1000, ..req(true, "never") };
         r.wants = Some("3d".into());
         let e = plan(&r, Some(&fresh), 1000, 60).unwrap_err();
-        assert!(e.text.contains("can't be granted"), "a single press granted no end: {}", e.text);
-        // An old popover's line, without the field: a single press.
-        let line = serde_json::to_string(&r).unwrap().replace(",\"no_end_confirmed\":false", "");
-        assert!(!line.contains("no_end_confirmed"));
-        assert!(plan(&serde_json::from_str(&line).unwrap(), Some(&fresh), 1000, 60).is_err());
-        r.no_end_confirmed = true;
-        assert_eq!(plan(&r, Some(&fresh), 1000, 60).unwrap(), ["requests", "approve", "7", "--allow", "transfer", "--for", "never"]);
-        // The flag widens nothing else: a length past the offer stays refused.
-        r.pick = "45d".into();
-        assert!(plan(&r, Some(&fresh), 1000, 60).is_err());
+        assert!(e.text.contains("can't be granted"), "no end was granted: {}", e.text);
         r.pick = "3d".into();
-        r.no_end_confirmed = false;
         assert_eq!(plan(&r, Some(&fresh), 1000, 60).unwrap()[6], "3d");
+    }
+
+    /// A signed request (the one request model) is answered with its own
+    /// id, and only while the fresh read still lists it pending, as the card
+    /// saw it. On the asker's own request, deny is the withdraw.
+    #[test]
+    fn a_signed_request_is_answered_only_while_pending() {
+        let report = |status: &str, capability: &str, wants: Option<&str>| -> RequestsReport {
+            serde_json::from_value(serde_json::json!({
+                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
+                "access_requests": [{
+                    "request_id": "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "asker_name": "dvps", "asker_device": "dvps",
+                    "asker_kind": "your_device", "capability": capability, "target": "build-server",
+                    "target_is_here": false, "wants": wants, "asked_at": 900, "expires_at": 9000,
+                    "note": null, "mine": false, "route": "primary", "holder_device": "dvps",
+                    "holder_is_mine": true, "proofs": ["owner_key_touchid"], "status": status,
+                    "accept": null
+                }]
+            }))
+            .unwrap()
+        };
+        let pending = report("pending", "shell", Some("1h"));
+        let mut r = req(true, "1h");
+        r.id = 0;
+        r.request = Some("9f2c0a1b7e000000000000000000000000000000000000000000000000000000".into());
+        r.capability = "shell".into();
+        r.wants = Some("1h".into());
+        r.peer = "dvps".into();
+        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "approve", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "--for", "1h", "-y"]);
+        assert_eq!(plan(&req(false, "1h"), Some(&pending), 1001, 60).unwrap_err().outcome, Outcome::Gone, "the unsigned shape names no ask");
+        r.accept = false;
+        assert_eq!(plan(&r, Some(&pending), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "-y"]);
+        // Answered, withdrawn or superseded elsewhere: nothing runs.
+        for status in ["accepted", "declined", "withdrawn", "expired", "superseded"] {
+            let e = plan(&req_with(&r, true), Some(&report(status, "shell", Some("1h"))), 1001, 60).unwrap_err();
+            assert_eq!(e.outcome, Outcome::Gone, "{status}");
+            assert_eq!(e.text, "dvps's request is no longer waiting. Nothing was granted.");
+        }
+        // Another capability, another asker, another asked length: not the card.
+        for (cap, wants) in [("folders", Some("1h")), ("shell", Some("3d"))] {
+            assert!(plan(&req_with(&r, true), Some(&report("pending", cap, wants)), 1001, 60).is_err());
+        }
+        let mut other = req_with(&r, true);
+        other.peer = "studio".into();
+        assert!(plan(&other, Some(&pending), 1001, 60).is_err(), "another asker's device");
+        // No end is refused for a signed request too.
+        let mut never = req_with(&r, true);
+        never.pick = "never".into();
+        assert!(plan(&never, Some(&pending), 1001, 60).is_err());
+        assert!(plan(&r, None, 1001, 60).is_err(), "no read, nothing run");
+    }
+
+    /// The same id, asker and capability is not the same ask when it is for
+    /// a root shell or when it is this device's own: nothing runs.
+    #[test]
+    fn root_and_mine_are_part_of_the_same_ask() {
+        let report = |root: bool, mine: bool| -> RequestsReport {
+            serde_json::from_value(serde_json::json!({
+                "api_version": 1, "ok": true, "verb": "requests", "asks": [], "devices": {"online": 1, "total": 1}, "ending_soon": [],
+                "access_requests": [{
+                    "request_id": "9f2c0a1b7e000000000000000000000000000000000000000000000000000000",
+                    "asker_name": "dvps", "asker_device": "dvps", "asker_kind": "your_device",
+                    "capability": "shell", "target": "build-server", "target_is_here": false,
+                    "wants": "1h", "asked_at": 900, "expires_at": 9000, "note": null,
+                    "as_root": root, "mine": mine, "route": "primary",
+                    "holder_device": "dvps", "holder_is_mine": true, "proofs": ["owner_key_touchid"],
+                    "status": "pending", "accept": null
+                }]
+            }))
+            .unwrap()
+        };
+        let mut r = req(true, "1h");
+        r.id = 0;
+        r.request = Some("9f2c0a1b7e000000000000000000000000000000000000000000000000000000".into());
+        r.capability = "shell".into();
+        r.wants = Some("1h".into());
+        r.peer = "dvps".into();
+        assert!(plan(&r, Some(&report(false, false)), 1001, 60).is_ok());
+        let mut root = req_with(&r, true);
+        root.as_root = true;
+        assert_eq!(plan(&root, Some(&report(false, false)), 1001, 60).unwrap_err().outcome, Outcome::Gone, "not the root ask");
+        root.as_root = false;
+        root.mine = true;
+        assert_eq!(plan(&root, Some(&report(false, false)), 1001, 60).unwrap_err().outcome, Outcome::Gone, "not this device's own ask");
+        assert!(plan(&root, Some(&report(false, true)), 1001, 60).is_err(), "the asker does not accept their own request");
+        root.accept = false;
+        assert_eq!(plan(&root, Some(&report(false, true)), 1001, 60).unwrap(), ["requests", "deny", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000", "-y"]);
+        // A short or non-hex id is never a request id the CLI takes.
+        for bad in ["9f2c0a1b7e", "9f2c0a1b7e000000000000000000000000000000000000000000000000000000z", "-1"] {
+            let mut b = req_with(&r, true);
+            b.request = Some(bad.into());
+            assert_eq!(plan(&b, Some(&report(false, false)), 1001, 60).unwrap_err().outcome, Outcome::Gone, "{bad}");
+        }
+    }
+
+    fn req_with(r: &AnswerRequest, accept: bool) -> AnswerRequest {
+        AnswerRequest { accept, ..r.clone() }
     }
 
     #[test]
@@ -281,7 +419,9 @@ mod tests {
             accept,
             pick: pick.into(),
             me: "dvps".into(),
-            no_end_confirmed: false,
+            request: None,
+            as_root: false,
+            mine: false,
         }
     }
 
@@ -346,8 +486,9 @@ mod tests {
         for cli in [None, Some((1, "error".to_string()))] {
             let r = outcome(&req(true, "7d"), cli);
             assert_eq!(r.outcome, Outcome::Unconfirmed);
-            assert_eq!(r.text, "Couldn't confirm that phone's ask was accepted; check tunlion.");
+            assert_eq!(r.text, "Couldn't confirm that phone's request was accepted. Check the Requests page.");
         }
         assert!(!outcome(&req(false, "7d"), None).text.contains("Nothing changed"));
+        assert_eq!(DECLINED_LINE, "Declined. Nothing was granted.");
     }
 }

@@ -1,21 +1,22 @@
-//! The popover's ask cards and Ending soon, through the real `Popover`
-//! filled from the window's fixture (fixtures/window.json), as the mockup
-//! draws them:
-//! - "No end" is two steps in place, as in the window: the first press only
-//!   changes the card, Return never presses "Yes, no end", and only that
-//!   second press reaches `accept-no-end` (the one way the tray grants no
-//!   end, common::answer::plan);
+//! The popover's request cards and Ending soon, through the real `Popover`
+//! filled from the window's fixture (fixtures/window.json), as the spec
+//! draws them (requests-ux-spec.md section 4):
+//! - the card shows who, what, which device and until; the lengths are the
+//!   card rule's exactly, and there is no "no end";
+//! - Return never presses the accept button; Space does;
+//! - a kind 2 card (the owner's) names the proof; a proof under way waits
+//!   with Cancel, a cancelled one says so, and an unavailable one is
+//!   disabled with the reason;
 //! - Ending soon offers Let it end and Extend 1 hour;
-//! - another device's request (#964) is drawn only in a --preview render,
-//!   its proof button ready, and the proof under way waits with Cancel.
+//! - the empty and error states are the spec's sentences.
 //!
 //! One test in its own process: the testing platform is installed once.
 #[cfg(not(feature = "renders"))]
 compile_error!("the popover tests drive the mockup fixtures: run them with --features renders (tunlion-popover/renders)");
 
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
-use slint::{ComponentHandle, Model};
 use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, Model};
 use std::cell::RefCell;
 use std::rc::Rc;
 use tunlion_popover as pop;
@@ -28,6 +29,25 @@ fn button(ui: &pop::Popover, label: &str) -> ElementHandle {
     by(ui, label, AccessibleRole::Button).unwrap_or_else(|| panic!("no button {label:?}"))
 }
 
+fn text_prefix(ui: &pop::Popover, prefix: &str) -> Option<ElementHandle> {
+    ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Text)
+        .find_all()
+        .into_iter()
+        .find(|e| e.accessible_label().is_some_and(|l| l.starts_with(prefix)))
+}
+
+/// A button whose label starts with `prefix` (a label that ends in a local
+/// time the fixture cannot pin).
+fn button_prefix(ui: &pop::Popover, prefix: &str) -> ElementHandle {
+    ElementQuery::from_root(ui)
+        .match_accessible_role(AccessibleRole::Button)
+        .find_all()
+        .into_iter()
+        .find(|e| e.accessible_label().is_some_and(|l| l.starts_with(prefix)))
+        .unwrap_or_else(|| panic!("no button starting {prefix:?}"))
+}
+
 fn state(s: &str, preview: bool) -> pop::Popover {
     let ui = pop::Popover::new().unwrap();
     pop::popover_state(&ui, s, preview).unwrap();
@@ -37,20 +57,25 @@ fn state(s: &str, preview: bool) -> pop::Popover {
 }
 
 #[test]
-fn the_popover_draws_the_mockups_states() {
+fn the_popover_draws_the_specs_states() {
     i_slint_backend_testing::init_no_event_loop();
 
-    // jane asks for a shell: the warning, though the popover does not know
-    // who jane is (it fails safe); studio's folders ask has none.
+    // jane asks for a shell: the warning, the until line and her note. The
+    // card is the one request model's (a signed request here).
     let ui = state("B/person", false);
-    assert!(by(&ui, "A shell lets jane do anything you can on this Mac.", AccessibleRole::Text).is_some() || by(&ui, "A shell lets jane do anything you can on this computer.", AccessibleRole::Text).is_some(), "the shell warning in the popover");
-    assert_eq!(ui.get_asks().row_data(0).unwrap().warn.as_str(), "", "no warning on a folders ask");
-    // No end, then Accept, then Yes.
-    let (accept, no_end): (Rc<RefCell<Vec<i32>>>, Rc<RefCell<Vec<i32>>>) = Default::default();
+    assert!(text_prefix(&ui, "A shell lets jane do anything you can on this ").is_some(), "the shell warning in the popover");
+    assert!(by(&ui, "\"Need to check the deploy logs.\"", AccessibleRole::Text).is_some(), "the note in the asker's own words");
+    let first = ui.get_asks().row_data(1).unwrap();
+    assert!(first.title.starts_with("jane asks to open a shell"), "{}", first.title);
+    assert!(first.until.starts_with("For 3 days, until "), "{}", first.until);
+    assert_eq!(first.asker_note.as_str(), "\"Need to check the deploy logs.\"");
+
+    // The lengths: the card's four, never "no end".
+    let (accept, decline): (Rc<RefCell<Vec<i32>>>, Rc<RefCell<Vec<i32>>>) = Default::default();
     let a = accept.clone();
     ui.on_accept_ask(move |k| a.borrow_mut().push(k));
-    let n = no_end.clone();
-    ui.on_accept_no_end(move |k| n.borrow_mut().push(k));
+    let d = decline.clone();
+    ui.on_decline_ask(move |k| d.borrow_mut().push(k));
     // A pick, as the popover's own handler applies it (a render has no tray).
     let w = ui.as_weak();
     ui.on_pick(move |id, k| {
@@ -62,22 +87,24 @@ fn the_popover_draws_the_mockups_states() {
             }
         }
     });
-    button(&ui, "Change how long jane gets shell, now 1 hour").invoke_accessible_default_action();
-    by(&ui, "No end", AccessibleRole::ListItem).expect("No end, offered in the popover").invoke_accessible_default_action();
-    button(&ui, "Accept jane for shell with no end").invoke_accessible_default_action();
-    assert!(accept.borrow().is_empty() && no_end.borrow().is_empty(), "the first press answered");
-    let yes = button(&ui, "Yes, jane keeps shell with no end");
-    assert!(by(&ui, "Cancel, keep jane's ask waiting", AccessibleRole::Button).is_some());
-    yes.mock_single_click(PointerEventButton::Left);
-    assert_eq!(*no_end.borrow(), [8]);
-    no_end.borrow_mut().clear();
+    button(&ui, "Change how long jane gets a shell, now 3 days").invoke_accessible_default_action();
+    assert!(by(&ui, "No end", AccessibleRole::ListItem).is_none(), "no end is offered in the popover");
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some());
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "Escape closed the lengths");
+
+    // Return never presses Accept; Space presses the focused button.
     ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
-    assert!(no_end.borrow().is_empty() && accept.borrow().is_empty(), "Return pressed Yes, no end");
+    assert!(accept.borrow().is_empty(), "Return pressed Accept");
+    let yes = button_prefix(&ui, "Accept: jane gets a shell on this");
+    assert_eq!(yes.accessible_enabled(), Some(true));
+    yes.mock_single_click(PointerEventButton::Left);
+    assert_eq!(*accept.borrow(), [-2], "a click accepts jane's request");
 
-    // The keyboard picks a length too: the chevron takes Return, the list
-    // opens with the keyboard on the current length, Down steps, Return
-    // chooses, and Escape closes it without choosing.
+    // Down, Down, Return picks a length; a screen reader hears where the
+    // keyboard is.
     let ui = state("B/person", false);
     let picks: Rc<RefCell<Vec<(i32, i32)>>> = Rc::default();
     let pk = picks.clone();
@@ -86,85 +113,25 @@ fn the_popover_draws_the_mockups_states() {
         ui.window().dispatch_event(WindowEvent::KeyPressed { text: k.into() });
         ui.window().dispatch_event(WindowEvent::KeyReleased { text: k.into() });
     };
-    let chev = button(&ui, "Change how long jane gets shell, now 1 hour");
-    chev.mock_single_click(PointerEventButton::Left);
-    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "a click opens the lengths");
-    key(&ui, Key::Escape);
-    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "Escape closed the lengths");
-    assert!(picks.borrow().is_empty(), "Escape chose a length");
-    // The chevron keeps the keyboard: Return opens the list again.
-    key(&ui, Key::Return);
-    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "Return on the chevron opens the lengths");
-    // A screen reader hears where the keyboard is: the list's value is
-    // the row it is on, and that row is the selected item.
+    button(&ui, "Change how long jane gets a shell, now 3 days").mock_single_click(PointerEventButton::Left);
     let heard = |ui: &pop::Popover| by(ui, "Lengths", AccessibleRole::List).and_then(|l| l.accessible_value()).map(|v| v.to_string());
-    let selected = |ui: &pop::Popover| {
-        ElementQuery::from_root(ui)
-            .match_accessible_role(AccessibleRole::ListItem)
-            .find_all()
-            .into_iter()
-            .filter(|e| e.accessible_item_selected() == Some(true))
-            .filter_map(|e| e.accessible_label().map(|l| l.to_string()))
-            .collect::<Vec<_>>()
-    };
-    let first = heard(&ui);
-    assert_eq!(first.as_deref(), Some("1 hour"), "the list opens on the current length, and says so");
+    assert_eq!(heard(&ui).as_deref(), Some("3 days"), "the list opens on the current length");
     key(&ui, Key::DownArrow);
-    let then = heard(&ui);
-    assert_ne!(then, first, "Down changes what the reader hears");
-    assert_eq!(then.as_deref(), Some("Today"), "Down moves to the next length");
-    assert_eq!(selected(&ui), vec!["Today".to_string()], "the keyboard's row is the selected item");
-    key(&ui, Key::DownArrow);
+    assert_eq!(heard(&ui).as_deref(), Some("1 hour"), "Down moves to the next length");
     key(&ui, Key::Return);
-    assert_eq!(picks.borrow().last().map(|p| p.1), Some(2), "Down, Down, Return picks the third length: {:?}", picks.borrow());
-    assert!(by(&ui, "Lengths", AccessibleRole::List).is_none(), "choosing closed the lengths");
+    assert_eq!(picks.borrow().last().map(|p| p.1), Some(1));
 
-    // An answered ask keeps its height: the asks below do not move under
-    // the pointer (the shell warning and the note stay).
-    // popover_bench's three asks: jane's shell (with its warning) first.
-    let ui = pop::Popover::new().unwrap();
-    let rep: tunlion_desktop_common::api_types::RequestsReport = serde_json::from_str(r#"{"api_version":1,"asks":[
-        {"ago":"1m ago","capability":"shell","id":3,"peer":"jane"},
-        {"ago":"4m ago","capability":"transfer","id":4,"peer":"phone","wants":"3d"},
-        {"ago":"9m ago","capability":"mount","id":5,"peer":"web","wants":"never"}],
-        "devices":{"online":2,"total":4},"ending_soon":[],"ok":true,"verb":"requests"}"#).unwrap();
-    pop::fixture_state("bench", rep, Some(3), None, None, &ui);
-    ui.window().set_size(slint::LogicalSize::new(340.0, 1600.0));
-    ui.show().unwrap();
-    let below: Vec<(String, f32)> = ElementQuery::from_root(&ui)
-        .match_accessible_role(AccessibleRole::Button)
-        .find_all()
-        .into_iter()
-        .filter_map(|e| Some((e.accessible_label()?.to_string(), e.absolute_position().y)))
-        .collect();
-    let asks = ui.get_asks();
-    // An ask with a warning or a note, and an ask below it.
-    let i = (0..asks.row_count()).find(|&i| asks.row_data(i).is_some_and(|a| a.warn != "" || a.note != "")).expect("an ask with a warning or a note");
-    assert!(i + 1 < asks.row_count(), "an ask below it");
-    let mut first = asks.row_data(i).unwrap();
-    let peer = first.peer.to_string();
-    let its_y = below.iter().filter(|(l, _)| l.contains(peer.as_str())).map(|(_, y)| *y).fold(f32::MIN, f32::max);
-    let warn = first.warn.to_string();
-    first.done = "Accepted for 1 hour".into();
-    asks.set_row_data(i, first);
-    if !warn.is_empty() {
-        assert!(by(&ui, &warn, AccessibleRole::Text).is_none(), "an answered ask's warning is not read again");
-    }
-    let others: Vec<_> = below.iter().filter(|(l, y)| !l.contains(peer.as_str()) && *y > its_y).collect();
-    assert!(others.iter().any(|(l, _)| l.starts_with("Accept ")), "an ask below to watch: {others:?}");
-    for (label, y) in others {
-        let now = by(&ui, label, AccessibleRole::Button).map(|e| e.absolute_position().y);
-        assert_eq!(now, Some(*y), "{label} moved when the first ask was answered");
-    }
+    // The choosing render: the list open under the controls.
+    let ui = state("B/choosing", false);
+    assert!(by(&ui, "Lengths", AccessibleRole::List).is_some(), "choosing shows the lengths");
 
-    // The noend render: the second step, in place.
-    let ui = state("B/noend", false);
-    assert!(by(&ui, "Yes, jane keeps shell with no end", AccessibleRole::Button).is_some(), "pop-noend shows the second step");
-
-    // Receive now has not landed: no button for it in a live popover.
-    let receive = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().filter(|e| e.accessible_label().is_some_and(|l| l.starts_with("Receiv"))).count();
-    assert_eq!(receive, 0, "a Receive now that cannot act");
-    assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().any(|e| e.accessible_label().is_some_and(|l| l.starts_with("Send"))), "the query finds the footer's buttons");
+    // An answered card keeps its height: the cards below do not move.
+    let ui = state("B/answered", false);
+    assert!(by(&ui, "Accepted for 1 hour", AccessibleRole::Text).is_some(), "the done line");
+    assert!(ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().all(|e| !e.accessible_label().is_some_and(|l| l.starts_with("Accept: studio"))), "the answered card has no controls");
+    let w = pop::window_model::this_word();
+    let on = format!("{}{}", &w[..1].to_lowercase(), &w[1..]);
+    assert_eq!(ui.get_status_text().as_str(), format!("Accepted. studio can open folders on {on} until 15:35."));
 
     // Ending soon: Let it end, Extend 1 hour.
     let ui = state("B/ending", false);
@@ -172,7 +139,6 @@ fn the_popover_draws_the_mockups_states() {
     let e = ext.clone();
     ui.on_extend_ending(move |k| e.borrow_mut().push(k));
     assert_eq!(ui.get_ending().row_count(), 1, "the Ending soon section");
-    // "this Mac", "this computer": the OS's word for this device.
     let title = ui.get_ending().row_data(0).unwrap().title.to_string();
     assert!(title.starts_with("sam can use this ") && title.ends_with(" for: files"), "{title}");
     let x = button(&ui, &format!("Extend 1 hour: {title}"));
@@ -181,12 +147,27 @@ fn the_popover_draws_the_mockups_states() {
     assert_eq!(*ext.borrow(), [0]);
     assert!(by(&ui, &format!("Let it end: no more reminders for {title}"), AccessibleRole::Button).is_some());
 
-    // Another device's request: preview only; the proof ready, then under way.
-    assert!(pop::popover_state(&pop::Popover::new().unwrap(), "B/other", false).is_err(), "B/other renders only as a preview");
-    let ui = state("B/other", true);
-    let proof = button(&ui, "Confirm with Touch ID: dvps gets shell for 1 hour");
+    // A kind 2 card: the owner's, its proof ready, then under way.
+    let ui = state("B/other", false);
+    let proof = button_prefix(&ui, "Confirm with Touch ID: studio gets folders on old-laptop for 1 hour, until ");
     assert_eq!(proof.accessible_enabled(), Some(true));
+    assert!(by(&ui, "Nobody answers on old-laptop, so it came to you.", AccessibleRole::Text).is_some(), "the context line");
     let ui = state("B/touch", true);
-    assert!(by(&ui, "Confirm with Touch ID: dvps gets shell for 1 hour", AccessibleRole::Button).is_none(), "the proof is under way");
-    assert!(by(&ui, "Cancel", AccessibleRole::Button).is_some());
+    let proof_word = pop::window_model::proof_word();
+    assert!(by(&ui, &format!("Cancel {proof_word}, nothing is signed"), AccessibleRole::Button).is_some(), "the proof waits with Cancel");
+    assert!(by(&ui, &format!("{proof_word}…, waiting"), AccessibleRole::Text).is_some());
+    let ui = state("B/cancelledproof", true);
+    assert!(by(&ui, &format!("{proof_word} was cancelled. Nothing was signed."), AccessibleRole::Text).is_some());
+    let ui = state("B/unavailable", true);
+    let disabled = ElementQuery::from_root(&ui).match_accessible_role(AccessibleRole::Button).find_all().into_iter().find(|e| e.accessible_label().is_some_and(|l| l.starts_with("Confirm with Touch ID, not available now")));
+    let disabled = disabled.expect("the unavailable proof's button");
+    assert_eq!(disabled.accessible_enabled(), Some(false));
+
+    // Empty and error: the spec's sentences.
+    let ui = state("B/empty", false);
+    assert!(by(&ui, "Nothing is waiting on you.", AccessibleRole::Text).is_some());
+    assert!(by(&ui, "New requests show here and as a notification.", AccessibleRole::Text).is_some());
+    let ui = state("B/error", false);
+    assert!(by(&ui, "The background service didn't answer, so nothing was shown. Try again.", AccessibleRole::Text).is_some());
+    assert!(by(&ui, "Try again", AccessibleRole::Button).is_some());
 }

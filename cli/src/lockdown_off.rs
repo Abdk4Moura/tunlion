@@ -360,7 +360,7 @@ fn approve(
     }
     let watch = crate::phone_ask::ParentWatch::start();
     let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
-    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce, deadline) {
+    let outcome = match crate::phone_ask::unattended(core, dir, &payload, std::thread::sleep, &|| watch.stopped(), &|| watch.chose_other(), &vet, &mut announce, deadline) {
         Ok(o) => o,
         Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
             Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
