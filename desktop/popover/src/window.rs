@@ -2931,6 +2931,9 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/pinned", false),
     ("A/stopped", false),
     ("A/readfail", false),
+    ("A/fleetfail", false),
+    ("A/settingsfail", false),
+    ("A/activityfail", false),
     ("A/settings", false),
     ("A/adv", false),
     ("A/closed", false),
@@ -3110,7 +3113,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         generation,
         Read {
             me: None,
-            devices: (key != "readfail").then(|| devices.clone()),
+            devices: (!matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail")).then(|| devices.clone()),
             requests: (key != "error").then(|| requests.clone()),
             status: Some(status),
             settings: Some(settings),
@@ -3127,7 +3130,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         if matches!(key, "samend" | "ended") {
             s.ended.insert(if key == "ended" { "kim" } else { "sam" }.into(), now);
         }
-        if key == "readfail" {
+        if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
             s.devices = wm::devices(&devices);
             s.read_at = now - 33 * 60;
         }
@@ -3219,9 +3222,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
             c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
         }
-        "settings" | "adv" => sel(&c, "settings", false),
-        "fleet" => sel(&c, "fleet", false),
-        "activity" => sel(&c, "activity", false),
+        "settings" | "adv" | "settingsfail" => sel(&c, "settings", false),
+        "fleet" | "fleetfail" => sel(&c, "fleet", false),
+        "activity" | "activityfail" => sel(&c, "activity", false),
         "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000")),
         "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901")),
         "override" => c.st.borrow_mut().focus = Some(key_of("e91c0f53a2b40000000000000000000000000000000000000000000000000000")),
