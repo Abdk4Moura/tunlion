@@ -30,7 +30,7 @@
 //! gate allows, exactly where the CLI ran it.
 
 use crate::conn::{dropped_no_transport, Conn};
-use crate::l2::{is_l2_sid, wire_sid};
+use crate::l2::{is_l2_sid, note_inbound_sid, wire_sid};
 use crate::refusal::{Code, Refusal};
 use crate::shell::exec::{parse_exec_open, ExecOpen};
 use crate::shell::off::serving_off_refusal;
@@ -166,6 +166,7 @@ pub async fn admit_pty_open(
     if !is_l2_sid(sid) {
         return ShellAdmission::Ignored;
     }
+    note_inbound_sid(t.as_ref(), sid, "pty-open");
     // One shared shell gate (the same question exec-open asks).
     let gate = shell_gate(conn, pid);
     let device = gate.device.clone();
@@ -267,6 +268,8 @@ pub async fn admit_exec_open(
     if !is_l2_sid(sid) {
         return ShellAdmission::Ignored;
     }
+    note_inbound_sid(t.as_ref(), sid, "exec-open");
+    note_inbound_sid(t.as_ref(), plan.err_sid, "exec-open stderr");
     let gate = shell_gate(conn, pid);
     if !gate.allowed() {
         let refusal = gate.refusal();

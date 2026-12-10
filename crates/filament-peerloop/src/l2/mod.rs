@@ -43,11 +43,15 @@ pub fn no_answer_message(peer: &str) -> String {
 /// The per-peer mux table the receive driver owns. Every L2 sector (mount,
 /// forward, pty, exec, sync) receives THIS map: one SID namespace and one
 /// close/ack path per link, never a private mux.
+#[cfg(test)]
+mod peer_sid_tests;
+
 pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 
 pub use mux::{
     ExecCtl, L2_SID_BASE, MAX_STREAMS_PER_LINK, Mux, OpenOutcome, OpenVerdict, PipeItem,
-    StreamRecheck, TreeSignal, is_l2_sid, serve_stream, wire_sid,
+    StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, note_inbound_sid, our_half_sid_opens,
+    serve_stream, wire_sid,
 };
 pub use warm::{open_stream, open_stream_verified_reason, WarmOpen};
 #[cfg(unix)]
