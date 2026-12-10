@@ -428,10 +428,16 @@ pub(crate) fn self_membership() -> Option<(filament_peerloop::authkey_access::Se
     if !PersistentAccessStore::exists(&config_dir) {
         return None;
     }
-    let ps = PersistentAccessStore::open(&config_dir).ok()?;
-    let self_key = crate::overlay::overlay_pubkey_bytes().ok()?;
-    let m = filament_peerloop::authkey_access::self_membership(ps.store(), &self_key, ps.local_state(), now_utc_secs())?;
-    Some((m, hash_id(ps.store().root())[..16].to_string()))
+    let of = |ps: &PersistentAccessStore| {
+        let self_key = crate::overlay::overlay_pubkey_bytes().ok()?;
+        let m = filament_peerloop::authkey_access::self_membership(ps.store(), &self_key, ps.local_state(), now_utc_secs())?;
+        Some((m, hash_id(ps.store().root())[..16].to_string()))
+    };
+    // A listing (`devices`) reads the store it already opened.
+    if let Some(listed) = crate::listing_snapshot::with_active_access(of) {
+        return listed.flatten();
+    }
+    of(&PersistentAccessStore::open(&config_dir).ok()?)
 }
 
 /// `up` was given a key it could not use where it would have mattered: said,

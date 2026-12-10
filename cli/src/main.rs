@@ -243,6 +243,7 @@ pub(crate) use policy::{cancelled, interactive_allowed, quiet_exit_window, relay
 pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, link_nonce, sha256_hex};
 /// What a known device may do here, as the access engine answers it.
 mod device_access;
+mod listing_snapshot;
 /// `tunlion up --install`: the managed-service unit, per platform.
 mod install_service;
 mod names_doctor;
@@ -1326,6 +1327,10 @@ pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
     let subject = device_cert_for(name)?.device_pub;
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
+    // A listing answers every device from one read of the access store.
+    if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {
+        return held;
+    }
     let me = crate::overlay::overlay_pubkey_bytes().ok()?;
     filament_peerloop::access_gate::held_until_in_dir(&crate::settings::config_dir(), me, subject, verb, now)
 }
