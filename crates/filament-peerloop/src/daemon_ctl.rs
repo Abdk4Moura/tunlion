@@ -229,6 +229,39 @@ pub fn liveness_pong(ping: &Value) -> Value {
     json!({ "type": "reach-pong", "n": ping["n"].clone() })
 }
 
+/// What a warm `Ping` reply says about the held link. Every reader of that
+/// reply (`tunlion reach`, the Core library) reads it through
+/// [`warm_reach`], so they cannot disagree about a relayed path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmReach {
+    /// The link's own state (its route label, or the ICE pair's relayed
+    /// flag), not a guess from the address.
+    pub relayed: bool,
+    pub route: String,
+    pub addr: Option<String>,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Read a warm `Ping` reply (one whose `ok` is true). Pure.
+pub fn warm_reach(v: &Value) -> WarmReach {
+    let route = v["route"].as_str().unwrap_or("?").to_string();
+    let path = &v["path"];
+    WarmReach {
+        relayed: is_relay_route(&route) || path["relay"].as_bool().unwrap_or(false),
+        route,
+        addr: path["remote"]
+            .as_str()
+            .or_else(|| v["remote_addr"].as_str())
+            .map(str::to_string),
+        rtt_ms: v["rtt_ms"].as_u64(),
+    }
+}
+
+/// Is `route` the label of a relayed path? Pure.
+pub fn is_relay_route(route: &str) -> bool {
+    matches!(route, "relay" | "relayed")
+}
+
 /// How long a warm link has to answer `reach-ping` (TUNLION_REACH_PING_MS,
 /// default 1500 ms) before reach treats it as unconfirmed.
 // Called only by the unix control socket's warm ping (no control socket

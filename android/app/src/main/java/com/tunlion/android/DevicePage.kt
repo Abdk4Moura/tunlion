@@ -51,13 +51,21 @@ internal fun CopyRow(label: String, value: String, copyValue: String = value, mo
     }
 }
 
+/** One look's route in the page's words; a route the engine did not name is never called direct. */
+internal fun linkWord(p: CoreProbe.Link): String = when {
+    p.relayed -> "via relay"
+    p.route == "lan" -> "local network"
+    p.route == "direct" -> "direct"
+    else -> "connected"
+}
+
 /** Route, latency, last seen and kind: the answers to "how is it doing", in one calm panel. */
 @Composable
 internal fun GlancePanel(device: CoreDevice, facts: CoreDeviceFacts?, lastProbe: CoreProbe.Link?) {
     val route = when {
         device.online != true -> null
-        lastProbe != null -> if (lastProbe.relayed) "via relay" else if (lastProbe.route == "lan") "local network" else "direct"
-        else -> when (device.route) { "relayed" -> "via relay"; "lan" -> "local network"; null -> null; else -> device.route }
+        lastProbe != null -> linkWord(lastProbe)
+        else -> when (device.route) { "relayed" -> "via relay"; "lan" -> "local network"; "direct" -> "direct"; null -> null; else -> "connected" }
     }
     val rows = listOfNotNull(
         route?.let { "Route" to it },
@@ -87,7 +95,8 @@ internal fun AddressesPanel(facts: CoreDeviceFacts) {
     val tl = LocalTl.current
     var open by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().soft().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
-        Row(Modifier.fillMaxWidth().clickable { open = !open }.padding(horizontal = 16.dp, vertical = 14.dp)
+        Row(Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Hide" else "Show", role = androidx.compose.ui.semantics.Role.Button) { open = !open }
+            .padding(horizontal = 16.dp, vertical = 14.dp)
             .semantics { stateDescription = if (open) "shown" else "hidden" },
             verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -130,7 +139,8 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
             when {
                 p is CoreProbe.Link && !p.relayed -> {
                     tick(view, strong = true)
-                    done = "Direct now" + (p.rttMs?.let { ", $it ms." } ?: ".")
+                    // "Direct" only when the engine named a direct or local route.
+                    done = (if (p.route == "direct" || p.route == "lan") "Direct now" else "Connected") + (p.rttMs?.let { ", $it ms." } ?: ".")
                     break
                 }
                 p is CoreProbe.Unavailable -> { done = "Checking isn't available in this build."; break }
@@ -144,10 +154,11 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
         }
     }
     val last = looks.lastOrNull() as? CoreProbe.Link
+    val reduce = LocalReducedMotion.current
     val straight by animateFloatAsState(if (last != null && !last.relayed) 1f else 0f,
-        spring(dampingRatio = 0.45f, stiffness = 160f), label = "straight")
+        if (reduce) snap() else spring(dampingRatio = 0.45f, stiffness = 160f), label = "straight")
     val run = remember { Animatable(0f) }
-    LaunchedEffect(straight >= 0.99f) { if (straight >= 0.99f) run.animateTo(1f, tween(700, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(straight >= 0.99f) { if (straight >= 0.99f && !reduce) run.animateTo(1f, tween(700, easing = FastOutSlowInEasing)) }
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = state, containerColor = tl.surf,
         shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
@@ -188,7 +199,7 @@ internal fun ReachSheet(core: TunlionCore, device: CoreDevice, onLink: (CoreProb
                         Row(Modifier.fillMaxWidth().graphicsLayer { alpha = appear.value }, horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             val (word, color) = when (p) {
-                                is CoreProbe.Link -> (if (p.relayed) "via relay" else if (p.route == "lan") "local network" else "direct") to
+                                is CoreProbe.Link -> linkWord(p) to
                                     (if (p.relayed) tl.warnText else tl.ok)
                                 CoreProbe.NoLink -> "no link yet" to tl.sub
                                 CoreProbe.Unavailable -> "not available" to tl.sub

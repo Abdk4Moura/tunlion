@@ -8,6 +8,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.withStyle
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
@@ -31,7 +32,11 @@ internal val LocalNavScope = compositionLocalOf<AnimatedVisibilityScope?> { null
 @OptIn(ExperimentalSharedTransitionApi::class)
 private val DeviceBounds = BoundsTransform { _, _ -> spring(dampingRatio = 0.85f, stiffness = 380f) }
 
-/** The same bounds on Home and on the device page: the row grows into the page header. */
+/**
+ * The same bounds on Home and on the device page: the row grows into the page
+ * header. One shared element per row, scaled to the animating bounds rather
+ * than re-measured on every frame.
+ */
 @OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 internal fun Modifier.sharedDevice(key: String): Modifier {
@@ -40,18 +45,7 @@ internal fun Modifier.sharedDevice(key: String): Modifier {
     return with(shared) {
         this@sharedDevice.sharedBounds(rememberSharedContentState("device-$key"), animatedVisibilityScope = scope,
             boundsTransform = DeviceBounds,
-            resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds)
-    }
-}
-
-@OptIn(ExperimentalSharedTransitionApi::class)
-@Composable
-internal fun Modifier.sharedText(key: String): Modifier {
-    val shared = LocalShared.current ?: return this
-    val scope = LocalNavScope.current ?: return this
-    return with(shared) {
-        this@sharedText.sharedBounds(rememberSharedContentState("text-$key"), animatedVisibilityScope = scope,
-            boundsTransform = DeviceBounds)
+            resizeMode = SharedTransitionScope.ResizeMode.ScaleToBounds())
     }
 }
 
@@ -78,15 +72,15 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
         LiveMark(on = on, busy = moving, modifier = Modifier.size(44.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(status.deviceName ?: android.os.Build.MODEL, style = TlType.title, color = tl.ink)
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                AnimatedContent(word, transitionSpec = {
-                    (fadeIn(tween(200, 60)) + slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 }) togetherWith
-                        (fadeOut(tween(120)) + slideOutVertically { -it / 2 })
-                }, label = "state") { text ->
-                    Text(text, style = TlType.small.copy(fontWeight = FontWeight.Medium), color = if (on) tl.ok else tl.sub,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                }
-                if (total > 0) Text("  ·  $online of $total online", style = TlType.small, color = tl.sub)
+            // One text, so at large font sizes it wraps as a sentence rather than as two columns.
+            AnimatedContent(word, transitionSpec = {
+                (fadeIn(tween(200, 60)) + slideInVertically(spring(stiffness = Spring.StiffnessMediumLow)) { it / 2 }) togetherWith
+                    (fadeOut(tween(120)) + slideOutVertically { -it / 2 })
+            }, label = "state") { text ->
+                Text(androidx.compose.ui.text.buildAnnotatedString {
+                    withStyle(androidx.compose.ui.text.SpanStyle(color = if (on) tl.ok else tl.sub, fontWeight = FontWeight.Medium)) { append(text) }
+                    if (total > 0) withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of $total online") }
+                }, style = TlType.small, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
         Switch(on, { next -> tick(view, strong = next); onChange(next) }, enabled = !busy,
@@ -108,8 +102,10 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
     val press = remember { MutableInteractionSource() }
     val pressed by press.collectIsPressedAsState()
     // Rows arrive one after another, a beat apart, once.
-    val appear = remember { Animatable(0f) }
+    val still = LocalReducedMotion.current
+    val appear = remember { Animatable(if (still) 1f else 0f) }
     LaunchedEffect(Unit) {
+        if (still) return@LaunchedEffect
         kotlinx.coroutines.delay(35L * index)
         appear.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
     }
@@ -122,7 +118,7 @@ internal fun DeviceCard(device: CoreDevice, index: Int = 0, onClick: () -> Unit)
         DeviceGlyph(device)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(device.name, style = TlType.body.copy(fontSize = 16.sp, fontWeight = FontWeight.Medium),
-                color = if (device.online == true) tl.ink else tl.sub, modifier = Modifier.sharedText("name-${device.id}"))
+                color = if (device.online == true) tl.ink else tl.sub)
             deviceNote(device)?.let { Text(it, style = TlType.small, color = tl.sub) }
         }
         if (device.online == true && device.route == "relayed") {
@@ -155,7 +151,7 @@ internal fun DeviceGroup(label: String, devices: List<CoreDevice>, start: Int = 
         SectionLabel(label, Modifier.padding(start = 4.dp, bottom = 6.dp))
         Column(Modifier.fillMaxWidth().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
             devices.forEachIndexed { index, device ->
-                key(device.id) { DeviceCard(device, start + index) { onOpen(device) } }
+                key(device.id) { DeviceCard(device, start + index, remember(device, onOpen) { { onOpen(device) } }) }
             }
         }
     }
@@ -168,10 +164,11 @@ internal fun DeviceGroup(label: String, devices: List<CoreDevice>, start: Int = 
 @Composable
 internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Unit) {
     val tl = LocalTl.current
-    val quiet = devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.online == false }
-    val shown = devices - quiet.toSet()
-    val yours = shown.filter { it.relationship == CoreRelationship.FLEET || it.relationship == CoreRelationship.UNKNOWN }
-    val shared = shown.filter { it.relationship == CoreRelationship.PAIRED }
+    // The 2 s poll hands a new list each time; split it only when it changed.
+    val quiet = remember(devices) { devices.filter { it.relationship == CoreRelationship.TEMPORARY || it.online == false } }
+    val shown = remember(devices, quiet) { devices - quiet.toSet() }
+    val yours = remember(shown) { shown.filter { it.relationship == CoreRelationship.FLEET || it.relationship == CoreRelationship.UNKNOWN } }
+    val shared = remember(shown) { shown.filter { it.relationship == CoreRelationship.PAIRED } }
     var open by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Sp.s20)) {
         if (yours.isNotEmpty()) DeviceGroup("Yours", yours, 0, onOpen)
@@ -183,7 +180,8 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
                 if (temporary > 0) "+$temporary temporary" else null,
                 if (offline > 0) "$offline offline" else null).joinToString(" · ")
             Column(Modifier.fillMaxWidth().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
-                Row(Modifier.fillMaxWidth().clip(Radii.control).clickable { open = !open }
+                Row(Modifier.fillMaxWidth().clip(Radii.control)
+                    .clickable(onClickLabel = if (open) "Hide" else "Show", role = androidx.compose.ui.semantics.Role.Button) { open = !open }
                     .padding(horizontal = 4.dp, vertical = 10.dp).semantics { stateDescription = if (open) "shown" else "hidden" },
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(line, style = TlType.small, color = tl.sub, modifier = Modifier.weight(1f))
@@ -193,7 +191,7 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
                 }
                 if (open) Column(Modifier.fillMaxWidth()) {
                     quiet.forEachIndexed { index, device ->
-                        key(device.id) { DeviceCard(device, index) { onOpen(device) } }
+                        key(device.id) { DeviceCard(device, index, remember(device, onOpen) { { onOpen(device) } }) }
                     }
                 }
             }
@@ -257,7 +255,7 @@ internal fun DeviceHeader(device: CoreDevice) {
         DeviceGlyph(device, size = 56.dp)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(device.name, style = TlType.display, color = tl.ink,
-                modifier = Modifier.sharedText("name-${device.id}").semantics { heading() })
+                modifier = Modifier.semantics { heading() })
             Text(listOfNotNull(
                 when (device.online) { true -> "online"; false -> "offline"; null -> "not reached yet" },
                 if (device.online == true) when (device.route) { "relayed" -> "via relay"; "lan" -> "local"; null -> null; else -> device.route } else null,

@@ -97,30 +97,43 @@ internal fun SealOffer(phrase: String, busy: Boolean, onDone: () -> Unit) {
 
 /** Settings > Recovery words: the sealed copy, shown or removed with a fingerprint. */
 @Composable
-internal fun RecoveryWordsGroup() {
+internal fun RecoveryWordsGroup(onSensitiveScreen: (Boolean) -> Unit = {}) {
     val tl = LocalTl.current
     val context = androidx.compose.ui.platform.LocalContext.current
     val activity = context as? androidx.fragment.app.FragmentActivity
     var has by remember { mutableStateOf(SealedPhrase.has(context)) }
     var shown by remember { mutableStateOf<String?>(null) }
     var line by remember { mutableStateOf<String?>(null) }
+    var confirmRemove by remember { mutableStateOf(false) }
     SettingGroup("Recovery words") {
         SettingRow(SealStrings.ROW, if (has) "On" else "Off", detail = if (has) null else SealStrings.ROW_OFF_DETAIL)
         if (has) {
             Hairline()
             SettingRow(SealStrings.SHOW, onClick = { activity?.let { a -> SealedPhrase.open(a) { words -> if (words != null) shown = words else line = SealStrings.CANCELLED } } })
             Hairline()
-            SettingRow(SealStrings.REMOVE, onClick = { SealedPhrase.remove(context); has = false; line = SealStrings.REMOVED })
+            SettingRow(SealStrings.REMOVE, onClick = { confirmRemove = true })
         }
     }
     line?.let { Text(it, style = TlType.small, color = tl.sub, modifier = Modifier.padding(horizontal = 4.dp)) }
+    if (confirmRemove) AlertDialog(onDismissRequest = { confirmRemove = false },
+        title = { Text(SealStrings.REMOVE_TITLE) }, text = { Text(SealStrings.REMOVE_BODY) },
+        confirmButton = { TextButton(onClick = { confirmRemove = false; SealedPhrase.remove(context); has = false; line = SealStrings.REMOVED }) {
+            Text(SealStrings.REMOVE_CONFIRM, color = tl.bad) } },
+        dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Cancel", color = tl.ink) } })
     shown?.let { words ->
-        // The words on screen: kept out of screenshots and recents while shown.
+        // The words on screen: kept out of screenshots, recents and the review capture while shown.
+        // The dialog is its own window, so it is made secure itself, not only the activity's.
         DisposableEffect(Unit) {
             activity?.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
-            onDispose { activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE) }
+            onSensitiveScreen(true)
+            onDispose {
+                activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                onSensitiveScreen(false)
+            }
         }
-        AlertDialog(onDismissRequest = { shown = null }, confirmButton = { TextButton(onClick = { shown = null }) { Text("Done", color = tl.ink) } },
+        AlertDialog(onDismissRequest = { shown = null },
+            properties = androidx.compose.ui.window.DialogProperties(securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn),
+            confirmButton = { TextButton(onClick = { shown = null }) { Text("Done", color = tl.ink) } },
             dismissButton = { PrintSheetAction(words) },
             title = { Text("Your recovery words") },
             text = { Text(words.split(" ").mapIndexed { i, w -> "${i + 1}. $w" }.joinToString("\n"), style = TlType.mono.copy(fontSize = 15.sp)) })

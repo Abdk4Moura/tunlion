@@ -28,6 +28,11 @@ interface TunlionCore {
      * else, including leaving the screen, is a no.
      */
     suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer
+    /**
+     * A join's owner question still waiting for the person (the app was closed, or failed,
+     * after the join): the app asks it again on launch. Null when nothing is waiting.
+     */
+    suspend fun pendingOwnerConsent(): CorePendingConsent? = null
     /** One device's typed local policy. Local read only; no network work. */
     suspend fun devicePolicy(name: String): CoreDevicePolicyResult
     /** Remove one device record on this phone. The core writes the key block first. Local only. */
@@ -43,6 +48,8 @@ interface TunlionCore {
     suspend fun sendFiles(deviceId: String?, files: List<android.net.Uri>, onCode: (String) -> Unit): CoreResult
     /** Whether [probe] reads a real link in this build. The UI offers "Check connection" only when it does. */
     val canProbe: Boolean get() = false
+    /** The design demo's sample consent question (debug builds only); null in every real core. */
+    val demoConsentQuestion: String? get() = null
     /** One look at the running engine's link to a device (route, rtt), never a new connection. */
     suspend fun probe(name: String): CoreProbe = CoreProbe.Unavailable
     /** What the core knows about a device beyond its policy: addresses, kind, keys. Null when it knows nothing more. */
@@ -233,6 +240,7 @@ data class CoreSendReport(val files: List<CoreSentFile>, val target: String? = n
 data class CoreSentFile(val name: String, val delivered: Boolean, val storedName: String?) : java.io.Serializable
 
 /** Rendering projection of one core `DeviceAccess` record. It evaluates no authority. */
+@androidx.compose.runtime.Immutable
 data class CoreDevice(
     val id: String,
     val name: String,
@@ -254,6 +262,7 @@ enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN }
 enum class CoreAccessState { AVAILABLE, PENDING, BLOCKED, UNSUPPORTED, UNKNOWN }
 enum class CoreActionKind { SEND, RECEIVE_INBOX, TERMINAL, FOLDER }
 /** One direction-named core action fact, preserved for rendering. */
+@androidx.compose.runtime.Immutable
 data class CoreAction(val kind: CoreActionKind, val state: CoreAccessState, val reason: String) : java.io.Serializable
 
 /**
@@ -411,3 +420,6 @@ enum class CoreErrorKind {
     INTERNAL,
     UNKNOWN_DEVICE, DENIED, UNREACHABLE, NETWORK, PARTIAL, NO_IDENTITY, LOCAL_RESOURCE, CANCELLED,
 }
+
+/** A join's owner question still waiting, with the join it belongs to. */
+data class CorePendingConsent(val devicePub: String, val question: String)

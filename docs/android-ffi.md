@@ -140,7 +140,9 @@ Rejects a missing identity, an unreadable `config`, or an explicitly empty
 real receive dispatch on the Core runtime and waits its readiness edge before
 returning. It never spawns the `tunlion` binary. The reduced Core host refuses
 PTY/exec/ssh/sync/mount/forward/warm/proxy/wireguard/sshd endpoints by name, and
-composes only the default shadow transfer gate. Each start mints a fresh random
+composes only the default shadow transfer gate. It binds no control socket: the
+engine's control channel stays inside the process with the `Core`, which uses it
+only for `probe`. Every warm stream open on it is still refused. Each start mints a fresh random
 consent token; the daemon path accepts proven links, not a guessable token. The
 Android profile does not enable the optional `fleet` feature.
 
@@ -159,6 +161,45 @@ across the FFI boundary. The reduced Core starts no stdin owner, so it has no
 detached stdin to report. A dispatch that does not finish within the 5-second
 bound is retained and reported as `TimedOut` / `CoreError::Stop`, never
 `Stopped`.
+
+`probe(name) -> LinkProbe`
+
+Reads the link the running engine already holds to the known device `name`,
+the same request and reply `tunlion reach` reads from a CLI daemon (a `Ping`
+answered by `daemon_ctl::handle_warm_ping`). It never establishes a link.
+
+- `Link { relayed, route, rtt_ms }`: a held link that answered one liveness
+  round trip just now. `relayed` is the link's own state (its route label or
+  the ICE pair's relayed flag). `route` is the engine's route word: `lan`,
+  `direct-quic`, `relay`, `direct over <interface>`, or `unknown` when the ICE
+  pair could not be read in time. `rtt_ms` is the transport's measured RTT,
+  when it has one.
+- `NoLink`: no held link to that device, or the link did not answer within the
+  liveness window (`TUNLION_REACH_PING_MS`, default 1500 ms), or the engine
+  did not reply within 4 seconds.
+- `NotRunning`: this Core's engine is not running (`start` was not called, it
+  stopped, or it ended). Only a `start` engine serves this; a one-shot
+  `receive_code`, a code send or an access session does not.
+
+Synchronous and bounded at about 4 seconds; call it off the UI thread. On a
+target without unix sockets it is always `NotRunning`.
+
+`device_facts(name) -> Option<DeviceFacts>`
+
+What this device's stores already hold about the known device `name`. Local,
+read-only, no network work. `None` when no device by that name is stored here;
+a corrupt devices store is an error. Each field is `None` when it is not known
+here:
+
+- `mesh_ipv4`, `mesh_ipv6`: the overlay addresses the device last announced on
+  a link here (the store's `overlayV4`/`overlayV6`, the same `address` source
+  as `tunlion devices --json`). The reduced profile does not derive addresses
+  from keys.
+- `mesh_name`: `<device>.<mesh name>`, the `mesh` spelling of
+  `tunlion devices --json`, only when this device's access store names a mesh.
+- `os`: always `None`; no store records another device's operating system.
+- `last_seen`: when a link here last saw the device, in unix seconds.
+- `device_key`: the device's public key in hex, from its stored certificate.
 
 `receive_code(code, dir, yes, timeout) -> ReceiveSummary`
 

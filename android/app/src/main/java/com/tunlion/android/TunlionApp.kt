@@ -69,7 +69,10 @@ private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RE
 @Composable
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit,
-    /** Bytes of an invitation file already in hand (the join screen starts from them instead of the picker). */
+    /**
+     * Bytes of an invitation file already in hand (the join screen starts from them instead of the
+     * picker). No caller passes it yet: opening an invitation file with tunlion is not wired up.
+     */
     openedInvitation: ByteArray? = null,
     /** Debug demo only: open one screen with sample data for design review (MainActivity passes it only in demo mode). */
     demoScreen: String? = null) {
@@ -94,8 +97,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
-            "consent" -> {
-                ownerQuestion = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). Joining as one of its devices gives that owner full control of this device. Continue?"
+            "consent" -> core.demoConsentQuestion?.let { sample ->
+                ownerQuestion = sample
                 ownerJoin = "00".repeat(32)
                 navigation.navigate(Screen.CONSENT.name)
             }
@@ -128,6 +131,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         notice = null
         CurrentScreen.name = currentEntry?.destination?.route ?: "HOME"
     }
+    // A join's owner question left unanswered (closed, or failed after the join) is asked again.
+    LaunchedEffect(core) {
+        val pending = try { core.pendingOwnerConsent() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        if (pending != null && ownerQuestion == null) {
+            ownerQuestion = pending.question
+            ownerJoin = pending.devicePub
+            consentOutcome = null
+            navigation.navigate(Screen.CONSENT.name) { launchSingleTop = true }
+        }
+    }
 
     fun navigate(to: Screen) {
         if (to == Screen.HOME) {
@@ -154,7 +167,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 notificationsEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
-                if (!busy) try { status = core.refresh(); loadFailed = false; pollAsks() }
+                // An unchanged snapshot keeps the same objects, so nothing on the page recomposes.
+                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false; pollAsks() }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     loadFailed = true
@@ -193,14 +207,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             try {
                 when (val result = core.joinInvitation(bytes, name)) {
                     is CoreJoinOutcome.Joined -> {
-                        status = core.refresh()
+                        // The question first: a failing refresh must not lose it.
                         val question = result.ownerConsent
-                        if (question == null) navigate(Screen.HOME) else {
+                        if (question != null) {
                             ownerQuestion = question
                             ownerJoin = result.devicePub
                             consentOutcome = null
                             navigate(Screen.CONSENT)
                         }
+                        try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
+                        if (question == null) navigate(Screen.HOME)
                     }
                     is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
                 }
@@ -397,7 +413,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             }) { Text("Cancel action") }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
                     .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
-                    .padding(bottom = if (destination == Screen.HOME) 88.dp else 0.dp),
+                    .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
                     verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
                         Screen.HOME -> {
@@ -434,12 +450,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
                             AskSection(core, asks, onChanged = { askRefetch++ })
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
-                            else DevicesPanel(status.devices) { device ->
-                                selectedDevice = device
-                                removalOutcome = null
-                                capabilityOutcome = null
-                                navigate(Screen.DEVICE)
-                            }
+                            else DevicesPanel(status.devices, remember {
+                                { device: CoreDevice ->
+                                    selectedDevice = device
+                                    removalOutcome = null
+                                    capabilityOutcome = null
+                                    navigate(Screen.DEVICE)
+                                }
+                            })
                             Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
                                 ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
@@ -501,8 +519,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 selectedDevice = device; navigate(Screen.SEND)
                             })
                         Screen.DEVICE -> {
-                            val device = selectedDevice?.let { selected ->
-                                status.devices.firstOrNull { it.id == selected.id }
+                            val device = remember(status.devices, selectedDevice?.id) {
+                                selectedDevice?.let { selected -> status.devices.firstOrNull { it.id == selected.id } }
                             }
                             var pendingRemoval by remember { mutableStateOf<CoreRemovalMode?>(null) }
                             removalOutcome?.let { notice ->
@@ -568,7 +586,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(ownerKey), onClick = { navigate(Screen.OWNER_KEY) })
                             }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
-                            if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup()
+                            if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup(onSensitiveScreen)
                             SettingGroup("Experimental") {
                                 SettingRow("Shake to give feedback", detail = "Select a section and tell us what should change.",
                                     onClick = { onFeedbackEnabled(!feedbackEnabled) }) {

@@ -90,7 +90,11 @@ internal object SealedPhrase {
     /** Open the copy after a fingerprint; null when cancelled or unreadable. */
     fun open(activity: FragmentActivity, done: (String?) -> Unit) {
         val bytes = runCatching { file(activity).readBytes() }.getOrNull() ?: return done(null)
+        // A short, empty or damaged file is unreadable, never a crash: GCM's IV is 12 bytes here,
+        // and the tag alone is 16.
+        if (bytes.isEmpty()) return done(null)
         val ivLen = bytes[0].toInt()
+        if (ivLen !in 12..16 || bytes.size < 1 + ivLen + 16) return done(null)
         val cipher = try {
             Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 1, ivLen))
@@ -111,6 +115,9 @@ internal object SealStrings {
     const val NOT_NOW = "Not now"
     const val KEPT = "Sealed copy kept on this phone."
     const val CANCELLED = "Fingerprint was cancelled. Nothing was saved."
+    const val REMOVE_TITLE = "Remove the sealed copy?"
+    const val REMOVE_BODY = "The paper will be the only copy of your recovery words."
+    const val REMOVE_CONFIRM = "Remove"
     const val ROW = "Sealed copy on this phone"
     const val ROW_OFF_DETAIL = "You can keep a copy only while setting up."
     const val SHOW = "Show the words"
