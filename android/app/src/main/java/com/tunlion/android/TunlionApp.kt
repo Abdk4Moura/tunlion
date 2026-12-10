@@ -104,6 +104,11 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
     // While an ask to be one of the owner's devices waits, read where it stands every few seconds
     // (local). Approved goes to the joined state; any other end stays on the card with its line.
+    // An ask still waiting from before (the app was closed or left the card): pick it up again.
+    LaunchedEffect(core) {
+        val waiting = try { core.joinApproval() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        if (waiting?.state == CoreApprovalState.WAITING) { approval = waiting; joinWaiting = true }
+    }
     LaunchedEffect(joinWaiting) {
         while (joinWaiting) {
             delay(3_000)
@@ -111,6 +116,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             if (now != null) approval = now
             if (now?.state == CoreApprovalState.APPROVED) {
                 joinWaiting = false; approval = null; joinedAs = JoinAs.OWN_DEVICE; joinedDone = true
+                // The moment the person was waiting for: show it wherever they are.
+                navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
                 try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
             }
             if (now != null && now.state != CoreApprovalState.WAITING) break
@@ -466,6 +473,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 if (turnOn) requestNotifications()
                                 perform({ if (turnOn) core.start() else core.stop() })
                             })
+                            // An ask to be one of the owner's devices, still waiting: one row back to its card.
+                            approval?.takeIf { joinWaiting && it.state == CoreApprovalState.WAITING }?.let { waiting ->
+                                Column(Modifier.fillMaxWidth().panel()) {
+                                    IntentRow(Icons.Outlined.HourglassTop, JoinStrings.WAITING_TITLE,
+                                        JoinStrings.homeWaiting(waiting.number), onClick = { navigate(Screen.PAIR) })
+                                }
+                            }
                             status.engineError?.let { SecondaryText(it) }
                             if (enginePhase == EnginePhase.FAILED) {
                                 OutlinedButton(onClick = { perform({ core.stop() }) }, enabled = !busy) { Text("Confirm receiver is off") }
@@ -489,7 +503,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                         Screen.PAIR -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval, onJoinCode = { code, name, joinAs ->
+                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval,
+                            available = enginePhase == EnginePhase.AVAILABLE,
+                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) }, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) {
                                     when (val result = core.joinCode(code, true)) {
@@ -507,7 +523,11 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }, onReceiveFile = { code ->
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
-                            }, onWaitingDone = { joinWaiting = false; approval = null; navigate(Screen.HOME) })
+                            }, onWaitingDone = {
+                                // Leaving the card keeps the ask and its polling; only an ended ask is cleared.
+                                if (approval?.state != null && approval?.state != CoreApprovalState.WAITING) { joinWaiting = false; approval = null }
+                                navigate(Screen.HOME)
+                            })
                         Screen.SETUP -> SetupIntro(busy, onCreate = {
                             if (!busy) scope.launch {
                                 busy = true
