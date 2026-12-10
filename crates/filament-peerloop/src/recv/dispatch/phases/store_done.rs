@@ -64,6 +64,7 @@ impl RecvLoop<'_> {
             reads: StoreReads {
                 ref store_lane,
                 ref recv_lane,
+                ref proof_lane,
                 ref read_lane,
                 ref mut scan_in_flight,
                 ref mut warm_in_flight,
@@ -100,7 +101,13 @@ impl RecvLoop<'_> {
         // Store writes a peer asked for, finished off the loop (StoreLane):
         // apply what they mean for the loop's state.
         loop_budget.enter("store-lane");
-        for done in store_lane.take_done().into_iter().chain(recv_lane.take_done()).chain(read_lane.take_done()) {
+        for done in store_lane
+            .take_done()
+            .into_iter()
+            .chain(proof_lane.take_done())
+            .chain(recv_lane.take_done())
+            .chain(read_lane.take_done())
+        {
             match done {
                 #[cfg(feature = "fleet")]
                 StoreDone::FleetIndexed { pid, generation, device_pub, shown, result } => {

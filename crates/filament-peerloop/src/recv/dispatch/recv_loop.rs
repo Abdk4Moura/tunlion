@@ -139,6 +139,12 @@ pub(super) struct Revocation {
 pub(super) struct StoreReads {
     pub(super) store_lane: StoreLane,
     pub(super) recv_lane: StoreLane,
+    /// Identity proofs (`identity-expose`) are recorded on a lane of their
+    /// own: a link is usable by its key only once its proof is applied, so
+    /// the proof never waits behind the access-gossip, LAN and roster work
+    /// the store lane carries (a backlog there held key-joined links
+    /// keyless for five minutes after a reconnect).
+    pub(super) proof_lane: StoreLane,
     pub(super) read_lane: StoreLane,
     pub(super) scan_in_flight: held_reads::ReadSlot<(bool, Vec<Req>)>,
     /// The warm-hold tick's read in flight, and the read back and waiting

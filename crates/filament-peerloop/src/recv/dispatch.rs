@@ -1245,6 +1245,9 @@ async fn recv_run(
     let store_lane = StoreLane::start(tx.clone());
     // Receive completions run off the loop too, on their own lane.
     let recv_lane = StoreLane::start(tx.clone());
+    // Identity proofs are recorded on their own lane, never queued behind the
+    // store lane's other writes (StoreReads::proof_lane).
+    let proof_lane = StoreLane::start(tx.clone());
     // Store READS the loop decides on (the devices scan, the held events'
     // reads), on a lane of their own: one at a time and applied in order, so
     // no applied read is older than one applied before it, and never queued
@@ -1651,6 +1654,7 @@ async fn recv_run(
         reads: StoreReads {
             store_lane,
             recv_lane,
+            proof_lane,
             read_lane,
             scan_in_flight,
             warm_in_flight,

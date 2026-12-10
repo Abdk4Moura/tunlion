@@ -663,3 +663,41 @@ fn the_loop_drops_an_overflowed_peer_and_watches_the_lane() {
     assert!(text.contains("lane_watch.observe(read_lane.running_for(), held.len())"));
     assert!(text.contains("\"read_lane\": held_reads::lane_health("));
 }
+
+/// A link to a key-joined device is usable by its key only once its
+/// identity proof is applied. The proof is recorded on the proof lane: a
+/// store-lane job that does not come back (a backlog of access gossip after
+/// a reconnect, 2026-12-10) does not hold it, and the proof is applied on
+/// the next pass while that job is still running.
+#[tokio::test]
+async fn an_identity_proof_is_not_held_behind_a_stuck_store_lane_job() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let store_lane = StoreLane::start(tx.clone());
+    let proof_lane = StoreLane::start(tx);
+    let (go, wait) = tokio::sync::oneshot::channel::<()>();
+    store_lane.run(async move {
+        let _ = wait.await;
+        StoreDone::CertAdopted
+    });
+    proof_lane.write(|| StoreDone::Departed { pid: "p".into(), name: None });
+    let _ = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await.expect("the proof lane woke the loop");
+    assert!(store_lane.running_for().is_some(), "the store lane job is still running");
+    let done = proof_lane.take_done();
+    assert!(matches!(done.as_slice(), [StoreDone::Departed { .. }]), "the proof came back while the store lane is held");
+    assert!(store_lane.take_done().is_empty());
+    let _ = go.send(());
+}
+
+/// The handler records a verified `identity-expose` on the proof lane, never
+/// on the store lane, and the store-lane phase applies what the proof lane
+/// finished.
+#[test]
+fn identity_proofs_are_recorded_on_their_own_lane() {
+    let text = super::source::production();
+    let at = text.find("async fn on_identity_expose(").expect("the identity-expose handler");
+    let end = text[at..].find("Ok(Step::Proceed)\n    }").expect("its end");
+    let body = &text[at..at + end];
+    assert!(body.contains("proof_lane.write(move || {"), "{body}");
+    assert!(!body.contains("store_lane"), "the proof queued behind the store lane: {body}");
+    assert!(text.contains(".chain(proof_lane.take_done())"), "the proof lane is never drained");
+}
