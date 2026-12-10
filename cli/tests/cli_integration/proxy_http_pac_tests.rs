@@ -108,11 +108,14 @@ fn pac_file_returns_correct_socks_port() {
         .spawn()
         .expect("failed to start tunlion proxy");
 
-    // Ready when the PAC endpoint answers, within 2 s.
+    // Ready when the PAC endpoint answers. The loop leaves the moment it does,
+    // so a long deadline costs nothing on a pass; it is long because a single
+    // curl start on a loaded or Windows runner can take many seconds, and a
+    // 2 s window then ended on one stalled call with the proxy already up.
     let pac_url = format!("http://127.0.0.1:{http_port}/proxy.pac");
     let started = std::time::Instant::now();
     let mut pac_content = String::new();
-    while started.elapsed() < std::time::Duration::from_secs(2) {
+    while started.elapsed() < std::time::Duration::from_secs(30) {
         let output = std::process::Command::new("curl")
             .args(["-s", "--max-time", "1"])
             .arg(&pac_url)
