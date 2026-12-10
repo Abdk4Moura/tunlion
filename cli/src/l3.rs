@@ -13,6 +13,16 @@ pub use filament_peerloop::l3::*;
 /// from the mesh root and the same on every member, then the owner's
 /// optional local mesh name (`set mesh-name`). Empty before setup or a join.
 pub(crate) fn mesh_names() -> Vec<String> {
+    use filament_peerloop::access_store::{PersistentAccessStore, current_mesh_name};
+    // Inside a listing, read the store that listing already opened (#1143).
+    let names = |ps: &PersistentAccessStore| -> Vec<String> {
+        let label = filament_peerloop::l3::mesh_label_of(ps.store());
+        let alias = current_mesh_name(ps.store(), crate::identity::now_secs()).filter(|a| Some(a) != label.as_ref());
+        label.into_iter().chain(alias).collect()
+    };
+    if let Some(listed) = crate::listing_snapshot::with_active_access(names) {
+        return listed.unwrap_or_default();
+    }
     filament_peerloop::access_store::mesh_names_in(
         &crate::platform::Paths::config_dir(),
         crate::identity::now_secs(),
