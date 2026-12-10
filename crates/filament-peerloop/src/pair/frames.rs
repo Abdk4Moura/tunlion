@@ -61,6 +61,17 @@ pub fn partner_grant_inviter(grant: &Value, partner_device: Option<[u8; 32]>, no
     (partner_device == Some(inviter.device)).then_some(inviter)
 }
 
+/// What a device says when the other device's grant names an owner
+/// certificate for a different device than the one it paired with: the
+/// pairing stands, the owner's mesh is not taken. One sentence for every
+/// surface. Pure.
+pub fn inviter_refused_line(peer: &str) -> String {
+    format!(
+        "{peer}'s owner certificate names a different device, so this device did not join {peer}'s devices. \
+         You can still send each other files; to join, ask {peer} to run tunlion add again."
+    )
+}
+
 /// How long a certless device waits once the owner said a person is deciding
 /// whether it is one of theirs (`enrol-hold`). Bounded by the code's lifetime.
 pub const ENROL_HOLD_WAIT: Duration = Duration::from_secs(300);

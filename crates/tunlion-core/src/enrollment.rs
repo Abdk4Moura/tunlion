@@ -790,6 +790,9 @@ fn code_join_result(dir: &std::path::Path, end: PairEnd, overlay: &OverlayKey) -
     let PairEnd::Paired(out) = end else {
         return Err(CoreError::Engine("the pairing ended without pairing this device".into()));
     };
+    if out.inviter_refused {
+        return Err(CoreError::Refused(filament_peerloop::pair::inviter_refused_line(&out.name)));
+    }
     let device_pub = match out.joined_device {
         Some(key) => key,
         None => overlay
@@ -877,8 +880,12 @@ mod tests {
             issued_device: None,
             ceiling: vec!["transfer".into()],
             expires: 9,
+            inviter_refused: false,
             outcome: EnrolOutcome::Fine,
         };
+        let refused = PairOutcome { inviter_refused: true, ..outcome(None) };
+        let e = code_join_result(root.path(), PairEnd::Paired(refused), &overlay).unwrap_err();
+        assert_eq!(e, CoreError::Refused(filament_peerloop::pair::inviter_refused_line("boxa")));
         let plain = code_join_result(root.path(), PairEnd::Paired(outcome(None)), &overlay).unwrap();
         assert!(plain.owner_consent.is_none());
         assert_eq!(plain.owner_name, "");

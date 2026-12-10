@@ -196,6 +196,10 @@ pub struct PairSummary {
     pub declined_with_identity: bool,
     /// This side asked for one of its devices and holds the owner key.
     pub owner_asked_own: bool,
+    /// The peer's grant names an owner certificate for a device other than
+    /// the one this ceremony ran with: this device keeps the certificate but
+    /// does not take that owner's mesh.
+    pub inviter_refused: bool,
     pub outcome: EnrolOutcome,
 }
 
@@ -240,6 +244,8 @@ pub struct PairOutcome {
     /// When that ends (UTC seconds): the issued certificate's end, or the
     /// introduction's. 0 when neither applies.
     pub expires: u64,
+    /// See [`PairSummary::inviter_refused`].
+    pub inviter_refused: bool,
     pub outcome: EnrolOutcome,
 }
 
@@ -1072,6 +1078,24 @@ async fn run(
                             declined: enrol_declined,
                             grant_refused: grant_refused.clone(),
                         });
+                        // Believed only about itself: the inviter is the
+                        // partner's own proven device key, never another
+                        // device its grant names.
+                        let partner_device = peer_identity_cert.as_ref().map(|c| c.device_pub);
+                        let own_inviter = joined_grant
+                            .as_ref()
+                            .filter(|_| joined_mesh)
+                            .and_then(|g| partner_grant_inviter(g, partner_device, filament_id::now_secs()));
+                        if joined_mesh && own_inviter.is_none() {
+                            log.debug("pair: the grant's owner certificate does not name the device this ceremony ran with; no inviter is held");
+                        }
+                        // A grant that names an inviter, but not this partner:
+                        // refused, and said so (refusal is not silence).
+                        let inviter_refused = own_inviter.is_none()
+                            && joined_grant
+                                .as_ref()
+                                .filter(|_| joined_mesh)
+                                .is_some_and(|g| grant_inviter(g, filament_id::now_secs()).is_some());
                         let failed = events.finished(&PairSummary {
                             name: n.clone(),
                             same_person,
@@ -1081,6 +1105,7 @@ async fn run(
                             named_by_default,
                             declined_with_identity: certless_at_start && enrol_declined && peer_identity_cert.is_some(),
                             owner_asked_own,
+                            inviter_refused,
                             outcome: outcome.clone(),
                         });
                         if expose_x.should_linger() {
@@ -1097,17 +1122,6 @@ async fn run(
                         }
                         if let Some(c) = carrier.as_mut() {
                             c.shutdown().await;
-                        }
-                        // Believed only about itself: the inviter is the
-                        // partner's own proven device key, never another
-                        // device its grant names.
-                        let partner_device = peer_identity_cert.as_ref().map(|c| c.device_pub);
-                        let own_inviter = joined_grant
-                            .as_ref()
-                            .filter(|_| joined_mesh)
-                            .and_then(|g| partner_grant_inviter(g, partner_device, filament_id::now_secs()));
-                        if joined_mesh && own_inviter.is_none() {
-                            log.debug("pair: the grant's owner certificate does not name the device this ceremony ran with; no inviter is held");
                         }
                         let owner_name = joined_grant
                             .as_ref()
@@ -1138,6 +1152,7 @@ async fn run(
                             issued_device: issued_cert.as_ref().map(|(c, _)| c.device_pub),
                             ceiling,
                             expires,
+                            inviter_refused,
                             outcome,
                         }));
                     } // close: not awaiting an enrolment answer
@@ -1869,6 +1884,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Refusal is not silence: the one sentence every surface shows.
+    #[test]
+    fn a_refused_inviter_is_said_in_one_plain_sentence() {
+        assert_eq!(
+            inviter_refused_line("boxa"),
+            "boxa's owner certificate names a different device, so this device did not join boxa's devices. \
+             You can still send each other files; to join, ask boxa to run tunlion add again."
+        );
+        assert!(!inviter_refused_line("boxa").contains('\u{2014}'));
+    }
+
     /// The inviter is the ceremony partner itself. A valid owner certificate
     /// for a DIFFERENT device of the same owner names no inviter, and neither
     /// does a partner that proved no key on this link.
@@ -1934,6 +1960,7 @@ mod tests {
             named_by_default: true,
             declined_with_identity: false,
             owner_asked_own: false,
+            inviter_refused: false,
             outcome: EnrolOutcome::Fine,
         })
         .is_none());

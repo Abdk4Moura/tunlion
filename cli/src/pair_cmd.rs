@@ -993,6 +993,10 @@ impl filament_peerloop::pair::PairEvents for CliPairEvents {
         }
         if s.same_person {
             ui::say(&fleet_ui::pair_ui::render_same_person_success(n));
+        } else if s.inviter_refused {
+            // Refusal is not silence: the certificate names another device,
+            // so this device did not take that owner's mesh.
+            ui::caution(&filament_peerloop::pair::inviter_refused_line(n), None, &[]);
         } else if s.issued || s.joined_mesh {
             // The one line that says what you got.
             ui::say(&step_line(&enrolled_final_line(n, s.joined_mesh)));
