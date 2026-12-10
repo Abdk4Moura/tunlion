@@ -26,7 +26,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # Only main saves: a PR-scoped entry (550 MB here) can be read by no other
+      # PR and evicted main's entries from the repo's 10 GB cache.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Real QUIC worker reader and readiness ordering
         run: |
           set -o pipefail

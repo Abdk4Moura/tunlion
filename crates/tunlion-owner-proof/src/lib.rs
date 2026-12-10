@@ -105,11 +105,13 @@ pub struct OwnerVerifier {
 }
 
 impl OwnerVerifier {
-    /// Assertions for `rp` with a touch: user presence (UP) is required, user
-    /// verification (UV, a PIN or biometric) is accepted but not required.
-    /// The owner's decision: physical access is the boundary (design section 4).
+    /// Assertions for `rp` with a touch and user verification (UP and UV: a
+    /// PIN, fingerprint or face as well as presence) on every signature, for
+    /// every passkey and security key. The owner's decision (2026-12-08, PIN
+    /// plus touch): a passkey anyone can merely touch never signs, and every
+    /// device in the fleet checks it, not only the one that signed.
     pub fn new(rp: webauthn::RelyingParty) -> OwnerVerifier {
-        OwnerVerifier { rp, check: webauthn::UserCheck::Presence }
+        OwnerVerifier { rp, check: webauthn::UserCheck::Verification }
     }
 
     /// The hosted RP ID, with a touch.
@@ -117,11 +119,6 @@ impl OwnerVerifier {
         OwnerVerifier::new(webauthn::RelyingParty::tunlion())
     }
 
-    /// Assertions for `rp` that must also carry UV, for a self-hoster who
-    /// wants a PIN or biometric on every owner action.
-    pub fn requiring_verification(rp: webauthn::RelyingParty) -> OwnerVerifier {
-        OwnerVerifier { rp, check: webauthn::UserCheck::Verification }
-    }
 }
 
 impl Verifier for OwnerVerifier {
@@ -130,5 +127,11 @@ impl Verifier for OwnerVerifier {
             Alg::Ed25519 => tunlion_objects::Ed25519.verify(key, message, signature),
             Alg::P256 => webauthn::verify_passkey(&self.rp, message, signature, &key.key, self.check).is_ok(),
         }
+    }
+
+    /// A touch without verification is a policy refusal, not a broken
+    /// signature: the same relying party, presence only.
+    fn integrity_only(&self) -> Option<Box<dyn Verifier + Send + Sync>> {
+        Some(Box::new(OwnerVerifier { rp: self.rp.clone(), check: webauthn::UserCheck::Presence }))
     }
 }

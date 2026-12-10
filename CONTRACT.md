@@ -1588,9 +1588,15 @@ device, how long, and a note.
   asks the target, over the authenticated link, for a challenge; the target
   issues one only to a proven same-owner sibling, the owner approves at their
   own device (the prompt names "turn lockdown off on <name>"), and the target
-  verifies the approval against its own owner credentials, as above. Each
-  device tells its proven same-owner siblings, and nobody else, whether it is
-  locked down; `tunlion devices` shows it, and no access decision reads it.
+  verifies the approval against its own owner credentials, as above. The
+  frames carry `v: 2` and a request `id` the answer echoes; an answer with no
+  id, an id nobody on that link asked for, or another version is dropped. A
+  challenge is bound to the link that drew it, and an approval uses it up only
+  once its signature verified. Success is the target's own answer naming the
+  key the link proved and its lockdown now off, never the mere absence of a
+  refusal. Each device tells its proven same-owner siblings, and nobody else,
+  whether it is locked down; `tunlion devices` shows it while the link to
+  that sibling lasts, and no access decision reads it.
   Without a terminal (`--json`, as the desktop app runs it), both forms
   are approved only through the Secure Enclave key, which asks a person at
   every signature: Touch ID, or the Mac login password (the key's
