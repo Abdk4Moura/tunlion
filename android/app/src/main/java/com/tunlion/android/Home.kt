@@ -180,7 +180,8 @@ internal fun DevicesPanel(devices: List<CoreDevice>, onOpen: (CoreDevice) -> Uni
                 if (temporary > 0) "+$temporary temporary" else null,
                 if (offline > 0) "$offline offline" else null).joinToString(" · ")
             Column(Modifier.fillMaxWidth().animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))) {
-                Row(Modifier.fillMaxWidth().clip(Radii.control).clickable { open = !open }
+                Row(Modifier.fillMaxWidth().clip(Radii.control)
+                    .clickable(onClickLabel = if (open) "Hide" else "Show", role = androidx.compose.ui.semantics.Role.Button) { open = !open }
                     .padding(horizontal = 4.dp, vertical = 10.dp).semantics { stateDescription = if (open) "shown" else "hidden" },
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(line, style = TlType.small, color = tl.sub, modifier = Modifier.weight(1f))

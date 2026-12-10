@@ -18,6 +18,7 @@ class DemoCore : TunlionCore {
         demo("ci-runner-7", null, null, CoreRelationship.TEMPORARY, send = CoreAccessState.BLOCKED, expiry = "ends today at 18:00"),
     )
     private var running = true
+    override val demoConsentQuestion: String = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). Joining as one of its devices gives that owner full control of this device. Continue?"
     override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, deviceName = "Pixel 6a",
         fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices)
     override suspend fun refresh() = status()

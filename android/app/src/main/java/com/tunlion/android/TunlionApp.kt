@@ -92,8 +92,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
-            "consent" -> {
-                ownerQuestion = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). Joining as one of its devices gives that owner full control of this device. Continue?"
+            "consent" -> core.demoConsentQuestion?.let { sample ->
+                ownerQuestion = sample
                 ownerJoin = "00".repeat(32)
                 navigation.navigate(Screen.CONSENT.name)
             }
@@ -545,7 +545,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onClick = openNotifications)
                             }
                             if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
-                            if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup()
+                            if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup(onSensitiveScreen)
                             SettingGroup("Experimental") {
                                 SettingRow("Shake to give feedback", detail = "Select a section and tell us what should change.",
                                     onClick = { onFeedbackEnabled(!feedbackEnabled) }) {

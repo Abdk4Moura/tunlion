@@ -234,7 +234,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         route == "lan" -> "lan"
         route == "relay" -> "relay"
         route.startsWith("direct") -> "direct"
-        else -> "direct"
+        // Never claim direct for a route the engine did not name: say only that a link is up.
+        else -> "link"
     }
 
     override suspend fun deviceFacts(name: String): CoreDeviceFacts? = withContext(Dispatchers.IO) {

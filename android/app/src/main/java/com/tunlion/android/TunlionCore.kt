@@ -43,6 +43,8 @@ interface TunlionCore {
     suspend fun sendFiles(deviceId: String?, files: List<android.net.Uri>, onCode: (String) -> Unit): CoreResult
     /** Whether [probe] reads a real link in this build. The UI offers "Check connection" only when it does. */
     val canProbe: Boolean get() = false
+    /** The design demo's sample consent question (debug builds only); null in every real core. */
+    val demoConsentQuestion: String? get() = null
     /** One look at the running engine's link to a device (route, rtt), never a new connection. */
     suspend fun probe(name: String): CoreProbe = CoreProbe.Unavailable
     /** What the core knows about a device beyond its policy: addresses, kind, keys. Null when it knows nothing more. */
