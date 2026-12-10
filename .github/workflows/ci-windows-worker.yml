@@ -3,13 +3,13 @@
 #
 # The runner builds THIS ref's tunlion.exe (so a Windows fix can be exercised
 # on the binary under test), joins the owner's mesh with the TUNLION_CI_AUTH_KEY
-# auth key into the group `ci` under the name ci-worker-win-<run id>, and
+# join key into the group `ci` under the name ci-worker-win-<run id>, and
 # serves: no sshd, no tunnel service, the Actions sandbox only. It then holds
 # for the lease, so the owner can reuse one warm box. The name is the box's own
 # choice, so address it by its device key: the run uploads the first 20 hex of
 # the device key `status --json` names (artifact lease-identity-win-<run id>,
 # never printed to the log), and the caller takes the one
-# device in `tunlion keys --json` redeemed into `ci` whose key starts with it:
+# device in `tunlion join-keys --json` redeemed into `ci` whose key starts with it:
 #
 #   tunlion exec <device key> -- powershell -NoProfile -Command '...'
 #
@@ -23,7 +23,7 @@
 # same one the Linux leases use, minted once with owner proof
 # (docs/design-access.md section 9):
 #
-#   tunlion key create --group ci --reusable --ephemeral --expires 30d
+#   tunlion join-key create --group ci --reusable --ephemeral --expires 30d
 #
 # A key-joined device belongs to `ci` only, and its membership ends on `down`
 # (the last step) or after 30 minutes unheard by an owner-enrolled member.
@@ -120,10 +120,10 @@ jobs:
         shell: pwsh
         env:
           # From the environment, never argv or a file the job writes.
-          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
+          TUNLION_JOIN_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if (-not $env:TUNLION_AUTH_KEY) { throw 'TUNLION_CI_AUTH_KEY is not set' }
+          if (-not $env:TUNLION_JOIN_KEY) { throw 'TUNLION_CI_AUTH_KEY is not set' }
           $minutes = [int]$env:WORKER_MINUTES
           if ($minutes -lt 1 -or $minutes -gt 330) { throw 'worker_minutes must be 1-330' }
           $root = Join-Path $env:RUNNER_TEMP 'tunlion-work'

@@ -1211,14 +1211,14 @@ async fn send_authkey_reply(
                 // the difference between a joiner being admitted and being told
                 // that nobody answered.
                 log.say(&format!(
-                    "auth-key reply to {pid} failed (part {}/{total}, {len} bytes): {e}",
+                    "join-key reply to {pid} failed (part {}/{total}, {len} bytes): {e}",
                     i + 1
                 ));
                 return false;
             }
             Err(_) => {
                 log.say(&format!(
-                    "auth-key reply to {pid} timed out (part {}/{total}, {len} bytes)",
+                    "join-key reply to {pid} timed out (part {}/{total}, {len} bytes)",
                     i + 1
                 ));
                 return false;
@@ -1471,10 +1471,10 @@ async fn evict_lapsed_devices(
         }
     }
     #[cfg(feature = "pty-server")]
-    end_device_sessions(ports, lapsed.iter().map(|(k, _)| k), log, "auth key membership ended").await;
+    end_device_sessions(ports, lapsed.iter().map(|(k, _)| k), log, "join key membership ended").await;
     teardown_doomed_links(
         &doomed,
-        "auth key membership ended",
+        "join key membership ended",
         conn,
         mesh_backoff,
         ports,

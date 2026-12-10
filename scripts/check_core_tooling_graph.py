@@ -39,6 +39,8 @@ INERT_REDUCED_PACKAGES = {"tunlion-overlay", "tunlion-fleet"}
 # are exactly these, so a TUN, socket or other data-plane dependency added to it
 # later fails here instead of riding into the shipped Core.
 OVERLAY_ALLOWED_DEPS = {"anyhow", "ring", "sha2", "base64", "serde_json"}
+# tunlion-fleet (the fleet hello and rendezvous) likewise: exactly these.
+FLEET_ALLOWED_DEPS = {"anyhow", "serde_json", "filament-id", "tunlion-overlay"}
 # Data-plane crates that must never appear in the shipped Core's graph.
 DATA_PLANE_PACKAGES = {
     "tun", "tun-rs", "tun2", "tokio-tun", "tun-tap", "wintun",
@@ -46,11 +48,11 @@ DATA_PLANE_PACKAGES = {
 }
 
 
-def check_overlay_inert(target):
-    """tunlion-overlay comes in under `fleet` as a pure library, never a data plane."""
+def check_pinned_deps(package, allowed, target):
+    """A library the Android Core takes under `fleet` keeps exactly its pure dependencies."""
     command = [
         "cargo", "tree", "--locked", "--color", "never",
-        "-p", "tunlion-overlay", "--edges", "normal",
+        "-p", package, "--edges", "normal",
         "--prefix", "none", "--format", "{p}", "--depth", "1",
         "--target", target,
     ]
@@ -58,15 +60,21 @@ def check_overlay_inert(target):
     deps = set()
     for line in graph.splitlines():
         name = line.split()[0] if line.strip() else ""
-        if name and name != "tunlion-overlay":
+        if name and name != package:
             deps.add(name)
-    extra = deps - OVERLAY_ALLOWED_DEPS
+    extra = deps - allowed
     if extra:
         raise RuntimeError(
-            f"{target}: tunlion-overlay gained dependencies {sorted(extra)}; it rides into the "
+            f"{target}: {package} gained dependencies {sorted(extra)}; it rides into the "
             "Android Core under `fleet` only as a pure library"
         )
-    print(f"PASS: {target}: tunlion-overlay depends only on {sorted(deps)}")
+    print(f"PASS: {target}: {package} depends only on {sorted(deps)}")
+
+
+def check_overlay_inert(target):
+    """tunlion-overlay and tunlion-fleet come in under `fleet` as pure libraries, never a data plane."""
+    check_pinned_deps("tunlion-overlay", OVERLAY_ALLOWED_DEPS, target)
+    check_pinned_deps("tunlion-fleet", FLEET_ALLOWED_DEPS, target)
 
 
 def check_fleet_graph():

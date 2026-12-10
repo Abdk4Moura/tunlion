@@ -157,10 +157,10 @@ Key properties:
 - **Resource tagging.** `subject_kind == 0x03` means the tag is on a resource,
   not a principal. This allows "grant tag:gpu-cluster `gpu-run`" where the
   resource (the GPU host) self-reports its tag at enrollment.
-- **Tag on auth keys.** The existing `AuthKey.tag` field ("ci", "gpu-borrower")
+- **Tag on join keys.** The existing `AuthKey.tag` field ("ci", "gpu-borrower")
   becomes a `TagBinding` at enrollment time. A device enrolled under an auth
   key tagged `"ci"` automatically receives the owner-signed `TagBinding` for
-  `"ci"`. This closes the loop: the auth key's tag is now a capability tag.
+  `"ci"`. This closes the loop: the join key's tag is now a capability tag.
 
 ## 4. Wildcards
 
@@ -206,7 +206,7 @@ Properties:
   in evaluate(). A Group can contain all contacts; it cannot contain
   "everyone."
 - **Bounded by expiry.** A `*` grant without expiry is disallowed by
-  construction (same mandatory-expiry rule as auth keys). The maximum TTL for
+  construction (same mandatory-expiry rule as join keys). The maximum TTL for
   `*` is capped low (24h default, configurable by the owner up to a hard
   ceiling).
 - **Self-lockout guard.** A `*` grant for `shell` on your own resource PLUS a
@@ -350,7 +350,7 @@ peers resolve them.
 The CapOp wire format is unchanged. `target_kind` gains 0x02, 0x03, and 0xFE;
 `target` remains `[u8; 32]`. No protocol version negotiation needed.
 
-## 10. Interaction with delegated principals (auth keys)
+## 10. Interaction with delegated principals (join keys)
 
 A delegated principal's effective rights are `effective(owner) INTERSECT
 auth_key.caps`. When `effective(owner)` is computed, group and tag resolution
@@ -360,7 +360,7 @@ principal's caps are still capped by `auth_key.caps`. If `auth_key.caps` is
 `["gpu-run"]` and the group grant says `["shell"]`, the delegated principal
 gets `["gpu-run"]` (the intersection), not `["shell"]`.
 
-Tag on auth keys: an auth key tagged `"ci"` results in a `TagBinding` for the
+Tag on join keys: a join key tagged `"ci"` results in a `TagBinding` for the
 enrolled device. This is the mechanism that lets "any device tagged `ci`"
 grants apply to CI runners.
 
@@ -394,7 +394,7 @@ grants apply to CI runners.
   the user opts into syncing? Built-in is simpler; regular group gives the
   user control. Leaning built-in with a `auto_sync` flag.
 - **`*` TTL cap.** Hard ceiling at 24h (owner-configurable down, not up), or
-  let the owner set any expiry with a loud UI warning? The auth-key precedent
+  let the owner set any expiry with a loud UI warning? The join-key precedent
   (capped low by construction) favors a hard ceiling. 24h is the proposal.
 - **Tag binding garbage collection.** When a tag binding expires, should the
   store entry be pruned or kept as a tombstone? Pruning is cleaner; tombstone

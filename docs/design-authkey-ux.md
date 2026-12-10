@@ -1,4 +1,4 @@
-# Auth keys: as easy as Tailscale's, without becoming a bearer secret
+# Join keys: as easy as Tailscale's, without becoming a bearer secret
 
 Status: direction, 2026-10-17. The first slice (environment / file / stdin, and
 `up` joining on the way up) is implemented. This file records the model and what
@@ -26,30 +26,30 @@ narrow.
 
 ## The model we want
 
-The invitation already is an auth key. It has a ceiling, an expiry, a reuse
+The invitation already is a join key. It has a ceiling, an expiry, a reuse
 count, and an ephemeral flag. What was missing is a way to present it that is not
 "copy this file to the machine first":
 
-- `--auth-key-file <path>`, where `-` means stdin.
-- `TUNLION_AUTH_KEY` in the environment (the only name read).
+- `--join-key-file <path>`, where `-` means stdin.
+- `TUNLION_JOIN_KEY` in the environment (the only name read).
 - `tunlion up` joins when it has no identity and a key is present, then serves.
   That is the one-command shape:
 
   ```
-  TUNLION_AUTH_KEY=filament-invite:v2:... tunlion up --detach
+  TUNLION_JOIN_KEY=filament-invite:v2:... tunlion up --detach
   ```
 
 - `tunlion join` with no argument reads the same environment, for callers that
   want the join and the serve as separate steps.
 
-Precedence is `--auth-key`, then an explicit file, then `TUNLION_AUTH_KEY`. The
+Precedence is `--join-key`, then an explicit file, then `TUNLION_JOIN_KEY`. The
 value is trimmed and held in `Zeroizing`. It is never logged or printed back;
-`--auth-key` puts it in argv, so the file or the environment is preferred.
+`--join-key` puts it in argv, so the file or the environment is preferred.
 
 Naming needs no extra flag. The owner names the invitee when minting
 (`tunlion add --for device --name ci-job-123 --out key`), and that choice WINS
 over whatever the box calls itself: `renewal_lifecycle.rs:489` replaces the
-joiner's proposed name with `armed::invitee_name`. So `TUNLION_AUTH_KEY=... tunlion
+joiner's proposed name with `armed::invitee_name`. So `TUNLION_JOIN_KEY=... tunlion
 up` is addressable as `ci-job-123` without the box knowing the name. A box only
 names itself when the owner did not name the invitation (then it is the platform
 hostname unless `join --name` says otherwise).
@@ -77,7 +77,7 @@ failure mode.
 
 ## What is still missing for parity
 
-1. **Key management.** `tunlion keys` to list outstanding invitations and revoke
+1. **Key management.** `tunlion join-keys` to list outstanding invitations and revoke
    them. Today the only record is `armed.json`, which is a listener, not a
    listing.
 2. **Cohort revoke.** A device record carries no provenance, so retiring a key

@@ -739,7 +739,7 @@ fn render_device(ui: &AppWindow, s: &State) {
     let view = s.view.as_ref().filter(|(n, _)| *n == d.name).map(|(_, v)| v);
     let theirs = view.and_then(|v| wm::their_caps(v, &s.me));
     // Its groups: its own view (#964) where there is one, else what the join
-    // key it used says (`devices --json` membership, `keys --json`).
+    // key it used says (`devices --json` membership, `join-keys --json`).
     let groups = view.map(wm::view_groups).filter(|g| !g.is_empty()).unwrap_or_else(|| {
         let g = if d.groups.is_empty() { s.fleet.groups_of(&d.name) } else { d.groups.clone() };
         g.join(", ")
@@ -1010,7 +1010,7 @@ fn read(w: Want) -> Read {
         // `owner list` fails where there is no owner store: no Fleet here.
         owner: fleet.then(|| common::run_json(&["owner", "list", "--json"], READ).filter(|v| v["ok"] != false)),
         pending: if fleet { common::run_json(&["pending", "list", "--json"], READ) } else { None },
-        keys: if fleet { common::run_json(&["keys", "--json"], READ) } else { None },
+        keys: if fleet { common::run_json(&["join-keys", "--json"], READ) } else { None },
         grants: w.grants.then(|| common::run_json(&["grants", "--json"], READ).filter(|v| v["ok"] == true)),
         // #964's view of one device; where the CLI has none, nothing.
         view: w.view.map(|n| {
@@ -1635,7 +1635,7 @@ pub(crate) fn key_line(k: &bridge::join_key::JoinKey, many: bool, now: u64) -> S
     format!("A join key{groups}. {who} can join with it{until}{stay}.")
 }
 
-/// Make a join key: `key create --json`, where the CLI asks for Touch ID
+/// Make a join key: `join-key create --json`, where the CLI asks for Touch ID
 /// itself (#1112). The key goes to State only (bridge::join_key).
 fn make_key(c: &Ctx) {
     let Some(ui) = c.ui.upgrade() else { return };

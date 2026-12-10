@@ -153,7 +153,7 @@ pub async fn join_with_authkey(
         let slice = Duration::from_secs(2).min(timeout.saturating_sub(elapsed));
         let event = match tokio::time::timeout(slice, rx.recv()).await {
             Ok(Some(ev)) => Some(ev),
-            Ok(None) => bail!("signaling channel closed during auth key join"),
+            Ok(None) => bail!("signaling channel closed during key join"),
             Err(_) => None,
         };
         sess.tick(&sio).await;
@@ -202,7 +202,7 @@ pub async fn join_with_authkey(
                         conn.roster.insert(pid.clone(), v.clone());
                         tokio::time::timeout(ESTABLISH_BUDGET, conn.establish_as(v, Some(false)))
                             .await
-                            .context("auth key join establish timed out")??;
+                            .context("key join establish timed out")??;
                     }
                 }
             }
@@ -244,7 +244,7 @@ pub async fn join_with_authkey(
                     let (root, nonce, at) = match check_challenge(token, &v) {
                         Ok(c) => c,
                         Err(e) => {
-                            log.debug(&format!("auth key challenge from {pid} ignored: {e}"));
+                            log.debug(&format!("join key challenge from {pid} ignored: {e}"));
                             refusal = Some(e.to_string());
                             continue;
                         }
@@ -268,7 +268,7 @@ pub async fn join_with_authkey(
                     }
                     if !accept_redeem_ack_part(&mut ack_parts, &v) {
                         log.say(&format!(
-                            "auth key ack part from {pid} rejected; discarding the partial reply"
+                            "join key ack part from {pid} rejected; discarding the partial reply"
                         ));
                         ack_parts.clear();
                         continue;
@@ -308,7 +308,7 @@ pub async fn join_with_authkey(
                     let reason = v
                         .get("reason")
                         .and_then(|x| x.as_str())
-                        .unwrap_or("auth key redemption refused");
+                        .unwrap_or("join key redemption refused");
                     // "Busy" is temporary: ask that member again after a
                     // growing wait (2 s, doubling to 16 s), and keep listening
                     // for others until the timeout.
@@ -335,9 +335,9 @@ pub async fn join_with_authkey(
                 }
             }
             Ev::SignalingDown(reason, _) => {
-                bail!("signaling connection lost during auth key join: {reason}");
+                bail!("signaling connection lost during key join: {reason}");
             }
-            Ev::Interrupted => bail!("auth key join cancelled"),
+            Ev::Interrupted => bail!("key join cancelled"),
             _ => {}
         }
     }

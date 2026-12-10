@@ -287,13 +287,15 @@ impl RecvLoop<'_> {
                     }
                 }
                 #[cfg(feature = "mesh")]
-                let own_device_pub: Option<[u8; 32]> = host.overlay_pubkey().ok();
+                let own_overlay: Option<[u8; 32]> = host.overlay_pubkey().ok();
                 #[cfg(not(feature = "mesh"))]
-                let own_device_pub: Option<[u8; 32]> = None;
+                let own_overlay: Option<[u8; 32]> = None;
+                // Known in every build, the fleet-only Android core included.
+                let own_cert_key: Option<[u8; 32]> = ports.identity.local_device_cert().map(|c| c.device_pub);
                 match verdict {
                     // A verified hello carrying this device's own key
                     // is never admitted as a peer.
-                    Ok(ok) if fleet_bind::is_own_device(&ok.device_pub, own_device_pub) => {
+                    Ok(ok) if fleet_bind::is_own_hello(&ok.device_pub, own_overlay, own_cert_key) => {
                         fleet_unlisted_hellos.remove(&pid);
                         log.debug(&format!(
                             "fleet-hello from {pid} refused: {}",

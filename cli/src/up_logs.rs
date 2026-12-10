@@ -181,8 +181,8 @@ pub(crate) async fn up_cmd(
     } = mode;
 
     // TAILSCALE-SHAPED ONBOARDING. `up` with a key is one command: join, then
-    // serve. The key comes from `--auth-key`, `--auth-key-file` (or stdin) or
-    // TUNLION_AUTH_KEY. A tlk_ auth key joins the access mesh; an invitation
+    // serve. The key comes from `--join-key`, `--join-key-file` (or stdin) or
+    // TUNLION_JOIN_KEY. A tlk_ join key joins the access mesh; an invitation
     // joins when this machine has no identity yet. Without a key this is a
     // no-op and the existing "no identity" refusal below still fires (exit 9).
     if let Some(material) = auth_key {

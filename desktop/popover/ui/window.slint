@@ -1300,8 +1300,8 @@ export component AppWindow inherits Window {
     // "making", "mcode", "mdone", "join", "joining", "rename".
     // Make a code's who: 0 a device of mine, 1 a person.
     in-out property <int> make-kind;
-    // Make a join key: what joins (0 runners, temporary; 1 servers, they
-    // stay), its group, how many devices (0 any number, 1 one), and how
+    // Make a join key: how long each device stays (0 until it ends,
+    // temporary; 1 until you remove it), its group, how many devices (0 any number, 1 one), and how
     // long it admits devices (an index into key-lens).
     in-out property <int> key-kind;
     in-out property <string> key-group: "ci";
@@ -3255,7 +3255,7 @@ export component AppWindow inherits Window {
                         for it in [
                             { key: "own", title: "Add one of my devices", sub: "A laptop, a server or another computer of yours.", icon: Icons.add, shown: true },
                             { key: "person", title: "Share with someone", sub: "They get only what you choose, until a time you pick.", icon: Icons.person, shown: true },
-                            { key: "key", title: "Make a join key", sub: "For a runner or a server that joins on its own.", icon: Icons.code, shown: root.fleet-here },
+                            { key: "key", title: "Make a join key", sub: "For a device that joins with no one at it.", icon: Icons.code, shown: root.fleet-here },
                             { key: "join", title: "I have a code or an invitation", sub: "Join " + root.this-lower + " to someone's devices.", icon: Icons.send, shown: true },
                         ]: Intent {
                             visible: it.shown;
@@ -3282,15 +3282,15 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: 6px;
                             Text {
-                                text: "What joins with it".to-uppercase();
+                                text: "Each device stays".to-uppercase();
                                 font-size: TypeSize.label;
                                 font-weight: 600;
                                 color: Theme.sub;
                             }
                             Segments {
-                                items: ["Runners, for a while", "Servers that stay"];
+                                items: ["Until it ends", "Until you remove it"];
                                 picked <=> root.key-kind;
-                                spoken: "What joins with it";
+                                spoken: "How long each device stays";
                             }
                         }
                         HorizontalLayout {
@@ -3465,7 +3465,7 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 Cmd {
-                                    text: "TUNLION_AUTH_KEY=<key> tl up";
+                                    text: "TUNLION_JOIN_KEY=<key> tl up";
                                 }
                             }
                             Rectangle {
