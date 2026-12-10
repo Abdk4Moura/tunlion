@@ -1184,6 +1184,10 @@ fn request_reply_missing(id: u64, verb: &str) -> anyhow::Error {
 /// `persistent` is the whole distinction between a member and a borrower: an
 /// ephemeral peer holds a certificate for one session and never receives
 /// `fleet_rv`, so it cannot take part in the fleet's standing presence.
+///
+/// The pairing driver (`filament_peerloop::pair`) calls `build_enrolment`
+/// directly; this CLI-path wrapper stays for the tests that pin it.
+#[cfg(test)]
 pub(crate) fn mesh_enrolment(
     owner_key: &identity::UserKey,
     device_pub: [u8; 32],

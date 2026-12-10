@@ -185,7 +185,7 @@ mod touchid_digest;
 mod fido_digest;
 /// Device lookups and views.
 mod device_view;
-pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
+pub(crate) use device_view::{devices_store, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
 #[cfg(test)]
 pub(crate) use device_view::devices_touch_at;
 /// Mount planning/implementation and reset.
@@ -207,7 +207,13 @@ pub(crate) use identity_flow::{init_experience, join_cmd, local_device_cert, ope
 pub(crate) use identity_flow::principal_from_records;
 /// The inspect commands and their state helpers.
 mod status_cmd;
-pub(crate) use status_cmd::{detach_up, delegated_device_state, mesh_enrolment, requests_cmd, status_cmd, tour_cmd};
+pub(crate) use status_cmd::{detach_up, delegated_device_state, requests_cmd, status_cmd, tour_cmd};
+// The pairing driver (filament_peerloop::pair) makes these writes itself now;
+// the tests still pin the CLI-side shape of each.
+#[cfg(test)]
+pub(crate) use device_view::devices_store_v2;
+#[cfg(test)]
+pub(crate) use status_cmd::mesh_enrolment;
 /// Identity, principal and capability state helpers.
 mod identity_state;
 pub(crate) use identity_state::{capability_list_summary, cert_revoked_for, certify_local_device, effective_principal_deadline, mark_lapsed_now, mint_capability, persisted_principal_for_cert, principal_ceiling_for, require_known_device, revoke_recheck_interval, sanitize_device_name, set_device_cert_revoked, set_device_revoked};
@@ -331,7 +337,10 @@ use std::io::{IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+// The tests module reads these through `use super::*`.
+#[cfg(test)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
 
@@ -765,16 +774,7 @@ pub(crate) fn password_word_tokens(normalized_password: &str) -> usize {
 /// config dir). Lets a sender recognize, and never target, its OWN daemon
 /// when both sit on the same pair-presence channels.
 fn install_id() -> String {
-    let p = devices_path().with_file_name("device.id");
-    if let Ok(id) = std::fs::read_to_string(&p) {
-        let id = id.trim().to_string();
-        if !id.is_empty() {
-            return id;
-        }
-    }
-    let id: String = fresh_secret()[..8].to_string();
-    let _ = crate::platform::SecretFile::write_str(&p, &id);
-    id
+    crate::devices_store::store().install_id()
 }
 
 pub(crate) fn mk_uid(prefix: &str) -> String {
@@ -784,11 +784,7 @@ pub(crate) fn mk_uid(prefix: &str) -> String {
     if let Ok(forced) = std::env::var("TUNLION_UID") {
         return format!("cli-{prefix}-{forced}");
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    format!("cli-{prefix}-{}-{:x}{:x}", install_id(), std::process::id(), nanos)
+    filament_peerloop::session::command_uid(prefix, &install_id())
 }
 
 /// Same install (our own daemon / another process of this device)?

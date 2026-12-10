@@ -13,14 +13,16 @@ set -uo pipefail
 #   BIN     path to the release tunlion binary
 #   SERVER  signaling backend base (port pinned to 8093 below; this gate restarts it)
 #   PY      python that runs the LOCAL fixture backend (a throwaway venv)
-#   MAIN    cli/src/pair_cmd.rs for the structural (source) assertions
-#           (pair_cmd lived in main.rs until the 2026-09-12 decomposition)
+#   MAIN    the pairing driver for the structural (source) assertions:
+#           crates/filament-peerloop/src/pair/driver.rs (it lived in
+#           cli/src/pair_cmd.rs until it moved to the library, and in main.rs
+#           before the 2026-09-12 decomposition)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=cli/tests/lib/backend.sh
 source "$HERE/../lib/backend.sh"
 BIN=${BIN:-$HERE/../../target/release/tunlion}
 PY=${PY:-${TUNLION_TEST_VENV:-python3}}
-MAIN=${MAIN:-$HERE/../../src/pair_cmd.rs}
+MAIN=${MAIN:-$HERE/../../../crates/filament-peerloop/src/pair/driver.rs}
 BACKEND_DIR=${BACKEND_DIR:-$HERE/../../../backend}
 T=${T:-/tmp/l1a-gate6}
 rm -rf "$T/g6"; mkdir -p "$T/g6/cfg"
@@ -64,9 +66,9 @@ for i in $(seq 1 20); do curl -s http://127.0.0.1:8093/api/config >/dev/null 2>&
 
 # Part B: structural assertions on the v2 pair_cmd.
 # 1) v2 ceremony never SENDS a pair-keep (no secret over the DataChannel).
-KEEP_SENDS=$(awk '/^async fn pair_cmd/,/^}/' "$MAIN" | grep -c 'send_control.*pair-keep')
+KEEP_SENDS=$(awk '/^async fn run\(/,/^}/' "$MAIN" | grep -c 'send_control.*pair-keep')
 # 2) the pair-keep RECEIVE arm bails (refuses) — no store.
-KEEP_BAILS=$(awk '/^async fn pair_cmd/,/^}/' "$MAIN" | grep -A2 '"pair-keep")' | grep -c 'bail!')
+KEEP_BAILS=$(awk '/^async fn run\(/,/^}/' "$MAIN" | grep -A2 '"pair-keep")' | grep -c 'bail!')
 echo "v2 pair-keep sends    : $KEEP_SENDS (want 0)"
 echo "v2 pair-keep bails    : $KEEP_BAILS (want >=1)"
 

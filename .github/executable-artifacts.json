@@ -78,6 +78,28 @@
       ]
     },
     {
+      "path": "cli/tests/pair-golden-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/pair-golden-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/core-code-join-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_CODE_BIN=target/release/join-code bash cli/tests/core-code-join-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/core-invitation-join-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_JOIN_BIN=target/release/join-invitation bash cli/tests/core-invitation-join-gates.sh",

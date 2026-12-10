@@ -358,6 +358,19 @@ impl CoreSession {
         self.inner.join_invitation(bytes, name, timeout)
     }
 
+    /// Join by a spoken pairing code another device shows (`tunlion add`).
+    /// Blocking; call off the UI thread. `timeout` defaults to 300 seconds.
+    /// The code is never echoed in an error. An own-device code returns the
+    /// `owner_consent` question, answered with `answer_owner`.
+    pub fn join_code(
+        &self,
+        code: String,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<crate::CoreJoinResult, CoreError> {
+        self.inner.join_code(code, name, timeout)
+    }
+
     /// Join a mesh with a join key (`tlk_...`), passed as bytes. The core
     /// zeroizes its own copy; the binding layer's copies (UniFFI, JNA) are
     /// not wiped, so the app should keep the key no longer than the call.

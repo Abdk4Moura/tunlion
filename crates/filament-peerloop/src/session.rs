@@ -792,3 +792,14 @@ mod tests {
         assert_eq!(roster.channel_peers[0]["id"], "channel-peer");
     }
 }
+
+/// A one-shot command's signaling uid: `cli-<role>-<install>-<pid><nanos>`.
+/// Role election and same-install checks read this shape (the role prefix
+/// and the install id between dashes), so the CLI and Core make it here.
+pub fn command_uid(role: &str, install: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("cli-{role}-{install}-{:x}{:x}", std::process::id(), nanos)
+}

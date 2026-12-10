@@ -36,7 +36,7 @@ runs:
         set -euo pipefail
         bins=(tunlion)
         if [ "${{ inputs.shard }}" = core-web ]; then
-          bins+=(receive-code send-code join-invitation join-key)
+          bins+=(receive-code send-code join-invitation join-key join-code)
         fi
         for b in "${bins[@]}"; do
           f="target/ci-test/$b"
@@ -106,6 +106,7 @@ runs:
         TUNLION_CORE_SEND_BIN: ${{ github.workspace }}/target/ci-test/send-code
         TUNLION_CORE_JOIN_BIN: ${{ github.workspace }}/target/ci-test/join-invitation
         TUNLION_CORE_KEY_BIN: ${{ github.workspace }}/target/ci-test/join-key
+        TUNLION_CORE_CODE_BIN: ${{ github.workspace }}/target/ci-test/join-code
       shell: bash
       run: |
         set -uo pipefail
@@ -159,6 +160,12 @@ runs:
           # 6: K0 bad keys refused, K1 join, K2 key never printed or stored,
           # K5 the owner's record, K3 joiner state, K4 a second join refused.
           [cli/tests/core-key-join-gates.sh]=6
+          # 4: C1 plain code pairs both sides, C2 own-device code held for
+          # the answer, C3 wrong code refused, C4 the code nowhere.
+          [cli/tests/core-code-join-gates.sh]=4
+          # 9: plain plain-json allow-shell expires person-code device-code
+          # device-blank wrong-code malformed (byte-for-byte pairing output).
+          [cli/tests/pair-golden-gates.sh]=9
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).
@@ -221,6 +228,8 @@ runs:
               cli/tests/core-send-e2e-gates.sh
               cli/tests/core-invitation-join-gates.sh
               cli/tests/core-key-join-gates.sh
+              cli/tests/core-code-join-gates.sh
+              cli/tests/pair-golden-gates.sh
               cli/tests/pair-bystander-gates.sh
               cli/tests/promote-mbb-gates.sh
               cli/tests/demo-gates.sh

@@ -1,0 +1,5 @@
+# join <code> --timeout-secs 8  (rc=1)
+## stdout
+## stderr
+  Joining with code <code>
+Error: code rejected: invalid, codes burn after one use; a failed setup needs a FRESH code (re-run `tunlion add`)
