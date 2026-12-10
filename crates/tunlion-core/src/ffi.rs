@@ -318,6 +318,19 @@ impl CoreSession {
         self.inner.join_invitation(bytes, name, timeout)
     }
 
+    /// Join by a spoken pairing code another device shows (`tunlion add`).
+    /// Blocking; call off the UI thread. `timeout` defaults to 300 seconds.
+    /// The code is never echoed in an error. An own-device code returns the
+    /// `owner_consent` question, answered with `answer_owner`.
+    pub fn join_code(
+        &self,
+        code: String,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<crate::CoreJoinResult, CoreError> {
+        self.inner.join_code(code, name, timeout)
+    }
+
     /// The person's answer to a join's `owner_consent` question. The app MUST
     /// show that question word for word, with No as the default, and call
     /// this only from the person's explicit choice: Yes gives the owner full

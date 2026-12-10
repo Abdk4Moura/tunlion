@@ -337,7 +337,7 @@ use std::io::{IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -771,16 +771,7 @@ pub(crate) fn password_word_tokens(normalized_password: &str) -> usize {
 /// config dir). Lets a sender recognize, and never target, its OWN daemon
 /// when both sit on the same pair-presence channels.
 fn install_id() -> String {
-    let p = devices_path().with_file_name("device.id");
-    if let Ok(id) = std::fs::read_to_string(&p) {
-        let id = id.trim().to_string();
-        if !id.is_empty() {
-            return id;
-        }
-    }
-    let id: String = fresh_secret()[..8].to_string();
-    let _ = crate::platform::SecretFile::write_str(&p, &id);
-    id
+    crate::devices_store::store().install_id()
 }
 
 pub(crate) fn mk_uid(prefix: &str) -> String {
@@ -790,11 +781,7 @@ pub(crate) fn mk_uid(prefix: &str) -> String {
     if let Ok(forced) = std::env::var("TUNLION_UID") {
         return format!("cli-{prefix}-{forced}");
     }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    format!("cli-{prefix}-{}-{:x}{:x}", install_id(), std::process::id(), nanos)
+    filament_peerloop::session::command_uid(prefix, &install_id())
 }
 
 /// Same install (our own daemon / another process of this device)?

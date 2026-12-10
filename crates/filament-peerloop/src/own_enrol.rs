@@ -167,6 +167,24 @@ pub enum ClaimedBy {
     OtherDevice,
 }
 
+impl ClaimedBy {
+    /// The held-question file's word for this source.
+    fn wire(self) -> &'static str {
+        match self {
+            ClaimedBy::Invitation => "invitation",
+            ClaimedBy::OtherDevice => "other-device",
+        }
+    }
+
+    /// Read back; anything else (an older file has none) is an invitation.
+    fn from_wire(raw: Option<&str>) -> Self {
+        match raw {
+            Some("other-device") => ClaimedBy::OtherDevice,
+            _ => ClaimedBy::Invitation,
+        }
+    }
+}
+
 /// The question a person answers before this device may ever take an
 /// owner's mesh. The name is the other side's claim, cleaned and quoted, next
 /// to the start of its fleet key's fingerprint, so a name alone cannot pass
@@ -214,12 +232,15 @@ const PENDING_FILE: &str = "own-inviter.pending.json";
 ///
 /// `owner_name` is kept, cleaned, so the same question can be asked again
 /// after the app was gone before the person answered ([`held_question`]).
-pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter, joined: &DeviceKey, owner_name: &str) -> Result<()> {
+/// `by` is where that name came from, kept so the question asked again names
+/// the same source.
+pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter, joined: &DeviceKey, owner_name: &str, by: ClaimedBy) -> Result<()> {
     let body = json!({
         "device": hex::encode(inviter.device),
         "fleet_user": hex::encode(inviter.fleet_user),
         "joined": hex::encode(joined),
         "owner_name": claimed_name(owner_name),
+        "by": by.wire(),
     });
     write_private(&config_dir.join(PENDING_FILE), &serde_json::to_vec(&body)?)
 }
@@ -233,7 +254,9 @@ pub fn held_question(config_dir: &Path) -> Option<(DeviceKey, String)> {
     let joined: DeviceKey = hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()?;
     let inviter = read_inviter(&config_dir.join(PENDING_FILE))?;
     let name = v.get("owner_name").and_then(Value::as_str).unwrap_or("");
-    Some((joined, consent_question(&claimed_name(name), &inviter.fleet_user, ClaimedBy::Invitation)))
+    // A file held before the source was recorded came from an invitation.
+    let by = ClaimedBy::from_wire(v.get("by").and_then(Value::as_str));
+    Some((joined, consent_question(&claimed_name(name), &inviter.fleet_user, by)))
 }
 
 /// Forget any held question: a new own-device join supersedes it, so a
@@ -750,14 +773,14 @@ mod tests {
         let inv = Inviter { device: [3; 32], fleet_user: FLEET };
         let (me, other) = ([7u8; 32], [8u8; 32]);
         assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "nothing held, nothing recorded");
-        hold_pending_inviter(dir.path(), inv, &me, "Ada").unwrap();
+        hold_pending_inviter(dir.path(), inv, &me, "Ada", ClaimedBy::Invitation).unwrap();
         assert_eq!(recorded_inviter(dir.path()), None, "held is not recorded");
         assert!(accept_pending_inviter(dir.path(), &other).is_err(), "an answer for another join is refused");
         decline_pending_inviter(dir.path(), &other);
         assert!(held_join(dir.path()).is_some(), "a no for another join forgets nothing");
         decline_pending_inviter(dir.path(), &me);
         assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "a no forgets it");
-        hold_pending_inviter(dir.path(), inv, &me, "Ada").unwrap();
+        hold_pending_inviter(dir.path(), inv, &me, "Ada", ClaimedBy::Invitation).unwrap();
         assert!(accept_pending_inviter(dir.path(), &me).unwrap());
         assert_eq!(recorded_inviter(dir.path()), Some(inv));
         assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "accepted once");
@@ -774,13 +797,37 @@ mod tests {
         assert_eq!(recorded_join(dir.path()), None);
         let me = [7u8; 32];
         assert_eq!(held_question(dir.path()), None);
-        hold_pending_inviter(dir.path(), inv, &me, "Ada\u{202E}").unwrap();
+        hold_pending_inviter(dir.path(), inv, &me, "Ada\u{202E}", ClaimedBy::Invitation).unwrap();
         let (joined, question) = held_question(dir.path()).expect("held");
         assert_eq!(joined, me);
         assert_eq!(question, consent_question("Ada", &inv.fleet_user, ClaimedBy::Invitation));
         assert!(accept_pending_inviter(dir.path(), &me).unwrap());
         assert_eq!(recorded_join(dir.path()), Some(me));
         assert_eq!(held_question(dir.path()), None);
+    }
+
+    /// A code pairing's hold is asked again as the other device's claim, not
+    /// an invitation's; a file held before the source was recorded still
+    /// reads as an invitation.
+    #[test]
+    fn the_held_question_names_where_the_owner_name_came_from() {
+        let dir = TempDir::new("by");
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        let me = [7u8; 32];
+        hold_pending_inviter(dir.path(), inv, &me, "boxa", ClaimedBy::OtherDevice).unwrap();
+        let (_, question) = held_question(dir.path()).expect("held");
+        assert_eq!(question, consent_question("boxa", &inv.fleet_user, ClaimedBy::OtherDevice));
+        assert!(question.starts_with("The other device says"), "{question}");
+        // An older hold, written without the field.
+        let legacy = json!({
+            "device": hex::encode(inv.device),
+            "fleet_user": hex::encode(inv.fleet_user),
+            "joined": hex::encode(me),
+            "owner_name": "Ada",
+        });
+        std::fs::write(dir.path().join(PENDING_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let (_, question) = held_question(dir.path()).expect("held");
+        assert_eq!(question, consent_question("Ada", &inv.fleet_user, ClaimedBy::Invitation));
     }
 
     /// Both files are owner-only, and no temporary file is left behind.
@@ -790,7 +837,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("mode");
         let inv = Inviter { device: [3; 32], fleet_user: FLEET };
-        hold_pending_inviter(dir.path(), inv, &[7u8; 32], "Ada").unwrap();
+        hold_pending_inviter(dir.path(), inv, &[7u8; 32], "Ada", ClaimedBy::Invitation).unwrap();
         record_inviter(dir.path(), inv).unwrap();
         for f in [PENDING_FILE, INVITER_FILE] {
             let mode = std::fs::metadata(dir.path().join(f)).unwrap().permissions().mode() & 0o777;

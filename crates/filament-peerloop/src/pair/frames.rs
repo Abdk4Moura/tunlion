@@ -50,6 +50,17 @@ pub fn grant_inviter(grant: &Value, now: u64) -> Option<crate::own_enrol::Invite
         .then_some(crate::own_enrol::Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
+/// The inviter a code pairing may record, believed only about the ceremony
+/// partner itself: [`grant_inviter`], and only when the grant's owner
+/// certificate names `partner_device`, the key the partner proved in its
+/// identity exchange on this link. A valid certificate for ANOTHER device of
+/// the same owner names no inviter: the partner cannot vouch for a device
+/// other than itself. Pure.
+pub fn partner_grant_inviter(grant: &Value, partner_device: Option<[u8; 32]>, now: u64) -> Option<crate::own_enrol::Inviter> {
+    let inviter = grant_inviter(grant, now)?;
+    (partner_device == Some(inviter.device)).then_some(inviter)
+}
+
 /// How long a certless device waits once the owner said a person is deciding
 /// whether it is one of theirs (`enrol-hold`). Bounded by the code's lifetime.
 pub const ENROL_HOLD_WAIT: Duration = Duration::from_secs(300);

@@ -20,6 +20,7 @@ use filament_peerloop::recv::store::{sanitize_device_name, DeviceStore, OverlayK
 use filament_peerloop::recv::store::CoreLease;
 use filament_peerloop::host::{HostServices, LogSink, NoLog};
 use filament_peerloop::driver::Cancellation;
+use filament_peerloop::pair::{PairEnd, PairEnv, PairRequest, PairSignaling};
 use filament_transport::TransportContext;
 use std::sync::Arc;
 use std::time::Duration;
@@ -470,6 +471,7 @@ impl Core {
                             inv,
                             &outcome.device_pub,
                             &outcome.owner_name,
+                            filament_peerloop::own_enrol::ClaimedBy::Invitation,
                         ) {
                             hold_log.say(&format!("own-device join: could not hold the owner question: {e:#}"));
                         }
@@ -509,6 +511,94 @@ impl Core {
             Err(CoreError::Engine(
                 "the join dispatch ended without a result".into(),
             ))
+        });
+        let settled = self.settle_one_shot(generation);
+        match result {
+            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+            other => {
+                published?;
+                settled?;
+                other
+            }
+        }
+    }
+
+    /// Join by a spoken pairing code another device shows (`tunlion add`):
+    /// the claimer's side of the code ceremony, run by the shared driver
+    /// (`filament_peerloop::pair`) with no terminal.
+    ///
+    /// Blocking, like `join_invitation`. `timeout` is the whole budget in
+    /// seconds and defaults to [`CODE_JOIN_BUDGET`] (300): when the other side
+    /// asks its person whether this is one of their devices, this device waits
+    /// for that answer.
+    ///
+    /// A plain code pairs the two devices: `name` is what the other device is
+    /// filed under here, `ceiling` and `expires` what this device lets it do
+    /// and until when, and `owner_consent` is `None`. An own-device code
+    /// (`add --for device`) certifies this device with the other device's
+    /// owner key: the result then carries the `owner_consent` question,
+    /// worded as the other device's claim, and nothing lets that owner hand
+    /// this device its mesh until the person's explicit yes reaches
+    /// [`Core::answer_owner`] with this result's `device_pub`.
+    ///
+    /// The code is never echoed in an error or a log line.
+    pub fn join_code(
+        &self,
+        code: String,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<CoreJoinResult, CoreError> {
+        let code = zeroize::Zeroizing::new(code);
+        let code = parse_pairing_code(&code)?;
+        let my_name = sanitize_device_name(&name);
+        if my_name.is_empty() {
+            return Err(CoreError::Usage("a device name cannot be empty".into()));
+        }
+        let timeout = timeout.unwrap_or(CODE_JOIN_BUDGET.as_secs()).max(1);
+
+        let mut claim = crate::StartClaim::acquire(self)?;
+        let (parts, lease) = self.prepare_join()?;
+        let JoinParts {
+            server,
+            relay,
+            transport_context,
+            log,
+            host,
+            store,
+            overlay,
+        } = parts;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<CoreJoinResult, CoreError>>();
+        let dir = self.dir.clone();
+        let dispatch = move |stop: Cancellation, _readiness: filament_peerloop::driver::Readiness| async move {
+            let result = run_code_join(
+                code,
+                my_name,
+                timeout,
+                server,
+                relay,
+                PairEnv {
+                    store,
+                    overlay,
+                    access_dir: dir.clone(),
+                    transport_context,
+                    log,
+                    host,
+                },
+                &stop,
+            )
+            .await;
+            let mapped = result.and_then(|(end, overlay)| code_join_result(&dir, end, &overlay));
+            let _ = done_tx.send(mapped);
+            Ok::<(), String>(())
+        };
+
+        let generation = claim.generation();
+        let (_handle, engine, _watch) = self.spawn_engine(dispatch)?;
+        claim.install(engine)?;
+        let published = self.publish_one_shot(lease);
+        let result = done_rx.recv().unwrap_or_else(|_| {
+            Err(CoreError::Engine("the pairing dispatch ended without a result".into()))
         });
         let settled = self.settle_one_shot(generation);
         match result {
@@ -563,6 +653,168 @@ impl Core {
     }
 }
 
+/// The whole default budget of [`Core::join_code`]: a certless device may
+/// wait for the other side's person to answer whether it is theirs.
+pub const CODE_JOIN_BUDGET: Duration = Duration::from_secs(300);
+/// The longest pairing code text accepted, before any parsing.
+pub const MAX_CODE_LEN: usize = 128;
+
+/// Validate a pairing code before any network work: bounded, not an
+/// invitation, words and a nameplate of at least four digits (a 2 or 3 digit
+/// one is a transfer code). The error never repeats the code.
+fn parse_pairing_code(raw: &str) -> Result<zeroize::Zeroizing<String>, CoreError> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > MAX_CODE_LEN {
+        return Err(CoreError::Usage(
+            "that code doesn't look right, expected something like brave-otter-ruby-3141".into(),
+        ));
+    }
+    if raw.starts_with(filament_cap::ephemeral::INVITE_PREFIX) {
+        return Err(CoreError::Usage(
+            "that is an invitation, not a pairing code; join it with join_invitation".into(),
+        ));
+    }
+    let code = zeroize::Zeroizing::new(crate::parse_claim_code(raw)?);
+    let (nameplate, _) = filament_pair::split_code(&code);
+    if nameplate.len() < 4 {
+        return Err(CoreError::Usage(
+            "that looks like a one-time transfer code, not a pairing code; receive it with receive_code".into(),
+        ));
+    }
+    Ok(code)
+}
+
+/// The headless side of a code pairing: no owner key here (a phone joining
+/// never certifies the other device), no question is asked, and every screen
+/// is silent. Temporary-access codes are refused by the trait's default.
+struct HeadlessPair;
+
+impl filament_peerloop::pair::PairEvents for HeadlessPair {
+    fn owner_key(&self) -> Option<UserKey> {
+        None
+    }
+}
+
+/// Run the claimer's ceremony on its own signaling connection, bounded by
+/// `timeout` and by `stop`. Either bound sends the driver `Interrupted` so it
+/// leaves through its own cleanup, then waits for it briefly.
+#[allow(clippy::too_many_arguments)]
+async fn run_code_join(
+    code: zeroize::Zeroizing<String>,
+    my_name: String,
+    timeout: u64,
+    server: String,
+    relay: bool,
+    env: PairEnv,
+    stop: &Cancellation,
+) -> Result<(PairEnd, OverlayKey), CoreError> {
+    use filament_transport::net::Ev;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+    let signaling = filament_transport::net::connect_signaling_owned(&env.transport_context, &server, tx.clone())
+        .await
+        .map_err(|e| CoreError::Unreachable(format!("signaling: {e:#}")))?;
+    let request = PairRequest {
+        server,
+        code: Some(code.to_string()),
+        name: None,
+        my_name,
+        my_uid: filament_peerloop::session::command_uid("p", &env.store.install_id()),
+        relay,
+        internal: false,
+        for_person: false,
+        posture: Vec::new(),
+        enrol_ttl: None,
+        custom_words: None,
+        preview_nameplate: None,
+        can_ask: false,
+        ceremony_budget: filament_peerloop::pair::CEREMONY_BUDGET,
+        stall: false,
+    };
+    drop(code);
+    let mut events = HeadlessPair;
+    let pairing = filament_peerloop::pair::drive(
+        request,
+        &env,
+        PairSignaling { sio: signaling.client().clone(), tx: tx.clone(), rx },
+        None,
+        &mut events,
+    );
+    tokio::pin!(pairing);
+    let budget = tokio::time::sleep(Duration::from_secs(timeout));
+    tokio::pin!(budget);
+    let bounded = tokio::select! {
+        biased;
+        _ = stop.run(std::future::pending::<()>()) => Err(CoreError::Cancelled),
+        _ = &mut budget => Err(CoreError::Unreachable(format!(
+            "no pairing finished within {timeout}s; the code may have ended, or the other device stopped waiting"
+        ))),
+        ended = &mut pairing => Ok(ended),
+    };
+    let ended = match bounded {
+        Ok(ended) => ended,
+        Err(why) => {
+            let _ = tx.send(Ev::Interrupted);
+            let _ = tokio::time::timeout(Duration::from_secs(5), &mut pairing).await;
+            signaling.shutdown().await;
+            return Err(why);
+        }
+    };
+    signaling.shutdown().await;
+    match ended {
+        Ok(end) => Ok((end, env.overlay)),
+        Err(e) => Err(map_pair_error(&format!("{e:#}"))),
+    }
+}
+
+/// The driver's error sentence, as the Core error kind it is. The driver's
+/// sentences never carry the code.
+fn map_pair_error(text: &str) -> CoreError {
+    let refused = ["code rejected", "pairing REFUSED", "temporary access", "this code grants", "the other device uses an older version"];
+    let usage = ["that is an invitation", "that code doesn't look right"];
+    let unreachable = ["timed out", "the other device disconnected", "signaling closed", "pairing did not finish"];
+    if usage.iter().any(|p| text.starts_with(p)) {
+        CoreError::Usage(text.to_string())
+    } else if refused.iter().any(|p| text.starts_with(p)) {
+        CoreError::Refused(text.to_string())
+    } else if unreachable.iter().any(|p| text.starts_with(p)) {
+        CoreError::Unreachable(text.to_string())
+    } else {
+        CoreError::Engine(text.to_string())
+    }
+}
+
+/// The FFI result of a finished code pairing. An own-device certification is
+/// HELD for the person's answer, worded as the other device's claim.
+fn code_join_result(dir: &std::path::Path, end: PairEnd, overlay: &OverlayKey) -> Result<CoreJoinResult, CoreError> {
+    use filament_peerloop::own_enrol::{claimed_name, clear_held_join, consent_question, hold_pending_inviter, ClaimedBy};
+    let PairEnd::Paired(out) = end else {
+        return Err(CoreError::Engine("the pairing ended without pairing this device".into()));
+    };
+    let device_pub = match out.joined_device {
+        Some(key) => key,
+        None => overlay
+            .public_key_bytes()
+            .map_err(|e| CoreError::Engine(format!("this device's key: {e}")))?,
+    };
+    let owner_consent = out.own_inviter.map(|inv| {
+        // This join's question replaces any earlier one left unanswered.
+        clear_held_join(dir);
+        // A failed hold still asks: the Yes then reads NothingWaiting, so the
+        // person learns nothing was recorded (as `join_invitation` does).
+        let _ = hold_pending_inviter(dir, inv, &device_pub, &out.owner_name, ClaimedBy::OtherDevice);
+        consent_question(&out.owner_name, &inv.fleet_user, ClaimedBy::OtherDevice)
+    });
+    Ok(CoreJoinResult {
+        name: out.name,
+        owner_name: if out.joined_mesh { claimed_name(&out.owner_name) } else { String::new() },
+        device_pub: hex::encode(device_pub),
+        ceiling: out.ceiling,
+        expires: out.expires,
+        ephemeral: false,
+        owner_consent,
+    })
+}
+
 struct JoinParts {
     server: String,
     relay: bool,
@@ -576,6 +828,71 @@ struct JoinParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pairing code is checked before any network work, and no refusal
+    /// repeats it.
+    #[test]
+    fn a_pairing_code_is_bounded_and_never_echoed() {
+        let ok = parse_pairing_code("  Brave-Otter-Ruby-3141 ").expect("a pairing code");
+        assert_eq!(ok.as_str(), "brave-otter-ruby-3141");
+        for bad in [
+            "",
+            "plain",
+            &"a-".repeat(80),
+            "brave-otter-314",
+            "filament-invite:v2:secret-words-1234",
+        ] {
+            let err = parse_pairing_code(bad).expect_err(bad).to_string();
+            assert!(!err.contains("secret-words") && !err.contains("otter") && !err.contains("a-a-"), "{err}");
+        }
+        assert!(matches!(parse_pairing_code("brave-otter-314"), Err(CoreError::Usage(m)) if m.contains("transfer code")));
+    }
+
+    /// The driver's sentences land as the error kinds the app branches on.
+    #[test]
+    fn pairing_errors_map_to_their_kind() {
+        assert!(matches!(map_pair_error("code rejected: invalid, codes burn after one use"), CoreError::Refused(_)));
+        assert!(matches!(map_pair_error("pairing REFUSED: the code did not match"), CoreError::Refused(_)));
+        assert!(matches!(map_pair_error("the other device disconnected before setup finished"), CoreError::Unreachable(_)));
+        assert!(matches!(map_pair_error("that code doesn't look right"), CoreError::Usage(_)));
+        assert!(matches!(map_pair_error("something else"), CoreError::Engine(_)));
+    }
+
+    /// An own-device code join is held as the other device's claim and asked
+    /// as one; a plain pair holds nothing and asks nothing.
+    #[test]
+    fn an_own_device_code_join_is_held_as_the_other_devices_claim() {
+        use filament_peerloop::own_enrol::{held_join, held_question, recorded_inviter, Inviter};
+        use filament_peerloop::pair::{EnrolOutcome, PairOutcome};
+        let root = tempfile::tempdir().unwrap();
+        let overlay = OverlayKey::new(root.path().join("overlay.ed25519"));
+        let me = [7u8; 32];
+        let outcome = |inviter: Option<Inviter>| PairOutcome {
+            name: "boxa".into(),
+            joined_mesh: inviter.is_some(),
+            own_inviter: inviter,
+            joined_device: inviter.map(|_| me),
+            owner_name: "boxa".into(),
+            issued_device: None,
+            ceiling: vec!["transfer".into()],
+            expires: 9,
+            outcome: EnrolOutcome::Fine,
+        };
+        let plain = code_join_result(root.path(), PairEnd::Paired(outcome(None)), &overlay).unwrap();
+        assert!(plain.owner_consent.is_none());
+        assert_eq!(plain.owner_name, "");
+        assert_eq!(plain.ceiling, vec!["transfer".to_string()]);
+        assert!(held_join(root.path()).is_none());
+
+        let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
+        let own = code_join_result(root.path(), PairEnd::Paired(outcome(Some(inv))), &overlay).unwrap();
+        let q = own.owner_consent.expect("asked");
+        assert!(q.starts_with("The other device says its owner is \"boxa\""), "{q}");
+        assert_eq!(own.device_pub, hex::encode(me));
+        assert_eq!(held_join(root.path()), Some(me));
+        assert_eq!(held_question(root.path()).map(|(_, q)| q), Some(q));
+        assert!(recorded_inviter(root.path()).is_none(), "held, not recorded");
+    }
 
     fn input(kind: CoreInvitationKind) -> CoreInvitationInput {
         CoreInvitationInput {
@@ -604,13 +921,13 @@ mod tests {
         let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
         let me = hex::encode([7u8; 32]);
         assert_eq!(core.answer_owner(me.clone(), true).unwrap(), OwnerAnswer::NothingWaiting, "no join held, nothing recorded");
-        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada", filament_peerloop::own_enrol::ClaimedBy::Invitation).unwrap();
         assert!(core.answer_owner(hex::encode([8u8; 32]), true).is_err(), "an answer for another join is refused");
         assert!(core.answer_owner("not hex".into(), true).is_err());
         assert_eq!(core.answer_owner(me.clone(), false).unwrap(), OwnerAnswer::Declined);
         assert_eq!(recorded_inviter(root.path()), None, "a no records nothing");
         assert_eq!(core.answer_owner(me.clone(), true).unwrap(), OwnerAnswer::NothingWaiting, "and forgets the held one");
-        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada", filament_peerloop::own_enrol::ClaimedBy::Invitation).unwrap();
         assert_eq!(core.answer_owner(me.clone(), true).unwrap(), OwnerAnswer::Recorded);
         assert_eq!(recorded_inviter(root.path()), Some(inv));
         // After a recorded Yes, a later No (say, from a screen restored after a
@@ -643,14 +960,14 @@ mod tests {
         let core = Core::open(root.path()).unwrap();
         assert_eq!(core.pending_owner_consent(), None);
         let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
-        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada\u{202E}\r").unwrap();
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada\u{202E}\r", filament_peerloop::own_enrol::ClaimedBy::Invitation).unwrap();
         let pending = core.pending_owner_consent().expect("held");
         assert_eq!(pending.device_pub, hex::encode([7u8; 32]));
         assert!(pending.question.contains("\"Ada\""), "{}", pending.question);
         assert!(!pending.question.contains('\u{202E}') && !pending.question.contains('\r'));
         assert_eq!(core.answer_owner(pending.device_pub.clone(), false).unwrap(), OwnerAnswer::Declined);
         assert_eq!(core.pending_owner_consent(), None, "answered: nothing waits");
-        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada", filament_peerloop::own_enrol::ClaimedBy::Invitation).unwrap();
         assert_eq!(core.answer_owner(hex::encode([7u8; 32]), true).unwrap(), OwnerAnswer::Recorded);
         assert_eq!(core.pending_owner_consent(), None);
     }
@@ -669,7 +986,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let core = Core::open(root.path()).unwrap();
         let a = [7u8; 32];
-        hold_pending_inviter(root.path(), Inviter { device: [5; 32], fleet_user: [6; 32] }, &a, "Ada").unwrap();
+        hold_pending_inviter(root.path(), Inviter { device: [5; 32], fleet_user: [6; 32] }, &a, "Ada", filament_peerloop::own_enrol::ClaimedBy::Invitation).unwrap();
         assert!(core.pending_owner_consent().is_some());
         // Join B: an own-device invitation; nothing serves it here, so it fails.
         let _ = core.join_invitation(token, "phone".into(), Some(1));

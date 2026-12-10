@@ -755,6 +755,22 @@ impl DeviceStore {
     }
 
 
+    /// This install's short id, shared by every process on this config
+    /// directory (`device.id`), minted once. A command's signaling uid carries
+    /// it so a process can recognize, and never target, its own daemon.
+    pub fn install_id(&self) -> String {
+        let p = self.root.join("device.id");
+        if let Ok(id) = std::fs::read_to_string(&p) {
+            let id = id.trim().to_string();
+            if !id.is_empty() {
+                return id;
+            }
+        }
+        let id: String = crate::secret::fresh_secret()[..8].to_string();
+        let _ = secret_write::SecretFile::write_str(&p, &id);
+        id
+    }
+
     pub fn local_device_cert_path(&self) -> PathBuf {
         self.root.join(LOCAL_DEVICE_CERT_FILE)
     }

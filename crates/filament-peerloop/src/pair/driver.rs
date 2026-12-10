@@ -233,6 +233,13 @@ pub struct PairOutcome {
     pub owner_name: String,
     /// The device key this side certified, when it did.
     pub issued_device: Option<[u8; 32]>,
+    /// What the pairing allows: the ceiling the peer's owner certified this
+    /// device with, or what this side's introduction lets the peer do here.
+    /// Empty when neither applies (this side certified the peer).
+    pub ceiling: Vec<String>,
+    /// When that ends (UTC seconds): the issued certificate's end, or the
+    /// introduction's. 0 when neither applies.
+    pub expires: u64,
     pub outcome: EnrolOutcome,
 }
 
@@ -716,6 +723,8 @@ async fn run(
     let mut ceremony_deadline: Option<Instant> = None;
     // The creator's second carrier (LAN), sharing the code's one winner.
     let mut carrier: Option<Box<dyn SideCarrier>> = None;
+    // What this side's introduction let the peer do here, and until when.
+    let mut introduced: Option<(Vec<String>, u64)> = None;
     let mut signaling_blocked = false;
     let default_caps = || if posture.is_empty() { default_device_ceiling() } else { posture.clone() };
 
@@ -993,6 +1002,7 @@ async fn run(
                                 let until = introduce_paired(&env.overlay, &env.access_dir, log.as_ref(), &pcert.device_pub, &allowed, peer_is_browser, enrol_ttl)
                                     .context("record the pairing in the access store")?;
                                 events.introduced(&n, &allowed, until);
+                                introduced = Some((allowed, until));
                             }
                         }
                         // A pairing between two DIFFERENT identities files the peer
@@ -1088,10 +1098,17 @@ async fn run(
                         if let Some(c) = carrier.as_mut() {
                             c.shutdown().await;
                         }
+                        // Believed only about itself: the inviter is the
+                        // partner's own proven device key, never another
+                        // device its grant names.
+                        let partner_device = peer_identity_cert.as_ref().map(|c| c.device_pub);
                         let own_inviter = joined_grant
                             .as_ref()
                             .filter(|_| joined_mesh)
-                            .and_then(|g| grant_inviter(g, filament_id::now_secs()));
+                            .and_then(|g| partner_grant_inviter(g, partner_device, filament_id::now_secs()));
+                        if joined_mesh && own_inviter.is_none() {
+                            log.debug("pair: the grant's owner certificate does not name the device this ceremony ran with; no inviter is held");
+                        }
                         let owner_name = joined_grant
                             .as_ref()
                             .and_then(|g| g["owner_name"].as_str())
@@ -1102,6 +1119,16 @@ async fn run(
                             .filter(|_| joined_mesh)
                             .and_then(|g| DeviceCert::from_json(&g["device_cert"]))
                             .map(|c| c.device_pub);
+                        let (ceiling, expires) = match joined_grant.as_ref().filter(|_| joined_mesh) {
+                            Some(g) => (
+                                g["ceiling"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default(),
+                                DeviceCert::from_json(&g["device_cert"]).map(|c| c.expires).unwrap_or(0),
+                            ),
+                            None => introduced.clone().unwrap_or_default(),
+                        };
                         return Ok(PairEnd::Paired(PairOutcome {
                             name: n,
                             joined_mesh,
@@ -1109,6 +1136,8 @@ async fn run(
                             joined_device,
                             owner_name,
                             issued_device: issued_cert.as_ref().map(|(c, _)| c.device_pub),
+                            ceiling,
+                            expires,
                             outcome,
                         }));
                     } // close: not awaiting an enrolment answer
@@ -1837,6 +1866,33 @@ mod tests {
         assert_eq!(inviter.fleet_user, owner.public_key_bytes());
         // A second grant never overwrites the first certificate.
         assert!(persist_mesh_grant(&store, &overlay, &crate::host::NoLog, &grant).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The inviter is the ceremony partner itself. A valid owner certificate
+    /// for a DIFFERENT device of the same owner names no inviter, and neither
+    /// does a partner that proved no key on this link.
+    #[test]
+    fn the_inviter_is_only_the_partner_itself() {
+        let owner = UserKey::from_seed(&[5u8; 32]).unwrap();
+        let partner = [9u8; 32];
+        let sibling = [8u8; 32];
+        let now = filament_id::now_secs();
+        let from_partner = grant_for(&owner, [1u8; 32], partner);
+        let inv = partner_grant_inviter(&from_partner, Some(partner), now).expect("the partner's own certificate");
+        assert_eq!(inv.device, partner);
+        let names_sibling = grant_for(&owner, [1u8; 32], sibling);
+        assert!(grant_inviter(&names_sibling, now).is_some(), "the sibling certificate is valid on its own");
+        assert!(partner_grant_inviter(&names_sibling, Some(partner), now).is_none(), "but it is not the partner");
+        assert!(partner_grant_inviter(&from_partner, None, now).is_none(), "no proven partner key, no inviter");
+        // Nothing is held for a refused inviter: the hold is only ever made
+        // from the inviter this returns.
+        let dir = scratch("sibling");
+        if let Some(inv) = partner_grant_inviter(&names_sibling, Some(partner), now) {
+            crate::own_enrol::hold_pending_inviter(&dir, inv, &[1u8; 32], "boxa", crate::own_enrol::ClaimedBy::OtherDevice).unwrap();
+        }
+        assert!(crate::own_enrol::held_join(&dir).is_none());
+        assert!(crate::own_enrol::recorded_inviter(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
