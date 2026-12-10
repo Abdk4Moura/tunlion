@@ -1674,7 +1674,9 @@ mod tests {
     /// send to return, then withdraws it.
     #[test]
     fn an_interrupt_during_the_send_withdraws_the_ask() {
-        struct Slow(std::sync::Arc<Scripted>);
+        // `.1` is set once the sender is inside the send, so the test waits for
+        // that instead of guessing how long a loaded machine takes to start it.
+        struct Slow(std::sync::Arc<Scripted>, std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
         impl AskCore for Slow {
             fn receivers(&self, n: u64) -> Vec<AskReceiver> {
                 self.0.receivers(n)
@@ -1683,7 +1685,12 @@ mod tests {
                 self.0.offered(a)
             }
             fn start(&self, a: AskPayload, n: u64) -> Result<AskStarted, AskError> {
-                std::thread::sleep(Duration::from_millis(300));
+                {
+                    let (entered, signal) = &*self.1;
+                    *entered.lock().unwrap() = true;
+                    signal.notify_all();
+                }
+                std::thread::sleep(Duration::from_millis(600));
                 self.0.start(a, n)
             }
             fn poll(&self, id: &Hash, n: u64) -> AskEvent {
@@ -1698,11 +1705,18 @@ mod tests {
         }
         let d = dir();
         let shared = std::sync::Arc::new(phone(vec![vec![ev(1, "waiting")]]));
-        let (dir2, s2) = (d.0.clone(), shared.clone());
-        let sender = std::thread::spawn(move || start(&Slow(s2), &dir2, &payload()).unwrap().ask_id);
-        std::thread::sleep(Duration::from_millis(50));
-        let s3 = shared.clone();
-        withdraw_open_with(&move |_| Box::new(Slow(s3.clone())) as Box<dyn AskCore>);
+        let entered = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (dir2, s2, e2) = (d.0.clone(), shared.clone(), entered.clone());
+        let sender = std::thread::spawn(move || start(&Slow(s2, e2), &dir2, &payload()).unwrap().ask_id);
+        {
+            let (flag, signal) = &*entered;
+            let (flag, _) = signal
+                .wait_timeout_while(flag.lock().unwrap(), Duration::from_secs(10), |inside| !*inside)
+                .unwrap();
+            assert!(*flag, "the sender never entered the send");
+        }
+        let (s3, e3) = (shared.clone(), entered.clone());
+        withdraw_open_with(&move |_| Box::new(Slow(s3.clone(), e3.clone())) as Box<dyn AskCore>);
         sender.join().unwrap();
         assert_eq!(shared.calls().last().unwrap(), "withdraw", "{:?}", shared.calls());
     }
