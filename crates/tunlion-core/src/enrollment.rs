@@ -415,6 +415,12 @@ impl Core {
             return Err(CoreError::Usage("a device name cannot be empty".into()));
         }
         let timeout = timeout.unwrap_or(JOIN_BUDGET.as_secs()).max(1);
+        // A new own-device join supersedes any question an earlier one left
+        // unanswered: it is forgotten now, so it can never refuse this join's
+        // answers (say, when this join's own hold then fails).
+        if invitation.own_device() {
+            filament_peerloop::own_enrol::clear_held_join(&self.dir);
+        }
 
         let mut claim = crate::StartClaim::acquire(self)?;
         let (parts, lease) = self.prepare_join()?;
@@ -647,6 +653,30 @@ mod tests {
         hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
         assert_eq!(core.answer_owner(hex::encode([7u8; 32]), true).unwrap(), OwnerAnswer::Recorded);
         assert_eq!(core.pending_owner_consent(), None);
+    }
+
+    /// A new own-device join forgets a question an earlier join left
+    /// unanswered, even when the new join then fails: answers never sit
+    /// refused on a stale question.
+    #[test]
+    fn a_new_own_device_join_forgets_an_earlier_unanswered_question() {
+        use filament_peerloop::own_enrol::{hold_pending_inviter, Inviter};
+        let owner = tempfile::tempdir().unwrap();
+        let owner_core = Core::open(owner.path()).unwrap();
+        UserKey::generate(&DeviceStore::open(owner.path()).keystore()).unwrap();
+        let token = owner_core.create_invitation(input(CoreInvitationKind::Device)).unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let a = [7u8; 32];
+        hold_pending_inviter(root.path(), Inviter { device: [5; 32], fleet_user: [6; 32] }, &a, "Ada").unwrap();
+        assert!(core.pending_owner_consent().is_some());
+        // Join B: an own-device invitation; nothing serves it here, so it fails.
+        let _ = core.join_invitation(token, "phone".into(), Some(1));
+        assert_eq!(core.pending_owner_consent(), None, "join A's question is gone");
+        let b = hex::encode([9u8; 32]);
+        assert_eq!(core.answer_owner(b.clone(), true).unwrap(), OwnerAnswer::NothingWaiting);
+        assert_eq!(core.answer_owner(b, false).unwrap(), OwnerAnswer::NothingWaiting);
     }
 
     /// The preview prints the invitation's owner name as a cleaned claim.
