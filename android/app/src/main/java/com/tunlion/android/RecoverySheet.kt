@@ -1,5 +1,6 @@
 package com.tunlion.android
 
+import androidx.compose.foundation.layout.fillMaxWidth
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -58,7 +59,7 @@ internal fun PrintSheetAction(phrase: String) {
     val tl = LocalTl.current
     val context = LocalContext.current
     var asking by remember { mutableStateOf(false) }
-    TextButton(onClick = { asking = true }) { Text(SheetStrings.PRINT, color = tl.ink) }
+    QuietLink(SheetStrings.PRINT, androidx.compose.ui.Modifier.fillMaxWidth()) { asking = true }
     if (asking) AlertDialog(onDismissRequest = { asking = false },
         title = { Text(SheetStrings.WARN_TITLE) }, text = { Text(SheetStrings.WARN) },
         confirmButton = { TextButton(onClick = {

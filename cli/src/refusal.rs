@@ -609,6 +609,7 @@ mod tests {
 
     #[test]
     fn an_ended_membership_never_advises_a_reset() {
+        let _cfg = crate::tests::scratch_config_dir("an_ended_membership_never_advises_a_rese");
         let r = Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
             "shell",
@@ -630,6 +631,7 @@ mod tests {
     /// re-admission steps, the same for every verb (exec, forward).
     #[test]
     fn an_ended_chain_on_an_invited_device_gives_the_invitation_steps() {
+        let _cfg = crate::tests::scratch_config_dir("an_ended_chain_on_an_invited_device_give");
         assert_eq!(remedy_code(Code::MembershipEnded, false), Code::Expired);
         assert_eq!(remedy_code(Code::Expired, false), Code::Expired);
         assert_eq!(remedy_code(Code::Expired, true), Code::MembershipEnded);
@@ -655,6 +657,7 @@ mod tests {
     /// path, as prose naming both devices, with no command and no key.
     #[test]
     fn an_owner_device_refusal_names_devices_and_prints_no_command() {
+        let _cfg = crate::tests::scratch_config_dir("an_owner_device_refusal_names_devices_an");
         let v = filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::OwnerShell);
         let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
         assert_eq!(r.code, Code::NotGranted);
@@ -675,6 +678,7 @@ mod tests {
 
     #[test]
     fn a_missing_grant_is_not_reported_as_serving_off() {
+        let _cfg = crate::tests::scratch_config_dir("a_missing_grant_is_not_reported_as_servi");
         let r = Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::NoGrant),
             "shell",
@@ -704,6 +708,7 @@ mod tests {
     /// `unfreeze`.
     #[test]
     fn a_lapse_reads_as_an_end_and_only_a_cert_revoke_as_a_revoked_certificate() {
+        let _cfg = crate::tests::scratch_config_dir("a_lapse_reads_as_an_end_and_only_a_cert_");
         let now = 1_796_032_800; // Mon 30 Nov 10:00 UTC
         let reason = filament_peerloop::refusal::owner_grant_ended_reason("shell", now - 300);
         let lapse = explain("exec", "work-macbook-pro", &reason, Some(Code::NotGranted), Some("dvps"));
@@ -738,6 +743,7 @@ mod tests {
     /// a different command.
     #[test]
     fn serving_off_says_why_and_gives_only_the_grant() {
+        let _cfg = crate::tests::scratch_config_dir("serving_off_says_why_and_gives_only_the_");
         for (code, reason) in [
             (Code::ShellOff, crate::capability::SHELL_OFF_REASON),
             (Code::TunnelOff, crate::capability::TUNNEL_OFF_REASON),
@@ -772,6 +778,7 @@ mod tests {
     /// <me> --allow shell`) produced an invitation the joined device refused.
     #[test]
     fn the_ceiling_remedy_is_the_full_reenrolment_and_every_step_parses() {
+        let _cfg = crate::tests::scratch_config_dir("the_ceiling_remedy_is_the_full_reenrolme");
         use clap::Parser;
         let steps = ceiling_steps("p1-a", "p1-b");
         let cmds: Vec<String> = steps
@@ -810,6 +817,7 @@ mod tests {
     /// invitation again: the original caps (no mount added) and --expires.
     #[test]
     fn an_expiry_names_the_time_and_reinvites_with_the_same_caps() {
+        let _cfg = crate::tests::scratch_config_dir("an_expiry_names_the_time_and_reinvites_w");
         use clap::Parser;
         let at = 1_760_384_363; // 2025-10-13 19:39:23 UTC
         let r = Refusal::final_cause(Some(&crate::capability::expired_reason(at)), Some("guest-b".into())).unwrap();
@@ -839,6 +847,7 @@ mod tests {
     /// Both now give the same steps; only the add line's flags differ.
     #[test]
     fn an_expiry_has_one_remedy_with_or_without_the_reinvite() {
+        let _cfg = crate::tests::scratch_config_dir("an_expiry_has_one_remedy_with_or_without");
         use clap::Parser;
         let reason = crate::capability::expired_reason(1_760_384_363);
         let with = explain_with("exec", "owner-a", &reason, None, Some("guest-b"),
@@ -870,6 +879,7 @@ mod tests {
     /// forward, mount) prints exactly what exec prints from the frame.
     #[test]
     fn every_expiry_path_builds_the_same_remedy_from_the_reason() {
+        let _cfg = crate::tests::scratch_config_dir("every_expiry_path_builds_the_same_remedy");
         let inv = Reinvite { ceiling: vec!["transfer".into(), "shell".into()], lifetime: 120 };
         let reason = format!("{}{}", crate::capability::expired_reason(1_760_384_363), reinvite_suffix(&inv));
         assert_eq!(reinvite_from_reason(&reason), Some(inv.clone()));
@@ -895,6 +905,7 @@ mod tests {
     /// right words in it (the `a_suggested_forward_command_parses` precedent).
     #[test]
     fn every_remedy_command_parses() {
+        let _cfg = crate::tests::scratch_config_dir("every_remedy_command_parses");
         use clap::Parser;
         for c in ALL {
             for me in ["p1-b", "user@p1-b"] {

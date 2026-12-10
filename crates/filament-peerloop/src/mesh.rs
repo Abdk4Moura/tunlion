@@ -252,6 +252,14 @@ pub trait MeshStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Sen
 
 impl<T> MeshStream for T where T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 
+/// Every overlay address this device has: the IPv6 one, then the IPv4 one
+/// when dual-stack gives it one. Mesh DNS answers a device name with both, and
+/// a client tries the IPv4 answer first, so a port published on one family
+/// alone is refused by name. A published port listens on each. Pure.
+pub fn overlay_bind_set(v6: Option<Ipv6Addr>, v4: Option<Ipv4Addr>) -> Vec<IpAddr> {
+    v6.map(IpAddr::V6).into_iter().chain(v4.map(IpAddr::V4)).collect()
+}
+
 /// A listening overlay socket, however the host provides it.
 #[async_trait::async_trait]
 pub trait MeshListener: Send + Sync {
@@ -334,6 +342,15 @@ pub trait MeshTunnel: Send + Sync + 'static {
     async fn dial(&self, dst: Ipv6Addr, port: u16) -> Result<Box<dyn MeshStream>, String>;
     /// Listen on `port` on this node's overlay address.
     async fn bind(&self, port: u16) -> Result<Box<dyn MeshListener>, String>;
+    /// The overlay addresses a published port listens on (see
+    /// [`overlay_bind_set`]). Read again on every reconcile, so a port follows
+    /// the device's addresses when they change.
+    fn listen_addrs(&self) -> Vec<IpAddr> {
+        overlay_bind_set(self.my_addr(), self.my_addr_v4())
+    }
+    /// Listen on `port` on ONE of [`MeshTunnel::listen_addrs`], and nowhere
+    /// else. Any other address is refused.
+    async fn bind_on(&self, addr: IpAddr, port: u16) -> Result<Box<dyn MeshListener>, String>;
     /// Is `addr` a verified overlay peer?
     async fn is_verified_peer(&self, addr: IpAddr) -> bool;
 }

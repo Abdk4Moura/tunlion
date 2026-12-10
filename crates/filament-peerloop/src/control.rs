@@ -4,8 +4,8 @@
 //! link; `Req` is one parsed request, the kind plus the client's socket. They
 //! moved here from `cli/src/ctl.rs` (issue #465) so the daemon receive loop can
 //! name its own request type without reaching into a CLI module. The Unix-socket
-//! server (`serve_at`), the client probes (`try_open`, `try_pty`, ...) and every
-//! handler body stay in the CLI.
+//! server (`serve_at`) and every handler body stay in the CLI; the client probes
+//! (`try_open`, `try_pty`, ...) are in the `tunlion-client` crate.
 //!
 //! WHAT IS NOT HERE: nothing. Every `ReqKind` payload is plain data (`String`,
 //! `u16`, `u64`, `bool`), so no CLI type (`Conn`, `Link`, `DaemonMounts`, a path
@@ -15,8 +15,8 @@
 //! WIRE SHAPE: these types are NOT serialized. There is no serde derive here and
 //! there never was; the control protocol is one hand-written JSON request line
 //! and one hand-written JSON reply line. The client builds the request line with
-//! `json!` and the daemon's `serve_at` parses it field by field, both in
-//! `cli/src/ctl.rs`; the reply writers below emit exactly the bytes they emitted
+//! `json!` (in `tunlion-client`) and the daemon's `serve_at` parses it field by
+//! field (in `cli/src/ctl.rs`); the reply writers below emit exactly the bytes they emitted
 //! before the move. Moving a type that never touches the wire cannot change it.
 
 use serde_json::Value;

@@ -1504,6 +1504,32 @@
       "invoked_by": [
         "cli/tests/queue-asks-phone.sh"
       ]
+    },
+    {
+      "path": "cli/tests/join-key-phone-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_KEY_BIN=target/release/join-key TL_CORE_TEST_BIN=target/debug/deps/tunlion_core-HASH bash cli/tests/join-key-phone-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
+    },
+    {
+      "path": "cli/tests/cross-owner-mesh-gates.sh",
+      "disposition": "operational",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/cross-owner-mesh-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ],
+      "activation": "manual",
+      "invoked_by": []
     }
   ],
   "verdict_debt": [

@@ -135,6 +135,12 @@ export global Icons {
 // on a Mac; elsewhere the owner's passkey).
 export global Words {
     in property <string> proof: "Touch ID";
+    // The requests card's button words, from common::request_ux's table so
+    // the hint scan covers them.
+    in property <string> accept: "Accept";
+    in property <string> withdraw: "Withdraw";
+    in property <string> ask-again: "Ask again";
+    in property <string> try-again: "Try again";
     // The monospace family for commands and codes (`tl shell studio`): a
     // family name this OS ships (window_model::mono_family). Slint takes a
     // name, not the generic "monospace".
@@ -534,7 +540,7 @@ export component Tag inherits Rectangle {
     }
 }
 
-// A section's label: small, upper case (pass it in upper case), secondary.
+// A section's label: small, secondary, in sentence case (W2).
 export component SectionLabel inherits HorizontalLayout {
     in property <string> text;
     // What a screen reader says ("Waiting on you, 3").

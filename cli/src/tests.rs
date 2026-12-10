@@ -2209,12 +2209,15 @@ fn a_device_with_no_identity_is_offered_both_ways_in() {
         !owner_verbs.contains(&"join"),
         "an owner is not claiming an invitation: {owner_verbs:?}"
     );
-    // A join key is for any device; its entry says so and never implies CI.
+    // A join key is for any device; its entry says so, never implies CI, and
+    // makes a join key (the `tlk_` token), not an invitation file.
     let key_entry = first_screen_actions(true, false, 1)
         .into_iter()
-        .find(|(_, v)| *v == "add --for runner")
-        .map(|(l, _)| l);
-    assert_eq!(key_entry, Some("Make a join key"));
+        .find(|(l, _)| *l == "Make a join key")
+        .map(|(_, v)| v);
+    assert_eq!(key_entry, Some("join-key create"));
+    // Whatever runs it, the verb parses as it stands on the list.
+    assert!(<crate::Cli as clap::Parser>::try_parse_from(["tunlion", "join-key", "create"]).is_ok());
 }
 
 /// Every product source under cli/src, recursively, as (path relative to the
@@ -2439,6 +2442,7 @@ pub(crate) fn hint_problems(text: &str) -> Vec<String> {
 
 #[test]
 fn printed_hints_parse_as_typed() {
+    let _cfg = crate::tests::scratch_config_dir("printed_hints_parse_as_typed");
     // The two scanners below each check ONE property of a printed hint: that
     // its verb exists, and that it carries the subcommand's required flags.
     // Neither asks the question a user asks, which is whether the command as
@@ -3470,6 +3474,9 @@ impl identity::KeyStore for ScratchStore {
 
 #[test]
 fn ephemeral_enrolment_never_carries_the_fleet_meeting_point() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-eph");
     // fleet_rv is standing membership. A borrower holds a certificate for one
     // session; handing it the meeting point would make a loan permanent, and
     // nothing later in the fleet path re-checks how the secret was obtained.
@@ -3488,6 +3495,9 @@ fn ephemeral_enrolment_never_carries_the_fleet_meeting_point() {
 
 #[test]
 fn enrolment_ceiling_is_exactly_what_was_asked_for() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-ceil");
     // The posture chosen when adding is the ceiling. If this widens, an
     // operator who added a device deliberately without `shell` gets shell.
     let store = ScratchStore::new("ceiling");
@@ -3508,6 +3518,9 @@ fn enrolment_ceiling_is_exactly_what_was_asked_for() {
 
 #[test]
 fn enrolment_certifies_the_device_key_it_was_given() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-cert");
     // The certificate must name the key that will be proven on the link. If
     // it names anything else, a valid certificate fronts for another device,
     // which is the binding bug the fleet handshake already had once.
@@ -3530,6 +3543,9 @@ fn enrolment_certifies_the_device_key_it_was_given() {
 
 #[test]
 fn a_persistent_member_gets_the_meeting_point() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-member");
     // The positive case, so the negatives above cannot be satisfied by a
     // function that simply never returns anything.
     let store = ScratchStore::new("member");
@@ -3902,6 +3918,7 @@ fn noninteractive_ui() -> UiCapability {
 
 #[test]
 fn direct_mount_plan_is_read_only_by_default() {
+    let _cfg = crate::tests::scratch_config_dir("direct_mount_plan_is_read_only_by_defaul");
     let plan = resolve_mount_plan(
         &noninteractive_ui(),
         Some("jade".into()),
@@ -3918,6 +3935,7 @@ fn direct_mount_plan_is_read_only_by_default() {
 
 #[test]
 fn colon_mount_form_builds_the_same_plan() {
+    let _cfg = crate::tests::scratch_config_dir("colon_mount_form_builds_the_same_plan");
     let plan = resolve_mount_plan(
         &noninteractive_ui(),
         Some("jade:photos".into()),
@@ -4886,6 +4904,7 @@ fn a_detached_up_never_follows_its_own_log() {
 /// says where it was decided and carries the re-enrolment that widens it.
 #[test]
 fn a_local_ceiling_refusal_says_it_was_decided_here_and_how_to_widen_it() {
+    let _cfg = crate::tests::scratch_config_dir("a_local_ceiling_refusal_says_it_was_deci");
     let caps = vec!["transfer".to_string(), "mount".to_string()];
     let m = crate::identity_state::ceiling_refusal_here("exec", "bravo", "shell", &caps);
     assert!(
@@ -5392,8 +5411,11 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", announce, 1, Some("is_own_device(")),
         // One-shot FleetSession hello verdict.
         ("crates/filament-fleet/src/session.rs", hello, 1, Some("own_device")),
-        // Inside verify_hello itself: the hello's own announce.
-        ("crates/filament-fleet/src/lib.rs", announce, 1, None),
+        // Inside verify_hello itself: the hello's own announce; and in
+        // other_owner_hello, which admits nothing (it only names the key a hello
+        // proved on its link, for the access-mesh vouching lookup, asked only
+        // for another owner's hello, so never this device's own key).
+        ("crates/filament-fleet/src/lib.rs", announce, 2, None),
         // Test-only occurrences.
         ("crates/filament-peerloop/src/recv/fleet_rv.rs", announce, 1, None),
         ("crates/filament-overlay/src/lib.rs", announce, 3, None),
@@ -5502,7 +5524,7 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     assert_eq!(
         owner,
         vec![
-            "send", "receive", "add", "mount", "devices", "add --for", "add --for runner",
+            "send", "receive", "add", "mount", "devices", "add --for", "join-key create",
             "add --withdraw", "up --install", "set", "id",
         ]
     );

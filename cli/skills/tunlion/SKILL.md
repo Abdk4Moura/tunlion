@@ -107,6 +107,14 @@ leaves on `tunlion down`. `tunlion join-keys --json` lists keys, their uses and 
 devices they joined; `tunlion join-key revoke <key-id>` stops new joins (devices
 already joined stay until removed).
 
+At a terminal, `up` with a key asks whether this device is "One of my
+devices" or "Temporary". Enter, a pipe and `--json` pick Temporary, so a
+script never stops on it. "One of my devices" joins as a temporary member
+and asks the owner, who approves on one of their devices (`tunlion requests
+approve <id>`, entering the number the joining device shows; the owner's
+phone, if they have one, is asked first for the proof). Until then, or after a decline or an
+hour with no answer, it stays temporary. An `--ephemeral` key never asks.
+
 ### Fleet permissions and limits
 
 An ordinary pairing is not fleet enrollment. `add --for device` (also
@@ -230,12 +238,16 @@ when that access is within the user's request and the service's policy permits i
 ### Publish a local port to the mesh
 
 ```bash
-tunlion expose <port> [--to <host:port>] [--peer <device>,...]
+tunlion expose <port> [--to <host:port>] --peer <device>,...|mine|all
 tunlion expose --list
 tunlion expose <port> --off
 ```
 
-Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`). It persists across restarts.
+`--peer` is required in a script: device names or keys, `mine` (every device of
+the owner, no runners) or `all` (everyone in the mesh, CI runners included).
+A device actually named `mine` or `all` is `name:mine` / `name:all` (or its key).
+Peers reach it at `<this-device>:<port>` (or `<this-device>.<mesh name>:<port>`),
+over the IPv4 and the IPv6 overlay address alike. It persists across restarts.
 
 ### Run the receiver on this machine
 

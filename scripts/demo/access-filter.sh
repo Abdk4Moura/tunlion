@@ -16,8 +16,8 @@
 # 127.0.0.1:8768 shared over the overlay as port 8767 (`tunlion expose`).
 # A holds the owner key, so it is explicit-only by default.
 #
-#   1. B -> A:8767 (shared)      must answer over v6 (`expose` listens on
-#      v6 only), and on v4 reach A's stack (refused at once, not dropped)
+#   1. B -> A:8767 (shared)      must answer over v6 AND over v4 (`expose`
+#      listens on every overlay address, as mesh DNS answers both)
 #   2. B -> A:8766 (not shared)  must not connect  (denied arm), v4 and v6
 #   3. A's `status --json` counts the drops, per peer and reason
 #   4. A sets explicit-only off; B -> A:8766 now answers: the denial was the
@@ -53,7 +53,7 @@ done
 bold "1. A: a new identity, kernel L3, two listeners (8766 private, 8767 shared)"
 on "$A" "$(T init --yes --name demo-a --recovery-file $W/rec.txt) | tail -1; $(T set l3-mode kernel) | tail -1"
 on "$A" "cd $W && (setsid nohup python3 -m http.server 8766 --bind :: >$W/private.log 2>&1 </dev/null &) ; mkdir -p $W/shared && cd $W/shared && echo shared-ok >index.html && (setsid nohup python3 -m http.server 8768 --bind 127.0.0.1 >$W/shared.log 2>&1 </dev/null &); echo listeners up"
-on "$A" "$(T expose 8767 --to 127.0.0.1:8768) | tail -1"
+on "$A" "$(T expose 8767 --to 127.0.0.1:8768 --peer all) | tail -1"
 on "$A" "setsid nohup $(T up --dir $W/drop) >$W/up.log 2>&1 </dev/null & echo daemon started"
 for _ in $(seq 1 45); do
   st=$(on "$A" "$(T addr --json)" | python3 -c 'import json,sys
@@ -83,11 +83,10 @@ curl_from_b() { on "$B" "curl -sS -g --max-time ${3:-4} -o /dev/null -w '%{http_
 bold "3. allowed arm: B -> A:8767, a port A shares"
 code=$(curl_from_b "[$AV6]" 8767)
 [ "${code:0:3}" = 200 ] && ok "[$AV6]:8767 answered 200" || bad "[$AV6]:8767 got '$code'"
-# `expose` listens on the v6 overlay address only, so on v4 the filter lets the
-# SYN through and A's own stack refuses it at once; a dropped SYN times out.
+# Mesh DNS answers A's name with both addresses and a client tries v4 first,
+# so the share must answer on v4 too.
 code=$(curl_from_b "$AV4" 8767)
-case "$code" in *"(7)"*) ok "$AV4:8767 passed the filter and was refused by A (expose listens on v6 only)" ;;
-  *) bad "$AV4:8767 got '$code'" ;; esac
+[ "${code:0:3}" = 200 ] && ok "$AV4:8767 answered 200 (expose listens on v4 too)" || bad "$AV4:8767 got '$code'"
 
 bold "4. denied arm: B -> A:8766, listening on every address but not shared"
 on "$A" "curl -s -o /dev/null -w 'on A itself: %{http_code}\n' --max-time 3 http://127.0.0.1:8766/"

@@ -310,10 +310,22 @@ pub(crate) fn build_batch_plan(
 /// groups, uses and end (`auth_keys::key_reason`); every other object its
 /// description, cleaned. Pure but for the local time zone.
 pub(crate) fn touch_reason(obj: &Object) -> String {
+    let name = match obj {
+        Object::Enrol { device, until: None } => crate::access_target::petname_of(device),
+        _ => None,
+    };
+    touch_reason_named(obj, name.as_deref())
+}
+
+/// [`touch_reason`] with the enrolled device's name already looked up.
+fn touch_reason_named(obj: &Object, name: Option<&str>) -> String {
     match obj {
         Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
             crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
         }
+        // A join ask's approval: the prompt names the device, key first,
+        // as the card did (one title for every surface).
+        Object::Enrol { device, until: None } => crate::join_mine_cmd::title_from(device, name),
         other => describe_object(other),
     }
 }
@@ -1759,7 +1771,7 @@ fn phone_first_unattended(
     let watch = crate::phone_ask::ParentWatch::start();
     let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
     let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
-    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce, None) {
+    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &|| watch.chose_other(), &vet, &mut announce, None) {
         Ok(o) => o,
         Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
             Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
@@ -2532,7 +2544,8 @@ fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
 }
 
 pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
-    let trimmed = peer.trim();
+    // `name:<device>` addresses a device whose name is a keyword (`mine`, `all`).
+    let trimmed = crate::expose::peer_name(peer);
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
     }
@@ -2659,14 +2672,30 @@ pub(crate) fn unshare_port_in_store(
 }
 
 /// The grantees `expose --peer` names: each name must resolve to a device key
-/// (no name is dropped), and no name means every member.
-pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+/// (no name is dropped). `all` is everyone; `mine` is each key in `mine`
+/// (the owner's own devices); no name means everyone (a binding saved before
+/// `--peer` was required).
+pub(crate) fn expose_grantees(peers: Option<&[String]>, mine: &[[u8; 32]]) -> Result<Vec<Grantee>> {
+    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
     let Some(names) = peers.filter(|p| !p.is_empty()) else {
         return Ok(vec![Grantee::All]);
     };
+    // `all` is everyone, whatever else is named alongside it.
+    if names.iter().any(|n| is_keyword(n, PEER_ALL)) {
+        return Ok(vec![Grantee::All]);
+    }
     let mut out = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
+        if is_keyword(name, PEER_MINE) {
+            // `mine`: each of the owner's own devices this one knows now.
+            for k in mine {
+                if !out.contains(&Grantee::Device(*k)) {
+                    out.push(Grantee::Device(*k));
+                }
+            }
+            continue;
+        }
         match resolve_expose_peer_device_key(name) {
             Some(k) if !out.contains(&Grantee::Device(k)) => out.push(Grantee::Device(k)),
             Some(_) => {}
@@ -2720,8 +2749,26 @@ fn migrate_legacy_config_into_store(
             Object::Publish { service: svc.clone(), port: binding.port },
             inserted_count,
         )?;
-        match &binding.peers {
-            Some(peers) if !peers.is_empty() => {
+        // The `all` keyword is the everyone grant below; `mine` is each own
+        // device this one knows, by key.
+        let peers: Option<Vec<String>> = binding.peers.as_ref().filter(|p| {
+            !p.iter().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_ALL))
+        }).map(|p| {
+            p.iter()
+                .flat_map(|x| {
+                    if crate::expose::is_keyword(x, crate::expose::PEER_MINE) {
+                        crate::expose::own_keys(&crate::expose::reachers()).iter().map(hex::encode).collect::<Vec<String>>()
+                    } else {
+                        vec![x.clone()]
+                    }
+                })
+                .collect()
+        });
+        // Everyone only for a binding that names no one, or names `all`: a
+        // `mine` with no own device known grants nothing, never everyone.
+        let everyone = binding.peers.as_ref().is_none_or(|p| p.is_empty()) || peers.is_none();
+        match &peers {
+            Some(peers) if !everyone => {
                 // An owner-proof grant counts only for a member of the mesh
                 // (enrolled, or joined by key); a peer that is only paired
                 // would get a grant that rests on nothing, so it is skipped
@@ -5346,8 +5393,12 @@ mod tests {
         let r = touch_reason(&key);
         assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
         let enrol = Object::Enrol { device: [3; 32], until: None };
-        assert_eq!(touch_reason(&enrol), describe_object(&enrol));
-        assert!(!touch_reason(&enrol).is_empty());
+        // An enrolment's prompt names the device, key first and never the full
+        // key: "Make device key 0303 0303 one of your devices".
+        for name in [None, Some("jane-laptop")] {
+            let r = touch_reason_named(&enrol, name);
+            assert!(r.starts_with("Make device key 0303 0303") && r.ends_with("one of your devices"), "{r}");
+        }
         let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
         let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
         assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");
@@ -5792,6 +5843,7 @@ mod tests {
 
     #[test]
     fn repair_store_recovers_valid_objects_and_restores_active_marker() {
+        let _cfg = crate::tests::scratch_config_dir("repair_store_recovers_valid_objects_and_");
         let dir = TempDir::new("repair");
         let phrase = RecoveryPhrase::generate().unwrap();
         let pk = phrase.signing_key().public_key();

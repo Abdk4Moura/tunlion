@@ -566,6 +566,7 @@ mod tests {
 
     #[test]
     fn grants_json_names_each_grants_own_end() {
+        let _cfg = crate::tests::scratch_config_dir("grants_json_names_each_grants_own_end");
         let me = [1u8; 32];
         let mut r = row(Target::Device(me), PublicKey::ed25519(me));
         assert_eq!(row_json(&r, &me)["until"], Value::Null, "no end: null, never absent");
@@ -856,6 +857,7 @@ mod tests {
     /// open a shell there; any other grant prints none.
     #[test]
     fn a_shell_grant_on_an_owner_device_warns_once() {
+        let _cfg = crate::tests::scratch_config_dir("a_shell_grant_on_an_owner_device_warns_o");
         let me = [1; 32];
         let other = [2; 32];
         let g = |from, verb, target| Grant { intro: None, from, verb, target, until: None };

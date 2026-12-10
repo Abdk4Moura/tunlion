@@ -106,7 +106,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    and that includes a `forward` to a loopback target. A port the device
    relays from its overlay address to such a service (`tl expose`) is the same
    question: `expose <port> --peer a,b` publishes the port and grants exactly
-   the devices it names (every member when it names none), and `unexpose`
+   the devices it names (`mine` names the owner's own devices, `all`
+   everyone; with no `--peer` it asks at a terminal and refuses elsewhere,
+   and a port saved before that rule stays everyone), and `unexpose`
    revokes those grants. The one exception: a
    device that may open a shell there (a shell grant, or a passkey exception
    for shell, with the same end) may also connect to its localhost ports,
@@ -610,8 +612,8 @@ its use count and expiry. It is a first-class way to join, alongside the code.
 It is for any device, your own laptop as much as a server or a CI runner: it
 lets a device join with no one at it. Whether that device becomes one of
 yours or a temporary one is a choice made when it joins, not a property of
-the key. Today a device that joins by key is a member of the key's groups,
-not one of yours; joining as one of yours by key is not built yet.
+the key: "One of my devices" or "Temporary" (below), and one of your
+devices only once you approve it.
 
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.
@@ -681,6 +683,15 @@ not one of yours; joining as one of yours by key is not built yet.
     sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
+- **One of my devices.** At a key join the person chooses "one of my devices"
+  or temporary (Enter, a pipe and `--json` are temporary). "One of my
+  devices" joins as a temporary member, then asks the owner: the device signs
+  one ask carrying exactly its own `Enrol`, which only owner-enrolled devices
+  see. The owner approves it on one of their devices (`tunlion requests`, or
+  the phone's card) by entering the number the device shows, then the usual
+  owner proof, which signs that `Enrol`. A decline sticks to the device until
+  it joins again; an hour of silence leaves it temporary. A
+  leaked key alone never yields an own device. An ephemeral key never asks.
 - **Lifecycle.** The key is shown once. `tl join-keys` lists keys, their uses, and
   the devices they enrolled. Revoking a key stops new joins; removing the
   devices already joined is a separate choice. Freezing a device offers to

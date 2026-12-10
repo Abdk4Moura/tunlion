@@ -62,12 +62,14 @@ mod tests {
 
     #[test]
     fn store_rv_rejects_a_wrong_length_secret() {
+        let _cfg = crate::tests::scratch_config_dir("store_rv_rejects_a_wrong_length_secret");
         assert!(store_rv("abcd").is_err());
         assert!(store_rv("zz".repeat(32).as_str()).is_err());
     }
 
     #[test]
     fn is_fleet_channel_is_false_for_empty() {
+        let _cfg = crate::tests::scratch_config_dir("is_fleet_channel_is_false_for_empty");
         assert!(!is_fleet_channel(""));
     }
 }

@@ -284,6 +284,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(serving_pid(pid_alive, responding));
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
+        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         let exposed: Vec<Value> = expose::load()
             .iter()
             .map(|b| {
@@ -291,7 +292,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                     "port": b.port,
                     "target": b.target,
                     "peers": b.peers.clone().unwrap_or_default(),
+                    "reachableBy": expose::reach_text(&b.peers, runners),
+                    "everyoneByDefault": expose::legacy_flag(b).is_some(),
                     "bound": expose::bound_now(&bound, b, l3_ready),
+                    "addrs": bound.addrs.get(&b.port).cloned().unwrap_or_default(),
+                    "addrErrors": bound.addr_errors.get(&b.port).cloned().unwrap_or_default(),
                 })
             })
             .collect();
@@ -506,13 +511,12 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(serving_pid(pid_alive, responding));
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
+        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         ui::say(&ui::paint(ui::Tone::Dim, "  exposed on the overlay:"));
         for b in exposed {
-            let scope = match &b.peers {
-                Some(p) if !p.is_empty() => p.join(","),
-                _ => "any".into(),
-            };
-            let state = if expose::bound_now(&bound, &b, l3_ready) {
+            let scope = format!("reachable by {}", expose::reach_text(&b.peers, runners));
+            let is_bound = expose::bound_now(&bound, &b, l3_ready);
+            let state = if is_bound {
                 String::new()
             } else if !l3_ready {
                 ui::paint(ui::Tone::Warn, "  NOT bound (no live L3 endpoint)")
@@ -526,6 +530,15 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 b.target,
                 scope
             ));
+            if is_bound {
+                let at = expose::where_text(&bound, b.port);
+                if !at.is_empty() {
+                    ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
+                }
+            }
+            if let Some(flag) = expose::legacy_flag(&b) {
+                ui::say(&ui::paint(ui::Tone::Warn, &format!("      {flag}")));
+            }
         }
     }
     if let Some(p) = &proxy {
@@ -887,11 +900,52 @@ mod deadline_text_tests {
 
 /// CLI handler for `tunlion requests`
 pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
+    // A device that joined with a join key and asked to be one of yours:
+    // answered here by its hex id (`join_mine_cmd`), listed first.
+    let join_ask = match &action {
+        Some(RequestsAction::Approve { id, .. }) | Some(RequestsAction::Deny { id }) => crate::join_mine_cmd::resolve(id),
+        _ => None,
+    };
+    if let Some(ask) = join_ask {
+        // Never from a served session, approve or decline, before anything is
+        // read or asked.
+        crate::join_mine_cmd::refuse_served()?;
+        if let Some(RequestsAction::Approve { allow, duration, .. }) = &action {
+            if allow.is_some() || duration.is_some() {
+                return Err(crate::exit_codes::err(
+                    crate::exit_codes::ExitKind::Usage,
+                    "--allow and --for do not apply to a device asking to be one of your devices",
+                ));
+            }
+        }
+        return match action {
+            Some(RequestsAction::Approve { .. }) if crate::exit_codes::json_mode() => crate::join_mine_cmd::approve_json(ask).await,
+            Some(RequestsAction::Approve { .. }) => crate::join_mine_cmd::approve(ask).await,
+            _ => crate::join_mine_cmd::deny(ask),
+        };
+    }
+    if crate::exit_codes::json_mode() && matches!(action, Some(RequestsAction::Approve { .. })) {
+        return Err(crate::exit_codes::err(crate::exit_codes::ExitKind::Usage, "--json answers only a device asking to be one of your devices; approve a request without it"));
+    }
+    let join_lines = if matches!(action, None | Some(RequestsAction::List { .. })) {
+        crate::join_mine_cmd::list_lines()
+    } else {
+        Vec::new()
+    };
+    for line in &join_lines {
+        ui::say(line);
+    }
+    // "Nothing waiting" under a join ask just listed would contradict it.
+    let say_list = |text: String| {
+        if join_lines.is_empty() || text != fleet_ui::requests::render_empty() {
+            ui::say(&text);
+        }
+    };
     match action {
         None | Some(RequestsAction::List { all: false }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => ui::say(&fleet_ui::requests::render_requests(&request_entries(
+                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, false,
                 ))),
                 // `None` means the control socket did not answer, which is not
@@ -910,7 +964,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         Some(RequestsAction::List { all: true }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => ui::say(&fleet_ui::requests::render_requests(&request_entries(
+                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, true,
                 ))),
                 None => ui::say("  daemon not running; no request state"),
@@ -921,6 +975,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             allow,
             duration,
         }) => {
+            let id = request_number(&id)?;
             let now = crate::capability::now_secs();
             let req = local_request(id);
             // What to grant: the capability asked for, unless --allow names
@@ -1058,6 +1113,17 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A request number from `requests approve|deny <id>`, once the id named no
+/// join ask. A hex id that names none is said as such.
+fn request_number(id: &str) -> Result<u64> {
+    id.trim().parse::<u64>().map_err(|_| {
+        crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Usage,
+            format!("no request {}: `tunlion requests` lists the ones waiting", crate::access_target::shown(id)),
+        )
+    })
 }
 
 /// What a `requests approve` grants. Pure.

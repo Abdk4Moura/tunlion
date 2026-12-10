@@ -82,7 +82,7 @@ enroll_delegate charlie --allow transfer
 for p in 39777 39998; do
   # Saved even with no daemon to bind it yet (expose then exits nonzero, by
   # design); the store's setup reads the saved binding.
-  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" expose "$p" >/dev/null 2>&1
+  env TUNLION_CONFIG_DIR="$WORK/bravo" "$BIN" expose "$p" --peer all >/dev/null 2>&1
   grep -q "\"port\": *$p\b\|\"port\":$p\b" "$WORK/bravo/expose.json" 2>/dev/null \
     || fixture_die "setup: bravo did not save the share of $p"
 done
