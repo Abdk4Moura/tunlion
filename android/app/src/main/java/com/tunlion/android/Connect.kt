@@ -34,7 +34,7 @@ internal object ConnectStrings {
     const val PERSON = "Share with someone"
     const val PERSON_SUB = "They get only what you choose, until a time you pick."
     const val KEY = "Make a join key"
-    const val KEY_SUB = "For a runner or a server that joins on its own."
+    const val KEY_SUB = "For a device that joins with no one at it."
     const val HAVE = "I have a code or an invitation"
     const val HAVE_SUB = "Join this phone to someone's devices."
     const val OWN_TITLE = "Add one of your devices"

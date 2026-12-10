@@ -485,6 +485,7 @@ mod imp {
 
         #[test]
         fn control_sock_path_ends_with_socket_name() {
+            let _cfg = crate::tests::scratch_config_dir("control_sock_path_ends_with_socket_name");
             // Whatever the test environment's config dir, the resolved path is a
             // bindable socket path: under the limit, and named `.sock`.
             let p = control_sock_path();

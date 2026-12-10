@@ -89,7 +89,7 @@ device_key() {
   [ -n "$art" ] || return 1
   blob="$OUT/identity.zip"
   gh api "repos/$(repo)/actions/artifacts/$art/zip" > "$blob" 2>/dev/null || return 1
-  tunlion keys --json | python3 -c '
+  tunlion join-keys --json | python3 -c '
 import json, re, sys, time, zipfile
 dev = zipfile.ZipFile(sys.argv[1]).read("device-id").decode().strip().lower()
 if not re.fullmatch(r"[0-9a-f]{16,64}", dev):

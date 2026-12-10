@@ -106,7 +106,7 @@ pub mod lockdown {
     }
 }
 
-/// `key create`: a join key, made with the owner's Touch ID (the CLI asks
+/// `join-key create`: a join key, made with the owner's Touch ID (the CLI asks
 /// for it without a terminal; #1112). The key is a secret: it is shown once,
 /// behind a reveal, and copied on a press.
 ///
@@ -147,10 +147,10 @@ pub mod join_key {
         }
     }
 
-    /// `temporary`: runners, removed when they end (`--ephemeral`).
+    /// `temporary`: each device is removed when it ends (`--ephemeral`).
     /// `reusable`: any number of devices (else one). `expires`: `30d`.
     pub fn argv(group: &str, temporary: bool, reusable: bool, expires: &str) -> Vec<String> {
-        let mut a: Vec<String> = vec!["key".into(), "create".into(), format!("--group={group}"), format!("--expires={expires}")];
+        let mut a: Vec<String> = vec!["join-key".into(), "create".into(), format!("--group={group}"), format!("--expires={expires}")];
         if reusable {
             a.push("--reusable".into());
         }
@@ -472,7 +472,7 @@ mod tests {
     /// failure carries only the CLI's prose.
     #[test]
     fn the_join_key_stays_out_of_every_log_line() {
-        let out = r#"{"ok":true,"action":"key-create","key_id":"0011223344556677","token":"tlk_SECRET","groups":["ci"],"expires":1800000000,"ephemeral":true}"#;
+        let out = r#"{"ok":true,"action":"join-key-create","key_id":"0011223344556677","token":"tlk_SECRET","groups":["ci"],"expires":1800000000,"ephemeral":true}"#;
         let k = join_key::parse(out).unwrap();
         assert_eq!(k.secret(), "tlk_SECRET");
         assert_eq!((k.key_id.as_str(), k.temporary), ("0011223344556677", true));
@@ -495,6 +495,6 @@ mod tests {
         assert!(owner_ask::mine(&rows, None).is_none(), "no row before the run announced its ask");
         assert!(owner_ask::phone_offered(&report));
         assert!(!owner_ask::phone_offered(&json!({})));
-        assert_eq!(join_key::argv("ci", true, true, "30d"), ["key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
+        assert_eq!(join_key::argv("ci", true, true, "30d"), ["join-key", "create", "--group=ci", "--expires=30d", "--reusable", "--ephemeral", "--json"]);
     }
 }

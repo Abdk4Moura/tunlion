@@ -59,7 +59,8 @@
 #                              fast, a forward to a dead peer closes its
 #                              clients within the bound, `logs -f | head`
 #                              exits, and status reports the exposed ports
-#                              the daemon actually bound across a restart
+#                              the daemon actually bound across a restart,
+#                              on both overlay addresses (IPv4 and IPv6)
 #   daemon-path-gates.sh       the daemon (`--to`) path answers behind a GHOST
 #                              session of the receiver (its signaling socket
 #                              blackholed, so the server keeps listing it): a
@@ -99,6 +100,10 @@
 #                              and a blank Core joins it through
 #                              `Core::join_invitation`: preview, stored transfer
 #                              ceiling, local cert/name, and the owner's record
+#   core-key-join-gates.sh     a real CLI owner makes a join key and a blank
+#                              Core joins with it through `Core::join_with_key`:
+#                              bad keys refused, the key's group, no owner
+#                              question, the key never printed, no second join
 #   promote-mbb-gates.sh       a code transfer starts on the WebRTC link the
 #                              ceremony authenticated instead of waiting for
 #                              direct QUIC, moves to QUIC mid-file at a frame
@@ -176,6 +181,7 @@ on:
       - 'cli/tests/core-receive-relay-nat-gates.sh'
       - 'cli/tests/core-send-e2e-gates.sh'
       - 'cli/tests/core-invitation-join-gates.sh'
+      - 'cli/tests/core-key-join-gates.sh'
       - 'cli/tests/demo-gates.sh'
       - 'cli/tests/pair-bystander-gates.sh'
       - 'cli/tests/promote-mbb-gates.sh'
@@ -339,12 +345,12 @@ jobs:
       # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`);
       # the core-web shard runs them.
       - name: Build Core E2E helpers
-        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation
+        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key
 
       - name: Stage
         run: |
           mkdir -p gate-bins
-          for b in tunlion receive-code send-code join-invitation; do
+          for b in tunlion receive-code send-code join-invitation join-key; do
             cp "target/ci-test/$b" "gate-bins/$b"
           done
           sha256sum gate-bins/*

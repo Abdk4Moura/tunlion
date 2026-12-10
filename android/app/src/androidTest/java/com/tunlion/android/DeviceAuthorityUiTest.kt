@@ -62,14 +62,31 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
         compose.onNodeWithText("I have a code or an invitation").performClick()
+        // Nothing typed yet: nothing to join. A pasted invitation is accepted, so no "isn't available" line.
         compose.onNodeWithText("Join with this code").performScrollTo().assertIsNotEnabled()
-        compose.onNodeWithText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.").assertExists()
+        compose.onNodeWithText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.").assertDoesNotExist()
         compose.onNodeWithText("An invitation file").performScrollTo().performClick()
         compose.onNodeWithText("Choose the file. You see who invited this phone, and what it may do, before anything is joined.").assertExists()
         compose.onNodeWithText("Choose the invitation file").performScrollTo().assertIsEnabled()
         // No bytes have been previewed, so nothing can be joined.
         compose.onNodeWithText("Join").performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText("THE INVITATION").assertDoesNotExist()
+    }
+
+    /** Invitation text pasted into the code field goes through the core's preview, then Join, like a file. */
+    @Test fun pastedInvitationTextIsPreviewedAndJoinedByTheCore() {
+        val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
+        open(core)
+        // A phone with no identity yet: the first screen leads to the join.
+        compose.onNodeWithText("I have a code or an invitation").performClick()
+        compose.onNodeWithText("Code").performScrollTo().performTextInput("filament-invite:v2:pasted-text")
+        compose.onNodeWithText("Join with this code").performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals("filament-invite:v2:pasted-text", core.previewed?.toString(Charsets.UTF_8))
+        compose.onNodeWithText("THE INVITATION").performScrollTo().assertExists()
+        compose.onNodeWithText("Join").performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals("filament-invite:v2:pasted-text", checkNotNull(core.joined).first.toString(Charsets.UTF_8))
     }
 
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {

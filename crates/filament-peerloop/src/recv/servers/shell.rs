@@ -997,6 +997,10 @@ mod tests {
         fn is_dead(&self) -> bool {
             false
         }
+        // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+        fn sid_answerer(&self) -> bool {
+            true
+        }
         fn as_any(&self) -> &dyn Any {
             self
         }

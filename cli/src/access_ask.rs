@@ -426,6 +426,7 @@ mod tests {
 
     #[test]
     fn a_refusal_with_nothing_asked_prints_the_command_that_asks() {
+        let _cfg = crate::tests::scratch_config_dir("a_refusal_with_nothing_asked_prints_the_");
         let e = refused_from_reason("exec", "mac", filament_peerloop::refusal::SHELL_OFF_REASON);
         let r = e.downcast::<Refused>().expect("serving off is askable");
         let t = not_asked_text(&r, "exec");

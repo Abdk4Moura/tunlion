@@ -89,7 +89,7 @@ sleep 6; cap e4-result
 
 stage e5-esc
 # An owner action that the file key may also sign: a join key.
-run "tunlion key create --group ci"
+run "tunlion join-key create --group ci"
 waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30 && { cap e5-touch; $T send-keys -t rk Escape; }
 waitfor "Skipped the security key" 15; sleep 1; cap e5-after-esc
@@ -100,7 +100,7 @@ stage e6-timeout
 # After Esc the key still waits out its own touch window (30 seconds here):
 # let it end, so this arm shows a fresh ceremony timing out.
 sleep 35
-run "tunlion key create --group ci"
+run "tunlion join-key create --group ci"
 waitfor "PIN for your security key" 30 && { $T send-keys -t rk "123456" Enter; }
 waitfor "Touch your security key to approve" 30
 waitfor "not touched in time" 90; sleep 1; cap e6-timeout

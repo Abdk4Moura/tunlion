@@ -219,9 +219,25 @@ async fn run_warm_exec(
             .await;
         return;
     }
-    // FROM HERE ON an `exec-open` is on the wire: no fallback, ever.
+    // FROM HERE ON an `exec-open` is on the wire: no fallback, except the
+    // peer's explicit "sid in use" refusal, which it sends before running
+    // anything (see `is_sid_in_use`).
     let ends = match await_ack(&mux, &mut ctl, &t, sid, &peer).await {
         Ack::Opened(e) => e,
+        // The peer refused because the sid we chose is already live on its
+        // end (crossed opens on a link whose ends took the same sid role).
+        // It refuses that BEFORE it registers or spawns anything, so nothing
+        // ran: this is the one post-send answer that may fall back cold.
+        Ack::Refused(frame) if is_sid_in_use(&frame) => {
+            mux.drop_stream(sid).await;
+            mux.drop_stream(err_sid).await;
+            log.debug(&format!(
+                "warm-exec to '{peer}': the peer already uses sid {sid:#x}; cold fallback"
+            ));
+            req.reject(&format!("no warm path: the peer already uses sid {sid:#x} on this link"))
+                .await;
+            return;
+        }
         Ack::Refused(frame) => {
             mux.drop_stream(sid).await;
             mux.drop_stream(err_sid).await;
@@ -674,6 +690,13 @@ fn queued_ctl(
 }
 
 /// The peer's answer to a warm `exec-open`, or the honest reason there was none.
+/// Is this refusal the acceptor's "sid in use" (refused before anything was
+/// registered or spawned)? Only an `l2-close` carries it.
+fn is_sid_in_use(frame: &Value) -> bool {
+    frame["type"].as_str() == Some("l2-close")
+        && frame["err"].as_str() == Some(crate::l2::mux::SID_IN_USE)
+}
+
 enum Ack {
     /// Opened; the end the peer named (`ends`) when the capability ends soon.
     Opened(Option<u64>),
@@ -841,5 +864,21 @@ mod tests {
             queued_ctl(&other_sid, sid, &mut s, &mut o, &mut e),
             QueuedCtl::Ignore
         ));
+    }
+}
+
+#[cfg(test)]
+mod sid_in_use_tests {
+    use super::is_sid_in_use;
+    use serde_json::json;
+
+    /// Only the acceptor's "sid in use" close is the fallback case; every other
+    /// refusal stays final (no replay of an exec the peer may have run).
+    #[test]
+    fn only_a_sid_in_use_close_falls_back() {
+        assert!(is_sid_in_use(&json!({ "type": "l2-close", "sid": 1, "err": "sid in use" })));
+        assert!(!is_sid_in_use(&json!({ "type": "l2-close", "sid": 1, "err": "too many streams" })));
+        assert!(!is_sid_in_use(&json!({ "type": "l2-close", "sid": 1 })));
+        assert!(!is_sid_in_use(&json!({ "type": "link-revoked", "err": "sid in use" })));
     }
 }

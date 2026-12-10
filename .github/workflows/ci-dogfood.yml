@@ -1,7 +1,7 @@
 # Dogfood: run one CI job whose payload and artifacts travel over tunlion.
 #
 # Dispatch only, from scripts/ci-dogfood.sh, which sends the payload once the
-# device shows up. The box joins with the TUNLION_CI_AUTH_KEY auth key into the
+# device shows up. The box joins with the TUNLION_CI_AUTH_KEY join key into the
 # group `ci` (docs/design-access.md section 9).
 #
 # The box does NOT check out this repo and does NOT build tunlion. It downloads
@@ -72,10 +72,10 @@ jobs:
           # A reusable, ephemeral key into the group `ci`: the box reaches
           # only what the owner granted that group, and its membership ends on
           # `down` (the last step).
-          TUNLION_AUTH_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
+          TUNLION_JOIN_KEY: ${{ secrets.TUNLION_CI_AUTH_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${TUNLION_AUTH_KEY:-}" ]; then
+          if [ -z "${TUNLION_JOIN_KEY:-}" ]; then
             echo "::error::TUNLION_CI_AUTH_KEY is not set (docs/design-access.md section 9)"
             exit 2
           fi
