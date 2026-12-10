@@ -904,8 +904,16 @@ impl RecvDaemon for CoreDaemon {
         let _ = conn;
         Self::reject(req, "warm-link reuse");
     }
-    async fn list_warm(&mut self, req: filament_peerloop::control::Req, _conn: &Conn) {
-        Self::reject(req, "warm-link listing");
+    /// The engine's passive snapshot of links whose peer is present now (the
+    /// one `tunlion devices` reads for "online"); it probes nothing.
+    async fn list_warm(&mut self, req: filament_peerloop::control::Req, conn: &Conn) {
+        #[cfg(unix)]
+        filament_peerloop::daemon_ctl::handle_list_warm(conn, req).await;
+        #[cfg(not(unix))]
+        {
+            let _ = conn;
+            Self::reject(req, "warm-link listing");
+        }
     }
     async fn mount(&mut self, req: filament_peerloop::control::Req, _server: &str, _relay: bool) {
         Self::reject(req, "mount");

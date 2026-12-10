@@ -48,7 +48,9 @@ l3 = ["mesh", "dep:smoltcp", "dep:wintun"]
 dispatch = []
 # Fleet admission and the fleet-hello arm. Optional so a dispatch-only build
 # (no overlay, no wireless routing) compiles on reduced targets.
-fleet = ["dep:filament-fleet"]
+# The fleet rendezvous and hello (recv/fleet_rv.rs) sign with the overlay's
+# announce, so `fleet` brings the overlay library (no L3 sector; that is `mesh`).
+fleet = ["dep:filament-fleet", "dep:filament-overlay"]
 # Inbound filesystem serving is opt-out for existing consumers, but absent from
 # reduced engine profiles. The wire/control vocabulary remains available.
 mount-server = []
@@ -126,6 +128,8 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.11.0"
 hex = "0.4"
+# The phone's card counts combining marks on a name (own_enrol::claimed_name).
+unicode-normalization = "0.1.25"
 tokio = { version = "1.52.3", features = ["full"] }
 webrtc = "0.17.1"
 # Userspace L3 netstack (zero privilege, no OS device). Only with `l3`.

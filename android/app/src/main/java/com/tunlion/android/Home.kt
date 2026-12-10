@@ -79,7 +79,9 @@ internal fun StatusHero(status: CoreStatus, phase: EnginePhase, busy: Boolean, o
             }, label = "state") { text ->
                 Text(androidx.compose.ui.text.buildAnnotatedString {
                     withStyle(androidx.compose.ui.text.SpanStyle(color = if (on) tl.ok else tl.sub, fontWeight = FontWeight.Medium)) { append(text) }
-                    if (total > 0) withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of $total online") }
+                    // Only when the core knows presence for some device: unknown is not offline.
+                    if (total > 0 && status.devices.any { it.online != null })
+                        withStyle(androidx.compose.ui.text.SpanStyle(color = tl.sub)) { append("  ·  $online of $total online") }
                 }, style = TlType.small, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             }
         }

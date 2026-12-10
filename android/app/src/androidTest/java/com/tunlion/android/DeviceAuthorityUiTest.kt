@@ -102,6 +102,22 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText(OnboardingStrings.JOINED).assertExists()
     }
 
+    /** Invitation text pasted into the code field goes through the core's preview, then Join, like a file. */
+    @Test fun pastedInvitationTextIsPreviewedAndJoinedByTheCore() {
+        val core = InvitationCore(InvitationPreviewResult.Previewed(preview(expired = false)))
+        open(core)
+        // A phone with no identity yet: the first screen leads to the join.
+        compose.onNodeWithText("I have a code or an invitation").performClick()
+        compose.onNodeWithText("Code").performScrollTo().performTextInput("filament-invite:v2:pasted-text")
+        compose.onNodeWithText("Join with this code").performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals("filament-invite:v2:pasted-text", core.previewed?.toString(Charsets.UTF_8))
+        compose.onNodeWithText("THE INVITATION").performScrollTo().assertExists()
+        compose.onNodeWithText("Join").performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals("filament-invite:v2:pasted-text", checkNotNull(core.joined).first.toString(Charsets.UTF_8))
+    }
+
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
         compose.setContent {
             TunlionTheme {

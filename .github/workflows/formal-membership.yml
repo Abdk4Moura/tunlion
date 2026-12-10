@@ -20,6 +20,7 @@ on:
       - "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs"
       - ".github/workflows/formal-membership.yml"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "proofs/formal/**"
       - "crates/tunlion-access/src/engine.rs"
@@ -35,6 +36,7 @@ concurrency:
 
 jobs:
   ivy:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

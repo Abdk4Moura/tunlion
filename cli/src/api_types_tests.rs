@@ -45,11 +45,53 @@ fn requests_report() {
             devices: DeviceCounts { online: Some(1), total: 3 },
             ending_soon: vec![EndingSoon { cap: None, caps: vec!["transfer".into()], ends: 1792172800, name: "dana".into() }],
             ok: true,
+            owner_asks: vec![],
+            phone_available: false,
             verb: "requests".into(),
         },
         r#"{"api_version":1,"asks":[{"accept":"1h","ago":"2m ago","capability":"shell","id":4,"peer":"jane-phone"}],"devices":{"online":1,"total":3},"ending_soon":[{"caps":["transfer"],"ends":1792172800,"name":"dana"}],"ok":true,"verb":"requests"}"#,
     );
     pin(&DeviceCounts { online: None, total: 0 }, r#"{"online":null,"total":0}"#);
+}
+
+/// "Ask my phone" rows in `requests --json` (design spec 10.5, 10.9): the
+/// desktop reads the number, the state and the `_ui` words while the asking
+/// run waits. `phone_available` is absent when false.
+#[test]
+fn owner_ask_rows() {
+    let row = OwnerAskRow {
+        ask_id: "ab".repeat(32),
+        number: 42,
+        phones: vec!["Pixel".into()],
+        state: "waiting".into(),
+        reason: None,
+        line: "Asking Pixel. Choose 42 on your phone. Esc for other ways.".into(),
+        second_line: None,
+        line_ui: "Asking Pixel. Choose 42 on your phone.".into(),
+        second_line_ui: None,
+        expires_at: 1796398500,
+    };
+    pin(
+        &row,
+        &format!(
+            r#"{{"ask_id":"{}","number":42,"phones":["Pixel"],"state":"waiting","reason":null,"line":"Asking Pixel. Choose 42 on your phone. Esc for other ways.","second_line":null,"line_ui":"Asking Pixel. Choose 42 on your phone.","second_line_ui":null,"expires_at":1796398500}}"#,
+            "ab".repeat(32)
+        ),
+    );
+    let rep = RequestsReport {
+        access_requests: vec![],
+        api_version: API_VERSION,
+        asks: vec![],
+        devices: DeviceCounts { online: None, total: 0 },
+        ending_soon: vec![],
+        ok: true,
+        owner_asks: vec![row],
+        phone_available: true,
+        verb: "requests".into(),
+    };
+    let line = to_string(&rep).unwrap();
+    assert!(line.contains(r#""owner_asks":[{"ask_id":"#) && line.contains(r#""phone_available":true"#), "{line}");
+    assert_eq!(from_str::<RequestsReport>(&line).unwrap(), rep);
 }
 
 /// The signed request's wire shape (the requests UX spec's fields,
@@ -99,6 +141,8 @@ fn access_request() {
         devices: DeviceCounts { online: None, total: 0 },
         ending_soon: vec![],
         ok: true,
+        owner_asks: vec![],
+        phone_available: false,
         verb: "requests".into(),
     };
     let line = to_string(&rep).unwrap();

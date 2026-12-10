@@ -92,6 +92,27 @@ interface TunlionCore {
      */
     suspend fun enrolDevice(deviceKey: String): CoreResult =
         CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't add devices")
+    /**
+     * Ask my phone (frozen API v1, 10.3): asks from the owner's devices that this phone's
+     * owner key can approve. Every word comes from the core. Null when the core can't
+     * read them; the app then shows nothing for asks.
+     */
+    suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = null
+    /** Moves whenever [ownerAsks] would change; cheap enough to poll every 2 s. */
+    suspend fun ownerAskGeneration(): Long = 0
+    /** The card or its notification is on screen: the asker shows "seen". */
+    suspend fun markOwnerAskShown(askId: String) = Unit
+    /**
+     * Answer one ask. Accept with the picked [number]: a wrong pick is a signed decline;
+     * a right pick opens the chip key's prompt. Decline ignores [number] and needs no
+     * fingerprint (signed by this phone's device key). Blocking work is the core's.
+     */
+    suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean): CoreOwnerAskAnswer =
+        CoreOwnerAskAnswer(CoreOwnerAskResult.GONE, "")
+    /** Settings > Owner keys > Recent: 30 days, local. */
+    suspend fun ownerAskHistory(utcOffsetMinutes: Int): List<CoreOwnerAskHistoryRow> = emptyList()
+    /** The flood row's freeze, signed with this phone's owner key. Returns the core's result line. */
+    suspend fun ownerFreezeDevice(deviceKey: String): String? = null
     /** Requests waiting on this phone's owner key (spec 5.1). Empty until the requests engine is linked. */
     suspend fun ownerRequests(): List<CoreRequestCard> = emptyList()
     /** Answer one request card; the core signs with the chip key and shows [CoreRequestCard.sentence]. */
@@ -110,6 +131,57 @@ sealed interface CoreInviteEnd {
     data class Joined(val device: CoreDevice) : CoreInviteEnd
     data object Expired : CoreInviteEnd
 }
+
+/** Mirror of the core's `OwnerAskState` (frozen API v1). */
+enum class CoreOwnerAskState { OPEN, REPLACED, WITHDRAWN, EXPIRED, ANSWERED_ELSEWHERE, ACCEPTED, DECLINED }
+
+/** One ask, worded by the core. [askId] and [askerKey] are for calls only, never shown. */
+@androidx.compose.runtime.Immutable
+data class CoreOwnerAskCard(
+    val askId: String,
+    val title: String,
+    val sub: String,
+    val detail: List<String>,
+    val warn: String?,
+    val caution: String,
+    val question: String,
+    /** Exactly three, in display order. */
+    val choices: List<Int>,
+    val state: CoreOwnerAskState,
+    /** The core's words for a state other than OPEN. */
+    val stateLine: String?,
+    /** UTC seconds: this phone's receipt plus 10 minutes. */
+    val expiresAt: Long,
+    val askerKey: String,
+)
+
+/** Too many asks from one device: one collapsed row, with the freeze it offers. */
+@androidx.compose.runtime.Immutable
+data class CoreOwnerAskFlood(val askerKey: String, val line: String, val freezeLabel: String)
+
+/** One notification per asker, replaced by [tag]. [publicText] is the lock-screen version. */
+@androidx.compose.runtime.Immutable
+data class CoreOwnerAskNotice(val tag: String, val title: String, val body: String, val publicText: String)
+
+@androidx.compose.runtime.Immutable
+data class CoreOwnerAsks(
+    val cards: List<CoreOwnerAskCard>,
+    val floods: List<CoreOwnerAskFlood>,
+    val notices: List<CoreOwnerAskNotice>,
+    val generation: Long,
+)
+
+/**
+ * CHIP_FAILED: the chip didn't sign this time. NOT_YET: the card wasn't marked shown, or it
+ * just replaced another; check it and choose again. Both keep the card open with the core's line.
+ */
+enum class CoreOwnerAskResult { ACCEPTED, DECLINED, WRONG_NUMBER, CANCELLED, GONE, KEY_NOT_COUNTING, KEY_UNUSABLE, ACCEPTED_UNDELIVERED, CHIP_FAILED, NOT_YET }
+
+/** The core's outcome for one answer, with its line (spec section 4). */
+data class CoreOwnerAskAnswer(val result: CoreOwnerAskResult, val line: String)
+
+@androidx.compose.runtime.Immutable
+data class CoreOwnerAskHistoryRow(val title: String, val outcome: String, val at: Long, val atText: String)
 
 /** Mirror of the core's `OwnerKeyState`, plus UNAVAILABLE for a build without the chip key. */
 enum class CoreOwnerKeyState { UNAVAILABLE, NO_MESH, NOT_SET_UP, READY, OTHER_KEY_HERE, NOT_COUNTING }
@@ -149,6 +221,8 @@ data class CoreStatus(
     val identityLoaded: Boolean = false,
     val deviceName: String? = null,
     val fingerprint: String? = null,
+    /** The core's membership: a joined phone has no owner fingerprint but is set up. */
+    val membership: CoreMembership = CoreMembership.NONE,
     val engineRunning: Boolean = false,
     val engineLinked: Boolean = false,
     val devices: List<CoreDevice> = emptyList(),
@@ -169,6 +243,7 @@ data class CoreStatus(
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING
         fingerprint != null -> CoreIdentityState.LOCAL
+        membership != CoreMembership.NONE -> CoreIdentityState.JOINED
         devices.isNotEmpty() -> CoreIdentityState.JOINED
         else -> CoreIdentityState.BLANK
     }
@@ -371,3 +446,10 @@ enum class CoreErrorKind {
 
 /** A join's owner question still waiting, with the join it belongs to. */
 data class CorePendingConsent(val devicePub: String, val question: String)
+
+/** Mirror of the core's `Membership`: what this device is part of, from its own stores. */
+enum class CoreMembership { NONE, JOINED, MEMBER }
+
+/** Whether this phone is set up: an owner identity, a membership, or devices it knows. Pure. */
+internal fun identityLoadedFrom(fingerprint: String?, membership: CoreMembership, hasDevices: Boolean): Boolean =
+    fingerprint != null || membership != CoreMembership.NONE || hasDevices

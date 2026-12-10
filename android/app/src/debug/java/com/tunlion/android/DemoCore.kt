@@ -19,6 +19,13 @@ class DemoCore : TunlionCore {
     )
     private var running = true
     override val demoConsentQuestion: String = "The invitation says its owner is \"Ada\" (owner key 1a2b3c4d). Joining as one of its devices gives that owner full control of this device. Continue?"
+    private val demoAsks = DemoAsks()
+    override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = demoAsks.asks()
+    override suspend fun ownerAskGeneration(): Long = demoAsks.generation()
+    override suspend fun markOwnerAskShown(askId: String) = demoAsks.markShown(askId)
+    override suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean) = demoAsks.answer(askId, number, accept)
+    override suspend fun ownerAskHistory(utcOffsetMinutes: Int) = demoAsks.history()
+    override suspend fun ownerFreezeDevice(deviceKey: String): String? = demoAsks.freeze(deviceKey)
     override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, deviceName = "Pixel 6a",
         fingerprint = "demo", engineRunning = running, engineLinked = true, devices = devices)
     override suspend fun refresh() = status()

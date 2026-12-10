@@ -224,7 +224,7 @@ jobs:
       - name: Check isolated library and bindgen graphs (no compilation)
         run: python3 scripts/check_core_tooling_graph.py
       - name: Compile the optional desktop fleet composition
-        run: cargo check --locked -p tunlion-core --features fleet
+        run: cargo check --locked -p tunlion-core --features mesh
 
   build:
     name: android build (${{ matrix.target }})

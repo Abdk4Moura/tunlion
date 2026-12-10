@@ -22,9 +22,14 @@ required-features = ["cli"]
 
 [features]
 cli = ["uniffi/cli", "uniffi/cargo-metadata"]
-# Desktop/full composition only. The Android reduced profile leaves this off so
-# mesh, overlay and fleet code are absent from the shipped graph.
-fleet = ["filament-peerloop/fleet", "filament-peerloop/mesh"]
+# Default on, Android included: this device joins its owner's fleet rendezvous
+# and exchanges fleet hellos, the admission an own device needs to adopt its
+# owner's mesh. No L3 overlay.
+default = ["fleet"]
+fleet = ["filament-peerloop/fleet"]
+# Desktop/full composition only: the L3/overlay sector. The Android reduced
+# profile leaves it off.
+mesh = ["fleet", "filament-peerloop/mesh"]
 # Explicit embedding endpoint composition. The default reduced profile continues
 # to refuse service/folder activation instead of claiming unavailable backends.
 access-endpoints = ["filament-peerloop/forward-server", "filament-peerloop/mount-server"]

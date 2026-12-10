@@ -62,7 +62,7 @@ fn every_object_round_trips_and_verifies() {
     let d = doc();
     assert_eq!(d["signature_backend"], "ed25519");
     let objs = objects(&d);
-    assert_eq!(objs.len(), 41);
+    assert_eq!(objs.len(), 44);
     for (name, raw, hash) in objs {
         let s = Signed::decode(&raw).unwrap_or_else(|r| panic!("{name}: {r:?}"));
         assert_eq!(s.encode(), raw, "{name}: re-encoding differs");
@@ -188,6 +188,20 @@ fn objects_built_here_match_the_reference_bytes() {
     assert_eq!(sign(Object::CredRm { key: okmac.clone(), keep: vec![] }, 1).encode(), by_name("cred-rm"));
     let keep = vec![PublicKey::ed25519(x1), PublicKey::ed25519(ana), PublicKey::ed25519(x1)];
     assert_eq!(sign(Object::CredRm { key: okmac, keep }, 1).encode(), by_name("cred-rm-keep"));
+
+    // An ask for the owner's phone carries the exact object, typed here; the
+    // phone's device key declines it by naming its hash.
+    let nonce: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let ask = Object::OwnerAsk { at: now, nonce, ask: AskPayload::Object(Box::new(Object::Enrol { device: x1, until: None })) };
+    let ask = sign(ask, 10);
+    assert_eq!(ask.encode(), by_name("owner-ask-enrol"));
+    assert_eq!(sign(Object::Answer { request: ask.hash(), scope: None }, 11).encode(), by_name("owner-ask-declined"));
+    let lock = Object::OwnerAsk {
+        at: now + 60,
+        nonce: std::array::from_fn(|i| 16 + i as u8),
+        ask: AskPayload::LockdownOff { challenge: std::array::from_fn(|i| i as u8), device: mac },
+    };
+    assert_eq!(sign(lock, 10).encode(), by_name("owner-ask-lockdown-off"));
 }
 
 #[test]
@@ -197,7 +211,7 @@ fn the_store_takes_every_object_once() {
     for (name, raw, hash) in objects(&d) {
         assert_eq!(st.insert(&raw, &Ed25519), Ok(Inserted::Duplicate(unhex(&hash))), "{name}");
     }
-    assert_eq!(st.len(), 41);
+    assert_eq!(st.len(), 44);
     assert_eq!(st.of_kind(Kind::Grant).count(), 7);
     assert_eq!(st.of_kind(Kind::History).count(), 3);
 }
@@ -218,14 +232,14 @@ fn every_refusal_gives_its_reason() {
     let d = doc();
     let mut st = full_store(&d);
     let refusals = d["refusals"].as_array().unwrap();
-    assert_eq!(refusals.len(), 28);
+    assert_eq!(refusals.len(), 35);
     for r in refusals {
         let name = r["name"].as_str().unwrap();
         let raw = hex::decode(r["bytes"].as_str().unwrap()).unwrap();
         let got = st.insert(&raw, &Ed25519).map_err(Refusal::as_str);
         assert_eq!(got, Err(r["reason"].as_str().unwrap()), "{name}");
     }
-    assert_eq!(st.len(), 41);
+    assert_eq!(st.len(), 44);
 }
 
 #[test]

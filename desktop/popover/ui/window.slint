@@ -482,6 +482,145 @@ component Intent inherits Row {
     }
 }
 
+// Asking your phone (ask-my-phone-spec 3, 10.5): one live waiting row for
+// an owner action approved on the owner's phone. Its words are the core's
+// (`requests --json` owner_asks: line, second_line); the window composes
+// none. The number to choose on the phone stands apart, in mono at display
+// size; Cancel withdraws. After a withdraw, an expiry or a phone that
+// cannot answer, the other ways follow in the same place; after a decline
+// or a wrong number, none (C11: no weaker way), only Ask your phone again.
+// `state`: waiting, seen, accepted, declined, expired, withdrawn; `reason`
+// as the core gives it (declined, wrong_number, cannot_show,
+// key_not_counting, key_unusable).
+export struct ProofWay {
+    key: string,
+    label: string,
+    sub: string,
+}
+
+component PhoneWait inherits VerticalLayout {
+    in property <string> state;
+    in property <string> reason;
+    in property <string> phone;
+    in property <int> number;
+    in property <string> line;
+    in property <string> second;
+    in property <[ProofWay]> ways;
+    // The run goes on by itself (an expired ask moves to the next proof):
+    // no other way is offered meanwhile.
+    in property <bool> running;
+    // Its own Ask your phone after a decline (off where the sheet's footer
+    // already has it).
+    in property <bool> again-button: true;
+    callback cancel();
+    callback other-way(string);
+    callback ask-again();
+    property <bool> waiting: state == "waiting" || state == "seen";
+    // A decline the person made (or a wrong pick) is final for this action.
+    property <bool> refused: state == "declined" && (reason == "declined" || reason == "wrong_number" || reason == "");
+    property <bool> fallback: state == "expired" || state == "withdrawn" || (state == "declined" && !refused);
+    spacing: Space.s8;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.line;
+    HorizontalLayout {
+        spacing: Space.s12;
+        if root.waiting: VerticalLayout {
+            alignment: center;
+            Mark {
+                size: 18px;
+                pulse: true;
+            }
+        }
+        if root.state == "accepted": VerticalLayout {
+            alignment: center;
+            StatusDot {
+                tone: Theme.ok;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Space.s2;
+            alignment: center;
+            Text {
+                text: root.line;
+                color: root.refused ? Theme.bad : Theme.ink;
+                font-weight: root.state == "accepted" ? 600 : 400;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.second != "": Text {
+                text: root.second;
+                font-size: TypeSize.small;
+                color: Theme.sub;
+                wrap: word-wrap;
+            }
+        }
+        // The number is what the person matches on the phone. 0: this
+        // window cannot be sure which ask is its own, so it shows none.
+        if root.waiting && root.number > 0: Rectangle {
+            width: nb.preferred-width + 2 * Space.s12;
+            height: nb.preferred-height + Space.s8;
+            border-radius: Radius.card;
+            background: Theme.soft;
+            accessible-role: AccessibleRole.text;
+            accessible-label: "The number to choose on your phone: " + root.number;
+            nb := Text {
+                text: root.number;
+                font-family: Words.mono;
+                font-size: TypeSize.display;
+                font-weight: 650;
+                color: Theme.ink;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.waiting: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Cancel";
+                spoken: "Cancel: withdraw the ask to " + root.phone;
+                clicked => {
+                    root.cancel();
+                }
+            }
+        }
+        if root.refused && root.again-button: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Ask your phone";
+                spoken: "Ask " + root.phone + " again";
+                clicked => {
+                    root.ask-again();
+                }
+            }
+        }
+    }
+    if root.fallback && root.running && root.state == "expired": Text {
+        text: "Approve with " + Words.proof + " now, or a security key.";
+        font-size: TypeSize.small;
+        color: Theme.sub;
+        wrap: word-wrap;
+    }
+    if root.fallback && !root.running && root.ways.length > 0: VerticalLayout {
+        spacing: Space.s2;
+        Text {
+            text: "Other ways".to-uppercase();
+            font-size: TypeSize.label;
+            font-weight: 600;
+            color: Theme.sub;
+        }
+        for w in root.ways: Intent {
+            title: w.label;
+            sub: w.sub;
+            icon: w.key == "touchid" ? Icons.touch : Icons.shell;
+            clicked => {
+                root.other-way(w.key);
+            }
+        }
+    }
+}
+
 // A fact a press copies (an address): its label, its value in mono, and a
 // copy mark that turns into a tick for 1.4 s. Space or Return copies too.
 component CopyLine inherits Rectangle {
@@ -1008,6 +1147,21 @@ export component AppWindow inherits Window {
     // turning it off waits for the owner's approval.
     in property <int> me-lock: -1;
     in property <bool> me-lock-busy;
+    // Asking your phone (ask-my-phone-spec 10.5): where its row shows
+    // ("lock:KEY" with the row's key, "lock:" for this device, "key"; "" none), and the row
+    // as the core words it. `phone-ok`: a phone can be asked here, so Ask
+    // your phone is the primary button.
+    in property <string> phone-for;
+    in property <bool> phone-ok;
+    in property <string> phone-state;
+    in property <string> phone-reason;
+    in property <string> phone-name;
+    in property <int> phone-number;
+    in property <string> phone-line;
+    in property <string> phone-second;
+    in property <[ProofWay]> phone-ways;
+    // The run still goes on (after an expiry it moves to Touch ID itself).
+    in property <bool> phone-running;
     // Turn on asks once (the owner's decision), and waits while it runs.
     in-out property <bool> lock-confirm;
     in property <bool> me-lock-on-busy;
@@ -1199,6 +1353,9 @@ export component AppWindow inherits Window {
     // Turn lockdown off on a device of yours ("" for this one), or on here.
     callback lockdown-off(string);
     callback lockdown-on();
+    callback phone-cancel();
+    callback phone-again();
+    callback phone-other(string);
     callback nav-move(int);
     callback filter-edited(string);
     callback pick(int, int);
@@ -1862,7 +2019,8 @@ export component AppWindow inherits Window {
                                                 accessible-role: AccessibleRole.text;
                                             }
                                             if !(root.lock-confirm && root.me-lock == 0): Text {
-                                                text: root.me-lock-busy ? "Waiting for " + root.proof + "… Cancel at its prompt to keep lockdown on."
+                                                text: root.me-lock-busy && root.phone-for == "lock:" ? "No remote shell, command or folder reaches " + root.this-lower + " until your phone approves."
+                                                    : root.me-lock-busy ? (root.phone-ok ? "Asking your phone…" : "Waiting for " + root.proof + "… Cancel at its prompt to keep lockdown on.")
                                                     : root.me-lock == 1 ? "No remote shell, command or folder reaches " + root.this-lower + ", whatever is granted. Files still arrive."
                                                     : "Remote shells, commands and folders work as you granted them. Turn it on if " + root.this-lower + " may be at risk.";
                                                 font-size: TypeSize.small;
@@ -1900,13 +2058,36 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
                                             }
-                                            if root.me-lock == 1: Button {
-                                                text: "Turn off";
+                                            if root.me-lock == 1 && root.phone-for != "lock:": Button {
+                                                text: root.phone-ok ? "Ask your phone" : "Turn off";
+                                                kind: root.phone-ok ? ButtonKind.primary : ButtonKind.secondary;
                                                 enabled: !root.me-lock-busy;
                                                 spoken: "Turn lockdown off on " + root.this-lower + ", with " + root.proof;
                                                 clicked => {
                                                     root.lockdown-off("");
                                                 }
+                                            }
+                                        }
+                                    }
+                                    if root.phone-for == "lock:": VerticalLayout {
+                                        padding-bottom: Space.s12;
+                                        PhoneWait {
+                                            state: root.phone-state;
+                                            reason: root.phone-reason;
+                                            phone: root.phone-name;
+                                            number: root.phone-number;
+                                            line: root.phone-line;
+                                            second: root.phone-second;
+                                            ways: root.phone-ways;
+                                            running: root.phone-running;
+                                            cancel => {
+                                                root.phone-cancel();
+                                            }
+                                            ask-again => {
+                                                root.phone-again();
+                                            }
+                                            other-way(w) => {
+                                                root.phone-other(w);
                                             }
                                         }
                                     }
@@ -2022,20 +2203,43 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: root.lock-busy ? "Waiting for " + root.proof + "… Cancel at its prompt to keep lockdown on." : root.device.name + " is locked down: it refuses remote shells, commands and folders. Files still arrive.";
+                                        text: root.lock-busy && root.phone-for == "" ? (root.phone-ok ? "Asking your phone…" : "Waiting for " + root.proof + "… Cancel at its prompt to keep lockdown on.") : root.device.name + " is locked down: it refuses remote shells, commands and folders. Files still arrive.";
                                         color: Theme.warn-text;
                                         wrap: word-wrap;
                                         horizontal-stretch: 1;
                                         vertical-alignment: center;
                                         accessible-role: AccessibleRole.text;
                                     }
-                                    Button {
-                                        text: "Turn lockdown off";
+                                    if root.phone-for != "lock:" + root.device.key: Button {
+                                        text: root.phone-ok ? "Ask your phone" : "Turn lockdown off";
+                                        kind: root.phone-ok ? ButtonKind.primary : ButtonKind.secondary;
                                         enabled: !root.lock-busy;
-                                        spoken: "Turn lockdown off on " + root.device.name + ", with " + root.proof;
+                                        spoken: "Turn lockdown off on " + root.device.name + (root.phone-ok ? ", approved on your phone" : ", with " + root.proof);
                                         clicked => {
                                             // The key addresses the device; the name is only drawn.
                                             root.lockdown-off(root.device.key);
+                                        }
+                                    }
+                                }
+                                if root.device-lock && root.phone-for == "lock:" + root.device.key: VerticalLayout {
+                                    padding-top: Space.s8;
+                                    PhoneWait {
+                                        state: root.phone-state;
+                                        reason: root.phone-reason;
+                                        phone: root.phone-name;
+                                        number: root.phone-number;
+                                        line: root.phone-line;
+                                        second: root.phone-second;
+                                        ways: root.phone-ways;
+                                        running: root.phone-running;
+                                        cancel => {
+                                            root.phone-cancel();
+                                        }
+                                        ask-again => {
+                                            root.phone-again();
+                                        }
+                                        other-way(w) => {
+                                            root.phone-other(w);
                                         }
                                     }
                                 }
@@ -3163,14 +3367,34 @@ export component AppWindow inherits Window {
                             wrap: word-wrap;
                         }
                     }
-                    if root.sheet == "keymaking": HorizontalLayout {
+                    if (root.sheet == "keymaking" || root.sheet == "key") && root.phone-for == "key": PhoneWait {
+                        again-button: false;
+                        state: root.phone-state;
+                        reason: root.phone-reason;
+                        phone: root.phone-name;
+                        number: root.phone-number;
+                        line: root.phone-line;
+                        second: root.phone-second;
+                        ways: root.phone-ways;
+                        running: root.phone-running;
+                        cancel => {
+                            root.phone-cancel();
+                        }
+                        ask-again => {
+                            root.phone-again();
+                        }
+                        other-way(w) => {
+                            root.phone-other(w);
+                        }
+                    }
+                    if root.sheet == "keymaking" && root.phone-for != "key": HorizontalLayout {
                         spacing: Space.s8;
                         Mark {
                             size: 18px;
                             pulse: true;
                         }
                         Text {
-                            text: "Waiting for " + root.proof + "… Cancel at its prompt to make nothing.";
+                            text: root.phone-ok ? "Asking your phone…" : "Waiting for " + root.proof + "… Cancel at its prompt to make nothing.";
                             color: Theme.ink;
                             vertical-alignment: center;
                             wrap: word-wrap;
@@ -3936,7 +4160,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.sheet == "key": Button {
-                            text: "Make key";
+                            text: root.phone-ok ? "Ask your phone" : "Make key";
                             icon: Icons.touch;
                             kind: ButtonKind.primary;
                             enabled: root.key-group != "";

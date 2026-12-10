@@ -23,6 +23,9 @@ import uniffi.tunlion_core.EnrollmentRelationship as NativeEnrollmentRelationshi
 import uniffi.tunlion_core.EnrollmentSupport as NativeEnrollmentSupport
 import uniffi.tunlion_core.LinkProbe as NativeLinkProbe
 import uniffi.tunlion_core.OwnerAnswer as NativeOwnerAnswer
+import uniffi.tunlion_core.OwnerAskCard as NativeOwnerAskCard
+import uniffi.tunlion_core.OwnerAskResult as NativeOwnerAskResult
+import uniffi.tunlion_core.OwnerAskState as NativeOwnerAskState
 import uniffi.tunlion_core.OwnerKeyState as NativeOwnerKeyState
 import uniffi.tunlion_core.PendingIdentity
 import uniffi.tunlion_core.RemovalReceipt as NativeRemovalReceipt
@@ -79,7 +82,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val history = receivedFiles()
         try { publishInbox() } catch (_: java.io.IOException) { /* The publication error is included in this snapshot. */ }
         cached = CoreStatus(statusLoaded = true,
-            identityLoaded = snapshot.fingerprint != null || devices.isNotEmpty(),
+            // A joined phone has no owner fingerprint and, right after joining, no devices:
+            // the core's membership says it is set up.
+            identityLoaded = identityLoadedFrom(snapshot.fingerprint, membership(snapshot.membership), devices.isNotEmpty()),
+            membership = membership(snapshot.membership),
             deviceName = Build.MODEL,
             fingerprint = snapshot.fingerprint, engineLinked = true,
             engineRunning = EngineState.phase.value == EnginePhase.AVAILABLE && snapshot.engine == NativeEngineState.RUNNING,
@@ -93,6 +99,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
         cached
+    }
+
+    private fun membership(m: uniffi.tunlion_core.Membership) = when (m) {
+        uniffi.tunlion_core.Membership.NONE -> CoreMembership.NONE
+        uniffi.tunlion_core.Membership.JOINED -> CoreMembership.JOINED
+        uniffi.tunlion_core.Membership.MEMBER -> CoreMembership.MEMBER
     }
 
     override suspend fun prepareIdentity(): String = withContext(Dispatchers.IO) {
@@ -117,6 +129,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         if (EngineState.phase.value != EnginePhase.OFF) return@guarded CoreResult.Failure(CoreErrorKind.DENIED,
             "Confirm the receiver is off before restarting it.")
         EngineState.phase.value = EnginePhase.STARTING
+        // The person's choice: an update or a reboot brings it back (AvailabilityRestart).
+        AvailabilityChoice.set(context, true)
         try {
             ContextCompat.startForegroundService(context, Intent(context, AvailabilityService::class.java))
             EngineState.phase.first { it == EnginePhase.AVAILABLE || it == EnginePhase.FAILED || it == EnginePhase.OFF }
@@ -132,6 +146,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     override suspend fun stop(): CoreResult = guarded {
+        AvailabilityChoice.set(context, false)
         if (EngineState.phase.value == EnginePhase.OFF) {
             withContext(Dispatchers.IO) { session.stop() }
             EngineState.error = null
@@ -308,6 +323,69 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     /** Invitation errors carry the core's own text. Show it verbatim. */
+    /** Ask my phone: the core's asks, every word the core's (frozen API v1, 10.3 and 10.11). */
+    override suspend fun ownerAsks(utcOffsetMinutes: Int): CoreOwnerAsks? = withContext(Dispatchers.IO) {
+        try {
+            val a = session.ownerAsks(utcOffsetMinutes)
+            CoreOwnerAsks(a.cards.map(::askCard),
+                a.floods.map { CoreOwnerAskFlood(it.askerKey, it.line, it.freezeLabel) },
+                a.notices.map { CoreOwnerAskNotice(it.tag, it.title, it.body, it.publicText) },
+                a.generation.toLong())
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { null }
+    }
+
+    private fun askCard(c: NativeOwnerAskCard) = CoreOwnerAskCard(c.askId, c.title, c.sub, c.detail, c.warn, c.caution,
+        c.question, c.choices.map { it.toInt() }, askState(c.state), c.stateLine, c.expiresAt.toLong(), c.askerKey)
+
+    private fun askState(s: NativeOwnerAskState) = when (s) {
+        NativeOwnerAskState.OPEN -> CoreOwnerAskState.OPEN
+        NativeOwnerAskState.REPLACED -> CoreOwnerAskState.REPLACED
+        NativeOwnerAskState.WITHDRAWN -> CoreOwnerAskState.WITHDRAWN
+        NativeOwnerAskState.EXPIRED -> CoreOwnerAskState.EXPIRED
+        NativeOwnerAskState.ANSWERED_ELSEWHERE -> CoreOwnerAskState.ANSWERED_ELSEWHERE
+        NativeOwnerAskState.ACCEPTED -> CoreOwnerAskState.ACCEPTED
+        NativeOwnerAskState.DECLINED -> CoreOwnerAskState.DECLINED
+    }
+
+    override suspend fun ownerAskGeneration(): Long = withContext(Dispatchers.IO) { session.ownerAskGeneration().toLong() }
+
+    override suspend fun markOwnerAskShown(askId: String) = withContext(Dispatchers.IO) {
+        try { session.markOwnerAskShown(askId) } catch (_: CoreException) { }
+    }
+
+    /** Blocking: a right pick waits on the chip key's fingerprint prompt. */
+    override suspend fun answerOwnerAsk(askId: String, number: Int, accept: Boolean): CoreOwnerAskAnswer = withContext(Dispatchers.IO) {
+        try {
+            val a = session.answerOwnerAsk(askId, number.coerceIn(0, 255).toUByte(), accept)
+            CoreOwnerAskAnswer(when (a.result) {
+                NativeOwnerAskResult.ACCEPTED -> CoreOwnerAskResult.ACCEPTED
+                NativeOwnerAskResult.DECLINED -> CoreOwnerAskResult.DECLINED
+                NativeOwnerAskResult.WRONG_NUMBER -> CoreOwnerAskResult.WRONG_NUMBER
+                NativeOwnerAskResult.CANCELLED -> CoreOwnerAskResult.CANCELLED
+                NativeOwnerAskResult.GONE -> CoreOwnerAskResult.GONE
+                NativeOwnerAskResult.KEY_NOT_COUNTING -> CoreOwnerAskResult.KEY_NOT_COUNTING
+                NativeOwnerAskResult.KEY_UNUSABLE -> CoreOwnerAskResult.KEY_UNUSABLE
+                NativeOwnerAskResult.ACCEPTED_UNDELIVERED -> CoreOwnerAskResult.ACCEPTED_UNDELIVERED
+                NativeOwnerAskResult.CHIP_FAILED -> CoreOwnerAskResult.CHIP_FAILED
+                NativeOwnerAskResult.NOT_YET -> CoreOwnerAskResult.NOT_YET
+            }, a.line)
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { CoreOwnerAskAnswer(CoreOwnerAskResult.GONE, coreFailure(error).message) }
+    }
+
+    override suspend fun ownerAskHistory(utcOffsetMinutes: Int): List<CoreOwnerAskHistoryRow> = withContext(Dispatchers.IO) {
+        try { session.ownerAskHistory(utcOffsetMinutes).map { CoreOwnerAskHistoryRow(it.title, it.outcome, it.at.toLong(), it.atText) } }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: CoreException) { emptyList() }
+    }
+
+    override suspend fun ownerFreezeDevice(deviceKey: String): String? = withContext(Dispatchers.IO) {
+        try { session.ownerFreezeDevice(deviceKey) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: CoreException) { coreFailure(error).message }
+    }
+
     private fun coreFailure(error: CoreException): CoreResult.Failure {
         val text = when (error) {
             is CoreException.Io -> error.v1
@@ -475,7 +553,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             canSendFiles = actions.any { it.kind == CoreActionKind.SEND && isEffective(it.state) },
             canOpenShell = actions.any { it.kind == CoreActionKind.TERMINAL && isEffective(it.state) },
             relationship = mapRelationship(access.relationship),
-            expiry = access.expiresAt?.let { instantText(it.toLong()) },
+            // W7 words, never an ISO timestamp: the row reads "access ends Wed 13 Jan 2027 08:50".
+            expiry = access.expiresAt?.let { "access ends " + whenWords(it.toLong()) },
             revoked = access.revoked,
             actions = actions,
         )

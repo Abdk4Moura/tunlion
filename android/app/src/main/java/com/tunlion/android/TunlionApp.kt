@@ -157,12 +157,25 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
         notice = null
     }
+    // Ask my phone: the core's asks, fetched again only when its generation moves.
+    var asks by remember { mutableStateOf<CoreOwnerAsks?>(null) }
+    var askGeneration by remember { mutableStateOf(-1L) }
+    var askRefetch by remember { mutableStateOf(0) }
+    suspend fun pollAsks(force: Boolean = false) {
+        val generation = core.ownerAskGeneration()
+        if (!force && generation == askGeneration && asks != null) return
+        val next = core.ownerAsks(utcOffsetMinutes()) ?: return
+        askGeneration = next.generation
+        if (next != asks) asks = next
+        AskNotifier.markShown(core, next, AskNotifier.sync(context, next.notices))
+    }
+    LaunchedEffect(askRefetch) { if (askRefetch > 0) try { pollAsks(force = true) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { } }
     LaunchedEffect(core, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 notificationsEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
                 // An unchanged snapshot keeps the same objects, so nothing on the page recomposes.
-                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false }
+                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false; pollAsks() }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     loadFailed = true
@@ -199,7 +212,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         notice = null
         operation = scope.launch {
             try {
-                when (val result = join()) {
+                val outcome = join()
+                // Navigation and screen state change on the main thread whatever thread the core
+                // call came back on.
+                withContext(Dispatchers.Main.immediate) { when (val result = outcome) {
                     is CoreJoinOutcome.Joined -> {
                         // The question first: a failing refresh must not lose it.
                         val question = result.ownerConsent
@@ -217,7 +233,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
                     }
                     is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
-                }
+                } }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -349,7 +365,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }
     val pageScroll = rememberScrollState()
     Scaffold(containerColor = colors.background, floatingActionButton = {
-        if (destination == Screen.HOME && status.identityLoaded) {
+        // Hidden while asks wait: the cards are what needs the person, and Send never covers them.
+        if (destination == Screen.HOME && status.identityLoaded && !asksPending(asks)) {
             val tl = LocalTl.current
             // Extended at the top of the page; a round button once the list scrolls.
             ExtendedFloatingActionButton(onClick = { selectedDevice = null; navigate(Screen.SEND) },
@@ -437,6 +454,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
                                 SecondaryText("This phone joined through another device. It holds no owner key.")
+                            AskSection(core, asks, onChanged = { askRefetch++ })
                             if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
                             else DevicesPanel(status.devices, remember {
                                 { device: CoreDevice ->
