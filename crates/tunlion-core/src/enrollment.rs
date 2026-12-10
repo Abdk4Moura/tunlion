@@ -839,13 +839,14 @@ mod tests {
             "",
             "plain",
             &"a-".repeat(80),
-            "brave-otter-314",
-            "filament-invite:v2:secret-words-1234",
+            "silver-heron-314",
+            "filament-invite:v2:quietword-1234",
         ] {
             let err = parse_pairing_code(bad).expect_err(bad).to_string();
-            assert!(!err.contains("secret-words") && !err.contains("otter") && !err.contains("a-a-"), "{err}");
+            // The refusal's example code is fixed text; none of the input is in it.
+            assert!(!err.contains("quietword") && !err.contains("heron") && !err.contains("a-a-"), "{err}");
         }
-        assert!(matches!(parse_pairing_code("brave-otter-314"), Err(CoreError::Usage(m)) if m.contains("transfer code")));
+        assert!(matches!(parse_pairing_code("silver-heron-314"), Err(CoreError::Usage(m)) if m.contains("transfer code")));
     }
 
     /// The driver's sentences land as the error kinds the app branches on.
