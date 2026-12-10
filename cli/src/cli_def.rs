@@ -1308,10 +1308,11 @@ pub(crate) enum RequestsAction {
         #[arg(long = "for")]
         duration: Option<String>,
     },
-    /// Deny a pending request by id.
+    /// Deny a pending request by id, or withdraw this device's own ask to
+    /// your phone by its 64-hex ask id (`requests --json` `owner_asks`).
     Deny {
-        /// Request id
-        id: u64,
+        /// Request id, or an ask id (64 hex digits)
+        id: String,
     },
 }
 

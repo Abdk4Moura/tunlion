@@ -58,6 +58,10 @@ class AvailabilityService : Service() {
                     check(core.receiverState() == NativeEngineState.RUNNING)
                     try { core.publishInbox() }
                     catch (_: java.io.IOException) { /* The adapter exposes the storage error without replacing engine state. */ }
+                    // Asks reach the owner while the app is closed: the service's own notifications.
+                    try { AskNotifier.poll(this@AvailabilityService, core) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { }
                     delay(2_000)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }

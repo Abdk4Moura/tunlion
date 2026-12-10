@@ -38,6 +38,8 @@ mod lan_send;
 mod lan_pair;
 /// Turning lockdown off: the owner's approval from a person at this device.
 mod lockdown_off;
+mod owner_ask_api;
+mod phone_ask;
 mod pair_code;
 mod subnet_forward;
 mod diag;

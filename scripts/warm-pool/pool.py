@@ -936,9 +936,9 @@ def main():
     ap.add_argument("--max-leases-per-day", type=int, default=int(os.environ.get("WARM_POOL_MAX_PER_DAY", "20")))
     ap.add_argument("--max-inflight", type=int, default=2, help="leases being provisioned at once")
     ap.add_argument("--lease-minutes", type=int, default=330)
-    ap.add_argument("--replace-margin-min", type=int, default=35,
+    ap.add_argument("--replace-margin-min", type=int, default=int(os.environ.get("WARM_POOL_REPLACE_MARGIN_MIN", "45")),
                     help="start a replacement this long before a lease's deadline")
-    ap.add_argument("--drain-margin-min", type=int, default=8, help="stop giving a lease jobs this close to its deadline")
+    ap.add_argument("--drain-margin-min", type=int, default=int(os.environ.get("WARM_POOL_DRAIN_MARGIN_MIN", "30")), help="stop giving a lease jobs this close to its deadline")
     ap.add_argument("--stagger-min", type=int, default=40)
     ap.add_argument("--breaker", type=int, default=4, help="consecutive provisioning failures that stop leasing")
     ap.add_argument("--poll-s", type=float, default=1.5)

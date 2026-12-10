@@ -121,6 +121,7 @@ pub(crate) async fn open_stream_verified(
     match open_stream_verified_reason(mux, rport, verify).await {
         WarmOpen::Opened(sid, first, rx) => Ok((sid, first, rx)),
         WarmOpen::Refused(reason) => Err(anyhow!("warm stream refused: {reason}")),
+        WarmOpen::Unavailable(why) => Err(anyhow!("warm stream unavailable: {why}")),
         WarmOpen::Dead(e) => Err(e),
     }
 }

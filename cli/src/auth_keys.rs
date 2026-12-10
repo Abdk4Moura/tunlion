@@ -219,7 +219,28 @@ pub(crate) async fn key_create_cmd(
     // refused before any prompt; the phrase and the key held in a file are
     // never prompted for here (`--phrase-file -` and `--assertion-file` still
     // sign when passed explicitly).
-    let (signed, counter) = if !can_prompt && touch_id_only(&auth) {
+    // The owner's phone, when one can receive this ask: with --json it is
+    // asked first and Touch ID follows (D9, v1.2); in a plain pipe with no
+    // Touch ID here, the one line that says to run it in a terminal. Owner
+    // proof's own path does both.
+    let phone = !can_prompt
+        && touch_id_only(&auth)
+        && crate::phone_ask::offer(
+            &*crate::phone_ask::core(&config_dir),
+            tunlion_objects::AskPayload::Object(Box::new(object.clone())),
+            true,
+            crate::phone_ask::served_marked(),
+            now,
+        )
+        .is_some();
+    let use_phone = phone
+        && (json_output || {
+            let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
+            crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none()
+        });
+    let (signed, counter) = if use_phone {
+        sign_with_owner_auth(&config_dir, &ps, object, &auth, can_prompt, true, &verifier)?
+    } else if !can_prompt && touch_id_only(&auth) {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));

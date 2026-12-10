@@ -319,6 +319,20 @@ For a signed own-device invitation, `JoinResult.owner_consent` carries the
 question the app must put to this device's person, word for word; `None`
 otherwise. The join holds the inviter without recording it.
 
+`join_with_key(key, name, timeout) -> JoinResult`
+
+Joins a mesh with a join key (`tlk_...`, as `tunlion up --auth-key` takes),
+through the shared auth-key join driver. The key is passed as bytes. The core
+holds its copy in zeroized memory and never puts it in an error, a log or the
+result; the copies the binding layer makes (UniFFI, JNA) are not wiped, so the
+app should hold the key no longer than the call. A key longer than 128 bytes, or not a join key, is
+refused (`Usage`, "that is not a join key") before anything is sent; a device
+that already holds a mesh is refused (`Refused`). The result is the same
+`JoinResult` as an invitation join, with `ceiling` the key's groups,
+`expires` the membership's end (0 when it has none) and `owner_consent` always
+`None`: a join key never makes this device one of an
+owner's own devices. Blocking; call it off the UI thread.
+
 `answer_owner(device_pub, yes) -> OwnerAnswer`
 
 The person's answer to `owner_consent`, bound to the join it was asked about
@@ -365,6 +379,40 @@ records (`prompt_for`; a kind with no sentence is never signed). Refused before
 any prompt when the chip key does not count, or the mesh already holds an
 `Enrol`, freeze or removal naming the device. Its caller is the request card
 ("ask my phone", over the requests engine, #1075); the core discovers nothing.
+
+Ask my phone (the phone's side). Every sentence the app shows comes from these
+calls; the app writes none of its own.
+
+`owner_asks(utc_offset_minutes) -> OwnerAsks`
+
+The asks on this phone: `cards` (title, sub, detail lines, warn, caution,
+question, the three `choices` in display order, `state` and, when not open,
+its `state_line`), `floods` (one collapsed row per asker past 5 asks in 10
+minutes, with `line` and the `freeze_label` button), `notices` (one per asker,
+`tag` to replace by, `public_text` for the lock screen) and `generation`.
+
+`owner_ask_generation() -> u64`: moves whenever `owner_asks` changes; poll it
+every 2 s from the service and refetch on a move.
+
+`mark_owner_ask_shown(ask_id)`: call when the card or its notification is on
+screen; the asker is told it is being shown.
+
+`answer_owner_ask(ask_id, number, accept) -> OwnerAskAnswer`
+
+`accept` with the number picked. The right number opens the system prompt
+through `OwnerSigner` (title, subtitle and description from the card) and the
+chip key signs exactly the asked change, which goes back to the asker over the
+link only. A wrong number or `accept = false` signs this phone's decline with
+its device key, with no prompt. `result` says what happened and `line` is the
+sentence to show. Blocking; call it off the UI thread.
+
+`owner_ask_history(utc_offset_minutes) -> Vec<OwnerAskHistoryRow>`: the last 30
+days, newest first, local only.
+
+`owner_freeze_device(device_key) -> String`: the flood row's freeze, signed by
+the chip key after its prompt; returns the result line.
+
+`OwnerPrompt` gains `subtitle` (empty for the other prompts).
 
 Accepted residual: the recovery words cross the binding as a Kotlin `String`
 and a Rust `String`. The core wipes its copies (`Zeroizing`), but the JVM

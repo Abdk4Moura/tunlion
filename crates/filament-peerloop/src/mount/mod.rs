@@ -51,6 +51,7 @@ pub async fn handle_mount_open(
     if !l2::is_l2_sid(sid) {
         return None;
     }
+    l2::note_inbound_sid(t.as_ref(), sid, "mount-open");
     // Decode and confine before authorization.
     // A grant never permits serving outside the operator's share root.
     let root_encoded = v["root"].as_str().unwrap_or(".");

@@ -52,6 +52,53 @@ pub fn is_l2_sid(sid: u32) -> bool {
     sid & L2_SID_BASE != 0
 }
 
+/// The refusal an acceptor sends when the peer's open names a sid already
+/// live on the link (for example our own stream on a mis-roled link, where
+/// both ends allocate from the same half). It says nothing about the target:
+/// the initiator should fall back, not report it as the peer's answer.
+pub const SID_IN_USE: &str = "sid in use";
+
+/// The role bit `alloc_sid` sets on the answerer's sids.
+const SID_ANSWERER_BIT: u32 = 0x4000_0000;
+
+/// Is `sid` an L2 sid in the PEER's half of link `t`? The two ends are meant
+/// to allocate from disjoint halves (see [`Mux::alloc_sid`]), so a peer's
+/// open normally names a sid in its own half.
+#[inline]
+pub fn is_peer_sid(t: &dyn Transport, sid: u32) -> bool {
+    is_l2_sid(sid) && ((sid & SID_ANSWERER_BIT != 0) != t.sid_answerer())
+}
+
+/// Inbound opens that named an L2 sid in THIS end's half, since start.
+static OUR_HALF_OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many inbound opens named a sid in this end's half (daemon status
+/// `our_half_sid_opens`). Non-zero means some link's two ends did not take
+/// opposite sid roles (or a peer is misbehaving).
+pub fn our_half_sid_opens() -> u64 {
+    OUR_HALF_OPENS.load(Ordering::Relaxed)
+}
+
+/// Every inbound open calls this with the sid the peer chose. A sid in THIS
+/// end's half is still ACCEPTED: the WebRTC fallback and the legacy role
+/// election can leave both ends with the same role, and refusing would break
+/// shells and forwards on such a link. It is logged and counted so mis-roled
+/// links are visible, and [`Mux`] never lets such a sid move this end's PTY
+/// watermark (see `note_pty_sid`), so it cannot fence our own allocations.
+///
+/// The cost on such a link: the peer's PTY sids get no reuse fence. A delayed
+/// duplicate `pty-open` after a detach can reattach, and a stale `l2-close`
+/// can close a later stream of ours on the same sid; data is never misrouted.
+/// [`our_half_sid_opens`] tracks how often this happens.
+pub fn note_inbound_sid(t: &dyn Transport, sid: u32, what: &str) {
+    if is_l2_sid(sid) && !is_peer_sid(t, sid) {
+        OUR_HALF_OPENS.fetch_add(1, Ordering::Relaxed);
+        hooks::debug(&format!(
+            "l2: peer opened {what} with sid {sid:#x} in this end's half (link roles not opposite?); accepted"
+        ));
+    }
+}
+
 /// The honest refusal sent for an inbound `l2-open` when this build has no
 /// inbound forward server compiled (`forward-server` off). It is a named
 /// protocol refusal, not a silent accept or a bare drop.
@@ -135,6 +182,23 @@ pub struct Mux {
     /// refused instead of silently creating a second generation. Duplicate
     /// opens of the CURRENT live sid are handled idempotently before this
     /// watermark is consulted.
+    ///
+    ///
+    /// Only the PEER's half has a watermark. PTY attachments are registered
+    /// by the acceptor, so these are sids the peer chose; this end's own
+    /// allocations are monotonic and never need fencing. A single watermark
+    /// raised by every PTY let the answerer's first PTY (`0xC000_0000`)
+    /// retire every sid the other end could allocate (`0x8000_000x`), and an
+    /// inbound sid in OUR half (a mis-roled or misbehaving peer) could do the
+    /// same; neither can move it now.
+    ///
+    /// Known gap: on a link where both ends took the SAME sid role (the WebRTC
+    /// fallback answering a held offer, or the legacy role election), the
+    /// peer's PTY sids fall in our half and get no reuse fence. A delayed
+    /// duplicate `pty-open` after a detach can then reattach, and a stale
+    /// `l2-close` can close a later stream of ours that took the same sid.
+    /// Data is never misrouted to another stream. Such links are counted by
+    /// [`our_half_sid_opens`].
     pty_high_water: AtomicU32,
     /// Acceptor only: sids we have seen `l2-open` for and accepted, so a late
     /// duplicate open is ignored. (Initiator allocates, so it can't double-open.)
@@ -309,7 +373,7 @@ impl Mux {
             return None; // sid already live: refuse, do NOT overwrite/drop
         }
         let is_pty = owner.is_some();
-        if sid <= self.pty_high_water.load(Ordering::Relaxed) {
+        if self.pty_sid_retired(sid) {
             // Retired/lower PTY sid. This also fences OTHER stream kinds from
             // reusing it: a delayed `l2-close` for the old PTY must not land on
             // a newer forward/mount that took the same sid.
@@ -330,7 +394,7 @@ impl Mux {
             },
         );
         if is_pty {
-            self.pty_high_water.fetch_max(sid, Ordering::Relaxed);
+            self.note_pty_sid(sid);
         }
         Some((rx, generation))
     }
@@ -403,7 +467,7 @@ impl Mux {
         let mut streams = self.streams.lock().await;
         let removed = streams.remove(&sid);
         if removed.as_ref().is_some_and(|s| s.owner.is_some()) {
-            self.pty_high_water.fetch_max(sid, Ordering::Relaxed);
+            self.note_pty_sid(sid);
         }
         self.resizers.lock().await.remove(&sid);
         self.open_ack_tx.lock().await.remove(&sid);
@@ -451,8 +515,20 @@ impl Mux {
     /// idempotent duplicate of the currently live one (checked first by the
     /// caller) is allowed. This is the wire-side guarantee that a delayed
     /// `l2-close` for an old sid cannot name a newer stream.
+    ///
+    /// A sid in THIS end's half is never retired: this end allocates it
+    /// monotonically, and an inbound open there must not fence it.
     pub fn pty_sid_retired(&self, sid: u32) -> bool {
-        sid <= self.pty_high_water.load(Ordering::Relaxed)
+        !self.opened_here(sid) && sid <= self.pty_high_water.load(Ordering::Relaxed)
+    }
+
+    /// Raise the PTY watermark to at least `sid`, unless `sid` is in this
+    /// end's half (see `pty_high_water`).
+    fn note_pty_sid(&self, sid: u32) {
+        if self.opened_here(sid) {
+            return;
+        }
+        self.pty_high_water.fetch_max(sid, Ordering::Relaxed);
     }
 
     /// Drop `sid` only if it is still the SAME registration as `generation`.
@@ -467,7 +543,7 @@ impl Mux {
         };
         let Some(s) = removed else { return };
         if s.owner.is_some() {
-            self.pty_high_water.fetch_max(sid, Ordering::Relaxed);
+            self.note_pty_sid(sid);
         }
         // Still holding the stream table: a new registration for this sid
         // cannot appear until the old generation's aux entries are gone.
@@ -502,7 +578,7 @@ impl Mux {
         let mut streams = self.streams.lock().await;
         let removed = streams.remove(&sid);
         if removed.as_ref().is_some_and(|s| s.owner.is_some()) {
-            self.pty_high_water.fetch_max(sid, Ordering::Relaxed);
+            self.note_pty_sid(sid);
         }
         self.resizers.lock().await.remove(&sid);
         drop(streams);
@@ -603,7 +679,12 @@ impl Mux {
     /// answerer), and the peer allocates with the opposite bit, so the bit
     /// names the opener without any per-open record.
     fn opened_here(&self, sid: u32) -> bool {
-        is_l2_sid(sid) && ((sid & 0x4000_0000 != 0) == self.transport.sid_answerer())
+        is_l2_sid(sid) && !is_peer_sid(self.transport.as_ref(), sid)
+    }
+
+    /// May the peer open `sid` on this link? See [`is_peer_sid`].
+    pub fn is_peer_sid(&self, sid: u32) -> bool {
+        is_peer_sid(self.transport.as_ref(), sid)
     }
 
     /// Inbound l2-close. `err` set = RST/abort (drop, do NOT deliver clean EOF);
@@ -1259,6 +1340,7 @@ impl Mux {
                 if !is_l2_sid(sid) {
                     return OpenVerdict::Ignore; // not in the high half, not ours
                 }
+                note_inbound_sid(self.transport.as_ref(), sid, "l2-open");
                 // Idempotency: a duplicate open for a live sid is ignored.
                 {
                     let mut acc = self.accepted.lock().await;
@@ -1310,7 +1392,7 @@ impl Mux {
                     self.accepted.lock().await.remove(&sid);
                     return OpenVerdict::Deny {
                         sid,
-                        err: "sid in use",
+                        err: SID_IN_USE,
                     };
                 };
                 OpenVerdict::Accept {
@@ -1500,6 +1582,8 @@ mod tests {
     struct MockTransport {
         controls: StdMutex<Vec<Value>>,
         alive: bool,
+        answerer: bool,
+        fail_send: bool,
     }
     impl MockTransport {
         fn new() -> Arc<Self> {
@@ -1509,12 +1593,36 @@ mod tests {
             Arc::new(MockTransport {
                 controls: StdMutex::new(Vec::new()),
                 alive,
+                answerer: false,
+                fail_send: false,
+            })
+        }
+        /// A live link whose control sends fail (the open never leaves).
+        fn new_failing_send() -> Arc<Self> {
+            Arc::new(MockTransport {
+                controls: StdMutex::new(Vec::new()),
+                alive: true,
+                answerer: false,
+                fail_send: true,
+            })
+        }
+        /// A live link on which THIS end is the sid answerer (allocates with
+        /// the `0x4000_0000` bit).
+        fn new_answerer() -> Arc<Self> {
+            Arc::new(MockTransport {
+                controls: StdMutex::new(Vec::new()),
+                alive: true,
+                answerer: true,
+                fail_send: false,
             })
         }
     }
     #[async_trait]
     impl Transport for MockTransport {
         async fn send_control(&self, msg: &Value) -> Result<()> {
+            if self.fail_send {
+                anyhow::bail!("send failed");
+            }
             self.controls.lock().unwrap().push(msg.clone());
             Ok(())
         }
@@ -1533,6 +1641,9 @@ mod tests {
         fn is_alive(&self) -> bool {
             self.alive
         }
+        fn sid_answerer(&self) -> bool {
+            self.answerer
+        }
         fn as_any(&self) -> &dyn std::any::Any {
             self
         }
@@ -1540,6 +1651,235 @@ mod tests {
 
     fn open_msg(sid: u32) -> Value {
         json!({ "type": "l2-open", "sid": sid, "host": "127.0.0.1", "rport": 9 })
+    }
+
+    /// The peer's PTY sids live in the OTHER half of the sid space and must not
+    /// retire this end's sids. Before the watermark was kept per half, the
+    /// answerer's first PTY (`0xC000_0000`) fenced every sid the non-answerer
+    /// could allocate, so that end could open no new stream on the link (the
+    /// durability soak's fleet failure: "l2 open: sid 0x80000001 already in
+    /// use", then a healthy link carrying two shells was dropped as a zombie).
+    #[tokio::test]
+    async fn peer_pty_in_other_half_does_not_retire_our_sids() {
+        // This end is NOT the answerer: it allocates 0x8000_000x.
+        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        let ours = mux.alloc_sid();
+        assert_eq!(ours, 0x8000_0000);
+        let _our_pty = mux
+            .register_pty_stream(ours, "ours".into())
+            .await
+            .expect("our PTY");
+        // The answerer peer opens its PTY at 0xC000_0000.
+        let _peer_pty = mux
+            .register_pty_stream(0xC000_0000, "peer".into())
+            .await
+            .expect("peer PTY");
+        let next = mux.alloc_sid();
+        assert_eq!(next, 0x8000_0001);
+        assert!(!mux.pty_sid_retired(next));
+        assert!(
+            mux.register(next).await.is_some(),
+            "a fresh sid from our own half must open while the peer holds a PTY"
+        );
+        // Symmetric: the answerer end is not fenced by the non-answerer's PTY.
+        let ans = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
+        let _peer = ans
+            .register_pty_stream(0x8000_0007, "peer".into())
+            .await
+            .expect("peer PTY");
+        let sid = ans.alloc_sid();
+        assert_eq!(sid, 0xC000_0000);
+        assert!(ans.register(sid).await.is_some());
+    }
+
+    /// The reuse fence still holds for the peer's PTY sids: a retired one,
+    /// and any lower sid of the peer's half, cannot start a new stream, and
+    /// the fence never reaches into this end's half.
+    #[tokio::test]
+    async fn retired_peer_sid_is_still_refused() {
+        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        let peer = L2_SID_BASE | SID_ANSWERER_BIT | 5;
+        let _q = mux.register_pty_stream(peer, "b".into()).await.expect("pty");
+        mux.drop_pty(peer).await;
+        assert!(mux.pty_sid_retired(peer));
+        assert!(
+            mux.register_pty_stream(peer, "c".into()).await.is_none(),
+            "the peer's retired sid stays retired"
+        );
+        assert!(mux.register(peer).await.is_none(), "another stream kind may not reuse it");
+        assert!(mux.register(L2_SID_BASE | SID_ANSWERER_BIT | 3).await.is_none(), "lower sid reused");
+        assert!(mux.register(L2_SID_BASE | SID_ANSWERER_BIT | 6).await.is_some());
+        // The peer's watermark does not leak into our half.
+        assert!(!mux.pty_sid_retired(L2_SID_BASE | 1));
+        assert!(mux.register(mux.alloc_sid()).await.is_some());
+    }
+
+    /// A peer that opens a PTY with a sid in OUR half (a mis-roled link, or a
+    /// misbehaving peer: 0xBFFF_FFFF while we are the non-answerer) is
+    /// accepted, but it cannot poison our allocator: the watermark does not
+    /// move and our next allocation still opens, during and after it.
+    #[tokio::test]
+    async fn an_inbound_sid_in_our_half_never_fences_our_allocations() {
+        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        let poison = 0xBFFF_FFFF;
+        let _p = mux
+            .register_pty_stream(poison, "peer".into())
+            .await
+            .expect("accepted, as before");
+        assert!(!mux.pty_sid_retired(L2_SID_BASE));
+        let next = mux.alloc_sid();
+        assert!(mux.register(next).await.is_some(), "our next allocation opens");
+        mux.drop_pty(poison).await;
+        assert!(!mux.pty_sid_retired(poison - 1));
+        let next = mux.alloc_sid();
+        assert!(mux.register(next).await.is_some(), "and still does once it ends");
+    }
+
+    /// A sid this end cannot register is a LOCAL refusal: nothing goes on the
+    /// wire and the verdict is `Unavailable`, never `Dead` (which makes the
+    /// daemon drop a link that may carry live shells).
+    #[tokio::test]
+    async fn local_sid_refusal_is_unavailable_not_dead() {
+        let t = MockTransport::new();
+        let mux = Mux::new(t.clone(), Arc::new(NoHost));
+        // Occupy the sid alloc_sid will hand out next.
+        let _held = mux.register(L2_SID_BASE).await.expect("held");
+        let verdict = crate::l2::open_stream_verified_reason(
+            &mux,
+            22,
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(
+            matches!(verdict, crate::l2::WarmOpen::Unavailable(_)),
+            "a local refusal must not read as a dead link"
+        );
+        assert!(crate::daemon_ctl::warm_open_keeps_link(&verdict), "the daemon keeps the link");
+        assert!(
+            t.controls.lock().unwrap().is_empty(),
+            "nothing may be sent for a stream this end could not register"
+        );
+        assert!(mux.has_stream(L2_SID_BASE).await, "the holder is untouched");
+
+        #[cfg(unix)]
+        {
+            let _held = mux.register(L2_SID_BASE | 2).await.expect("held");
+            // alloc_sid is at 1 now; take it so the pty open draws 2.
+            assert_eq!(mux.alloc_sid(), L2_SID_BASE | 1);
+            let verdict = crate::l2::open_pty_stream_verified(
+                &mux,
+                "s",
+                80,
+                24,
+                "xterm",
+                "",
+                None,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(matches!(verdict, crate::l2::WarmPtyVerdict::Unavailable(_)));
+            assert!(crate::daemon_ctl::warm_pty_keeps_link(&verdict));
+            assert!(t.controls.lock().unwrap().is_empty());
+        }
+
+        // The incident's path (the answerer's PTY in the other half) and the
+        // poisoning path (a peer PTY in our half) no longer refuse at all.
+        let t = MockTransport::new();
+        let mux = Mux::new(t.clone(), Arc::new(NoHost));
+        let _peer = mux.register_pty_stream(0xC000_0000, "peer".into()).await.expect("pty");
+        let _poison = mux.register_pty_stream(0xBFFF_FFFF, "poison".into()).await.expect("pty");
+        let (sid, _rx) = crate::l2::open_stream(&mux, 22).await.expect("opens");
+        assert_eq!(sid, L2_SID_BASE);
+    }
+
+    /// A peer's "sid in use" close is crossed-open bookkeeping, not its answer
+    /// about the target: the warm open reads it as `Unavailable` (the link is
+    /// kept and the client falls back). Any other close reason stays a
+    /// definitive refusal.
+    #[tokio::test]
+    async fn a_peer_sid_in_use_close_falls_back_instead_of_refusing() {
+        async fn open_answered_with(reason: &'static str) -> crate::l2::WarmOpen {
+            let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+            let m = mux.clone();
+            tokio::spawn(async move {
+                // The open allocates L2_SID_BASE first; answer it with `reason`.
+                while !m.has_stream(L2_SID_BASE).await {
+                    tokio::task::yield_now().await;
+                }
+                m.on_close(L2_SID_BASE, Some(reason)).await;
+            });
+            crate::l2::open_stream_verified_reason(&mux, 22, Duration::from_secs(5)).await
+        }
+        let v = open_answered_with(SID_IN_USE).await;
+        assert!(matches!(v, crate::l2::WarmOpen::Unavailable(_)), "falls back");
+        assert!(crate::daemon_ctl::warm_open_keeps_link(&v));
+        let v = open_answered_with("connection refused").await;
+        assert!(matches!(v, crate::l2::WarmOpen::Refused(ref r) if r == "connection refused"));
+
+        #[cfg(unix)]
+        {
+            async fn pty_answered_with(reason: &'static str) -> crate::l2::WarmPtyVerdict {
+                let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+                let m = mux.clone();
+                tokio::spawn(async move {
+                    while !m.has_stream(L2_SID_BASE).await {
+                        tokio::task::yield_now().await;
+                    }
+                    m.on_close(L2_SID_BASE, Some(reason)).await;
+                });
+                crate::l2::open_pty_stream_verified(
+                    &mux, "s", 80, 24, "xterm", "", None, Duration::from_secs(5),
+                )
+                .await
+            }
+            let v = pty_answered_with(SID_IN_USE).await;
+            assert!(matches!(v, crate::l2::WarmPtyVerdict::Unavailable(_)), "falls back");
+            assert!(crate::daemon_ctl::warm_pty_keeps_link(&v));
+            let v = pty_answered_with("shell not allowed").await;
+            assert!(matches!(v, crate::l2::WarmPtyVerdict::Refused(_)));
+        }
+    }
+
+    /// The daemon drops a warm link only when it failed to deliver. A refusal
+    /// (the peer answered) and a local sid refusal both keep it.
+    #[tokio::test]
+    async fn daemon_drops_the_warm_link_only_when_it_is_dead() {
+        use crate::daemon_ctl::warm_open_keeps_link;
+        use crate::l2::WarmOpen;
+        assert!(warm_open_keeps_link(&WarmOpen::Refused("no".into())));
+        assert!(warm_open_keeps_link(&WarmOpen::Unavailable("sid".into())));
+        assert!(!warm_open_keeps_link(&WarmOpen::Dead(anyhow::anyhow!("zombie"))));
+        #[cfg(unix)]
+        {
+            use crate::daemon_ctl::warm_pty_keeps_link;
+            use crate::l2::WarmPtyVerdict;
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Refused("no".into())));
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Unavailable("sid".into())));
+            assert!(warm_pty_keeps_link(&WarmPtyVerdict::Silent));
+            assert!(!warm_pty_keeps_link(&WarmPtyVerdict::LinkDead));
+        }
+    }
+
+    /// An open whose send fails releases the sid it registered: nothing is
+    /// left in the table for a stream that never left.
+    #[tokio::test]
+    async fn a_failed_open_send_releases_its_sid() {
+        let mux = Mux::new(MockTransport::new_failing_send(), Arc::new(NoHost));
+        let verdict =
+            crate::l2::open_stream_verified_reason(&mux, 22, Duration::from_millis(50)).await;
+        assert!(matches!(verdict, crate::l2::WarmOpen::Dead(_)), "the link is gone");
+        assert_eq!(mux.live_streams().await, 0);
+        assert!(crate::l2::open_stream(&mux, 22).await.is_err());
+        assert_eq!(mux.live_streams().await, 0);
+        #[cfg(unix)]
+        {
+            let verdict = crate::l2::open_pty_stream_verified(
+                &mux, "s", 80, 24, "xterm", "", None, Duration::from_millis(50),
+            )
+            .await;
+            assert!(matches!(verdict, crate::l2::WarmPtyVerdict::LinkDead));
+            assert_eq!(mux.live_streams().await, 0);
+        }
     }
 
     /// Distinct host answers must survive simultaneous mux ownership, including
@@ -2171,7 +2511,9 @@ mod tests {
     #[cfg(feature = "forward-server")]
     #[tokio::test]
     async fn per_link_stream_cap_refuses_over_limit() {
-        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        // This end answers, so the peer's opens (L2_SID_BASE | n) are in the
+        // peer's half and pass the half check.
+        let mux = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
         // Fill to the cap with accepted opens (they register pipes).
         for i in 0..MAX_STREAMS_PER_LINK as u32 {
             let sid = L2_SID_BASE | (i + 1);
@@ -2272,7 +2614,9 @@ mod tests {
     /// late `l2-close` for it cannot reach the newer stream.
     #[tokio::test]
     async fn pty_sids_are_monotonic_and_late_close_after_retire_is_harmless() {
-        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        // This end answers, so the peer's PTY sids (L2_SID_BASE | n) are in
+        // the peer's half, the one the watermark fences.
+        let mux = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
         let sid1 = L2_SID_BASE | 60;
         let _old = mux
             .register_pty_stream(sid1, "session-a".into())
@@ -2356,7 +2700,9 @@ mod tests {
     #[cfg(feature = "forward-server")]
     #[tokio::test]
     async fn accept_control_denies_open_on_live_foreign_sid() {
-        let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+        // This end answers, so the peer's open (L2_SID_BASE | 7) is in the
+        // peer's half and reaches the collision rule.
+        let mux = Mux::new(MockTransport::new_answerer(), Arc::new(NoHost));
         let sid = L2_SID_BASE | 7;
         // A pty/mount claims S via register_stream (a path that never touches the
         // `accepted` map, so the l2-open acceptor cannot see it there).
