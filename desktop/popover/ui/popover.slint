@@ -2,7 +2,7 @@
 // clicked one marked, a length select, Decline then Accept, Details, the
 // confirmation line, and a footer that opens the app's windows. Its tokens
 // and components are desktop/ui-slint's (`@tunlion`).
-import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Mark, Motion, Words, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
+import { Theme, Space, Radius, TypeSize, Button, ButtonKind, Choice, Icons, Mark, Motion, Words, Row, SectionLabel, StatusDot, AskRow, AskCard } from "@tunlion";
 
 // Rust reaches the theme (headless renders force light or dark) through
 // this file.
@@ -15,6 +15,48 @@ export struct EndRow {
     title: string,
     sub: string,
     done: string,
+}
+
+// One device in the popover's "Your devices": the window's sidebar row
+// (window_model::SideRow), one quiet line.
+export struct PopDevice {
+    key: string,
+    name: string,
+    // 1 online, 0 offline, -1 not known here.
+    online: int,
+    right: string,
+    warn: bool,
+    spoken: string,
+}
+
+// A device row: the shared Row with a state dot, the name and one word.
+component PopDeviceRow inherits Row {
+    in property <PopDevice> device;
+    spoken: device.spoken;
+    min-height: 28px;
+    VerticalLayout {
+        alignment: center;
+        StatusDot {
+            outline: root.device.online != 1;
+            tone: root.device.online == 1 ? Theme.ok : Theme.sub;
+        }
+    }
+    Text {
+        text: root.device.name;
+        font-weight: 500;
+        color: Theme.ink;
+        overflow: elide;
+        horizontal-stretch: 1;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    Text {
+        text: root.device.right;
+        font-size: TypeSize.small;
+        color: root.device.warn ? Theme.warn-text : Theme.sub;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
 }
 
 export component Popover inherits Window {
@@ -51,6 +93,12 @@ export component Popover inherits Window {
     // available, 2 receiving until `receive-until`.
     in property <int> receive;
     in property <string> receive-until;
+    // Your devices, as the window's sidebar shows them: online ones (and
+    // ones not reached yet) open; offline and temporary ones folded behind
+    // one line ("2 offline · 9 temporary").
+    // One list: the open rows, a fold line (key ""), and when open the rest.
+    in property <[PopDevice]> devices;
+    in-out property <bool> more-open;
     out property <length> content-height: body.preferred-height;
 
     // By ask id, never by row index.
@@ -66,6 +114,8 @@ export component Popover inherits Window {
     callback receive-now();
     // The last read failed: read again, in place.
     callback try-again();
+    // The fold line was pressed.
+    callback fold-more(bool);
     callback dismiss();
 
     title: "tunlion";
@@ -322,6 +372,44 @@ export component Popover inherits Window {
                                 height: 1px;
                                 background: Theme.rule;
                                 accessible-role: none;
+                            }
+                        }
+                    }
+                    // Your devices: a glance, one quiet line each; a press
+                    // opens the window on that device.
+                    if root.phase == "ok" && !root.first && root.devices.length > 0: VerticalLayout {
+                        padding-top: root.asks.length + root.ending.length > 0 ? Space.s16 : Space.s8;
+                        SectionLabel {
+                            text: "Your devices";
+                        }
+                        VerticalLayout {
+                            accessible-role: list;
+                            accessible-label: "Your devices";
+                            // One list (the row is one component): your
+                            // devices, the fold line, and behind it the rest.
+                            for d in root.devices: VerticalLayout {
+                                if d.key == "": HorizontalLayout {
+                                    padding-left: Space.s4;
+                                    Button {
+                                        kind: ButtonKind.quiet;
+                                        icon: root.more-open ? Icons.chev-down : Icons.chev-right;
+                                        text: d.name;
+                                        spoken: (root.more-open ? "Hide " : "Show ") + d.name;
+                                        clicked => {
+                                            root.more-open = !root.more-open;
+                                            root.fold-more(root.more-open);
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                                if d.key != "": PopDeviceRow {
+                                    device: d;
+                                    clicked => {
+                                        root.open-view("window device=" + d.key);
+                                    }
+                                }
                             }
                         }
                     }

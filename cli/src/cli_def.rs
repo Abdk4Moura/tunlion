@@ -257,8 +257,8 @@ pub(crate) enum Cmd {
         /// Optional device display name to record for this machine.
         #[arg(long)]
         name: Option<String>,
-        /// Also add a rank-1 owner-device key held on this device.
-        #[arg(long)]
+        /// Also add a rank-1 owner key held on this device.
+        #[arg(long = "primary-device")]
         owner_device: bool,
         /// Fail-closed window for outside peers in seconds (default: 86400).
         #[arg(long, default_value_t = 86_400)]
@@ -286,7 +286,7 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "N")]
         join_codes: Option<usize>,
     },
-    /// Inspect and manage owner credentials (passkeys, owner devices, recovery phrase).
+    /// Inspect and manage owner credentials (passkeys, primary devices, recovery phrase).
     Owner {
         #[command(subcommand)]
         action: Option<OwnerAction>,
@@ -528,7 +528,7 @@ pub(crate) enum Cmd {
         /// owner sees beside this device's key when it confirms.
         #[arg(long)]
         name: Option<String>,
-        /// Owner device display name when several owners are present.
+        /// Primary device display name when several owners are present.
         #[arg(long)]
         to: Option<String>,
         /// Use the local network only, with no server: a plain pairing, no
@@ -711,6 +711,10 @@ pub(crate) enum Cmd {
         /// `prefer` only.
         #[arg(long, conflicts_with = "hard")]
         soft: bool,
+        /// With `lockdown off`: turn lockdown off on this other device of
+        /// yours, approving here with Touch ID or your recovery phrase.
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["peer", "dry_run", "reset", "unset", "hard", "soft"])]
+        device: Option<String>,
     },
     // ── Mesh ────────────────────────────────────────────────────────
     /// Show this machine's overlay address, or a device's info
@@ -1125,7 +1129,7 @@ pub(crate) enum Cmd {
     /// Open a shell on a device.
     ///
     /// Default: Tunlion's native PTY. The peer must hold a grant to open a
-    /// shell there (an owner device too).
+    /// shell there (a primary device too).
     /// With `--ssh`: runs your own ssh client over the data channel via
     /// ProxyCommand, with your keys, agent and ~/.ssh/config. tunlion installs
     /// nothing on the device (no key, no sshd change), so your key must
@@ -1326,8 +1330,8 @@ pub(crate) struct OwnerAuthArgs {
     /// never a file path (the phrase is never stored).
     #[arg(long, value_name = "-", value_parser = crate::owner_proof::phrase_source_stdin_only)]
     pub(crate) phrase_file: Option<String>,
-    /// Sign using this device's rank-1 owner-device key.
-    #[arg(long, conflicts_with_all = ["phrase_file", "assertion_file"])]
+    /// Sign using this device's rank-1 owner key.
+    #[arg(long = "primary-device", conflicts_with_all = ["phrase_file", "assertion_file"])]
     pub(crate) owner_device: bool,
     /// Sign using a WebAuthn P-256 assertion JSON file.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["phrase_file", "owner_device"])]
@@ -1338,9 +1342,6 @@ pub(crate) struct OwnerAuthArgs {
     /// Additional allowed WebAuthn origin URL.
     #[arg(long, value_name = "URL")]
     pub(crate) origin: Option<String>,
-    /// Require WebAuthn user verification (PIN/biometric) in addition to touch.
-    #[arg(long)]
-    pub(crate) require_uv: bool,
     /// Print the WebAuthn challenge for this action without modifying the store.
     #[arg(long)]
     pub(crate) challenge: bool,
@@ -1406,10 +1407,10 @@ pub(crate) enum OwnerAction {
         #[command(flatten)]
         auth: OwnerAuthArgs,
     },
-    /// Add a rank-1 owner-device credential.
+    /// Add a rank-1 owner key.
     AddDevice {
-        /// Human label for this owner device.
-        #[arg(long, default_value = "owner-device")]
+        /// Human label for this primary device.
+        #[arg(long, default_value = "primary-device")]
         label: String,
         /// Target device Ed25519 key (64 hex chars; defaults to this device).
         #[arg(long, value_name = "HEX")]

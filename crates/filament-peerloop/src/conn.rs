@@ -1685,6 +1685,7 @@ impl Conn {
             l.transport = Some(t.clone());
             l.presence = Presence::Ready;
         }
+        self.note_link_connected(pid);
         // A promotion's lead end may have authenticated before its channel
         // opened; the transfer it is about to start must ride the gate.
         self.gate_for_promotion(pid);
@@ -1900,6 +1901,7 @@ impl Conn {
         // KnownPeer call sites, NOT here, room discovery must keep working
         // between two processes of one machine (loopback self-send is the
         // first thing every new user tries).
+        self.builds.departed.remove(&peer_id);
         self.roster.insert(peer_id.clone(), v.clone());
         self.log.debug(&format!(
             "tunlion: ADOPT peer={peer_id} source={source:?} want_active={want_active}"
@@ -2143,14 +2145,30 @@ impl Conn {
         let Some(pid) = v["id"].as_str().filter(|p| !p.is_empty() && *p != self.my_id) else {
             return;
         };
+        self.builds.departed.remove(pid);
         self.roster.insert(pid.to_string(), v.clone());
+    }
+
+    /// `retire_sid` without raising the level: the retirement window stays
+    /// what the sid's history earned. For a ladder stop that says nothing
+    /// about the path (the sid left, or never offered).
+    pub(super) fn retire_sid_holding_level(&mut self, pid: &str) {
+        self.digest.suppressed_digest_adoptions.insert(pid.to_string());
+        let level = self.digest.retired_at.get(pid).map_or(0, |(_, level)| *level);
+        self.digest.retired_at.insert(pid.to_string(), (Instant::now(), level));
     }
 
     /// The sid `pid` sent us a signal: it is there. Lift its retirement.
     pub fn note_sid_contact(&mut self, pid: &str) {
+        self.builds.departed.remove(pid);
         self.digest.retired_at.remove(pid);
         if self.digest.suppressed_digest_adoptions.remove(pid) {
             self.log.debug(&format!("tunlion: retired sid {pid} signalled, adoptable again"));
+            // A retired sid that signals starts a fresh ladder. Only here:
+            // contact from a sid mid-ladder (a dialer re-sends transport-offers
+            // every few seconds) must not reset the ladder's own counts.
+            self.builds.no_offer_once.remove(pid);
+            self.builds.detour_attempts.remove(pid);
         }
     }
 
@@ -2389,6 +2407,19 @@ impl Conn {
             self.retire_direct_ownership(pid, attempt);
         }
         let old = self.links.remove(pid);
+        if old.is_some() {
+            // Its lockdown waiters wake now, and what it said of its lockdown
+            // goes with it.
+            crate::lockdown_remote::forget_link(pid);
+            // The ladder's marks end with the link that earned them, so a
+            // later link for the sid starts its own ladder. A stuck rebuild
+            // carries the no-offer count across (StuckEpisode), and a direct
+            // detour still pending keeps the rung it started from.
+            self.builds.no_offer_once.remove(pid);
+            if !self.direct_pending.contains_key(pid) {
+                self.builds.detour_attempts.remove(pid);
+            }
+        }
         if self.is_active(pid) {
             self.active = None;
         }
@@ -2713,6 +2744,11 @@ impl Conn {
         if self.link_carries(pid) {
             return false;
         }
+        // An attempt toward it is still standing: its retry ladder ends at the
+        // next rung instead of rebuilding toward a sid that left.
+        if self.links.contains_key(pid) {
+            self.builds.departed.insert(pid.to_string());
+        }
         self.direct.webrtc_only.remove(pid);
         self.direct.cooldown_hinted.remove(pid);
         let removed = self.roster.remove(pid).is_some();
@@ -2769,6 +2805,7 @@ impl Conn {
         // C26: collect the announcement, print after the borrow ends so the
         // roster can read every link.
         let mut announce: Option<(&'static str, Tone, &'static str)> = None;
+        let mut connected = false;
         match s {
             "connected" => {
                 if l.presence == Presence::Reconnecting {
@@ -2776,6 +2813,7 @@ impl Conn {
                 }
                 l.presence = Presence::Ready;
                 l.attempts = 0;
+                connected = true;
             }
             "disconnected" => {
                 let grace = if away {
@@ -2805,9 +2843,20 @@ impl Conn {
             }
             _ => {}
         }
+        if connected {
+            self.note_link_connected(pid);
+        }
         if let Some((mark, tone, note)) = announce {
             self.log.say(&self.roster(pid, mark, tone, note, "peer"));
         }
+    }
+
+    /// The link to `pid` connected: the sid is there and its negotiation
+    /// worked, so the stuck ladder's per-sid marks no longer apply.
+    pub(super) fn note_link_connected(&mut self, pid: &str) {
+        self.builds.departed.remove(pid);
+        self.builds.no_offer_once.remove(pid);
+        self.builds.detour_attempts.remove(pid);
     }
 
     /// A peer's socket died. Drop its link; if it was the active target, open

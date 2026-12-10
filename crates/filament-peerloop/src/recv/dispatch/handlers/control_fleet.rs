@@ -559,6 +559,13 @@ impl RecvLoop<'_> {
                         // (StoreDone::FleetIndexed), which sends it then.
                         if fresh {
                             crate::lan_glue::hello_if_proven(conn, &pid);
+                            // This device's lockdown, for its sibling's
+                            // devices list: information only.
+                            if let Some(t) = conn.transport_of(&pid) {
+                                let _ = t
+                                    .send_control(&crate::lockdown_remote::state_frame(crate::access_gate::lockdown()))
+                                    .await;
+                            }
                         }
                         if fresh {
                             // Proven petname when we have one; otherwise
@@ -1281,6 +1288,8 @@ impl RecvLoop<'_> {
         pid: String,
         v: Value,
     ) {
+        let proved = self.peer_device_key(&pid);
+        let self_key = self.host.device_pubkey_bytes();
         let RecvLoop {
             ref log,
             ref mut ports,
@@ -1306,13 +1315,27 @@ impl RecvLoop<'_> {
                 // this key (rebuilt here, never trusted from the
                 // wire); a valid signature over anything else is a
                 // different statement and must not lapse the device.
-                if let Err(why) = ports.identity.verify_depart(&dpub_arr, msg, &sig_arr)
-                {
+                // And it is acted on only from a link that proved that very
+                // key, addressed to this owner, near now: a copy relayed by
+                // another peer, sent to another owner or replayed later is
+                // refused. Never about this device itself (self_guard).
+                let checked = ports.identity.verify_depart(&dpub_arr, msg, &sig_arr).and_then(|()| {
+                    if proved != Some(dpub_arr) {
+                        return Err("the link did not prove that device key");
+                    }
+                    crate::recv::membership::depart_is_current(
+                        &dpub_arr,
+                        msg,
+                        ports.identity.owner_pub_for_resources().as_ref(),
+                        filament_id::now_secs(),
+                    )
+                });
+                if let Err(why) = checked {
                     log.say(&format!(
                         "{} refused a depart request from {pid}: {why}",
                         log.paint(Tone::Warn, "!")
                     ));
-                } else {
+                } else if !crate::self_guard::refuse_claim_about(self_key.as_ref(), &dpub_arr, "depart request", &pid) {
                     // A locked read-modify-write of devices.json
                     // with an fsync: off the loop, in order
                     // (StoreLane). The ack goes out when it is

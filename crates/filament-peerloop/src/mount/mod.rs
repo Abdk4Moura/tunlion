@@ -64,7 +64,7 @@ pub async fn handle_mount_open(
         let who = verified.clone().unwrap_or_else(|| "<unverified>".into());
         let refusal = crate::refusal::Refusal::from_verdict(verdict, "mount", verified.clone());
         log.say(&format!("mount: refused for '{who}': {}", refusal.reason));
-        if let Some(device) = conn.authenticated_device_key(pid) {
+        if let Some(device) = conn.authenticated_device_key(pid).filter(|_| crate::refusal::files_a_request(Some(verdict.reason))) {
             host.enqueue_request_if_requestable(&who, device, "mount");
         }
         let _ = t.send_control(&refusal.close_frame(sid)).await;

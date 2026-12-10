@@ -47,7 +47,15 @@ must reproduce that model's decisions (`proofs/access_vectors.json`).
      owner proof. It **enrols** whoever presents it into the key's groups.
 
   Pairing a person or guest is device layer (the device signs it). Enrolling
-  into the mesh needs owner proof. Linking another mesh (verified by
+  into the mesh needs owner proof. Adding one of your own devices
+  (`tunlion add --for device`) asks for that proof once, when it joins: one
+  touch signs its `Enrol`. With no owner credential at hand, the `Enrol` waits
+  in the pending queue for `tunlion pending confirm`, once. Only a device
+  positively recorded as joined as yours is queued, or one you confirm is
+  yours at the prompt. The fleet certificate the join writes is not an
+  enrolment. On the joining device, nothing takes the owner's mesh unless its
+  person agrees at a prompt to join as one of that owner's devices; the
+  invitation's kind (yours, a person's, a runner) is signed. Linking another mesh (verified by
   fingerprint) needs owner proof. **Vouching** is a pair with an
   `introduced_by` field: B introduces A to C, C accepts, and the result is an
   ordinary direct A-C pair that names B and survives B. It is the only chaining.
@@ -84,9 +92,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    over every rule. Owner proof may switch a remote never **on** (that only
    narrows). Only the device itself switches it off, or a passkey grants a
    temporary exception (section 10).
-   - An owner device opens a shell by grant like any device, or by an
+   - A primary device opens a shell by grant like any device, or by an
      allowance (granting one prints a one-line warning); with neither its
-     refusal says it is an owner device.
+     refusal says it is a primary device.
    - **Yes if any rule allows it, unless that device switched it off.**
 6. Outside parties reach only granted, named, published services (or granted
    verbs), see nothing else, and **route nothing**. Inside
@@ -105,8 +113,8 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
    since a shell already reaches every one of them; a frozen device, or one
    the never switch shuts out of shell, gets nothing. A key-joined device
    (section 9) is an explicit-only peer: it reaches only what grants name. Each
-   device can switch to "only what I explicitly expose", and **owner devices
-   default to it** (so even ssh to an owner device over the mesh needs
+   device can switch to "only what I explicitly expose", and **primary devices
+   default to it** (so even ssh to a primary device over the mesh needs
    `tl share 22`).
    - **Enforcement point: the per-peer inbound filter**, part of the access
      engine, stateful. For a packet arriving from peer P:
@@ -134,8 +142,9 @@ from  phone          may  route 192.168.1.0/24  via  studio  until  revoked
      an object or a gossip exchange from a current member that was **enrolled
      with owner proof**. Key-joined devices do not count.
    - Devices in no mesh and one-shot users are exempt.
-   - A device with no real-time clock uses a time floor: the latest signed time
-     it holds.
+   - A device with no real-time clock uses a time floor: the latest time
+     signed by a live credential. No device's signed time (its own included)
+     moves it.
    - The device view shows "Outsiders paused since 14:02 (not heard from your
      devices)".
 
@@ -152,7 +161,7 @@ Any one of these is enough for routine work, and the phrase for the rest:
    key is the boundary and anything more is theatre (a self-hoster may opt in
    to requiring it). An iCloud-synced passkey counts as one key, and the UI
    says so.
-3. **Owner devices**: other chosen devices may hold an owner-device key,
+3. **Primary devices**: other chosen devices may hold an owner key,
    protected by their login.
 4. **Recovery phrase**, on paper, made at setup and kept forever. It is only
    for recovery, for handing the owner role to a new primary device, and for
@@ -164,16 +173,16 @@ Any one of these is enough for routine work, and the phrase for the rest:
 never where the key is held: the phrase is rank 3; passkeys rank 2 (the
 primary-device key is a passkey like any other, so a passkey on the phone or a
 second Mac ranks 2 too; "primary" names the device you work from, not a rule);
-owner-device keys rank 1.
+owner keys rank 1.
 
 - **No attestation.** `owner add-passkey HEX` accepts any P-256 public key. The
   rank-2 claim assumes you register hardware keys that need your presence (a
   secure enclave behind Touch ID, a phone passkey, a security key), not a
   software key from a file.
-- **Holding decides liveness.** A key held on a device (an owner-device key,
+- **Holding decides liveness.** A key held on a device (an owner key,
   or a passkey made in that device's hardware) counts for nothing while the
   device is cut, at any rank. So a rank-1 freeze of the primary (a stolen
-  laptop's owner-device key, say) suspends the primary key; the primary key's
+  laptop's owner key, say) suspends the primary key; the primary key's
   rank-2 freeze of that laptop then ends the rank-1 freeze, and the primary key
   counts again.
 - **Declarations decide rank and holder.** Each `Credential` add of a key is a
@@ -188,20 +197,20 @@ owner-device keys rank 1.
   this device (`owner add-passkey <HEX>`, `owner add-device --public-key`)
   therefore asks for the phrase, and refuses any other signer. A key's own
   declaration decides only where it agrees with a live key that added it, so
-  it never moves itself off the device its adder named. An owner-device key
+  it never moves itself off the device its adder named. An owner key
   added before keys declared themselves declares itself the next time its
   device runs `tunlion up`. So a thief cannot re-declare the stolen
   Mac's key as held elsewhere to escape a freeze of the Mac, cannot
   re-declare the owner's other keys, and a cut key's declarations make no
-  device an owner device.
-- **Holding a key makes an owner device.** A device that a live declaration
-  names as holding an owner key of any kind (an owner-device key, or a
-  hardware passkey made on it) is an owner device: explicit-only by default,
+  device a primary device.
+- **Holding a key makes a primary device.** A device that a live declaration
+  names as holding an owner key of any kind (an owner key, or a
+  hardware passkey made on it) is a primary device: explicit-only by default,
   and a shell there rests on a grant or an allowance, as on any device.
 
 - **Genesis.** Always the phrase. It is never removed and never added again.
 - **Adding and removing.** A credential is added only by a signer of at least
-  its rank, so the primary-device key adds passkeys and owner-device keys.
+  its rank, so the primary-device key adds passkeys and owner keys.
   **Only the phrase removes a rank-2 key** (a lost phone's passkey, or the
   primary key of a stolen Mac: that is recovery); rank 2 or 3 removes a rank-1
   key; a rank-1 key may add rank-1 keys but never remove one.
@@ -212,7 +221,7 @@ owner-device keys rank 1.
   with the keys it does not keep, before you sign. Nothing else the removed key declared
   counts, whenever it was signed: a key it adds later never counts. When a key
   is removed more than once, a key counts only if every removal keeps it. A
-  passkey's removal of an owner-device key stands until the phrase removes
+  passkey's removal of an owner key stands until the phrase removes
   that passkey.
 - **Evaluation.** Ranks are evaluated one at a time (rank 3, then 2, then 1),
   so nothing is circular.
@@ -242,7 +251,7 @@ is a passkey like any other: rank 2, held on that Mac, no protocol change.
 `tunlion owner add-passkey` with no key on macOS creates it (one phrase entry,
 because adding a credential is a credential add) and records the key's own
 declaration with one touch. After that, every routine owner action on that Mac
-asks "Confirm with Touch ID? [Y/n]" before the owner-device key and the phrase.
+asks "Confirm with Touch ID? [Y/n]" before the owner key and the phrase.
 
 The assertion is WebAuthn-shaped, so every device verifies it with the same
 verifier as a real passkey. Three honest notes:
@@ -278,7 +287,23 @@ signs as a batch:
   installed, it performs the passkey ceremony itself through platform APIs.
 - The browser path depends on the `tunlion.autumated.com` origin page (or a
   self-hoster's domain); native apps and security keys do not. Open for the
-  owner: whether that origin moves to tunlion.com, the site (section 20).
+  owner: whether that origin moves to tunlion.com, the site (section 20). That
+  page is not built yet; when it is, it asks with `userVerification:
+  "required"`, because every device refuses a passkey signature that carries
+  a touch without user verification (a PIN, fingerprint or face).
+- A security key or a phone is a roaming key: a passkey held on no device,
+  added once with the phrase and usable from any device. A security key is
+  created with credProtect level 3 and its PIN; one that reports neither is
+  refused when it is added.
+- A stored, integrity-valid restriction always stands. Objects a device
+  already holds that a newer rule refuses (a passkey signature with a touch
+  but no user verification, from before that was required) do not stop its
+  store from opening: those that only take authority away (revocations,
+  removals, freezes, nevers, key revocations, departures) still count on
+  their signature, together with the key declarations their signer rests on;
+  those that grant are ignored. A credential removal that keeps keys counts
+  as a grant here. New ones arriving by gossip
+  are refused, whatever they do.
 - A device marked "only accept decisions made on this device" (opt-in, for
   shared or family machines) refuses remote grants, exceptions and remote
   nevers, but still honours freeze and removal.
@@ -464,11 +489,11 @@ Recent
 Change: tl block studio shell · tl unblock studio shell · tl freeze studio
 ```
 
-An owner device's lines:
+A primary device's lines:
 
 ```
-Open a shell   nobody · an owner device opens a shell only by grant
-Ports          only what you share (owner devices default to explicit)
+Open a shell   nobody · a primary device opens a shell only by grant
+Ports          only what you share (primary devices default to explicit)
 ```
 
 People (paired persons, guests, linked meshes) are shown apart from your
@@ -586,12 +611,25 @@ its use count and expiry. It is a first-class way to join, alongside the code.
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.
   - **Ephemeral** means the enrolment ends when the device leaves: on
-    `tunlion down`, or after 30 minutes unheard by any owner-enrolled member.
-    That member signs the departure, and the enrolment ends at its time. A
-    departure is honoured only by a device that has not heard the member after
-    the record's time, so a member that slept while others kept hearing the
-    lease cannot end it; cross-member liveness is not gossiped yet, and a
-    device that never heard the member honours the record locally.
+    `tunlion down`, or after 30 minutes unheard. An owner-enrolled member
+    that has watched for 30 minutes, awake and online (the watch starts
+    again on waking, on signaling coming back and on regaining links),
+    without hearing the device signs a departure (`Left`). Contact on a
+    link where the device proved its key counts as hearing it, even when the
+    link is then refused, fails or backs off, and the stamp outlives the
+    link. A claim (a key a peer only names, a presence name) is not contact,
+    and an attempt refused before any key was proved names no device: that
+    coverage gap is accepted. Stamps and judgements use one clock, the
+    device's effective one. A member records a departure again only once its
+    earlier record no longer stands (it has heard the device since). The record is advisory, a member's claim
+    about another device: it changes only how a device that holds it treats
+    the lease, and only when that device has not heard the lease since the
+    record's time and has itself gone 30 minutes without hearing it (by its
+    own evidence). It never ends the lease in the lease's own view: there
+    the membership ends only by its own `tunlion down`, its key's expiry or
+    revocation, or an owner removal or freeze (of it or of its recorder). A
+    record dated ahead of the receiver's clock is refused. Cross-member
+    liveness (signed "heard" attestations) is not gossiped yet.
 - **Scope.** Key-joined devices belong only to the key's groups: not to
   Everyone, not to the mesh as a group. They are explicit-only peers (rule 6),
   never count as "heard from the mesh", and get no history gossip. A key never
@@ -621,15 +659,21 @@ its use count and expiry. It is a first-class way to join, alongside the code.
     a fresh key; ephemeral leases simply redeem again.
   - The model stands in a string for the signature; PR 3's tests use real
     signatures and real verification for every redemption case.
-- **Use counts** are settled by recorder time, never by an order an attacker
-  can grind: a device is admitted when fewer than the key's count of devices
-  redeemed before it (equal times are both admitted).
+- **Use counts** are settled first by when the judging device first held
+  each redemption, then by recorder time, never by an order an attacker can
+  grind: a device is admitted when fewer than the key's count of devices came
+  before it (equal times are both admitted). A redemption a device holds later
+  never displaces one it already admitted (FIRST-SIGHT). A redemption whose
+  sight was never written is stamped when the store opens, after every kept
+  sight, and a missing sight otherwise reads as latest: it displaces nobody.
   - **Residual, stated:** a stolen owner-enrolled recorder plus a leaked
     one-use token can game recorder time (backdate its own record) until that
     recorder is cut. Freezing it ends this.
   - **Surplus.** During a partition two members may each admit the last use.
-    When their records meet, the later device's enrolment lapses: it is told
-    "this key was used up" and its sessions end.
+    When their records meet, each device keeps the admission it saw first;
+    a device that sees both at once settles by recorder time, and there the
+    later one's enrolment lapses: it is told "this key was used up" and its
+    sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
 - **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
@@ -681,9 +725,15 @@ Answering it creates the grant.
 - **Lockdown** is the target's own state and is checked before any route. A
   request sees the request verbs: shell and folders get no card, files are
   allowed, and an answer made meanwhile is recorded and usable when lockdown
-  ends. The rest of lockdown (exec, forwarding, cutting open sessions) belongs
-  to the engine and W6, not this model. No incoming answer and no remote
-  approval switches it off.
+  ends. No incoming answer and no remote approval switches it off. In the
+  engine (LOCKDOWN), lockdown is the device's own setting (`tunlion set
+  lockdown on`, local only, written by no object): it refuses every inbound
+  ask but files (shell and exec, folders and every sync, every connect, every
+  route through it, temporary access), ends every served session before `tunlion
+  set lockdown on` returns, and leaves files, relay transit and the device's own outbound asks
+  alone. Turning it off takes the owner's approval from a person at the device
+  (a passkey or the recovery phrase over a fresh daemon challenge; never the
+  owner key held in a file): `tunlion set lockdown off`.
 - **Expiry and re-asking.** A request lives 24 h, 1 h for a shell ask, counted
   from when that request was made; a re-ask supersedes the old one and restarts
   the clock; an answer after its TTL counts for nothing.
@@ -727,9 +777,9 @@ Allow it anyway for 1 hour with Touch ID? [Y/n]
 ✓ Shell open · studio allows this for 1 hour (made with your Mac's key)
 ```
 
-- **Shell into an owner device** is off by default and stays discouraged, not
-  impossible: an ordinary shell grant from the owner device (or an allowance)
-  lets a named device in, with a single plain warning, and the owner device
+- **Shell into a primary device** is off by default and stays discouraged, not
+  impossible: an ordinary shell grant from the primary device (or an allowance)
+  lets a named device in, with a single plain warning, and the primary device
   shows that it is open (`status` and the window) until it is revoked or ends:
 
 ```
@@ -880,6 +930,7 @@ verify path.
 | `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
+| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view; ends only the device it names) | departed device's key, time (refused when ahead of the receiver's clock) |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |
@@ -902,7 +953,7 @@ engine:
   step) is checked against per-decision invariants. These cover:
   - freeze, including a strip check: deleting what a cut device's keys, and keys
     they added, signed changes nothing;
-  - never, owner shell, explicit-only owner devices and key-joined peers;
+  - never, owner shell, explicit-only primary devices and key-joined peers;
   - no chaining, cascade, fail-closed;
   - grant witnesses, including route prefixes;
   - revoke (a strip check);
@@ -975,7 +1026,7 @@ No compatibility is kept; there are no other users.
 | Invitation files (`add --for … --out`, `join --invite-file`) and their joined-device refusals and hints | codes (short or long) and auth keys |
 | Roster v1 and DeviceCert v1 | `Enrol`, `Remove`, `Freeze`, credentials |
 | The ask/requests store | `Request` / `Answer` objects |
-| `identity.ed25519` on an online server | passkeys, owner devices, phrase on paper |
+| `identity.ed25519` on an online server | passkeys, primary devices, phrase on paper |
 | Helpers (and the earlier "admin" role) | nothing: passkeys make them unnecessary; runners join by auth key |
 | The "multiple primaries" design | this document |
 | The PIN/PAKE gate, 2-of-3 voting, keep-list timelines, `tl why`, built-in groups, yearly renewals, attestation and key badges, "most restrictive wins", a general "two stories" claim | cut |

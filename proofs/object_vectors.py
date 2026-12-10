@@ -196,7 +196,7 @@ def make(kind, body, sk, pub):
 VERBS = ("files", "folders", "shell")
 OWNER = {"mesh", "meshname", "cred_add", "cred_rm", "enrol", "remove", "freeze", "unfreeze", "tag", "svctag", "link",
          "never", "exception", "authkey", "keyrevoke", "batch"}
-DEVICE = {"pair", "publish", "history", "request", "left", "redeem"}
+DEVICE = {"pair", "publish", "history", "request", "left", "redeem", "owner_ask"}
 EITHER = {"grant", "revoke", "answer"}
 CRED_KINDS = {"genesis", "cred_add", "cred_rm"}
 RANK = {"phrase": 3, "passkey": 2, "device": 1}
@@ -235,6 +235,10 @@ SCHEMA = {
     "answer": [("request", "hash", 1), ("scope", "grantmade", 0)],
     "history": [("seq", "uint", 1), ("at", "uint", 1), ("subject", "dev", 1), ("verb", "text", 1),
                 ("outcome", "text", 1), ("prev", "hash", 1)],
+    # an ask for the owner's phone: exactly one of the object it will publish,
+    # as [kind, body] of a kind an owner credential signs, or lockdown off
+    "owner_ask": [("at", "uint", 1), ("nonce", "nonce16", 1), ("object", "askobj", 0),
+                  ("lockdown_off", "lockoff", 0)],
 }
 
 
@@ -264,6 +268,16 @@ def check_type(v, ty):
         ok = is_bytes(v, 8)
     elif ty == "sig64":
         ok = is_bytes(v, 64)
+    elif ty == "nonce16":
+        ok = is_bytes(v, 16)
+    elif ty == "askobj":
+        if not (isinstance(v, list) and len(v) == 2 and v[0] in SCHEMA and v[0] in OWNER | EITHER):
+            raise Refused("malformed")
+        check_fields(v[1], SCHEMA[v[0]])
+        if v[0] == "cred_rm" and v[1]["key"] in v[1].get("keep", []):
+            raise Refused("malformed")
+    elif ty == "lockoff":
+        check_fields(v, [("challenge", "hash", 1), ("device", "dev", 1)])
     elif ty == "uint":
         ok = isinstance(v, int) and not isinstance(v, bool) and v < 1 << 64
     elif ty == "port":
@@ -365,6 +379,8 @@ class Store:
         check_type(signer, "pk")
         check_fields(body, SCHEMA[kind])
         if kind == "cred_rm" and body["key"] in body.get("keep", []):
+            raise Refused("malformed")
+        if kind == "owner_ask" and ("object" in body) == ("lockdown_off" in body):
             raise Refused("malformed")
         h = obj_hash(kind, body, signer)
         if h in self.objs:
@@ -536,6 +552,14 @@ def samples():
     add("cred-rm", "cred_rm", {"key": ed(OKMAC_PUB)}, P)
     keep = sorted([ed(ANA_PUB), ed(X1_PUB)], key=enc)
     add("cred-rm-keep", "cred_rm", {"key": ed(OKMAC_PUB), "keep": keep}, P)
+    # "Ask my phone": mac asks the owner's phone to sign adding x1, then to
+    # turn lockdown off on mac; the phone's device key declines the first.
+    ask = add("owner-ask-enrol", "owner_ask", {"at": NOW, "nonce": bytes(range(16)),
+                                               "object": ["enrol", {"device": X1_PUB}]}, (MAC, MAC_PUB))
+    add("owner-ask-lockdown-off", "owner_ask", {"at": NOW + 60, "nonce": bytes(range(16, 32)),
+                                                "lockdown_off": {"challenge": bytes(range(32)), "device": MAC_PUB}},
+        (MAC, MAC_PUB))
+    add("owner-ask-declined", "answer", {"request": ask}, (POP, POP_PUB))
     return out
 
 
@@ -606,6 +630,22 @@ def refusals():
     bad("request-names-intro", make("request", {"grant": {"from": ["device", ANA_PUB], "verb": ["files"],
                                                           "target": ["device", POP_PUB], "intro": bytes(32)},
                                                 "at": NOW}, ANA, ANA_PUB), "malformed")
+    N16 = bytes(16)
+    enrol = ["enrol", {"device": X1_PUB}]
+    lock = {"challenge": bytes(32), "device": MAC_PUB}
+    bad("owner-ask-both", make("owner_ask", {"at": NOW, "nonce": N16, "object": enrol, "lockdown_off": lock},
+                               MAC, MAC_PUB), "malformed")
+    bad("owner-ask-neither", make("owner_ask", {"at": NOW, "nonce": N16}, MAC, MAC_PUB), "malformed")
+    bad("owner-ask-nested", make("owner_ask", {"at": NOW, "nonce": N16, "object": [
+        "owner_ask", {"at": NOW, "nonce": N16, "object": enrol}]}, MAC, MAC_PUB), "malformed")
+    bad("owner-ask-device-kind", make("owner_ask", {"at": NOW, "nonce": N16, "object": [
+        "left", {"device": X1_PUB, "at": NOW}]}, MAC, MAC_PUB), "malformed")
+    bad("owner-ask-genesis", make("owner_ask", {"at": NOW, "nonce": N16, "object": [
+        "genesis", {"cred": {"kind": "phrase", "key": ed(MAC_PUB), "label": "x"}}]}, MAC, MAC_PUB), "malformed")
+    bad("owner-ask-short-nonce", make("owner_ask", {"at": NOW, "nonce": bytes(15), "object": enrol},
+                                      MAC, MAC_PUB), "malformed")
+    bad("owner-ask-lockdown-extra", make("owner_ask", {"at": NOW, "nonce": N16, "lockdown_off": dict(lock, why=1)},
+                                         MAC, MAC_PUB), "malformed")
     bad("route-v6-zero-host-bits", make("grant", {"from": ["all"], "verb": ["route", bytes(15) + b"\x01", 0],
                                                   "target": ["all"]}, *P), "malformed")
     return out

@@ -363,7 +363,8 @@ pub struct AgreementEngine {
 /// win over it (design rule 5). `verb` is `None` for a port, which no never
 /// switch covers. No access store: no freeze or never can exist, nothing to
 /// refuse. A store that exists but cannot be read, or a store without a
-/// device key to ask it with: refused.
+/// device key to ask it with: refused. This device's lockdown refuses every
+/// verb but files before any of that.
 pub(crate) fn agreement_veto(
     host: &dyn HostServices,
     access: &crate::access_store::SharedAccessStore,
@@ -376,6 +377,12 @@ pub(crate) fn agreement_veto(
     // A key this device forgot or revoked in place refuses before the store.
     if host.cert_revoked_for(Some(peer)) {
         return Some(Reason::Freeze);
+    }
+    // Lockdown refuses temporary access too, with or without a store: every
+    // verb but files, and a port (`None`). The revoke watch re-asks, so
+    // turning it on ends a live temporary session.
+    if crate::access_gate::lockdown() && verb != Some(Verb::Files) {
+        return Some(Reason::Lockdown);
     }
     let dir = host.config_dir();
     if dir.as_os_str().is_empty() || !PersistentAccessStore::has_files(&dir) {
@@ -415,9 +422,19 @@ async fn vetoed_later(
     peer: [u8; 32],
     verb: Option<tunlion_access::Verb>,
 ) {
-    let every = host.revoke_recheck_interval().max(std::time::Duration::from_millis(50));
+    // At most a second apart: a temporary session served outside the daemon
+    // (a foreground `pair`) is told about lockdown by nobody, and reads the
+    // settings file again here.
+    let every = host
+        .revoke_recheck_interval()
+        .min(std::time::Duration::from_secs(1))
+        .max(std::time::Duration::from_millis(50));
+    let mut served = crate::access_gate::ServedSession::begin();
     loop {
-        tokio::time::sleep(every).await;
+        tokio::select! {
+            _ = tokio::time::sleep(every) => {}
+            _ = served.lockdown_began() => {}
+        }
         if agreement_veto(host, access, &peer, verb).is_some() {
             return;
         }
@@ -2200,6 +2217,31 @@ mod tests {
         );
     }
 
+    /// Lockdown vetoes temporary access with and without a store: every verb
+    /// but files, and a port. The flag is per test thread (access_gate).
+    #[test]
+    fn lockdown_vetoes_temporary_access_with_or_without_a_store() {
+        use tunlion_access::{Reason, Verb};
+        let access = crate::access_store::SharedAccessStore::new();
+        let me = [1; 32];
+        let them = [2; 32];
+        let (_mesh, host) = store_host(me, &[them]);
+        crate::access_gate::set_lockdown(true);
+        let no_store: Vec<_> = [Some(Verb::Shell), Some(Verb::Folders), None, Some(Verb::Files)]
+            .into_iter()
+            .map(|v| agreement_veto(&crate::host::NoHost, &access, &them, v))
+            .collect();
+        let with_store: Vec<_> = [Some(Verb::Shell), Some(Verb::Folders), None, Some(Verb::Files)]
+            .into_iter()
+            .map(|v| agreement_veto(&host, &access, &them, v))
+            .collect();
+        crate::access_gate::set_lockdown(false);
+        let want = vec![Some(Reason::Lockdown), Some(Reason::Lockdown), Some(Reason::Lockdown), None];
+        assert_eq!(no_store, want, "no store");
+        assert_eq!(with_store, want, "with a store");
+        assert_eq!(agreement_veto(&host, &access, &them, Some(Verb::Shell)), None, "lockdown off");
+    }
+
     #[test]
     fn a_freeze_vetoes_every_resource_and_never_vetoes_its_verb() {
         use tunlion_access::{Reason, Verb};
@@ -2252,6 +2294,74 @@ mod tests {
             e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await,
             Err(AccessError::Refused)
         );
+    }
+
+    /// The reviewer's case: a claim code issued (offered and accepted) before
+    /// lockdown, claimed after `tunlion set lockdown on` wrote the settings
+    /// file, is refused. The serving process is told nothing: it reads the
+    /// file again on its own.
+    #[cfg(feature = "forward-server")]
+    #[tokio::test]
+    async fn a_claim_code_issued_before_lockdown_is_refused_after_it() {
+        let host_key = key(); let me = peer(&host_key).public_key();
+        let k = key(); let them = peer(&k).public_key();
+        let (_mesh, host) = store_host(me, &[them]);
+        let config = host.dir.join("config");
+        std::fs::write(&config, "relay auto\n").unwrap();
+        crate::access_gate::set_lockdown_file(config.clone());
+        let e = AgreementEngine::new(me, Vec::new());
+        let now = host.now_secs();
+        let scope = AccessSpec {
+            services: vec![ServiceAccess { id: "echo".into(), target: "127.0.0.1:9".parse().unwrap(), protocol: ServiceProtocol::Tcp }],
+            ..AccessSpec::default()
+        };
+        let s = e.offer(peer(&k), "echo", scope, Lifetime::UntilEnded, now + 60, now).unwrap();
+        accept(&e, &s, &k, now);
+        std::fs::write(&config, "relay auto\nlockdown on\n").unwrap();
+        crate::access_gate::refresh_lockdown();
+        let (_, mut stream) = tokio::io::duplex(64);
+        let got = e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await;
+        // Editing the file back to off changes nothing: turning lockdown off
+        // takes the owner's approval.
+        std::fs::write(&config, "relay auto\nlockdown off\n").unwrap();
+        crate::access_gate::refresh_lockdown();
+        let still = crate::access_gate::lockdown();
+        crate::access_gate::approve_lockdown_off();
+        assert_eq!(got, Err(AccessError::Refused), "claimed under lockdown");
+        assert!(still, "a settings-file edit to off is ignored without the owner's approval");
+        let (_, mut stream) = tokio::io::duplex(64);
+        assert_ne!(
+            e.serve_tcp(&s.id, 1, peer(&k), "echo", &mut stream, &host).await,
+            Err(AccessError::Refused),
+            "lockdown off: the claim serves again"
+        );
+    }
+
+    /// A live temporary session ends when the settings file turns lockdown
+    /// on, without anyone telling the serving process (the recheck re-reads it).
+    #[tokio::test]
+    async fn the_recheck_ends_a_live_agreement_when_the_settings_file_locks_down() {
+        let me = [1; 32];
+        let them = [2; 32];
+        let (_mesh, host) = store_host(me, &[them]);
+        let config = host.dir.join("config");
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        crate::access_gate::set_lockdown_file(config.clone());
+        let access = crate::access_store::SharedAccessStore::new();
+        let watch = vetoed_later(&host, &access, them, Some(tunlion_access::Verb::Shell));
+        tokio::pin!(watch);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut watch).await.is_err(),
+            "not locked down: the recheck keeps the session"
+        );
+        std::fs::write(&config, "lockdown on\n").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut watch)
+            .await
+            .expect("the recheck must see the settings file within its cadence");
+        assert_eq!(crate::access_gate::read_lockdown_file(&config), (true, None));
+        std::fs::write(&config, "lockdown maybe\n").unwrap();
+        let (on, problem) = crate::access_gate::read_lockdown_file(&config);
+        assert!(!on && problem.is_some(), "an invalid value counts as off, and says why");
     }
 
     /// The recheck: a live serve re-asks on the host's cadence and ends when a

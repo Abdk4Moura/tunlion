@@ -564,7 +564,9 @@ impl IdentityService {
             return None;
         }
         let device_pub = self.overlay.public_key_bytes().ok()?;
-        let msg = crate::recv::membership::depart_message(&device_pub);
+        // Addressed to the owner this device joined, at this moment.
+        let owner = DeviceCert::from_json(&record["cert"])?.user_pub;
+        let msg = crate::recv::membership::depart_message(&device_pub, &owner, now_secs());
         let sig = self.overlay.sign(msg.as_bytes()).ok()?;
         Some(json!({
             "type": "depart",

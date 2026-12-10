@@ -947,7 +947,7 @@ def main():
                     help="1: build main's new tip on idle runners when main moves")
     ap.add_argument("--lease-ref", default=os.environ.get("WARM_POOL_LEASE_REF", "ci/tunlion-worker-cache-20261020"))
     ap.add_argument("--host-name", default=os.environ.get("WARM_POOL_HOST_NAME", ""),
-                    help="owner device the leases send back to; names the leases ci-worker-<host>-N (required for run)")
+                    help="device the leases send back to; names the leases ci-worker-<host>-N (required for run)")
     ap.add_argument("--exclude", default=r"^(dependabot/|ci/devloop-results|gh-pages$)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
@@ -975,7 +975,7 @@ def main():
         print("requested:", a.cmd, "(the service applies it within a second)")
         return 0
     if not a.host_name:
-        ap.error("run needs the owner device name: set WARM_POOL_HOST_NAME (in pool.env) or pass --host-name")
+        ap.error("run needs the name of the device the leases send back to: set WARM_POOL_HOST_NAME (in pool.env) or pass --host-name")
     pool = Pool(a)
     signal.signal(signal.SIGTERM, lambda *_: pool.stop.set())
     signal.signal(signal.SIGINT, lambda *_: pool.stop.set())

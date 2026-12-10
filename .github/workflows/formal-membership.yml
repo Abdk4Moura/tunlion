@@ -1,0 +1,58 @@
+# Formal proof of the membership and identity core (proofs/formal/).
+#
+# proofs/formal/membership.ivy proves, for any number of devices and steps,
+# that no peer-signed departure ends a device's own membership, that a
+# departure counts only with the viewer's own liveness evidence, that refusal
+# is not silence, and that destruction needs an owner signature. check.sh also
+# requires every mutant to fail and the design at d109ccafc to show a trace.
+# See proofs/formal/MAPPING.md.
+
+name: Formal membership
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "proofs/formal/**"
+      - "crates/tunlion-access/src/engine.rs"
+      - "crates/filament-peerloop/src/access_store.rs"
+      - "crates/filament-peerloop/src/authkey_access.rs"
+      - "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs"
+      - ".github/workflows/formal-membership.yml"
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "proofs/formal/**"
+      - "crates/tunlion-access/src/engine.rs"
+      - "crates/filament-peerloop/src/access_store.rs"
+      - "crates/filament-peerloop/src/authkey_access.rs"
+      - "crates/filament-peerloop/src/recv/dispatch/phases/upkeep.rs"
+      - ".github/workflows/formal-membership.yml"
+  workflow_dispatch: {}
+
+concurrency:
+  group: formal-membership-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ivy:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          # ms-ivy ships no wheel for 3.12 or later.
+          python-version: "3.10"
+      - name: Install Ivy
+        # Pinned to the versions the proof was checked with.
+        run: python3 -m pip install --quiet "ms-ivy==1.8.26" "z3-solver==5.5.0.0"
+      - name: Prove the fixed design, kill the mutants, find the current-design traces
+        run: bash proofs/formal/check.sh "$RUNNER_TEMP/formal-out"
+      - name: Keep the tool output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: formal-membership-out
+          path: ${{ runner.temp }}/formal-out

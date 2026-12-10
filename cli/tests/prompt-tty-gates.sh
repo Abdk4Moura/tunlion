@@ -13,7 +13,7 @@
 #       typed shown, and stdout (T) is the token and nothing else
 #   P2  the same prompt with stdout on the terminal: one prompt, nothing typed
 #       shown, the token printed once
-#   P3  a visible line prompt ("[Y/n]", owner-device key) with stdout
+#   P3  a visible line prompt ("[Y/n]", owner key) with stdout
 #       captured: one prompt line, the typed answer shown once, T the token
 #   P4  Esc cancels the hidden prompt: non-zero exit, nothing on stdout, one
 #       prompt line
@@ -44,8 +44,8 @@ tmux -V
 mkdir -p "$WORK/bin" "$WORK/home"
 ln -s "$BIN" "$WORK/bin/tunlion"
 
-# Two owner stores: H signs with the phrase only, V also holds an owner-device
-# key, so key create asks "[Y/n]" first.
+# Two owner stores: H signs with the phrase only, V also holds an owner key
+# on the device, so key create asks "[Y/n]" first.
 store() { # store NAME [setup flags...]
   local d="$WORK/$1"
   env HOME="$WORK/home" TUNLION_CONFIG_DIR="$d" "$BIN" init --name "pt-$1" --recovery-file "$WORK/$1.rec" --yes --no-background \
@@ -54,7 +54,7 @@ store() { # store NAME [setup flags...]
     >"$WORK/$1-setup.log" 2>&1 || { echo "setup: owner setup $1 failed"; cat "$WORK/$1-setup.log"; exit 2; }
 }
 store H
-store V --owner-device
+store V --primary-device
 PHRASE=$(tr -s ' \n' ' ' <"$WORK/H.phrase" | sed 's/^ *//; s/ *$//')
 [ "$(echo "$PHRASE" | wc -w)" -eq 12 ] || { echo "setup: no 12-word phrase"; exit 2; }
 W1=$(echo "$PHRASE" | cut -d' ' -f1-3)
@@ -95,7 +95,7 @@ wait_for() { # wait_for REGEX SECONDS
   return 1
 }
 # Checks read the raw capture; only what is printed is redacted (a phrase
-# word can be part of the prompt's own text, "own" in "owner-device").
+# word can be part of the prompt's own text, "own" in "owner key").
 count() { raw | grep -cF -- "$1"; }
 KC="tunlion key create --group ci --reusable --expires 1d"
 PROMPT="Enter 12-word recovery phrase:"
@@ -149,9 +149,9 @@ verdict 'grep -q "^rc=0" "$WORK/p2.cap" && [ "$(grep -cE "^tlk_[A-Za-z0-9_-]+$" 
 
 echo "== P3: a visible line prompt, stdout captured"
 pane_start V
-YN="Sign with this device's owner-device key? [Y/n]:"
+YN="Sign with this device's owner key? [Y/n]:"
 run "T=\$($KC); printf 'rc=%s\\n' \$?; printf '%s' \"\$T\" > $WORK/p3.out"
-wait_for "owner-device key\\?" 30; on_top "  Sign with this"
+wait_for "owner key\\?" 30; on_top "  Sign with this"
 type_line "yes"; sleep 0.5
 key Enter; wait_for "^rc=" 30
 raw > "$WORK/p3.cap"; cap
@@ -173,7 +173,7 @@ verdict 'grep -qE "^rc=[1-9][0-9]* len=0$" "$WORK/p4.cap" && [ "$(count "$PROMPT
 echo "== P5: a wrapped answer on a 30-column pane"
 pane_start V 30
 run "T=\$($KC); printf 'rc=%s\\n' \$?; printf '%s' \"\$T\" > $WORK/p5.out"
-wait_for "owner-device" 30; sleep 0.3; on_top "  Sign with this"
+wait_for "Sign with this" 30; sleep 0.3; on_top "  Sign with this"
 type_line "yes$(printf 'q%.0s' $(seq 1 40))"; sleep 0.3
 for _ in $(seq 1 40); do key BSpace; done; sleep 0.3
 key Enter; wait_for "^rc=" 30

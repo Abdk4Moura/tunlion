@@ -121,14 +121,18 @@ pub const NOTIFICATIONS_TURN_ON: &str = "Turn them on in System Settings…";
 fn seen(now: u64, t: Option<u64>) -> String {
     // 0 is "never seen" (an older `devices --json` wrote 0), not 1970.
     let Some(t) = t.filter(|t| *t > 0) else { return "offline".into() };
+    // The devices view's words (W7): "last seen 3 hours ago".
     let d = now.saturating_sub(t);
-    if d < 3600 {
-        format!("seen {}m ago", (d / 60).max(1))
-    } else if d < 86400 {
-        format!("seen {}h ago", d / 3600)
-    } else {
-        format!("seen {}d ago", d / 86400)
-    }
+    let ago = match d {
+        0..=59 => "just now".to_string(),
+        60..=119 => "1 minute ago".into(),
+        120..=3599 => format!("{} minutes ago", d / 60),
+        3600..=7199 => "1 hour ago".into(),
+        7200..=86_399 => format!("{} hours ago", d / 3600),
+        86_400..=172_799 => "1 day ago".into(),
+        _ => format!("{} days ago", d / 86_400),
+    };
+    format!("last seen {ago}")
 }
 
 fn route_word(r: &Option<String>) -> &'static str {
@@ -567,7 +571,7 @@ mod tests {
     fn never_seen_is_offline_not_1970() {
         assert_eq!(seen(1_800_000_000, Some(0)), "offline");
         assert_eq!(seen(1_800_000_000, None), "offline");
-        assert_eq!(seen(1_800_000_000, Some(1_800_000_000 - 120)), "seen 2m ago");
+        assert_eq!(seen(1_800_000_000, Some(1_800_000_000 - 120)), "last seen 2 minutes ago");
     }
 
     #[test]

@@ -400,6 +400,36 @@ impl RecvLoop<'_> {
         }
     }
 
+    /// Refusal is not silence: stamp, on every pass, the contact this
+    /// member's link entries show, live or not, for a peer that proved its
+    /// device key on that link (`access_gate::peer_device_key`): a handshake
+    /// that completed, or one that proved the key and was then refused,
+    /// failed or backed off. A key a peer only names, or a presence name, is
+    /// a claim and counts for nothing. The stamps (raw clock; judged on the
+    /// effective one) outlive the entries, so retiring a link sooner never
+    /// makes a device that was there look silent. Once per second at most.
+    pub(in crate::recv::dispatch) fn note_link_attempts(&mut self) {
+        let now = crate::access_store::now_utc_secs();
+        let RecvLoop {
+            ref conn,
+            reads: StoreReads {
+                ref mut ephemeral_last_seen,
+                ref mut ephemeral_attempt_tick,
+                ..
+            },
+            ..
+        } = *self;
+        if *ephemeral_attempt_tick == now {
+            return;
+        }
+        *ephemeral_attempt_tick = now;
+        crate::authkey_access::note_attempts(
+            conn.links.values().filter_map(crate::access_gate::peer_device_key),
+            now,
+            ephemeral_last_seen,
+        );
+    }
+
     /// Periodic anti-entropy object gossip with 1-2 live neighbours in rotation.
     pub(in crate::recv::dispatch) fn object_gossip(&mut self) {
         let RecvLoop {
@@ -412,13 +442,19 @@ impl RecvLoop<'_> {
                 ref store_lane,
                 ref access_cache,
                 ref mut ephemeral_last_seen,
-                ephemeral_watch_start,
+                ref mut ephemeral_watch_start,
+                ref mut ephemeral_watch_tick,
+                ref mut ephemeral_linkless,
                 ref mut mesh_backoff,
                 ..
             },
             ticks: Ticks {
                 ref mut last_gossip,
                 ref mut gossip_cursor,
+                ..
+            },
+            sig: SignalingHeal {
+                ref signaling_down_since,
                 ..
             },
             ..
@@ -435,6 +471,12 @@ impl RecvLoop<'_> {
             return;
         }
         let now_sec = crate::access_store::now_utc_secs();
+        // Claims made by another device about this one are refused by the
+        // runtime guard; say each refusal once, at info.
+        for line in crate::self_guard::drain_refusals() {
+            log.say(&line);
+        }
+        let signaling_down = signaling_down_since.is_some();
         crate::recv::dispatch::prune_mesh_backoff(mesh_backoff, Instant::now());
         let mut peers: Vec<(String, [u8; 32])> = Vec::new();
         for (pid, l) in &conn.links {
@@ -454,6 +496,19 @@ impl RecvLoop<'_> {
                 }
             }
         }
+        // A member that slept, whose signaling is down, or that has just
+        // regained links after having none, has heard nobody: it watches
+        // again from now, and signs nothing while it cannot hear (SLEEP-SAFE).
+        let regained = *ephemeral_linkless && !peers.is_empty();
+        *ephemeral_linkless = peers.is_empty();
+        *ephemeral_watch_start = crate::authkey_access::next_watch_start(
+            *ephemeral_watch_start,
+            *ephemeral_watch_tick,
+            now_sec,
+            signaling_down || regained,
+        );
+        *ephemeral_watch_tick = Some(now_sec);
+        let ephemeral_watch_start = *ephemeral_watch_start;
         let mut selected = Vec::new();
         if !peers.is_empty() {
             peers.sort_by(|a, b| a.0.cmp(&b.0));
@@ -475,23 +530,29 @@ impl RecvLoop<'_> {
         let cache = access_cache.clone();
         store_lane.write(move || {
             match cache.with_store(&config_dir, |ps| {
-                let now = crate::access_store::now_utc_secs();
+                let raw_now = crate::access_store::now_utc_secs();
+                // One clock: stamps are judged, and records signed, on this
+                // device's effective clock.
+                let now = crate::access_store::effective_now(raw_now, ps.store(), self_key.as_ref(), ps.local_state());
                 // The recorder's liveness map: the key this link authenticated
                 // (peer_device_key). The gossip path also records the
                 // L3-verified key it accepts, immediately before applying a
                 // departure; the two views can differ on an L3-only link. It
                 // covers key-joined members, which never gossip with us.
-                let _ = ps.record_seen(&last_seen_snap);
-                if let Some(sk) = self_key {
+                let _ = ps.record_seen(self_key.as_ref(), &last_seen_snap, raw_now);
+                if let Some(sk) = self_key.filter(|_| !signaling_down) {
                     let due = crate::authkey_access::due_ephemeral_departures(
                         ps.store(),
                         &sk,
                         ps.local_state(),
                         &last_seen_snap,
                         ephemeral_watch_start,
-                        now,
+                        raw_now,
                     );
                     for dk in due {
+                        if crate::self_guard::refuse_claim_about(Some(&sk), &dk, "departure record", "this device") {
+                            continue;
+                        }
                         let signed = tunlion_objects::Signed::sign(
                             tunlion_objects::Object::Left { device: dk, at: now },
                             tunlion_objects::PublicKey::ed25519(sk),
@@ -1088,6 +1149,37 @@ impl RecvLoop<'_> {
 
     /// The C30 state ping on each link, off the loop (budget phase
     /// `state-ping`).
+    /// "Ask my phone": push this device's open asks to the phones that
+    /// receive them, withdraws while an ask would have lived, and a phone's
+    /// undelivered replies to their asker, over proven same-owner sibling
+    /// links only (owner_ask/link.rs). Every 2 s; each frame again only after
+    /// its own interval.
+    pub(in crate::recv::dispatch) async fn owner_ask_push(&mut self) {
+        if !self.run.daemon || !crate::owner_ask::link::push_tick() {
+            return;
+        }
+        let dir = self.host.config_dir();
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let links: Vec<([u8; 32], String)> = self
+            .conn
+            .links
+            .iter()
+            .filter(|(pid, l)| {
+                self.fleet.fleet_verified.contains(*pid)
+                    && l.fleet_admitted()
+                    && l.transport.as_ref().is_some_and(|t| t.is_alive())
+            })
+            .filter_map(|(pid, l)| crate::access_gate::peer_device_key(l).map(|d| (d, pid.clone())))
+            .collect();
+        for (pid, frame) in crate::owner_ask::link::due_frames(&dir, &links) {
+            if let Some(t) = self.conn.transport_of(&pid) {
+                let _ = t.send_control(&frame).await;
+            }
+        }
+    }
+
     pub(in crate::recv::dispatch) fn state_ping(&mut self) {
         let RecvLoop {
             ref mut conn,

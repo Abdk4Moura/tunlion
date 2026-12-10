@@ -125,7 +125,10 @@ fn png(out: &str, args: &pop::Args) -> Result<(), String> {
         _ => 1,
     });
     ui.set_rounded(true);
-    if let Some(state) = args.get("--state") {
+    if args.get("--live").is_some() {
+        // This device's own popover, read now.
+        pop::live_state(&ui, args.get("--open").is_some_and(|o| o.contains("more")));
+    } else if let Some(state) = args.get("--state") {
         // The popover beside the window, in one of the mockup's B states.
         pop::popover_state(&ui, &state, args.preview)?;
     } else {
@@ -160,8 +163,10 @@ fn window_png(out: &str, args: &pop::Args) -> Result<(), String> {
         Some("dark") => 2,
         _ => 1,
     });
-    let state = args.get("--state").unwrap_or_else(|| "A/pop".into());
-    let _state = pop::window::fixture(&ui, &state, args.preview)?;
+    let _state = match args.get("--live") {
+        Some(route) => pop::window::live(&ui, &route, &args.get("--open").unwrap_or_default())?,
+        None => pop::window::fixture(&ui, &args.get("--state").unwrap_or_else(|| "A/pop".into()), args.preview)?,
+    };
     let scale = args.get("--scale").and_then(|s| s.parse().ok()).unwrap_or(2.0);
     let (w, h) = pop::headless::render_window_png(&window, &ui, pop::window::WIDTH, pop::window::HEIGHT, scale, std::path::Path::new(out))?;
     println!("{out}: {w}x{h}");

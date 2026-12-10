@@ -198,7 +198,7 @@ pub(crate) fn owner_device_shell_text(reason: &str, peer: &str, me: &str) -> Opt
     let why = text.strip_prefix("x refused: ")?;
     reason.trim().ends_with(why).then(|| {
         format!(
-            "'{peer}' is an owner device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
+            "'{peer}' is a primary device: it opens a shell only to a device granted one on '{peer}' itself. Its owner can grant '{me}' a shell there; nothing on this device needs to change."
         )
     })
 }
@@ -363,8 +363,65 @@ pub(crate) fn remedy_for(
             ),
             None,
         ),
+        // Nothing granted anywhere lifts a lockdown, and no request reaches a
+        // card: only someone at that device turns it off. Files still work.
+        Code::Lockdown => (lockdown_text(peer), None),
     }
 }
+
+/// The lockdown refusal (requests spec 2.6): what the target refuses, who can
+/// turn it off and the command they run there, then the files line. It does
+/// not say what kind of device the target is. Pure.
+pub(crate) fn lockdown_text(peer: &str) -> String {
+    lockdown_lines(peer).join("\n")
+}
+
+/// [`lockdown_text`] as its two lines, for a caller that indents them.
+pub(crate) fn lockdown_lines(peer: &str) -> [String; 2] {
+    let text = lockdown_text_raw(peer);
+    let (a, b) = text.split_once('\n').unwrap_or((&text, ""));
+    [a.to_string(), b.to_string()]
+}
+
+/// The lockdown text when `reason` is a lockdown refusal, else `None`.
+pub(crate) fn lockdown_refusal(peer: &str, reason: &str) -> Option<[String; 2]> {
+    (code_from_reason(reason) == Some(Code::Lockdown)).then(|| lockdown_lines(peer))
+}
+
+fn lockdown_text_raw(peer: &str) -> String {
+    lockdown_text_for(peer, is_own_device(peer))
+}
+
+/// The lockdown refusal for `peer`: the command that turns it off from here
+/// only when `peer` is one of this device's owner's own devices (C4); anyone
+/// else reads that only its owner can. Pure.
+pub(crate) fn lockdown_text_for(peer: &str, own: bool) -> String {
+    let w = word(peer);
+    let way = if own {
+        format!("To turn it off from your own device:  {LOCKDOWN_OFF_CMD} --device {w}")
+    } else {
+        "Only its owner can turn lockdown off.".to_string()
+    };
+    format!("{peer} is in lockdown, so it refuses shells and folders. {way}\nSending files still works:  tunlion send <file> --to {w}")
+}
+
+/// Whether `peer` is one of the devices of this device's own owner: its
+/// certificate names the owner this device belongs to.
+#[cfg(not(test))]
+fn is_own_device(peer: &str) -> bool {
+    match (crate::device_view::device_cert_for(peer), crate::device_view::same_owner_key()) {
+        (Some(cert), Some(owner)) => cert.user_pub == owner,
+        _ => false,
+    }
+}
+#[cfg(test)]
+fn is_own_device(_peer: &str) -> bool {
+    true
+}
+
+/// The command that turns lockdown off, printed exactly as it parses
+/// (`{lockdown_off_cmd}` in the requests spec).
+pub(crate) const LOCKDOWN_OFF_CMD: &str = "tunlion set lockdown off";
 
 /// The re-enrolment that widens this device's ceiling, as `on X:  command`
 /// lines in the order they must run. `--allow` replaces the default ceiling,
@@ -467,6 +524,11 @@ pub(crate) fn explain_with(
     let Some(code) = code.or_else(|| code_from_reason(reason)) else {
         return format!("'{peer}' refused {verb}: {reason}");
     };
+    // Lockdown: the spec's sentence replaces the wire's "this device is in
+    // lockdown" (here the target is, not this device), with no remedy list.
+    if code == Code::Lockdown {
+        return lockdown_text(peer);
+    }
     // An older peer's "serving is off" carried its own (wrong) command, which
     // would sit above the right one; say the cause in this build's words.
     let reason = match code {
@@ -500,7 +562,7 @@ pub(crate) fn explain_with(
 mod tests {
     use super::*;
 
-    const ALL: [Code; 10] = [
+    const ALL: [Code; 11] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -511,12 +573,40 @@ mod tests {
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,
+        Code::Lockdown,
     ];
 
     /// An ended membership (a key member that left, expired or lapsed; an
     /// ended enrolment or introduction) is refused with its own code, and its
     /// remedy never tells the asking device to reset or join again: that
     /// device may be an enrolled member, and a reset would wipe it.
+    /// The lockdown refusal is the requests spec's 2.6 text: no card, who
+    /// can turn it off and the command they run there, then the files line;
+    /// it says nothing of what kind of device the target is.
+    #[test]
+    fn a_lockdown_refusal_names_the_way_off_and_files() {
+        let (text, cmd) = remedy_for(Code::Lockdown, "desk", "laptop", None, true, &PeerFacts::default());
+        assert_eq!(cmd, None);
+        assert_eq!(
+            text,
+            "desk is in lockdown, so it refuses shells and folders. To turn it off from your own device:  tunlion set lockdown off --device desk\nSending files still works:  tunlion send <file> --to desk"
+        );
+        assert!(!text.contains("primary"), "{text}");
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(LOCKDOWN_OFF_CMD.split_whitespace()).is_ok());
+        let remote = format!("{LOCKDOWN_OFF_CMD} --device desk");
+        assert!(<crate::Cli as clap::Parser>::try_parse_from(remote.split_whitespace()).is_ok());
+        // Anyone but the owner's own devices reads prose, no command.
+        let other = lockdown_text_for("desk", false);
+        assert!(other.contains("Only its owner can turn lockdown off.") && !other.contains("--device"), "{other}");
+        let wire = filament_peerloop::refusal::Refusal::from_verdict(
+            filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown),
+            "shell",
+            None,
+        );
+        assert_eq!(wire.code, Code::Lockdown);
+        assert_eq!(code_from_reason(&wire.reason), Some(Code::Lockdown), "{}", wire.reason);
+    }
+
     #[test]
     fn an_ended_membership_never_advises_a_reset() {
         let r = Refusal::from_verdict(
@@ -569,7 +659,7 @@ mod tests {
         let r = filament_peerloop::refusal::Refusal::from_verdict(v, "shell", Some("laptop".into()));
         assert_eq!(r.code, Code::NotGranted);
         let text = explain("exec", "desk", &r.reason, Some(r.code), Some("laptop"));
-        let want = "'desk' is an owner device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
+        let want = "'desk' is a primary device: it opens a shell only to a device granted one on 'desk' itself. Its owner can grant 'laptop' a shell there; nothing on this device needs to change.";
         assert_eq!(text.lines().nth(1).map(str::trim), Some(want), "{text}");
         assert_eq!(text.lines().count(), 2, "one head and one line of prose: {text}");
         assert!(!text.contains("tunlion "), "no command to copy: {text}");

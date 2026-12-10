@@ -83,6 +83,10 @@ pub struct JoinOutcome {
     pub ceiling: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
+    /// For a signed own-device invitation: the device this one joined under,
+    /// to be recorded ([`crate::own_enrol::record_inviter`]) only once this
+    /// device's person consents. `None` for a person's or a runner's.
+    pub own_inviter: Option<crate::own_enrol::Inviter>,
 }
 
 /// A typed join failure. No variant carries the invitation seed or owner words.
@@ -495,6 +499,7 @@ async fn run(
                         ceiling: invitation.scoped_caps(),
                         expires: v["expires"].as_u64().unwrap_or(invitation.expires),
                         ephemeral: invitation.ephemeral,
+                        own_inviter: crate::own_enrol::inviter_of_join(invitation, &v),
                     });
                 }
                 Some("identity-auth-key-enroll-error") => {

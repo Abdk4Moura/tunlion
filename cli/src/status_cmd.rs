@@ -199,6 +199,20 @@ fn serving_pid(pid: Option<u32>, responding: Option<bool>) -> Option<u32> {
 /// How long `status` waits for the daemon to answer on its control socket.
 const STATUS_PROBE: Duration = Duration::from_millis(1500);
 
+/// The status line while this device is in lockdown. Pure.
+pub(crate) fn lockdown_line(on: bool) -> Option<&'static str> {
+    on.then_some(LOCKDOWN_LINE)
+}
+
+/// What status says when the lockdown setting cannot be read: it counts as
+/// off, why, and the command that sets it again. Pure.
+pub(crate) fn lockdown_problem_line(problem: &str) -> String {
+    format!("Lockdown counts as off here: {problem}. To lock this device down, run:  tunlion set lockdown on")
+}
+
+/// What status and the window say while lockdown is on (owner wording).
+pub(crate) const LOCKDOWN_LINE: &str = "Locked down: no remote access to this device";
+
 pub(crate) async fn status_cmd(json: bool) -> Result<()> {
     // A live pid is not a working daemon. Ask it something, briefly: a stopped
     // (SIGSTOP) or wedged daemon, or one whose control socket could not be
@@ -329,6 +343,12 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // or its record does not name the live pid.
                 "daemon": daemon_version.as_ref().map(|(i, _)| i),
                 "devices": devices_load().len(),
+                // This device's lockdown (`tunlion set lockdown`): true while
+                // it refuses every remote access but files.
+                "lockdown": crate::settings::lockdown_on(),
+                // Why the lockdown setting cannot be trusted (it then counts
+                // as off), or null.
+                "lockdown_problem": crate::settings::lockdown_problem(),
                 // The local names this device answers to, or when they start.
                 "names": names_json,
                 // A running daemon's inbox that is missing or not a directory
@@ -378,6 +398,12 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
             crate::identity_flow::NO_IDENTITY_MSG
         };
         ui::say(&format!("  {} {why}", ui::paint(ui::Tone::Dim, "·")));
+    }
+    if let Some(line) = lockdown_line(crate::settings::lockdown_on()) {
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, line)));
+    }
+    if let Some(problem) = crate::settings::lockdown_problem() {
+        ui::say(&format!("  {}", ui::paint(ui::Tone::Warn, &lockdown_problem_line(&problem))));
     }
     match pid_alive {
         _ if starting.is_some() => {

@@ -38,7 +38,28 @@ on:
 
 jobs:
   classify:
-    runs-on: ubuntu-latest
+    # LIGHT JOB ON owner-mac. This job reads paths (or other jobs' results)
+    # and compiles nothing, yet on a hosted runner it waited for a free slot
+    # like any build: 21 min p50 for classify and 20 min for the 0.1-min
+    # aggregators, measured over 40 PR heads, on the path to required green.
+    # A self-hosted runner takes no hosted concurrency slot. Same guards as
+    # the owner-mac macOS jobs: same-repo pull requests only (a fork's code
+    # never runs on the owner's machine), and `vars.OWNER_MAC_RUNNER=off`
+    # sends it back to ubuntu-latest. `vars.OWNER_MAC_LIGHT_RUNS_ON` (a JSON
+    # label list) can point it at a second runner instance reserved for light
+    # jobs, so it never waits behind a long macOS build.
+    # Trust: a same-repo PR's scripts/ci_changes.py runs on that runner,
+    # which also runs main's required aggregators. The runner user is an
+    # unprivileged, sandboxed account; if that is ever in doubt, set
+    # OWNER_MAC_RUNNER=off and every light job is back on ubuntu-latest
+    # with no code change.
+    # UNLIKE the aggregators, classify needs Python 3.11+ (tomllib), which
+    # the macOS light runner does not have. So it takes its own variable,
+    # CLASSIFY_RUNS_ON (a JSON label list), and stays on ubuntu-latest while
+    # that is unset. Once a light runner with Python 3.11+ exists (the
+    # planned Linux box), set CLASSIFY_RUNS_ON to its labels: no workflow
+    # change. The same guards apply (same-repo PRs, OWNER_MAC_RUNNER=off).
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.CLASSIFY_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.c.outputs.rust }}
@@ -51,5 +72,25 @@ jobs:
         with:
           # The diff needs the PR's merge base or the push's 'before' commit.
           fetch-depth: 0
+      # ci_impact.py needs Python 3.11 (tomllib); the hosted image has it, a
+      # self-hosted Mac may not.
+      # ci_impact.py needs Python 3.11+ (tomllib). Hosted images have it; a
+      # self-hosted runner may have it under another name, so this picks the
+      # first interpreter on the machine that has tomllib, on any OS, and
+      # says plainly what to do when there is none. (actions/setup-python
+      # cannot install on the macOS runner: its installer insists on
+      # /Users/runner.)
       - id: c
-        run: python3 scripts/ci_changes.py
+        shell: bash
+        run: |
+          PY=""
+          for p in python3 python3.14 python3.13 python3.12 python3.11 \
+                   /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+            if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import tomllib' 2>/dev/null; then PY=$p; break; fi
+          done
+          if [ -z "$PY" ]; then
+            echo "::error::no Python 3.11+ (with tomllib) on runner '$RUNNER_NAME'; install one there, or unset the repo variable CLASSIFY_RUNS_ON to classify on ubuntu-latest"
+            exit 1
+          fi
+          echo "classifying with $PY ($("$PY" --version 2>&1))"
+          "$PY" scripts/ci_changes.py

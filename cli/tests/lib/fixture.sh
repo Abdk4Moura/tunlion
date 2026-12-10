@@ -333,7 +333,7 @@ sys.exit(0 if (s.get('configured') and s.get('role')=='joined-device'
      && ! printf '%s' "$list" | grep -qi "uncertified"; then
     ok "enrolment: owner files '$name' as certified, not 'uncertified, trusted in full'"
   else
-    echo "-- owner devices --"; printf '%s\n' "$list"
+    echo "-- primary devices --"; printf '%s\n' "$list"
     bad "enrolment: owner still sees '$name' as uncertified"
   fi
 }

@@ -159,8 +159,16 @@ pub(super) struct StoreReads {
     pub(super) authkey_channels: std::collections::BTreeSet<String>,
     pub(super) mesh_root_channel: Option<String>,
     pub(super) ephemeral_last_seen: std::collections::BTreeMap<[u8; 32], u64>,
-    /// When this loop started watching for ephemeral key-joined devices.
+    /// When this loop started watching for ephemeral key-joined devices: at
+    /// start, and again on waking from sleep or while signaling is down.
     pub(super) ephemeral_watch_start: u64,
+    /// The wall time of the last watch tick, to tell a wake from sleep.
+    pub(super) ephemeral_watch_tick: Option<u64>,
+    /// Whether the last watch tick had no live, proved link: links regained
+    /// restart the watch.
+    pub(super) ephemeral_linkless: bool,
+    /// The second `note_link_attempts` last ran.
+    pub(super) ephemeral_attempt_tick: u64,
     pub(super) authkey_rate: HashMap<String, (Instant, u32)>,
     /// Access-channel presences (by uid) whose link was ended for lost
     /// membership: not adopted again until the backoff passes.
@@ -326,6 +334,7 @@ impl RecvLoop<'_> {
         self.route_reconcile().await;
         self.cert_renewal().await;
         self.roster_push();
+        self.note_link_attempts();
         self.object_gossip();
         self.mount_health().await;
         self.lan_dial().await;
@@ -337,6 +346,7 @@ impl RecvLoop<'_> {
         self.l3_tick();
         self.expose_reload().await;
         self.state_ping();
+        self.owner_ask_push().await;
         Ok(())
     }
 }

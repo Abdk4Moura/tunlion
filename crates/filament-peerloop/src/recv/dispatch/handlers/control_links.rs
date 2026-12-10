@@ -233,6 +233,138 @@ impl RecvLoop<'_> {
         );
     }
 
+    /// Joiner side: this store is rootless; ask `pid` for the mesh, off the
+    /// loop, only when `pid` is the inviter this device recorded at its
+    /// own-device join. Sent only on a gossip message from `pid`, so it is
+    /// rate-limited with gossip.
+    fn ask_own_bundle(&self, pid: String, peer_key: [u8; 32]) {
+        let config_dir = self.host.config_dir();
+        if crate::own_enrol::recorded_inviter(&config_dir).map(|i| i.device) != Some(peer_key) {
+            return;
+        }
+        let cache = self.reads.access_cache.clone();
+        self.reads.store_lane.write(move || {
+            let rootless = cache
+                .with_store(&config_dir, |ps| Ok(crate::own_enrol::is_rootless(ps)))
+                .unwrap_or(false);
+            let messages = if rootless {
+                vec![(pid, crate::own_enrol::ask(&peer_key, std::time::Instant::now()))]
+            } else {
+                Vec::new()
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
+    /// Owner side: answer a rootless device's ask with the mesh's core
+    /// objects, only when that device is owner-enrolled here.
+    pub(in crate::recv::dispatch) fn on_own_ask(&mut self, pid: String, v: Value) {
+        let Some(peer_key) = self.gossip_peer_key(&pid) else {
+            return;
+        };
+        if !allow_gossip_rate(&mut self.reads.gossip_rate, &pid) {
+            return;
+        }
+        let config_dir = self.host.config_dir();
+        if config_dir.as_os_str().is_empty()
+            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let self_key = self.host.device_pubkey_bytes();
+        let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
+        self.reads.store_lane.write(move || {
+            let reply = cache.with_store(&config_dir, |ps| {
+                let now = crate::access_store::now_utc_secs();
+                Ok(crate::own_enrol::bundle_for(ps, self_key.as_ref(), &peer_key, &v, now))
+            });
+            let messages = match reply {
+                Ok(Ok(b)) => vec![(pid, b)],
+                Ok(Err(crate::own_enrol::NoBundle::TooLarge(len))) => {
+                    log.say(&crate::own_enrol::too_large_line(len));
+                    Vec::new()
+                }
+                Ok(Err(crate::own_enrol::NoBundle::NotMember)) => {
+                    log.debug(&format!("own-device bundle: {pid} is not owner-enrolled here"));
+                    Vec::new()
+                }
+                Err(e) => {
+                    log.debug(&format!("own-device bundle for {pid}: {e}"));
+                    Vec::new()
+                }
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
+    /// Joiner side: adopt the mesh `pid` sent, under the checks in
+    /// [`crate::own_enrol::adopt`], then start ordinary gossip with it.
+    pub(in crate::recv::dispatch) fn on_own_bundle(&mut self, pid: String, v: Value) {
+        let Some(link) = self.conn.link(&pid) else {
+            return;
+        };
+        let Some(sender) = link.identity_device_pub.or_else(|| self.gossip_peer_key(&pid)) else {
+            return;
+        };
+        // The fleet key the link proved the sender's certificate under; only
+        // a verified fleet sibling has one.
+        let sender_fleet_user = link.fleet_admitted().then_some(link.identity_user_pub).flatten();
+        // The ask stays open until a bundle answering it is adopted: a refused
+        // (or forged) bundle does not use up the real answer.
+        let answers_ask = crate::own_enrol::answers_ask(&sender, &v, std::time::Instant::now());
+        let config_dir = self.host.config_dir();
+        let Some(self_key) = self.host.device_pubkey_bytes() else {
+            return;
+        };
+        if config_dir.as_os_str().is_empty()
+            || crate::access_store::PersistentAccessStore::exists(&config_dir)
+        {
+            return;
+        }
+        let cache = self.reads.access_cache.clone();
+        let log = self.log.clone();
+        self.reads.store_lane.write(move || {
+            // Read who this device is under the identity lock, the lock a new
+            // owner key is created under, and adopt while holding it: a key
+            // made after the bundle arrived is seen, and none can appear
+            // between the check and the write.
+            let devices = crate::recv::store::DeviceStore::open(&config_dir);
+            let res = devices.with_identity_lock(|devices| {
+                let adoption = crate::own_enrol::Adoption {
+                    owner_here: filament_id::UserKey::load(&devices.keystore()).ok().flatten().is_some(),
+                    inviter: crate::own_enrol::recorded_inviter(&config_dir),
+                    own_fleet_user: devices.local_device_cert(Some(&self_key), "").map(|c| c.user_pub),
+                    sender,
+                    sender_fleet_user,
+                    answers_ask,
+                };
+                cache.with_store(&config_dir, |ps| {
+                    let now = crate::access_store::now_utc_secs();
+                    crate::own_enrol::adopt(ps, &self_key, &adoption, &v, now)?;
+                    crate::own_enrol::close_ask(&sender);
+                    Ok(crate::access_store::build_gossip_fingerprints(
+                        ps,
+                        Some(self_key),
+                        &[(pid.clone(), sender)],
+                        now,
+                    ))
+                })
+            });
+            let messages = match res {
+                Ok(m) => {
+                    log.say("  this device now holds its mesh's access objects");
+                    m
+                }
+                Err(e) => {
+                    log.debug(&format!("own-device bundle from {pid} refused: {e}"));
+                    Vec::new()
+                }
+            };
+            StoreDone::GossipOutbound { messages }
+        });
+    }
+
     /// Handle an incoming access-object anti-entropy gossip message off the loop.
     pub(in crate::recv::dispatch) fn on_object_gossip(&mut self, pid: String, v: Value) {
         let Some(peer_key) = self.gossip_peer_key(&pid) else {
@@ -263,9 +395,15 @@ impl RecvLoop<'_> {
             rate_exempt_candidate = Some(candidate);
         }
         let config_dir = self.host.config_dir();
-        if config_dir.as_os_str().is_empty()
-            || !crate::access_store::PersistentAccessStore::exists(&config_dir)
-        {
+        if config_dir.as_os_str().is_empty() {
+            return;
+        }
+        if !crate::access_store::PersistentAccessStore::exists(&config_dir) {
+            // A store an invitation join left rootless cannot read a mesh's
+            // gossip: ask the sender for the mesh (crate::own_enrol).
+            if crate::access_store::PersistentAccessStore::has_files(&config_dir) {
+                self.ask_own_bundle(pid, peer_key);
+            }
             return;
         }
         let self_key = self.host.device_pubkey_bytes();
@@ -558,21 +696,30 @@ impl RecvLoop<'_> {
         let Some(self_key) = self.host.device_pubkey_bytes() else {
             return;
         };
+        if crate::self_guard::refuse_claim_about(Some(&self_key), &device, "depart request", &pid) {
+            return;
+        }
         let host = self.host.clone();
         let log = self.log.clone();
         let connected = self.connected_device_peers();
         let cache = self.reads.access_cache.clone();
         self.reads.store_lane.write(move || {
-            let now = crate::access_store::now_utc_secs();
+            let raw_now = crate::access_store::now_utc_secs();
             let mut gossip_messages = Vec::new();
             let mut newly_cut_devices = Vec::new();
             let _ = cache.with_store(&config_dir, |ps| {
+                // One clock: the effective one. The device is heard now (this
+                // link just proved its key), so an earlier record by this
+                // member no longer stands and its own word is recorded.
+                let now =
+                    crate::access_store::effective_now(raw_now, ps.store(), Some(&self_key), ps.local_state());
                 if !crate::authkey_access::should_record_departure(
                     ps.store(),
                     &self_key,
                     ps.local_state(),
                     &device,
                     now,
+                    raw_now,
                 ) {
                     return Ok(());
                 }

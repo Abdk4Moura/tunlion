@@ -57,6 +57,9 @@ fn world() -> World {
             .collect(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],
         seen: Default::default(),
+        me: None,
+        departure_window: 3,
+        first_sight: Default::default(),
         window: 24,
     }
 }
@@ -216,8 +219,160 @@ fn a_departure_this_device_contradicted_does_not_end_an_ephemeral_membership() {
         heard_at(7).is_some_and(|until| until > 8),
         "a contradicted departure must not end the membership"
     );
-    // Heard at 4, before it: the departure stands and ends the membership at 5.
-    assert_eq!(heard_at(4), Some(5), "a genuine departure still ends the membership");
-    // Never heard: the departure stands.
+    // Heard at 4, before it: the departure stands, but only once this device
+    // has itself gone the window (3) without hearing it: at 7.
+    assert_eq!(heard_at(4), Some(7), "a genuine departure ends the membership after this device's own window");
+    // Never heard: the departure stands at its own time.
     assert_eq!(heard_at(0), Some(5), "with no hearing since, the departure stands");
+}
+
+/// FIRST-SIGHT: use counts are settled in the order this device first held
+/// the redemptions, so a redemption held later (even one a member's clock
+/// dates earlier) never displaces a device already admitted here.
+#[test]
+fn a_redemption_held_later_never_displaces_an_admitted_device() {
+    let (mut o, local) = genesis();
+    o.push(authkey("k1", Some(1), FOREVER, false));
+    o.push(redeem("k1", &("ci1", 1, 5, true, "dvps")));
+    o.push(redeem("k1", &("x1", 2, 3, true, "pop")));
+    let admitted = |w: &World| {
+        let e = Engine::new(&o, &local, w, 6);
+        ["ci1", "x1"].into_iter().filter(|d| e.key_join(d).is_some()).collect::<Vec<_>>()
+    };
+    let sight = |pairs: &[(&str, i64)]| World {
+        first_sight: pairs.iter().map(|(d, t)| (("k1".to_string(), d.to_string()), *t)).collect(),
+        ..world()
+    };
+    assert_eq!(admitted(&sight(&[("ci1", 1), ("x1", 2)])), vec!["ci1"], "held first, admitted first");
+    assert_eq!(admitted(&world()), vec!["x1"], "no sights kept: recorder time decides");
+    assert_eq!(admitted(&sight(&[("ci1", 4), ("x1", 4)])), vec!["x1"], "seen together: recorder time decides");
+    assert_eq!(admitted(&sight(&[("ci1", 4)])), vec!["ci1"], "a missing sight reads as latest and displaces nobody");
+}
+
+fn lease() -> (Vec<Object>, BTreeMap<String, Local>) {
+    let (mut objs, local) = genesis();
+    objs.push(authkey("k1", None, FOREVER, true));
+    objs.push(redeem("k1", &("ci1", 1, 2, true, "dvps")));
+    (objs, local)
+}
+
+/// The adversary's departure records about ci1, signed by one enrolled member:
+/// dated in the past, far in the future, and one for every second around now.
+fn member_lefts(now: i64) -> Vec<Object> {
+    let mut v = vec![
+        Object::Left { device: "ci1".into(), at: 2, signer: "mac".into() },
+        Object::Left { device: "ci1".into(), at: FOREVER - 1, signer: "mac".into() },
+    ];
+    v.extend((now - 2..now + 3).map(|at| Object::Left { device: "ci1".into(), at, signer: "mac".into() }));
+    v
+}
+
+/// NO-SELF-EVICT: no member's departure record ends a device's membership in
+/// its own view; its own departure, an owner freeze and the key's revocation
+/// still do.
+#[test]
+fn a_member_s_departure_record_never_ends_a_device_in_its_own_view() {
+    let (mut o, local) = lease();
+    o.extend(member_lefts(40));
+    let me = World { me: Some("ci1".into()), ..world() };
+    assert!(Engine::new(&o, &local, &me, 40).member_until("ci1") > 40, "self-evicted by a member's record");
+    // The fleet-wide view (no `me`) still honours the record.
+    assert!(Engine::new(&o, &local, &world(), 40).member_until("ci1") <= 40);
+
+    let mut gone = local.clone();
+    gone.get_mut("ci1").unwrap().left = Some(30);
+    assert!(Engine::new(&o, &gone, &me, 40).member_until("ci1") <= 40, "its own departure ends it");
+    let mut frozen = o.clone();
+    frozen.push(Object::Freeze(Freeze { device: "ci1".into(), signer: cred("phrase") }));
+    assert!(Engine::new(&frozen, &local, &me, 40).member_until("ci1") <= 40, "an owner freeze ends it");
+    let mut revoked = o.clone();
+    revoked.push(Object::KeyRevoke { key_id: "k1".into(), at: 1, signer: cred("phrase") });
+    assert!(Engine::new(&revoked, &local, &me, 40).member_until("ci1") <= 40, "the key's revocation ends it");
+}
+
+/// LIVE-LINK and SINGLE-MEMBER: a judge that heard the device this second, or
+/// within the window, keeps it whatever one member signs; one silent for the
+/// window honours the record.
+#[test]
+fn a_judge_that_heard_the_device_within_its_window_keeps_it() {
+    let (mut o, local) = lease();
+    o.extend(member_lefts(40));
+    for heard in 38..=40 {
+        let w = World { seen: [("ci1".to_string(), heard)].into_iter().collect(), me: Some("pop".into()), ..world() };
+        assert!(
+            Engine::new(&o, &local, &w, 40).member_until("ci1") > 40,
+            "a judge that heard ci1 at {heard} lapsed it at 40"
+        );
+    }
+    let w = World { seen: [("ci1".to_string(), 36)].into_iter().collect(), me: Some("pop".into()), ..world() };
+    assert!(Engine::new(&o, &local, &w, 40).member_until("ci1") <= 40, "a judge silent for the window keeps it");
+}
+
+/// NO-COLLATERAL: two runners admitted by one ephemeral key, with standing
+/// owner grants to and from the key's group. Departure records about x1, in
+/// any combination and in every view, change nothing about ci1: neither its
+/// membership nor any decision about it that does not also name x1.
+#[test]
+fn a_departure_record_about_one_device_changes_nothing_about_another() {
+    let (mut base, local) = genesis();
+    base.push(authkey("k1", None, FOREVER, true));
+    base.push(redeem("k1", &("ci1", 1, 2, true, "dvps")));
+    base.push(redeem("k1", &("x1", 2, 2, true, "dvps")));
+    base.push(Object::Grant(Grant {
+        intro: None,
+        from: Grantee::Device("mac".into()),
+        verb: GrantVerb::Use(Verb::Shell),
+        target: Target::Group("ci".into()),
+        until: FOREVER,
+        signer: cred("pk1"),
+    }));
+    base.push(Object::Grant(Grant {
+        intro: None,
+        from: Grantee::Group("ci".into()),
+        verb: GrantVerb::Use(Verb::Files),
+        target: Target::Device("pop".into()),
+        until: FOREVER,
+        signer: cred("pk1"),
+    }));
+    let now = 10;
+    let lefts = [
+        Object::Left { device: "x1".into(), at: 3, signer: "mac".into() },
+        Object::Left { device: "x1".into(), at: now, signer: "dvps".into() },
+        Object::Left { device: "x1".into(), at: now + 5, signer: "mac".into() },
+        Object::Left { device: "x1".into(), at: 2, signer: "dvps".into() },
+    ];
+    let views = [
+        world(),
+        World { me: Some("ci1".into()), ..world() },
+        World { me: Some("x1".into()), ..world() },
+        World { me: Some("pop".into()), seen: [("ci1".to_string(), now)].into_iter().collect(), ..world() },
+        World { me: Some("pop".into()), ..world() },
+    ];
+    let asks: Vec<(&str, &str, Ask)> = vec![
+        ("ci1", "mac", Ask::Use(Verb::Shell)),
+        ("ci1", "pop", Ask::Use(Verb::Shell)),
+        ("ci1", "dvps", Ask::Use(Verb::Files)),
+        ("pop", "ci1", Ask::Use(Verb::Files)),
+        ("dvps", "ci1", Ask::Use(Verb::Shell)),
+        ("mac", "ci1", Ask::Use(Verb::Folders)),
+    ];
+    let snapshot = |objs: &[Object], w: &World| {
+        let e = Engine::new(objs, &local, w, now);
+        let decisions: Vec<_> = asks.iter().map(|(t, s, a)| e.decide(t, s, a)).collect();
+        (e.member_until("ci1"), e.key_join("ci1"), decisions)
+    };
+    for w in &views {
+        let want = snapshot(&base, w);
+        assert!(want.0 > now, "ci1 is a member in every view without the records");
+        assert!(want.2[0].0, "the owner's group grant opens a shell on ci1");
+        for mask in 1u32..(1 << lefts.len()) {
+            let mut o = base.clone();
+            o.extend(lefts.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, l)| l.clone()));
+            assert_eq!(snapshot(&o, w), want, "records about x1 (mask {mask:b}) changed a decision about ci1");
+        }
+    }
+    // The control: the records do end x1 in the fleet view.
+    let mut o = base.clone();
+    o.extend(lefts.iter().cloned());
+    assert!(Engine::new(&o, &local, &world(), now).member_until("x1") <= now);
 }

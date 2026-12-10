@@ -255,6 +255,10 @@ pub struct Local {
     /// with an ephemeral auth key). Its own engine ends its key membership
     /// then, without waiting for a member's signed record of the departure.
     pub left: Option<Time>,
+    /// Lockdown: this device's own setting (`tunlion set lockdown`). While on,
+    /// it refuses every inbound ask but files: shell, folders, every connect
+    /// and every route. Local only: no object sets or clears it.
+    pub lockdown: bool,
 }
 
 /// Which ports are listening on a device.
@@ -299,6 +303,18 @@ pub struct World {
     /// record counts only for a member this device has not heard since
     /// (DEPARTURE); it is never the peer's own view, which `Local` holds.
     pub seen: BTreeMap<Id, Time>,
+    /// The device whose view this is, when it is one device's view. No
+    /// member's departure record ends its membership in its own view
+    /// (NO-SELF-EVICT): only its own departure, its key's end or an owner cut
+    /// does.
+    pub me: Option<Id>,
+    /// How long THIS device must itself have gone without hearing a device
+    /// before a member's departure record about it counts here (DEPARTURE).
+    pub departure_window: Time,
+    /// When THIS device first held a redemption, by (key ID, device ID): use
+    /// counts are settled in that order (FIRST-SIGHT). None recorded reads as
+    /// latest: a missing sight never displaces a device admitted here.
+    pub first_sight: BTreeMap<(Id, Id), Time>,
     /// How long a mesh device may go without hearing from its mesh before it
     /// refuses outsiders.
     pub window: Time,

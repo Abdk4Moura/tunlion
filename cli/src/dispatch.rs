@@ -92,10 +92,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod devices_view;
 mod gating;
-pub(crate) use devices_view::{devices_json_envelope, devices_json_rows, silent_names};
+pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
+#[cfg(test)]
+pub(crate) use devices_view::devices_json_rows_from;
 use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
+
+/// The menu's "Turn lockdown off on <device>" entries: one per own device
+/// whose last word was that it is locked down. Pure.
+pub(crate) fn lockdown_off_actions(warm: Option<&serde_json::Value>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = warm
+        .and_then(|w| w.get("sibling_lockdown"))
+        .and_then(|m| m.as_object())
+        .map(|m| {
+            m.iter()
+                .filter(|(_, on)| on.as_bool() == Some(true))
+                .map(|(name, _)| {
+                    (format!("Turn lockdown off on {name}"), format!("set lockdown off --device {}", crate::refusal::word(name)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
 
 pub(crate) async fn async_main() -> Result<()> {
     // Pick the provider explicitly before anything touches TLS: ring with the
@@ -126,6 +147,10 @@ pub(crate) async fn async_main() -> Result<()> {
         }
         platform::tighten_config_dir(&platform::Paths::config_dir());
     }
+    // Every process that serves anything decides with this device's lockdown:
+    // name the settings file it lives in; the gates read it again whenever it
+    // changes.
+    filament_peerloop::access_gate::set_lockdown_file(crate::settings::global_config_file());
     // Bare-arg comfort dispatch: `tunlion <path>` sends it with a code;
     // `tunlion <something-like-a-code>` claims it. Subcommands still win.
     let mut argv: Vec<String> = std::env::args().collect();
@@ -333,6 +358,15 @@ pub(crate) async fn async_main() -> Result<()> {
                 .into_iter()
                 .map(|(l, v)| (l.to_string(), v.to_string()))
                 .collect();
+            // An own device that says it is locked down gets its way back on
+            // the same list, after the everyday actions.
+            if owner || joined {
+                let warm = crate::ctl::try_list_warm().await;
+                let at = actions.len().min(3);
+                for (i, (label, verb)) in lockdown_off_actions(warm.as_ref()).into_iter().enumerate() {
+                    actions.insert(at + i, (label, verb));
+                }
+            }
             if let Some(recent) = &recent {
                 actions.insert(0, recent.clone());
             }
@@ -426,6 +460,10 @@ pub(crate) async fn async_main() -> Result<()> {
     // Resolve the global output verbosity ONCE, before any worker spawns:
     // TUNLION_LOG (if set) overrides the -v/-q flags. Default = info.
     ui::init_verbosity(cli.verbose, cli.quiet);
+    // Once per process, now that the level is known (main_inner raised it).
+    if let Some(r) = filament_peerloop::fd_limit::result() {
+        ui::debug(&r.describe());
+    }
     if let Some(n) = &cli.name_as {
         // single-threaded at this point (before the runtime spawns workers)
         unsafe { std::env::set_var("TUNLION_NAME", n) };
@@ -782,6 +820,15 @@ pub(crate) async fn async_main() -> Result<()> {
         // Every field is named: a `..` here is how `set --yes`, `--json` and
         // `--out` were once accepted and then dropped on the floor (the local
         // --yes even shadowed the global one, so `set --reset --yes` refused).
+        Cmd::Set { key, value, device: Some(device), .. } => {
+            if key.as_deref() != Some("lockdown") || !value.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("off")) {
+                crate::bail_usage!(
+                    "--device turns lockdown off on another device of yours: tunlion set lockdown off --device {}",
+                    crate::refusal::word(&device)
+                );
+            }
+            crate::lockdown_off::run_remote(&device, ui_caps.json || cli.json).await
+        }
         Cmd::Set {
             key,
             value,
@@ -791,6 +838,7 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
+            ..
         } if key.as_deref() == Some("mesh-name") => {
             if !peer.is_empty() || dry_run || reset || unset || hard || soft {
                 crate::bail_usage!("`set mesh-name <name>` takes only the name: it is one owner-signed name for the whole mesh");
@@ -816,6 +864,7 @@ pub(crate) async fn async_main() -> Result<()> {
             unset,
             hard,
             soft,
+            ..
         } => {
             settings::run_set(
                 key.as_deref(),
@@ -1617,14 +1666,19 @@ pub(crate) async fn async_main() -> Result<()> {
             match action {
                 None => {
                     let all = devices_load();
+                    // Every row below reads the device and access stores
+                    // through this one snapshot (`listing_snapshot`).
+                    let listing = crate::listing_snapshot::Listing::new();
                     // Nothing to list and no identity: the same answer `id`
                     // gives (exit 9), not an empty list with exit 0 beside a
                     // `status` that exits nonzero. A keyless device that
                     // paired by code still lists its devices, with the hint.
-                    let nothing_to_list = crate::identity_flow::devices_has_nothing_to_list(
-                        crate::identity_flow::has_identity_or_membership(),
-                        crate::device_view::device_entries(None).len(),
-                    );
+                    let nothing_to_list = listing.run(|| {
+                        crate::identity_flow::devices_has_nothing_to_list(
+                            crate::identity_flow::has_identity_or_membership(),
+                            crate::device_view::device_entries(None).len(),
+                        )
+                    });
                     if nothing_to_list && (json || ui_caps.json) {
                         return Err(crate::identity_flow::no_identity(true));
                     }
@@ -1636,7 +1690,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         // device the human list showed online and a send
                         // reached. null when no daemon answers: then nothing
                         // here can know, as the human row omits it (#217).
-                        let arr = devices_json_rows(&all).await;
+                        let arr = devices_json_rows_in(&all, &listing).await;
                         // The envelope every other --json verb uses
                         // (docs/agent-output-audit.md section 4): the array
                         // is `data.devices`, unchanged one level down.
@@ -1682,8 +1736,9 @@ pub(crate) async fn async_main() -> Result<()> {
                         };
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
-                        let entries = device_entries(warm.as_ref());
-                        let key_rows = devices_view::key_member_rows_here(warm.as_ref());
+                        let (entries, key_rows) = listing.run(|| {
+                            (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
+                        });
                         let w = fleet_ui::devices::name_width(
                             entries
                                 .iter()

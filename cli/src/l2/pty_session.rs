@@ -500,6 +500,10 @@ pub async fn spawn_pty_session(
         // as a denial (a reason + nonzero exit), never as a clean shell exit.
         let mut revoke_ticker = tokio::time::interval(crate::revoke_recheck_interval());
         revoke_ticker.tick().await; // consume the immediate first tick
+        // Counted until it ends, attached or detached, so `set lockdown on`
+        // can wait for it; the recheck below wakes at once when lockdown
+        // begins and closes with the lockdown reason.
+        let mut served = filament_peerloop::access_gate::ServedSession::begin();
         let mut revoked_reason: Option<String> = None;
 
         loop {
@@ -565,7 +569,7 @@ pub async fn spawn_pty_session(
                         break;
                     }
                 }
-                _ = revoke_ticker.tick() => {
+                _ = served.tick_or_lockdown(&mut revoke_ticker) => {
                     // Re-ask the gate. A revoked peer loses the live shell: tell
                     // the terminal, then close with a reason so the initiator
                     // surfaces a nonzero exit rather than a clean one (#223).

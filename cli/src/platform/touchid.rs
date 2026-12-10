@@ -96,14 +96,24 @@ pub(crate) fn create_key(_sealed: &Path) -> Result<[u8; 33]> {
 /// Sign `message` with the key at `sealed`; the system prompt is the helper's.
 #[cfg(target_os = "macos")]
 pub(crate) fn sign_message(sealed: &Path, message: &[u8]) -> Result<Vec<u8>> {
+    sign_message_for(sealed, message, None)
+}
+
+/// [`sign_message`] with the prompt naming what the touch approves.
+#[cfg(target_os = "macos")]
+pub(crate) fn sign_message_for(sealed: &Path, message: &[u8], reason: Option<&str>) -> Result<Vec<u8>> {
     use anyhow::Context as _;
     use std::ffi::OsString;
 
-    let value = run(&[
+    let mut args = vec![
         OsString::from("sign"),
         sealed.as_os_str().to_owned(),
         OsString::from(hex::encode(message)),
-    ])?;
+    ];
+    if let Some(r) = reason {
+        args.push(OsString::from(r));
+    }
+    let value = run(&args)?;
     let hex_sig = value
         .get("signature")
         .and_then(serde_json::Value::as_str)
@@ -117,6 +127,11 @@ pub(crate) fn sign_message(sealed: &Path, message: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn sign_message(_sealed: &Path, _message: &[u8]) -> Result<Vec<u8>> {
+    anyhow::bail!("a Touch ID owner key is available on macOS only")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn sign_message_for(_sealed: &Path, _message: &[u8], _reason: Option<&str>) -> Result<Vec<u8>> {
     anyhow::bail!("a Touch ID owner key is available on macOS only")
 }
 

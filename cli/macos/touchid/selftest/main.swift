@@ -89,6 +89,10 @@ check(s.code == 0, "sign answers")
 let signed = json(s.stdout)
 check((signed["ok"] as? Bool) == true, "sign says ok")
 check(soft.lastReason == "confirm this owner action with Touch ID", "the prompt names the owner action")
+// sign with a reason: the prompt names what the touch approves.
+let named = run(arguments: [argv0, "sign", keyPath, hexBytes(message), "turn lockdown off on desk"], backend: soft)
+check(named.code == 0, "sign with a reason answers")
+check(soft.lastReason == "turn lockdown off on desk", "the prompt names what the touch approves")
 if let x963 = soft.lastPublicKey,
    let pk = try? P256.Signing.PublicKey(x963Representation: x963),
    let der = try? bytes(hex: signed["signature"] as? String ?? ""),

@@ -23,6 +23,10 @@ impl RecvLoop<'_> {
             ref mut l2_enabled,
             #[cfg(not(unix))]
             ref mut l2_muxes,
+            #[cfg(unix)]
+            ref sync_tasks,
+            #[cfg(unix)]
+            ref fleet,
             run: RunArgs {
                 #[cfg(unix)]
                 server,
@@ -89,7 +93,65 @@ impl RecvLoop<'_> {
                 // `tunlion set` live-reconfigure: re-read the changed key
                 // into this loop's live state, then report whether it took
                 // without a restart. Handled here (we own dir/policy/sess).
-                if let ReqKind::Reconfigure { key } = &req.kind {
+                let lockdown_value = match &req.kind {
+                    ReqKind::Reconfigure { key, value: Some(v), .. } if key == "lockdown" => Some(v.clone()),
+                    _ => None,
+                };
+                if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge" || key == "lockdown-challenge-ask") {
+                    // A fresh, single-use challenge for the owner's approval
+                    // to turn lockdown off, bound to this device. One asked
+                    // of the owner's phone lives as long as the ask (D4).
+                    let for_ask = matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge-ask");
+                    let nonce = if for_ask {
+                        crate::access_gate::new_lockdown_challenge_for_ask()
+                    } else {
+                        crate::access_gate::new_lockdown_challenge()
+                    }
+                    .map(hex::encode);
+                    let device = host.device_pubkey_bytes().map(hex::encode);
+                    req.reply(&json!({ "ok": true, "live": true, "nonce": nonce, "device": device })).await;
+                } else if let Some(value) = lockdown_value {
+                    // Act on the value sent, never on a re-read of the file a
+                    // session could still edit: on, every served session ends
+                    // before this answers, so none from before lockdown is
+                    // left to turn it off.
+                    // Every served session (shells attached or detached, exec,
+                    // forwarded streams, temporary access) wakes and closes
+                    // itself with the lockdown reason; syncs are stopped here.
+                    if value == "on" {
+                        crate::access_gate::set_lockdown(true);
+                        // Every process a served session started, found while
+                        // its parents still live, then ended once the sessions
+                        // have closed with the lockdown reason (served_procs).
+                        let tree = crate::served_procs::sweep_targets();
+                        sync_tasks.stop_sync_tasks(log.as_ref()).await;
+                        let left = crate::access_gate::lock_down_now(std::time::Duration::from_millis(2500)).await;
+                        let killed = crate::served_procs::kill(&tree);
+                        log.say(&format!(
+                            "lockdown on: {left} served session(s) still closing; ended {killed} process(es) they started"
+                        ));
+                        crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;
+                        req.reply(&json!({ "ok": true, "live": true, "left": left })).await;
+                    } else {
+                        // Off only with the owner's approval: a person's
+                        // signature over a challenge this daemon issued.
+                        let approval = match &req.kind {
+                            ReqKind::Reconfigure { approval, .. } => approval.clone(),
+                            _ => None,
+                        };
+                        match host.approve_lockdown_off(approval.as_ref(), None) {
+                            Ok(()) => {
+                                log.say("lockdown off: approved by the owner");
+                                crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;
+                                req.reply(&json!({ "ok": true, "live": true })).await;
+                            }
+                            Err(why) => {
+                                log.say(&format!("lockdown stays on: {why}"));
+                                req.reply(&json!({ "ok": true, "live": true, "refused": why })).await;
+                            }
+                        }
+                    }
+                } else if let ReqKind::Reconfigure { key, .. } = &req.kind {
                     let key = key.clone();
                     let live = ports.servers.apply_reconfigure(
                         &key, &mut *dir, &mut *shell_user,

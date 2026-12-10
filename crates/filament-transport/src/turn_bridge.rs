@@ -160,10 +160,13 @@ pub(crate) struct GateView {
     pub tcp_relay: bool,
     pub tcp_upstreams: usize,
     pub tcp_failed: usize,
+    /// The link settled on a pair that does not ride a bridge
+    /// ([`TurnBridges::settle`]): nothing more is allocated through them.
+    pub settled: bool,
 }
 
 pub(crate) fn gate(kind: StreamKind, v: &GateView) -> Gate {
-    if v.udp_relay {
+    if v.udp_relay || v.settled {
         return Gate::Suppress;
     }
     if v.elapsed < v.udp_wait {
@@ -194,6 +197,7 @@ struct GateState {
     udp_relay: bool,
     tcp_relay: bool,
     tcp_failed: HashSet<Upstream>,
+    settled: bool,
 }
 
 struct Shared {
@@ -216,6 +220,7 @@ impl Shared {
             tcp_relay: st.tcp_relay,
             tcp_upstreams: self.tcp_upstreams,
             tcp_failed: st.tcp_failed.len(),
+            settled: st.settled,
         }
     }
 
@@ -259,6 +264,23 @@ impl TurnBridges {
         for t in self.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
+    }
+
+    /// The link settled on a pair that does not ride a bridge. Every stream
+    /// to a TURN server closes, and from now on each bridge answers any
+    /// allocation at once with `403`.
+    ///
+    /// The loopback listeners stay bound for the life of the link, on
+    /// purpose: webrtc-ice fixes its relay URLs when the gatherer is built
+    /// (`set_configuration` does not reach the agent), so an ICE restart
+    /// allocates through these ports again. A closed port would make every
+    /// such allocation retransmit until the TURN client gives up (about 25 s),
+    /// holding gathering-complete and any offer waiting on it, and a freed
+    /// port could be bound by another link's bridge. A refusing listener
+    /// costs one socket and lets the restart gather the rest at once.
+    pub fn settle(&self) {
+        self.shared.state.lock().unwrap().settled = true;
+        self.shared.bump();
     }
 
     /// Feed every locally gathered candidate here (from `on_ice_candidate`):
@@ -491,6 +513,16 @@ async fn session(
         }
     };
     let (mut rd, mut wr) = tokio::io::split(stream);
+    let settled = async {
+        loop {
+            if shared.state.lock().unwrap().settled {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
     let to_server = async {
         for p in held {
             write_frame(&mut wr, &p).await?;
@@ -509,7 +541,18 @@ async fn session(
             }
         }
     };
-    let r = tokio::select! { r = to_server => r, r = pump_to_client(&mut rd, &sock, src) => r };
+    let r = tokio::select! {
+        r = to_server => Some(r),
+        r = pump_to_client(&mut rd, &sock, src) => Some(r),
+        _ = settled => None,
+    };
+    let Some(r) = r else {
+        crate::hooks::trace(&format!("[turn-bridge] {up}: link settled elsewhere, stream closed"));
+        drop(rd);
+        drop(wr);
+        // Later requests from this client get the same fast refusal.
+        return refuse(&sock, src, VecDeque::new(), rx).await;
+    };
     if let Err(e) = r {
         crate::hooks::debug(&format!("tunlion: {up}: stream closed ({e})"));
     }

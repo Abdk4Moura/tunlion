@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 41);
+    assert_eq!(objs.len(), 44);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();
@@ -786,20 +786,25 @@ fn access_vectors_replay_through_bridge_store() {
             .map(|v| json_to_local_state(root, v))
             .unwrap_or_default();
 
+        // The rows are the model's fleet-wide view (no `me`): bridged as no
+        // device's own view, so a departure record about the target counts
+        // as the model counts it (a device's own view refuses it: tested in
+        // the crate). Every device's local map comes from the row.
         let mut bridged = bridge_store(
             &store,
-            Some(&target_key),
+            None,
             &target_local,
             listening.clone(),
             interfaces.clone(),
             overlays.clone(),
             now,
         );
+        // The model's departure window (DEPART_WINDOW), in its time units.
+        bridged.world.departure_window = 3;
 
-        // Preserve bridge_store's own entry for target_key; supply other devices' local maps.
         for (dev_name, loc_val) in r["local"].as_object().unwrap() {
             let dk = device_id(&model_device_key(dev_name));
-            bridged.local.entry(dk).or_insert_with(|| {
+            bridged.local.entry(dk.clone()).or_insert_with(|| {
                 let ls = json_to_local_state(root, loc_val);
                 tunlion_access::Local {
                     last_heard: ls.last_heard as i64,
@@ -807,8 +812,14 @@ fn access_vectors_replay_through_bridge_store() {
                     explicit_only: ls.explicit_only,
                     local_only: ls.local_only,
                     left: ls.departed_at.map(|t| t as i64),
+                    lockdown: false,
                 }
             });
+            // Lockdown is the device's own setting, outside the store's local
+            // state: the daemon puts it in (access_gate::apply_lockdown).
+            if loc_val.get("lockdown").and_then(Json::as_bool) == Some(true) {
+                bridged.local.entry(dk).or_default().lockdown = true;
+            }
         }
 
         let eng = Engine::new(&bridged.objects, &bridged.local, &bridged.world, now as i64);
@@ -856,11 +867,11 @@ fn access_vectors_replay_through_bridge_store() {
         mismatches.len(),
         mismatches.join("\n")
     );
-    assert_eq!(replayed, 577, "expected all 577 vector rows replayed, got {replayed}");
-    assert_eq!(linked_mesh_checked, 38, "expected 38 linked-mesh rows subset-checked");
+    assert_eq!(replayed, 582, "expected all 582 vector rows replayed, got {replayed}");
+    assert_eq!(linked_mesh_checked, 43, "expected 43 linked-mesh rows subset-checked");
     // Auth-key rows (real redemption signatures, recorder and use-count
     // rules, ephemeral departures) are part of the replay, not skipped.
-    assert_eq!(authkey_rows, 41, "expected 41 auth-key rows replayed, got {authkey_rows}");
+    assert_eq!(authkey_rows, 39, "expected 39 auth-key rows replayed, got {authkey_rows}");
     println!(
         "replayed all {replayed} rows through Store + bridge_store ({linked_mesh_checked} linked-mesh deny-ward checked): {reasons:?}"
     );

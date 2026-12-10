@@ -154,6 +154,9 @@ pub enum Code {
     /// engine's `Cascade`, an ended chain of any kind, is `Expired`; the asking
     /// device picks the remedy that fits it, see the CLI's `remedy_code`.)
     MembershipEnded,
+    /// The acceptor is in lockdown: it refuses everything but files, whatever
+    /// this device holds. Only someone at that device turns it off.
+    Lockdown,
 }
 
 /// What the acceptor knows about the invitation that ended, so the initiator
@@ -256,6 +259,7 @@ impl Code {
             Code::Unrecognized => "not-recognized",
             Code::Expired => "expired",
             Code::MembershipEnded => "membership-ended",
+            Code::Lockdown => "lockdown",
         }
     }
 
@@ -271,6 +275,7 @@ impl Code {
             "not-recognized" => Code::Unrecognized,
             "expired" => Code::Expired,
             "membership-ended" => Code::MembershipEnded,
+            "lockdown" => Code::Lockdown,
             _ => return None,
         })
     }
@@ -321,6 +326,13 @@ pub struct Refusal {
 /// serving off, no grant, or a grant the owner withdrew. A ceiling, an
 /// expiry, a revoked certificate or an unknown device cannot be approved
 /// away. Pure.
+/// Whether a refusal for this engine reason may become a request on the
+/// refusing device. Lockdown files nothing: no card, no request (requests
+/// spec 2.6); nothing granted would count while it lasts. Pure.
+pub fn files_a_request(reason: Option<tunlion_access::Reason>) -> bool {
+    reason != Some(tunlion_access::Reason::Lockdown)
+}
+
 pub fn askable(code: Code) -> bool {
     matches!(code, Code::ShellOff | Code::NotGranted | Code::Revoked)
 }
@@ -390,6 +402,7 @@ impl Refusal {
                 EXPIRED_PREFIX
             ),
             Code::MembershipEnded => MEMBERSHIP_ENDED_REASON.to_string(),
+            Code::Lockdown => crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown).text("access"),
         };
         Refusal {
             code,
@@ -453,7 +466,7 @@ impl Refusal {
             Code::Expired => format!("{EXPIRED_PREFIX}: {}", v.text(what)),
             Code::MembershipEnded => format!("{}: {}", r.reason, v.text(what)),
             Code::NotGranted | Code::Revoked if what == "shell" => format!("{}: {}", r.reason, v.text(what)),
-            Code::NotGranted | Code::Revoked => v.text(what),
+            Code::NotGranted | Code::Revoked | Code::Lockdown => v.text(what),
             _ => r.reason,
         };
         r
@@ -489,12 +502,13 @@ pub fn code_for_engine_reason(reason: tunlion_access::Reason) -> Code {
         Reason::Freeze => Code::CertRevoked,
         Reason::Cascade => Code::Expired,
         Reason::Never => Code::Revoked,
+        Reason::Lockdown => Code::Lockdown,
         _ => Code::NotGranted,
     }
 }
 
 /// Every engine refusal reason, for reading one back from its sentence.
-const ENGINE_REFUSALS: [tunlion_access::Reason; 9] = [
+const ENGINE_REFUSALS: [tunlion_access::Reason; 10] = [
     tunlion_access::Reason::NoGrant,
     tunlion_access::Reason::Freeze,
     tunlion_access::Reason::Never,
@@ -504,6 +518,7 @@ const ENGINE_REFUSALS: [tunlion_access::Reason; 9] = [
     tunlion_access::Reason::Outsider,
     tunlion_access::Reason::Expose,
     tunlion_access::Reason::OwnerShell,
+    tunlion_access::Reason::Lockdown,
 ];
 
 /// Recover the code from a reason string alone (older peers, and paths whose
@@ -603,7 +618,7 @@ pub fn from_frame(v: &Value, reason_key: &str) -> (Option<Code>, Option<String>)
 mod tests {
     use super::*;
 
-    const ALL: [Code; 10] = [
+    const ALL: [Code; 11] = [
         Code::ShellOff,
         Code::TunnelOff,
         Code::NotGranted,
@@ -614,6 +629,7 @@ mod tests {
         Code::Unrecognized,
         Code::Expired,
         Code::MembershipEnded,
+        Code::Lockdown,
     ];
 
     #[test]
@@ -762,6 +778,11 @@ mod owner_grant_ended_tests {
         assert_eq!(r(Reason::NoChain).code, Code::NotGranted);
         assert_eq!(r(Reason::Never).code, Code::Revoked);
         assert_eq!(r(Reason::OwnerShell).code, Code::NotGranted);
+        assert_eq!(r(Reason::Lockdown).code, Code::Lockdown);
+        // Lockdown files no request, by either path: no card, no request.
+        assert!(!askable(Code::Lockdown));
+        assert!(!files_a_request(Some(Reason::Lockdown)));
+        assert!(files_a_request(Some(Reason::NoGrant)) && files_a_request(None));
         let none = r(Reason::NoGrant);
         assert_eq!(none.code, Code::NotGranted);
         assert!(none.reason.starts_with("shell not granted to 'dvps' here"), "{}", none.reason);

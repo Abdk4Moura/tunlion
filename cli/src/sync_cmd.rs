@@ -510,7 +510,10 @@ async fn sync_inner(
             return Err(fail(
                 4,
                 "denied",
-                format!("'{peer}' refused sync: {reason}"),
+                match crate::refusal::lockdown_refusal(peer, &reason) {
+                    Some([first, files]) => format!("{first}\n  {files}"),
+                    None => format!("'{peer}' refused sync: {reason}"),
+                },
             ));
         }
         Ok(dest) => rep.dest = dest,

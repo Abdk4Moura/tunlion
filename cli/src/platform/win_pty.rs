@@ -780,6 +780,7 @@ pub fn relay(cols: u16, rows: u16, resize: &str, argv: &[String]) -> Result<()> 
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, "1");
     // The relay is the child of the daemon, whose working directory is not
     // necessarily the served user's home. Start the shell in the profile when
     // one is known, but never fail the relay over a missing USERPROFILE.

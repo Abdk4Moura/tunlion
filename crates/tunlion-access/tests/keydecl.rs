@@ -24,6 +24,9 @@ fn world() -> World {
         interfaces: Default::default(),
         overlays: vec!["100.64.0.0/10".parse().unwrap()],
         seen: Default::default(),
+        me: None,
+        departure_window: 3,
+        first_sight: Default::default(),
         window: 24,
     }
 }
@@ -107,7 +110,7 @@ fn a_key_cannot_move_itself_off_the_device_its_adder_named() {
     let moved = [owner_device_mesh(), vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("pop"), "okZ")]].concat();
     let e = Engine::new(&moved, &local, &w, 5);
     assert!(!e.cred_ok(&cred("okZ")), "a key that moved itself counts");
-    assert!(!e.explicit_only("pop"), "pop became an owner device");
+    assert!(!e.explicit_only("pop"), "pop became a primary device");
     let agreed = [owner_device_mesh(), vec![add("okZ", 1, Some("x1"), "okphone"), add("okZ", 1, Some("x1"), "okZ")]].concat();
     let e = Engine::new(&agreed, &local, &w, 5);
     assert!(e.cred_ok(&cred("okZ")), "an agreeing own declaration counts");
