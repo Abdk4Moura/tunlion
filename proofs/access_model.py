@@ -187,7 +187,9 @@ Invariants:
               owner picks
   REQ-END     a length ends when its own rule says: now + its hours, or local
               midnight for today
-  REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask
+  REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask;
+              an ask for several verbs carries its full verb set in each
+              request's note (`ask:<verb>[,...]`), so one request gives it
   REQ-SIGN    the one touch signs with the primary key first, then a passkey;
               a failure or a cancel drops that credential and routes again
   REQ-CARD    the signed answer is the card: its verbs within the ask and a
@@ -198,6 +200,8 @@ Invariants:
               but files, with no card, and no answer or route switches it off
   REQ-WITHDRAW a withdrawn request is never answered
   REQ-ONCE    one answer counts at most once, and a decline closes the request
+  REQ-PRECEDENCE a withdraw or a decline beats an accept held on the same
+              request: its grant counts for nothing once either is held
   REQ-STALE   an answer to a superseded request counts for nothing
   REQ-EXPIRY  an answer counts only before the request's TTL, measured from
               when the request was made; a new request restarts the clock
@@ -3158,6 +3162,9 @@ REQ_ONE_CLICK = (
 
 # A request expires 24 h after it was made, 1 h for a shell ask (CONTRACT A12,
 # design-access section 10); a request that carries a shell expires with it.
+# An ask for several verbs travels as one request per verb, each carrying the
+# full verb set in its signed note (`ask:<verb>[,...]`), so any one of them
+# gives the ask's TTL here; the model's rule is the minimum over the set.
 # The life clock visits only the first hours, so the 24 h boundary is checked
 # by the expiry rows below and the 1 h boundary by the life search as well.
 REQ_TTL_HOURS = {"shell": 1, "files": 24, "folders": 24}
@@ -3482,7 +3489,8 @@ def route_violation(creds, asker, target, headless, lock, verb, mutant):
 # req_expiry_cases' rows as well.
 # State: (now, requests as (made, verbs, wants), lockdown, grants as (rid,
 # verbs, until), withdrawn, answered, declined); ends past the clock are kept
-# as LIFE_CLOCK + 1.
+# as LIFE_CLOCK + 1. A withdraw or a decline takes the grant an accept made on
+# the same request with it (REQ-PRECEDENCE); nothing else removes a grant.
 #
 # A shell into a device that holds an owner key is an ordinary grant like any
 # other (CONTRACT A7, the by-grant rule), so the shell asks are exercised on
@@ -3503,7 +3511,10 @@ LIFE_CLOCK = 3
 
 
 def req_answer(setup, st, ans, mutant=None):
-    """The answer rule: the state after `ans` arrives."""
+    """The state after `ans` arrives, `ans` one answer held from now on. A
+    decline is not an answer: it may close a request somebody already accepted,
+    and the grant that accept made counts for nothing from then on
+    (REQ-PRECEDENCE). Only one accept counts (REQ-ONCE)."""
     asker, target = setup[0], setup[1]
     now, reqs, lock, grants, withdrawn, answered, declined = st
     rid, signer, verbs, length = ans
@@ -3514,7 +3525,7 @@ def req_answer(setup, st, ans, mutant=None):
         return st
     if rid != len(reqs) and mutant != "answer-superseded":
         return st
-    if rid in answered and mutant != "answer-replay":
+    if rid in answered and verbs is not None and mutant != "answer-replay":
         return st
     if rid in declined and mutant != "decline-stays-open":
         return st
@@ -3528,7 +3539,8 @@ def req_answer(setup, st, ans, mutant=None):
     if verbs is None:
         if mutant == "decline-stays-open":
             return st
-        return (now, reqs, lock, grants, withdrawn, answered | {rid}, declined | {rid})
+        kept = grants if mutant == "accept-beats-decline" else frozenset(g for g in grants if g[0] != rid)
+        return (now, reqs, lock, kept, withdrawn, answered | {rid}, declined | {rid})
     if not verbs <= asked and mutant != "card-widen":
         return st
     if length not in req_lengths(wants, mutant) and not (length == "never" and mutant == "answer-never-accepted"):
@@ -3554,6 +3566,12 @@ def req_allows(st, verb, mutant=None):
 def life_violation(setup, prev, ev, st, mutant):
     asker, target = setup[0], setup[1]
     now, reqs, lock, grants, withdrawn, answered, declined = st
+    # REQ-PRECEDENCE: a withdraw or a decline beats any accept held on the same
+    # request, however the two arrived; its grant counts for nothing from then.
+    for rid in withdrawn | declined:
+        if any(g[0] == rid for g in grants):
+            return (f"REQ-PRECEDENCE violated: request {rid} is withdrawn or declined "
+                    f"and its grant still counts")
     if lock:
         for verb in VERBS:
             if verb != "files" and req_allows(st, verb, mutant):
@@ -3599,7 +3617,7 @@ def life_violation(setup, prev, ev, st, mutant):
         why = f"REQ-WITHDRAW violated: an answer counted for withdrawn request {rid}"
     elif rid != len(p_reqs):
         why = f"REQ-STALE violated: an answer counted for request {rid}, superseded by {len(p_reqs)}"
-    elif rid in p_answered:
+    elif rid in p_answered and verbs is not None:
         why = f"REQ-ONCE violated: request {rid} counted a second answer"
     elif rid in p_declined:
         why = f"REQ-ONCE violated: an answer counted for declined request {rid}"
@@ -3664,7 +3682,8 @@ def life_check(setup, mutant=None):
                 new = req_ask(now, reqs, kept, wants, mutant) if kept else reqs
                 succ.append((("ask", verbs), (now, new, lock, grants, withdrawn, answered, declined)))
         for rid in range(1, len(reqs) + 1):
-            succ.append((("withdraw", rid), (now, reqs, lock, grants, withdrawn | {rid}, answered, declined)))
+            kept = grants if mutant == "accept-beats-withdraw" else frozenset(g for g in grants if g[0] != rid)
+            succ.append((("withdraw", rid), (now, reqs, lock, kept, withdrawn | {rid}, answered, declined)))
             for signer in (target, REQ_PERSON[target], other, asker):
                 for verbs in REQ_ANSWER_VERBS:
                     for length in (REQ_ANSWER_LENGTHS if verbs else ("-",)):
@@ -4381,6 +4400,7 @@ REQ_LIFE_MUTANTS = frozenset({
     "owner-any-device", "asker-answers", "ask-keeps-clock", "withdraw-ignored", "answer-replay",
     "decline-stays-open", "answer-superseded", "card-widen", "sign-wants-not-pick",
     "grant-ignores-end", "answer-after-expiry", "temp-after-end", "temp-outlives",
+    "accept-beats-withdraw", "accept-beats-decline",
 })
 REQ_MUTANTS = [
     ("lock-routes-card", "REQ-LOCK", "lockdown routes a forbidden request to a card"),
@@ -4417,6 +4437,8 @@ REQ_MUTANTS = [
     ("grant-ignores-end", "REQ-UNTIL", "a counted grant allows its verb after its end"),
     ("temp-after-end", "REQ-TEMP", "an expired temporary guest can be answered"),
     ("temp-outlives", "REQ-TEMP", "a temporary guest's grant outlives its access"),
+    ("accept-beats-withdraw", "REQ-PRECEDENCE", "a withdraw leaves the grant an accept made"),
+    ("accept-beats-decline", "REQ-PRECEDENCE", "a decline after an accept leaves its grant"),
 ]
 FILTER_MUTANTS = [
     ("filter-icmp-any", "any ICMP error passes, not only those embedding our flows"),

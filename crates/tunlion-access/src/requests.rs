@@ -159,8 +159,37 @@ impl Route {
 /// (a passkey anywhere, the primary key only on that primary) is one touch;
 /// a target whose UI is not `Live` goes to its owner's primary when the
 /// owner has one; everything else goes to the target's person.
-pub fn route(_q: &RouteQuery) -> Route {
-    todo!("M2: the model's route(); tests/request_route.rs replays every vector row")
+pub fn route(q: &RouteQuery) -> Route {
+    // Lockdown first: the target's own state, checked before any card
+    // (REQ-LOCK). Files are the one verb it leaves alone.
+    if q.lockdown && q.verb != Verb::Files {
+        return Route::Refused(Refusal::Lockdown);
+    }
+    // The asker can authorize right there (REQ-ROUTE, REQ-OWNER): a
+    // credential of the TARGET'S OWNER at hand on the asker's device. Only
+    // that owner's credentials count, and only via the at-hand rule of
+    // [`credential_at_hand`].
+    if q.at_hand.iter().any(|c| c.person == q.target_owner && credential_at_hand(c, q)) {
+        return Route::OneTouch(q.asker.to_string());
+    }
+    // Headless (or liveness unknown, which counts as headless): the owner's
+    // primary gets the card, unless the owner has none (REQ-TARGET-OWNER).
+    if q.target_ui != TargetUi::Live {
+        if let Some(primary) = q.owner_primary {
+            return Route::Primary(primary.to_string());
+        }
+    }
+    Route::TargetPerson(q.target.to_string())
+}
+
+/// The at-hand rule (REQ-AT-HAND) for one credential of the target's owner:
+/// the primary-device key counts only on that person's primary device (the
+/// `owner_primary` the query names); a passkey counts on any device.
+fn credential_at_hand(cred: &AtHand, q: &RouteQuery) -> bool {
+    match cred.kind {
+        CredKind::Primary => q.owner_primary == Some(q.asker),
+        CredKind::Passkey => true,
+    }
 }
 
 /// The one touch's signing order (REQ-SIGN): the target owner's
@@ -168,8 +197,21 @@ pub fn route(_q: &RouteQuery) -> Route {
 /// the passkeys. Empty unless [`route`] is `OneTouch`. A client tries them
 /// in order; one that fails or is cancelled is dropped from `at_hand`, and
 /// the ask is routed again (the model's `sign_route`).
-pub fn one_touch_order(_q: &RouteQuery) -> Vec<AtHand> {
-    todo!("M2: the model's sign_route order")
+pub fn one_touch_order(q: &RouteQuery) -> Vec<AtHand> {
+    if !matches!(route(q), Route::OneTouch(_)) {
+        return Vec::new();
+    }
+    let mut order: Vec<AtHand> = q
+        .at_hand
+        .iter()
+        .filter(|c| c.person == q.target_owner && credential_at_hand(c, q))
+        .cloned()
+        .collect();
+    // `AtHand` orders by person then kind, and `CredKind` puts `Primary`
+    // before `Passkey`: exactly the model's primary-first order (REQ-SIGN).
+    order.sort();
+    order.dedup();
+    order
 }
 
 /// Whether the target is locked down: its own local setting (`tunlion set
@@ -205,12 +247,18 @@ pub struct HeldRequest {
     pub target: Id,
     /// A `Request` object carries one grant verb. An ask for several verbs
     /// is one request per verb, all with the same asker, target and `at`
-    /// ([`HeldRequest::same_ask`]); they share one TTL ([`ask_ttl`]).
+    /// ([`HeldRequest::same_ask`]); each carries the ask's full verb set in
+    /// its signed note ([`ask_verbs`]), so any one of them gives the ask's
+    /// TTL ([`ask_ttl`]).
     pub verb: Verb,
     /// The `at` the asker signed: when it was made.
     pub at: Time,
     /// The asked end; `None` for an ask with no end.
     pub until: Option<Time>,
+    /// The signed note, verbatim. Its machine prefix (`ask:<verb>[,...]`, then
+    /// a newline and any human note) is the ask's verb set; without a valid
+    /// prefix the note is only the person's text ([`note_text`]).
+    pub note: Option<String>,
 }
 
 impl HeldRequest {
@@ -219,23 +267,155 @@ impl HeldRequest {
         self.until.map(|u| u.saturating_sub(self.at))
     }
 
+    /// The ask's own length when it is a plain `--for` length: a whole number
+    /// of minutes, hours, days or weeks (1 to 5 digits, no leading zero), at
+    /// most a year. The card offers only plain lengths, so a raw seconds
+    /// value that no `--for` word names is not one of the card's.
+    pub fn plain_asked(&self) -> Option<Time> {
+        let asked = self.asked()?;
+        (asked > 0
+            && asked <= ASKED_MAX
+            && [60, 3600, 86400, 604800]
+                .iter()
+                .any(|unit| asked % unit == 0 && asked / unit <= 99999))
+            .then_some(asked)
+    }
+
     /// The same thing asked again: the same asker, target and verb.
     pub fn same_thing(&self, other: &HeldRequest) -> bool {
         self.asker == other.asker && self.target == other.target && self.verb == other.verb
     }
 
     /// Part of the same ask: the same asker, target and signed `at` (the
-    /// requests one refusal files for several verbs).
+    /// requests one refusal files for several verbs). The ask's TTL itself
+    /// comes from each request's signed note ([`ask_ttl`]), not from grouping.
     pub fn same_ask(&self, other: &HeldRequest) -> bool {
         self.asker == other.asker && self.target == other.target && self.at == other.at
     }
+
+    /// The two requests of one multi-verb ask: the same asker, target and
+    /// signed `at`, different verbs, and each note naming the other's verb
+    /// ([`ask_verbs`]). They are one ask, so neither supersedes the other.
+    pub fn siblings(&self, other: &HeldRequest) -> bool {
+        self.asker == other.asker
+            && self.target == other.target
+            && self.at == other.at
+            && self.verb != other.verb
+            && ask_verbs(self.note.as_deref()).is_some_and(|verbs| verbs.contains(&other.verb))
+            && ask_verbs(other.note.as_deref()).is_some_and(|verbs| verbs.contains(&self.verb))
+    }
 }
 
-/// The TTL of the ask `req` belongs to: the shortest [`ttl`] among the held
-/// requests of the same ask, so a files and shell ask lives 1 hour, as in
-/// the model (`req_ttl`).
-pub fn ask_ttl(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
-    requests.iter().filter(|r| r.same_ask(req)).map(|r| ttl(r.verb)).chain([ttl(req.verb)]).min().unwrap_or(TTL)
+/// The TTL of the ask `req` belongs to: the shortest [`ttl`] among the verbs
+/// its signed note names ([`ask_verbs`]), so a files and shell ask lives 1
+/// hour, as in the model (`req_ttl`). A note with no valid prefix, or one
+/// that does not name this request's own verb, gives this request's verb's
+/// TTL. One held request is enough: nothing is grouped by arrival.
+pub fn ask_ttl(req: &HeldRequest, _requests: &[HeldRequest]) -> Time {
+    match ask_verbs(req.note.as_deref()).filter(|verbs| verbs.contains(&req.verb)) {
+        Some(verbs) => verbs.into_iter().map(ttl).min().unwrap_or_else(|| ttl(req.verb)),
+        None => ttl(req.verb),
+    }
+}
+
+/// The machine form M3 writes at the start of a `Request` note: `ask:` and
+/// the ask's verbs, comma separated, then a newline and the person's note
+/// (`ask:files,shell\nfor movie night`). `None` when the note has no such
+/// prefix, or the prefix is malformed (empty, an unknown verb, a duplicate,
+/// an empty field, anything before `ask:`), so the request's own verb's TTL
+/// applies.
+pub fn ask_verbs(note: Option<&str>) -> Option<Vec<Verb>> {
+    let rest = note?.strip_prefix("ask:")?;
+    let list = rest
+        .split(|c: char| c == ' ' || c == '\n' || c == '\r')
+        .next()
+        .unwrap_or("");
+    parse_verb_list(list)
+}
+
+/// A comma-separated verb list with no empty or repeated field.
+fn parse_verb_list(list: &str) -> Option<Vec<Verb>> {
+    let mut verbs: Vec<Verb> = Vec::new();
+    if list.is_empty() {
+        return None;
+    }
+    for word in list.split(',') {
+        let verb = match word {
+            "files" => Verb::Files,
+            "folders" => Verb::Folders,
+            "shell" => Verb::Shell,
+            _ => return None,
+        };
+        if verbs.contains(&verb) {
+            return None;
+        }
+        verbs.push(verb);
+    }
+    Some(verbs)
+}
+
+/// The asked length token M3 writes after the verbs on the same machine line:
+/// `ask:<verb>[,...] for:<token>`, where `token` is the `--for` word the
+/// person asked for (`today`, `1h`, `30m`, `3d`, `2w`, `never`). Carrying the
+/// token keeps `today` a day, not a number of hours, when `until - at` is
+/// rebuilt for the card. `None` when the note has no valid ask line, no
+/// `for:` field, or a token that is not a `--for` word of at most a year.
+pub fn asked_token(note: Option<&str>) -> Option<String> {
+    let rest = note?.strip_prefix("ask:")?;
+    let line = rest.split_once('\n').map_or(rest, |(line, _)| line);
+    // A CRLF note leaves the carriage return at the line's end.
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let (list, tail) = line.split_once(' ')?;
+    parse_verb_list(list)?;
+    let token = tail.strip_prefix("for:")?;
+    valid_for_token(token).then(|| token.to_string())
+}
+
+/// A `--for` word: `today`, `never`, or 1 to 5 digits with no leading zero
+/// and a unit, at most a year ([`ASKED_MAX`]).
+fn valid_for_token(token: &str) -> bool {
+    if token == "today" || token == "never" {
+        return true;
+    }
+    // The split below indexes by bytes; a note is untrusted text.
+    if !token.is_ascii() {
+        return false;
+    }
+    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    !num.is_empty()
+        && num.len() <= 5
+        && !num.starts_with('0')
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && matches!(unit, "m" | "h" | "d" | "w")
+        && for_secs(token).is_some_and(|secs| secs <= ASKED_MAX)
+}
+
+/// A plain `--for` length in seconds; `None` for anything else.
+fn for_secs(token: &str) -> Option<Time> {
+    let (num, unit) = token.split_at(token.len().saturating_sub(1));
+    let mul = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 7 * 86400,
+        _ => return None,
+    };
+    num.parse::<Time>().ok()?.checked_mul(mul)
+}
+
+/// The person's part of a note: after the machine prefix and its newline, or
+/// the whole note when there is no valid prefix. `None` when the note is
+/// absent, or is only the machine prefix.
+pub fn note_text(note: Option<&str>) -> Option<String> {
+    let note = note?;
+    match ask_verbs(Some(note)) {
+        Some(_) => note
+            .split_once('\n')
+            .map(|(_, text)| text)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string),
+        None => (!note.is_empty()).then(|| note.to_string()),
+    }
 }
 
 /// When `req` stops being answerable: its signed `at` + [`ask_ttl`]. Only
@@ -327,24 +507,76 @@ impl RequestState {
 /// `expires_at + longest + SKEW`. A bound from signed times only; the
 /// client test holds the exact card.
 pub fn card_max_end(req: &HeldRequest, requests: &[HeldRequest]) -> Time {
-    let longest = match req.asked() {
-        Some(a) if a <= ASKED_MAX => a.max(ONE_CLICK_MAX),
-        _ => ONE_CLICK_MAX,
+    let longest = match req.plain_asked() {
+        Some(a) => a.max(ONE_CLICK_MAX),
+        None => ONE_CLICK_MAX,
     };
     expires_at(req, requests).saturating_add(longest).saturating_add(SKEW)
 }
 
+/// The card's usual lengths in seconds: 1 hour, 7 days, 30 days. "today" is
+/// a local-midnight end the engine cannot compute (see [`card_end_fits`]).
+const CARD_USUAL_SECS: [Time; 3] = [3600, 7 * 86400, 30 * 86400];
+
+/// A day, for the "today" length: its end is the next local midnight, so an
+/// honest end is within a day of the press.
+const DAY: Time = 86400;
+
+/// Whether an accept's signed end could be the card of `req` (REQ-CARD): one
+/// of the lengths the card offers, pressed anywhere between `at - SKEW` and
+/// `expires_at + SKEW`. The offered lengths are the usual three (1 hour, 7
+/// days, 30 days) and the ask's own length when it is at most a year. "today"
+/// ends at the next local midnight, which the engine cannot see, so any end
+/// within a day of the press counts for it. An end that no offered length can
+/// give from any allowed press is not the card.
+fn card_end_fits(req: &HeldRequest, requests: &[HeldRequest], until: Time) -> bool {
+    let first = req.at.saturating_sub(SKEW);
+    let last = expires_at(req, requests).saturating_add(SKEW);
+    if until > first && until <= last.saturating_add(DAY) {
+        return true;
+    }
+    let asked = req.plain_asked();
+    CARD_USUAL_SECS.iter().copied().chain(asked).any(|len| {
+        let pressed = until.saturating_sub(len);
+        pressed >= first && pressed <= last
+    })
+}
+
 /// Whether an accept's scope is the card of `req` (REQ-CARD, engine side):
-/// the same asker, target and verb; an end; after `req.at - SKEW`; and no
-/// later than [`card_max_end`].
-pub fn scope_fits(_req: &HeldRequest, _requests: &[HeldRequest], _scope: &Scope) -> bool {
-    todo!("M2: REQ-CARD, engine side")
+/// the same asker, target and verb, and an end one of the card's offered
+/// lengths gives ([`card_end_fits`]), no later than [`card_max_end`].
+pub fn scope_fits(req: &HeldRequest, requests: &[HeldRequest], scope: &Scope) -> bool {
+    scope.from == req.asker
+        && scope.target == req.target
+        && scope.verb == req.verb
+        && scope
+            .until
+            .is_some_and(|until| until <= card_max_end(req, requests) && card_end_fits(req, requests, until))
 }
 
 /// Who signed an answer to `req` ([`AnswerFrom`]), from the engine's view of
 /// devices and credentials.
-pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> AnswerFrom {
-    todo!("M2: REQ-OWNER: the target's device key, or a live owner credential for a primary device")
+///
+/// - the target's own device key, while the target is not cut: the local
+///   person accepted on it ([`AnswerFrom::Target`]);
+/// - the asker's device key: the withdraw's signer, and never an answer
+///   ([`AnswerFrom::Asker`]);
+/// - a live owner credential, on a target enrolled with owner proof: the
+///   owner answers for the owner's own devices, from anywhere
+///   ([`AnswerFrom::TargetOwner`], REQ-OWNER);
+/// - anything else counts for nothing ([`AnswerFrom::Other`]).
+pub fn answer_from(engine: &Engine, req: &HeldRequest, signer: &Signer) -> AnswerFrom {
+    match signer {
+        Signer::Device(d) if *d == req.target => match engine.device_ok(d) {
+            true => AnswerFrom::Target,
+            false => AnswerFrom::Other,
+        },
+        Signer::Device(d) if *d == req.asker => AnswerFrom::Asker,
+        Signer::Credential(_) if engine.cred_ok(signer) && engine.owner_enrolled(&req.target) => {
+            AnswerFrom::TargetOwner
+        }
+        _ => AnswerFrom::Other,
+    }
 }
 
 /// The state of `req` at `now`, from the held signed objects only.
@@ -354,18 +586,79 @@ pub fn answer_from(_engine: &Engine, _req: &HeldRequest, _signer: &Signer) -> An
 /// [`scope_fits`] count for nothing. The first rule that applies decides:
 ///
 /// 1. a withdraw (the asker's answer with scope `None`): `Withdrawn`;
-/// 2. a decline from the target or its owner: `Declined` (the smallest id);
-/// 3. accepts from the target or its owner: `Accepted` by the one with the
-///    earliest end, then the smallest id;
-/// 4. a newer request for the same thing (a later `at`, or the same `at`
-///    and a greater id): `Superseded`;
-/// 5. `now >= expires_at`: `Expired`;
+/// 2. a decline from the target or its owner: `Declined` (the smallest id).
+///    A withdraw or a decline beats any accept held on the same request
+///    (REQ-PRECEDENCE): its grant counts for nothing;
+/// 3. accepts from the target or its owner that fit the card: `Accepted` by
+///    the one with the earliest end, then the smallest id. An accept on a
+///    request the asker later re-asked keeps its grant (the model carries
+///    grants forward; only an answer arriving after the newer ask is
+///    refused, and an accept does not carry the time it arrived);
+/// 4. a newer request to the same target by the same asker, of any verb (a
+///    later `at`, or the same `at` and a greater id; the requests of one
+///    multi-verb ask are not newer asks of each other): `Superseded` for a
+///    request nobody answered (the newest is the one named);
+/// 5. `now >= expires_at + SKEW`: `Expired`;
 /// 6. else `Pending`.
 ///
 /// Time never turns an accepted request back: an old store keeps every
-/// grant it holds.
-pub fn state(_req: &HeldRequest, _requests: &[HeldRequest], _answers: &[HeldAnswer], _now: Time) -> RequestState {
-    todo!("M2: the rules above; tests/request_life.rs")
+/// grant it holds. It only closes a request nobody answered, and only once
+/// the clock slack [`SKEW`] has passed.
+pub fn state(req: &HeldRequest, requests: &[HeldRequest], answers: &[HeldAnswer], now: Time) -> RequestState {
+    let ours: Vec<&HeldAnswer> = answers.iter().filter(|a| a.request == req.id).collect();
+    // 1. A withdraw beats every answer on every side.
+    if ours.iter().any(|a| a.from == AnswerFrom::Asker && a.scope.is_none()) {
+        return RequestState::Withdrawn;
+    }
+    // 2. A decline from the target or its owner; two declines: the smaller id.
+    if let Some(answer) = ours
+        .iter()
+        .filter(|a| matches!(a.from, AnswerFrom::Target | AnswerFrom::TargetOwner) && a.scope.is_none())
+        .map(|a| a.id.as_str())
+        .min()
+    {
+        return RequestState::Declined { answer: answer.to_string() };
+    }
+    // 4's request: a newer ask of any verb to the same target (the model's ask
+    // supersedes the one before); the requests of one ask are not newer asks
+    // of each other. It decides only a request nobody answered: the model
+    // keeps a grant accepted before the re-ask, and only refuses answers that
+    // arrive after it, so an accept below is not gated on this.
+    let newer = requests
+        .iter()
+        .filter(|s| s.id != req.id && s.asker == req.asker && s.target == req.target && !s.siblings(req))
+        .filter(|s| s.at > req.at || (s.at == req.at && s.id > req.id))
+        .max_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    // 3. Accepts from the target or its owner that fit the card: the one with
+    // the earliest end, then the smallest id. An accept on a request the
+    // asker later re-asked keeps its grant (the model carries grants forward;
+    // a later ask only stops answers arriving after it).
+    let mut accepted: Vec<(Time, &str)> = ours
+        .iter()
+        .filter_map(|a| match (a.from, &a.scope) {
+            (AnswerFrom::Target | AnswerFrom::TargetOwner, Some(scope))
+                if scope_fits(req, requests, scope) =>
+            {
+                scope.until.map(|until| (until, a.id.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    accepted.sort();
+    if let Some((until, answer)) = accepted.first() {
+        return RequestState::Accepted { answer: (*answer).to_string(), until: *until };
+    }
+    // 4. A newer request for the same thing, for a request nobody answered:
+    // the newest is the one named.
+    if let Some(by) = newer {
+        return RequestState::Superseded { by: by.id.clone() };
+    }
+    // 5. Time only closes a request nobody answered, after the clock slack.
+    if now >= expires_at(req, requests).saturating_add(SKEW) {
+        return RequestState::Expired;
+    }
+    // 6.
+    RequestState::Pending
 }
 
 /// The asker's relation to the target's owner: the spec's `asker_kind`.
