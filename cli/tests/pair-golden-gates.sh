@@ -64,7 +64,7 @@ pair() {
       || { echo "setup failed"; exit 2; }
   fi
   # shellcheck disable=SC2086
-  env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" add $add_args >"$WORK/$name.a.out" 2>"$WORK/$name.a.err" &
+  env TUNLION_CONFIG_DIR="$A" TUNLION_NAME=boxa "$BIN" --server "$SERVER" add $add_args >"$WORK/$name.a.out" 2>"$WORK/$name.a.err" &
   local apid=$! code=""
   for _ in $(seq 1 60); do
     code=$(cat "$WORK/$name.a.out" "$WORK/$name.a.err" | grep -aoE '\b[a-z]+(-[a-z]+)+-[0-9]{3,5}\b' | head -1)
@@ -72,7 +72,7 @@ pair() {
     sleep 0.5
   done
   # shellcheck disable=SC2086
-  env TUNLION_CONFIG_DIR="$B" timeout 60 "$BIN" --server "$SERVER" join "${code:-no-code-0000}" $join_args \
+  env TUNLION_CONFIG_DIR="$B" TUNLION_NAME=boxb timeout 60 "$BIN" --server "$SERVER" join "${code:-no-code-0000}" $join_args \
     >"$WORK/$name.b.out" 2>"$WORK/$name.b.err" </dev/null
   local brc=$?
   wait "$apid"; local arc=$?
@@ -117,7 +117,7 @@ pair allow-shell     '--word brave-otter --allow shell'    ''
 pair expires         '--word brave-otter --expires 2h'     ''
 pair person-code     '--for person --via code --word brave-otter --json' '--json'
 pair device-code     '--for device --via code --word brave-otter --json' '--json' owner
-pair device-blank    '--for device --via code --word brave-otter --json' '--name boxb --json' owner blank
+pair device-blank    '--for device --via code --word brave-otter --json' '--json' owner blank
 join_only wrong-code   'quiet-lamp-1234 --timeout-secs 8'
 join_only malformed    'not-a-code'
 
