@@ -172,10 +172,11 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
     }
     ui::say("checksum ok");
 
-    // Unpack the binary, and on macOS the Touch ID helper the archive also
-    // carries, so `tunlion update` keeps Touch ID working instead of leaving
-    // the old helper (or none) beside a new CLI.
-    let mut new_helper: Option<Vec<u8>> = None;
+    // Unpack the binary, and the helpers the archive also carries (the Touch
+    // ID helper on macOS, the security key helper on macOS and Linux), so
+    // `tunlion update` keeps them working instead of leaving the old helper
+    // (or none) beside a new CLI that pins the new one.
+    let mut new_helpers: Vec<(&'static str, Vec<u8>)> = Vec::new();
     let new_bin: Vec<u8> = if asset.ends_with(".tar.gz") {
         let gz = flate2::read::GzDecoder::new(std::io::Cursor::new(&bytes[..]));
         let mut ar = tar::Archive::new(gz);
@@ -184,16 +185,16 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
             let mut e = entry?;
             let name = e.path()?.file_name().and_then(|n| n.to_str()).map(str::to_string);
             let is_bin = name.as_deref() == Some(inner);
-            let is_helper = name.as_deref() == Some("tunlion-touchid");
+            let helper = crate::platform::HELPER_NAMES.iter().find(|h| name.as_deref() == Some(**h)).copied();
             if is_bin {
                 let mut v = Vec::new();
                 e.read_to_end(&mut v)?;
                 out = Some(v);
             }
-            if is_helper {
+            if let Some(h) = helper {
                 let mut v = Vec::new();
                 e.read_to_end(&mut v)?;
-                new_helper = Some(v);
+                new_helpers.push((h, v));
             }
         }
         out.ok_or_else(|| anyhow!("{inner} not found in archive"))?
@@ -255,7 +256,7 @@ pub(crate) async fn update_cmd(check_only: bool, beta: bool) -> Result<()> {
         std::fs::rename(&staging, &me).with_context(|| format!("replacing {}", me.display()))?;
     }
     println!("updated to {latest_ver} -> {}", me.display());
-    crate::platform::install_updated_helper(&me, new_helper);
+    crate::platform::install_updated_helpers(&me, new_helpers);
     crate::platform::network_helper_after_update();
     #[cfg(target_os = "linux")]
     if had_cap {

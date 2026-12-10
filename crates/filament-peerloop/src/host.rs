@@ -535,10 +535,12 @@ pub trait HostServices: Send + Sync + 'static {
     /// the resolved device key, never by a display name. An inert host records
     /// no revocations, so it answers no.
     /// Turn lockdown off with the owner's approval: verify a person's
-    /// signature (`approval`) over a challenge this process issued, then clear
-    /// it. `Err` says why not; a host that cannot check one refuses.
-    fn approve_lockdown_off(&self, approval: Option<&serde_json::Value>) -> Result<(), String> {
-        let _ = approval;
+    /// signature (`approval`) over a challenge this process issued to
+    /// `requester` (`None`: a process on this device; `Some(pid)`: the
+    /// sibling on that link), then clear it. `Err` says why not; a host that
+    /// cannot check one refuses.
+    fn approve_lockdown_off(&self, approval: Option<&serde_json::Value>, requester: Option<&str>) -> Result<(), String> {
+        let _ = (approval, requester);
         Err("this host cannot check an owner's approval".into())
     }
     fn cert_revoked_for(&self, _device_pub: Option<&[u8; 32]>) -> bool {

@@ -184,7 +184,6 @@ mod tests {
             assertion_file: None,
             rp_id: None,
             origin: None,
-            require_uv: false,
             challenge: false,
             passkey: None,
         }

@@ -437,11 +437,7 @@ pub(crate) fn verifier_from_args(auth: &OwnerAuthArgs) -> Result<OwnerVerifier> 
     if let Some(origin) = &auth.origin {
         rp = rp.with_origin(origin.trim());
     }
-    Ok(if auth.require_uv {
-        OwnerVerifier::requiring_verification(rp)
-    } else {
-        OwnerVerifier::new(rp)
-    })
+    Ok(OwnerVerifier::new(rp))
 }
 
 pub(crate) fn verify_and_encode_assertion(
@@ -1107,24 +1103,41 @@ pub(crate) fn offered_touchid_key(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptedSigner {
     TouchId,
+    /// A roaming key: a security key held on no device.
+    Roaming,
     OwnerDevice,
     /// The fallback: the recovery phrase, typed at the prompt.
     Phrase,
 }
 
 /// The order the interactive prompt offers credentials: this Mac's Touch ID
-/// key first, then an owner-device key, then the recovery phrase. Pure, so the
-/// order is tested without a terminal.
-pub(crate) fn prompted_signers(touchid: bool, owner_device: bool) -> Vec<PromptedSigner> {
+/// key first, then a roaming key (a security key, from any device), then an
+/// owner-device key, then the recovery phrase. Pure, so the order is tested
+/// without a terminal.
+pub(crate) fn prompted_signers(touchid: bool, roaming: bool, owner_device: bool) -> Vec<PromptedSigner> {
     let mut out = Vec::new();
     if touchid {
         out.push(PromptedSigner::TouchId);
+    }
+    if roaming {
+        out.push(PromptedSigner::Roaming);
     }
     if owner_device {
         out.push(PromptedSigner::OwnerDevice);
     }
     out.push(PromptedSigner::Phrase);
     out
+}
+
+/// The file key's question and its default. After a hardware prompt that was
+/// declined, cancelled or failed, Return alone must not sign with the weaker
+/// key, so the default is No (ergonomics C11). Pure.
+pub(crate) fn owner_device_question(hardware_declined: bool) -> (&'static str, bool) {
+    if hardware_declined {
+        ("  Sign with this device's owner key instead? [y/N]: ", false)
+    } else {
+        ("  Sign with this device's owner key? [Y/n]: ", true)
+    }
 }
 
 type OwnerSigned = (Signed, Option<(String, u32)>);
@@ -1175,7 +1188,7 @@ fn phrase_key(store: &Store) -> Option<PublicKey> {
 
 /// After signing a foreign key's addition: only the phrase's signature makes
 /// it count, so anything else is refused before it is recorded. Pure.
-fn require_phrase_signed(store: &Store, signed: &Signed) -> Result<()> {
+pub(crate) fn require_phrase_signed(store: &Store, signed: &Signed) -> Result<()> {
     if phrase_key(store).as_ref() == Some(&signed.signer) {
         return Ok(());
     }
@@ -1533,9 +1546,20 @@ fn sign_with_owner_auth_for(
             None
         };
         let owner_device = interactive_offer(config_dir, ps, self_dev, allow_rank1);
-        for offered in prompted_signers(touchid.is_some(), owner_device.is_some()) {
+        // Set once a hardware prompt was offered and did not sign (declined,
+        // cancelled or failed): the file key's prompt then defaults to No.
+        let mut hardware_declined = false;
+        // Roaming keys: rank 2 like Touch ID, so the same scope decides.
+        let creds = collect_credentials(ps.store(), self_dev, ps.local_state(), now_utc_secs());
+        let roaming = if allow_touchid && crate::roaming::available() {
+            crate::roaming::live_roaming_keys(&creds, None)
+        } else {
+            Vec::new()
+        };
+        for offered in prompted_signers(touchid.is_some(), !roaming.is_empty(), owner_device.is_some()) {
             match offered {
                 PromptedSigner::TouchId => {
+                    hardware_declined = true;
                     if let Some(signed) = prompt_touchid(
                         config_dir,
                         &object,
@@ -1547,9 +1571,18 @@ fn sign_with_owner_auth_for(
                         return Ok((signed, None));
                     }
                 }
+                PromptedSigner::Roaming => {
+                    hardware_declined = true;
+                    let counters = load_webauthn_counters(config_dir)?;
+                    let stored = |k: &str| counters.get(k).copied().unwrap_or(0);
+                    if let Some(signed) = crate::roaming::sign_offered(&roaming, &object, verifier, &stored)? {
+                        return Ok(signed);
+                    }
+                }
                 PromptedSigner::OwnerDevice => {
                     let Some(kp) = owner_device.as_ref() else { continue };
-                    if !confirm_yes_no("  Sign with this device's owner key? [Y/n]: ", true)? {
+                    let (question, default_yes) = owner_device_question(hardware_declined);
+                    if !confirm_yes_no(question, default_yes)? {
                         continue;
                     }
                     let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().expect("Ed25519 pubkey 32B");
@@ -3005,6 +3038,52 @@ pub(crate) async fn setup_cmd(
     Ok(())
 }
 
+/// What a bare `owner add-passkey` adds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddChoice {
+    Chip,
+    SecurityKey,
+}
+
+/// The picker's rows for a bare `owner add-passkey`: only what this device
+/// can add now, the device's own chip first. Pure.
+pub(crate) fn add_passkey_rows(chip: bool, security_key: bool) -> Vec<(AddChoice, &'static str)> {
+    let mut rows = Vec::new();
+    if chip {
+        rows.push((AddChoice::Chip, "This Mac's security chip (Touch ID)"));
+    }
+    if security_key {
+        // Windows's own dialog offers a key (USB or NFC) and a phone alike.
+        let label = if cfg!(windows) { "A security key or phone" } else { "A security key (USB)" };
+        rows.push((AddChoice::SecurityKey, label));
+    }
+    rows
+}
+
+/// Choose what a bare `owner add-passkey` adds: the picker (the main menu's)
+/// when there is a choice and a person at a terminal; the only choice
+/// without asking; without a terminal, the Mac's chip as before, or the
+/// security key, which needs a person at a terminal anyway.
+fn add_passkey_choice(chip: bool, security_key: bool, interactive: bool) -> Result<AddChoice> {
+    let rows = add_passkey_rows(chip, security_key);
+    match rows.as_slice() {
+        [] => Err(err(
+            ExitKind::Usage,
+            "this device can create no passkey (no Touch ID and no security key support). A passkey made elsewhere is added by \
+             giving its public key to this same command",
+        )),
+        [(only, _)] => Ok(*only),
+        _ if !interactive => Ok(rows[0].0),
+        _ => {
+            let items: Vec<String> = rows.iter().map(|(_, l)| l.to_string()).collect();
+            match crate::codeentry::pick("Add an owner key", &items)? {
+                Some(i) => Ok(rows[i].0),
+                None => Err(err(ExitKind::Denied, "Cancelled. Nothing was added.")),
+            }
+        }
+    }
+}
+
 /// `owner add-passkey` with no key on macOS: create this Mac's Touch ID key,
 /// add it as a rank-2 passkey held on this device (the recovery phrase approves
 /// the addition, as for any passkey), then record the key's own declaration
@@ -3322,8 +3401,19 @@ pub(crate) async fn owner_cmd(
             let verifier = verifier_from_args(&auth)?;
             let mut ps = open_initialized_store(&config_dir, verifier.clone())?;
             let Some(key_hex) = public_key else {
-                let label = label.as_deref().unwrap_or("Touch ID");
-                return add_touchid_key_cmd(&config_dir, &mut ps, label, &auth, &verifier, json_output).await;
+                return match add_passkey_choice(
+                    crate::touchid::available(),
+                    crate::roaming::available(),
+                    interactive_allowed() && !json_output,
+                )? {
+                    AddChoice::Chip => {
+                        let label = label.as_deref().unwrap_or("Touch ID");
+                        add_touchid_key_cmd(&config_dir, &mut ps, label, &auth, &verifier, json_output).await
+                    }
+                    AddChoice::SecurityKey => {
+                        crate::roaming::add_cmd(&config_dir, &mut ps, label.as_deref(), &auth, &verifier, json_output).await
+                    }
+                };
             };
             let label = label.unwrap_or_else(|| "passkey".to_string());
             let pk_bytes = decode_p256_compressed_hex(&key_hex, "<HEX>")?;
@@ -5074,14 +5164,14 @@ mod tests {
         let sb = signing_bytes_for(&plan.batch_object, &passkey_pk);
         let ch = challenge(&sb);
 
-        // UP only (0x01): accepted by default OwnerVerifier::tunlion().
+        // UP and UV (0x05): accepted by the default OwnerVerifier::tunlion().
         let assertion_up = sign_webauthn_assertion(
             &pk_kp,
             &passkey_comp,
             "tunlion.autumated.com",
             "https://tunlion.autumated.com",
             &ch,
-            0x01,
+            0x05,
             5,
         );
         let default_v = OwnerVerifier::tunlion();
@@ -5098,9 +5188,18 @@ mod tests {
             Inserted::New(_)
         ));
 
-        // Denied arm 1: UV required refuses UP-only assertion.
-        let strict_v = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
-        assert!(verify_and_encode_assertion(&strict_v, &sb, &assertion_up, 0).is_err());
+        // Denied arm 1: a touch without the PIN (UP only) is refused by the
+        // default verifier, which every device runs.
+        let touch_only = sign_webauthn_assertion(
+            &pk_kp,
+            &passkey_comp,
+            "tunlion.autumated.com",
+            "https://tunlion.autumated.com",
+            &ch,
+            0x01,
+            6,
+        );
+        assert!(verify_and_encode_assertion(&default_v, &sb, &touch_only, 0).is_err());
 
         // Denied arm 2: regressed counter is refused.
         assert!(verify_and_encode_assertion(&default_v, &sb, &assertion_up, 5).is_err());
@@ -5112,7 +5211,7 @@ mod tests {
             "tunlion.autumated.com",
             "https://evil.example",
             &ch,
-            0x01,
+            0x05,
             6,
         );
         assert!(verify_and_encode_assertion(&default_v, &sb, &bad_origin, 5).is_err());
@@ -6457,15 +6556,47 @@ mod tests {
         }
     }
 
+    /// The bare add offers only what this device can add, its own chip
+    /// first, and needs no picker for a single choice.
+    #[test]
+    fn the_add_picker_offers_only_what_this_device_can_add() {
+        let names = |c, k| add_passkey_rows(c, k).into_iter().map(|(_, l)| l).collect::<Vec<_>>();
+        let key = if cfg!(windows) { "A security key or phone" } else { "A security key (USB)" };
+        assert_eq!(names(true, true), ["This Mac's security chip (Touch ID)", key]);
+        assert_eq!(names(false, true), [key]);
+        assert!(names(false, false).is_empty());
+        assert_eq!(add_passkey_choice(false, true, true).unwrap(), AddChoice::SecurityKey);
+        assert_eq!(add_passkey_choice(true, false, true).unwrap(), AddChoice::Chip);
+        assert_eq!(add_passkey_choice(true, true, false).unwrap(), AddChoice::Chip, "no terminal: the Mac's chip, as before");
+        assert!(add_passkey_choice(false, false, true).is_err());
+    }
+
+    /// After a hardware prompt that did not sign, the file key's question
+    /// defaults to No; with no hardware prompt before it, today's default
+    /// stands.
+    #[test]
+    fn the_file_key_defaults_to_no_after_a_hardware_prompt() {
+        let (q, yes) = owner_device_question(true);
+        assert!(!yes);
+        assert!(q.contains("[y/N]"), "{q}");
+        let (q, yes) = owner_device_question(false);
+        assert!(yes);
+        assert!(q.contains("[Y/n]"), "{q}");
+    }
+
     /// The prompt asks for Touch ID first, then an owner-device key, then the
     /// phrase; a non-interactive run is unchanged (no prompt, the same error).
     #[test]
     fn the_prompt_asks_touchid_then_owner_device_then_the_phrase() {
         use PromptedSigner::{OwnerDevice, Phrase, TouchId};
-        assert_eq!(prompted_signers(true, true), vec![TouchId, OwnerDevice, Phrase]);
-        assert_eq!(prompted_signers(true, false), vec![TouchId, Phrase]);
-        assert_eq!(prompted_signers(false, true), vec![OwnerDevice, Phrase]);
-        assert_eq!(prompted_signers(false, false), vec![Phrase]);
+        assert_eq!(prompted_signers(true, false, true), vec![TouchId, OwnerDevice, Phrase]);
+        assert_eq!(prompted_signers(true, false, false), vec![TouchId, Phrase]);
+        assert_eq!(prompted_signers(false, false, true), vec![OwnerDevice, Phrase]);
+        assert_eq!(prompted_signers(false, false, false), vec![Phrase]);
+        // A roaming key comes after this device's hardware key and before
+        // the file key, and is offered on a device with neither.
+        assert_eq!(prompted_signers(true, true, true), vec![TouchId, PromptedSigner::Roaming, OwnerDevice, Phrase]);
+        assert_eq!(prompted_signers(false, true, false), vec![PromptedSigner::Roaming, Phrase]);
 
         let dir = TempDir::new("touchid-noninteractive");
         let (mut ps, phrase, dev) = phrase_store(&dir);

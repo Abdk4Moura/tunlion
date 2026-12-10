@@ -21,13 +21,30 @@ concurrency:
 
 env:
   RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
   CARGO_INCREMENTAL: "0"
 
 jobs:
   relay-upgrade:
     name: relay upgrade gate (ubuntu, coturn)
     runs-on: ubuntu-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

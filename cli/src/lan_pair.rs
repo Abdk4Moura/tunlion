@@ -814,7 +814,7 @@ async fn join_candidate(
             // Never log the protocol error or frame: it can carry peer-chosen
             // material. A fixed category is enough to diagnose a bad candidate.
             link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate rejected");
-            JoinCandidate::Retry("ceremony or protocol failure")
+            JoinCandidate::Retry(CANDIDATE_REFUSED)
         }
         Err(_) => {
             link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate timed out");
@@ -822,6 +822,20 @@ async fn join_candidate(
         }
     }
 }
+
+/// What a person sees right after a nearby device refused their code. The
+/// join keeps listening (a bad or hostile nearby device must not end the
+/// search before the right host is heard), but without this line a wrong
+/// code looked like silence until the 10-minute budget ran out. Only a
+/// refusal says so: a candidate that merely timed out did not judge the code.
+fn rejected_code_line(reason: &str, label: &str) -> Option<String> {
+    (reason == CANDIDATE_REFUSED).then(|| {
+        format!("{label} rejected the code; check it and try again (still listening for other nearby devices, Ctrl-C to stop)")
+    })
+}
+
+/// The retry reason of a candidate whose ceremony failed: the code did not match.
+const CANDIDATE_REFUSED: &str = "ceremony or protocol failure";
 
 fn join_timeout_error(attempts: u32, last: Option<&'static str>) -> anyhow::Error {
     match last {
@@ -958,6 +972,9 @@ pub async fn join_standalone(code: &str, name: Option<String>, nearby: bool) -> 
                     attempts = attempts.saturating_add(1);
                     last_retry = Some(reason);
                     ui::debug("lan pairing: candidate rejected the code; trying the next nearby device");
+                    if let Some(line) = rejected_code_line(reason, &label) {
+                        ui::say(&line);
+                    }
                 }
             }
         }
@@ -974,6 +991,20 @@ pub const _FRAME_GUARD: usize = PAIR_MAX_FRAME;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_code_is_said_at_once_and_the_join_keeps_listening() {
+        let line = rejected_code_line(CANDIDATE_REFUSED, "lpa1").expect("a refusal is told to the person");
+        assert_eq!(
+            line,
+            "lpa1 rejected the code; check it and try again (still listening for other nearby devices, Ctrl-C to stop)"
+        );
+        assert!(!line.contains('\u{2014}') && !line.contains('\u{2013}'), "no em or en dash: {line}");
+        assert!(crate::tests::hint_problems(&line).is_empty(), "{:?}", crate::tests::hint_problems(&line));
+        // A candidate that only timed out did not judge the code.
+        assert_eq!(rejected_code_line("ceremony timed out", "lpa1"), None);
+        assert_eq!(rejected_code_line("dial failed", "lpa1"), None);
+    }
 
     #[test]
     fn a_different_identity_never_overwrites_a_pinned_name() {
