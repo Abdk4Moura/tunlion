@@ -236,6 +236,13 @@ pub fn held_question(config_dir: &Path) -> Option<(DeviceKey, String)> {
     Some((joined, consent_question(&claimed_name(name), &inviter.fleet_user, ClaimedBy::Invitation)))
 }
 
+/// Forget any held question: a new own-device join supersedes it, so a
+/// question from an earlier join never outlives the next one (whose own hold
+/// may fail, leaving the earlier one to refuse every answer).
+pub fn clear_held_join(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+}
+
 /// The held join's device key, if one is held.
 pub fn held_join(config_dir: &Path) -> Option<DeviceKey> {
     let raw = std::fs::read(config_dir.join(PENDING_FILE)).ok()?;
