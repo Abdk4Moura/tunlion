@@ -274,61 +274,18 @@ pub(crate) fn ensure_user_key_inner() -> Result<(identity::UserKey, bool)> {
 }
 
 fn confirm_recovery_phrase(words: &[&str], phrase: &str) -> Result<()> {
-    use crossterm::{execute, terminal};
-    let mut err = std::io::stderr();
     crate::codeentry::enter_alt_screen()?;
-    let result = (|| -> Result<()> {
-        eprintln!(
-            "{}",
-            ui::paint(ui::Tone::Brand, "  TUNLION / YOUR WAY BACK")
-        );
-        eprintln!();
-        eprintln!("  Anyone with these words can become you.");
-        eprintln!("  Write them somewhere offline. Tunlion cannot reset them.");
-        eprintln!();
-        for (row, chunk) in words.chunks(4).enumerate() {
-            let cells = chunk
-                .iter()
-                .enumerate()
-                .map(|(column, word)| format!("{:>2}  {:<10}", row * 4 + column + 1, word))
-                .collect::<Vec<_>>()
-                .join("   ");
-            eprintln!("     {cells}");
-        }
-        eprintln!();
+    let result = crate::phrase_quiz::check_copy(words, || {
+        crate::phrase_quiz::show_words(words);
         let qr = prompt_line("  Enter to check your copy, or type QR for a scannable export: ")?;
         if qr.eq_ignore_ascii_case("qr") {
-            eprintln!();
-            eprintln!("  Anyone who captures this QR can become you.");
-            eprintln!(
-                "{}",
-                ui::qr_or_text(&format!("{RECOVERY_QR_PREFIX}{phrase}"), 2)
-            );
+            ui::critical("");
+            ui::critical("  Anyone who captures this QR can become you.");
+            ui::critical(&ui::qr_or_text(&format!("{RECOVERY_QR_PREFIX}{phrase}"), 2));
             let _ = prompt_line("  Press Enter after saving it somewhere you control: ")?;
         }
-        // The quiz checks the copy the person WROTE DOWN. With all twelve
-        // words still on screen it checked whether they could read, and a
-        // first-time-user test answered it by reading. Wipe the screen (the
-        // alternate screen, so the scrollback never held the words) first.
-        execute!(
-            err,
-            terminal::Clear(terminal::ClearType::All),
-            crossterm::cursor::MoveTo(0, 0)
-        )?;
-        ui::critical(&ui::paint(ui::Tone::Brand, "  TUNLION / CHECK YOUR COPY"));
-        ui::critical("");
-        ui::critical("  The words are off the screen. Answer from what you wrote down.");
-        ui::critical("");
-        let fourth = prompt_line("  Word 4:  ")?;
-        if fourth != words[3] {
-            bail!("word 4 did not match; identity was not created");
-        }
-        let eleventh = prompt_line("  Word 11: ")?;
-        if eleventh != words[10] {
-            bail!("word 11 did not match; identity was not created");
-        }
         Ok(())
-    })();
+    });
     crate::codeentry::leave_alt_screen();
     result
 }
@@ -1239,21 +1196,68 @@ mod first_run_tests {
         assert_eq!(assert_commands_parse(NO_IDENTITY_MSG), 2);
     }
 
-    /// The recovery quiz must not be answerable by reading the screen.
+    /// The recovery check must not be answerable by reading the screen: the
+    /// words are cleared between showing them and asking for one.
     #[test]
-    fn the_recovery_quiz_clears_the_words_first() {
-        let src = include_str!("identity_flow.rs");
+    fn the_recovery_check_clears_the_words_first() {
+        let src = include_str!("phrase_quiz.rs");
         let body = src
+            .split_once("fn check_copy_with(")
+            .expect("the check loop must exist")
+            .1;
+        let shown = body.find("show()?;").expect("words are shown");
+        let cleared = body[shown..]
+            .find("clear()?;")
+            .map(|i| i + shown)
+            .expect("the screen is cleared after the words are shown");
+        let quiz = body.find("read(position)?").expect("the check asks for words");
+        assert!(shown < cleared && cleared < quiz, "clear between showing and asking");
+        let init = include_str!("identity_flow.rs");
+        let confirm = init
             .split_once("fn confirm_recovery_phrase")
             .expect("confirm_recovery_phrase must exist")
             .1;
-        let words_shown = body.find("for (row, chunk) in words.chunks(4)").expect("words are shown");
-        let cleared = body[words_shown..]
-            .find("terminal::Clear(terminal::ClearType::All)")
-            .map(|i| i + words_shown)
-            .expect("the screen is cleared after the words are shown");
-        let quiz = body.find("prompt_line(\"  Word 4:").expect("the quiz asks for word 4");
-        assert!(words_shown < cleared && cleared < quiz, "clear between showing and asking");
+        let confirm = confirm.split("\n}\n").next().unwrap_or(confirm);
+        assert!(
+            confirm.contains("enter_alt_screen") && confirm.contains("phrase_quiz::check_copy"),
+            "{confirm}"
+        );
+    }
+
+    /// Nothing is saved before the three words match, and the scripted paths
+    /// keep their own route: a recovery file, a phrase export, `--json` and a
+    /// pipe never stop at the check.
+    #[test]
+    fn the_words_are_checked_before_anything_is_saved() {
+        let init = include_str!("identity_flow.rs");
+        let init = init
+            .split_once("pub(crate) async fn init_experience")
+            .expect("init_experience must exist")
+            .1;
+        let check = init
+            .find("confirm_recovery_phrase(&words")
+            .expect("init asks the person to check the copy");
+        let commit = init.find("pending.commit(&store)").expect("init commits the identity");
+        assert!(check < commit, "confirm the words before writing the key");
+        assert!(
+            init.contains("let interactive_phrase = recovery_file.is_none() && recovery_fd.is_none();"),
+            "a recovery file or fd keeps the scripted path"
+        );
+
+        let setup = include_str!("owner_proof.rs");
+        let setup = setup
+            .split_once("pub(crate) async fn setup_cmd")
+            .expect("setup_cmd must exist")
+            .1;
+        let check = setup
+            .find("phrase_quiz::check_copy")
+            .expect("setup asks the person to check the copy");
+        let root = setup.find("ps.set_root(root)").expect("setup records the owner root");
+        assert!(check < root, "confirm the words before recording the owner root");
+        assert!(
+            setup.contains("generated && interactive && !json_output"),
+            "an exported phrase or --json keeps the scripted path"
+        );
     }
 
     /// `id` only looks. It used to mint, and `join` then refused the machine.
