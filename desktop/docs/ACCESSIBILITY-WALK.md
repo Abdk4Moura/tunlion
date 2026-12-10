@@ -39,7 +39,12 @@ sidebar, Esc to close a sheet, a menu or the filter.
     when it appears, and its button is reachable with one Tab from the page top.
 12. Open Connect a device. Expect: the code is readable by VoiceOver, and the
     dialog traps focus until closed (Esc).
-13. Quit and reopen the window. Expect: focus lands on the page title or the first
+13. Needs a phone paired as an owner key and a request waiting for owner proof. On
+    the request, choose the phone, then "Use Touch ID instead". Expect: the window
+    goes on to a Touch ID prompt that names the action (for example "approve shell
+    access for jane on dvps"), not a vague one, and the run does not end. VoiceOver
+    reads the prompt's text. The phone may flash a card that reads withdrawn.
+14. Quit and reopen the window. Expect: focus lands on the page title or the first
     control, not on nothing.
 
 ## 3. Report
