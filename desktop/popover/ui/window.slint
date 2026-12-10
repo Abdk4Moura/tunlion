@@ -145,6 +145,7 @@ component JoinCard inherits VerticalLayout {
     accessible-label: root.item.title + ". " + root.item.detail;
     Text {
         text: root.item.title;
+        color: Theme.ink;
         font-weight: 600;
         wrap: word-wrap;
         accessible-role: none;
@@ -158,6 +159,7 @@ component JoinCard inherits VerticalLayout {
     }
     Text {
         text: "Which number does it show?";
+        color: Theme.ink;
         accessible-role: none;
     }
     HorizontalLayout {
