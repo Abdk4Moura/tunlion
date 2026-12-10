@@ -126,7 +126,19 @@ pub struct Engine<'a> {
     revoked: Vec<Grant>,
     revoked_allowances: Vec<Allowance>,
     mesh_until: Time,
+    /// [`Engine::key_admissions`] of every auth-key record, by its index in
+    /// `objs`, computed on first use. Each is a pass over every redemption
+    /// with an enrolment lookup per recorder, and one decision asks for them
+    /// many times over (`in_mesh`, `member_until` and `groups` each go
+    /// through `key_join`): with a few hundred runner leases that made every
+    /// decision cost a millisecond and a listing of every device minutes.
+    /// Only filled after `new` returns, from state that no longer changes.
+    admissions: std::sync::OnceLock<Vec<(usize, Option<Admissions>)>>,
 }
+
+/// One auth key's admissions: device, first redemption time, admitted by the
+/// use count, and when its recorders stop standing behind it.
+type Admissions = Vec<(Id, Time, bool, Time)>;
 
 static NO_LOCAL: Local =
     Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, local_only: false, left: None, lockdown: false };
@@ -195,6 +207,7 @@ impl<'a> Engine<'a> {
             revoked: Vec::new(),
             revoked_allowances: Vec::new(),
             mesh_until: 0,
+            admissions: std::sync::OnceLock::new(),
         };
         e.ranks();
         e.live_empty = e.anchor_set(&BTreeSet::new());
@@ -221,6 +234,9 @@ impl<'a> Engine<'a> {
         }
         e.revoked = revoked;
         e.revoked_allowances = revoked_allowances;
+        // Nothing asked during construction is kept: the admissions are
+        // computed from the finished engine.
+        e.admissions = std::sync::OnceLock::new();
         e
     }
 
@@ -661,7 +677,7 @@ impl<'a> Engine<'a> {
     /// standing behind it: the earliest end of an owner enrolment among the
     /// device's counted redemptions. `None` when the record's signer is not a
     /// live credential.
-    fn key_admissions<'b>(&'b self, key: &'b Object) -> Option<Vec<(&'b Id, Time, bool, Time)>> {
+    fn key_admissions(&self, key: &Object) -> Option<Admissions> {
         let Object::AuthKey { key_id, uses, expires, public, signer, .. } = key else { return None };
         if !self.cred_ok(signer) {
             return None;
@@ -694,10 +710,23 @@ impl<'a> Engine<'a> {
                         }
                         None => true,
                     };
-                    (*dev, *mine, admitted, *rec_end)
+                    ((*dev).clone(), *mine, admitted, *rec_end)
                 })
                 .collect(),
         )
+    }
+
+    /// Every auth-key record's [`Engine::key_admissions`], with its index in
+    /// `objs`, in `objs` order. Computed once per engine.
+    fn all_key_admissions(&self) -> &[(usize, Option<Admissions>)] {
+        self.admissions.get_or_init(|| {
+            self.objs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| matches!(o, Object::AuthKey { .. }))
+                .map(|(i, o)| (i, self.key_admissions(o)))
+                .collect()
+        })
     }
 
     /// When an auth key was revoked by a live credential (`FOREVER` if not).
@@ -717,16 +746,16 @@ impl<'a> Engine<'a> {
     /// record for `key_id` signed by a live credential is held.
     pub fn key_redemptions(&self, key_id: &str) -> Option<Vec<(Id, Time, bool)>> {
         let mut out: Option<Vec<(Id, Time, bool)>> = None;
-        for k in &self.objs {
-            if !matches!(k, Object::AuthKey { key_id: kid, .. } if kid == key_id) {
+        for (i, adm) in self.all_key_admissions() {
+            if !matches!(&self.objs[*i], Object::AuthKey { key_id: kid, .. } if kid == key_id) {
                 continue;
             }
-            let Some(adm) = self.key_admissions(k) else { continue };
+            let Some(adm) = adm else { continue };
             let v = out.get_or_insert_with(Vec::new);
             for (d, t, ok, _) in adm {
                 match v.iter_mut().find(|(x, _, _)| x == d) {
-                    Some(e) => e.2 |= ok,
-                    None => v.push((d.clone(), t, ok)),
+                    Some(e) => e.2 |= *ok,
+                    None => v.push((d.clone(), *t, *ok)),
                 }
             }
         }
@@ -742,9 +771,9 @@ impl<'a> Engine<'a> {
     /// (until, groups) for a device admitted by an auth key.
     pub fn key_join(&self, d: &str) -> Option<(Time, BTreeSet<Id>)> {
         let mut best = None;
-        for k in &self.objs {
-            let Object::AuthKey { groups, ephemeral, .. } = k else { continue };
-            let Some(adm) = self.key_admissions(k) else { continue };
+        for (i, adm) in self.all_key_admissions() {
+            let Object::AuthKey { groups, ephemeral, .. } = &self.objs[*i] else { continue };
+            let Some(adm) = adm else { continue };
             let Some(&(_, mine, admitted, rec_end)) = adm.iter().find(|(dev, _, _, _)| dev.as_str() == d) else {
                 continue;
             };
@@ -1060,13 +1089,18 @@ impl<'a> Engine<'a> {
             Ask::Connect(Service::Named(n)) => Some(n.as_str()),
             _ => None,
         };
+        // The same conjunction in any order; `intro_held` scans every object
+        // for the pairing, so it is asked last, of the few grants that name
+        // this ask, `s` and `t` (asked first, it made a decision cost a scan
+        // of the store per grant held: seconds for a listing of a thousand
+        // paired devices).
         self.objs.iter().filter_map(move |o| match o {
             Object::Grant(g)
-                if self.intro_held(g)
-                    && self.verb_matches(&g.verb, ask, t)
+                if self.verb_matches(&g.verb, ask, t)
                     && self.from_matches(&g.from, s)
                     && self.to_matches(&g.target, t, svc)
-                    && self.signer_may(&g.signer, t) =>
+                    && self.signer_may(&g.signer, t)
+                    && self.intro_held(g) =>
             {
                 Some(g)
             }
