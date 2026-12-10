@@ -59,7 +59,8 @@
 #                              fast, a forward to a dead peer closes its
 #                              clients within the bound, `logs -f | head`
 #                              exits, and status reports the exposed ports
-#                              the daemon actually bound across a restart
+#                              the daemon actually bound across a restart,
+#                              on both overlay addresses (IPv4 and IPv6)
 #   daemon-path-gates.sh       the daemon (`--to`) path answers behind a GHOST
 #                              session of the receiver (its signaling socket
 #                              blackholed, so the server keeps listing it): a

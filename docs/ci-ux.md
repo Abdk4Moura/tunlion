@@ -47,10 +47,10 @@ That works today. The rest of this file is what it costs.
    what arrived".
 5. **A way to wait for a peer.** The owner cannot say "block until the runner
    joins". It polls `tunlion devices --json`. That is a loop in every script.
-6. **Cleanup.** A box joined with the ephemeral `ci` auth key leaves on its
+6. **Cleanup.** A box joined with the ephemeral `ci` join key leaves on its
    last step: `down` tells the mesh, and its membership ends (or after 30
-   minutes unheard by an owner-enrolled member). `tunlion keys` lists the
-   devices each key joined; `tunlion key revoke <id>` stops new joins.
+   minutes unheard by an owner-enrolled member). `tunlion join-keys` lists the
+   devices each key joined; `tunlion join-key revoke <id>` stops new joins.
 7. **Error text for machines.** The exit-code table in
    `cli/skills/tunlion/SKILL.md` is good. What is missing is an exit code for
    "nobody arrived before the deadline" distinct from "the peer went away".
@@ -58,7 +58,7 @@ That works today. The rest of this file is what it costs.
 ## What the dogfood run actually does
 
 `ci-dogfood.yml` is dispatched by `scripts/ci-dogfood.sh`. The box joins with
-the standing `TUNLION_CI_AUTH_KEY` auth key into the group `ci`. The script
+the standing `TUNLION_CI_AUTH_KEY` join key into the group `ci`. The script
 dispatches, waits until the device answers (`reach`, not `devices --json`), and sends a
 payload tarball. The box joins, runs `up --detach --dir`, waits for the payload,
 executes `job.json`'s declared `cmd`, bundles the outputs with their hashes, and
@@ -81,8 +81,8 @@ on both ends.
    `--timeout 0` waits without limit; it conflicts with `--keep-open`. This
    removes the `timeout(1)` wrapper from every caller.
 2. DONE: a key can be presented the way Tailscale presents one, without argv:
-   `TUNLION_AUTH_KEY=... tunlion join` (or `tunlion up`, which joins first when
-   it has no identity). `--auth-key-file -` reads stdin. No file has to be
+   `TUNLION_JOIN_KEY=... tunlion join` (or `tunlion up`, which joins first when
+   it has no identity). `--join-key-file -` reads stdin. No file has to be
    written by the job.
 3. IMPLEMENTED: `receive --expect-sha256 <hex>` refuses an offer unless its
    whole-file digest matches; accepted bytes are still verified against that

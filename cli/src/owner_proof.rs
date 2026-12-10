@@ -424,13 +424,13 @@ fn describe_object_raw(obj: &Object) -> String {
             format!("allow {v} on {} for {} {end}", short_dev(device), short_dev(subject))
         }
         Object::AuthKey { key_id, groups, uses, expires, ephemeral, .. } => format!(
-            "create auth key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
+            "create join key {} (groups [{}], uses {:?}, expires {expires}, ephemeral={ephemeral})",
             hex::encode(key_id),
             groups.join(","),
             uses
         ),
         Object::KeyRevoke { key_id, at } => {
-            format!("revoke auth key {} at {at}", hex::encode(key_id))
+            format!("revoke join key {} at {at}", hex::encode(key_id))
         }
         Object::Answer { request, scope } => match scope {
             Some(g) => format!("approve request {} ({})", short_hash(request), fmt_verb(&g.verb)),
@@ -2532,7 +2532,8 @@ fn decode_hex_fixed<const N: usize>(s: &str, what: &str) -> Result<[u8; N]> {
 }
 
 pub(crate) fn resolve_expose_peer_device_key(peer: &str) -> Option<[u8; 32]> {
-    let trimmed = peer.trim();
+    // `name:<device>` addresses a device whose name is a keyword (`mine`, `all`).
+    let trimmed = crate::expose::peer_name(peer);
     if let Some(dk) = parse_device_id(trimmed) {
         return Some(dk);
     }
@@ -2659,14 +2660,30 @@ pub(crate) fn unshare_port_in_store(
 }
 
 /// The grantees `expose --peer` names: each name must resolve to a device key
-/// (no name is dropped), and no name means every member.
-pub(crate) fn expose_grantees(peers: Option<&[String]>) -> Result<Vec<Grantee>> {
+/// (no name is dropped). `all` is everyone; `mine` is each key in `mine`
+/// (the owner's own devices); no name means everyone (a binding saved before
+/// `--peer` was required).
+pub(crate) fn expose_grantees(peers: Option<&[String]>, mine: &[[u8; 32]]) -> Result<Vec<Grantee>> {
+    use crate::expose::{is_keyword, PEER_ALL, PEER_MINE};
     let Some(names) = peers.filter(|p| !p.is_empty()) else {
         return Ok(vec![Grantee::All]);
     };
+    // `all` is everyone, whatever else is named alongside it.
+    if names.iter().any(|n| is_keyword(n, PEER_ALL)) {
+        return Ok(vec![Grantee::All]);
+    }
     let mut out = Vec::new();
     let mut unknown = Vec::new();
     for name in names {
+        if is_keyword(name, PEER_MINE) {
+            // `mine`: each of the owner's own devices this one knows now.
+            for k in mine {
+                if !out.contains(&Grantee::Device(*k)) {
+                    out.push(Grantee::Device(*k));
+                }
+            }
+            continue;
+        }
         match resolve_expose_peer_device_key(name) {
             Some(k) if !out.contains(&Grantee::Device(k)) => out.push(Grantee::Device(k)),
             Some(_) => {}
@@ -2720,8 +2737,26 @@ fn migrate_legacy_config_into_store(
             Object::Publish { service: svc.clone(), port: binding.port },
             inserted_count,
         )?;
-        match &binding.peers {
-            Some(peers) if !peers.is_empty() => {
+        // The `all` keyword is the everyone grant below; `mine` is each own
+        // device this one knows, by key.
+        let peers: Option<Vec<String>> = binding.peers.as_ref().filter(|p| {
+            !p.iter().any(|x| crate::expose::is_keyword(x, crate::expose::PEER_ALL))
+        }).map(|p| {
+            p.iter()
+                .flat_map(|x| {
+                    if crate::expose::is_keyword(x, crate::expose::PEER_MINE) {
+                        crate::expose::own_keys(&crate::expose::reachers()).iter().map(hex::encode).collect::<Vec<String>>()
+                    } else {
+                        vec![x.clone()]
+                    }
+                })
+                .collect()
+        });
+        // Everyone only for a binding that names no one, or names `all`: a
+        // `mine` with no own device known grants nothing, never everyone.
+        let everyone = binding.peers.as_ref().is_none_or(|p| p.is_empty()) || peers.is_none();
+        match &peers {
+            Some(peers) if !everyone => {
                 // An owner-proof grant counts only for a member of the mesh
                 // (enrolled, or joined by key); a peer that is only paired
                 // would get a grant that rests on nothing, so it is skipped
@@ -5715,6 +5750,7 @@ mod tests {
 
     #[test]
     fn repair_store_recovers_valid_objects_and_restores_active_marker() {
+        let _cfg = crate::tests::scratch_config_dir("repair_store_recovers_valid_objects_and_");
         let dir = TempDir::new("repair");
         let phrase = RecoveryPhrase::generate().unwrap();
         let pk = phrase.signing_key().public_key();

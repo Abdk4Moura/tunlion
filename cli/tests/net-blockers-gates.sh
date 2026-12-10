@@ -10,6 +10,8 @@
 #       survives the restart (startup used to refuse expose.json after a
 #       userspace fallback while the live apply bound the same port)
 #   S2  with the daemon down, status reports nothing as bound
+#   S3  an exposed port listens on both overlay addresses (IPv4 and IPv6),
+#       as `status --json` reports from the daemon's own record
 #   L1  `tunlion logs -f | head -2` exits within 5 s of head exiting
 #   P1  SOCKS CONNECT to a port on bravo's localhost that bravo did not share
 #       gets REP 0x02 (not allowed by ruleset) within 5 s. It used to hang.
@@ -125,7 +127,7 @@ enroll_delegate bravo --allow transfer,mount
 for p in 39557 39777 39998; do
   # Saved even with no daemon to bind it yet (expose then exits nonzero, by
   # design); the store's setup reads the saved binding.
-  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" expose "$p" >/dev/null 2>&1
+  env TUNLION_CONFIG_DIR="$BDIR" "$BIN" expose "$p" --peer all >/dev/null 2>&1
   grep -q "\"port\": *$p\b\|\"port\":$p\b" "$BDIR/expose.json" 2>/dev/null \
     || fixture_die "setup: bravo did not save the share of $p"
 done
@@ -161,7 +163,7 @@ bravo_up_detached() {
 # ----------------------------------------------------------------- S1 / S2
 say "S1/S2: status reports the exposed ports the daemon actually bound"
 bravo_up_detached
-env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39555 >"$WORK/expose.out" 2>&1
+env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39555 --peer all >"$WORK/expose.out" 2>&1
 sed 's/^/   /' "$WORK/expose.out"
 live=$(bound_of 39555)
 env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" down -y >/dev/null 2>&1
@@ -176,6 +178,23 @@ if [ "$after" = "true" ] && [ "$live" = "true" ] && ! grep -q 'NOT honored' "$BD
 else
   bad "S1: expose live=$live after-restart=$after (status and the daemon disagree, or the restart dropped it)"
 fi
+
+# A published port listens on BOTH overlay addresses: mesh DNS answers a
+# device name with its IPv4 and its IPv6 overlay address, and a port on one
+# family alone is refused by name.
+fams=$(status_json | "$PYV" -c "
+import json,sys
+try: d=json.load(sys.stdin)
+except Exception: print('none'); sys.exit()
+e=[x for x in d.get('exposed',[]) if x.get('port')==39555]
+a=e[0].get('addrs',[]) if e else []
+print(' '.join(sorted(set('v6' if ':' in x else 'v4' for x in a))) or 'none', '|', json.dumps(e[0].get('addrErrors',{}) if e else {}))
+")
+echo "## 39555 listens on: $fams"
+case "$fams" in
+  "v4 v6 |"*) ok "S3: an exposed port listens on the IPv4 and the IPv6 overlay address" ;;
+  *) bad "S3: an exposed port is not on both overlay families: $fams" ;;
+esac
 
 # ---------------------------------------------------------------------- L1
 say "L1: logs -f exits when its reader goes away"
@@ -264,7 +283,7 @@ else
 fi
 
 say "P6/P7: an EXPOSED port, nothing listening and then something (L2 off: only the overlay carries it)"
-env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 >"$WORK/expose-p6.out" 2>&1
+env TUNLION_CONFIG_DIR="$BDIR" timeout 20 "$BIN" expose 39557 --peer all >"$WORK/expose-p6.out" 2>&1
 sed 's/^/   /' "$WORK/expose-p6.out"
 sleep 3
 r=$(socks bravo 39557); echo "## P6 bravo:39557 (exposed, nothing listening) -> $r"

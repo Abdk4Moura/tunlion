@@ -555,12 +555,12 @@ pub(crate) async fn bring_up_to_known(
     Ok(up)
 }
 
-/// Why a device known here only through its auth key could not be reached:
+/// Why a device known here only through its join key could not be reached:
 /// it has no pair secret to dial, so it is reached only over the link this
 /// device's daemon holds with it, and there was none. Pure.
 pub(crate) fn key_member_unreachable(peer: &str) -> String {
     format!(
-        "'{peer}' joined this mesh with an auth key: it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
+        "'{peer}' joined this mesh with a join key: it is reached over the link this device's daemon holds with it, and the daemon holds none now. Check that `tunlion up` runs here and on '{peer}' (`tunlion status`, `tunlion devices`)"
     )
 }
 
@@ -2492,7 +2492,7 @@ pub async fn forward_cmd(
     if !crate::devices_load()
         .iter()
         .any(|(n, _)| n.eq_ignore_ascii_case(peer))
-        // A member through an auth key: reached over the daemon's link.
+        // A member through a join key: reached over the daemon's link.
         && !crate::device_names::is_key_member_only(peer)
     {
         bail!(
