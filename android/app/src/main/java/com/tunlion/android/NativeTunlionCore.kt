@@ -218,24 +218,48 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
     }
 
+    override val canJoinWithKey: Boolean get() = true
+    // The core takes One of my devices or Temporary for a key join (CoreJoinAs).
+    override val joinAsChoice: Boolean get() = true
+
+    override suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome = joinWithKey(key, name, JoinAs.TEMPORARY)
+
     /** Off the UI thread (runTransfer); the key bytes are wiped here once the core has its copy. */
-    override suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome {
+    override suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome {
         var devicePub = ""
+        var approval: CoreJoinApproval? = null
         val result = try {
             runTransfer {
                 try {
-                    // Temporary until onboarding offers the own-device choice and its approval wait.
-                    devicePub = session.joinWithKey(key, name, null, NativeJoinAs.TEMPORARY).devicePub
+                    val joined = session.joinWithKey(key, name, null,
+                        if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY)
+                    devicePub = joined.devicePub
+                    approval = joined.approval?.let(::approvalOf)
                     CoreResult.Success
                 } catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: CoreException) { coreFailure(error) }
             }
         } finally { key.fill(0) }
         return when (result) {
-            CoreResult.Success -> CoreJoinOutcome.Joined(null, devicePub)
+            CoreResult.Success -> approval?.let { CoreJoinOutcome.AwaitingApproval(devicePub, it) }
+                ?: CoreJoinOutcome.Joined(null, devicePub)
             is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
         }
     }
+
+    override suspend fun joinApproval(): CoreJoinApproval? = withContext(Dispatchers.IO) {
+        session.joinApproval()?.let(::approvalOf)
+    }
+
+    private fun approvalOf(a: uniffi.tunlion_core.JoinApproval) = CoreJoinApproval(
+        number = a.number.toInt(), deviceShort = a.deviceShort, expiresAt = a.expiresAt.toLong(),
+        state = when (a.state) {
+            uniffi.tunlion_core.JoinApprovalState.WAITING -> CoreApprovalState.WAITING
+            uniffi.tunlion_core.JoinApprovalState.APPROVED -> CoreApprovalState.APPROVED
+            uniffi.tunlion_core.JoinApprovalState.DECLINED -> CoreApprovalState.DECLINED
+            uniffi.tunlion_core.JoinApprovalState.EXPIRED -> CoreApprovalState.EXPIRED
+            uniffi.tunlion_core.JoinApprovalState.CLOSED -> CoreApprovalState.CLOSED
+        }, line = a.line)
 
     /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
     override suspend fun pendingOwnerConsent(): CorePendingConsent? = withContext(Dispatchers.IO) {
