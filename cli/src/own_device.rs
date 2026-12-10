@@ -260,14 +260,10 @@ pub(crate) async fn enrol_joined(name: &str, dev: DeviceKey) -> Result<()> {
     match signed {
         Ok(_) => ui::say(&format!("{} {name} is enrolled", ui::paint(ui::Tone::Ok, "ok"))),
         Err(e) => match after_no_proof(&e) {
-            AfterNoProof::Declined(line) => {
-                ui::say(&format!("  {line}"));
-                ui::say(&format!("  {}", declined_line(name)));
-            }
+            // The ask's own last line ("Declined on ...", "Cancelled ...")
+            // is already on screen.
+            AfterNoProof::Declined(_) => ui::say(&format!("  {}", declined_line(name))),
             AfterNoProof::Queue => {
-                if let Some(crate::exit_codes::Reported(_, Some(line))) = e.downcast_ref() {
-                    ui::say(&format!("  {line}"));
-                }
                 owner_sign::queue(std::slice::from_ref(&object), me)?;
                 ui::say(&format!("  {}", queued_line(name, &why_not_signed(&e))));
             }
