@@ -22,4 +22,14 @@ class JoinInputTest {
         assertEquals(JoinText.UNKNOWN, joinText(""))
         assertEquals(JoinText.UNKNOWN, joinText("brave-otter-31415"))
     }
+
+    @Test fun eachInputGoesToItsCoreCall() {
+        assertEquals(JoinRoute.KEY, joinRoute(joinText("tlk_5h3Xy"), codeSupported = false))
+        assertEquals(JoinRoute.KEY, joinRoute(joinText("tlk_5h3Xy"), codeSupported = true))
+        assertEquals(JoinRoute.INVITATION_REVIEW, joinRoute(joinText("filament-invite:v2:x"), codeSupported = false))
+        assertEquals(JoinRoute.INVITATION_REVIEW, joinRoute(joinText("something else"), codeSupported = true))
+        assertEquals(JoinRoute.CODE, joinRoute(joinText("brave-otter-3141"), codeSupported = true))
+        assertEquals(JoinRoute.CODE_NOT_YET, joinRoute(joinText("brave-otter-3141"), codeSupported = false))
+        assertEquals(JoinRoute.TRANSFER, joinRoute(joinText("brave-otter-314"), codeSupported = true))
+    }
 }

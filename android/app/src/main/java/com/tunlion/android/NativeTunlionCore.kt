@@ -202,6 +202,24 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
     }
 
+    /** Off the UI thread (runTransfer); the key bytes are wiped here once the core has its copy. */
+    override suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome {
+        var devicePub = ""
+        val result = try {
+            runTransfer {
+                try {
+                    devicePub = session.joinWithKey(key, name, null).devicePub
+                    CoreResult.Success
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: CoreException) { coreFailure(error) }
+            }
+        } finally { key.fill(0) }
+        return when (result) {
+            CoreResult.Success -> CoreJoinOutcome.Joined(null, devicePub)
+            is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
+        }
+    }
+
     /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
     override suspend fun pendingOwnerConsent(): CorePendingConsent? = withContext(Dispatchers.IO) {
         session.pendingOwnerConsent()?.let { CorePendingConsent(it.devicePub, it.question) }

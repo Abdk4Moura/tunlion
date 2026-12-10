@@ -186,13 +186,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
 
     // A join that may carry the core's owner question. The question comes
     // first: nothing else is shown until the person answers it.
-    fun performJoin(bytes: ByteArray, name: String) {
+    fun performJoin(bytes: ByteArray, name: String, withKey: Boolean = false) {
         if (busy) return
         busy = true
         notice = null
         operation = scope.launch {
             try {
-                when (val result = core.joinInvitation(bytes, name)) {
+                when (val result = if (withKey) core.joinWithKey(bytes, name) else core.joinInvitation(bytes, name)) {
                     is CoreJoinOutcome.Joined -> {
                         // The question first: a failing refresh must not lose it.
                         val question = result.ownerConsent
@@ -456,6 +456,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
                                 performJoin(bytes, name)
+                            }, onJoinKey = { key, name ->
+                                requestNotifications()
+                                performJoin(key, name, withKey = true)
                             })
                         Screen.SETUP -> {
                             Title("Make this phone yours.", "Your identity lives on this phone. No account or sign-in.")
@@ -630,10 +633,12 @@ private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, unsupportedReason: String?, codeSupported: Boolean, deviceName: String?,
-    openedInvitation: ByteArray?, onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit) {
+    openedInvitation: ByteArray?, onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit,
+    onJoinKey: (ByteArray, String) -> Unit = { _, _ -> }) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    var code by rememberSaveable { mutableStateOf("") }
+    // Not saveable: a pasted join key or invitation must not land in saved instance state.
+    var code by remember { mutableStateOf("") }
     // Read once per pick. This same instance goes to preview and to join.
     var invitation by remember { mutableStateOf(openedInvitation) }
     var readError by remember { mutableStateOf<String?>(null) }
@@ -722,14 +727,21 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         onClick = {
             // One field takes whatever the person was given; route it to the core call that joins it.
             codeLine = null
-            when (joinText(code)) {
-                JoinText.PAIRING_CODE -> if (codeSupported) onJoin(normCode(code).trim('-'), true) else codeLine = JoinTextStrings.CODE_NOT_YET
-                JoinText.AUTH_KEY -> codeLine = JoinTextStrings.KEY_NOT_YET
-                JoinText.TRANSFER_CODE -> codeLine = JoinTextStrings.TRANSFER
-                // Invitation text (and a join key, which is one), or anything else: the core previews it
-                // like a file and alone decides whether it is an invitation; Join and the owner
-                // question follow as for a file.
-                JoinText.INVITATION, JoinText.UNKNOWN -> {
+            when (joinRoute(joinText(code), codeSupported)) {
+                JoinRoute.CODE -> onJoin(normCode(code).trim('-'), true)
+                JoinRoute.CODE_NOT_YET -> codeLine = JoinTextStrings.CODE_NOT_YET
+                JoinRoute.TRANSFER -> codeLine = JoinTextStrings.TRANSFER
+                // A tlk_ join key: as bytes, joined by the core off the UI thread, which wipes them;
+                // the field is cleared so the key does not stay on screen.
+                JoinRoute.KEY -> {
+                    val key = code.trim().toByteArray(Charsets.UTF_8)
+                    code = ""
+                    onJoinKey(key, deviceName ?: android.os.Build.MODEL)
+                }
+                // Invitation text (and a join key made with "Make a join key", which is one), or
+                // anything else: the core previews it like a file and alone decides whether it is an
+                // invitation; Join and the owner question follow as for a file.
+                JoinRoute.INVITATION_REVIEW -> {
                     invitation = code.trim().toByteArray(Charsets.UTF_8)
                     readError = null
                     selectCarrier("An invitation file")

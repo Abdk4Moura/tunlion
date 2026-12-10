@@ -23,6 +23,12 @@ interface TunlionCore {
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
     /**
+     * Join a mesh with a join key (`tlk_...`), given as bytes so the caller's copy can be wiped.
+     * The same outcome as [joinInvitation]; a key join never carries an owner question.
+     */
+    suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome =
+        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't join with a key"))
+    /**
      * The person's answer to the join's consent question, bound to that join by its
      * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything
      * else, including leaving the screen, is a no.

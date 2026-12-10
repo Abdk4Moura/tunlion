@@ -53,9 +53,18 @@ internal fun isTransferCode(code: String): Boolean {
         parts[2].length in 2..3 && parts[2].all(Char::isDigit)
 }
 
+/** Where "Join" sends what was typed. Pure, so the routing is unit-tested. */
+internal enum class JoinRoute { CODE, KEY, INVITATION_REVIEW, CODE_NOT_YET, TRANSFER }
+
+internal fun joinRoute(kind: JoinText, codeSupported: Boolean): JoinRoute = when (kind) {
+    JoinText.PAIRING_CODE -> if (codeSupported) JoinRoute.CODE else JoinRoute.CODE_NOT_YET
+    JoinText.AUTH_KEY -> JoinRoute.KEY
+    JoinText.TRANSFER_CODE -> JoinRoute.TRANSFER
+    JoinText.INVITATION, JoinText.UNKNOWN -> JoinRoute.INVITATION_REVIEW
+}
+
 /** Lines for the inputs this phone can't join with yet (design to finalise the wording). */
 internal object JoinTextStrings {
     const val CODE_NOT_YET = "This phone can't join with a pairing code yet. Ask for an invitation instead: on your computer, run tunlion add --for device and paste what it prints here."
-    const val KEY_NOT_YET = "This phone can't join with a tlk_ key yet. Ask for an invitation instead: on your computer, run tunlion add --for device and paste what it prints here."
     const val TRANSFER = "That is a code for receiving files, not for joining. Use Files, then Receive with a code."
 }
