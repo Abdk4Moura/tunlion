@@ -20,6 +20,7 @@
 #      add screen asks the phone with the number line, as `key create` does;
 #      accepted, the device is enrolled and nothing is queued
 #   Q4 the same add, declined on the phone: final, nothing is queued
+#   Q5 the same add, Esc and Esc at the other ways: cancelled, it is queued
 set -uo pipefail
 if [ -n "${TUNLION_REMOTE_SESSION:-}" ]; then exec env -u TUNLION_REMOTE_SESSION bash "$0" "$@"; fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -35,7 +36,7 @@ PTY="$HERE/lib/pty_steps.py"
 
 source "$HERE/lib/fixture.sh"
 trap 'fixture_cleanup' EXIT
-for n in owner phone dev1 dev2 dev3 dev4; do mkdir -p "$WORK/home-$n" "$WORK/$n-drop" "$WORK/$n"; done
+for n in owner phone dev1 dev2 dev3 dev4 dev5; do mkdir -p "$WORK/home-$n" "$WORK/$n-drop" "$WORK/$n"; done
 as_node() {
   local n="$1"; shift
   env HOME="$WORK/home-$n" TUNLION_CONFIG_DIR="$WORK/$n" "$BIN" --server "$SERVER" "$@"
@@ -134,6 +135,19 @@ on_owner_pty Q4 "$(add_steps dev4 decline "nothing was queued")" add --for devic
 if grep -q "Declined on" "$WORK/Q4.log" && grep -q "nothing was queued" "$WORK/Q4.log" && [ "$(pending_count)" = 0 ]; then
   ok "gateQ4: declined on the phone; the add said so and queued nothing"
 else bad "gateQ4: rc=$rc left=$(pending_count) $(tail -c 500 "$WORK/Q4.log" | tr '\n\r' '  ')"; fi
+
+say "Q5 Esc, then Esc at the other ways: cancelled, so it waits in the queue"
+on_owner_pty Q5 "$("$PYV" -c 'import json,sys
+code, join, nn = sys.argv[1:]
+print(json.dumps([
+  {"expect": code, "save": join.split("cat ")[1].split(")")[0], "sh": join},
+  {"expect": nn, "timeout": 120, "wait": 2, "send": "\x1b"},
+  {"expect": "Recovery phrase", "wait": 2, "send": "\x1b"},
+  {"expect": "not enrolled in your mesh yet", "timeout": 60},
+]))' '\b[A-Za-z]+-[A-Za-z]+-[0-9]{4}\b' "env HOME=$WORK/home-dev5 TUNLION_CONFIG_DIR=$WORK/dev5 $BIN --server $SERVER join \$(cat $WORK/dev5-code.txt) --name dev5 </dev/null >$WORK/dev5-join.log 2>&1 &" "$nn_line")" add --for device --name dev5 --allow transfer; rc=$?
+if grep -q "Cancelled. Nothing was signed." "$WORK/Q5.log" && [ "$(pending_count)" = 1 ]; then
+  ok "gateQ5: Esc twice cancelled the ask; the enrolment waits in the queue"
+else bad "gateQ5: rc=$rc left=$(pending_count) $(tail -c 500 "$WORK/Q5.log" | tr '\n\r' '  ')"; fi
 
 echo
 echo "queue asks phone: $PASS passed, $FAIL failed${FAILED:+ ($FAILED )}"

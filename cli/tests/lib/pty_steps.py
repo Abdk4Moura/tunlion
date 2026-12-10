@@ -12,7 +12,8 @@ seconds (default 60), then acts:
     {"expect": "filament-invite:v2:(\\S+)", "save": "/path/token.txt",
      "sh": "some command run with the match saved first"}
 
-`save` writes the whole match to a file; `sh` runs a shell command and waits
+`wait` lets the output run on that many seconds first (a key read starts
+after its line is drawn); `save` writes the whole match to a file; `sh` runs a shell command and waits
 for it. The transcript goes to LOG. Exit: the command's own exit code, 98
 when a step timed out (the command is killed), 97 on a step's `sh` failing.
 """
@@ -79,6 +80,9 @@ def main():
             os.waitpid(pid, 0)
             sys.exit(98)
         seen = ANSI.sub(b"", seen)[m.end():]
+        if "wait" in step:
+            # Let the screen settle (a key read starts after its line is drawn).
+            pump(time.time() + float(step["wait"]))
         if "save" in step:
             with open(step["save"], "wb") as f:
                 f.write(m.group(0))

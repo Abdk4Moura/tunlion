@@ -420,6 +420,10 @@ mod tests {
         use crate::exit_codes::{ExitKind, Reported};
         let declined = anyhow::Error::new(Reported(ExitKind::Denied, Some("Declined on Pixel. Nothing was signed.".into())));
         assert_eq!(after_no_proof(&declined), AfterNoProof::Declined("Declined on Pixel. Nothing was signed.".into()));
+        // #1127's rule: a withdraw from outside ends the run, nothing signed.
+        // It is final here too: nothing is queued behind it.
+        let withdrawn = anyhow::Error::new(Reported(ExitKind::Denied, Some("Withdrawn. Nothing was signed.".into())));
+        assert_eq!(after_no_proof(&withdrawn), AfterNoProof::Declined("Withdrawn. Nothing was signed.".into()));
         let cancelled = anyhow::Error::new(Reported(ExitKind::Denied, Some(crate::phone_ask::CANCELLED_LINE.into())));
         assert_eq!(after_no_proof(&cancelled), AfterNoProof::Queue);
         assert_eq!(after_no_proof(&anyhow::anyhow!("no owner key is at hand on this device")), AfterNoProof::Queue);
