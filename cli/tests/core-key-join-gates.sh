@@ -47,7 +47,7 @@ start_acceptor "$DA"
 
 # The key, written to a file only; never echoed by this script.
 KEYJSON=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
-  key create --group ci --phrase-file "$WORK/phrase" --json 2>"$WORK/keycreate.err" </dev/null)
+  key create --group ci --phrase-file - --json 2>"$WORK/keycreate.err" <"$WORK/phrase")
 if ! KEYJSON="$KEYJSON" "$PYV" -c 'import json,os,sys; t=json.loads(os.environ["KEYJSON"])["token"]; assert t.startswith("tlk_"); open(sys.argv[1],"w").write(t)' "$WORK/key"; then
   echo "## key create failed:"; cat "$WORK/keycreate.err"
   exit 2
