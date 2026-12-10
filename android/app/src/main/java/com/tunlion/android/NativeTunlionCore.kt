@@ -473,7 +473,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             canSendFiles = actions.any { it.kind == CoreActionKind.SEND && isEffective(it.state) },
             canOpenShell = actions.any { it.kind == CoreActionKind.TERMINAL && isEffective(it.state) },
             relationship = mapRelationship(access.relationship),
-            expiry = access.expiresAt?.let { instantText(it.toLong()) },
+            // W7 words, never an ISO timestamp: the row reads "access ends Wed 13 Jan 2027 08:50".
+            expiry = access.expiresAt?.let { "access ends " + whenWords(it.toLong()) },
             revoked = access.revoked,
             actions = actions,
         )
