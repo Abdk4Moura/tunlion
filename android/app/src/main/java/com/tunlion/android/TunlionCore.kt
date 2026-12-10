@@ -28,6 +28,11 @@ interface TunlionCore {
      * else, including leaving the screen, is a no.
      */
     suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer
+    /**
+     * A join's owner question still waiting for the person (the app was closed, or failed,
+     * after the join): the app asks it again on launch. Null when nothing is waiting.
+     */
+    suspend fun pendingOwnerConsent(): CorePendingConsent? = null
     /** One device's typed local policy. Local read only; no network work. */
     suspend fun devicePolicy(name: String): CoreDevicePolicyResult
     /** Remove one device record on this phone. The core writes the key block first. Local only. */
@@ -260,3 +265,6 @@ enum class CoreErrorKind {
     INTERNAL,
     UNKNOWN_DEVICE, DENIED, UNREACHABLE, NETWORK, PARTIAL, NO_IDENTITY, LOCAL_RESOURCE, CANCELLED,
 }
+
+/** A join's owner question still waiting, with the join it belongs to. */
+data class CorePendingConsent(val devicePub: String, val question: String)

@@ -63,7 +63,10 @@ private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RE
 @Composable
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit,
-    /** Bytes of an invitation file already in hand (the join screen starts from them instead of the picker). */
+    /**
+     * Bytes of an invitation file already in hand (the join screen starts from them instead of the
+     * picker). No caller passes it yet: opening an invitation file with tunlion is not wired up.
+     */
     openedInvitation: ByteArray? = null) {
     val navigation = rememberNavController()
     val currentEntry by navigation.currentBackStackEntryAsState()
@@ -97,6 +100,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
     LaunchedEffect(currentEntry?.id) { notice = null }
+    // A join's owner question left unanswered (closed, or failed after the join) is asked again.
+    LaunchedEffect(core) {
+        val pending = try { core.pendingOwnerConsent() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        if (pending != null && ownerQuestion == null) {
+            ownerQuestion = pending.question
+            ownerJoin = pending.devicePub
+            consentOutcome = null
+            navigation.navigate(Screen.CONSENT.name) { launchSingleTop = true }
+        }
+    }
 
     fun navigate(to: Screen) {
         if (to == Screen.HOME) {
@@ -149,14 +162,16 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             try {
                 when (val result = core.joinInvitation(bytes, name)) {
                     is CoreJoinOutcome.Joined -> {
-                        status = core.refresh()
+                        // The question first: a failing refresh must not lose it.
                         val question = result.ownerConsent
-                        if (question == null) navigate(Screen.HOME) else {
+                        if (question != null) {
                             ownerQuestion = question
                             ownerJoin = result.devicePub
                             consentOutcome = null
                             navigate(Screen.CONSENT)
                         }
+                        try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
+                        if (question == null) navigate(Screen.HOME)
                     }
                     is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
                 }

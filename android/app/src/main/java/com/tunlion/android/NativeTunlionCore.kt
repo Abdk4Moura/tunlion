@@ -201,6 +201,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
+    override suspend fun pendingOwnerConsent(): CorePendingConsent? = withContext(Dispatchers.IO) {
+        session.pendingOwnerConsent()?.let { CorePendingConsent(it.devicePub, it.question) }
+    }
+
     override suspend fun answerOwner(devicePub: String, yes: Boolean): CoreOwnerAnswer = withContext(Dispatchers.IO) {
         try {
             CoreOwnerAnswer.Answered(when (session.answerOwner(devicePub, yes)) {

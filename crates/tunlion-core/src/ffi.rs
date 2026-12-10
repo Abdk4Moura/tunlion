@@ -254,6 +254,14 @@ impl CoreSession {
         self.inner.answer_owner(device_pub, yes)
     }
 
+    /// A join's owner question still waiting for the person's answer, worded
+    /// as first asked, with that join's `device_pub`: the app asks it again on
+    /// launch when it lost it (closed, or failed after the join). `None` when
+    /// nothing is waiting. Answer it with [`Self::answer_owner`].
+    pub fn pending_owner_consent(&self) -> Option<crate::PendingOwnerConsent> {
+        self.inner.pending_owner_consent()
+    }
+
     pub fn invitations(&self) -> Result<Vec<crate::CoreOutstandingInvitation>, CoreError> {
         self.inner.invitations()
     }

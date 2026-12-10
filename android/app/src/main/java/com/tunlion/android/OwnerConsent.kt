@@ -74,12 +74,14 @@ internal fun OwnerConsentScreen(question: String?, outcome: ConsentOutcome?, bus
         PrimaryButton(ConsentStrings.DONE, onClick = onDone)
         return
     }
+    // Yes gives an owner full control: no other app may draw over this question or pass a tap to it.
+    GuardWindowWhileShown()
     Text(consentQuestionText(question), fontSize = 18.sp, lineHeight = 26.sp, fontWeight = FontWeight.Medium,
         modifier = Modifier.testTag("consent-question").semantics { heading() })
     SecondaryText(ConsentStrings.HINT)
     if (outcome == ConsentOutcome.FAILED) Text(ConsentStrings.FAILED, color = colors.error,
         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.dropObscured(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // No is the default: the filled button, first in reading and focus order.
         PrimaryButton(ConsentStrings.NO, busy, spoken = ConsentStrings.NO_SPOKEN) { onAnswer(false) }
         OutlinedButton(onClick = { onAnswer(true) }, enabled = !busy,
