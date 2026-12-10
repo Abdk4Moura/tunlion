@@ -225,6 +225,129 @@ pub(crate) fn answer(dir: &Path, ask_id: &str, number: u8, accept: bool, signer:
 mod tests {
     use super::*;
 
+    /// A software P-256 chip key standing in for a phone's Keystore key.
+    struct SoftChip(p256::ecdsa::SigningKey);
+
+    impl SoftChip {
+        fn new(seed: u8) -> SoftChip {
+            SoftChip(p256::ecdsa::SigningKey::from_bytes(&[seed; 32].into()).unwrap())
+        }
+        fn public(&self) -> [u8; 33] {
+            self.0.verifying_key().to_encoded_point(true).as_bytes().try_into().unwrap()
+        }
+    }
+
+    impl OwnerSigner for SoftChip {
+        fn sign(&self, message: Vec<u8>, _prompt: crate::owner_key::OwnerPrompt) -> Result<Vec<u8>, crate::owner_key::OwnerSignError> {
+            use p256::ecdsa::signature::Signer as _;
+            let sig: p256::ecdsa::Signature = self.0.sign(&message);
+            Ok(sig.to_der().as_bytes().to_vec())
+        }
+    }
+
+    /// Test-only harness for `cli/tests/join-key-phone-gates.sh` (K12): plays
+    /// the owner's phone with a software chip key through the core's real
+    /// paths. `TL_JK_HARNESS`:
+    /// - `seed`: one owner store on the laptop and the phone (`TL_ASKER_DIR`,
+    ///   `TL_PHONE_DIR`): the phrase, both enrolled, the phone's chip key
+    ///   enrolled through the core, and a join key for `ci`, whose token is
+    ///   written to `TL_KEY_OUT` (owner-only), never printed.
+    /// - `answer`: accepts the phone's first open owner-ask card with the
+    ///   right number, after it has been on screen (`TL_WAIT` seconds).
+    #[test]
+    #[ignore = "a harness for cli/tests/join-key-phone-gates.sh"]
+    fn join_key_phone_harness() {
+        use filament_peerloop::access_store::PersistentAccessStore;
+        use std::path::PathBuf;
+        use tunlion_objects::{CredKind, Credential, Object, Signed};
+        use tunlion_owner_proof::phrase::RecoveryPhrase;
+        let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let chip = SoftChip::new(11);
+        match env("TL_JK_HARNESS").as_str() {
+            "seed" => {
+                let (asker_dir, phone_dir) = (PathBuf::from(env("TL_ASKER_DIR")), PathBuf::from(env("TL_PHONE_DIR")));
+                let dev = |dir: &Path| {
+                    filament_peerloop::recv::store::OverlayKey::new(dir.join("overlay.ed25519")).public_key_bytes().unwrap()
+                };
+                let (asker, phone) = (dev(&asker_dir), dev(&phone_dir));
+                let phrase = RecoveryPhrase::generate().unwrap();
+                let sk = phrase.signing_key();
+                let pk = sk.public_key();
+                let root = tunlion_objects::owner_fingerprint(&pk);
+                let by_owner = |o: Object| Signed::sign(o, pk.clone(), |m| sk.sign(m).to_vec());
+                let token = filament_peerloop::authkey_access::AuthKeyToken::generate(&root).unwrap();
+                let cred = Credential { kind: CredKind::Phrase, key: pk.clone(), label: "phrase".into(), held_on: None };
+                let base = [
+                    Object::Genesis { cred },
+                    Object::Mesh { window: 7 * 24 * 3600, until: None },
+                    Object::Enrol { device: phone, until: None },
+                    Object::Enrol { device: asker, until: None },
+                    Object::AuthKey {
+                        key_id: token.key_id,
+                        public: token.public_key().unwrap(),
+                        groups: vec!["ci".into()],
+                        uses: None,
+                        expires: now_utc_secs() + 86_400,
+                        ephemeral: false,
+                    },
+                ];
+                for d in [&phone_dir, &asker_dir] {
+                    let mut ps = PersistentAccessStore::open(d).unwrap();
+                    ps.set_root(root).unwrap();
+                    for o in base.clone() {
+                        ps.insert_signed(&by_owner(o)).unwrap();
+                    }
+                }
+                crate::owner_key::enrol(&phone_dir, &chip.public(), &phrase.words().join(" "), &chip).unwrap();
+                let objs: Vec<Signed> =
+                    PersistentAccessStore::open(&phone_dir).unwrap().store().iter().map(|(_, s)| s.clone()).collect();
+                let mut ps = PersistentAccessStore::open(&asker_dir).unwrap();
+                for s in objs {
+                    let _ = ps.insert_signed(&s);
+                }
+                for (d, me) in [(&phone_dir, phone), (&asker_dir, asker)] {
+                    let mut ps = PersistentAccessStore::open(d).unwrap();
+                    ps.record_heard(now_utc_secs()).unwrap();
+                    ps.mark_setup_complete_and_activate(&me).unwrap();
+                }
+                let out = PathBuf::from(env("TL_KEY_OUT"));
+                std::fs::write(&out, token.encode()).unwrap();
+                #[cfg(unix)]
+                std::fs::set_permissions(&out, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+                println!("seeded asker={} phone={}", hex::encode(asker), hex::encode(phone));
+            }
+            "answer" => {
+                let dir = PathBuf::from(env("TL_PHONE_DIR"));
+                let wait: u64 = env("TL_WAIT").parse().unwrap();
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                let card = loop {
+                    let open = crate::owner_ask::asks(&dir, 0)
+                        .unwrap()
+                        .cards
+                        .into_iter()
+                        .find(|c| c.state == crate::OwnerAskState::Open);
+                    if let Some(c) = open {
+                        break c;
+                    }
+                    assert!(std::time::Instant::now() < until, "no open card on the phone within {wait} s");
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                };
+                crate::owner_ask::mark_shown(&dir, &card.ask_id).unwrap();
+                filament_peerloop::owner_ask::book::update(&dir, 0, |b| {
+                    b.to_me.iter_mut().for_each(|t| {
+                        t.shown_at_ms = t.shown_at_ms.saturating_sub(filament_peerloop::owner_ask::book::REPLACED_GRACE_MS)
+                    })
+                })
+                .unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let id = parse_hash_id(&card.ask_id).unwrap();
+                let a = crate::owner_ask::answer(&dir, &card.ask_id, tunlion_access::owner_ask::number(&id), true, &chip).unwrap();
+                println!("answered {} {:?}: {} | {}", card.ask_id, a.result, card.title, a.line);
+            }
+            other => panic!("unknown TL_JK_HARNESS {other}"),
+        }
+    }
+
     #[test]
     fn a_device_that_never_asked_has_no_approval_state() {
         let dir = tempfile::tempdir().unwrap();
