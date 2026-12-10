@@ -5005,6 +5005,71 @@ pub(crate) fn queue_pending(config_dir: &Path, obj: &Object, json_output: bool) 
     Ok(())
 }
 
+/// Pure: is a queued `Enrol` with limit `queued` already in force? The
+/// device is owner-enrolled now, and an `Enrol` for it in the store ends no
+/// earlier (no end beats every end; a narrower one does not cover a wider).
+pub(crate) fn enrol_covered(queued: Option<u64>, in_store: &[Option<u64>], enrolled_now: bool) -> bool {
+    enrolled_now
+        && in_store.iter().any(|u| match (u, queued) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(have), Some(want)) => *have >= want,
+        })
+}
+
+/// The limits of every `Enrol` for `dev` in `store`, batches included. Pure.
+pub(crate) fn enrol_limits(store: &Store, dev: &DeviceKey) -> Vec<Option<u64>> {
+    fn walk(o: &Object, dev: &DeviceKey, out: &mut Vec<Option<u64>>) {
+        match o {
+            Object::Enrol { device, until } if device == dev => out.push(*until),
+            Object::Batch { items } => items.iter().for_each(|i| walk(&i.object, dev, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (_, s) in store.iter() {
+        walk(&s.object, dev, &mut out);
+    }
+    out
+}
+
+/// Drop queued `Enrol`s the store already holds in force. Returns the
+/// devices whose entries went.
+fn prune_applied_enrols(config_dir: &Path) -> Result<Vec<DeviceKey>> {
+    let entries = load_pending_entries(config_dir)?;
+    if entries.is_empty() || !PersistentAccessStore::exists(config_dir) {
+        return Ok(Vec::new());
+    }
+    let me = crate::overlay::overlay_pubkey_bytes()?;
+    let ps = open_initialized_store(config_dir, OwnerVerifier::tunlion())?;
+    let now = now_utc_secs();
+    let mut gone = Vec::new();
+    let kept: Vec<PendingEntry> = entries
+        .iter()
+        .filter(|e| match decode_pending_entry(e).map(|i| i.object) {
+            Ok(Object::Enrol { device, until }) => {
+                let enrolled = is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &device, now);
+                let applied = enrol_covered(until, &enrol_limits(ps.store(), &device), enrolled);
+                if applied {
+                    gone.push(device);
+                }
+                !applied
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    if !gone.is_empty() {
+        save_pending_entries(config_dir, &kept)?;
+    }
+    Ok(gone)
+}
+
+/// The line for a queued enrolment that was already applied. Pure.
+pub(crate) fn applied_line(name: &str) -> String {
+    format!("{} is enrolled in your mesh already, so its queued enrolment is done and was removed.", crate::access_target::shown(name))
+}
+
 pub(crate) async fn pending_cmd(
     action: Option<PendingAction>,
     json_output: bool,
@@ -5023,6 +5088,18 @@ pub(crate) async fn pending_cmd(
         )),
         Ok(_) => {}
         Err(e) => ui::debug(&format!("own devices: {e:#}")),
+    }
+    // A queued enrolment already applied, by whichever route (this device's
+    // confirm, `tunlion enrol` on the device holding the owner key, a phone's
+    // approval), leaves the queue.
+    match prune_applied_enrols(&config_dir) {
+        Ok(gone) if !json_output => {
+            for dev in gone {
+                ui::say(&applied_line(&crate::access_target::label(&dev)));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => ui::debug(&format!("pending prune: {e:#}")),
     }
     // The same device queued for enrolment twice (an add, then an `enrol`,
     // with different limits) is kept once, and the person is told which.
@@ -6374,6 +6451,40 @@ mod tests {
         ];
         let got = owner_key_holders(&creds, |dk| if *dk == mac { "macs-macbook-pro".into() } else { "other".into() });
         assert_eq!(got, ["macs-macbook-pro"]);
+    }
+
+    #[test]
+    fn a_queued_enrolment_is_done_only_when_one_as_wide_is_in_force() {
+        assert!(enrol_covered(Some(100), &[None], true), "no end covers any end");
+        assert!(enrol_covered(Some(100), &[Some(50), Some(100)], true));
+        assert!(!enrol_covered(Some(100), &[Some(50)], true), "a narrower one does not cover a wider ask");
+        assert!(!enrol_covered(None, &[Some(500)], true), "an end does not cover no end");
+        assert!(enrol_covered(None, &[None], true));
+        assert!(!enrol_covered(Some(100), &[None], false), "removed or frozen since: it stays queued");
+        assert!(!enrol_covered(Some(100), &[], true));
+        assert_eq!(
+            applied_line("pixel"),
+            "pixel is enrolled in your mesh already, so its queued enrolment is done and was removed."
+        );
+    }
+
+    #[test]
+    fn enrol_limits_read_batches_too() {
+        let dir = TempDir::new("enrol-limits");
+        let (mut ps, phrase, me) = phrase_store(&dir);
+        let dev = [0x44; 32];
+        let one = sign_phrase(&phrase, Object::Enrol { device: dev, until: Some(9_999_999_999) });
+        ps.insert_signed(&one).unwrap();
+        let batch = batch::batch(&[
+            BatchItem { queued_by: me, object: Object::Enrol { device: dev, until: None } },
+            BatchItem { queued_by: me, object: Object::Freeze { device: [0x55; 32] } },
+        ])
+        .unwrap();
+        ps.insert_signed(&sign_phrase(&phrase, batch)).unwrap();
+        let mut got = enrol_limits(ps.store(), &dev);
+        got.sort();
+        assert_eq!(got, [None, Some(9_999_999_999)]);
+        assert!(enrol_limits(ps.store(), &[0x66; 32]).is_empty());
     }
 
     #[test]

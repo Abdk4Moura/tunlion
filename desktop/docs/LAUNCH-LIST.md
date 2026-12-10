@@ -2,7 +2,7 @@
 
 Release Friday 11 December 2026, Show HN Tuesday 15 December. This is the working
 inventory for the desktop app. Items are ranked launch-blocking, launch-week, later.
-Status is as of main e2e8ddcd. Each item gets its own branch and PR.
+Status is as of main 8c79db9c (updated 10 December). Each item gets its own branch and PR.
 
 Source notes: the window has Requests, Activity, Devices, Fleet and Settings
 (desktop/popover/ui/window.slint). The curated Settings rows are name, drop-dir,
@@ -13,14 +13,15 @@ at the time of writing, so items drawn from them are marked "to confirm".
 
 ## Launch-blocking
 
-1. Requests cards and the waiting line (#1076, open, owned by accelerator). Check its
-   state; if idle for 2 h, tell app-1b and wait to be told to take it over.
-2. Phone ask on the desktop (after #1127): show the phone ask and its number. "Use
+1. Requests cards and the waiting line (#1076). DONE, merged 23595e99.
+2. DONE, merged 8c79db9c (#1163: the choice goes on the run's stdin; an outside withdraw
+   still ends it). Owner check on a Mac: the Touch ID prompt names the action
+   (step 13 of the walk script). Phone ask on the desktop (after #1127): show the phone ask and its number. "Use
    Touch ID instead" ends the run today; build the in-process path so that choosing
    Touch ID goes on to a Touch ID prompt that names the action. Security surface:
    waits for app-1b's review.
-3. Join key wording (#1079): every string, label and spoken label says "join key".
-   Scan desktop/ for "auth key" once #1079 merges.
+3. Join key wording (#1079 merged): DONE. The desktop already runs `join-key create` and
+   `join-keys`, and a scan of desktop/ finds no "auth key" or em dash.
 4. Join as: "One of my devices" or "Temporary" chosen at join, and owner approval of
    a key join (#1155, once merged). Security surface.
 5. Pending owner changes as sentences with device names, never hex keys or Unix
@@ -33,7 +34,8 @@ at the time of writing, so items drawn from them are marked "to confirm".
    Settings, popover) and first run. Audit, then fix.
 8. Keyboard path for every view with a visible focus ring; screen reader labels and
    reading order (see Accessibility).
-9. Weight gates stay green per OS (weight-budget.json). Raise caps to fit a launch
+9. Weight gates: limits raised in #1127 (installed 53.1 Linux, 53.3 Windows, 39.8 macOS).
+   Keep them green per OS (weight-budget.json). Raise caps to fit a launch
    feature and note the delta in the PR (owner rule: trim after launch).
 
 ## Launch-week
