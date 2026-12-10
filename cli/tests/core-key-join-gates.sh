@@ -89,10 +89,36 @@ else
 fi
 
 # ------------------------------------------------------- K2 the key never shows
-if ! grep -qF -- "$KEYTEXT" <<<"$JOINED$(cat "$WORK/join.err")$OUT0"; then
-  ok "K2: the key appears in none of the joiner's output"
+# The key's own text (the control proves the search finds it) in the joiner's
+# stdout and stderr, the K0 runs, and every file either joiner dir holds.
+KEYBODY="${KEYTEXT#tlk_}"
+if [ ${#KEYBODY} -ge 20 ] && grep -qF -- "$KEYBODY" "$WORK/key" \
+   && ! grep -qF -- "$KEYBODY" <<<"$JOINED$OUT0" \
+   && ! grep -qF -- "$KEYBODY" "$WORK/join.err" \
+   && ! grep -rqF -- "$KEYBODY" "$DJ" "$DX"; then
+  ok "K2: the key appears in none of the joiner's output, logs or files"
 else
-  bad "K2: the joiner printed the key"
+  grep -rlF -- "$KEYBODY" "$DJ" "$DX" 2>/dev/null
+  bad "K2: the joiner printed or stored the key"
+fi
+
+# ------------------------------------------------- K5 the owner's record of it
+# In the owner's own view: the joiner counts against the key (group ci) and is
+# not one of the owner's own devices.
+JOIN_PUB=$(JOINED="$JOINED" "$PYV" -c 'import json, os; print(json.loads(os.environ["JOINED"])["device_pub"])' 2>/dev/null)
+KEYS=""; DEVS=""
+for _ in $(seq 1 20); do
+  KEYS=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" keys --json 2>/dev/null)
+  DEVS=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+  grep -q '"used": *1' <<<"$KEYS" && break
+  sleep 1
+done
+echo "## owner keys: $KEYS"
+echo "## owner devices: $DEVS"
+if KEYS="$KEYS" DEVS="$DEVS" JOIN_PUB="$JOIN_PUB" "$PYV" "$HERE/core-key-join-owner-check.py"; then
+  ok "K5: the owner counts the joiner against the ci key, and not as one of its own devices"
+else
+  bad "K5: the owner's record of the joiner is wrong"
 fi
 
 # -------------------------------------------------------- K3 the joiner's state

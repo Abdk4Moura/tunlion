@@ -322,13 +322,15 @@ otherwise. The join holds the inviter without recording it.
 `join_with_key(key, name, timeout) -> JoinResult`
 
 Joins a mesh with a join key (`tlk_...`, as `tunlion up --auth-key` takes),
-through the shared auth-key join driver. The key is passed as bytes so the app
-can wipe its copy; the core holds it in zeroized memory and never puts it in an
-error, a log or the result. A key longer than 128 bytes, or not a join key, is
+through the shared auth-key join driver. The key is passed as bytes. The core
+holds its copy in zeroized memory and never puts it in an error, a log or the
+result; the copies the binding layer makes (UniFFI, JNA) are not wiped, so the
+app should hold the key no longer than the call. A key longer than 128 bytes, or not a join key, is
 refused (`Usage`, "that is not a join key") before anything is sent; a device
 that already holds a mesh is refused (`Refused`). The result is the same
-`JoinResult` as an invitation join, with `ceiling` the key's groups and
-`owner_consent` always `None`: a join key never makes this device one of an
+`JoinResult` as an invitation join, with `ceiling` the key's groups,
+`expires` the membership's end (0 when it has none) and `owner_consent` always
+`None`: a join key never makes this device one of an
 owner's own devices. Blocking; call it off the UI thread.
 
 `answer_owner(device_pub, yes) -> OwnerAnswer`

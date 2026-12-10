@@ -577,7 +577,7 @@ impl Core {
                     owner_name: String::new(),
                     device_pub: hex::encode(self_key),
                     ceiling: outcome.groups,
-                    expires: 0,
+                    expires: key_member_until(&dir, &self_key),
                     ephemeral: outcome.ephemeral,
                     owner_consent: None,
                 }),
@@ -654,6 +654,18 @@ impl Core {
 
 /// The longest join key accepted: a `tlk_` key is 4 + about 33 characters.
 pub const MAX_JOIN_KEY_BYTES: usize = 128;
+
+/// When this device's key membership ends, from its own store right after the
+/// join: the engine's `until` for it. 0 when it has no end or cannot be read.
+fn key_member_until(dir: &std::path::Path, self_key: &[u8; 32]) -> u64 {
+    use filament_peerloop::authkey_access::{self_membership, SelfMembership};
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return 0 };
+    let now = filament_peerloop::access_store::now_utc_secs();
+    match self_membership(ps.store(), self_key, ps.local_state(), now) {
+        Some(SelfMembership::Key(m)) if m.until > 0 && m.until < i64::MAX / 2 => m.until as u64,
+        _ => 0,
+    }
+}
 
 /// A join key from the app's bytes: bounded, UTF-8, `tlk_` and 24 bytes of
 /// payload. The error never repeats the input.

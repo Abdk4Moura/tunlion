@@ -318,10 +318,12 @@ impl CoreSession {
         self.inner.join_invitation(bytes, name, timeout)
     }
 
-    /// Join a mesh with a join key (`tlk_...`), passed as bytes so the app
-    /// can wipe its copy. Returns the same result as [`Self::join_invitation`];
-    /// a key join never carries an owner question. Blocking; call off the UI
-    /// thread.
+    /// Join a mesh with a join key (`tlk_...`), passed as bytes. The core
+    /// zeroizes its own copy; the binding layer's copies (UniFFI, JNA) are
+    /// not wiped, so the app should keep the key no longer than the call.
+    /// Returns the same result as [`Self::join_invitation`], with `expires`
+    /// the membership's end (0: none); a key join never carries an owner
+    /// question. Blocking; call off the UI thread.
     pub fn join_with_key(
         &self,
         key: Vec<u8>,
