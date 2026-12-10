@@ -402,9 +402,10 @@ pub fn approve_lockdown_off() {
     });
 }
 
-/// One issued challenge: the nonce, when, who asked (`None`: a process on
-/// this device; `Some(pid)`: a sibling over that link), and how long it lives.
-type Challenge = ([u8; 32], std::time::Instant, Option<String>, std::time::Duration);
+/// A challenge: its nonce, when it was issued, the link it is bound to (None:
+/// this device's own), whose quota it counts against (the sibling's proven
+/// device key, `lockdown_remote::requester`), and how long it lives.
+type Challenge = ([u8; 32], std::time::Instant, Option<String>, Option<String>, std::time::Duration);
 
 /// The challenges this process issued for turning lockdown off.
 static CHALLENGES: std::sync::Mutex<Vec<Challenge>> = std::sync::Mutex::new(Vec::new());
@@ -434,21 +435,26 @@ pub fn new_lockdown_challenge_for_ask() -> Option<[u8; 32]> {
     issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), None, ttl)
 }
 
-/// [`new_lockdown_challenge`] for the sibling on link `pid`.
-pub fn new_lockdown_challenge_for(pid: &str) -> Option<[u8; 32]> {
-    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some(pid), CHALLENGE_TTL)
+/// [`new_lockdown_challenge`] for the sibling on link `pid`: only that link
+/// can spend it, and it counts against `requester`'s quota (its proven
+/// device key: `lockdown_remote::requester`), so a sibling with several
+/// links counts once.
+pub fn new_lockdown_challenge_for(pid: &str, requester: &str) -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some((pid, requester)), CHALLENGE_TTL)
 }
 
-fn issue_challenge(c: &mut Vec<Challenge>, requester: Option<&str>, ttl: std::time::Duration) -> Option<[u8; 32]> {
+/// Issue a challenge for this device (None) or a sibling (its link, its
+/// quota key), living `ttl`.
+fn issue_challenge(c: &mut Vec<Challenge>, sibling: Option<(&str, &str)>, ttl: std::time::Duration) -> Option<[u8; 32]> {
     use ring::rand::SecureRandom;
-    c.retain(|(_, at, _, life)| at.elapsed() < *life);
-    let local = c.iter().filter(|(_, _, r, _)| r.is_none()).count();
+    c.retain(|(_, at, _, _, life)| at.elapsed() < *life);
+    let local = c.iter().filter(|(_, _, link, _, _)| link.is_none()).count();
     let remote = c.len() - local;
-    let allowed = match requester {
+    let allowed = match sibling {
         None => local < MAX_CHALLENGES - MAX_REMOTE,
-        Some(pid) => {
+        Some((_, quota)) => {
             remote < MAX_REMOTE
-                && c.iter().filter(|(_, _, r, _)| r.as_deref() == Some(pid)).count() < MAX_PER_SIBLING
+                && c.iter().filter(|(_, _, _, q, _)| q.as_deref() == Some(quota)).count() < MAX_PER_SIBLING
         }
     };
     if !allowed {
@@ -456,7 +462,13 @@ fn issue_challenge(c: &mut Vec<Challenge>, requester: Option<&str>, ttl: std::ti
     }
     let mut nonce = [0u8; 32];
     ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
-    c.push((nonce, std::time::Instant::now(), requester.map(str::to_string), ttl));
+    c.push((
+        nonce,
+        std::time::Instant::now(),
+        sibling.map(|(link, _)| link.to_string()),
+        sibling.map(|(_, quota)| quota.to_string()),
+        ttl,
+    ));
     Some(nonce)
 }
 
@@ -487,7 +499,7 @@ pub fn take_lockdown_challenge(nonce: &[u8; 32], requester: Option<&str>) -> boo
 
 fn find_challenge(c: &[Challenge], nonce: &[u8; 32], requester: Option<&str>) -> Option<usize> {
     c.iter()
-        .position(|(n, at, r, life)| n == nonce && at.elapsed() < *life && r.as_deref() == requester)
+        .position(|(n, at, link, _, life)| n == nonce && at.elapsed() < *life && link.as_deref() == requester)
 }
 
 /// What an owner credential signs to turn lockdown off on `device`: the
@@ -1461,7 +1473,7 @@ mod tests {
     /// that asked, or this device), and checking it uses nothing up.
     #[test]
     fn a_challenge_is_bound_to_its_requester() {
-        let nonce = new_lockdown_challenge_for("link-a").expect("a challenge");
+        let nonce = new_lockdown_challenge_for("link-a", "link-a").expect("a challenge");
         assert!(lockdown_challenge_pending(&nonce, Some("link-a")));
         assert!(lockdown_challenge_pending(&nonce, Some("link-a")), "a check spends nothing");
         assert!(!lockdown_challenge_pending(&nonce, Some("link-b")));
@@ -1527,12 +1539,12 @@ mod tests {
     fn a_burst_of_challenges_never_evicts_a_pending_one() {
         let mut table = Vec::new();
         let first = issue_challenge(&mut table, None, CHALLENGE_TTL).expect("a local challenge");
-        assert!(issue_challenge(&mut table, Some("sib"), CHALLENGE_TTL).is_some());
-        assert!(issue_challenge(&mut table, Some("sib"), CHALLENGE_TTL).is_some());
-        assert!(issue_challenge(&mut table, Some("sib"), CHALLENGE_TTL).is_none(), "two per sibling");
+        assert!(issue_challenge(&mut table, Some(("sib", "sib")), CHALLENGE_TTL).is_some());
+        assert!(issue_challenge(&mut table, Some(("sib", "sib")), CHALLENGE_TTL).is_some());
+        assert!(issue_challenge(&mut table, Some(("sib", "sib")), CHALLENGE_TTL).is_none(), "two per sibling");
         let mut siblings = 2;
         let mut n = 0;
-        while issue_challenge(&mut table, Some(&format!("other-{n}")), CHALLENGE_TTL).is_some() {
+        while issue_challenge(&mut table, Some((&format!("other-{n}"), &format!("other-{n}"))), CHALLENGE_TTL).is_some() {
             siblings += 1;
             n += 1;
         }
@@ -1543,7 +1555,7 @@ mod tests {
             local += 1;
         }
         assert_eq!(local, MAX_CHALLENGES - MAX_REMOTE);
-        assert!(table.iter().any(|(c, _, _, _)| *c == first), "the owner's pending challenge survived the burst");
+        assert!(table.iter().any(|(c, ..)| *c == first), "the owner's pending challenge survived the burst");
     }
 
     /// A challenge for an ask of the owner's phone lives as long as the ask
@@ -1556,10 +1568,10 @@ mod tests {
         let old = std::time::Instant::now() - std::time::Duration::from_secs(300);
         table[0].1 = old;
         issue_challenge(&mut table, None, CHALLENGE_TTL).expect("another");
-        assert!(table.iter().any(|(c, _, _, _)| *c == n), "five minutes on, the ask's challenge is still pending");
-        table.push(([9; 32], old, None, CHALLENGE_TTL));
+        assert!(table.iter().any(|(c, ..)| *c == n), "five minutes on, the ask's challenge is still pending");
+        table.push(([9; 32], old, None, None, CHALLENGE_TTL));
         issue_challenge(&mut table, None, CHALLENGE_TTL);
-        assert!(!table.iter().any(|(c, _, _, _)| *c == [9; 32]), "a plain challenge is gone after two minutes");
+        assert!(!table.iter().any(|(c, ..)| *c == [9; 32]), "a plain challenge is gone after two minutes");
     }
 
     /// A restart after the latch and the settings line were both removed, with

@@ -618,12 +618,12 @@ jobs:
             # + H1-H3 (a file edit, a removed latch and a set without a
             # terminal leave lockdown on) + F (off with the owner's approval:
             # the granted shell runs again).
-            [cli/tests/lockdown-gates.sh]=14
+            [cli/tests/lockdown-gates.sh]=17
             # 5 = S1/S2 (an own device's lockdown shows in devices --json)
             # + R1 (an approval that is not the target's owner credential is
             # refused) + R2 (no terminal: refused) + R3 (off from another own
             # device with the owner's phrase).
-            [cli/tests/lockdown-remote-gates.sh]=5
+            [cli/tests/lockdown-remote-gates.sh]=7
           )
           rc=0
           TIMES=()
@@ -662,6 +662,27 @@ jobs:
               exit 1
               ;;
           esac
+          # ORDER: on a pull request, the gates most likely to fail on THIS
+          # change run first (scripts/gate_risk.py order: a gate whose script
+          # changed, then one whose name shares a word with a changed module or
+          # crate, then the listed order). Only the order changes: the line below
+          # proves the set and the count are the same, and any difference falls
+          # back to the listed order. Main keeps the listed order.
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+            paths="$RUNNER_TEMP/changed-paths.txt"
+            : > "$paths"
+            if git fetch -q --depth=1 origin "$base" 2>/dev/null; then
+              git diff --name-only --no-renames "$base" HEAD > "$paths" 2>/dev/null || : > "$paths"
+            fi
+            mapfile -t ORDERED < <(python3 scripts/gate_risk.py order --paths "$paths" "${SHARD_GATES[@]}")
+            if [ "$(printf '%s\n' "${ORDERED[@]}" | sort)" = "$(printf '%s\n' "${SHARD_GATES[@]}" | sort)" ]; then
+              echo "gate order: ${#SHARD_GATES[@]} gates listed, ${#ORDERED[@]} to run, same set: ${ORDERED[*]}"
+              SHARD_GATES=("${ORDERED[@]}")
+            else
+              echo "::warning::gate_risk.py returned a different set; running the listed order"
+            fi
+          fi
           for g in "${SHARD_GATES[@]}"; do
             echo "::group::$g"
             # Label the tree the gates actually run against: CI checks out
@@ -764,3 +785,15 @@ jobs:
           if [ "$code" -ne 0 ]; then echo "::error::$g exited $code"; exit 1; fi
           if [ "$got" -ne "$want" ]; then echo "::error::$g passed $got gates but $want were expected"; exit 1; fi
           echo "$g: $got/$want gates passed"
+
+  # Fail fast on a red push, and re-run what that cancelled once a re-run
+  # passes (fail-fast.yml says why this removes nothing a merge needs). The
+  # only job here with actions: write; it runs no pull request code.
+  fail-fast:
+    needs: [build, gate-suite, gate-suite-core-web, revoke-gates]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/fail-fast.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') }}
