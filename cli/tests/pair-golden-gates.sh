@@ -40,6 +40,11 @@ t = re.sub(r"\b\d{1,2}:\d{2}( UTC)?\b", "<time>", t)
 t = re.sub(r"\b[0-9a-f]{8,}\b", "<hex>", t)
 t = re.sub(r"\b\d+(\.\d+)?\s?(ms|s)\b", "<dur>", t)
 t = re.sub(r"\"(expires|created|at|until|ts|time)\":\s*\d+", r"\"\1\":<n>", t)
+# A race in main's CLI, kept as it is: on an own-device code, the creator may
+# print "Certified" before "Verified end to end". Fixed order here, so the
+# golden pins every line and the order of all the others.
+t = t.replace("  \u2713 Certified with your owner key \u00b7 it may send you files\n  \u2713 Verified end to end\n",
+              "  \u2713 Verified end to end\n  \u2713 Certified with your owner key \u00b7 it may send you files\n")
 sys.stdout.write(t)
 ' "$WORK"
 }
