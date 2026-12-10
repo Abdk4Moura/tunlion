@@ -2034,7 +2034,8 @@ export component AppWindow inherits Window {
                                         enabled: !root.lock-busy;
                                         spoken: "Turn lockdown off on " + root.device.name + ", with " + root.proof;
                                         clicked => {
-                                            root.lockdown-off(root.device.name);
+                                            // The key addresses the device; the name is only drawn.
+                                            root.lockdown-off(root.device.key);
                                         }
                                     }
                                 }

@@ -1405,14 +1405,15 @@ fn rename_device(c: &Ctx, new: String) {
     if let Some(ui) = c.ui.upgrade() {
         ui.set_sheet("".into());
     }
-    c.say(3, format!("Renaming {old}…"));
+    let old_shown = c.st.borrow().device(&old).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(&old));
+    c.say(3, format!("Renaming {old_shown}…"));
     c.run(argv, move |c, r| match r {
         Some((0, _)) => {
-            c.say(1, format!("Renamed {old} to {new}."));
+            c.say(1, format!("Renamed {old_shown} to {new}."));
             c.select(&new);
         }
         Some((_, said)) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
-        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old}'s name.")),
+        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
     });
 }
 
@@ -1655,7 +1656,12 @@ fn lockdown_off(c: &Ctx, device: Option<String>) {
     if c.st.borrow().lock_busy.is_some() {
         return;
     }
-    let name = device.clone().unwrap_or_else(|| crate::lower_first(&c.st.borrow().here));
+    // `device` is the row's key, the whole name: it goes only into argv.
+    // Sentences name the device as drawn.
+    let name = match device.as_deref() {
+        Some(k) => c.st.borrow().device(k).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(k)),
+        None => crate::lower_first(&c.st.borrow().here),
+    };
     if !cfg!(target_os = "macos") {
         lockdown_off_in_terminal(c, device.as_deref());
         return;
@@ -1685,7 +1691,15 @@ fn lockdown_off_in_terminal(c: &Ctx, device: Option<&str>) {
     let chosen = common::prefs().terminal;
     let cmds = wm::lockdown_off_commands(os_key(), &tl, device, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
     if spawn_first(&cmds) {
-        c.say(3, format!("Lockdown is still on. Approve turning it off in the terminal that opened ({}).", wm::lockdown_off_line(device)));
+        // The printed command names the device as drawn; a name with hidden
+        // characters gets no printed command at all.
+        let marked = device.is_some_and(|k| c.st.borrow().device(k).is_none_or(|d| d.mark.is_some()));
+        let line = if marked {
+            "Lockdown is still on. Approve turning it off in the terminal that opened.".to_string()
+        } else {
+            format!("Lockdown is still on. Approve turning it off in the terminal that opened ({}).", wm::lockdown_off_line(device))
+        };
+        c.say(3, line);
     } else {
         c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
     }
