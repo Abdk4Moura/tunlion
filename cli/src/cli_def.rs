@@ -1673,9 +1673,12 @@ mod tests {
     /// The pairing-timeout hint names the verbs the two sides actually run.
     #[test]
     fn pairing_timeout_hint_names_add_and_join() {
-        let src = include_str!("pair_cmd.rs");
-        assert!(!src.contains("make sure both run `tunlion add`"));
-        assert!(src.contains("while the other runs `tunlion join <code>`"));
+        // The hint is raised by the pairing driver, which moved to the library.
+        let cli = include_str!("pair_cmd.rs");
+        let driver = include_str!("../../crates/filament-peerloop/src/pair/driver.rs");
+        assert!(!cli.contains("make sure both run `tunlion add`"));
+        assert!(!driver.contains("make sure both run `tunlion add`"));
+        assert!(driver.contains("while the other runs `tunlion join <code>`"));
     }
 
     /// Eval item 8: --help said a runner key is claimed with `ephemeral

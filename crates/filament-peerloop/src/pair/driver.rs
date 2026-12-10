@@ -225,6 +225,9 @@ pub struct PairOutcome {
     /// [`crate::own_enrol::record_inviter`], or hold it with
     /// [`crate::own_enrol::hold_pending_inviter`] for a later answer.
     pub own_inviter: Option<crate::own_enrol::Inviter>,
+    /// This device's key as the certificate it was issued names, when it was
+    /// certified (the `joined` key an own-device consent is asked about).
+    pub joined_device: Option<[u8; 32]>,
     /// The owner's name as the other device claims it (raw: clean it with
     /// [`crate::own_enrol::claimed_name`] before showing it).
     pub owner_name: String,
@@ -1094,10 +1097,16 @@ async fn run(
                             .and_then(|g| g["owner_name"].as_str())
                             .unwrap_or("the owner")
                             .to_string();
+                        let joined_device = joined_grant
+                            .as_ref()
+                            .filter(|_| joined_mesh)
+                            .and_then(|g| DeviceCert::from_json(&g["device_cert"]))
+                            .map(|c| c.device_pub);
                         return Ok(PairEnd::Paired(PairOutcome {
                             name: n,
                             joined_mesh,
                             own_inviter,
+                            joined_device,
                             owner_name,
                             issued_device: issued_cert.as_ref().map(|(c, _)| c.device_pub),
                             outcome,
@@ -1789,4 +1798,89 @@ async fn run(
         session.shutdown().await;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("pair-driver-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn grant_for(owner: &UserKey, device_pub: [u8; 32], owner_device: [u8; 32]) -> Value {
+        let now = filament_id::now_secs();
+        let mine = DeviceCert::certify(owner, device_pub, now, 3600).unwrap();
+        let theirs = DeviceCert::certify(owner, owner_device, now, 3600).unwrap();
+        json!({ "device_cert": mine.to_json(), "owner_cert": theirs.to_json(), "owner_name": "boxa\u{1b}[2K" })
+    }
+
+    /// The grant names this device's key and verifies: it is stored, with the
+    /// owner's claimed name cleaned, and the inviter a consent may record is
+    /// the certifying device under the same fleet key.
+    #[test]
+    fn a_grant_for_this_device_is_stored_and_names_its_inviter() {
+        let dir = scratch("ok");
+        let store = DeviceStore::open(&dir);
+        let overlay = OverlayKey::new(dir.join("overlay.ed25519"));
+        let me = overlay.public_key_bytes().unwrap();
+        let owner = UserKey::from_seed(&[3u8; 32]).unwrap();
+        let grant = grant_for(&owner, me, [9u8; 32]);
+        persist_mesh_grant(&store, &overlay, &crate::host::NoLog, &grant).unwrap();
+        let stored: Value = serde_json::from_str(&std::fs::read_to_string(store.local_device_cert_path()).unwrap()).unwrap();
+        assert_eq!(stored["name"], json!("boxa[2K"));
+        let inviter = grant_inviter(&grant, filament_id::now_secs()).expect("an inviter");
+        assert_eq!(inviter.device, [9u8; 32]);
+        assert_eq!(inviter.fleet_user, owner.public_key_bytes());
+        // A second grant never overwrites the first certificate.
+        assert!(persist_mesh_grant(&store, &overlay, &crate::host::NoLog, &grant).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A certificate for another device's key is refused and nothing is
+    /// written: the grant is believed only about this device.
+    #[test]
+    fn a_grant_for_another_key_is_refused_and_writes_nothing() {
+        let dir = scratch("other");
+        let store = DeviceStore::open(&dir);
+        let overlay = OverlayKey::new(dir.join("overlay.ed25519"));
+        let owner = UserKey::from_seed(&[4u8; 32]).unwrap();
+        let grant = grant_for(&owner, [1u8; 32], [9u8; 32]);
+        let err = persist_mesh_grant(&store, &overlay, &crate::host::NoLog, &grant).unwrap_err();
+        assert!(err.to_string().contains("names a different device"), "{err}");
+        assert!(!store.local_device_cert_path().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A library caller implements only the host fact it must: every screen
+    /// and question has a silent default, the question answers no, and a
+    /// temporary-access code is refused rather than paired permanently.
+    #[test]
+    fn a_headless_caller_needs_only_the_owner_key() {
+        struct Headless;
+        impl PairEvents for Headless {
+            fn owner_key(&self) -> Option<UserKey> {
+                None
+            }
+        }
+        let mut events = Headless;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        assert!(!rt.block_on(events.ask_own_device("boxa".into())));
+        assert!(events.finished(&PairSummary {
+            name: "boxa".into(),
+            same_person: false,
+            same_identity_member: false,
+            issued: false,
+            joined_mesh: false,
+            named_by_default: true,
+            declined_with_identity: false,
+            owner_asked_own: false,
+            outcome: EnrolOutcome::Fine,
+        })
+        .is_none());
+        assert!(events.stop_reason().is_none());
+    }
 }
