@@ -288,3 +288,26 @@ fn the_owner_screen_names_the_device_and_what_it_becomes() {
     assert_eq!(resolve(ps.store(), &engine_of(&b, now), "1234", now), None, "too short");
     assert_eq!(resolve(ps.store(), &engine_of(&b, now), "7", now), None, "an old numeric id");
 }
+
+/// The access mesh vouches for a link only between two current, uncut
+/// members: the rule that keeps another owner's device connected without
+/// admitting it to the fleet (`recv::fleet::RejectedHello::KeepForMesh`).
+#[test]
+fn the_mesh_vouches_only_for_current_uncut_members() {
+    use crate::access_store::mesh_vouches;
+    let m = mesh(false);
+    let (_, stranger) = gen();
+    let at = |ps: &PersistentAccessStore, me: &DeviceKey, peer: &DeviceKey| {
+        mesh_vouches(ps.store(), Some(me), ps.local_state(), peer, NOW)
+    };
+    let ps = PersistentAccessStore::open(m.joiner_dir.path()).unwrap();
+    assert!(at(&ps, &m.joiner, &m.mac), "a key member and the owner's device");
+    assert!(at(&ps, &m.mac, &m.joiner), "and back");
+    assert!(!at(&ps, &m.joiner, &stranger), "a device the mesh does not count");
+    assert!(!at(&ps, &stranger, &m.mac), "a device that is itself not a member vouches for nobody");
+    assert!(!mesh_vouches(ps.store(), None, ps.local_state(), &m.mac, NOW));
+    drop(ps);
+    insert(&m, &by_phrase(&m.phrase, Object::Freeze { device: m.joiner }));
+    let ps = PersistentAccessStore::open(m.joiner_dir.path()).unwrap();
+    assert!(!at(&ps, &m.mac, &m.joiner), "a frozen member is no longer vouched for");
+}

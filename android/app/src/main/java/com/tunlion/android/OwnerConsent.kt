@@ -1,6 +1,8 @@
 package com.tunlion.android
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -59,7 +61,7 @@ internal fun consentOutcomeOf(outcome: CoreOwnerOutcome) = when (outcome) {
 @Composable
 internal fun OwnerConsentScreen(question: String?, outcome: ConsentOutcome?, busy: Boolean,
     onAnswer: (Boolean) -> Unit, onDone: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
+    val tl = LocalTl.current
     val answered = outcome != null && outcome != ConsentOutcome.FAILED
     if (question == null || answered) {
         val line = when (outcome) {
@@ -69,26 +71,34 @@ internal fun OwnerConsentScreen(question: String?, outcome: ConsentOutcome?, bus
             ConsentOutcome.ALREADY -> ConsentStrings.ALREADY
             else -> ConsentStrings.NOTHING
         }
-        Text(line, style = MaterialTheme.typography.bodyLarge,
-            modifier = Modifier.testTag("consent-outcome").semantics { liveRegion = LiveRegionMode.Polite })
+        Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // The answer's mark: filled in the state's colour for Yes, outlined for every other outcome.
+            Box(Modifier.size(10.dp).then(if (outcome == ConsentOutcome.ACCEPTED || outcome == ConsentOutcome.ALREADY)
+                Modifier.background(tl.ok, RoundedCornerShape(2.5.dp)) else Modifier.border(1.5.dp, tl.sub, RoundedCornerShape(2.5.dp))))
+            Text(line, style = TlType.body.copy(fontSize = 16.sp, lineHeight = 23.sp), color = tl.ink,
+                modifier = Modifier.testTag("consent-outcome").semantics { liveRegion = LiveRegionMode.Polite })
+        }
         PrimaryButton(ConsentStrings.DONE, onClick = onDone)
         return
     }
     // Yes gives an owner full control: no other app may draw over this question or pass a tap to it.
     GuardWindowWhileShown()
-    Text(consentQuestionText(question), fontSize = 18.sp, lineHeight = 26.sp, fontWeight = FontWeight.Medium,
-        modifier = Modifier.testTag("consent-question").semantics { heading() })
-    SecondaryText(ConsentStrings.HINT)
-    if (outcome == ConsentOutcome.FAILED) Text(ConsentStrings.FAILED, color = colors.error,
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    Column(Modifier.fillMaxWidth().panel(), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+        Text(consentQuestionText(question), style = TlType.title.copy(fontSize = 19.sp, lineHeight = 27.sp, letterSpacing = (-0.2).sp),
+            color = tl.ink, modifier = Modifier.padding(20.dp).testTag("consent-question").semantics { heading() })
+        HorizontalDivider(color = tl.rule)
+        Text(ConsentStrings.HINT, style = TlType.small, color = tl.sub, modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp))
+    }
+    if (outcome == ConsentOutcome.FAILED) Text(ConsentStrings.FAILED, style = TlType.body, color = tl.bad,
+        modifier = Modifier.padding(horizontal = 4.dp).semantics { liveRegion = LiveRegionMode.Polite })
     Column(Modifier.dropObscured(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         // No is the default: the filled button, first in reading and focus order.
         PrimaryButton(ConsentStrings.NO, busy, spoken = ConsentStrings.NO_SPOKEN) { onAnswer(false) }
         OutlinedButton(onClick = { onAnswer(true) }, enabled = !busy,
             modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
                 .semantics { contentDescription = ConsentStrings.YES_SPOKEN },
-            shape = RoundedCornerShape(7.dp), border = BorderStroke(1.dp, colors.outline)) {
-            Text(ConsentStrings.YES, color = colors.onBackground)
+            shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) {
+            Text(ConsentStrings.YES, color = tl.ink, fontWeight = FontWeight.Medium)
         }
     }
 }

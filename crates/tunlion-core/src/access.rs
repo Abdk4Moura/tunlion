@@ -25,7 +25,7 @@ impl Core {
         let now=filament_id::now_secs();
         if claim_expires_at<=now || matches!(lifetime,Lifetime::ExpiresAt(at) if at<=now){return Err(AccessError::Expired.into());}
         let store=DeviceStore::open(&self.dir);
-        store.ensure_identity_on_mutation().map_err(super::id_err)?;
+        super::ensure_identity_unless_key_joined(&self.dir,&store)?;
         let key=OverlayKey::new(self.dir.join("overlay.ed25519"));
         let local=key.public_key_bytes().map_err(super::id_err)?;
         let binding=filament_peerloop::send::ceremony::TemporaryBinding::new(local,&spec,lifetime,claim_expires_at)?;
