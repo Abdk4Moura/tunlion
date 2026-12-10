@@ -23,7 +23,15 @@ use tunlion_desktop_common::answer::cap_word;
 /// One device from `devices --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Device {
+    /// The name exactly as tunlion knows it: what every action addresses
+    /// (never drawn as is).
     pub name: String,
+    /// The name as drawn ([`safe_text`]); [`Device::shown`] falls back to it.
+    pub label: String,
+    /// Set when the drawn name is not the whole name (hidden characters were
+    /// removed: "U+200B") or another row draws the same name: the row says
+    /// so, so look-alike rows stay apart.
+    pub mark: Option<String>,
     /// None: not known here (a device known only from the owner's roster).
     pub online: Option<bool>,
     /// `lan`, `direct` or `relay` while a link is held.
@@ -45,6 +53,45 @@ pub struct Device {
     pub ephemeral: bool,
     /// The groups it joined into with a join key (`membership.groups`).
     pub groups: Vec<String>,
+    /// What this own device last said of its lockdown (#1089): Some(true)
+    /// when it is locked down. Information only.
+    pub lockdown: Option<bool>,
+}
+
+/// Text another device chose (its name, its mesh name, its groups), made
+/// safe to draw: control and format characters (escapes, carriage returns,
+/// bidi overrides and isolates, zero-width marks) removed, trimmed, at most
+/// 64 characters. The core's `own_enrol::claimed_name` rule. A name that
+/// needed cleaning is addressed by its cleaned form, so it fails safe (no
+/// such device) rather than reaching a look-alike. Pure.
+pub fn safe_text(raw: &str) -> String {
+    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
+    cleaned.trim().chars().take(64).collect()
+}
+
+/// The characters [`safe_text`] removes from `raw`, as code points
+/// ("U+200B, U+202E"), at most three named. Pure.
+pub fn hidden_chars(raw: &str) -> String {
+    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let mut seen: Vec<char> = vec![];
+    for c in raw.chars().filter(|c| c.is_control() || format(*c)) {
+        if !seen.contains(&c) {
+            seen.push(c);
+        }
+    }
+    let mut words: Vec<String> = seen.iter().take(3).map(|c| format!("U+{:04X}", *c as u32)).collect();
+    if seen.len() > 3 {
+        words.push(format!("{} more", seen.len() - 3));
+    }
+    words.join(", ")
+}
+
+impl Device {
+    /// The name to draw.
+    pub fn shown(&self) -> String {
+        if self.label.is_empty() { safe_text(&self.name) } else { self.label.clone() }
+    }
 }
 
 /// `devices --json` (`{"data":{"devices":[...]}}`).
@@ -55,11 +102,19 @@ pub fn devices(v: &Value) -> Vec<Device> {
         .flatten()
         .filter_map(|d| {
             let name = d["name"].as_str()?.to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let label = safe_text(&name);
+            let removed = hidden_chars(&name);
+            let label = if label.is_empty() { "(unnamed)".to_string() } else { label };
             let mut cap_ends: Vec<(String, u64)> =
                 d["capEnds"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect();
             cap_ends.sort();
             Some(Device {
                 name,
+                label,
+                mark: (!removed.is_empty()).then(|| format!("Its name has hidden characters ({removed}).")),
                 online: d["online"].as_bool(),
                 route: d["route"].as_str().map(str::to_string),
                 tier: d["tier"].as_str().unwrap_or_default().to_string(),
@@ -69,66 +124,347 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 access_until: d["accessUntil"].as_u64(),
                 state: d["state"].as_str().unwrap_or("active").to_string(),
                 address: d["address"].as_str().unwrap_or_default().to_string(),
-                mesh: d["mesh"].as_str().unwrap_or_default().to_string(),
+                mesh: safe_text(d["mesh"].as_str().unwrap_or_default()),
                 ephemeral: d["ephemeral"].as_bool().unwrap_or(false),
-                groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)).collect(),
+                groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(safe_text)).filter(|g| !g.is_empty()).collect(),
+                lockdown: d["lockdown"].as_bool(),
             })
         })
         .collect();
+    // Two rows that draw the same name are both marked.
+    for i in 0..out.len() {
+        let same = out.iter().enumerate().any(|(j, o)| j != i && o.label.to_lowercase() == out[i].label.to_lowercase());
+        if same && out[i].mark.is_none() {
+            out[i].mark = Some("Another device shows the same name.".to_string());
+        }
+    }
     // Alphabetical and stable: rows never reorder on a poll, so the row
     // under the pointer and the focus never move (design section 4).
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()).then(a.name.cmp(&b.name)));
     out
 }
 
-/// One of your own devices (enrolled in your fleet, or on its roster),
-/// rather than a person: people are listed apart, with a person mark.
+/// One of your own devices (enrolled in your fleet, on its roster, for a
+/// while, or through a join key), rather than a person: people are listed
+/// apart, with a person mark.
 pub fn is_mine(d: &Device) -> bool {
-    matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL")
+    matches!(d.tier.as_str(), "FLEET" | "MESH" | "EPHEMERAL" | "KEY")
 }
 
-/// "5m ago", "3h ago", "2d ago"; "just now" under a minute.
+/// A device that joined through a join key and has no record here: known
+/// by its key name only (P6), so it is listed in its group, not by name.
+pub fn is_key_member(d: &Device) -> bool {
+    d.tier == "KEY"
+}
+
+/// How long ago, in words (W7; the devices view's `ago_words`).
 pub fn ago(secs: u64) -> String {
     match secs {
-        0..60 => "just now".into(),
-        60..3600 => format!("{}m ago", secs / 60),
-        3600..86_400 => format!("{}h ago", secs / 3600),
-        _ => format!("{}d ago", secs / 86_400),
+        0..=59 => "just now".into(),
+        60..=119 => "1 minute ago".into(),
+        120..=3599 => format!("{} minutes ago", secs / 60),
+        3600..=7199 => "1 hour ago".into(),
+        7200..=86_399 => format!("{} hours ago", secs / 3600),
+        86_400..=172_799 => "1 day ago".into(),
+        _ => format!("{} days ago", secs / 86_400),
     }
 }
 
-/// The route as people read it: "local", "direct", "via relay". "LAN"
-/// means nothing to a guest.
+/// A length in words, rounded up (the devices view's `span_words`).
+pub fn span_words(secs: u64) -> String {
+    let n = |count: u64, one: &str| if count == 1 { format!("1 {one}") } else { format!("{count} {one}s") };
+    match secs {
+        0..=60 => "1 minute".into(),
+        61..=3599 => n(secs.div_ceil(60), "minute"),
+        3600..=86_399 => n(secs.div_ceil(3600), "hour"),
+        _ => n(secs.div_ceil(86_400), "day"),
+    }
+}
+
+/// The route as people read it: "local network", "direct", "relayed"
+/// (the devices view's words). "LAN" means nothing to a guest.
 pub fn route_word(r: &str) -> &str {
     match r {
-        "lan" => "local",
-        "relay" => "via relay",
+        "lan" => "local network",
+        "relay" => "relayed",
         other => other,
     }
 }
 
 /// The status in words, always beside the dot: "online · direct", "online
-/// · via relay", "offline · seen 3d ago", "not seen here".
+/// · relayed", "offline · last seen 3 hours ago", "not reached from here
+/// yet".
 pub fn status_line(d: &Device, now: u64) -> String {
-    match d.online {
+    let lock = if d.lockdown == Some(true) { " · locked down" } else { "" };
+    let s = match d.online {
         Some(true) => match d.route.as_deref() {
             Some(r) => format!("online · {}", route_word(r)),
             None => "online".into(),
         },
         Some(false) => match d.last_seen {
-            Some(t) => format!("offline · seen {}", ago(now.saturating_sub(t))),
+            Some(t) => format!("offline · last seen {}", ago(now.saturating_sub(t))),
             None => "offline".into(),
         },
-        None => "not seen here".into(),
-    }
+        None => "not reached from here yet".into(),
+    };
+    format!("{s}{lock}")
 }
 
-/// The sidebar row's right-hand word: the route, or when it was last seen.
+/// The sidebar row's one quiet word on the right: "locked down" first,
+/// then the route, or when it was last seen.
 pub fn short_status(d: &Device, now: u64) -> String {
+    if d.lockdown == Some(true) {
+        return "locked down".into();
+    }
     match d.online {
         Some(true) => d.route.as_deref().map(route_word).unwrap_or("online").to_string(),
         Some(false) => d.last_seen.map(|t| ago(now.saturating_sub(t))).unwrap_or_else(|| "offline".into()),
-        None => String::new(),
+        None => "not reached yet".into(),
+    }
+}
+
+/// One row of the sidebar: a device, or a group of join-key members.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SideRow {
+    /// What selecting it selects: the device's name, or `group:...`.
+    pub key: String,
+    pub name: String,
+    /// 1 online, 0 offline, -1 not known here.
+    pub online: i32,
+    /// 0 a device of yours, 1 a person's, 2 a group.
+    pub kind: i32,
+    pub right: String,
+    /// What it can do here ("files here"), for its spoken label and the
+    /// tests; the row itself shows one word.
+    pub line: String,
+    /// The right word is a warning ("locked down").
+    pub warn: bool,
+    pub chip: String,
+    pub spoken: String,
+}
+
+/// The sidebar, in the devices view's order (devices-view-spec 3.2): your
+/// devices (offline ones folded apart), temporary devices (folded), people,
+/// paired, needs review. Join-key members are one row per group (3.5).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Sidebar {
+    pub own: Vec<SideRow>,
+    pub own_off: Vec<SideRow>,
+    pub temp: Vec<SideRow>,
+    pub people: Vec<SideRow>,
+    pub paired: Vec<SideRow>,
+    pub review: Vec<SideRow>,
+}
+
+impl Sidebar {
+    /// Every row's key, in the order shown, the folds as given.
+    pub fn order(&self, off_open: bool, temp_open: bool) -> Vec<String> {
+        let mut o: Vec<&SideRow> = self.own.iter().collect();
+        if off_open {
+            o.extend(&self.own_off);
+        }
+        if temp_open {
+            o.extend(&self.temp);
+        }
+        o.extend(self.people.iter().chain(&self.paired).chain(&self.review));
+        o.into_iter().map(|r| r.key.clone()).collect()
+    }
+}
+
+/// A group of join-key members (3.5): temporary or lasting, and its groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyGroup {
+    pub key: String,
+    pub temporary: bool,
+    pub groups: Vec<String>,
+    pub members: Vec<Device>,
+}
+
+impl KeyGroup {
+    /// "8 runners", "1 device".
+    pub fn label(&self) -> String {
+        let n = self.members.len();
+        let one = if self.temporary { "runner" } else { "device" };
+        if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+    }
+
+    pub fn online_count(&self) -> usize {
+        self.members.iter().filter(|m| m.online == Some(true)).count()
+    }
+
+    /// "group ci", "groups ci, lab", "" for none.
+    pub fn groups_words(&self) -> String {
+        match self.groups.len() {
+            0 => String::new(),
+            1 => format!("group {}", self.groups[0]),
+            _ => format!("groups {}", self.groups.join(", ")),
+        }
+    }
+
+    /// "7 of 8 online · group ci · through a join key".
+    pub fn detail(&self) -> String {
+        let (k, n) = (self.online_count(), self.members.len());
+        let mut parts = vec![];
+        if k > 0 && k < n {
+            parts.push(format!("{k} of {n} online"));
+        }
+        let g = self.groups_words();
+        if !g.is_empty() {
+            parts.push(g);
+        }
+        parts.push("through a join key".into());
+        parts.join(" · ")
+    }
+
+    fn row(&self) -> SideRow {
+        let (k, n) = (self.online_count(), self.members.len());
+        let online = if k > 0 {
+            1
+        } else if self.members.iter().any(|m| m.online == Some(false)) {
+            0
+        } else {
+            -1
+        };
+        let right = if k > 0 && k < n {
+            format!("{k} of {n} online")
+        } else {
+            match online {
+                1 => "online".into(),
+                0 => "offline".into(),
+                _ => "not reached yet".into(),
+            }
+        };
+        SideRow {
+            key: self.key.clone(),
+            name: self.label(),
+            online,
+            kind: 2,
+            spoken: format!("{}, {}", self.label(), self.detail()),
+            right,
+            line: String::new(),
+            warn: false,
+            chip: String::new(),
+        }
+    }
+}
+
+/// The join-key members grouped by (temporary, sorted groups), sorted by
+/// their group words.
+pub fn key_groups(devs: &[Device]) -> Vec<KeyGroup> {
+    let mut out: Vec<KeyGroup> = vec![];
+    for d in devs.iter().filter(|d| is_key_member(d)) {
+        let mut groups = d.groups.clone();
+        groups.sort();
+        let key = format!("group:{}:{}", if d.ephemeral { "t" } else { "l" }, groups.join(","));
+        match out.iter_mut().find(|g| g.key == key) {
+            Some(g) => g.members.push(d.clone()),
+            None => out.push(KeyGroup { key, temporary: d.ephemeral, groups, members: vec![d.clone()] }),
+        }
+    }
+    out.sort_by(|a, b| a.groups_words().cmp(&b.groups_words()).then(a.temporary.cmp(&b.temporary)));
+    out
+}
+
+fn side_row(d: &Device, now: u64) -> SideRow {
+    let status = status_line(d, now);
+    let line = row_line(d);
+    SideRow {
+        key: d.name.clone(),
+        name: d.shown(),
+        online: match d.online {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        },
+        kind: if is_mine(d) { 0 } else { 1 },
+        spoken: format!("{}, {status}, {line}", d.shown()),
+        line: d.mark.clone().unwrap_or(line),
+        right: short_status(d, now),
+        warn: d.lockdown == Some(true),
+        chip: end_chip(d, now),
+    }
+}
+
+/// The sidebar from `devices --json`, with `filter` applied to names (and
+/// a group's label and group names). Pure.
+pub fn sidebar(devs: &[Device], filter: &str, now: u64) -> Sidebar {
+    let f = filter.to_lowercase();
+    let hit = |n: &str| f.is_empty() || n.to_lowercase().contains(&f);
+    let mut sb = Sidebar::default();
+    for d in devs.iter().filter(|d| !is_key_member(d) && hit(&d.shown())) {
+        let r = side_row(d, now);
+        match d.tier.as_str() {
+            "FLEET" | "MESH" if d.online == Some(false) => sb.own_off.push(r),
+            "FLEET" | "MESH" => sb.own.push(r),
+            "EPHEMERAL" => sb.temp.push(r),
+            "EXTERNAL" => sb.people.push(r),
+            "NEEDS REVIEW" => sb.review.push(r),
+            _ => sb.paired.push(r),
+        }
+    }
+    for g in key_groups(devs) {
+        if !(hit(&g.label()) || g.groups.iter().any(|x| hit(x)) || g.members.iter().any(|m| hit(&m.shown()))) {
+            continue;
+        }
+        let r = g.row();
+        match (g.temporary, r.online) {
+            (true, _) => sb.temp.push(r),
+            (false, 0) => sb.own_off.push(r),
+            (false, _) => sb.own.push(r),
+        }
+    }
+    sb
+}
+
+/// A device page's "at a glance" facts: Route, Latency (from the last
+/// Check connection), Last seen (offline only). Pure.
+pub fn glance(d: &Device, rtt_ms: Option<u64>, now: u64) -> Vec<(String, String)> {
+    let mut f = vec![];
+    match d.online {
+        Some(true) => {
+            if let Some(r) = d.route.as_deref() {
+                f.push(("Route".into(), crate::upper_first(route_word(r))));
+            }
+            if let Some(ms) = rtt_ms {
+                f.push(("Latency".into(), format!("{ms} ms")));
+            }
+        }
+        Some(false) => {
+            if let Some(t) = d.last_seen {
+                f.push(("Last seen".into(), format!("{} ({})", when_words(t, now), ago(now.saturating_sub(t)))));
+            }
+        }
+        None => f.push(("Route".into(), "Not reached from here yet".into())),
+    }
+    f
+}
+
+/// The addresses a device page lets you copy: its name on your mesh and
+/// its address there. Pure.
+pub fn addresses(d: &Device) -> Vec<(String, String)> {
+    let mut f = vec![];
+    if !d.mesh.is_empty() {
+        f.push(("Name on your mesh".into(), d.mesh.clone()));
+    }
+    if !d.address.is_empty() {
+        f.push(("Address".into(), d.address.clone()));
+    }
+    f
+}
+
+/// A time in words (W7): `15:35` today, `Thu 10 Dec 15:35` this year, the
+/// year added otherwise. Local time.
+pub fn when_words(at: u64, now: u64) -> String {
+    use chrono::{Datelike, TimeZone};
+    let (Some(a), Some(n)) = (chrono::Local.timestamp_opt(at as i64, 0).single(), chrono::Local.timestamp_opt(now as i64, 0).single()) else {
+        return String::new();
+    };
+    if a.date_naive() == n.date_naive() {
+        a.format("%H:%M").to_string()
+    } else if a.year() == n.year() {
+        a.format("%a %-d %b %H:%M").to_string()
+    } else {
+        a.format("%a %-d %b %Y %H:%M").to_string()
     }
 }
 
@@ -223,9 +559,9 @@ pub fn plain_lines(d: &Device, here: &str, theirs: Option<&[String]>, now: u64) 
         None => ("no end set".to_string(), String::new()),
         Some(&t) => (String::new(), format!("{}{}", until_word(t, now), if ending_soon(t, now) { " · ending soon" } else { "" })),
     };
-    out.push(Plain { subj: d.name.clone(), obj: here.to_lowercase_first(), caps: caps_words(&d.caps), extra, chip });
+    out.push(Plain { subj: d.shown(), obj: here.to_lowercase_first(), caps: caps_words(&d.caps), extra, chip });
     if let Some(t) = theirs {
-        out.push(Plain { subj: here.to_string(), obj: d.name.clone(), caps: caps_words(t), extra: String::new(), chip: String::new() });
+        out.push(Plain { subj: here.to_string(), obj: d.shown(), caps: caps_words(t), extra: String::new(), chip: String::new() });
     }
     out
 }
@@ -269,7 +605,7 @@ pub fn their_caps(view: &Value, me: &str) -> Option<Vec<String>> {
 
 /// The groups in a device's own view (#964), "servers, home".
 pub fn view_groups(view: &Value) -> String {
-    view["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+    view["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).map(safe_text).filter(|g| !g.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 /// The reachability sentence: the first check that fails, in order
@@ -282,21 +618,21 @@ pub fn reach_sentence(d: &Device, here: &str, running: bool, paused: bool, now: 
     match d.online {
         Some(false) | None => {
             return match d.last_seen {
-                Some(t) => format!("{} has been offline since {}.", d.name, local(t, "%-d %b %H:%M")),
-                None => format!("{} hasn't been seen from {}.", d.name, here.to_lowercase_first()),
+                Some(t) => format!("{} has been offline since {}.", d.shown(), local(t, "%-d %b %H:%M")),
+                None => format!("{} hasn't been seen from {}.", d.shown(), here.to_lowercase_first()),
             };
         }
         Some(true) => {}
     }
     if paused {
-        return format!("{} is pausing outsiders: it hasn't heard from your devices lately.", d.name);
+        return format!("{} is pausing outsiders: it hasn't heard from your devices lately.", d.shown());
     }
     let _ = now;
     match d.route.as_deref() {
-        Some("relay") => format!("{} is online through the relay: it works, but slower.", d.name),
-        Some("lan") => "Reachable on this network (local).".into(),
+        Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
+        Some("lan") => "Reachable on your local network.".into(),
         Some(_) => "Reachable directly.".into(),
-        None => format!("{} is online. No link is held right now.", d.name),
+        None => format!("{} is online. No link is held right now.", d.shown()),
     }
 }
 
@@ -316,7 +652,35 @@ pub fn reach_result(name: &str, v: Option<&Value>, waited_secs: u64) -> (i32, St
             None => format!("Reached {name} directly."),
         });
     }
-    (3, "Still via relay. No direct path from this network right now.".into())
+    (3, "Still on a relay. Everything stays end-to-end encrypted.".into())
+}
+
+/// The link a code joins with (what Copy link copies and the QR holds).
+pub fn code_link(code: &str) -> String {
+    format!("https://tunlion.autumated.com/#code={code}")
+}
+
+/// Why a join key was not made, in words, with the way forward (C4: a
+/// command only where the window cannot offer it, and never a key). Pure.
+pub fn key_error(said: &str, group: &str) -> String {
+    let l = said.to_lowercase();
+    if l.contains("cancel") {
+        "Not made: the prompt was cancelled. Nothing was created.".into()
+    } else if l.contains("only with touch id") {
+        format!("Touch ID isn't set up for your owner key here, so the key is made at a terminal:  tl key create --group {}", sh_quote(group))
+    } else {
+        format!("No join key was made: {}", said_line(said))
+    }
+}
+
+/// The round trip Check connection measured, from `reach NAME --json`
+/// (`rtt_ms`, else `connect_ms`). Pure.
+pub fn reach_rtt(v: Option<&Value>) -> Option<u64> {
+    let v = v?;
+    if v["ok"].as_bool() != Some(true) {
+        return None;
+    }
+    v["data"]["rtt_ms"].as_u64().or_else(|| v["data"]["connect_ms"].as_u64())
 }
 
 /// A device's facts, folded under Details: how it joined, its groups, its
@@ -326,6 +690,7 @@ pub fn facts(d: &Device, groups: &str, now: u64) -> Vec<(String, String)> {
     let joined = match d.tier.as_str() {
         "FLEET" | "MESH" => "Your device",
         "EPHEMERAL" => "Your device, for a while (ends when it leaves)",
+        "KEY" => "Your device, through a join key",
         "NEEDS REVIEW" => "Paired, not yet one of your devices",
         _ => "Connected with a code",
     };
@@ -333,18 +698,10 @@ pub fn facts(d: &Device, groups: &str, now: u64) -> Vec<(String, String)> {
     if !groups.is_empty() {
         f.push(("Groups".into(), groups.into()));
     }
-    let addr = [d.mesh.as_str(), d.address.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-    if !addr.is_empty() {
-        f.push(("Address".into(), addr));
-    }
     if d.state != "active" && !d.state.is_empty() {
         f.push(("State".into(), d.state.clone()));
     }
-    if d.online != Some(true)
-        && let Some(t) = d.last_seen
-    {
-        f.push(("Last seen".into(), ago(now.saturating_sub(t))));
-    }
+    let _ = now;
     f
 }
 
@@ -425,9 +782,9 @@ pub fn here_lines(devs: &[Device], here: &str, own_view: Option<&Value>, now: u6
                 names.push("your devices".into());
             }
             for d in holders.iter().filter(|d| !(all_mine && is_mine(d))) {
-                names.push(d.name.clone());
+                names.push(d.shown());
                 if let Some(t) = cap_end(d, c).filter(|t| *t > now && *t - now < 86_400) {
-                    chips.push((d.name.clone(), when_word(t, now)));
+                    chips.push((d.shown(), when_word(t, now)));
                 }
             }
             // The reason shell is closed comes from this device's own view
@@ -882,7 +1239,8 @@ pub fn terminal_choices(os: &str, found: impl Fn(&str) -> bool) -> Vec<(String, 
 }
 
 /// One terminal running `line` (`tl shell NAME`), as (program, args).
-fn terminal_command(os: &str, term: &str, line: &str, tl: &str, device: &str) -> (String, Vec<String>) {
+/// `args` is the same command without a shell, for Windows.
+fn terminal_command(os: &str, term: &str, line: &str, tl: &str, args: &[String]) -> (String, Vec<String>) {
     let sh = |pre: &[&str]| -> Vec<String> { pre.iter().map(|x| x.to_string()).chain(["sh".into(), "-c".into(), line.to_string()]).collect() };
     match (os, term) {
         ("macos", "iTerm") => {
@@ -902,12 +1260,12 @@ fn terminal_command(os: &str, term: &str, line: &str, tl: &str, device: &str) ->
                 ],
             )
         }
-        // Windows Terminal splits its command line on `;`: a plain name only
-        // (terminal_commands sends any other to the console below).
-        ("windows", "wt") => ("wt".into(), vec!["new-tab".into(), "--title".into(), "tunlion shell".into(), tl.into(), "shell".into(), device.into()]),
-        // tl itself in a new console (spawn_first: CREATE_NEW_CONSOLE): the
-        // name is one CreateProcess argument, never parsed by cmd.
-        ("windows", _) => (tl.into(), vec!["shell".into(), device.into()]),
+        // Windows Terminal splits its command line on `;`: plain words only
+        // (terminal_commands_for sends any other to the console below).
+        ("windows", "wt") => ("wt".into(), ["new-tab".to_string(), "--title".into(), "tunlion".into(), tl.into()].into_iter().chain(args.iter().cloned()).collect()),
+        // tl itself in a new console (spawn_first: CREATE_NEW_CONSOLE): each
+        // argument is one CreateProcess argument, never parsed by cmd.
+        ("windows", _) => (tl.into(), args.to_vec()),
         (_, "gnome-terminal") => (term.into(), sh(&["--"])),
         (_, "kitty") | (_, "foot") => (term.into(), sh(&[])),
         (_, "wezterm") => (term.into(), sh(&["start", "--"])),
@@ -920,11 +1278,36 @@ fn terminal_command(os: &str, term: &str, line: &str, tl: &str, device: &str) ->
 /// (program, args) to try in order: the one picked in Settings (`chosen`),
 /// then the OS's usual ones. `tl` is the CLI the tray chose. Pure.
 pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+    terminal_commands_for(os, tl, &["shell", device], device, chosen, env_terminal)
+}
+
+/// "Turn lockdown off…": the system terminal running `tl set lockdown off`
+/// (this device) or `tl set lockdown off --device NAME` (another of yours),
+/// where the CLI asks for the owner's approval (Touch ID or the recovery
+/// phrase); it refuses without a terminal. Pure.
+pub fn lockdown_off_commands(os: &str, tl: &str, device: Option<&str>, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
+    match device {
+        Some(d) => terminal_commands_for(os, tl, &["set", "lockdown", "off", "--device", d], d, chosen, env_terminal),
+        None => terminal_commands_for(os, tl, &["set", "lockdown", "off"], "lockdown", chosen, env_terminal),
+    }
+}
+
+/// The CLI command a terminal runs for "Turn lockdown off…", as printed.
+pub fn lockdown_off_line(device: Option<&str>) -> String {
+    match device {
+        Some(d) => format!("tl set lockdown off --device {}", sh_quote(d)),
+        None => "tl set lockdown off".into(),
+    }
+}
+
+/// The terminal commands for `tl ARGS`, where `name` is the one argument
+/// that came from outside (a device name). Pure.
+pub(crate) fn terminal_commands_for(os: &str, tl: &str, args: &[&str], name: &str, chosen: Option<&str>, env_terminal: Option<&str>) -> Vec<(String, Vec<String>)> {
     // A device name can come from a peer, and any name opens a shell: sh
     // gets it single-quoted (then AppleScript-escaped on macOS); Windows
     // never runs it through cmd. A control character is no device's name,
     // and a leading `-` would reach tl as an option, not a name.
-    if device.is_empty() || device.starts_with('-') || device.chars().any(char::is_control) {
+    if name.is_empty() || name.starts_with('-') || name.chars().any(char::is_control) {
         return vec![];
     }
     // Windows runs tl by its full path to the .exe: never a .cmd/.bat shim
@@ -932,11 +1315,12 @@ pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>,
     if os == "windows" && !windows_exe_path(tl) {
         return vec![];
     }
-    let plain = shell_name_ok(device);
-    let line = format!("{} shell {}", sh_quote(tl), sh_quote(device));
+    let plain = shell_name_ok(name);
+    let line = std::iter::once(sh_quote(tl)).chain(args.iter().map(|a| sh_quote(a))).collect::<Vec<_>>().join(" ");
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let mut out = vec![];
     if let Some(t) = chosen.filter(|t| !t.is_empty() && (plain || !(os == "windows" && *t == "wt"))) {
-        out.push(terminal_command(os, t, &line, tl, device));
+        out.push(terminal_command(os, t, &line, tl, &args));
     }
     let usual: &[&str] = match os {
         "macos" => &["Terminal"],
@@ -949,7 +1333,7 @@ pub fn terminal_commands(os: &str, tl: &str, device: &str, chosen: Option<&str>,
         }
     }
     for t in usual {
-        let c = terminal_command(os, t, &line, tl, device);
+        let c = terminal_command(os, t, &line, tl, &args);
         if !out.contains(&c) {
             out.push(c);
         }
@@ -1095,6 +1479,53 @@ pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another device's words are drawn only once control, bidi and
+    /// zero-width characters are gone (the core's claimed_name rule).
+    #[test]
+    fn device_text_is_drawn_safely() {
+        let v = serde_json::json!({"data": {"devices": [{
+            "name": "lap\u{200b}top\u{202e}\u{1b}[2J",
+            "mesh": "dvps\u{2066}.lion\r",
+            "membership": {"groups": ["ci\u{feff}", "\u{200b}"]}
+        }, {"name": "\u{202e}\u{200b}"}]}});
+        let d = devices(&v);
+        assert_eq!(d.len(), 2);
+        let lap = d.iter().find(|x| x.name.starts_with("lap")).unwrap();
+        assert_eq!(lap.shown(), "laptop[2J", "drawn cleaned");
+        assert_eq!(lap.name, "lap\u{200b}top\u{202e}\u{1b}[2J", "addressed by its whole name");
+        assert_eq!(lap.mark.as_deref(), Some("Its name has hidden characters (U+200B, U+202E, U+001B)."));
+        let marks_only = d.iter().find(|x| !x.name.starts_with("lap")).unwrap();
+        assert_eq!(marks_only.shown(), "(unnamed)");
+        assert_eq!(lap.mesh, "dvps.lion");
+        assert_eq!(lap.groups, ["ci"]);
+        assert_eq!(view_groups(&serde_json::json!({"groups": ["a\u{202a}b", "\u{1b}"]})), "ab");
+        assert_eq!(safe_text(&"x".repeat(100)).len(), 64);
+    }
+
+    /// A look-alike: "studio" and "studio" with a zero-width space. Both rows
+    /// draw "studio", both are marked, and each row's key, which every
+    /// action addresses, is its own device's whole name.
+    #[test]
+    fn a_look_alike_name_never_reaches_the_real_device() {
+        let v = serde_json::json!({"data": {"devices": [
+            {"name": "studio", "tier": "FLEET", "online": true},
+            {"name": "studio\u{200b}", "tier": "FLEET", "online": true}
+        ]}});
+        let d = devices(&v);
+        assert_eq!(d.len(), 2);
+        assert!(d.iter().all(|x| x.shown() == "studio"));
+        let real = d.iter().find(|x| x.name == "studio").unwrap();
+        let fake = d.iter().find(|x| x.name == "studio\u{200b}").unwrap();
+        assert_eq!(real.mark.as_deref(), Some("Another device shows the same name."));
+        assert_eq!(fake.mark.as_deref(), Some("Its name has hidden characters (U+200B)."));
+        let (r, f) = (side_row(real, 0), side_row(fake, 0));
+        assert_eq!(r.key, "studio", "the real row acts on the real studio");
+        assert_eq!(f.key, "studio\u{200b}", "the look-alike row acts on itself");
+        assert_ne!(r.line, f.line, "the rows read differently");
+        assert_eq!(r.name, "studio");
+        assert_eq!(f.name, "studio");
+    }
     use serde_json::json;
 
     fn devs() -> Vec<Device> {
@@ -1114,11 +1545,11 @@ mod tests {
         assert_eq!(d.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["ci-1", "dvps", "jane", "nas", "studio"], "alphabetical, a row without a name skipped");
         let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
         assert_eq!(status_line(&by("studio"), 10_000), "online · direct");
-        assert_eq!(status_line(&by("nas"), 10_000), "online · local");
-        assert_eq!(status_line(&by("dvps"), 10_000), "online · via relay");
-        assert_eq!(status_line(&by("jane"), 10_000), "offline · seen 2h ago");
-        assert_eq!(short_status(&by("jane"), 10_000), "2h ago");
-        assert_eq!(short_status(&by("dvps"), 10_000), "via relay");
+        assert_eq!(status_line(&by("nas"), 10_000), "online · local network");
+        assert_eq!(status_line(&by("dvps"), 10_000), "online · relayed");
+        assert_eq!(status_line(&by("jane"), 10_000), "offline · last seen 2 hours ago");
+        assert_eq!(short_status(&by("jane"), 10_000), "2 hours ago");
+        assert_eq!(short_status(&by("dvps"), 10_000), "relayed");
         assert!(is_mine(&by("studio")) && is_mine(&by("ci-1")) && !is_mine(&by("jane")));
         assert_eq!(row_line(&by("studio")), "files, shell here");
         assert_eq!(row_line(&by("dvps")), "nothing here");
@@ -1157,7 +1588,7 @@ mod tests {
         assert!(reach_sentence(&by("jane"), "This Mac", true, false, 0).starts_with("jane has been offline since "));
         assert_eq!(reach_sentence(&by("dvps"), "This Mac", true, false, 0), "dvps is online through the relay: it works, but slower.");
         assert!(reach_sentence(&by("dvps"), "This Mac", true, true, 0).starts_with("dvps is pausing outsiders"));
-        assert_eq!(reach_sentence(&by("nas"), "This Mac", true, false, 0), "Reachable on this network (local).");
+        assert_eq!(reach_sentence(&by("nas"), "This Mac", true, false, 0), "Reachable on your local network.");
         assert_eq!(reach_sentence(&by("studio"), "This Mac", true, false, 0), "Reachable directly.");
         // Check now, from reach --json.
         let warm = json!({"ok": true, "verb": "reach", "data": {"route": "direct-quic", "direct": true, "rtt_ms": 42, "addr": "x"}});
@@ -1174,8 +1605,94 @@ mod tests {
         let d = devs();
         let f = facts(d.iter().find(|x| x.name == "studio").unwrap(), "home", 10_000);
         assert_eq!(f[0], ("Joined".to_string(), "Your device".to_string()));
-        assert!(f.iter().any(|(l, v)| l == "Address" && v == "studio.lion · fd00::1"));
+        assert!(f.iter().all(|(l, _)| l != "Address"), "addresses are on the page, copyable");
+        assert_eq!(addresses(d.iter().find(|x| x.name == "studio").unwrap()), [("Name on your mesh".to_string(), "studio.lion".to_string()), ("Address".to_string(), "fd00::1".to_string())]);
         assert!(f.iter().all(|(l, _)| l != "Kind" && l != "Route"), "no tier words, no route (the status says it)");
+    }
+
+    #[test]
+    fn words_follow_the_devices_view() {
+        assert_eq!(ago(59), "just now");
+        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(3599), "59 minutes ago");
+        assert_eq!(ago(3600), "1 hour ago");
+        assert_eq!(ago(7200), "2 hours ago");
+        assert_eq!(ago(86_400), "1 day ago");
+        assert_eq!(ago(10 * 86_400), "10 days ago");
+        assert_eq!(span_words(60), "1 minute");
+        assert_eq!(span_words(61), "2 minutes");
+        assert_eq!(span_words(3600), "1 hour");
+        assert_eq!(span_words(3601), "2 hours");
+        assert_eq!(span_words(86_400), "1 day");
+        assert_eq!(span_words(86_401), "2 days");
+        assert_eq!(route_word("lan"), "local network");
+        assert_eq!(route_word("relay"), "relayed");
+    }
+
+    fn fleet_json() -> Vec<Device> {
+        devices(&json!({"data": {"devices": [
+            {"name": "studio", "tier": "FLEET", "online": true, "route": "direct", "lockdown": true},
+            {"name": "laptop", "tier": "FLEET", "online": false, "lastSeen": 1000},
+            {"name": "mini", "tier": "MESH", "online": null},
+            {"name": "guest-box", "tier": "EPHEMERAL", "online": true, "ephemeral": true},
+            {"name": "jane-laptop", "tier": "EXTERNAL", "online": true, "route": "relay"},
+            {"name": "phone", "tier": "PAIRED", "online": false},
+            {"name": "devbox", "tier": "NEEDS REVIEW", "online": false},
+            {"name": "0c4f1a9e2b7d8a3c5e61", "tier": "KEY", "online": true, "ephemeral": true, "membership": {"groups": ["ci"]}},
+            {"name": "3b9e07d1c4a2f65e8d10", "tier": "KEY", "online": false, "ephemeral": true, "membership": {"groups": ["ci"]}},
+            {"name": "5f21a8c09e3d7b4a6c12", "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}}
+        ]}}))
+    }
+
+    #[test]
+    fn the_sidebar_is_the_devices_view() {
+        let sb = sidebar(&fleet_json(), "", 4600);
+        let names = |r: &[SideRow]| r.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&sb.own), ["mini", "studio", "1 device"]);
+        assert_eq!(names(&sb.own_off), ["laptop"]);
+        assert_eq!(names(&sb.temp), ["guest-box", "2 runners"]);
+        assert_eq!(names(&sb.people), ["jane-laptop"]);
+        assert_eq!(names(&sb.paired), ["phone"]);
+        assert_eq!(names(&sb.review), ["devbox"]);
+        let studio = &sb.own[1];
+        assert_eq!((studio.right.as_str(), studio.warn), ("locked down", true));
+        assert_eq!(sb.own[0].right, "not reached yet");
+        assert_eq!(sb.own_off[0].right, "1 hour ago");
+        let runners = &sb.temp[1];
+        assert_eq!((runners.kind, runners.right.as_str(), runners.key.as_str()), (2, "1 of 2 online", "group:t:ci"));
+        assert!(runners.spoken.contains("group ci · through a join key"));
+        // No key name is a row: they are only in their group (P6).
+        let all: Vec<String> = [&sb.own, &sb.own_off, &sb.temp, &sb.people, &sb.paired, &sb.review].iter().flat_map(|r| names(r)).collect();
+        assert!(all.iter().all(|n| n.len() < 20), "{all:?}");
+        assert_eq!(sb.order(false, false), ["mini", "studio", "group:l:servers", "jane-laptop", "phone", "devbox"]);
+        assert_eq!(sb.order(true, true).len(), 9);
+        // The filter reaches a group by its group name.
+        assert_eq!(names(&sidebar(&fleet_json(), "ci", 4600).temp), ["2 runners"]);
+    }
+
+    #[test]
+    fn a_device_page_glances_and_copies() {
+        let d = fleet_json();
+        let by = |n: &str| d.iter().find(|x| x.name == n).unwrap().clone();
+        assert_eq!(glance(&by("studio"), Some(14), 0), [("Route".to_string(), "Direct".to_string()), ("Latency".to_string(), "14 ms".to_string())]);
+        assert_eq!(glance(&by("mini"), None, 0), [("Route".to_string(), "Not reached from here yet".to_string())]);
+        assert!(glance(&by("laptop"), None, 4600)[0].1.ends_with("(1 hour ago)"));
+        assert_eq!(status_line(&by("studio"), 0), "online · direct · locked down");
+        let ok = json!({"ok": true, "data": {"rtt_ms": 42}});
+        assert_eq!(reach_rtt(Some(&ok)), Some(42));
+        assert_eq!(reach_rtt(Some(&json!({"ok": false}))), None);
+    }
+
+    #[test]
+    fn lockdown_off_runs_in_a_terminal_for_the_owners_approval() {
+        let mac = lockdown_off_commands("macos", "/Applications/tunlion.app/Contents/MacOS/tunlion", Some("studio"), None, None);
+        assert_eq!(mac[0].1[1], "tell application \"Terminal\" to do script \"/Applications/tunlion.app/Contents/MacOS/tunlion set lockdown off --device studio\"");
+        let here = lockdown_off_commands("linux", "/usr/bin/tunlion", None, Some("kitty"), None);
+        assert_eq!(here[0], ("kitty".to_string(), ["sh", "-c", "/usr/bin/tunlion set lockdown off"].map(String::from).to_vec()));
+        let win = lockdown_off_commands("windows", r"C:\tl\tunlion.exe", Some("dvps"), None, None);
+        assert_eq!(win[0], (r"C:\tl\tunlion.exe".to_string(), ["set", "lockdown", "off", "--device", "dvps"].map(String::from).to_vec()));
+        assert!(lockdown_off_commands("macos", "tl", Some("-x"), None, None).is_empty(), "never an option for a name");
+        assert_eq!(lockdown_off_line(Some("my box")), "tl set lockdown off --device 'my box'");
     }
 
     #[test]
@@ -1373,7 +1890,7 @@ mod tests {
         assert_eq!(iterm[0].1[1], "tell application \"iTerm\" to create window with default profile command \"tl shell dvps\"");
         assert!(iterm[1].1[1].contains("\"Terminal\""), "Terminal after it");
         let wt = terminal_commands("windows", r"C:\tl\tunlion.exe", "dvps", Some("wt"), None);
-        assert_eq!(wt[0], ("wt".to_string(), ["new-tab", "--title", "tunlion shell", r"C:\tl\tunlion.exe", "shell", "dvps"].map(String::from).to_vec()));
+        assert_eq!(wt[0], ("wt".to_string(), ["new-tab", "--title", "tunlion", r"C:\tl\tunlion.exe", "shell", "dvps"].map(String::from).to_vec()));
         assert_eq!(wt[1], (r"C:\tl\tunlion.exe".to_string(), vec!["shell".to_string(), "dvps".to_string()]), "then tl itself in a new console");
         // Only the .exe by its full path: never a shim cmd would parse.
         for bad in [r"C:\tl\tl.cmd", r"C:\tl\tl.bat", "tunlion.exe", "tl", r"C:\tl\tunlion"] {

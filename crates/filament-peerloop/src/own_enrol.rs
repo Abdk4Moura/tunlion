@@ -93,8 +93,26 @@ pub struct Inviter {
 /// pairing that certified this device), and only once this device's person
 /// said yes to [`consent_question`] at a prompt. Written whole or not at all.
 pub fn record_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
-    let body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
+    record_inviter_for(config_dir, inviter, None)
+}
+
+/// [`record_inviter`], also naming the join (this device's key as that join
+/// returned it) whose question the person said yes to.
+fn record_inviter_for(config_dir: &Path, inviter: Inviter, joined: Option<&DeviceKey>) -> Result<()> {
+    let mut body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
+    if let Some(joined) = joined {
+        body["joined"] = json!(hex::encode(joined));
+    }
     write_private(&config_dir.join(INVITER_FILE), &serde_json::to_vec(&body)?)
+}
+
+/// The join a recorded yes answered, when it was recorded through
+/// [`accept_pending_inviter`]; `None` for one recorded at a prompt that was
+/// not asked about a held join.
+pub fn recorded_join(config_dir: &Path) -> Option<DeviceKey> {
+    let raw = std::fs::read(config_dir.join(INVITER_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()
 }
 
 /// Write `bytes` to `path` whole: a fresh temporary file of this process
@@ -126,18 +144,84 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     written
 }
 
+/// A character never printed from a claim or a signed label: control (Cc),
+/// format (Cf), line and paragraph separators (Zl, Zp), private use (Co),
+/// noncharacters and unassigned planes (Cn, by range), and the Hangul fillers
+/// that render as nothing. Pure.
+pub fn hidden_char(c: char) -> bool {
+    let u = c as u32;
+    let r = |a: u32, b: u32| (a..=b).contains(&u);
+    c.is_control()
+        || matches!(u, 0x00AD | 0x034F | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x115F | 0x1160 | 0x180E | 0x3164)
+        || matches!(u, 0xFEFF | 0xFFA0 | 0x110BD | 0x110CD)
+        || r(0x0600, 0x0605)
+        || r(0x0890, 0x0891)
+        || r(0x200B, 0x200F)
+        || r(0x2028, 0x202E)
+        || r(0x2060, 0x206F)
+        || r(0xFFF9, 0xFFFB)
+        || r(0x13430, 0x1343F)
+        || r(0x1BCA0, 0x1BCA3)
+        || r(0x1D173, 0x1D17A)
+        || r(0xE0000, 0xE007F)
+        // private use
+        || r(0xE000, 0xF8FF)
+        || u >= 0xF0000
+        // noncharacters, and planes nothing is assigned in
+        || r(0xFDD0, 0xFDEF)
+        || (u & 0xFFFE) == 0xFFFE
+        || r(0x40000, 0xDFFFF)
+        || (r(0xE0080, 0xEFFFF) && !r(0xE0100, 0xE01EF))
+}
+
+/// At most this many combining marks are kept on one base character, so
+/// stacked marks cannot spill over the lines around a name.
+pub const MAX_MARKS: usize = 2;
+
+/// `raw` without hidden characters and with at most [`MAX_MARKS`] combining
+/// marks per base character. Pure.
+fn visible(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut marks = 0;
+    // Wide and blank-looking spaces read as one space, and a run of spaces
+    // as one, so a name cannot push the words after it out of sight.
+    let wide = |c: char| matches!(c as u32, 0x2000..=0x200A | 0x3000 | 0x2800);
+    for c in raw.chars().filter(|c| !hidden_char(*c)).map(|c| if wide(c) { ' ' } else { c }) {
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        if unicode_normalization::char::is_combining_mark(c) {
+            marks += 1;
+            if marks > MAX_MARKS {
+                continue;
+            }
+        } else {
+            marks = 0;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The owner's name as the other side claims it, made safe to print in a
-/// prompt: control and format characters (escapes, carriage returns, bidi
-/// overrides, zero-width marks) removed, trimmed, at most 64 characters.
-/// Pure.
+/// prompt: hidden characters ([`hidden_char`]: escapes, carriage returns, bidi
+/// overrides, zero-width marks, line separators, tags, fillers) removed,
+/// combining marks capped, trimmed, at most 64 characters. Pure.
 pub fn claimed_name(raw: &str) -> String {
-    let format = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
-    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
+    let cleaned = visible(raw);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return "(unnamed)".to_string();
     }
     trimmed.chars().take(64).collect()
+}
+
+/// Whether a signed label or name prints exactly as it is: nothing hidden,
+/// no stacked marks, not padded, not empty, at most 64 characters. A signed
+/// object whose text fails this is never shown (and so never signed) by a
+/// phone: cleaning it would show something other than what is signed. Pure.
+pub fn shows_as_signed(raw: &str) -> bool {
+    !raw.is_empty() && raw.chars().count() <= 64 && raw.trim() == raw && visible(raw) == raw
 }
 
 /// Where the owner's name in the question comes from.
@@ -152,7 +236,9 @@ pub enum ClaimedBy {
 /// The question a person answers before this device may ever take an
 /// owner's mesh. The name is the other side's claim, cleaned and quoted, next
 /// to the start of its fleet key's fingerprint, so a name alone cannot pass
-/// as the owner's and cannot rewrite the line. Pure.
+/// as the owner's and cannot rewrite the line. The plain question, with no
+/// key legend: each client adds its own way to answer (the CLI its
+/// `[y/N]:`, the app its buttons). Pure.
 pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) -> String {
     let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(fleet_user));
     let who = match by {
@@ -160,7 +246,7 @@ pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) 
         ClaimedBy::OtherDevice => "The other device says its owner is",
     };
     format!(
-        "  {who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue? [y/N]: ",
+        "{who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue?",
         claimed_name(owner_name),
         &fp[..8]
     )
@@ -191,17 +277,40 @@ const PENDING_FILE: &str = "own-inviter.pending.json";
 ///
 /// `joined` is this device's key as the join returned it: an answer counts
 /// only for the join it was asked about.
-pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter, joined: &DeviceKey) -> Result<()> {
+///
+/// `owner_name` is kept, cleaned, so the same question can be asked again
+/// after the app was gone before the person answered ([`held_question`]).
+pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter, joined: &DeviceKey, owner_name: &str) -> Result<()> {
     let body = json!({
         "device": hex::encode(inviter.device),
         "fleet_user": hex::encode(inviter.fleet_user),
         "joined": hex::encode(joined),
+        "owner_name": claimed_name(owner_name),
     });
     write_private(&config_dir.join(PENDING_FILE), &serde_json::to_vec(&body)?)
 }
 
+/// The held join and its question, worded as when it was first asked: for a
+/// UI that lost the question (the app was closed, or failed after the join)
+/// and must ask it again rather than leave it unanswered.
+pub fn held_question(config_dir: &Path) -> Option<(DeviceKey, String)> {
+    let raw = std::fs::read(config_dir.join(PENDING_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let joined: DeviceKey = hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()?;
+    let inviter = read_inviter(&config_dir.join(PENDING_FILE))?;
+    let name = v.get("owner_name").and_then(Value::as_str).unwrap_or("");
+    Some((joined, consent_question(&claimed_name(name), &inviter.fleet_user, ClaimedBy::Invitation)))
+}
+
+/// Forget any held question: a new own-device join supersedes it, so a
+/// question from an earlier join never outlives the next one (whose own hold
+/// may fail, leaving the earlier one to refuse every answer).
+pub fn clear_held_join(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+}
+
 /// The held join's device key, if one is held.
-fn held_join(config_dir: &Path) -> Option<DeviceKey> {
+pub fn held_join(config_dir: &Path) -> Option<DeviceKey> {
     let raw = std::fs::read(config_dir.join(PENDING_FILE)).ok()?;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()
@@ -217,7 +326,7 @@ pub fn accept_pending_inviter(config_dir: &Path, joined: &DeviceKey) -> Result<b
     if held_join(config_dir).as_ref() != Some(joined) {
         bail!("this answer is for another join than the one waiting for it");
     }
-    record_inviter(config_dir, inviter)?;
+    record_inviter_for(config_dir, inviter, Some(joined))?;
     let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
     Ok(true)
 }
@@ -656,7 +765,7 @@ mod tests {
         let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(&FLEET));
         assert!(q.contains(&format!("The other device says its owner is \"alpha\" (owner key {})", &fp[..8])), "{q}");
         assert!(q.contains("gives that owner full control of this device"), "{q}");
-        assert!(q.trim_end().ends_with("[y/N]:"), "{q}");
+        assert!(q.ends_with("Continue?") && !q.contains("[y/N]") && !q.starts_with(' '), "the plain question: {q}");
         assert!(consent_question("alpha", &FLEET, ClaimedBy::Invitation).contains("The invitation says its owner is \"alpha\""));
     }
 
@@ -669,10 +778,32 @@ mod tests {
         let q = consent_question(hostile, &FLEET, ClaimedBy::OtherDevice);
         assert!(!q.chars().any(|c| c.is_control() && c != ' '), "no control character survives: {q:?}");
         assert!(!q.contains('\u{202E}') && !q.contains('\u{200B}'), "{q:?}");
-        assert!(q.contains("gives that owner full control of this device. Continue? [y/N]: "), "{q:?}");
+        assert!(q.ends_with("gives that owner full control of this device. Continue?"), "{q:?}");
         assert!(q.contains("\"[2KTrusted[8m hiddenevil\""), "the name is printed as inert text, in quotes: {q:?}");
         assert_eq!(claimed_name(&"x".repeat(200)).chars().count(), 64);
         assert_eq!(claimed_name("\x1b\r"), "(unnamed)");
+            // Every hidden class the phone's card must not print.
+        for hidden in ['\u{2028}', '\u{2029}', '\u{061C}', '\u{00AD}', '\u{034F}', '\u{180E}', '\u{E0041}', '\u{115F}', '\u{3164}', '\u{E000}', '\u{FFFF}', '\u{50000}']
+        {
+            let name = format!("Mac{hidden}book");
+            assert_eq!(claimed_name(&name), "Macbook", "{:X}", hidden as u32);
+            assert!(!shows_as_signed(&name), "{:X}", hidden as u32);
+        }
+        // Stacked combining marks are capped at two per base.
+        let zalgo = format!("a{}b", "\u{0301}".repeat(30));
+        assert_eq!(claimed_name(&zalgo), "a\u{0301}\u{0301}b");
+        assert!(!shows_as_signed(&zalgo));
+        // Ordinary names pass unchanged, accents and scripts included.
+        for ok in ["Touch ID", "Pixel 9", "café", "Ana's phone", "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", "\u{7814}\u{7A76}\u{6240}", "e\u{0301}"] {
+            assert!(shows_as_signed(ok), "{ok}");
+            assert_eq!(claimed_name(ok), ok);
+        }
+        assert!(!shows_as_signed(" padded"));
+        // Wide spaces and runs of spaces read as one space.
+        assert_eq!(claimed_name("Mac\u{3000}\u{2003}\u{2800}  book"), "Mac book");
+        assert!(!shows_as_signed("Touch\u{2003}ID"));
+        assert!(!shows_as_signed("Touch  ID"));
+        assert!(!shows_as_signed(""));
     }
 
     #[test]
@@ -707,17 +838,37 @@ mod tests {
         let inv = Inviter { device: [3; 32], fleet_user: FLEET };
         let (me, other) = ([7u8; 32], [8u8; 32]);
         assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "nothing held, nothing recorded");
-        hold_pending_inviter(dir.path(), inv, &me).unwrap();
+        hold_pending_inviter(dir.path(), inv, &me, "Ada").unwrap();
         assert_eq!(recorded_inviter(dir.path()), None, "held is not recorded");
         assert!(accept_pending_inviter(dir.path(), &other).is_err(), "an answer for another join is refused");
         decline_pending_inviter(dir.path(), &other);
         assert!(held_join(dir.path()).is_some(), "a no for another join forgets nothing");
         decline_pending_inviter(dir.path(), &me);
         assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "a no forgets it");
-        hold_pending_inviter(dir.path(), inv, &me).unwrap();
+        hold_pending_inviter(dir.path(), inv, &me, "Ada").unwrap();
         assert!(accept_pending_inviter(dir.path(), &me).unwrap());
         assert_eq!(recorded_inviter(dir.path()), Some(inv));
         assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "accepted once");
+    }
+
+    /// A recorded Yes names the join it answered; one recorded at a prompt
+    /// that named no held join names none. The held question reads back as
+    /// asked, with the owner's name cleaned.
+    #[test]
+    fn a_recorded_yes_names_its_join_and_the_held_question_reads_back() {
+        let dir = TempDir::new("join");
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        record_inviter(dir.path(), inv).unwrap();
+        assert_eq!(recorded_join(dir.path()), None);
+        let me = [7u8; 32];
+        assert_eq!(held_question(dir.path()), None);
+        hold_pending_inviter(dir.path(), inv, &me, "Ada\u{202E}").unwrap();
+        let (joined, question) = held_question(dir.path()).expect("held");
+        assert_eq!(joined, me);
+        assert_eq!(question, consent_question("Ada", &inv.fleet_user, ClaimedBy::Invitation));
+        assert!(accept_pending_inviter(dir.path(), &me).unwrap());
+        assert_eq!(recorded_join(dir.path()), Some(me));
+        assert_eq!(held_question(dir.path()), None);
     }
 
     /// Both files are owner-only, and no temporary file is left behind.
@@ -727,7 +878,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = TempDir::new("mode");
         let inv = Inviter { device: [3; 32], fleet_user: FLEET };
-        hold_pending_inviter(dir.path(), inv, &[7u8; 32]).unwrap();
+        hold_pending_inviter(dir.path(), inv, &[7u8; 32], "Ada").unwrap();
         record_inviter(dir.path(), inv).unwrap();
         for f in [PENDING_FILE, INVITER_FILE] {
             let mode = std::fs::metadata(dir.path().join(f)).unwrap().permissions().mode() & 0o777;

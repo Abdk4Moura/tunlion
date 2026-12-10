@@ -34,6 +34,9 @@ export global Theme {
     out property <color> ok: dark ? #73c385 : #137738;
     out property <color> bad: dark ? #f58a8b : #af3b43;
     out property <color> warn: dark ? #ffc857 : #9a6b00;
+    // The warning as small text on bg, soft or surf: 4.5:1 or more in light
+    // (#8a6000 is 5.2:1 on bg); in dark the plain warn passes (11:1).
+    out property <color> warn-text: dark ? #ffc857 : #8a6000;
     // Text on ink.
     out property <color> inv: dark ? #141412 : #ffffff;
 }

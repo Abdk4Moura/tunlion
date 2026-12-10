@@ -24,6 +24,17 @@ mod enrollment;
 mod join_codes;
 mod lifecycle;
 mod recovery;
+mod link;
+mod owner_ask;
+mod owner_key;
+pub use owner_ask::{
+    OwnerAskAnswer, OwnerAskCard, OwnerAskFlood, OwnerAskHistoryRow, OwnerAskNotice, OwnerAskResult, OwnerAskState,
+    OwnerAsks,
+};
+pub use owner_key::{
+    EnrolReceipt, OwnerKeyReceipt, OwnerKeyState, OwnerKeyStatus, OwnerPrompt, OwnerSignError, OwnerSigner,
+    PHONE_CHIP_LABEL,
+};
 pub use devices::{
     AccessState, ActionKind, ActionPolicy, DeliveryKind, DeliveryState, DeviceAccess, DevicePolicy,
     DevicePresence, DeviceRelationship, EffectiveAction, EnrollmentKind, EnrollmentState,
@@ -31,13 +42,14 @@ pub use devices::{
 };
 pub use enrollment::{
     CoreInvitationInput, CoreInvitationKind, CoreInvitationPreview, CoreInvitationReuse,
-    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship,
+    CoreJoinResult, CoreOutstandingInvitation, EnrollmentRelationship, OwnerAnswer, PendingOwnerConsent,
 };
 pub use join_codes::{
     JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,
     OwnerProofStep, MAX_WAIT_SECS, OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
+pub use link::{DeviceFacts, LinkProbe};
 pub use lifecycle::{
     CapabilityOutcome, CapabilityReceipt, EnrollmentStatus, EnrollmentSupport, LiftedKeyBlock,
     RemovalMode, RemovalReceipt, SessionsSummary,
@@ -69,7 +81,9 @@ use filament_peerloop::send::engine::{
     CodeInfo, SendFailure, SendFailureKind, SendMode, SendPorts, SendRequest, SendSummary,
 };
 use filament_transport::TransportContext;
-use host::{CoreDaemon, CoreHost, CoreIdentity, CorePrompt, CoreServers, CoreSettings};
+use host::{
+    ControlSlot, CoreDaemon, CoreHost, CoreIdentity, CorePrompt, CoreServers, CoreSettings,
+};
 use secret_write::SecretFile;
 
 /// Build proof for the Android cdylib job. Not the app API.
@@ -475,6 +489,8 @@ pub struct Core {
     engine_seq: AtomicU64,
     /// The join codes this Core made or was asked about (join_codes.rs).
     join_codes: join_codes::JoinCodes,
+    /// The running daemon engine's in-process control channel (`probe`).
+    control: ControlSlot,
 }
 
 /// The live completion handle for one `create_code` call.
@@ -701,6 +717,7 @@ impl Core {
             send_job: Mutex::new(None),
             engine_seq: AtomicU64::new(0),
             join_codes: join_codes::JoinCodes::default(),
+            control: ControlSlot::default(),
         })
     }
 
@@ -1281,12 +1298,12 @@ impl Core {
             settle_ms,
             log.clone(),
         ));
-        let host = Arc::new(CoreHost::new(
-            self.dir.clone(),
-            store.clone(),
-            settings.clone(),
-            overlay.clone(),
-        ));
+        // A daemon engine hands its control channel to this Core (no socket);
+        // a one-shot receive never serves one.
+        let host = Arc::new(
+            CoreHost::new(self.dir.clone(), store.clone(), settings.clone(), overlay.clone())
+                .with_control(self.control.clone()),
+        );
         let env = core_recv_env(
             display_name.clone(),
             uid,

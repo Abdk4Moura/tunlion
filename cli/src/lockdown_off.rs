@@ -17,6 +17,10 @@
 //! dialog shows on this device's screen and needs a finger here, and the
 //! phrase is never stored.
 //!
+//! Without a terminal (`--json`, the desktop app) only the Secure Enclave key approves (Touch ID or the Mac password):
+//! the phrase needs typing, so it is never asked for there, and a served
+//! session is refused before any prompt.
+//!
 //! [`lockdown_off_message`]: filament_peerloop::access_gate::lockdown_off_message
 
 use anyhow::Result;
@@ -29,6 +33,11 @@ use crate::owner_proof::CredentialSummary;
 /// What `set lockdown off` says without a terminal (C4: prose; no command
 /// carries a secret).
 pub(crate) const NEEDS_A_PERSON: &str = "refused: turning lockdown off needs your approval from a person at this device (Touch ID, Windows Hello, a security key or your recovery phrase); run `tunlion set lockdown off` at its terminal";
+
+/// Without a terminal (`--json`, the desktop app) only the Secure Enclave key approves (Touch ID or the Mac password):
+/// the Secure Enclave key asks a person at every signature. The recovery
+/// phrase needs typing, so it is never asked for here.
+pub(crate) const NEEDS_TOUCH_ID: &str = "refused: without a terminal, turning lockdown off is approved only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion set lockdown off` at its terminal";
 
 /// After an approved off: a `pair` already serving in the foreground keeps
 /// its own lockdown until it restarts.
@@ -154,27 +163,141 @@ pub(crate) fn take_after_check(
 /// this Mac holds the key, else the recovery phrase. The prompts name what is
 /// approved ("turn lockdown off on <target>"), so a prompt another process
 /// started cannot pass for something else.
-fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str) -> Result<(PublicKey, Vec<u8>)> {
+fn sign_approval(dir: &std::path::Path, message: &[u8], target: &str, at_terminal: bool) -> Result<(PublicKey, Vec<u8>)> {
     let verifier = tunlion_owner_proof::OwnerVerifier::tunlion();
-    let touch_id = crate::touchid::available() && crate::touchid::stored_public_key(dir).is_some();
     let what = approves(target);
-    crate::ui::say(&format!("  {}", prompt_line(touch_id)));
-    if touch_id {
-        return crate::touchid::sign_bytes(dir, message, &what, &verifier);
+    dispatch_approval(
+        at_terminal,
+        touch_id_here(dir),
+        || crate::touchid::sign_bytes(dir, message, &what, &verifier),
+        || {
+            let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
+            let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
+                .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
+            let sk = phrase.signing_key();
+            Ok((sk.public_key(), sk.sign(message).to_vec()))
+        },
+    )
+}
+
+/// Run the one signer `approver` picks: without a terminal the phrase
+/// signer is never called, whatever else holds. Pure but for the signers.
+pub(crate) fn dispatch_approval<T>(
+    at_terminal: bool,
+    touch_id: bool,
+    touch: impl FnOnce() -> Result<T>,
+    phrase: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    match approver(at_terminal, touch_id) {
+        Approver::None => Err(err(ExitKind::Denied, NEEDS_TOUCH_ID)),
+        Approver::TouchId => {
+            if at_terminal {
+                crate::ui::say(&format!("  {}", prompt_line(true)));
+            }
+            touch()
+        }
+        Approver::Phrase => {
+            crate::ui::say(&format!("  {}", prompt_line(false)));
+            phrase()
+        }
     }
-    let words = zeroize::Zeroizing::new(crate::prompt_secret(&format!("  Recovery phrase to {what}: "))?);
-    let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(&words)
-        .map_err(|e| err(ExitKind::Usage, format!("{e}")))?;
-    let sk = phrase.signing_key();
-    Ok((sk.public_key(), sk.sign(message).to_vec()))
+}
+
+/// Whether this Mac holds the Touch ID owner key, with the helper this build
+/// pinned.
+fn touch_id_here(dir: &std::path::Path) -> bool {
+    crate::touchid::available() && crate::touchid::stored_public_key(dir).is_some()
+}
+
+/// Who approves, by where the command runs. Pure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Approver {
+    TouchId,
+    Phrase,
+    None,
+}
+
+/// At a terminal: Touch ID when this device holds it, else the phrase.
+/// Without one: Touch ID only, never the phrase and never a key held in a
+/// file (`check_approval` refuses that key anyway). Pure.
+pub(crate) fn approver(at_terminal: bool, touch_id: bool) -> Approver {
+    match (at_terminal, touch_id) {
+        (_, true) => Approver::TouchId,
+        (true, false) => Approver::Phrase,
+        (false, false) => Approver::None,
+    }
+}
+
+/// Whether a person can answer at this process's terminal: interactive, a
+/// terminal on stderr, no `--json`.
+fn at_terminal(json_out: bool) -> bool {
+    !json_out && crate::interactive_allowed() && std::io::IsTerminal::is_terminal(&std::io::stderr())
+}
+
+/// The device name as a Touch ID prompt may show it: letters, digits, `.`,
+/// `-` and `_`, at most 63 characters, not starting with `-` or `.`. Any
+/// other name is not shown in a prompt without a terminal. Pure.
+pub(crate) fn prompt_name(device: &str) -> Option<&str> {
+    let ok = !device.is_empty()
+        && device.len() <= 63
+        && !device.starts_with(['-', '.'])
+        && device.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    ok.then_some(device)
+}
+
+/// A served shell or exec never turns lockdown off, nor raises the prompt
+/// that would: refused before anything is asked.
+///
+/// An accident guard, not a boundary: it reads the served-session marker,
+/// which a process can drop (`env -u`, a `setsid` orphan). The boundary is
+/// the person's finger at every signature, and the prompt naming the action.
+fn refuse_served() -> Result<()> {
+    served_refusal(served_marked(), crate::settings::LOCKDOWN_REMOTE_OFF)
+}
+
+/// This process carries the served-session marker.
+pub(crate) fn served_marked() -> bool {
+    std::env::var_os(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV).is_some()
+}
+
+/// The refusal `why` for a process a served session started (`marked`).
+/// Pure.
+pub(crate) fn served_refusal(marked: bool, why: &str) -> Result<()> {
+    if marked {
+        return Err(err(ExitKind::Denied, why.to_string()));
+    }
+    Ok(())
+}
+
+/// The `--json` result of an approved off.
+fn done_json(device: Option<&str>) -> Value {
+    json!({ "ok": true, "verb": "set", "key": "lockdown", "value": "off", "device": device })
 }
 
 /// `tunlion set lockdown off --device <name>`: turn lockdown off on another
 /// of the owner's own devices, approving here. The target verifies the
 /// approval against its own owner credentials.
 pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
-    if json_out || !crate::interactive_allowed() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+    refuse_served()?;
+    let terminal = at_terminal(json_out);
+    let dir = crate::settings::config_dir();
+    if !terminal && !touch_id_here(&dir) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON_REMOTE));
+    }
+    // Without a terminal the prompt is all the person sees: it names a
+    // device this one has on record, by a plain name.
+    // The key on record for that name: only from a certificate this owner
+    // signed, never a self-cert (#1099).
+    let owner = crate::load_owner_key()
+        .map(|k| k.public_key_bytes())
+        .or_else(|| crate::identity_flow::local_device_cert().map(|c| c.user_pub));
+    let recorded = verified_record_key(
+        crate::device_view::device_cert_for(device).as_ref(),
+        owner.as_ref(),
+        crate::identity::now_secs(),
+    );
+    if !terminal && (prompt_name(device).is_none() || recorded.is_none()) {
+        return Err(err(ExitKind::Denied, format!("{NEEDS_A_PERSON_REMOTE} (without a terminal, only a device with a plain name on record here)")));
     }
     if !crate::daemon_running() {
         return Err(err(
@@ -201,12 +324,11 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
     // Sign only for the device named: its key must be the one the link to it
     // proved and, where this device has a record of it, that record's key. A
     // sibling relaying another device's challenge is refused here too.
-    let recorded = crate::owner_proof::resolve_expose_peer_device_key(device);
     if let Err(why) = challenge_names(&asked, &target, recorded.as_ref()) {
         return Err(err(ExitKind::Denied, format!("refused: nothing was signed: {why}")));
     }
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &target);
-    let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, device)?;
+    let (signer, sig) = sign_approval(&dir, &message, device, terminal)?;
     let approval = approval_json(&signer, &sig, &nonce);
     let done = crate::ctl::try_remote_lockdown(device, Some(&approval))
         .await
@@ -215,12 +337,36 @@ pub(crate) async fn run_remote(device: &str, json_out: bool) -> Result<()> {
         let why = refused(&done).unwrap_or(why);
         return Err(err(ExitKind::Denied, format!("refused: lockdown stays on on {device}: {why}")));
     }
+    if json_out {
+        crate::ui::json_out(&done_json(Some(device)));
+        return Ok(());
+    }
     crate::ui::say(&format!(
         "{} lockdown on {device}: on {} off",
         crate::ui::paint(crate::ui::Tone::Ok, crate::ui::glyph_ok()),
         crate::ui::glyph_arrow()
     ));
     Ok(())
+}
+
+/// The key this device's record of a device names, but only from a
+/// certificate THIS owner signed (`verify_chain` against `owner`, the owner
+/// key here or the one this device's own certificate names) that has not
+/// expired, and never a self-certificate: `verify` alone checks a certificate
+/// against its own `user_pub`, so any self-signed one would pass. Never an
+/// unsigned `devicePub` field either. A consistency check only: the real
+/// binding is the key the link to the device proved, which the daemon checks
+/// first. Pure.
+pub(crate) fn verified_record_key(
+    cert: Option<&filament_id::DeviceCert>,
+    owner: Option<&[u8; 32]>,
+    now: u64,
+) -> Option<[u8; 32]> {
+    let (cert, owner) = (cert?, owner?);
+    if cert.is_self_cert() || cert.verify_chain(owner, now).is_err() {
+        return None;
+    }
+    Some(cert.device_pub)
 }
 
 /// Whether a challenge from `device` names it: `target` (the key in the
@@ -256,7 +402,10 @@ pub(crate) const NEEDS_A_PERSON_REMOTE: &str = "refused: turning lockdown off on
 
 /// `tunlion set lockdown off` while lockdown is on.
 pub(crate) async fn run(json_out: bool) -> Result<()> {
-    if json_out || !crate::interactive_allowed() || !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+    refuse_served()?;
+    let terminal = at_terminal(json_out);
+    let dir = crate::settings::config_dir();
+    if !terminal && !touch_id_here(&dir) {
         return Err(err(ExitKind::Denied, NEEDS_A_PERSON));
     }
     // A daemon on Unix answers on its control socket. Windows has none yet:
@@ -284,7 +433,8 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
         (nonce, device)
     };
     let message = filament_peerloop::access_gate::lockdown_off_message(&nonce, &device);
-    let (signer, sig) = sign_approval(&crate::settings::config_dir(), &message, &crate::display_name())?;
+    // The prompt names this device as a sentence does: "this Mac".
+    let (signer, sig) = sign_approval(&dir, &message, crate::forward_view::this_machine(), terminal)?;
     let approval = approval_json(&signer, &sig, &nonce);
     let refused = if daemon {
         let v = crate::ctl::try_reconfigure_with("lockdown", Some("off"), Some(&approval))
@@ -296,6 +446,10 @@ pub(crate) async fn run(json_out: bool) -> Result<()> {
     };
     if let Some(why) = refused {
         return Err(err(ExitKind::Denied, format!("refused: lockdown stays on: {why}")));
+    }
+    if json_out {
+        crate::ui::json_out(&done_json(None));
+        return Ok(());
     }
     crate::ui::say(&format!(
         "{} lockdown: on {} off (global)",
@@ -351,6 +505,35 @@ mod tests {
         assert_eq!(approval_nonce(&by_phrase), Some(nonce));
     }
 
+    /// The record check uses only a certificate this owner signed: a
+    /// self-certificate, another owner's certificate, an expired one or a
+    /// tampered one names nothing.
+    #[test]
+    fn the_record_key_comes_only_from_a_verified_certificate() {
+        use ring::signature::KeyPair;
+        let now = crate::identity::now_secs();
+        let owner = crate::identity::UserKey::from_seed(&[1; 32]).unwrap();
+        let other = crate::identity::UserKey::from_seed(&[2; 32]).unwrap();
+        let owner_pub = owner.public_key_bytes();
+        let device = [7u8; 32];
+        let mine = filament_id::DeviceCert::certify(&owner, device, now, 3600).unwrap();
+        assert_eq!(verified_record_key(Some(&mine), Some(&owner_pub), now), Some(device));
+        let theirs = filament_id::DeviceCert::certify(&other, device, now, 3600).unwrap();
+        assert_eq!(verified_record_key(Some(&theirs), Some(&owner_pub), now), None, "another owner's certificate");
+        let kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let selfish = filament_id::DeviceCert::self_certify(&kp, now, 3600).unwrap();
+        assert!(selfish.verify(now).is_ok(), "premise: a self-certificate verifies against itself");
+        assert_eq!(verified_record_key(Some(&selfish), Some(&owner_pub), now), None, "a self-certificate");
+        let self_key: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        assert_eq!(verified_record_key(Some(&selfish), Some(&self_key), now), None, "a self-certificate, even as owner");
+        let mut forged = mine.clone();
+        forged.device_pub = [6; 32];
+        assert_eq!(verified_record_key(Some(&forged), Some(&owner_pub), now), None, "an unsigned key names nothing");
+        assert_eq!(verified_record_key(Some(&mine), Some(&owner_pub), now + 3600), None, "expired");
+        assert_eq!(verified_record_key(Some(&mine), None, now), None, "no owner known");
+        assert_eq!(verified_record_key(None, Some(&owner_pub), now), None);
+    }
+
     /// A challenge relayed from another device (its key is not the one the
     /// link proved, or not the one on record) is never signed.
     #[test]
@@ -363,6 +546,63 @@ mod tests {
         assert_eq!(challenge_names(&own, &x, None), Ok(()));
         assert!(challenge_names(&relayed, &t, None).is_err());
         assert!(challenge_names(&own, &x, Some(&t)).is_err());
+    }
+
+    /// Without a terminal only Touch ID approves: never the phrase, never a
+    /// key held in a file (no branch exists for it), and nothing at all
+    /// where this device holds no Touch ID key.
+    #[test]
+    fn without_a_terminal_only_touch_id_approves() {
+        assert_eq!(approver(false, true), Approver::TouchId);
+        assert_eq!(approver(false, false), Approver::None);
+        assert_eq!(approver(true, true), Approver::TouchId);
+        assert_eq!(approver(true, false), Approver::Phrase);
+        assert!(NEEDS_TOUCH_ID.starts_with("refused: without a terminal"));
+        assert!(crate::exit_codes::classify_text(NEEDS_TOUCH_ID) == ExitKind::Denied);
+    }
+
+    /// The dispatch itself: without a terminal the phrase signer is never
+    /// called, with or without Touch ID; at a terminal it is called only
+    /// when there is no Touch ID key.
+    #[test]
+    fn without_a_terminal_the_phrase_prompt_is_never_reached() {
+        use std::cell::Cell;
+        for touch_id in [false, true] {
+            let (t, p) = (Cell::new(0), Cell::new(0));
+            let r = dispatch_approval(false, touch_id, || { t.set(t.get() + 1); Ok(1) }, || { p.set(p.get() + 1); Ok(2) });
+            assert_eq!(p.get(), 0, "no terminal, touch_id={touch_id}: the phrase signer ran");
+            assert_eq!(t.get(), usize::from(touch_id));
+            assert_eq!(r.is_ok(), touch_id);
+            if !touch_id {
+                assert!(r.unwrap_err().to_string().contains("only with Touch ID"));
+            }
+        }
+        let (t, p) = (Cell::new(0), Cell::new(0));
+        let _ = dispatch_approval(true, false, || { t.set(t.get() + 1); Ok(1) }, || { p.set(p.get() + 1); Ok(2) });
+        assert_eq!((t.get(), p.get()), (0, 1));
+        let (t, p) = (Cell::new(0), Cell::new(0));
+        let _ = dispatch_approval(true, true, || { t.set(t.get() + 1); Ok(1) }, || { p.set(p.get() + 1); Ok(2) });
+        assert_eq!((t.get(), p.get()), (1, 0));
+    }
+
+    /// The prompt names the device by a plain name only; this device is
+    /// "this Mac" (or this PC, this machine).
+    #[test]
+    fn the_prompt_names_the_device_plainly() {
+        assert_eq!(prompt_name("studio"), Some("studio"));
+        assert_eq!(prompt_name("work-macbook-pro.local"), Some("work-macbook-pro.local"));
+        for bad in ["", "-x", ".x", "a b", "ok\nturn lockdown off on x", "x\u{202e}", &"a".repeat(64)] {
+            assert_eq!(prompt_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(approves(crate::forward_view::this_machine()), format!("turn lockdown off on {}", crate::forward_view::this_machine()));
+    }
+
+    /// A served session is refused before any prompt.
+    #[test]
+    fn a_served_session_is_refused_before_any_prompt() {
+        let e = served_refusal(true, crate::settings::LOCKDOWN_REMOTE_OFF).unwrap_err().to_string();
+        assert!(e.contains("never from a remote session"), "{e}");
+        assert!(served_refusal(false, crate::settings::LOCKDOWN_REMOTE_OFF).is_ok());
     }
 
     /// Success is printed only for a reply that names the target and says
@@ -393,7 +633,7 @@ mod tests {
     /// to one link is unknown to an approval arriving over another.
     #[test]
     fn garbage_before_the_real_approval_spends_nothing() {
-        let nonce = filament_peerloop::access_gate::new_lockdown_challenge_for("link-a").unwrap();
+        let nonce = filament_peerloop::access_gate::new_lockdown_challenge_for("link-a", "link-a").unwrap();
         let approval = json!({ "alg": "ed25519", "key": "00", "sig": "00", "nonce": hex::encode(nonce) });
         let bad = |_: &[u8; 32]| Err::<(), String>("the approval's signature does not verify".into());
         assert!(take_after_check(&approval, Some("link-a"), bad).unwrap_err().contains("does not verify"));

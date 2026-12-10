@@ -9,14 +9,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    ActionKind, CapabilityReceipt, Core, CoreError, CreatedCode, DevicePolicy, EnrollmentStatus,
-    ReceiveSummary, RemovalReceipt, SendResult, Status, UncommittedIdentity,
+    ActionKind, CapabilityReceipt, Core, CoreError, CreatedCode, DeviceFacts, DevicePolicy,
+    EnrollmentStatus, LinkProbe, ReceiveSummary, RemovalReceipt, SendResult, Status,
+    UncommittedIdentity,
 };
 
 /// A core opened on a directory the caller owns.
 #[derive(uniffi::Object)]
 pub struct CoreSession {
     inner: Core,
+    /// The app's half of this phone's chip key (owner_key.rs), once set.
+    owner_signer: Mutex<Option<crate::owner_key::SharedSigner>>,
+}
+
+impl CoreSession {
+    fn signer(&self) -> Result<crate::owner_key::SharedSigner, CoreError> {
+        self.owner_signer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| CoreError::Usage("no security chip signer is set on this core".into()))
+    }
 }
 
 /// A phrase that has not been written yet. Commit it, or drop it.
@@ -32,6 +45,7 @@ impl CoreSession {
     pub fn open(config_dir: String) -> Result<Arc<Self>, CoreError> {
         Ok(Arc::new(Self {
             inner: Core::open(config_dir)?,
+            owner_signer: Mutex::new(None),
         }))
     }
 
@@ -65,6 +79,90 @@ impl CoreSession {
         self.inner.fingerprint()
     }
 
+    /// Set the platform signer for this phone's security chip key: the app
+    /// shows its strong-biometric prompt and signs with the hardware key. The
+    /// core asks it only for an owner action this core builds and names.
+    pub fn set_owner_signer(&self, signer: Arc<dyn crate::owner_key::OwnerSigner>) {
+        *self.owner_signer.lock().unwrap_or_else(|p| p.into_inner()) = Some(signer);
+    }
+
+    /// Where this phone's chip key stands as an owner key. Local read only.
+    pub fn owner_key_status(&self) -> Result<crate::owner_key::OwnerKeyStatus, CoreError> {
+        crate::owner_key::status(self.inner.config_dir())
+    }
+
+    /// Sign `Enrol { device_key }` with the chip key: the owner adds that
+    /// device as one of their devices. The prompt, "Add <name> (<key>) as one
+    /// of your devices", is built by the core from the object and this phone's
+    /// own records. The caller is the request card ("ask my phone", #1075);
+    /// nothing here discovers devices. Refused before any prompt when the chip
+    /// key does not count or the mesh already names the device.
+    pub fn owner_enrol_device(&self, device_key: String) -> Result<crate::owner_key::EnrolReceipt, CoreError> {
+        let key: [u8; 32] = hex::decode(device_key.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| CoreError::Usage("the device key must be 64 hex characters".into()))?;
+        let signer = self.signer()?;
+        crate::owner_key::enrol_device(self.inner.config_dir(), &key, signer.as_ref())
+    }
+
+    /// Add the chip key `public_key` (33-byte SEC1 compressed P-256) as this
+    /// phone's owner key at chip rank, held on this phone, with the recovery
+    /// phrase approving the addition as `owner add-passkey` does. The words
+    /// are checked against this mesh before any prompt; then the chip signs
+    /// its own declaration (one biometric) and both are recorded. Refused when
+    /// another owner key is held here: one per device. The caller checks the
+    /// key's hardware attestation before it calls this.
+    pub fn owner_key_enrol(
+        &self,
+        public_key: Vec<u8>,
+        recovery_words: String,
+    ) -> Result<crate::owner_key::OwnerKeyReceipt, CoreError> {
+        let signer = self.signer()?;
+        let words = zeroize::Zeroizing::new(recovery_words);
+        crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
+    }
+
+    /// "Ask my phone": every ask on this phone now (its cards, flood rows and
+    /// notifications), with every sentence built by the core. Cheap; the
+    /// service refetches it when `owner_ask_generation` moves.
+    pub fn owner_asks(&self, utc_offset_minutes: i32) -> Result<crate::OwnerAsks, CoreError> {
+        crate::owner_ask::asks(self.inner.config_dir(), utc_offset_minutes)
+    }
+
+    /// Moves whenever anything `owner_asks` returns changes. Poll it every 2 s.
+    pub fn owner_ask_generation(&self) -> u64 {
+        crate::owner_ask::generation(self.inner.config_dir())
+    }
+
+    /// The card or its notification for `ask_id` is on screen: the asker is
+    /// told its request is being shown.
+    pub fn mark_owner_ask_shown(&self, ask_id: String) -> Result<(), CoreError> {
+        crate::owner_ask::mark_shown(self.inner.config_dir(), &ask_id)
+    }
+
+    /// The person's answer to the card `ask_id`. `accept` with the number the
+    /// asker shows: the strong-biometric prompt (the card's title, sub and
+    /// detail), then the chip key signs exactly the asked change. A wrong
+    /// number or a decline: this phone's signed decline, no prompt. Blocking:
+    /// call it off the UI thread. `line` is the result to show, word for word.
+    pub fn answer_owner_ask(&self, ask_id: String, number: u8, accept: bool) -> Result<crate::OwnerAskAnswer, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_ask::answer(self.inner.config_dir(), &ask_id, number, accept, signer.as_ref())
+    }
+
+    /// The last 30 days of asks on this phone, newest first. Local only.
+    pub fn owner_ask_history(&self, utc_offset_minutes: i32) -> Result<Vec<crate::OwnerAskHistoryRow>, CoreError> {
+        crate::owner_ask::history(self.inner.config_dir(), utc_offset_minutes)
+    }
+
+    /// The flood row's freeze: the chip key signs `Freeze { device_key }`
+    /// after its prompt. Returns the result line to show.
+    pub fn owner_freeze_device(&self, device_key: String) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_ask::freeze_device(self.inner.config_dir(), &device_key, signer.as_ref())
+    }
+
     pub fn status(&self) -> Result<Status, CoreError> {
         self.inner.status()
     }
@@ -79,6 +177,22 @@ impl CoreSession {
     /// empty policy.
     pub fn device_policy(&self, name: String) -> Result<DevicePolicy, CoreError> {
         self.inner.device_policy(&name)
+    }
+
+    /// The link the running engine already holds to `name`, read the way
+    /// `tunlion reach` reads a daemon's held link. Never dials: no held link,
+    /// or one that does not answer a liveness round trip, is `NoLink`, and a
+    /// Core whose engine is not running is `NotRunning`. Blocks for up to a
+    /// few seconds; call it off the UI thread.
+    pub fn probe(&self, name: String) -> Result<LinkProbe, CoreError> {
+        self.inner.probe(&name)
+    }
+
+    /// What this device's stores already say about the known device `name`:
+    /// overlay addresses, mesh name, last seen and public key. `None` when no
+    /// device by that name is stored here. Local and read-only.
+    pub fn device_facts(&self, name: String) -> Result<Option<DeviceFacts>, CoreError> {
+        self.inner.device_facts(&name)
     }
 
     /// Forget one device on this phone: the key block is written first, its
@@ -250,8 +364,16 @@ impl CoreSession {
     /// control of this device. `device_pub` is the join result's; an answer
     /// for another join is refused. Yes lets this device take that owner's
     /// mesh once it is enrolled; no forgets it.
-    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<bool, CoreError> {
+    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<crate::OwnerAnswer, CoreError> {
         self.inner.answer_owner(device_pub, yes)
+    }
+
+    /// A join's owner question still waiting for the person's answer, worded
+    /// as first asked, with that join's `device_pub`: the app asks it again on
+    /// launch when it lost it (closed, or failed after the join). `None` when
+    /// nothing is waiting. Answer it with [`Self::answer_owner`].
+    pub fn pending_owner_consent(&self) -> Option<crate::PendingOwnerConsent> {
+        self.inner.pending_owner_consent()
     }
 
     pub fn invitations(&self) -> Result<Vec<crate::CoreOutstandingInvitation>, CoreError> {
@@ -452,6 +574,8 @@ mod tests {
             core.revoke_capability("ghost".to_string(), crate::ActionKind::Send),
             Err(CoreError::Usage(_))
         ));
+        assert_eq!(core.probe("ghost".to_string()).unwrap(), LinkProbe::NotRunning);
+        assert_eq!(core.device_facts("ghost".to_string()).unwrap(), None);
         assert_eq!(core.status().unwrap().engine, crate::EngineState::NotLinked);
         assert!(!core.inner.config_dir().join("devices.json").exists());
     }

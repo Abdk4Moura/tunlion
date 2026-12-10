@@ -31,6 +31,11 @@ use ring::signature::{UnparsedPublicKey, ED25519};
 use secret_write::SecretFile;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tunlion_access::requests::{
+    answer_from, asked_token, expires_at as request_expires_at, lockdown as request_lockdown, note_text,
+    route as request_route, state as request_state, target_ui as request_target_ui, AnswerFrom,
+    AskerKind, HeldAnswer, HeldRequest, RequestState, Route, RouteQuery, Scope,
+};
 use tunlion_access::{
     Allowance, Ask, Engine, Grant as AccessGrant, GrantVerb as AccessGrantVerb, Grantee as AccessGrantee,
     Interfaces, Local, Object as AccessObject, Ports, Prefix as AccessPrefix, Signer as AccessSigner,
@@ -39,7 +44,7 @@ use tunlion_access::{
 use tunlion_objects::chain::{self, ChainCheck, Head, ZERO as CHAIN_ZERO};
 use tunlion_objects::gossip;
 use tunlion_objects::{
-    redeem_bytes, Alg, BatchItem, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
+    redeem_bytes, Alg, BatchItem, CredKind, DeviceKey, Grant, GrantVerb, Grantee, Hash, Inserted,
     KeyId, Kind, Object, Prefix, PublicKey, Ref, Refusal, Signed, SignedBy, Store, Target, Time,
     Verb, Verifier, MAX_OBJECT,
 };
@@ -322,37 +327,35 @@ pub fn bridge_store(
     overlays: Vec<AccessPrefix>,
     now: u64,
 ) -> BridgeOutput {
-    let mut creds = BTreeSet::new();
-    let mut device_groups: BTreeSet<String> = BTreeSet::new();
+    let creds = credential_keys(store);
+    // An `Answer` makes a grant only while its request's state is `Accepted`
+    // by it (REQ-ONCE, REQ-STALE, REQ-WITHDRAW). The gate is built without
+    // answer grants: credentials, membership and cuts do not rest on grants,
+    // so the pass cannot recurse into itself.
+    let accepted = accepted_answers(store, local_device, local_state, now);
+    let (objects, device_groups, mesh_windows) = convert_store(store, local_device, &creds, &accepted);
+    let local = local_map(local_device, local_state);
+    let mut world = world_after(store, local_device, local_state, device_groups, mesh_windows, &objects, &local, now);
+    world.listening = listening;
+    world.interfaces = interfaces;
+    world.overlays = overlays;
+    BridgeOutput { objects, world, local }
+}
 
-    // Which device holds a key, and which devices are owner devices, is the
-    // engine's to decide from each declaration (KEYDECL), never from the
-    // store's order.
-    for (_, s) in store.iter() {
-        if let Object::Genesis { cred } | Object::CredAdd { cred } = &s.object {
-            creds.insert(cred.key.clone());
-        }
-    }
+/// Every credential key the store declares (its genesis and KEYDECLs): how a
+/// signer key is told apart from a device key.
+fn credential_keys(store: &Store) -> BTreeSet<PublicKey> {
+    store
+        .iter()
+        .filter_map(|(_, s)| match &s.object {
+            Object::Genesis { cred } | Object::CredAdd { cred } => Some(cred.key.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
-    let mut mesh_windows: Vec<(AccessSigner, Time)> = Vec::new();
-    let mut objects = Vec::new();
-
-    for (_, s) in store.iter() {
-        if local_device.is_some_and(|me| !self_end_passes(&s.object, &s.signer, me)) {
-            continue;
-        }
-        if let Some(converted) = convert_object(
-            store,
-            &s.object,
-            &s.signer,
-            &creds,
-            &mut device_groups,
-            &mut mesh_windows,
-        ) {
-            objects.push(converted);
-        }
-    }
-
+/// This device's own settings as the engine takes them.
+fn local_map(local_device: Option<&DeviceKey>, local_state: &LocalState) -> BTreeMap<String, Local> {
     let mut local = BTreeMap::new();
     if let Some(dk) = local_device {
         local.insert(
@@ -364,12 +367,61 @@ pub fn bridge_store(
                 local_only: local_state.local_only,
                 left: local_state.departed_at.map(|t| t.min(i64::MAX as u64) as i64),
                 // This device's lockdown is its setting, put in by
-                // access_gate::apply_lockdown wherever an engine decides.
-                lockdown: false,
+                // access_gate::apply_lockdown wherever an engine decides;
+                // every field not listed here takes its default.
+                ..Default::default()
             },
         );
     }
+    local
+}
 
+/// Every held object translated for the engine. `accepted` names the
+/// `Answer`s that count as the card; only those become grants.
+fn convert_store(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    creds: &BTreeSet<PublicKey>,
+    accepted: &BTreeSet<Hash>,
+) -> (Vec<AccessObject>, BTreeSet<String>, Vec<(AccessSigner, Time)>) {
+    let mut device_groups: BTreeSet<String> = BTreeSet::new();
+    let mut mesh_windows: Vec<(AccessSigner, Time)> = Vec::new();
+    let mut objects = Vec::new();
+    for (h, s) in store.iter() {
+        // In this device's own view a member's departure record about it does
+        // not end it; only its own departure, its key's end or an owner cut
+        // does (#1087, #1091, NO-SELF-EVICT).
+        if local_device.is_some_and(|me| !self_end_passes(&s.object, &s.signer, me)) {
+            continue;
+        }
+        if let Some(converted) = convert_object(
+            store,
+            &s.object,
+            &s.signer,
+            creds,
+            &mut device_groups,
+            &mut mesh_windows,
+            accepted,
+            Some(*h),
+        ) {
+            objects.push(converted);
+        }
+    }
+    (objects, device_groups, mesh_windows)
+}
+
+/// The world the engine is asked about, with the fail-closed window taken
+/// from the mesh objects whose signer stands.
+fn world_after(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    device_groups: BTreeSet<String>,
+    mesh_windows: Vec<(AccessSigner, Time)>,
+    objects: &[AccessObject],
+    local: &BTreeMap<String, Local>,
+    now: u64,
+) -> World {
     let mut world = World {
         own_mesh: hash_id(store.root()),
         seen: local_state
@@ -388,14 +440,13 @@ pub fn bridge_store(
             .collect(),
         departure_window: crate::test_hooks::ephemeral_unheard_secs().min(i64::MAX as u64) as i64,
         device_groups,
-        listening,
-        interfaces,
-        overlays,
+        listening: BTreeMap::new(),
+        interfaces: BTreeMap::new(),
+        overlays: Vec::new(),
         window: DEFAULT_FAIL_CLOSED_WINDOW,
     };
-
     if !mesh_windows.is_empty() {
-        let probe = Engine::new(&objects, &local, &world, now.min(i64::MAX as u64) as i64);
+        let probe = Engine::new(objects, local, &world, now.min(i64::MAX as u64) as i64);
         if let Some(w) = mesh_windows
             .into_iter()
             .filter(|(signer, _)| probe.cred_ok(signer))
@@ -405,8 +456,7 @@ pub fn bridge_store(
             world.window = w;
         }
     }
-
-    BridgeOutput { objects, world, local }
+    world
 }
 
 fn signer_for(pk: &PublicKey, kind: Kind, creds: &BTreeSet<PublicKey>) -> Option<AccessSigner> {
@@ -550,6 +600,8 @@ fn convert_object(
     creds: &BTreeSet<PublicKey>,
     device_groups: &mut BTreeSet<String>,
     mesh_windows: &mut Vec<(AccessSigner, Time)>,
+    accepted: &BTreeSet<Hash>,
+    name: Option<Hash>,
 ) -> Option<AccessObject> {
     let signer = signer_for(signer_pk, obj.kind(), creds)?;
     match obj {
@@ -703,6 +755,8 @@ fn convert_object(
                     creds,
                     &mut batch_groups,
                     &mut batch_windows,
+                    accepted,
+                    Some(Signed::item_name(item, signer_pk)),
                 )?;
                 converted.push(c);
             }
@@ -711,12 +765,25 @@ fn convert_object(
             Some(AccessObject::Batch { items: converted, signer })
         }
         Object::Answer { request, scope: Some(g) } => {
-            match store.get(request).map(|s| &s.object) {
-                Some(Object::Request { .. }) => Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?)),
-                _ => None,
+            // Only an answer that the request model reads (a one-device-verb
+            // ask) is gated by its request's state (REQ-ONCE, REQ-STALE,
+            // REQ-WITHDRAW). A connect or route answer is not one of those
+            // asks, so it stays the grant it shows.
+            let held = store.get(request).is_some_and(|s| matches!(&s.object, Object::Request { .. }));
+            let gated = matches!(&g.verb, GrantVerb::Use(_));
+            let counted = name.as_ref().is_some_and(|n| accepted.contains(n));
+            if held && (!gated || counted) {
+                Some(AccessObject::Grant(convert_grant(store, g, signer, creds)?))
+            } else {
+                None
             }
         }
-        Object::Request { .. } | Object::Answer { scope: None, .. } | Object::History { .. } => None,
+        // An ask for the owner's phone counts for nothing in any decision:
+        // only the object it carries does, once signed and published.
+        Object::Request { .. }
+        | Object::Answer { scope: None, .. }
+        | Object::History { .. }
+        | Object::OwnerAsk { .. } => None,
     }
 }
 
@@ -928,18 +995,15 @@ impl GrantRow {
 }
 
 /// Every grant held, signed on its own, as a batch item, or by answering a
-/// request, named as a revoke names it, in name order. Pure.
+/// request, named as a revoke names it, in name order. A one-device-verb
+/// answer's grant counts only while its request's state is `Accepted` by it;
+/// a connect or route answer is not a request-model ask and stays. Pure.
 pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: &LocalState, clock_now: u64) -> Vec<GrantRow> {
     let now = effective_now(clock_now, store, local_device, local_state);
     let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    let creds: BTreeSet<PublicKey> = store
-        .iter()
-        .filter_map(|(_, s)| match &s.object {
-            Object::Genesis { cred } | Object::CredAdd { cred } => Some(cred.key.clone()),
-            _ => None,
-        })
-        .collect();
+    let creds = credential_keys(store);
+    let accepted = accepted_answers(store, local_device, local_state, now);
     let mut named: BTreeMap<Hash, (Grant, PublicKey)> = BTreeMap::new();
     for (h, s) in store.iter() {
         match &s.object {
@@ -953,9 +1017,13 @@ pub fn grant_rows(store: &Store, local_device: Option<&DeviceKey>, local_state: 
                     }
                 }
             }
-            // A grant made by answering a request (named by the answer).
-            Object::Answer { request, scope: Some(g) }
-                if matches!(store.get(request).map(|r| &r.object), Some(Object::Request { .. })) =>
+            // A grant made by answering a request (named by the answer). The
+            // request must be held, as in convert_object. A one-device-verb
+            // answer counts only while its request accepts it; a connect or
+            // route answer is not a request-model ask and stays.
+            Object::Answer { request, scope: Some(g), .. }
+                if store.get(request).is_some_and(|r| matches!(&r.object, Object::Request { .. }))
+                    && (!matches!(&g.verb, GrantVerb::Use(_)) || accepted.contains(h)) =>
             {
                 named.insert(*h, (g.clone(), s.signer.clone()));
             }
@@ -990,22 +1058,28 @@ pub struct RequestRow {
     pub hash: Hash,
     pub asker: DeviceKey,
     pub target: DeviceKey,
+    /// The person's note (the text after the note's machine prefix), if any.
     pub note: Option<String>,
+    /// The asked length token the asker signed (`--for` word: `today`, `1h`,
+    /// `never`), when the request's note carries one. It keeps `today` from
+    /// being rebuilt as a number of hours; the caller falls back to
+    /// `until - at`.
+    pub wants: Option<String>,
     /// The request as the engine reads it (signed values only).
-    pub held: tunlion_access::requests::HeldRequest,
+    pub held: HeldRequest,
     /// `tunlion_access::requests::state` over every held request and answer.
-    pub state: tunlion_access::requests::RequestState,
+    pub state: RequestState,
     /// `requests::expires_at` (the ask's shortest TTL from the signed `at`).
     pub expires_at: u64,
     /// The asker's relation to the target's owner.
-    pub asker_kind: tunlion_access::requests::AskerKind,
+    pub asker_kind: AskerKind,
     /// The target's owner's primary device ([`owner_primary`]) when the target
     /// is one of this mesh's owner-enrolled devices; `None` otherwise.
     pub owner_primary: Option<DeviceKey>,
     /// `requests::route` with nothing at hand (the one touch, if any, already
     /// happened on the asker's device), from `owner_primary`,
     /// `requests::target_ui` and `requests::lockdown`.
-    pub route: tunlion_access::requests::Route,
+    pub route: Route,
     /// The device that has the card (`route`'s device); `None` when refused.
     pub holder: Option<DeviceKey>,
     /// The holder belongs to the asker's own owner (the same mesh).
@@ -1025,19 +1099,387 @@ pub struct RequestRow {
     pub answered_on: Option<DeviceKey>,
 }
 
-/// Every held `Request` with its state at `clock_now`, oldest first. M2 fills
-/// it in: an answer signer is resolved with `requests::answer_from`, and an
-/// `Answer` makes a grant only while its request's state is `Accepted` by
-/// that answer. No local arrival time is kept or read.
-pub fn request_rows(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Vec<RequestRow> {
-    todo!("M2: docs/requests-contract.md, the bridge")
+/// Every held `Request` with its state at `clock_now`, oldest first, and every
+/// routing and card input the CLI needs (the signed objects only: no local
+/// arrival time is kept or read). An answer signer is resolved with
+/// `requests::answer_from`, and an `Answer` makes a grant only while its
+/// request's state is `Accepted` by it. Pure.
+pub fn request_rows(store: &Store, local_device: &DeviceKey, local_state: &LocalState, clock_now: u64) -> Vec<RequestRow> {
+    let now = effective_now(clock_now, store, Some(local_device), local_state);
+    let held = held_request_objects(store);
+    let requests: Vec<HeldRequest> = held.iter().map(|r| r.held.clone()).collect();
+    let signed = signed_answers(store, Some(local_device), local_state, &requests, now);
+    // The deciding engine: its objects include the grants accepted answers
+    // make, which `holds_until` reads.
+    let b = bridge_store(store, Some(local_device), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, clamp_time(now));
+    let primary = owner_primary_of(store, &engine);
+    let local_id = device_id(local_device);
+    let now_at = clamp_time(now);
+    let mut rows: Vec<RequestRow> = held
+        .into_iter()
+        .map(|r| {
+            let state = request_state(&r.held, &requests, &signed.answers, clamp_time(now));
+            let owner_primary = if engine.owner_enrolled(&r.held.target) { primary } else { None };
+            let owner_primary_id = owner_primary.map(|d| device_id(&d));
+            let target_local = b.local.get(&r.held.target).cloned().unwrap_or_default();
+            let route = request_route(&RouteQuery {
+                at_hand: &[],
+                asker: &r.held.asker,
+                target: &r.held.target,
+                target_owner: "",
+                owner_primary: owner_primary_id.as_deref(),
+                target_ui: request_target_ui(&r.held.target),
+                lockdown: request_lockdown(&target_local),
+                verb: r.held.verb,
+            });
+            let holder = route.device().and_then(parse_device_id);
+            RequestRow {
+                holder_is_mine: holder.is_some_and(|h| {
+                    in_this_mesh(&engine, &device_id(&h), now_at)
+                        && in_this_mesh(&engine, &r.held.asker, now_at)
+                }),
+                answered_on: answered_on(&state, &signed.origins, local_device),
+                target_is_here: r.target == *local_device,
+                owner_key_here: engine.owner_enrolled(&r.held.target)
+                    && owner_key_held_here(store, &engine, local_device),
+                mine: r.held.asker == local_id,
+                holds_until: engine
+                    .grant_until(&r.held.target, &r.held.asker, &Ask::Use(r.held.verb))
+                    .map(|t| t.max(0) as u64),
+                asker_kind: asker_kind(store, &engine, &r.held.asker, &r.held.target),
+                expires_at: request_expires_at(&r.held, &requests).max(0) as u64,
+                state,
+                route,
+                owner_primary,
+                holder,
+                hash: r.hash,
+                asker: r.asker,
+                target: r.target,
+                // The card shows the person's text, not the machine prefix;
+                // the asked token survives as the card's length word.
+                note: note_text(r.note.as_deref()),
+                wants: asked_token(r.note.as_deref()),
+                held: r.held,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| (a.held.at, a.hash).cmp(&(b.held.at, b.hash)));
+    rows
 }
 
 /// This mesh's owner's primary device: the device that holds the live
 /// owner-device key (its declaration's `held_on`). `None` when there is
-/// none, or more than one.
-pub fn owner_primary(_store: &Store, _local_device: &DeviceKey, _local_state: &LocalState, _clock_now: u64) -> Option<DeviceKey> {
-    todo!("M2: the primary-device lookup")
+/// none, or more than one. Pure.
+pub fn owner_primary(store: &Store, local_device: &DeviceKey, local_state: &LocalState, clock_now: u64) -> Option<DeviceKey> {
+    let now = effective_now(clock_now, store, Some(local_device), local_state);
+    let b = bridge_store(store, Some(local_device), local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, clamp_time(now));
+    owner_primary_of(store, &engine)
+}
+
+/// The primary from an engine already built over the store.
+fn owner_primary_of(store: &Store, engine: &Engine) -> Option<DeviceKey> {
+    let mut holders: BTreeSet<DeviceKey> = BTreeSet::new();
+    for (_, s) in store.iter() {
+        let (Object::Genesis { cred } | Object::CredAdd { cred }) = &s.object else { continue };
+        if cred.kind != CredKind::Device {
+            continue;
+        }
+        let id = cred_id(&cred.key);
+        if !engine.cred_ok(&AccessSigner::Credential(id.clone())) {
+            continue;
+        }
+        // Rank 1 is an owner-device key; its deciding declaration names the
+        // device that holds it.
+        if let (_, Some((1, Some(holder)))) = engine.credential(&id) {
+            if let Some(d) = parse_device_id(&holder) {
+                holders.insert(d);
+            }
+        }
+    }
+    match holders.len() {
+        1 => holders.into_iter().next(),
+        _ => None,
+    }
+}
+
+/// One held signed `Request`, with the parts [`RequestRow`] exposes.
+struct HeldRequestObject {
+    hash: Hash,
+    asker: DeviceKey,
+    target: DeviceKey,
+    note: Option<String>,
+    held: HeldRequest,
+}
+
+/// Where an answer's signer sat, for `RequestRow::answered_on`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerOrigin {
+    /// The target's own device key.
+    Target(DeviceKey),
+    /// An owner credential: the device that holds it, when it names one (a
+    /// passkey and the phrase name none).
+    Owner(Option<DeviceKey>),
+    /// The asker's own device key (the withdraw).
+    Asker(DeviceKey),
+}
+
+/// The held answers the model reads, and where each signer sat.
+struct SignedAnswers {
+    answers: Vec<HeldAnswer>,
+    origins: BTreeMap<String, AnswerOrigin>,
+}
+
+/// A time as the engine reads it.
+fn clamp_time(t: u64) -> i64 {
+    t.min(i64::MAX as u64) as i64
+}
+
+/// Every held `Request` the request model reads. A request asks one device
+/// for one verb: a request for a group, or a route/connect grant, is not one
+/// the model can answer and is not listed.
+fn held_request_objects(store: &Store) -> Vec<HeldRequestObject> {
+    store
+        .iter()
+        .filter_map(|(h, s)| {
+            let Object::Request { grant, at, note } = &s.object else { return None };
+            let asker = s.signer.device_key()?;
+            let Target::Device(target) = &grant.target else { return None };
+            let GrantVerb::Use(verb) = &grant.verb else { return None };
+            Some(HeldRequestObject {
+                hash: *h,
+                asker,
+                target: *target,
+                note: note.clone(),
+                held: HeldRequest {
+                    id: hash_id(h),
+                    asker: device_id(&asker),
+                    target: device_id(target),
+                    verb: convert_verb(*verb),
+                    at: clamp_time(*at),
+                    until: grant.until.map(clamp_time),
+                    note: note.clone(),
+                },
+            })
+        })
+        .collect()
+}
+
+/// Every held `Answer` that names a held request, top-level or an item of a
+/// held batch, as the model reads it, with where each signer sat. Answers
+/// naming a request this device does not hold are left out: they count for
+/// nothing.
+fn signed_answers(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    requests: &[HeldRequest],
+    now: u64,
+) -> SignedAnswers {
+    let creds = credential_keys(store);
+    // Credentials, membership and cuts do not rest on grants, so the engine
+    // that names a signer is built without the answer grants it gates.
+    let (objects, device_groups, mesh_windows) = convert_store(store, local_device, &creds, &BTreeSet::new());
+    let local = local_map(local_device, local_state);
+    let world = world_after(store, local_device, local_state, device_groups, mesh_windows, &objects, &local, now);
+    let engine = Engine::new(&objects, &local, &world, clamp_time(now));
+    let by_id: BTreeMap<&str, usize> = requests.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+    let mut answers = Vec::new();
+    let mut origins = BTreeMap::new();
+    for (h, s) in store.iter() {
+        match &s.object {
+            Object::Answer { .. } => {
+                let id = hash_id(h);
+                if let Some((answer, origin)) =
+                    answer_of(id.clone(), &s.object, &s.signer, requests, &by_id, &engine, &creds)
+                {
+                    origins.insert(id, origin);
+                    answers.push(answer);
+                }
+            }
+            Object::Batch { items } => {
+                for it in items {
+                    if !matches!(it.object, Object::Answer { .. }) {
+                        continue;
+                    }
+                    let id = hash_id(&Signed::item_name(&it.object, &s.signer));
+                    if let Some((answer, origin)) =
+                        answer_of(id.clone(), &it.object, &s.signer, requests, &by_id, &engine, &creds)
+                    {
+                        origins.insert(id, origin);
+                        answers.push(answer);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    SignedAnswers { answers, origins }
+}
+
+/// One held `Answer` as the model reads it, with its origin, or `None` when
+/// it names no held request or carries a grant no request can be answered
+/// with. `id` is the answer's hash (or a batch item's name).
+#[allow(clippy::too_many_arguments)]
+fn answer_of(
+    id: String,
+    object: &Object,
+    signer_pk: &PublicKey,
+    requests: &[HeldRequest],
+    by_id: &BTreeMap<&str, usize>,
+    engine: &Engine,
+    creds: &BTreeSet<PublicKey>,
+) -> Option<(HeldAnswer, AnswerOrigin)> {
+    let Object::Answer { request, scope } = object else { return None };
+    let request = hash_id(request);
+    let req = requests.get(*by_id.get(request.as_str())?)?;
+    let signer = signer_for(signer_pk, Kind::Answer, creds)?;
+    let from = answer_from(engine, req, &signer);
+    let origin = match from {
+        AnswerFrom::Target => AnswerOrigin::Target(signer_pk.device_key()?),
+        AnswerFrom::Asker => AnswerOrigin::Asker(signer_pk.device_key()?),
+        AnswerFrom::TargetOwner => AnswerOrigin::Owner(owner_holder(engine, signer_pk)),
+        // Counts for nothing; the state never names this answer.
+        AnswerFrom::Other => AnswerOrigin::Owner(None),
+    };
+    let scope = match scope {
+        None => None,
+        // A route or connect grant is no one-verb request's card and is not a
+        // decline either: such an answer counts for nothing.
+        Some(g) => Some(scope_of(g)?),
+    };
+    Some((HeldAnswer { id, request, from, scope }, origin))
+}
+
+/// The device that holds the owner credential `pk` answers with. Rank 1 is an
+/// owner-device key and names its device; a passkey and the phrase name none.
+fn owner_holder(engine: &Engine, pk: &PublicKey) -> Option<DeviceKey> {
+    match engine.credential(&cred_id(pk)).1 {
+        Some((1, Some(holder))) => parse_device_id(&holder),
+        _ => None,
+    }
+}
+
+/// Whether `d` is a live member of this mesh at `now`: enrolled with owner
+/// proof, or admitted by one of its keys, and not past its end (a key join
+/// lasts only until its own `until`).
+fn in_this_mesh(engine: &Engine, d: &str, now: i64) -> bool {
+    engine.member_until(d) > now
+}
+
+/// The asker's relation to this mesh's owner (docs/requests-contract.md):
+/// one of the owner's own devices, another person's device, or a device with
+/// temporary access.
+fn asker_kind(store: &Store, engine: &Engine, asker: &str, target: &str) -> AskerKind {
+    if engine.owner_enrolled(asker) {
+        return AskerKind::YourDevice;
+    }
+    let introduction_ends = {
+        let until = engine.intro_until(target, asker);
+        until != 0 && until != FOREVER
+    };
+    if introduction_ends || joined_with_ephemeral_key(store, asker) {
+        return AskerKind::Guest;
+    }
+    AskerKind::Person
+}
+
+/// Whether `device` joined this mesh with an ephemeral auth key.
+fn joined_with_ephemeral_key(store: &Store, device: &str) -> bool {
+    let Some(dk) = parse_device_id(device) else { return false };
+    store.iter().any(|(_, s)| match &s.object {
+        Object::Redeem { key_id, device: d, .. } if *d == dk => store.iter().any(|(_, k)| {
+            matches!(&k.object, Object::AuthKey { key_id: kid, ephemeral: true, .. } if kid == key_id)
+        }),
+        _ => false,
+    })
+}
+
+/// Whether a live owner-device key is held on `local`.
+fn owner_key_held_here(store: &Store, engine: &Engine, local: &DeviceKey) -> bool {
+    store.iter().any(|(_, s)| {
+        let (Object::Genesis { cred } | Object::CredAdd { cred }) = &s.object else { return false };
+        cred.kind == CredKind::Device
+            && cred.held_on.as_ref() == Some(local)
+            && engine.cred_ok(&AccessSigner::Credential(cred_id(&cred.key)))
+    })
+}
+
+/// The device a counted answer (accept or decline) came from, unless it is
+/// this device or the answer names none (a passkey, or the phrase).
+fn answered_on(state: &RequestState, origins: &BTreeMap<String, AnswerOrigin>, local: &DeviceKey) -> Option<DeviceKey> {
+    let answer = match state {
+        RequestState::Accepted { answer, .. } | RequestState::Declined { answer } => answer,
+        _ => return None,
+    };
+    let device = match origins.get(answer)? {
+        AnswerOrigin::Target(d) | AnswerOrigin::Asker(d) => *d,
+        AnswerOrigin::Owner(Some(d)) => *d,
+        AnswerOrigin::Owner(None) => return None,
+    };
+    (device != *local).then_some(device)
+}
+
+/// The grant an accepting answer shows, as the model's `Scope`.
+fn scope_of(g: &Grant) -> Option<Scope> {
+    let GrantVerb::Use(verb) = &g.verb else { return None };
+    Some(Scope {
+        from: grantee_id(&g.from),
+        target: target_id(&g.target),
+        verb: convert_verb(*verb),
+        until: g.until.map(clamp_time),
+    })
+}
+
+/// A grantee as the model's `from`: a device id, or a word no device id can
+/// equal (a device id is 64 hex characters), so a grant to a group, to a mesh
+/// or to everyone never fits an asker's card.
+fn grantee_id(g: &Grantee) -> String {
+    match g {
+        Grantee::Device(d) => device_id(d),
+        Grantee::Group(name) => format!("group:{name}"),
+        Grantee::All => "all".into(),
+        Grantee::Mesh(h) => format!("mesh:{}", hash_id(h)),
+    }
+}
+
+fn target_id(t: &Target) -> String {
+    match t {
+        Target::Device(d) => device_id(d),
+        Target::All => "all".into(),
+        Target::Group(name) => format!("group:{name}"),
+        Target::Service(d, service) => format!("service:{}:{service}", device_id(d)),
+        Target::ServiceGroup(name) => format!("services:{name}"),
+    }
+}
+
+/// The `Answer`s whose request's state is `Accepted` by them: the only ones
+/// that become grants (REQ-ONCE, REQ-STALE, REQ-WITHDRAW). Time never removes
+/// one: an old store keeps every grant it holds.
+fn accepted_answers(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    now: u64,
+) -> BTreeSet<Hash> {
+    let held = held_request_objects(store);
+    if held.is_empty() {
+        return BTreeSet::new();
+    }
+    let requests: Vec<HeldRequest> = held.iter().map(|r| r.held.clone()).collect();
+    let signed = signed_answers(store, local_device, local_state, &requests, now);
+    let mut accepted = BTreeSet::new();
+    for req in &requests {
+        if let RequestState::Accepted { answer, .. } =
+            request_state(req, &requests, &signed.answers, clamp_time(now))
+        {
+            if let Some(h) = parse_hash_id(&answer) {
+                accepted.insert(h);
+            }
+        }
+    }
+    accepted
 }
 
 /// One thing a device added: an object signed by an owner credential held on
@@ -1435,7 +1877,7 @@ fn grant_involves_peer(g: &Grant, peer: &DeviceKey) -> bool {
 /// is what finds the members answering for that key.
 fn object_visible_to_key_joined(store: &Store, s: &Signed, peer: &DeviceKey) -> bool {
     match &s.object {
-        Object::History { .. } => false,
+        Object::History { .. } | Object::OwnerAsk { .. } => false,
         Object::AuthKey { key_id, .. } => store.about(&Ref::AuthKey(*key_id)).any(|(_, r)| {
             matches!(&r.object, Object::Redeem { device, .. } if device == peer)
         }),
@@ -1448,7 +1890,15 @@ fn object_visible_to_outsider(store: &Store, s: &Signed, peer: &DeviceKey) -> bo
     match &s.object {
         Object::Pair { subject, .. } => subject == peer || signer_is_peer,
         Object::Grant(g) | Object::Request { grant: g, .. } => grant_involves_peer(g, peer),
-        Object::Answer { scope: Some(g), .. } => grant_involves_peer(g, peer),
+        // The asker sees its request's answer: an accept that names it, and
+        // a decline or a withdraw, which name the request instead of a grant.
+        Object::Answer { request, scope } => match scope {
+            Some(g) => grant_involves_peer(g, peer),
+            None => store.get(request).is_some_and(|rs| match &rs.object {
+                Object::Request { grant, .. } => grant_involves_peer(grant, peer),
+                _ => false,
+            }),
+        },
         Object::Revoke { grant } => store.get(grant).is_some_and(|gs| match &gs.object {
             Object::Grant(g) | Object::Answer { scope: Some(g), .. } => grant_involves_peer(g, peer),
             _ => false,
@@ -1489,13 +1939,13 @@ fn object_visible_to_scope(
     retained_history: Option<&BTreeSet<Hash>>,
 ) -> bool {
     match scope {
-        GossipPeerScope::OwnerEnrolled => {
-            if s.object.kind() == Kind::History {
-                retained_history.is_none_or(|set| set.contains(h))
-            } else {
-                true
-            }
-        }
+        GossipPeerScope::OwnerEnrolled => match s.object.kind() {
+            Kind::History => retained_history.is_none_or(|set| set.contains(h)),
+            // Owner asks travel only between the asker and the phones that
+            // receive them; until that routing lands, no gossip carries one.
+            Kind::OwnerAsk => false,
+            _ => true,
+        },
         GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
         GossipPeerScope::Outsider(ref peer) => object_visible_to_outsider(store, s, peer),
     }
@@ -1946,6 +2396,20 @@ pub fn mesh_label_of(store: &Store) -> Option<String> {
     Some(crate::dns::mesh_label(store.root()))
 }
 
+/// This mesh's names for its devices (`<device>.<name>`), read from the access
+/// store in `config_dir`: the mesh label, then the owner's optional local mesh
+/// name when it differs. The last one is the name devices are shown under.
+/// Empty before setup or a join, and when the store cannot be opened.
+pub fn mesh_names_in(config_dir: &Path, now: u64) -> Vec<String> {
+    if !PersistentAccessStore::exists(config_dir) {
+        return Vec::new();
+    }
+    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return Vec::new() };
+    let label = mesh_label_of(ps.store());
+    let alias = current_mesh_name(ps.store(), now).filter(|a| Some(a) != label.as_ref());
+    label.into_iter().chain(alias).collect()
+}
+
 fn is_membership_object(obj: &Object) -> bool {
     match obj {
         Object::Genesis { .. }
@@ -2199,6 +2663,8 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
         let allow = match scope {
             GossipPeerScope::OwnerEnrolled | GossipPeerScope::KeyJoined(_) => match &decoded.object {
                 Object::History { .. } => signer_owner_enrolled,
+                // Not taken from gossip until the ask's routing lands.
+                Object::OwnerAsk { .. } => false,
                 Object::Left { .. } => signer_member || signer_is_cred,
                 Object::Request { .. } => {
                     signer_member
@@ -7559,5 +8025,650 @@ mod tests {
             .err()
             .expect("oversized bundle must be refused on open");
         assert!(err.to_string().contains("maximum size"), "{err}");
+    }
+
+    /// A phrase-genesis mesh with `devices` enrolled and a mesh window, no
+    /// grants: the request model's fixtures.
+    fn request_mesh(dir: &TempDir, devices: &[DeviceKey]) -> (PersistentAccessStore, RecoveryPhrase) {
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let phrase_pk = phrase.signing_key().public_key();
+        let mut ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        ps.set_root(owner_fingerprint(&phrase_pk)).unwrap();
+        let cred = |kind, key, held_on| Credential { kind, key, label: "k".into(), held_on };
+        for o in [
+            Object::Genesis { cred: cred(CredKind::Phrase, phrase_pk, None) },
+            Object::Mesh { window: 3600, until: None },
+        ] {
+            ps.insert_signed(&sign_phrase(&phrase, o)).unwrap();
+        }
+        for d in devices {
+            ps.insert_signed(&sign_phrase(&phrase, Object::Enrol { device: *d, until: None })).unwrap();
+        }
+        (ps, phrase)
+    }
+
+    fn request_noted(
+        asker: DeviceKey,
+        target: DeviceKey,
+        verb: Verb,
+        at: u64,
+        note: Option<&str>,
+    ) -> Object {
+        Object::Request {
+            grant: Grant {
+                intro: None,
+                from: Grantee::Device(asker),
+                verb: GrantVerb::Use(verb),
+                target: Target::Device(target),
+                until: Some(at + 3600),
+            },
+            at,
+            note: note.map(str::to_string),
+        }
+    }
+
+    fn request(asker: DeviceKey, target: DeviceKey, verb: Verb, at: u64) -> Object {
+        request_noted(asker, target, verb, at, Some("one line"))
+    }
+
+    fn answer_scope(asker: DeviceKey, target: DeviceKey, verb: Verb, until: u64) -> Grant {
+        Grant {
+            intro: None,
+            from: Grantee::Device(asker),
+            verb: GrantVerb::Use(verb),
+            target: Target::Device(target),
+            until: Some(until),
+        }
+    }
+
+    fn row_of(rows: &[RequestRow], h: Hash) -> &RequestRow {
+        rows.iter().find(|r| r.hash == h).expect("a row for the request")
+    }
+
+    /// REQ-ONCE and the decline rule, bridge side: an `Answer` becomes a grant
+    /// only while its request's state is `Accepted` by it. The counted accept
+    /// grants; a later second accept does not, and an accept a decline beats
+    /// grants nothing.
+    #[test]
+    fn an_answer_grants_only_when_its_request_is_accepted() {
+        let dir = TempDir::new("answer-gate");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (other_kp, other) = gen_ed25519();
+        let (mut ps, phrase) = request_mesh(&dir, &[asker, target, other]);
+        let at = now_utc_secs();
+
+        // A second ask to the same target would supersede the first; these
+        // are independent requests, so they name different targets.
+        let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let folders = sign_ed(&asker_kp, request(asker, other, Verb::Folders, at));
+        let (files_hash, folders_hash) = (files.hash(), folders.hash());
+        ps.insert_signed(&files).unwrap();
+        ps.insert_signed(&folders).unwrap();
+        let counted = sign_ed(&target_kp, Object::Answer {
+            request: files_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 600)),
+        });
+        let counted_hash = counted.hash();
+        ps.insert_signed(&counted).unwrap();
+        // The owner answers too, with a later end: the earliest end counts.
+        let later = sign_phrase(&phrase, Object::Answer {
+            request: files_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 1200)),
+        });
+        let later_hash = later.hash();
+        ps.insert_signed(&later).unwrap();
+        // A second request: an accept and a decline both held mean declined.
+        let beaten = sign_ed(&other_kp, Object::Answer {
+            request: folders_hash,
+            scope: Some(answer_scope(asker, other, Verb::Folders, at + 600)),
+        });
+        let beaten_hash = beaten.hash();
+        ps.insert_signed(&beaten).unwrap();
+        let declined = sign_phrase(&phrase, Object::Answer { request: folders_hash, scope: None });
+        let declined_hash = declined.hash();
+        ps.insert_signed(&declined).unwrap();
+        let now = at + 30;
+
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        let state_of = |h: Hash| rows.iter().find(|r| r.hash == h).map(|r| r.state.clone()).unwrap();
+        assert_eq!(
+            state_of(files_hash),
+            RequestState::Accepted { answer: hash_id(&counted_hash), until: (at + 600) as i64 }
+        );
+        assert_eq!(state_of(folders_hash), RequestState::Declined { answer: hash_id(&declined_hash) });
+        assert_eq!(rows.len(), 2);
+        let files_row = rows.iter().find(|r| r.hash == files_hash).unwrap();
+        assert_eq!(files_row.note.as_deref(), Some("one line"));
+        assert_eq!(files_row.asker, asker);
+        assert_eq!(files_row.target, target);
+
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        let named: Vec<Hash> = grants.iter().map(|g| g.name).collect();
+        assert!(named.contains(&counted_hash), "the counted answer's grant: {named:?}");
+        assert!(!named.contains(&later_hash), "one answer counts: {named:?}");
+        assert!(!named.contains(&beaten_hash), "a declined request's accept grants nothing: {named:?}");
+        assert_eq!(grants.iter().filter(|g| g.counts()).count(), 1);
+
+        let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert_eq!(
+            engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)),
+            (true, Reason::Grant)
+        );
+        assert!(!engine.decide(&device_id(&other), &device_id(&asker), &Ask::Use(AccessVerb::Folders)).0);
+    }
+
+    /// REQ-WITHDRAW, bridge side: the asker's own `Answer` with no scope is
+    /// the withdraw. It closes the request, and the accept it beats becomes no
+    /// grant; another request's accept still stands.
+    #[test]
+    fn a_withdraw_is_the_askers_own_decline() {
+        let dir = TempDir::new("withdraw");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (other_kp, other) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target, other]);
+        let at = now_utc_secs();
+
+        // Independent requests to different targets (a second ask to one
+        // target supersedes the first).
+        let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let folders = sign_ed(&asker_kp, request(asker, other, Verb::Folders, at));
+        let (files_hash, folders_hash) = (files.hash(), folders.hash());
+        ps.insert_signed(&files).unwrap();
+        ps.insert_signed(&folders).unwrap();
+        let lost = sign_ed(&target_kp, Object::Answer {
+            request: files_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 600)),
+        });
+        let lost_hash = lost.hash();
+        ps.insert_signed(&lost).unwrap();
+        ps.insert_signed(&sign_ed(&asker_kp, Object::Answer { request: files_hash, scope: None })).unwrap();
+        let kept = sign_ed(&other_kp, Object::Answer {
+            request: folders_hash,
+            scope: Some(answer_scope(asker, other, Verb::Folders, at + 600)),
+        });
+        let kept_hash = kept.hash();
+        ps.insert_signed(&kept).unwrap();
+        let now = at + 30;
+
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        let state_of = |h: Hash| rows.iter().find(|r| r.hash == h).map(|r| r.state.clone()).unwrap();
+        assert_eq!(state_of(files_hash), RequestState::Withdrawn);
+        assert_eq!(
+            state_of(folders_hash),
+            RequestState::Accepted { answer: hash_id(&kept_hash), until: (at + 600) as i64 }
+        );
+
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        let named: Vec<Hash> = grants.iter().map(|g| g.name).collect();
+        assert!(!named.contains(&lost_hash), "a withdrawn request's accept grants nothing: {named:?}");
+        assert!(named.contains(&kept_hash), "another request's accept stands: {named:?}");
+
+        let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)).0);
+        assert_eq!(
+            engine.decide(&device_id(&other), &device_id(&asker), &Ask::Use(AccessVerb::Folders)),
+            (true, Reason::Grant)
+        );
+    }
+
+    /// REQ-WITHDRAW, gossip side: a decline or a withdraw is visible to the
+    /// outsider whose request it names, and to no one else.
+    #[test]
+    fn a_decline_reaches_the_asker() {
+        let dir = TempDir::new("decline-visible");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (_, outside) = gen_ed25519();
+        // The asker is an outsider: it is paired, not enrolled.
+        let (mut ps, _phrase) = request_mesh(&dir, &[target]);
+        let at = now_utc_secs();
+
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps.insert_signed(&req).unwrap();
+        let decline = sign_ed(&target_kp, Object::Answer { request: req_hash, scope: None });
+        let decline_hash = decline.hash();
+        ps.insert_signed(&decline).unwrap();
+        let withdraw = sign_ed(&asker_kp, Object::Answer { request: req_hash, scope: None });
+        let withdraw_hash = withdraw.hash();
+        ps.insert_signed(&withdraw).unwrap();
+
+        for h in [&req_hash, &decline_hash, &withdraw_hash] {
+            let s = ps.store().get(h).unwrap();
+            assert!(
+                object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(asker), None),
+                "the asker sees {}",
+                hex::encode(h)
+            );
+            assert!(
+                !object_visible_to_scope(ps.store(), h, s, GossipPeerScope::Outsider(outside), None),
+                "no one else sees {}",
+                hex::encode(h)
+            );
+        }
+    }
+
+    /// Expiry never removes a grant: a store of requests answered 30 days
+    /// ago, loaded now, still allows each live grant.
+    #[test]
+    fn an_old_store_keeps_every_grant_in_the_engine() {
+        let dir = TempDir::new("old-store");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let now = now_utc_secs();
+        let at = now - 30 * 86400;
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps.insert_signed(&req).unwrap();
+        // The answer was made then; its grant ends 12 hours from now.
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, now + 12 * 3600)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        drop(ps);
+
+        let reopened = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        let rows = request_rows(reopened.store(), &target, reopened.local_state(), now);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: (now + 12 * 3600) as i64 }
+        );
+        let grants = grant_rows(reopened.store(), Some(&target), reopened.local_state(), now);
+        assert!(grants.iter().any(|g| g.name == accept_hash && g.counts()), "the old grant counts");
+
+        let b = reopened.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert_eq!(
+            engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)),
+            (true, Reason::Grant)
+        );
+    }
+
+    /// A `RequestRow` carries every routing and card input the CLI needs from
+    /// the signed objects: the state, the ask's expiry, the asker's kind, the
+    /// owner's primary, the route and its holder, whose card it is, and where
+    /// a counted answer came from.
+    #[test]
+    fn request_rows_carry_the_route_inputs() {
+        let dir = TempDir::new("row-inputs");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (_, primary) = gen_ed25519();
+        let (guest_kp, guest) = gen_ed25519();
+        let (person_kp, person) = gen_ed25519();
+        let (_, owner_pk) = gen_ed25519();
+        let (mut ps, phrase) = request_mesh(&dir, &[asker, target, primary]);
+        // The owner's primary is the device that holds the live owner-device
+        // key (rank 1, declared by the phrase).
+        ps.insert_signed(&sign_phrase(
+            &phrase,
+            Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Device,
+                    key: PublicKey::ed25519(owner_pk),
+                    label: "primary".into(),
+                    held_on: Some(primary),
+                },
+            },
+        ))
+        .unwrap();
+        let at = now_utc_secs();
+        // The target's introductions: one with an end (a guest), one without.
+        ps.insert_signed(&sign_ed(&target_kp, Object::Pair { subject: guest, until: Some(at + 3600), introduced_by: None })).unwrap();
+        ps.insert_signed(&sign_ed(&target_kp, Object::Pair { subject: person, until: None, introduced_by: None })).unwrap();
+        let mine = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let guest_req = sign_ed(&guest_kp, request(guest, target, Verb::Files, at));
+        let person_req = sign_ed(&person_kp, request(person, target, Verb::Files, at));
+        let to_person = sign_ed(&asker_kp, request(asker, person, Verb::Files, at));
+        for s in [&mine, &guest_req, &person_req, &to_person] {
+            ps.insert_signed(s).unwrap();
+        }
+        let (mine_hash, guest_hash, person_hash, to_person_hash) =
+            (mine.hash(), guest_req.hash(), person_req.hash(), to_person.hash());
+        let now = at + 30;
+
+        assert_eq!(owner_primary(ps.store(), &target, ps.local_state(), now), Some(primary));
+
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        let mine_row = row_of(&rows, mine_hash);
+        assert_eq!(mine_row.state, RequestState::Pending);
+        assert_eq!(mine_row.expires_at, at + 24 * 3600);
+        assert_eq!(mine_row.asker_kind, AskerKind::YourDevice);
+        assert_eq!(mine_row.owner_primary, Some(primary));
+        assert_eq!(mine_row.route, Route::Primary(device_id(&primary)));
+        assert_eq!(mine_row.holder, Some(primary));
+        assert!(mine_row.holder_is_mine);
+        assert!(mine_row.target_is_here);
+        assert!(!mine_row.owner_key_here);
+        assert!(!mine_row.mine);
+        assert_eq!(mine_row.holds_until, None);
+        assert_eq!(mine_row.answered_on, None);
+        assert_eq!(row_of(&rows, guest_hash).asker_kind, AskerKind::Guest);
+        assert_eq!(row_of(&rows, person_hash).asker_kind, AskerKind::Person);
+
+        // The asker's side: it signed the request, the card is elsewhere.
+        let asker_rows = request_rows(ps.store(), &asker, ps.local_state(), now);
+        let asker_row = asker_rows.iter().find(|r| r.hash == mine_hash).unwrap();
+        assert!(asker_row.mine);
+        assert!(!asker_row.target_is_here);
+        // Asking a paired, non-enrolled device: no owner primary, the card is
+        // with the target's person.
+        let other = asker_rows.iter().find(|r| r.hash == to_person_hash).unwrap();
+        assert_eq!(other.owner_primary, None);
+        assert_eq!(other.route, Route::TargetPerson(device_id(&person)));
+        assert_eq!(other.holder, Some(person));
+        assert!(!other.holder_is_mine);
+
+        // The primary holds the owner key: it can answer as the owner.
+        let primary_rows = request_rows(ps.store(), &primary, ps.local_state(), now);
+        assert!(primary_rows.iter().find(|r| r.hash == mine_hash).unwrap().owner_key_here);
+    }
+
+    /// One ask for files and a shell is two signed requests with one `at`,
+    /// each carrying the ask's full verb set in its note (M3 writes it): any
+    /// single one gives the ask's 1 h TTL, whichever arrives first. A request
+    /// with no valid prefix keeps its own verb's TTL.
+    #[test]
+    fn a_two_verb_ask_carries_its_ttl_in_the_note() {
+        let dir = TempDir::new("two-verb-note");
+        let (asker_kp, asker) = gen_ed25519();
+        let (_, target) = gen_ed25519();
+        let (_, other) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target, other]);
+        let at = now_utc_secs();
+        let note = "ask:files,shell\nfor movie night";
+        let row = |ps: &PersistentAccessStore, h: Hash| {
+            request_rows(ps.store(), &target, ps.local_state(), at)
+                .into_iter()
+                .find(|r| r.hash == h)
+                .expect("a row for the request")
+        };
+
+        // Files first: its note already gives the ask's 1 h, and the human
+        // part is what the card shows.
+        let files = sign_ed(&asker_kp, request_noted(asker, target, Verb::Files, at, Some(note)));
+        let shell = sign_ed(&asker_kp, request_noted(asker, target, Verb::Shell, at, Some(note)));
+        let (files_hash, shell_hash) = (files.hash(), shell.hash());
+        ps.insert_signed(&files).unwrap();
+        let files_row = row(&ps, files_hash);
+        assert_eq!(files_row.expires_at, at + 3600);
+        assert_eq!(files_row.note.as_deref(), Some("for movie night"));
+        ps.insert_signed(&shell).unwrap();
+        assert_eq!(row(&ps, files_hash).expires_at, at + 3600);
+        assert_eq!(row(&ps, shell_hash).expires_at, at + 3600);
+
+        // The other order: the shell is held first, and the files' note is
+        // what carries the 1 h both ways.
+        let at2 = at + 100;
+        let shell2 = sign_ed(&asker_kp, request_noted(asker, other, Verb::Shell, at2, Some(note)));
+        let files2 = sign_ed(&asker_kp, request_noted(asker, other, Verb::Files, at2, Some(note)));
+        let (shell2_hash, files2_hash) = (shell2.hash(), files2.hash());
+        ps.insert_signed(&shell2).unwrap();
+        assert_eq!(row(&ps, shell2_hash).expires_at, at2 + 3600);
+        ps.insert_signed(&files2).unwrap();
+        assert_eq!(row(&ps, shell2_hash).expires_at, at2 + 3600);
+        assert_eq!(row(&ps, files2_hash).expires_at, at2 + 3600);
+
+        // A lone request with no prefix, or a malformed one, is its own 24 h
+        // single-verb ask.
+        let at3 = at + 200;
+        for (i, note) in ["for movie night", "ask:files,", "ask:shell"].into_iter().enumerate() {
+            let lone = sign_ed(&asker_kp, request_noted(asker, target, Verb::Files, at3 + i as u64, Some(note)));
+            let h = lone.hash();
+            ps.insert_signed(&lone).unwrap();
+            assert_eq!(row(&ps, h).expires_at, at3 + i as u64 + 24 * 3600, "{note}");
+        }
+    }
+
+    /// The asker's waiting line reads the row's `mine`, `expires_at` and
+    /// state: it lists the request until `expires_at + SKEW`, and for as long
+    /// as it is accepted.
+    #[test]
+    fn the_askers_row_is_pending_to_the_skew_and_accepted_after() {
+        let dir = TempDir::new("mine-skew");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let skew = tunlion_access::requests::SKEW as u64;
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps.insert_signed(&req).unwrap();
+        let row_at = |ps: &PersistentAccessStore, now: u64| {
+            request_rows(ps.store(), &asker, ps.local_state(), now)
+                .into_iter()
+                .find(|r| r.hash == req_hash)
+                .expect("the asker's row")
+        };
+        let before = row_at(&ps, at + 24 * 3600 + skew - 1);
+        assert!(before.mine);
+        assert_eq!(before.state, RequestState::Pending);
+        assert_eq!(before.expires_at, at + 24 * 3600);
+        let after = row_at(&ps, at + 24 * 3600 + skew);
+        assert_eq!(after.state, RequestState::Expired);
+
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 12 * 3600)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let accepted = row_at(&ps, at + 200 * 86400);
+        assert!(accepted.mine);
+        assert_eq!(
+            accepted.state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 12 * 3600) as i64 }
+        );
+    }
+
+    /// A withdraw is the asker's own scope-None `Answer`; the sender's
+    /// outsider filter must not drop it, or the target never learns the ask
+    /// was withdrawn. It crosses gossip and the target records it.
+    #[test]
+    fn a_withdraw_crosses_gossip_to_the_target() {
+        let asker_dir = TempDir::new("withdraw-asker");
+        let target_dir = TempDir::new("withdraw-target");
+        let (asker_kp, asker) = gen_ed25519();
+        let (_, target) = gen_ed25519();
+        let (ps_target, _phrase) = request_mesh(&target_dir, &[target]);
+        let at = now_utc_secs();
+
+        // The asker's store: its signed request and its withdraw.
+        let mut ps_asker = PersistentAccessStore::open(asker_dir.0.as_path()).unwrap();
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps_asker.insert_signed(&req).unwrap();
+        let withdraw = sign_ed(&asker_kp, Object::Answer { request: req_hash, scope: None });
+        let withdraw_hash = withdraw.hash();
+        ps_asker.insert_signed(&withdraw).unwrap();
+
+        // What the asker may send the target, who is an outsider in the
+        // asker's store (it holds no mesh objects).
+        let visible: Vec<Hash> = ps_asker
+            .store()
+            .iter()
+            .filter(|(h, s)| object_visible_to_scope(ps_asker.store(), h, s, GossipPeerScope::Outsider(target), None))
+            .map(|(h, _)| *h)
+            .collect();
+        assert!(visible.contains(&withdraw_hash), "the withdraw is sent to the target");
+        assert!(visible.contains(&req_hash), "the request is sent with it");
+        let raws: Vec<Vec<u8>> = visible
+            .iter()
+            .filter_map(|h| ps_asker.store().get(h).map(|s| s.encode()))
+            .collect();
+
+        let mut target_store = ps_target.store().clone();
+        let root = *target_store.root();
+        let step = handle_gossip_msg(
+            &mut target_store,
+            Some(&target),
+            GossipPeerScope::Outsider(asker),
+            GossipMsg::Objects { root, objects: raws },
+            &OwnerVerifier::tunlion(),
+            at,
+        );
+        assert!(step.inserted.contains(&withdraw_hash), "the target records the withdraw: {:?}", step.refused);
+        assert!(target_store.get(&withdraw_hash).is_some());
+
+        let rows = request_rows(&target_store, &target, ps_target.local_state(), at + 30);
+        assert_eq!(rows.iter().find(|r| r.hash == req_hash).unwrap().state, RequestState::Withdrawn);
+    }
+
+    /// REQ-CARD: a 1 h ask + a signed 14 d end is not the card, so it is not
+    /// accepted and grants nothing.
+    #[test]
+    fn a_card_end_must_be_an_offered_length() {
+        let dir = TempDir::new("card-lengths");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let req = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let req_hash = req.hash();
+        ps.insert_signed(&req).unwrap();
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 14 * 86400)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let now = at + 60;
+
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(rows[0].state, RequestState::Pending);
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        assert!(!grants.iter().any(|g| g.name == accept_hash), "a non-card end grants nothing");
+        let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert!(!engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)).0);
+    }
+
+    /// The asked `--for` token rides the signed note, so a "today" ask stays
+    /// "today" in the row instead of being rebuilt as a number of hours.
+    #[test]
+    fn the_today_ask_keeps_its_token_in_the_row() {
+        let dir = TempDir::new("today-token");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let end = at + 14 * 3600; // the next local midnight, 14 h away
+        let note = "ask:files for:today\nfor movie night";
+        let today = sign_ed(&asker_kp, Object::Request {
+            grant: Grant {
+                intro: None,
+                from: Grantee::Device(asker),
+                verb: GrantVerb::Use(Verb::Files),
+                target: Target::Device(target),
+                until: Some(end),
+            },
+            at,
+            note: Some(note.into()),
+        });
+        let req_hash = today.hash();
+        ps.insert_signed(&today).unwrap();
+        let row = request_rows(ps.store(), &target, ps.local_state(), at + 30)
+            .into_iter()
+            .find(|r| r.hash == req_hash)
+            .unwrap();
+        assert_eq!(row.wants.as_deref(), Some("today"));
+        assert_eq!(row.note.as_deref(), Some("for movie night"));
+
+        // The card's today end is accepted and grants.
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: req_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, end)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let now = at + 60;
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(
+            rows[0].state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: end as i64 }
+        );
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        assert!(grants.iter().any(|g| g.name == accept_hash && g.counts()));
+    }
+
+    /// A shell re-ask to the same target supersedes the files request and the
+    /// accept on it grants nothing (the model supersedes any newer ask).
+    #[test]
+    fn a_newer_ask_keeps_an_accepted_grant() {
+        let dir = TempDir::new("re-ask");
+        let (asker_kp, asker) = gen_ed25519();
+        let (target_kp, target) = gen_ed25519();
+        let (mut ps, _phrase) = request_mesh(&dir, &[asker, target]);
+        let at = now_utc_secs();
+        let files = sign_ed(&asker_kp, request(asker, target, Verb::Files, at));
+        let files_hash = files.hash();
+        ps.insert_signed(&files).unwrap();
+        let accept = sign_ed(&target_kp, Object::Answer {
+            request: files_hash,
+            scope: Some(answer_scope(asker, target, Verb::Files, at + 600)),
+        });
+        let accept_hash = accept.hash();
+        ps.insert_signed(&accept).unwrap();
+        let now = at + 30;
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(rows[0].state, RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 });
+
+        // The asker changes its mind to a shell, another verb, same target.
+        // The files accept was made before the newer ask, so the model keeps
+        // its grant: only an answer arriving after the re-ask is refused.
+        let shell = sign_ed(&asker_kp, request(asker, target, Verb::Shell, at + 100));
+        let shell_hash = shell.hash();
+        ps.insert_signed(&shell).unwrap();
+        let now = at + 130;
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        let files_row = rows.iter().find(|r| r.hash == files_hash).unwrap();
+        assert_eq!(files_row.state, RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 });
+        let shell_row = rows.iter().find(|r| r.hash == shell_hash).unwrap();
+        assert_eq!(shell_row.state, RequestState::Pending);
+        let grants = grant_rows(ps.store(), Some(&target), ps.local_state(), now);
+        assert!(grants.iter().any(|g| g.name == accept_hash && g.counts()), "the earlier accept keeps its grant");
+        let b = ps.bridge(Some(&target), BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+        let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+        assert_eq!(
+            engine.decide(&device_id(&target), &device_id(&asker), &Ask::Use(AccessVerb::Files)),
+            (true, Reason::Grant)
+        );
+
+        // An accept on the newer ask does not count for the older request.
+        let shell_accept = sign_ed(&target_kp, Object::Answer {
+            request: shell_hash,
+            scope: Some(answer_scope(asker, target, Verb::Shell, at + 400)),
+        });
+        ps.insert_signed(&shell_accept).unwrap();
+        let rows = request_rows(ps.store(), &target, ps.local_state(), now);
+        assert_eq!(
+            rows.iter().find(|r| r.hash == files_hash).unwrap().state,
+            RequestState::Accepted { answer: hash_id(&accept_hash), until: (at + 600) as i64 }
+        );
+    }
+
+    /// An old local.json (the fields from before the request lanes) still
+    /// loads: every field added since must be `serde(default)`.
+    #[test]
+    fn an_old_local_json_loads_without_new_fields() {
+        let dir = TempDir::new("old-local");
+        fs::create_dir_all(dir.0.join(ACCESS_DIR)).unwrap();
+        let old = format!(
+            "{{\"root\":\"{}\",\"last_heard\":7,\"never\":[\"shell\"],\"local_only\":false,\"held_heads\":{{}},\"tamper_alerts\":{{}}}}",
+            hex::encode([0x11u8; 32])
+        );
+        fs::write(dir.0.join(ACCESS_DIR).join(LOCAL_FILE), old).unwrap();
+        let ps = PersistentAccessStore::open(dir.0.as_path()).unwrap();
+        assert_eq!(ps.local_state().last_heard, 7);
+        assert!(ps.local_state().never.contains("shell"));
+        assert!(ps.local_state().held_heads.is_empty());
     }
 }
