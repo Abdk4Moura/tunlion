@@ -45,7 +45,7 @@ concurrency:
 jobs:
   job:
     name: job on ${{ inputs.runner_name }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, build-1-lease]
     timeout-minutes: ${{ inputs.worker_minutes != '0' && 360 || 45 }}
     env:
       # The name this lease joins under, for every tunlion call in the job.
