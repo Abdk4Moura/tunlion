@@ -181,7 +181,7 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 echo "## owner requests: $REQS"
-if grep -qF -- "$ASK_ID  Make a device one of your devices" <<<"$REQS" \
+if grep -qF -- "$ASK_ID  Make device key" <<<"$REQS" \
    && grep -qF -- "Device key $ASK_DEV. It joined with a join key for ci and is temporary now." <<<"$REQS" \
    && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
   ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
@@ -194,10 +194,55 @@ OUT8=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID"
 rc8=$?
 REQS8=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
 echo "## approve without a terminal rc=$rc8: $OUT8"
-if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make a device" <<<"$REQS8"; then
+if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8"; then
   ok "K8: no approval without a person at a terminal; nothing signed, still temporary"
 else
   bad "K8: an approval without a person was not refused"
+fi
+
+# K8b: the window's path, `--json` with no terminal. The ask is listed with
+# no number; a served session is refused before anything is read; one line
+# `<id> <number>` on stdin is the only way in; a right number with no proof
+# available here (no phone, no Touch ID on this box) signs nothing and leaves
+# the ask open.
+JROW=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests --json 2>/dev/null)
+ROWOK=$(JROW="$JROW" ASK_ID="$ASK_ID" ASK_NUM="$ASK_NUM" ASK_DEV="$ASK_DEV" "$PYV" - <<'PY' 2>&1
+import json, os
+doc = json.loads(os.environ["JROW"])
+rows = [r for r in doc.get("join_asks", []) if r["id"] == os.environ["ASK_ID"]]
+assert len(rows) == 1, doc
+r = rows[0]
+assert r["key"] == os.environ["ASK_DEV"], r
+assert "number" not in r, r
+assert os.environ["ASK_NUM"] not in json.dumps([v for k, v in r.items() if k != "expires_at"]), r
+assert r["title"].startswith("Make device key ") and r["title"].endswith("one of your devices"), r
+print("ok")
+PY
+)
+SERVED_OUT=$(printf '%s %s\n' "$ASK_ID" "$ASK_NUM" | timeout 30 env TUNLION_CONFIG_DIR="$DA" TUNLION_REMOTE_SESSION=1 "$BIN" requests approve "$ASK_ID" --json 2>&1)
+rcS=$?
+SERVED_DENY=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" TUNLION_REMOTE_SESSION=1 "$BIN" requests deny "$ASK_ID" 2>&1)
+rcSD=$?
+SERVED_TTY=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" TUNLION_REMOTE_SESSION=1 "$BIN" requests approve "$ASK_ID" 2>&1)
+rcST=$?
+FLAG_OUT=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" --for 2d 2>&1)
+rcF=$?
+BAD_OUT=$(printf '%s\n' "$ASK_ID" | timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" --json 2>&1)
+rcB=$?
+NOPROOF_OUT=$(printf '%s %s\n' "$ASK_ID" "$ASK_NUM" | timeout 40 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" --json 2>&1)
+rcN=$?
+REQS8B=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+echo "## json approve: served rc=$rcS bad-line rc=$rcB no-proof rc=$rcN: $NOPROOF_OUT"
+if [ "$ROWOK" = ok ] && [ "$rcS" != 0 ] && grep -qF "served one" <<<"$SERVED_OUT" \
+   && [ "$rcSD" != 0 ] && grep -qF "served one" <<<"$SERVED_DENY" \
+   && [ "$rcST" != 0 ] && grep -qF "served one" <<<"$SERVED_TTY" \
+   && [ "$rcF" != 0 ] && grep -qF "do not apply" <<<"$FLAG_OUT" \
+   && [ "$rcB" != 0 ] && grep -qF "<id> <number>" <<<"$BAD_OUT" \
+   && [ "$rcN" != 0 ] && ! grep -qF "join-approve" <<<"$NOPROOF_OUT" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8B"; then
+  ok "K8b: --json lists the ask with no number; a served session (approve, decline, json), a flag that does not apply, a bad line and a missing proof each sign nothing and leave it open"
+else
+  echo "## rows: $ROWOK $JROW"
+  bad "K8b: the --json approval path signed, or hid the ask, or showed the number"
 fi
 
 OUT9=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests deny "$ASK_ID" 2>&1)
