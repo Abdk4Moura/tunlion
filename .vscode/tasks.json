@@ -54,6 +54,7 @@
         "tunlion-lan",
         "tunlion-objects",
         "tunlion-owner-proof",
+        "tunlion-client",
         "filament-cap",
         "tunlion-fleet",
         "filament-id",
