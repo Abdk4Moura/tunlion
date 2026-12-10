@@ -192,7 +192,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         notice = null
         operation = scope.launch {
             try {
-                when (val result = if (withKey) core.joinWithKey(bytes, name) else core.joinInvitation(bytes, name)) {
+                val outcome = if (withKey) core.joinWithKey(bytes, name) else core.joinInvitation(bytes, name)
+                // Navigation and screen state change on the main thread whatever thread the core
+                // call came back on.
+                withContext(Dispatchers.Main.immediate) { when (val result = outcome) {
                     is CoreJoinOutcome.Joined -> {
                         // The question first: a failing refresh must not lose it.
                         val question = result.ownerConsent
@@ -206,7 +209,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         if (question == null) navigate(Screen.HOME)
                     }
                     is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
-                }
+                } }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {

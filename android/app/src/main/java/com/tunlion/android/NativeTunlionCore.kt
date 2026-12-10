@@ -79,7 +79,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val history = receivedFiles()
         try { publishInbox() } catch (_: java.io.IOException) { /* The publication error is included in this snapshot. */ }
         cached = CoreStatus(statusLoaded = true,
-            identityLoaded = snapshot.fingerprint != null || devices.isNotEmpty(),
+            // A joined phone has no owner fingerprint and, right after joining, no devices:
+            // the core's membership says it is set up.
+            identityLoaded = identityLoadedFrom(snapshot.fingerprint, membership(snapshot.membership), devices.isNotEmpty()),
+            membership = membership(snapshot.membership),
             deviceName = Build.MODEL,
             fingerprint = snapshot.fingerprint, engineLinked = true,
             engineRunning = EngineState.phase.value == EnginePhase.AVAILABLE && snapshot.engine == NativeEngineState.RUNNING,
@@ -93,6 +96,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
         cached
+    }
+
+    private fun membership(m: uniffi.tunlion_core.Membership) = when (m) {
+        uniffi.tunlion_core.Membership.NONE -> CoreMembership.NONE
+        uniffi.tunlion_core.Membership.JOINED -> CoreMembership.JOINED
+        uniffi.tunlion_core.Membership.MEMBER -> CoreMembership.MEMBER
     }
 
     override suspend fun prepareIdentity(): String = withContext(Dispatchers.IO) {

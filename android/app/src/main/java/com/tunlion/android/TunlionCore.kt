@@ -140,6 +140,8 @@ data class CoreStatus(
     val identityLoaded: Boolean = false,
     val deviceName: String? = null,
     val fingerprint: String? = null,
+    /** The core's membership: a joined phone has no owner fingerprint but is set up. */
+    val membership: CoreMembership = CoreMembership.NONE,
     val engineRunning: Boolean = false,
     val engineLinked: Boolean = false,
     val devices: List<CoreDevice> = emptyList(),
@@ -160,6 +162,7 @@ data class CoreStatus(
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING
         fingerprint != null -> CoreIdentityState.LOCAL
+        membership != CoreMembership.NONE -> CoreIdentityState.JOINED
         devices.isNotEmpty() -> CoreIdentityState.JOINED
         else -> CoreIdentityState.BLANK
     }
@@ -357,3 +360,10 @@ enum class CoreErrorKind {
 
 /** A join's owner question still waiting, with the join it belongs to. */
 data class CorePendingConsent(val devicePub: String, val question: String)
+
+/** Mirror of the core's `Membership`: what this device is part of, from its own stores. */
+enum class CoreMembership { NONE, JOINED, MEMBER }
+
+/** Whether this phone is set up: an owner identity, a membership, or devices it knows. Pure. */
+internal fun identityLoadedFrom(fingerprint: String?, membership: CoreMembership, hasDevices: Boolean): Boolean =
+    fingerprint != null || membership != CoreMembership.NONE || hasDevices
