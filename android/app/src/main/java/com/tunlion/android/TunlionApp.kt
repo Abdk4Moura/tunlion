@@ -650,6 +650,7 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         }
     }
     var carrier by rememberSaveable { mutableStateOf(if (openedInvitation != null) "An invitation file" else "A code") }
+    var codeLine by remember { mutableStateOf<String?>(null) }
     var relationship by rememberSaveable { mutableStateOf("One of my devices") }
     fun selectCarrier(next: String) {
         carrier = next
@@ -678,10 +679,11 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
             label = { Text("Code") }, placeholder = { Text("brave-otter-3141") },
             textStyle = TlType.mono.copy(fontSize = 20.sp, letterSpacing = 0.5.sp),
-            shape = Radii.control, enabled = codeSupported && !busy,
+            // A spoken code needs the core's code surface; a pasted invitation needs only invitations.
+            shape = Radii.control, enabled = (codeSupported || supported) && !busy,
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
         SecondaryText("A code can't make this phone a temporary device: that needs an invitation file.")
-        if (!codeSupported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
+        if (!codeSupported && !supported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
     } else {
         InvitationReview(core, invitation, deviceName, busy, enabled = supported,
             onChooseFile = { invitationPicker.launch(arrayOf("*/*")) }, onJoin = onJoinInvitation)
@@ -716,8 +718,25 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         unsupportedReason?.let { SecondaryText("Reason: $it") }
     }
     SecondaryText("What this phone becomes is shown from the signed invitation, before you join.")
-    if (carrier == "A code") PrimaryButton("Join with this code", busy, enabled = codeSupported && code.isNotBlank(),
-        onClick = { onJoin(code.trim(), true) })
+    if (carrier == "A code") PrimaryButton("Join with this code", busy, enabled = (codeSupported || supported) && code.isNotBlank(),
+        onClick = {
+            // One field takes whatever the person was given; route it to the core call that joins it.
+            codeLine = null
+            when (joinText(code)) {
+                JoinText.PAIRING_CODE -> if (codeSupported) onJoin(normCode(code).trim('-'), true) else codeLine = JoinTextStrings.CODE_NOT_YET
+                JoinText.AUTH_KEY -> codeLine = JoinTextStrings.KEY_NOT_YET
+                JoinText.TRANSFER_CODE -> codeLine = JoinTextStrings.TRANSFER
+                // Invitation text (and a join key, which is one), or anything else: the core previews it
+                // like a file and alone decides whether it is an invitation; Join and the owner
+                // question follow as for a file.
+                JoinText.INVITATION, JoinText.UNKNOWN -> {
+                    invitation = code.trim().toByteArray(Charsets.UTF_8)
+                    readError = null
+                    selectCarrier("An invitation file")
+                }
+            }
+        })
+    codeLine?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
 }
 
 /** Memory guard for the picker only. The core alone decides whether the bytes are an invitation. */
