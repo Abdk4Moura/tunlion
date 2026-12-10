@@ -808,6 +808,12 @@ mod imp {
     use tokio::sync::Mutex;
     use tokio::task::JoinHandle;
 
+    /// A listen on one overlay address is local work; past this it is stuck,
+    /// and reconcile (which holds the served-port lock) moves on without it.
+    const BIND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    /// How long a connection waits for the local target to accept.
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
     /// Per port, the overlay addresses it listens on and, per address that
     /// did not bind, why. Both sorted, so the same state is the same record.
     pub(super) type AddrMap = std::collections::BTreeMap<u16, Vec<String>>;
@@ -994,10 +1000,9 @@ mod imp {
             // Mode-agnostic listen on ONE overlay address: a kernel TcpListener
             // bound to it, or the userspace smoltcp listener (TUN-free). The
             // accept + splice below is identical either way.
-            let listener = self
-                .l3
-                .bind_on(addr, b.port)
+            let listener = tokio::time::timeout(BIND_TIMEOUT, self.l3.bind_on(addr, b.port))
                 .await
+                .map_err(|_| anyhow::anyhow!("listening on {addr} took longer than {BIND_TIMEOUT:?}"))?
                 .map_err(|e| anyhow::anyhow!(e))?;
             let jh = tokio::spawn(async move {
                 loop {
@@ -1012,7 +1017,7 @@ mod imp {
                     };
                     let target = b.target.clone();
                     tokio::spawn(async move {
-                        if let Ok(mut up) = TcpStream::connect(&target).await {
+                        if let Ok(Ok(mut up)) = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&target)).await {
                             let _ = tokio::io::copy_bidirectional(&mut inbound, &mut up).await;
                         }
                         // target down => connection drops (clean refused to the peer)

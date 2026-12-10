@@ -30,6 +30,9 @@ use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndp
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
 
+/// How long a listen waits for the poll loop to arm it.
+const LISTEN_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Per-socket byte buffers. 256 KiB each keeps a full BDP over a fast overlay.
 const SOCK_BUF: usize = 256 * 1024;
 /// App-facing pipe capacity per direction; bounds memory + gives TCP backpressure.
@@ -483,7 +486,12 @@ impl NetstackTun {
             .send(Cmd::Listen { at, reply })
             .map_err(|_| anyhow!("netstack poll loop ended"))?;
         self.wake.notify_one();
-        rx.await.map_err(|_| anyhow!("netstack poll loop ended"))?
+        // Bounded: a poll loop that stops answering must not hold the caller
+        // (expose reconciles under its own lock) forever.
+        match tokio::time::timeout(LISTEN_REPLY_TIMEOUT, rx).await {
+            Ok(r) => r.map_err(|_| anyhow!("netstack poll loop ended"))?,
+            Err(_) => bail!("netstack did not answer a listen on port {} within {:?}", at.port, LISTEN_REPLY_TIMEOUT),
+        }
     }
 
     /// Dial `dst:port` over IPv4 on the overlay. Resolves once the TCP
