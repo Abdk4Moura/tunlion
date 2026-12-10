@@ -1582,7 +1582,7 @@ mod tests {
         let asked = payload();
         let AskPayload::Object(o) = &asked else { unreachable!() };
         let good = Approval::Object(Signed::sign((**o).clone(), key.clone(), |m| sk.sign(m).to_vec()));
-        let v = tunlion_owner_proof::OwnerVerifier::requiring_verification(tunlion_owner_proof::webauthn::RelyingParty::tunlion());
+        let v = tunlion_owner_proof::OwnerVerifier { rp: tunlion_owner_proof::webauthn::RelyingParty::tunlion(), check: tunlion_owner_proof::webauthn::UserCheck::Verification };
         let check = |creds: &[CredentialSummary], a: &Approval| vet_approval(creds, &rx, &v, &asked, a);
 
         assert!(check(&[cred(CredKind::Passkey, 2, on_phone.clone(), true)], &good).is_ok());

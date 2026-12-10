@@ -1708,7 +1708,8 @@ pub(crate) fn phone_vet<'a>(
     verifier: &OwnerVerifier,
     payload: &'a tunlion_objects::AskPayload,
 ) -> impl Fn(&crate::phone_ask::Approval, &[crate::owner_ask_api::AskReceiver]) -> std::result::Result<(), String> + 'a {
-    let uv = OwnerVerifier::requiring_verification(verifier.rp.clone());
+    // User verification pinned here, whatever the default becomes.
+    let uv = OwnerVerifier { rp: verifier.rp.clone(), check: UserCheck::Verification };
     move |a: &crate::phone_ask::Approval, rx: &[crate::owner_ask_api::AskReceiver]| {
         let ps = PersistentAccessStore::open_with_verifier(config_dir, Arc::new(uv.clone()))
             .map_err(|e| format!("the access store could not be read: {e}"))?;
@@ -5187,10 +5188,10 @@ mod tests {
         let sb = signing_bytes_for(&obj, &key);
         let approval = |flags: u8| {
             let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &challenge(&sb), flags, 3);
-            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier::tunlion(), &sb, &a, 0).unwrap();
+            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence }, &sb, &a, 0).unwrap();
             Approval::Object(Signed { object: obj.clone(), signer, sig })
         };
-        let uv = OwnerVerifier::requiring_verification(RelyingParty::tunlion());
+        let uv = OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Verification };
         assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x05)).is_ok(), "presence and verification");
         assert!(vet_approval(&creds, &rx, &uv, &asked, &approval(0x01)).is_err(), "a touch alone");
         let other_phone = [AskReceiver { device: [8; 32], name: "Fold".into(), online: true }];
@@ -5213,7 +5214,7 @@ mod tests {
         let p256_sign = |obj: &Object, flags: u8, count: u32| {
             let sb = signing_bytes_for(obj, &key);
             let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &challenge(&sb), flags, count);
-            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier::tunlion(), &sb, &a, 0).unwrap();
+            let (signer, sig, _) = verify_and_encode_assertion(&OwnerVerifier { rp: RelyingParty::tunlion(), check: UserCheck::Presence }, &sb, &a, 0).unwrap();
             Signed { object: obj.clone(), signer, sig }
         };
         let add = Object::CredAdd {

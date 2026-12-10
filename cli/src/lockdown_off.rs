@@ -104,7 +104,7 @@ const STALE_CHALLENGE: &str = "the approval's challenge is unknown, already used
 /// biometric or PIN, is no person at this device), as for an ask to the
 /// phone.
 pub(crate) fn approval_verifier() -> tunlion_owner_proof::OwnerVerifier {
-    tunlion_owner_proof::OwnerVerifier::requiring_verification(tunlion_owner_proof::webauthn::RelyingParty::tunlion())
+    tunlion_owner_proof::OwnerVerifier { rp: tunlion_owner_proof::webauthn::RelyingParty::tunlion(), check: tunlion_owner_proof::webauthn::UserCheck::Verification }
 }
 
 /// Check `approval` for this device `me`, in [`take_after_check`]'s order:
@@ -565,7 +565,7 @@ mod tests {
         let approval = |flags: u8| {
             let a = sign_webauthn_assertion(&kp, &comp, "tunlion.autumated.com", "https://tunlion.autumated.com", &tunlion_owner_proof::challenge(&msg), flags, 1);
             let (signer, sig, _) =
-                crate::owner_proof::verify_and_encode_assertion(&tunlion_owner_proof::OwnerVerifier::tunlion(), &msg, &a, 0).unwrap();
+                crate::owner_proof::verify_and_encode_assertion(&tunlion_owner_proof::OwnerVerifier { rp: tunlion_owner_proof::webauthn::RelyingParty::tunlion(), check: tunlion_owner_proof::webauthn::UserCheck::Presence }, &msg, &a, 0).unwrap();
             approval_json(&signer, &sig, &nonce)
         };
         assert_eq!(check_approval(&creds, &approval_verifier(), &msg, &approval(0x05)), Ok(()), "presence and verification");
