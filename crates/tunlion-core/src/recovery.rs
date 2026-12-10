@@ -97,7 +97,10 @@ impl Core {
 
     /// Restore the owner identity from its recovery words and certify this
     /// device under it, as `tunlion id recover` does. The words are checked
-    /// in full first; a refusal writes nothing.
+    /// in full first; a refusal before the identity is restored writes
+    /// nothing. If certifying this device fails after the identity was
+    /// restored, the restored identity stays (the words re-derive the same
+    /// key) and the error says so.
     ///
     /// Refused with `AlreadyExists` when an identity is already here, and with
     /// `Refused` when this device holds another owner's certificate. Like the

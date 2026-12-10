@@ -301,13 +301,16 @@ impl CoreSession {
     /// Check typed or scanned recovery words in full (count, word list,
     /// checksum) without restoring. Writes nothing.
     pub fn check_recovery_phrase(&self, words: String) -> crate::RecoveryPhraseCheck {
+        let words = zeroize::Zeroizing::new(words);
         self.inner.check_recovery_phrase(&words)
     }
 
     /// Restore the owner identity from the 12 recovery words (typed, or the
     /// printed sheet's QR text) and certify this device under it, as `tunlion
-    /// id recover` does. A refusal writes nothing.
+    /// id recover` does. A refusal before the identity is restored writes
+    /// nothing; see `Core::restore_identity` for the one later failure.
     pub fn restore_identity(&self, words: String) -> Result<crate::RestoreReceipt, CoreError> {
+        let words = zeroize::Zeroizing::new(words);
         self.inner.restore_identity(&words)
     }
 }

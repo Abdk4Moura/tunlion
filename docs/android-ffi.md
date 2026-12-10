@@ -336,16 +336,20 @@ daemon) serves the claim itself. Blocking; call it off the UI thread.
 JoinCodeRequest { length_secs: Option<u64>, name: Option<String>,
                   capabilities: Vec<String>, confirm_remote_authority: bool,
                   reuse: Option<CoreInvitationReuse> }
-JoinCode { id, kind, code, qr, expires_at, capabilities, max_uses: Option<u32>, reusable }
+JoinCode { id, kind, token: Vec<u8>, expires_at, capabilities, max_uses: Option<u32>, reusable }
 ```
 
 Empty `capabilities` is send files only. `route:<cidr>[,<cidr>]` entries are
 split into the signed `route` ability and its prefixes, as the CLI's
 `--allow` does. `reuse` is for join keys; a code for one device or one person
-is used once (`Usage` otherwise). `code` and `qr` are the same text: the
-invitation another device joins with (`tunlion join` takes it pasted, or as a
-file; a Core joins with `join_invitation`). It is a credential: never log it,
-never put it in a notification.
+is used once (`Usage` otherwise). `token` is the invitation another device
+joins with, as UTF-8 bytes, returned once (like `create_invitation`): the app
+shows it as text and draws the QR from the same bytes (`tunlion join` takes it
+pasted, or as a file; a Core joins with `join_invitation`). It is a credential:
+never log it, never put it in a notification, never keep it in a String longer
+than the screen needs; the record's `Debug` redacts it. `make_join_code`
+starts this device's receiver when it is off, so the app's screen should say
+so.
 
 `join_code_status(id) -> JoinCodeStatus` and
 `wait_join_code(id, timeout_secs) -> JoinCodeStatus`

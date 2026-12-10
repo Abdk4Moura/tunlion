@@ -1840,6 +1840,8 @@ impl DeviceStore {
     /// lock, like the other two identity writers. Refused when an identity is
     /// already here, or when this device holds a certificate from a different
     /// owner: recovery never takes a device over from another owner's mesh.
+    /// Those refusals write nothing; a failure after `UserKey::restore` leaves
+    /// the restored identity in place and says so.
     pub fn restore_identity(&self, phrase: &str, name: &str, device_pub: [u8; 32]) -> Result<UserKey> {
         let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
             .context("lock identity restore")?;
@@ -1849,8 +1851,12 @@ impl DeviceStore {
             anyhow::ensure!(owner == restored, "this device holds another owner's certificate");
         }
         let user = UserKey::restore(&self.keystore(), phrase)?;
-        let cert = DeviceCert::certify(&user, device_pub, filament_id::now_secs(), filament_id::CERT_TTL_SECS)?;
-        self.write_local_device_cert_record(&serde_json::json!({ "name": name, "cert": cert.to_json() }))?;
+        // From here the identity is written: a failure says so rather than
+        // implying nothing changed.
+        let cert = DeviceCert::certify(&user, device_pub, filament_id::now_secs(), filament_id::CERT_TTL_SECS)
+            .context("the identity was restored, but this device could not be certified under it")?;
+        self.write_local_device_cert_record(&serde_json::json!({ "name": name, "cert": cert.to_json() }))
+            .context("the identity was restored, but this device's certificate could not be written")?;
         Ok(user)
     }
 

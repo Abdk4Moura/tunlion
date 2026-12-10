@@ -45,6 +45,8 @@ pub const MAX_WAIT_SECS: u64 = 3600;
 /// is reported as failed (the use is counted before the record is written).
 const CLAIM_SETTLE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(250);
+/// `wait_join_code` checks that something still listens once in this many polls.
+const LISTEN_EVERY: u32 = 8;
 
 /// Who the code brings in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -103,18 +105,19 @@ pub struct JoinCodeRequest {
     pub reuse: Option<CoreInvitationReuse>,
 }
 
-/// A code to show. `code` and `qr` are the same text: the signed invitation
-/// the other device joins with (`tunlion join`, or this library's
-/// `join_invitation`). It is a credential: never log it.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+/// A code to show. `token` is the signed invitation the other device joins
+/// with (`tunlion join`, or this library's `join_invitation`), as bytes, once:
+/// the app shows it and draws its QR from these bytes. It is a credential:
+/// never log it, so it is not a String and `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct JoinCode {
     /// The code's id (the invitation id `tunlion devices` lists), for
     /// `join_code_status`, `wait_join_code` and `end_join_code`.
     pub id: String,
     pub kind: JoinCodeKind,
-    pub code: String,
-    /// Exactly what `code` carries, for a QR.
-    pub qr: String,
+    /// The invitation text's UTF-8 bytes: the code to show, and exactly what
+    /// its QR carries.
+    pub token: Vec<u8>,
     /// When it stops working, Unix seconds.
     pub expires_at: u64,
     /// What a device that joins may do, exactly as signed.
@@ -122,6 +125,30 @@ pub struct JoinCode {
     /// How many may join; `None` with `reusable` for any number.
     pub max_uses: Option<u32>,
     pub reusable: bool,
+}
+
+impl std::fmt::Debug for JoinCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinCode")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("token", &format_args!("<{} bytes, redacted>", self.token.len()))
+            .field("expires_at", &self.expires_at)
+            .field("capabilities", &self.capabilities)
+            .field("max_uses", &self.max_uses)
+            .field("reusable", &self.reusable)
+            .finish()
+    }
+}
+
+/// A refused withdraw, as a sentence (never a Rust debug form).
+fn withdraw_refused(refusal: filament_peerloop::recv::store::InvitationRefusal) -> &'static str {
+    use filament_peerloop::recv::store::InvitationRefusal as R;
+    match refusal {
+        R::Withdrawn => "This code was already taken back.",
+        R::AlreadyUsed | R::UseLimitReached => "This code is already used up, so there is nothing to take back.",
+        R::Unverifiable => "Couldn't take this code back: its record on this device can't be read. Nothing was changed.",
+    }
 }
 
 /// Where a joined own device stands in the owner's mesh.
@@ -399,7 +426,7 @@ impl Core {
         let before = device_pubs(&store);
         let minted = policy::mint_armed(&store, owner.keypair(), &request, filament_id::now_secs()).map_err(usage)?;
         let key_id = hex::encode(minted.invitation.enroll_pub);
-        let id = key_id[..12].to_string();
+        let id = key_id.get(..12).unwrap_or(&key_id).to_string();
         let total = reuse_total(&minted.preview.reuse);
         let (max_uses, reusable) = match &minted.preview.reuse {
             Reuse::Once => (Some(1), false),
@@ -410,8 +437,7 @@ impl Core {
         let code = JoinCode {
             id: id.clone(),
             kind,
-            code: token.clone(),
-            qr: token,
+            token: token.into_bytes(),
             expires_at: minted.preview.expires,
             capabilities: minted.preview.capabilities.clone(),
             max_uses,
@@ -440,7 +466,7 @@ impl Core {
         let armed = store.armed_invitations(now).unwrap_or_default();
         let entry = armed
             .iter()
-            .find(|e| e.key_id.len() >= 12 && e.key_id[..12] == *id)
+            .find(|e| e.key_id.get(..12) == Some(id))
             .ok_or_else(|| CoreError::Usage(UNKNOWN_CODE.into()))?;
         let kind = JoinCodeKind::from_armed(entry.kind.as_deref()).ok_or_else(|| CoreError::Usage(UNKNOWN_CODE.into()))?;
         let total = match policy::outstanding(&store, now).iter().find(|o| o.key_id == entry.key_id) {
@@ -454,6 +480,13 @@ impl Core {
 
     /// Where the code `id` stands, and who joined with it. Reads only.
     pub fn join_code_status(&self, id: &str) -> Result<JoinCodeStatus, CoreError> {
+        self.join_code_status_with(id, true)
+    }
+
+    /// [`Self::join_code_status`]; `check_listening` false skips the engine
+    /// lease probe and treats the code as listened for (the wait loop asks
+    /// it every few polls instead).
+    fn join_code_status_with(&self, id: &str, check_listening: bool) -> Result<JoinCodeStatus, CoreError> {
         let mut t = self.tracked(id)?;
         let now = filament_id::now_secs();
         let store = DeviceStore::open(&self.dir);
@@ -478,7 +511,7 @@ impl Core {
         let line = store.invitation_ledger(now).into_iter().find(|l| l.key_id == t.key_id);
         let uses = line.as_ref().map_or(0, |l| l.uses).max(joined.len() as u64);
         let withdrawn = line.as_ref().is_some_and(|l| l.withdrawn);
-        let listening = self.listening()?;
+        let listening = if check_listening { self.listening()? } else { true };
         let state = state_of(&mut t, uses, joined.len(), withdrawn, listening, now);
         if let Some(kept) = self.join_codes.0.lock().unwrap_or_else(|p| p.into_inner()).get_mut(id) {
             kept.used_up_since = t.used_up_since;
@@ -498,12 +531,16 @@ impl Core {
             return Ok(first);
         }
         let seen = first.joined.len();
+        let mut polls: u32 = 0;
         loop {
             if Instant::now() >= deadline {
                 return self.join_code_status(id);
             }
             std::thread::sleep(POLL);
-            let now = self.join_code_status(id)?;
+            polls += 1;
+            // Whether anything listens takes the engine lease to find out: ask
+            // that every LISTEN_EVERY polls (2 s), not on every one.
+            let now = self.join_code_status_with(id, polls % LISTEN_EVERY == 0)?;
             if is_final(&now.state) || now.state == JoinCodeState::NotListening || now.joined.len() != seen {
                 return Ok(now);
             }
@@ -519,7 +556,7 @@ impl Core {
         if now < t.expires {
             DeviceStore::open(&self.dir)
                 .withdraw_invitation(&t.key_id, t.expires, now)
-                .map_err(|refusal| CoreError::Config(format!("could not withdraw the code: {refusal:?}")))?;
+                .map_err(|refusal| CoreError::Config(withdraw_refused(refusal).into()))?;
         }
         self.join_code_status(id)
     }
