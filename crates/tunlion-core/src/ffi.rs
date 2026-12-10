@@ -371,16 +371,6 @@ impl CoreSession {
         self.inner.join_code(code, name, timeout)
     }
 
-    /// The person's answer to a join's `owner_consent` question. The app MUST
-    /// show that question word for word, with No as the default, and call
-    /// this only from the person's explicit choice: Yes gives the owner full
-    /// control of this device. `device_pub` is the join result's; an answer
-    /// for another join is refused. Yes lets this device take that owner's
-    /// mesh once it is enrolled; no forgets it.
-    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<crate::OwnerAnswer, CoreError> {
-        self.inner.answer_owner(device_pub, yes)
-    }
-
     /// Join a mesh with a join key (`tlk_...`), passed as bytes. The core
     /// zeroizes its own copy; the binding layer's copies (UniFFI, JNA) are
     /// not wiped, so the app should keep the key no longer than the call.
