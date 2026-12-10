@@ -247,13 +247,33 @@ fn with_lock<R>(f: impl FnOnce(&mut LockState) -> R) -> R {
 /// receiver from its start, so a lockdown that begins while it is busy in
 /// another branch is still seen at its next wait: a watch keeps the change,
 /// where a bare notify would be lost.
+#[cfg(not(test))]
 fn lockdown_watch() -> &'static tokio::sync::watch::Sender<u64> {
     static W: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
     W.get_or_init(|| tokio::sync::watch::channel(0).0)
 }
 
+// Unit tests run side by side in one process, and each test thread keeps its
+// own lockdown state (LOCK_T). The wake-up has to be per thread too: with one
+// shared watch, a test that turns lockdown on ended every live mount, shell and
+// session of the tests running beside it, which then closed without a reply.
+#[cfg(test)]
+thread_local! {
+    static WATCH_T: tokio::sync::watch::Sender<u64> = tokio::sync::watch::channel(0).0;
+}
+
 fn signal_lockdown() {
+    #[cfg(not(test))]
     lockdown_watch().send_modify(|n| *n += 1);
+    #[cfg(test)]
+    WATCH_T.with(|w| w.send_modify(|n| *n += 1));
+}
+
+fn subscribe_lockdown() -> tokio::sync::watch::Receiver<u64> {
+    #[cfg(not(test))]
+    return lockdown_watch().subscribe();
+    #[cfg(test)]
+    return WATCH_T.with(|w| w.subscribe());
 }
 
 static SERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -269,7 +289,7 @@ pub struct ServedSession {
 impl ServedSession {
     pub fn begin() -> Self {
         SERVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        ServedSession { lockdown: lockdown_watch().subscribe() }
+        ServedSession { lockdown: subscribe_lockdown() }
     }
 
     /// Resolves once lockdown has begun since this session last asked (or
@@ -1414,6 +1434,26 @@ mod tests {
         crate::lockdown_remote::note_state("ag-peer", &crate::petname::key_name(&m.peer), true);
         crate::lockdown_remote::note_state("ag-me", &crate::petname::key_name(&m.me), true);
         assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
+    }
+
+    /// The wake-up is per test thread like the state: a lockdown another test
+    /// turns on must not end this test's live sessions (it closed live mounts
+    /// without a reply, so a parallel mount test saw its channel end).
+    #[tokio::test]
+    async fn a_lockdown_on_another_test_thread_does_not_wake_this_threads_session() {
+        let mut served = ServedSession::begin();
+        std::thread::spawn(|| {
+            set_lockdown(true);
+            set_lockdown(false);
+        })
+        .join()
+        .unwrap();
+        let woke = tokio::time::timeout(std::time::Duration::from_millis(100), served.lockdown_began()).await;
+        assert!(woke.is_err(), "another thread's lockdown ended this session");
+        set_lockdown(true);
+        let own = tokio::time::timeout(std::time::Duration::from_secs(5), served.lockdown_began()).await;
+        set_lockdown(false);
+        assert!(own.is_ok(), "this thread's own lockdown must still end its sessions");
     }
 
     /// Lockdown wins over every grant on this device but files, and leaves
