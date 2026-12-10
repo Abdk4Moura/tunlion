@@ -3,8 +3,8 @@ package com.tunlion.android
 /**
  * What was typed or pasted into the one join field, for routing only: the core still
  * decides whether an invitation is one, and every join goes through the core. The rules
- * mirror the CLI's accept entry (cli identity_flow `classify_join_input`, `up --auth-key`):
- * an invitation by its prefix first, then a `tlk_` auth key, then the code shapes after the
+ * mirror the CLI's accept entry (cli identity_flow `classify_join_input`, `up --join-key`):
+ * an invitation by its prefix first, then a `tlk_` join key, then the code shapes after the
  * same normalisation as `filament_pair::norm_code`.
  */
 internal enum class JoinText {
@@ -12,7 +12,7 @@ internal enum class JoinText {
     INVITATION,
     /** A pairing code such as brave-otter-3141 (the code ceremony). */
     PAIRING_CODE,
-    /** A `tlk_` auth key from `tunlion key create`. */
+    /** A `tlk_` join key from `tunlion join-key create`. */
     AUTH_KEY,
     /** A one-time transfer code: that receives files, it does not join. */
     TRANSFER_CODE,
