@@ -167,6 +167,26 @@ pub(crate) fn shown(s: &str) -> String {
     out
 }
 
+/// A Unicode format character (category Cf, the ones that print nothing):
+/// zero-width space and joiners, the word joiner, invisible operators, the
+/// byte order mark, the soft hyphen, the interlinear marks and the tag
+/// characters. Bidirectional controls are dropped by [`shown`] already.
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{0600}'..='\u{0605}' | '\u{06dd}' | '\u{070f}' | '\u{08e2}' | '\u{180e}'
+        | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{206a}'..='\u{206f}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}' | '\u{e0001}' | '\u{e0020}'..='\u{e007f}')
+}
+
+/// A name inside a prompt a person approves on: [`shown`], then no format
+/// characters and no quote marks, so it cannot close its own quotes and add
+/// words of its own. Pure.
+pub(crate) fn prompt_name(s: &str) -> String {
+    let cleaned: String = s.chars().filter(|c| !is_format_char(*c)).map(|c| if matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{ff02}') { '\'' } else { c }).collect();
+    shown(&cleaned)
+}
+
 /// Who a grant is from: `everyone` (or `all`), `group:<name>`, `mesh:<hex>`,
 /// or a device.
 pub(crate) fn parse_grantee(input: &str, store: &Store) -> Result<Grantee> {

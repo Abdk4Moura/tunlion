@@ -159,18 +159,23 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
-      # The exact build gates.sh runs under TUNLION_GATE_RELEASE=1, NOT a
-      # cheaper profile. The expected-green list was measured in RELEASE: in
+      # Release semantics, NOT a debug build: the `gate` profile inherits
+      # release (opt-level 3, no debug assertions) and only swaps the fat-LTO
+      # link for thin LTO. The expected-green list was measured in RELEASE: in
       # debug the #281 debug_assert is live, and a peer reaching the capability
       # gate before identity resolution PANICS the receiving daemon instead of
       # being refused, which takes several gates down with it (kill-resume, code
       # transfer, corruption guard, dir/stdin, deferred-drop).
-      - name: Build the release gate binary
+      - name: Build the gate binary
         if: steps.cache.outputs.cache-hit != 'true'
         working-directory: cli
         run: |
-          cargo build --release --features test-hooks -q
-          mkdir -p ../.gate-bin && cp ../target/release/tunlion ../.gate-bin/tunlion
+          # The `gate` profile inherits release (same optimisation, no debug
+          # assertions) but links with thin LTO and parallel codegen: this
+          # test-hooks binary is never shipped, and the verdicts of every
+          # shard matched the fat-LTO build gate for gate.
+          cargo build --profile gate --features test-hooks -q
+          mkdir -p ../.gate-bin && cp ../target/gate/tunlion ../.gate-bin/tunlion
       # Saved straight away, not at job end, so a re-run of a red job reuses it.
       - name: Save the gate binary
         if: steps.cache.outputs.cache-hit != 'true'
@@ -454,7 +459,8 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: core gates (direct-flap)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,

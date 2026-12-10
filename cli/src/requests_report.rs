@@ -136,6 +136,7 @@ pub(crate) fn report(
         devices: api::DeviceCounts { online, total: counted.len() as u32 },
         ending_soon,
         ok: true,
+        join_asks: vec![],
         owner_asks: vec![],
         phone_available: false,
         verb: "requests".to_string(),
@@ -162,6 +163,7 @@ pub(crate) async fn requests_json() -> anyhow::Result<()> {
     // "Ask my phone": this device's own asks, and whether a phone can
     // receive one (design spec 10.5, 10.9).
     let dir = crate::settings::config_dir();
+    r.join_asks = crate::join_mine_cmd::rows();
     r.owner_asks = crate::phone_ask::rows::report_for(&dir, now, crate::phone_ask::served_marked());
     r.phone_available = crate::phone_ask::phone_can_receive(&dir);
     // A request this device can answer as the owner lists the phone first

@@ -30,6 +30,15 @@ codegen-units = 256
 debug = 0
 strip = false
 
+# Gate binary profile: the test-hooks binary the ratchet and capability gates
+# run is never shipped, so it skips the single-threaded fat-LTO link of the real
+# artefact. Optimized and without debug assertions like release, so gate
+# behaviour matches; thin LTO with parallel codegen keeps the link short.
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+
 # Fast CI test profile: matches release semantics (debug_assertions = false,
 # optimized dependencies) without single-threaded fat LTO across test binaries.
 [profile.ci-test]

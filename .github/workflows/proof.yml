@@ -38,7 +38,8 @@ jobs:
   establishment-proof:
     # Required: on a draft it runs and fails at once (red, never skipped,
     # since branch protection counts skipped as passed), on the light runner.
-    runs-on: ${{ github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
+    # Otherwise HEAVY_LINUX_RUNS_ON routes it; "off" or unset keeps the hosted one.
+    runs-on: ${{ github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest') }}
     timeout-minutes: 10
     steps:
       # A DRAFT gets a red required check, never a skipped one: branch
@@ -113,7 +114,8 @@ jobs:
   # several minutes and about 4 GB, which does not fit the 10-minute job above.
   channel-data-gate-proof:
     if: ${{ !github.event.pull_request.draft }}
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
