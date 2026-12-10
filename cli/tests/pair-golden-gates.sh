@@ -58,8 +58,8 @@ pair() {
   local A B out
   A=$(fresh boxa); B=$(fresh boxb)
   if [ "$owner" = owner ]; then
-    env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$A/phrase" --yes --json >/dev/null 2>&1 \
-      || { echo "setup failed"; env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$A/phrase2" --yes --json 2>&1 | tail -5; exit 2; }
+    env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" setup --posture files --phrase-out "$A.phrase" --yes --json >/dev/null 2>&1 \
+      || { echo "setup failed"; exit 2; }
   fi
   # shellcheck disable=SC2086
   env TUNLION_CONFIG_DIR="$A" "$BIN" --server "$SERVER" add $add_args >"$WORK/$name.a.out" 2>"$WORK/$name.a.err" &
