@@ -981,7 +981,19 @@ stream kinds are refused, never misinterpreted.
   `exec` op. The daemon sends the SAME `exec-open` over that link, so every
   receiving-side rule above (shell gate, revocation, identity) runs unchanged at request time. The daemon MUST use the existing
   link and its existing per-peer mux: opening a second link defeats the point
-  and is non-conformant. If no live, identity-proven link exists, the daemon
+  and is non-conformant. LINK KIND: a link carries a warm exec only when this
+  daemon holds it, its far end said it is the target device's daemon (its
+  `caps` carry `"daemon": true`), and the target device's identity is proven
+  on that link's current transport (a pair proof, a fleet hello verified
+  against that transport's channel binding, an exact authenticated LAN
+  reservation, or a key-name match on the device key that transport
+  authenticated; a transport adopted later is
+  proven again before it carries one). The transport kind is not a
+  criterion: a direct QUIC, LAN, WebRTC or relayed link that meets this
+  carries the exec, so a device reached only over WebRTC is reached warm. A
+  link to a command process of the device (`shell`, `exec`, `send`, whose
+  far end sends no daemon `caps`) and a link whose identity is not proven
+  never carry one. If no such live link exists, the daemon
   answers `no warm path`; that is the ONLY answer that lets the client
   cold-establish. Once `exec-open` has been sent, any failure is final: the
   command MUST NOT be replayed on a fresh link, because it may already have
