@@ -27,7 +27,7 @@ pub(crate) fn short_id(ask: &Hash) -> String {
 /// quotes, else `a device`. The short key is always shown beside it.
 fn name_of(dev: &DeviceKey) -> String {
     crate::access_target::petname_of(dev)
-        .map(|n| format!("\"{}\"", crate::access_target::shown(&n)))
+        .map(|n| format!("\"{}\"", crate::access_target::prompt_name(&n)))
         .unwrap_or_else(|| "a device".into())
 }
 

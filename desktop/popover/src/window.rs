@@ -215,6 +215,15 @@ struct Proof {
 }
 
 impl State {
+    /// The Fleet page belongs to the primary device only: when this device
+    /// is not (or is no longer) the primary, its own page shows instead of
+    /// an empty list.
+    fn leave_fleet_page(&mut self) {
+        if self.sel == "fleet" && !self.fleet.here {
+            self.sel = "this".into();
+        }
+    }
+
     fn new(me: String, now: u64) -> State {
         State {
             me,
@@ -294,6 +303,20 @@ impl State {
 
     fn is_device(&self) -> bool {
         !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
+    }
+
+    /// The device or group on show is gone from the list (removed or revoked
+    /// elsewhere): go to this device's page, not a blank one.
+    fn leave_gone_page(&mut self) {
+        let gone = if self.is_group() {
+            !wm::key_groups(&self.devices).iter().any(|g| g.key == self.sel)
+        } else {
+            self.is_device() && !self.devices.iter().any(|d| d.name == self.sel)
+        };
+        if gone {
+            self.sel = "this".into();
+            self.pinned = None;
+        }
     }
 
     /// A group of join-key members is shown (`group:...`).
@@ -1025,6 +1048,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
             s.ended.retain(|n, _| !holding.contains(n));
             s.read_failed = None;
             s.read_at = s.now;
+            s.leave_gone_page();
         }
         None => s.read_failed = Some(format!("tunlion did not answer in {} s.", READ.as_secs())),
     }
@@ -1076,6 +1100,7 @@ fn apply(ui: &AppWindow, st: &Rc<RefCell<State>>, generation: u64, r: Read) {
     if let Some(owner) = r.owner {
         let here = s.here.clone();
         s.fleet = wm::fleet(owner.as_ref(), r.pending.as_ref(), r.keys.as_ref(), &here);
+        s.leave_fleet_page();
     }
     if let Some((n, v)) = r.view {
         s.view = v.map(|v| (n, v));
@@ -2996,7 +3021,11 @@ pub const STATES: &[(&str, bool)] = &[
     ("A/this", false),
     ("A/pinned", false),
     ("A/stopped", false),
+    ("C/first", false),
     ("A/readfail", false),
+    ("A/fleetfail", false),
+    ("A/settingsfail", false),
+    ("A/activityfail", false),
     ("A/settings", false),
     ("A/adv", false),
     ("A/closed", false),
@@ -3123,6 +3152,13 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             requests["access_requests"] = Value::Array(vec![]);
             requests["ending_soon"] = Value::Array(vec![]);
         }
+        // First run: no device but this one, nothing waiting, nothing sent.
+        "first" => {
+            devices["data"]["devices"] = Value::Array(vec![]);
+            requests["asks"] = Value::Array(vec![]);
+            requests["access_requests"] = Value::Array(vec![]);
+            requests["ending_soon"] = Value::Array(vec![]);
+        }
         "files" => pv["offer_live"] = pv["offer"].clone(),
         "joined" => {
             if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
@@ -3187,7 +3223,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         generation,
         Read {
             me: None,
-            devices: (key != "readfail").then(|| devices.clone()),
+            devices: (!matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail")).then(|| devices.clone()),
             requests: (key != "error").then(|| requests.clone()),
             status: Some(status),
             settings: Some(settings),
@@ -3204,7 +3240,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         if matches!(key, "samend" | "ended") {
             s.ended.insert(if key == "ended" { "kim" } else { "sam" }.into(), now);
         }
-        if key == "readfail" {
+        if matches!(key, "readfail" | "fleetfail" | "settingsfail" | "activityfail") {
             s.devices = wm::devices(&devices);
             s.read_at = now - 33 * 60;
         }
@@ -3296,9 +3332,9 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             c.st.borrow_mut().pinned = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
             c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901"));
         }
-        "settings" | "adv" => sel(&c, "settings", false),
-        "fleet" => sel(&c, "fleet", false),
-        "activity" => sel(&c, "activity", false),
+        "settings" | "adv" | "settingsfail" => sel(&c, "settings", false),
+        "fleet" | "fleetfail" => sel(&c, "fleet", false),
+        "activity" | "activityfail" => sel(&c, "activity", false),
         "notif" | "answered" => c.st.borrow_mut().focus = Some(key_of("7f3a9c1e04ab0000000000000000000000000000000000000000000000000000")),
         "person" | "choosing" => c.st.borrow_mut().focus = Some(key_of("b20d64a7c1003da2c682a39fc85a63a0ea3832cfe4420290aec6afbcadf3e901")),
         "override" => c.st.borrow_mut().focus = Some(key_of("e91c0f53a2b40000000000000000000000000000000000000000000000000000")),
@@ -3506,6 +3542,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
 mod tests {
     use super::*;
 
+    /// A device page whose device is gone from the list falls back to this
+    /// device's page; one still there stays.
+    #[test]
+    fn a_page_for_a_device_that_is_gone_goes_to_this_device() {
+        let mut s = State::new("laptop".into(), 1000);
+        s.devices = wm::devices(&serde_json::json!({"data": {"devices": [{"name": "studio", "tier": "MESH", "online": true, "mesh": "studio.lion", "caps": []}]}}));
+        s.sel = "studio".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "studio");
+        s.devices.clear();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "this");
+        s.sel = "settings".into();
+        s.leave_gone_page();
+        assert_eq!(s.sel, "settings", "a page that is not a device stays");
+    }
+
     #[test]
     fn a_read_that_ends_after_a_newer_one_was_applied_is_dropped() {
         let mut s = State::new("me".into(), 0);
@@ -3571,6 +3624,16 @@ mod tests {
         assert_eq!(signed_lengths(&signed("x", "me")).iter().map(|(v, _)| v.clone()).collect::<Vec<_>>(), ["1h", "today", "7d", "30d"]);
         let asked = wm::Signed { wants: Some("3d".into()), ..signed("y", "me") };
         assert_eq!(signed_lengths(&asked)[0], ("3d".to_string(), "3 days".to_string()));
+    }
+
+    #[test]
+    fn the_fleet_page_is_left_when_this_device_is_not_the_primary() {
+        let mut s = State::new("me".into(), 10_000);
+        s.sel = "fleet".into();
+        s.fleet = wm::fleet(Some(&serde_json::json!({"credentials": []})), None, None, "This Mac");
+        assert!(!s.fleet.here);
+        s.leave_fleet_page();
+        assert_eq!(s.sel, "this");
     }
 
     fn rid(id: &str) -> String {
