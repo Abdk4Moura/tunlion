@@ -13,6 +13,12 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- `tunlion devices`, `devices --json` and `requests --json` no longer take
+  seconds to minutes on a mesh with a long access history or many devices:
+  they read and verify the access store once per listing instead of once
+  per device and capability, and the access engine works out each auth
+  key's admissions once per decision snapshot instead of on every lookup.
+  The output is unchanged.
 - `tunlion dashboard` is gone. The desktop app's native window is this
   device's control panel, tunlion.autumated.com is the browser client, and a
   headless machine is managed from the owner's window or the CLI.

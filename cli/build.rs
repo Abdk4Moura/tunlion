@@ -30,6 +30,10 @@ fn watch_if_exists(path: &str) {
 #[allow(dead_code)]
 #[path = "src/touchid_digest.rs"]
 mod touchid_digest;
+// The same for the security key helper (ELF on Linux, Mach-O on macOS).
+#[allow(dead_code)]
+#[path = "src/fido_digest.rs"]
+mod fido_digest;
 
 #[path = "build_profile.rs"]
 mod build_profile_path;
@@ -119,6 +123,25 @@ fn main() {
             h.update(&covered);
             let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
             println!("cargo:rustc-env=TUNLION_TOUCHID_DIGEST={hex}");
+        }
+    }
+
+    // The security key helper this binary may run (src/platform/fido.rs),
+    // pinned the same way from the helper built for the same release
+    // (cli/fido-helper). A Linux or macOS build without it has no security
+    // key support: it never runs an unchecked helper.
+    println!("cargo:rerun-if-env-changed=TUNLION_FIDO_HELPER");
+    if matches!(os.as_str(), "linux" | "macos") {
+        if let Some(helper) = std::env::var("TUNLION_FIDO_HELPER").ok().map(|h| h.trim().to_string()).filter(|h| !h.is_empty()) {
+            println!("cargo:rerun-if-changed={helper}");
+            let bytes = std::fs::read(&helper).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
+            let covered = fido_digest::covered_bytes(&bytes).unwrap_or_else(|e| panic!("TUNLION_FIDO_HELPER {helper}: {e}"));
+            use sha2::Digest as _;
+            let mut h = sha2::Sha256::new();
+            h.update(fido_digest::DIGEST_DOMAIN);
+            h.update(&covered);
+            let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+            println!("cargo:rustc-env=TUNLION_FIDO_DIGEST={hex}");
         }
     }
 }

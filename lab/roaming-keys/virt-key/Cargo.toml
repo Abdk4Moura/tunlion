@@ -1,0 +1,29 @@
+# Test-only: a software FIDO2 security key exposed as a Linux hidraw device
+# through UHID, so tunlion-fido can be exercised end to end without hardware.
+# Never shipped. Needs write access to /dev/uhid (root on a lease).
+[package]
+name = "virt-key"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+# Its own workspace: not part of the product graph.
+[workspace]
+
+[dependencies]
+cosey = "0.3.2"
+ctaphid-dispatch = "0.3"
+delog = { version = "0.1", features = ["std-log"] }
+fido-authenticator = { git = "https://github.com/Nitrokey/fido-authenticator.git", tag = "v0.1.1-nitrokey.27", features = ["chunked", "dispatch"] }
+interchange = "0.3.0"
+littlefs2 = "0.6.0"
+rand = "0.8.5"
+tracing = "0.1.29"
+trussed = { version = "0.1", features = ["virt"] }
+trussed-staging = { version = "0.3.0", features = ["chunked", "hkdf", "virt", "fs-info"] }
+
+# The trussed ecosystem needs these revisions (as libwebauthn's tests pin).
+[patch.crates-io]
+trussed = { git = "https://github.com/trussed-dev/trussed.git", rev = "024e0eca5fb7dbd2457831f7c7bffe4341e08775" }
+trussed-staging = { git = "https://github.com/trussed-dev/trussed-staging.git", rev = "7922d67e9637a87e5625aaff9e5111f0d4ec0346" }

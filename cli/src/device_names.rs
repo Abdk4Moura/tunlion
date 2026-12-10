@@ -111,6 +111,9 @@ impl Known {
 /// empty when this device holds no access store.
 pub(crate) fn key_members_here() -> Vec<filament_peerloop::authkey_access::KeyMember> {
     use filament_peerloop::access_store::PersistentAccessStore;
+    if let Some(members) = crate::listing_snapshot::key_members_but_me(crate::identity::now_secs()) {
+        return members;
+    }
     let dir = crate::platform::Paths::config_dir();
     if !PersistentAccessStore::exists(&dir) {
         return Vec::new();
