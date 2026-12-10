@@ -1163,6 +1163,9 @@ export component AppWindow inherits Window {
     in property <string> key-error;
     // The code as a QR code (the link Copy link copies).
     in property <image> code-qr;
+    // The QR shows only once the person asks for it (Show QR code): a code
+    // on screen is a credential, and a camera across the room reads a QR.
+    in-out property <bool> code-qr-shown;
     in-out property <string> make-name;
     // A line above the form, and the form locked to a person (Show code
     // from Let someone in); "" for the plain Make a code.
@@ -1879,8 +1882,10 @@ export component AppWindow inherits Window {
                                             }
                                             if root.me-lock == 0 && root.lock-confirm: HorizontalLayout {
                                                 spacing: Space.s8;
+                                                // Cancel is the default: Return keeps lockdown as it is.
                                                 Button {
                                                     text: "Cancel";
+                                                    is-default: true;
                                                     enabled: !root.me-lock-on-busy;
                                                     clicked => {
                                                         root.lock-confirm = false;
@@ -3715,7 +3720,20 @@ export component AppWindow inherits Window {
                         }
                         // Or the other device's camera: the same link Copy
                         // link copies, ink on white so every camera reads it.
-                        if root.code-qr.width > 0: HorizontalLayout {
+                        if root.code-qr.width > 0 && !root.code-qr-shown: HorizontalLayout {
+                            padding-top: Space.s8;
+                            Button {
+                                text: "Show QR code";
+                                spoken: "Show a QR code of the link, for the other device's camera";
+                                clicked => {
+                                    root.code-qr-shown = true;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if root.code-qr.width > 0 && root.code-qr-shown: HorizontalLayout {
                             padding-top: Space.s8;
                             spacing: Space.s12;
                             Rectangle {

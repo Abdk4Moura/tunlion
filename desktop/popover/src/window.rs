@@ -1331,6 +1331,10 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
             match rx.try_recv() {
                 Ok(CodeMsg::Code(code)) => {
                     shown.set(true);
+                    // The QR waits for Show QR code; the code on screen is
+                    // kept out of screenshots and sharing, like a join key.
+                    ui.set_code_qr_shown(false);
+                    crate::keep_out_of_captures(ui.window(), true);
                     ui.set_code_qr(qr_image(&wm::code_link(&code)));
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
@@ -1342,6 +1346,9 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet_code("".into());
+                    ui.set_code_qr(slint::Image::default());
+                    ui.set_code_qr_shown(false);
+                    crate::keep_out_of_captures(ui.window(), false);
                     ui.set_sheet("mdone".into());
                     if tone == 1 {
                         c2.load(false, false, false);
@@ -1882,9 +1889,15 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
                 // Its clipboard copy keeps its minute.
                 forget_key(&c, false);
             }
-            if sheet == "" {
+            if sheet == "" || sheet == "mdone" {
                 if let Some(ui) = c.ui.upgrade() {
                     ui.set_code_qr(slint::Image::default());
+                    ui.set_code_qr_shown(false);
+                    // The code left the screen: captures may resume, unless
+                    // a join key is still shown (it keeps its own block).
+                    if c.st.borrow().join_key.is_none() {
+                        crate::keep_out_of_captures(ui.window(), false);
+                    }
                 }
             }
         });

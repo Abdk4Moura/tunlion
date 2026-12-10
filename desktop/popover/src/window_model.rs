@@ -50,6 +50,18 @@ pub struct Device {
     pub lockdown: Option<bool>,
 }
 
+/// Text another device chose (its name, its mesh name, its groups), made
+/// safe to draw: control and format characters (escapes, carriage returns,
+/// bidi overrides and isolates, zero-width marks) removed, trimmed, at most
+/// 64 characters. The core's `own_enrol::claimed_name` rule. A name that
+/// needed cleaning is addressed by its cleaned form, so it fails safe (no
+/// such device) rather than reaching a look-alike. Pure.
+pub fn safe_text(raw: &str) -> String {
+    let format = |c: char| matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
+    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
+    cleaned.trim().chars().take(64).collect()
+}
+
 /// `devices --json` (`{"data":{"devices":[...]}}`).
 pub fn devices(v: &Value) -> Vec<Device> {
     let list = v.pointer("/data/devices").and_then(Value::as_array);
@@ -57,7 +69,10 @@ pub fn devices(v: &Value) -> Vec<Device> {
         .into_iter()
         .flatten()
         .filter_map(|d| {
-            let name = d["name"].as_str()?.to_string();
+            let name = safe_text(d["name"].as_str()?);
+            if name.is_empty() {
+                return None;
+            }
             let mut cap_ends: Vec<(String, u64)> =
                 d["capEnds"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect();
             cap_ends.sort();
@@ -72,9 +87,9 @@ pub fn devices(v: &Value) -> Vec<Device> {
                 access_until: d["accessUntil"].as_u64(),
                 state: d["state"].as_str().unwrap_or("active").to_string(),
                 address: d["address"].as_str().unwrap_or_default().to_string(),
-                mesh: d["mesh"].as_str().unwrap_or_default().to_string(),
+                mesh: safe_text(d["mesh"].as_str().unwrap_or_default()),
                 ephemeral: d["ephemeral"].as_bool().unwrap_or(false),
-                groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)).collect(),
+                groups: d.pointer("/membership/groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(safe_text)).filter(|g| !g.is_empty()).collect(),
                 lockdown: d["lockdown"].as_bool(),
             })
         })
@@ -546,7 +561,7 @@ pub fn their_caps(view: &Value, me: &str) -> Option<Vec<String>> {
 
 /// The groups in a device's own view (#964), "servers, home".
 pub fn view_groups(view: &Value) -> String {
-    view["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
+    view["groups"].as_array().into_iter().flatten().filter_map(Value::as_str).map(safe_text).filter(|g| !g.is_empty()).collect::<Vec<_>>().join(", ")
 }
 
 /// The reachability sentence: the first check that fails, in order
@@ -1420,6 +1435,24 @@ pub fn rename_args(old: &str, new: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another device's words are drawn only once control, bidi and
+    /// zero-width characters are gone (the core's claimed_name rule).
+    #[test]
+    fn device_text_is_drawn_safely() {
+        let v = serde_json::json!({"data": {"devices": [{
+            "name": "lap\u{200b}top\u{202e}\u{1b}[2J",
+            "mesh": "dvps\u{2066}.lion\r",
+            "membership": {"groups": ["ci\u{feff}", "\u{200b}"]}
+        }, {"name": "\u{202e}\u{200b}"}]}});
+        let d = devices(&v);
+        assert_eq!(d.len(), 1, "a name that is only marks is dropped");
+        assert_eq!(d[0].name, "laptop[2J");
+        assert_eq!(d[0].mesh, "dvps.lion");
+        assert_eq!(d[0].groups, ["ci"]);
+        assert_eq!(view_groups(&serde_json::json!({"groups": ["a\u{202a}b", "\u{1b}"]})), "ab");
+        assert_eq!(safe_text(&"x".repeat(100)).len(), 64);
+    }
     use serde_json::json;
 
     fn devs() -> Vec<Device> {
