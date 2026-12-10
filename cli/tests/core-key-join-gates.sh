@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Real join-key join through the shared Core API.
 #
-# The owner is the normal CLI (`tunlion init`, `setup`, `key create` and
+# The owner is the normal CLI (`tunlion init`, `setup`, `join-key create` and
 # `up`). The joiner is `Core::join_with_key` in the join-key helper binary,
-# from a blank config directory. This proves the library auth-key join driver
+# from a blank config directory. This proves the library join-key driver
 # end to end, not only a token parse, and that the key never shows up in the
 # joiner's output.
 #
@@ -47,9 +47,9 @@ start_acceptor "$DA"
 
 # The key, written to a file only; never echoed by this script.
 KEYJSON=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
-  key create --group ci --phrase-file - --json 2>"$WORK/keycreate.err" <"$WORK/phrase")
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate.err" <"$WORK/phrase")
 if ! KEYJSON="$KEYJSON" "$PYV" -c 'import json,os,sys; t=json.loads(os.environ["KEYJSON"])["token"]; assert t.startswith("tlk_"); open(sys.argv[1],"w").write(t)' "$WORK/key"; then
-  echo "## key create failed:"; cat "$WORK/keycreate.err"
+  echo "## join-key create failed:"; cat "$WORK/keycreate.err"
   exit 2
 fi
 KEYTEXT=$(cat "$WORK/key")
@@ -108,7 +108,7 @@ fi
 JOIN_PUB=$(JOINED="$JOINED" "$PYV" -c 'import json, os; print(json.loads(os.environ["JOINED"])["device_pub"])' 2>/dev/null)
 KEYS=""; DEVS=""
 for _ in $(seq 1 20); do
-  KEYS=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" keys --json 2>/dev/null)
+  KEYS=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" join-keys --json 2>/dev/null)
   DEVS=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
   grep -q '"used": *1' <<<"$KEYS" && break
   sleep 1

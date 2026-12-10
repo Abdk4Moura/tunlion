@@ -13,7 +13,7 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill requests setup owner pending key keys
+   set reach send receive sync doctor addr devices skill requests setup owner pending join-key join-keys
    grant grants revoke never enrol freeze unfreeze remove history`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
@@ -59,21 +59,21 @@ status of 3 looks like tunlion's 3; the reason line on stderr says which.
 
 ## Tasks
 
-### Set up a machine with an auth key (CI, a borrowed box)
+### Set up a machine with a join key
 
 ```bash
 # one command: join if this machine has no identity, then serve
-TUNLION_AUTH_KEY=filament-invite:v2:... tunlion up --detach
+TUNLION_JOIN_KEY=filament-invite:v2:... tunlion up --detach
 
 # or, when the join and the serve are separate steps
-TUNLION_AUTH_KEY=filament-invite:v2:... tunlion join
+TUNLION_JOIN_KEY=filament-invite:v2:... tunlion join
 tunlion up --detach
 ```
 
-The key may also come from `--auth-key-file <path>` on `up` (use `-` for
-stdin). `TUNLION_AUTH_KEY` is the one environment name for every kind of key
-(an invitation or a `tlk_` auth key); no other name is read. Prefer it or a
-file over `--auth-key <key>`: argv is visible in `ps` and in shell history.
+The key may also come from `--join-key-file <path>` on `up` (use `-` for
+stdin). `TUNLION_JOIN_KEY` is the one environment name for every kind of key
+(an invitation or a `tlk_` join key); no other name is read. Prefer it or a
+file over `--join-key <key>`: argv is visible in `ps` and in shell history.
 Without an identity and without a key, `up` still exits 9.
 
 To mint the key on the owner, see `tunlion add --for runner --reuse 5 --out ci.key`.
@@ -84,24 +84,27 @@ refuses every claim with it (`--json` reports what was withdrawn). Devices
 that already joined with it keep their access; cut one off with
 `tunlion devices forget <device> -y`.
 
-### Join an access mesh with an auth key (`tlk_`)
+### Join an access mesh with a join key (`tlk_`)
 
 ```bash
 # on a primary device: one owner confirmation; the token is shown once
-tunlion key create --group ci --reusable --ephemeral --expires 30d --json
+# your own new laptop: one use, valid for a day
+tunlion join-key create --group laptops --expires 1d --json
+# a CI fleet: reusable, and each runner leaves on `tunlion down`
+tunlion join-key create --group ci --reusable --ephemeral --expires 30d --json
 # on the joining machine: no prompts
-TUNLION_AUTH_KEY=tlk_... tunlion up --detach
+TUNLION_JOIN_KEY=tlk_... tunlion up --detach
 ```
 
-`up --auth-key-file -` (stdin) and `up --auth-key <token>` work too; prefer
+`up --join-key-file -` (stdin) and `up --join-key <token>` work too; prefer
 the environment or stdin, since argv shows in `ps`. A member is reached by its
 device key as a name (`<20+ hex>`), never by a name it chose itself; grant to
 it through its key's group (`--on group:ci`), which covers every device in that
 group, runners that join later included. `up` never
 prints the token. The device joins only the key's groups: it is never part of
 Everyone and reaches only what those groups are granted. With `--ephemeral` it
-leaves on `tunlion down`. `tunlion keys --json` lists keys, their uses and the
-devices they joined; `tunlion key revoke <key-id>` stops new joins (devices
+leaves on `tunlion down`. `tunlion join-keys --json` lists keys, their uses and the
+devices they joined; `tunlion join-key revoke <key-id>` stops new joins (devices
 already joined stay until removed).
 
 ### Fleet permissions and limits

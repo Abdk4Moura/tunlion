@@ -230,12 +230,12 @@ pub(crate) fn resolve_for_kind(
                 // THE SAME THREE ANSWERS THE FLAG TAKES, in the same order, so
                 // reading `--for runner` in a script and picking "An unattended
                 // runner" here are visibly the same choice. The third answer is
-                // what `ephemeral mint` used to be a separate verb for: an
-                // unattended machine is not a member, it holds a temporary key.
+                // what `ephemeral mint` used to be a separate verb for: a key
+                // any device joins with when no one is at it.
                 let choices = vec![
                     "Another device I own \u{b7} it becomes one of your devices".to_string(),
                     "Someone else's device \u{b7} you send each other files".to_string(),
-                    "A join key \u{b7} a device joins on its own, until the key ends".to_string(),
+                    "A join key \u{b7} a device joins with no one at it".to_string(),
                 ];
                 match codeentry::pick("WHO IS IT FOR", &choices)? {
                     Some(0) => Ok(("device".to_string(), None)),

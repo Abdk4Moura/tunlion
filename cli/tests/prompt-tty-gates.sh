@@ -9,7 +9,7 @@
 # below read the pane AND its history.
 #   P0  control: this tmux does push a cleared screen into history, so P1-P4
 #       can see a prompt redrawn into the scrollback
-#   P1  `T=$(tunlion key create ...)`: one recovery-phrase prompt, nothing
+#   P1  `T=$(tunlion join-key create ...)`: one recovery-phrase prompt, nothing
 #       typed shown, and stdout (T) is the token and nothing else
 #   P2  the same prompt with stdout on the terminal: one prompt, nothing typed
 #       shown, the token printed once
@@ -45,7 +45,7 @@ mkdir -p "$WORK/bin" "$WORK/home"
 ln -s "$BIN" "$WORK/bin/tunlion"
 
 # Two owner stores: H signs with the phrase only, V also holds an owner key
-# on the device, so key create asks "[Y/n]" first.
+# on the device, so join-key create asks "[Y/n]" first.
 store() { # store NAME [setup flags...]
   local d="$WORK/$1"
   env HOME="$WORK/home" TUNLION_CONFIG_DIR="$d" "$BIN" init --name "pt-$1" --recovery-file "$WORK/$1.rec" --yes --no-background \
@@ -97,7 +97,7 @@ wait_for() { # wait_for REGEX SECONDS
 # Checks read the raw capture; only what is printed is redacted (a phrase
 # word can be part of the prompt's own text, "own" in "owner key").
 count() { raw | grep -cF -- "$1"; }
-KC="tunlion key create --group ci --reusable --expires 1d"
+KC="tunlion join-key create --group ci --reusable --expires 1d"
 PROMPT="Enter 12-word recovery phrase:"
 
 echo "== P0: control, a cleared top row goes to the history here"

@@ -9,7 +9,7 @@
 //! - `requests --json`: the asks, the signed requests (#964,
 //!   `access_requests`) and what ends soon (`crate::model`);
 //! - `reach NAME --json`: Check now;
-//! - `owner list --json`, `pending list --json`, `keys --json`: the Fleet
+//! - `owner list --json`, `pending list --json`, `join-keys --json`: the Fleet
 //!   page, read-only;
 //! - `set --json`: every setting, for the curated rows and Advanced.
 //!
@@ -667,7 +667,7 @@ pub fn key_error(said: &str, group: &str) -> String {
     if l.contains("cancel") {
         "Not made: the prompt was cancelled. Nothing was created.".into()
     } else if l.contains("only with touch id") {
-        format!("Touch ID isn't set up for your owner key here, so the key is made at a terminal:  tl key create --group {}", sh_quote(group))
+        format!("Touch ID isn't set up for your owner key here, so the key is made at a terminal:  tl join-key create --group {}", sh_quote(group))
     } else {
         format!("No join key was made: {}", said_line(said))
     }
@@ -889,7 +889,7 @@ pub struct Fleet {
     pub here: bool,
     pub lines: Vec<(String, String, String)>,
     /// The groups each device joined into, from the join keys it used
-    /// (`keys --json`: a key's groups and the devices that used it).
+    /// (`join-keys --json`: a key's groups and the devices that used it).
     pub members: Vec<(String, Vec<String>)>,
 }
 
@@ -900,7 +900,7 @@ impl Fleet {
     }
 }
 
-/// From `owner list --json`, `pending list --json` and `keys --json`.
+/// From `owner list --json`, `pending list --json` and `join-keys --json`.
 /// Groups are the join keys' groups (a key names the groups its devices
 /// join); the rules ("Who can do what") arrive with #964, and until then
 /// that line is left out.

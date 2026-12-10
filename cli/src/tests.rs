@@ -5384,8 +5384,9 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
     let listed: &[(&str, &str, usize, Option<&str>)] = &[
         // Fleet dialer used by exec and l2.
         ("cli/src/l2.rs", hello, 1, Some("own_device")),
-        // Daemon fleet-hello arm (current, then retired candidates).
-        ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", hello, 2, Some("is_own_device(")),
+        // Daemon fleet-hello arm (current, then retired candidates): the guard
+        // checks the overlay key and this device's own certificate key.
+        ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", hello, 2, Some(concat!("is_own", "_hello("))),
         // Daemon l3-announce arm (its ChannelReady replay verifies the same
         // parsed value; covered by the peerloop source-order test).
         ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", announce, 1, Some("is_own_device(")),

@@ -734,7 +734,7 @@ mod tests {
         assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[], now).is_err());
         assert!(attach_intro(&mut g, ps.store(), ps.local_state(), me, false, &[paired], now).is_ok());
 
-        // A runner that joined with an auth key in group `ci`, through the
+        // A runner that joined with a join key in group `ci`, through the
         // real redemption. The hint names it by the group the key-member
         // lookup reports; the command, parsed by the real CLI, grants shell
         // on EVERY device in that group, so a second runner on the same key

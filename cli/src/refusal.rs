@@ -44,7 +44,7 @@ pub(crate) fn with_reinvite_for(mut r: Refusal, idev: Option<&[u8; 32]>) -> Refu
 /// caller in this module keeps the same rule.
 pub(crate) use filament_peerloop::consent::word;
 
-/// The device that joined this mesh with an auth key and is named `peer`
+/// The device that joined this mesh with a join key and is named `peer`
 /// here (its key name, as `devices` lists it), if `peer` is one.
 fn key_member(peer: &str) -> Option<filament_peerloop::authkey_access::KeyMember> {
     crate::device_names::key_members_here()
@@ -60,10 +60,10 @@ pub(crate) struct PeerFacts {
     /// This device and `peer` are both members of this device's mesh, so an
     /// owner-proof grant between them counts. A device that is only paired
     /// with `peer` is not: a grant for it is made under the pairing, on
-    /// `peer`. A device that joined with an auth key is a member like an
+    /// `peer`. A device that joined with a join key is a member like an
     /// enrolled one.
     pub in_mesh: bool,
-    /// The groups of the auth key `peer` joined with, if it joined with one.
+    /// The groups of the join key `peer` joined with, if it joined with one.
     pub key_groups: Option<Vec<String>>,
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn shell_remedy_command(peer: &str) -> String {
 }
 
 /// How a grant command names `peer` as its target: a device that joined
-/// with an auth key in exactly one group by that group (a runner's name lasts
+/// with a join key in exactly one group by that group (a runner's name lasts
 /// only as long as the runner); any other device by the name it has here,
 /// including a key-joined one in several groups, where picking one would be
 /// a guess. Both are names `grant` resolves; never a key, never a
@@ -285,7 +285,7 @@ pub(crate) fn remedy_for(
         // would wipe it. The owner restores access, or a new runner joins.
         Code::MembershipEnded => (
             format!(
-                "what this access rested on has ended on '{peer}': a membership through an auth key (the device left, its key expired or its admission lapsed), an enrolment, or an introduction. Nothing on this device needs to change. A runner that left does not come back: start a new one from a fresh config directory. Otherwise its owner can grant access again with owner proof."
+                "what this access rested on has ended on '{peer}': a membership through a join key (the device left, its key expired or its admission lapsed), an enrolment, or an introduction. Nothing on this device needs to change. A runner that left does not come back: start a new one from a fresh config directory. Otherwise its owner can grant access again with owner proof."
             ),
             None,
         ),

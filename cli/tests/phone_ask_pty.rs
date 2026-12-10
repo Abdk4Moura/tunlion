@@ -5,7 +5,7 @@
 //!   cargo test --features test-hooks --test phone_ask_pty -- --nocapture
 //!
 //! Each case sets up an owner store offline (`init`, `setup`), then runs
-//! `tunlion key create`, an owner-proof action a passkey may sign, so the
+//! `tunlion join-key create`, an owner-proof action a passkey may sign, so the
 //! phone is asked first. The scripted phone logs each call (start NN,
 //! withdraw, published) to a file the test reads.
 //!
@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_tunlion");
-const KC: [&str; 6] = ["key", "create", "--group", "ci", "--expires", "1d"];
+const KC: [&str; 6] = ["join-key", "create", "--group", "ci", "--expires", "1d"];
 
 struct Owner {
     dir: PathBuf,
@@ -365,7 +365,7 @@ fn t6_a_pipe_sends_no_ask_and_prints_one_line() {
     println!("----- T6 piped -----\n{stderr}-----");
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(o.calls().is_empty(), "an ask was sent from a pipe: {:?}", o.calls());
-    let line = "This needs your approval, and nobody is at this terminal to ask your phone. Run it in a terminal:  tunlion key create --group ci --expires 1d";
+    let line = "This needs your approval, and nobody is at this terminal to ask your phone. Run it in a terminal:  tunlion join-key create --group ci --expires 1d";
     assert_eq!(stderr.matches(line).count(), 1, "{stderr}");
     assert!(!stderr.contains('\u{1b}') && !stderr.contains('\r'), "{stderr:?}");
 }
@@ -412,7 +412,7 @@ fn t8_a_served_session_never_asks_the_phone() {
     let out = o.command(&args, &s).env("TUNLION_REMOTE_SESSION", "1").stdin(Stdio::null()).output().unwrap();
     assert_ne!(out.status.code(), Some(0));
     assert!(o.calls().is_empty(), "a served session asked the phone: {:?}", o.calls());
-    // At a terminal too: `key create` refuses a served session before any
+    // At a terminal too: `join-key create` refuses a served session before any
     // prompt (#1112), so the phone is never reached.
     let mut t = Term::start(&o, &s, &KC, 100, &[("TUNLION_REMOTE_SESSION", "1")]);
     assert!(t.wait_for("never from a remote session", 20), "{}", t.text());

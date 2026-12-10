@@ -1838,11 +1838,11 @@ mod tests {
     /// secret (owner proof takes no secret argument).
     #[test]
     fn the_pipe_line_is_prose_then_a_command_that_parses() {
-        let args: Vec<String> = ["key", "create", "--group", "ci", "--reusable", "--no-interactive"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["join-key", "create", "--group", "ci", "--reusable", "--no-interactive"].iter().map(|s| s.to_string()).collect();
         let line = no_terminal_line(&args);
         assert_eq!(
             line,
-            "This needs your approval, and nobody is at this terminal to ask your phone. Run it in a terminal:  tunlion key create --group ci --reusable"
+            "This needs your approval, and nobody is at this terminal to ask your phone. Run it in a terminal:  tunlion join-key create --group ci --reusable"
         );
         let cmd = line.split("  ").nth(1).unwrap();
         let argv: Vec<&str> = cmd.split(' ').collect();
@@ -1892,7 +1892,7 @@ mod tests {
         lines.extend([Way::Phone, Way::Chip, Way::OwnerKey, Way::Phrase].map(|w| way_label(w).to_string()));
         lines.push(CANCELLED_LINE.to_string());
         lines.push(NOT_CLAIMED_LINE.to_string());
-        lines.push(no_terminal_line(&["key".into(), "create".into(), "--group".into(), "ci".into()]));
+        lines.push(no_terminal_line(&["join-key".into(), "create".into(), "--group".into(), "ci".into()]));
         let acronyms = ["PC", "ID", "USB", "VPN", "SSH", "DNS", "IP", "OS"];
         for l in &lines {
             assert!(!l.contains('\u{2014}') && !l.contains(" \u{2013} "), "em dash: {l}");
