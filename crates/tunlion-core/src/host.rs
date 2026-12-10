@@ -1022,6 +1022,8 @@ impl RecvDaemon for CoreDaemon {
     fn daemon_alive(&self) -> Option<u32> {
         // A Core drives an engine only while it holds this root's `up.lock`
         // lease (`Core::prepare_engine`), so this process is the elected one.
+        // This relies on every daemon engine this Core builds being given its
+        // control slot (`with_control`); keep it so when adding engines.
         Some(std::process::id())
     }
     async fn start_proxy(
