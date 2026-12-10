@@ -1946,6 +1946,20 @@ pub fn mesh_label_of(store: &Store) -> Option<String> {
     Some(crate::dns::mesh_label(store.root()))
 }
 
+/// This mesh's names for its devices (`<device>.<name>`), read from the access
+/// store in `config_dir`: the mesh label, then the owner's optional local mesh
+/// name when it differs. The last one is the name devices are shown under.
+/// Empty before setup or a join, and when the store cannot be opened.
+pub fn mesh_names_in(config_dir: &Path, now: u64) -> Vec<String> {
+    if !PersistentAccessStore::exists(config_dir) {
+        return Vec::new();
+    }
+    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return Vec::new() };
+    let label = mesh_label_of(ps.store());
+    let alias = current_mesh_name(ps.store(), now).filter(|a| Some(a) != label.as_ref());
+    label.into_iter().chain(alias).collect()
+}
+
 fn is_membership_object(obj: &Object) -> bool {
     match obj {
         Object::Genesis { .. }

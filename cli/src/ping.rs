@@ -97,16 +97,12 @@ fn probe_tone(p: &Probe) -> Tone {
 /// (its route label, or the ICE pair's relayed flag), not a guess from the
 /// address.
 fn probe_from_warm(v: &Value) -> Probe {
-    let route = v["route"].as_str().unwrap_or("?").to_string();
-    let path = &v["path"];
+    let r = filament_peerloop::daemon_ctl::warm_reach(v);
     Probe::Warm {
-        relayed: is_relay(&route) || path["relay"].as_bool().unwrap_or(false),
-        route,
-        addr: path["remote"]
-            .as_str()
-            .or_else(|| v["remote_addr"].as_str())
-            .map(str::to_string),
-        rtt_ms: v["rtt_ms"].as_u64(),
+        relayed: r.relayed,
+        route: r.route,
+        addr: r.addr,
+        rtt_ms: r.rtt_ms,
     }
 }
 
@@ -368,7 +364,7 @@ fn emit_probe(p: &Probe, json_out: bool) {
 
 /// A relay/TURN path (no direct line of sight), the only case we tint amber.
 fn is_relay(route: &str) -> bool {
-    matches!(route, "relay" | "relayed")
+    filament_peerloop::daemon_ctl::is_relay_route(route)
 }
 
 /// Compact the doctor's address class for the one-line ping ("private (RFC1918)"

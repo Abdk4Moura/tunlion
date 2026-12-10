@@ -93,7 +93,7 @@ assert len(doc["device_pub"]) == 64, doc
 assert "filament-invite:" not in os.environ["JOINED"], "join leaked the token"
 # An own-device invitation: the app must ask, and nothing is recorded yet.
 q = doc["owner_consent"]
-assert q and '"alpha"' in q and "full control of this device" in q and q.endswith("[y/N]:"), doc
+assert q and '"alpha"' in q and "full control of this device" in q and q.endswith("Continue?") and "[y/N]" not in q, doc
 assert not os.path.exists(os.path.join(os.environ["DG"], "own-inviter.json")), "recorded before any answer"
 PY
 then

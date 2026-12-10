@@ -53,11 +53,22 @@ uniffi = { version = "0.32.2", default-features = false }
 # Instance-owned runtime + the engine's watch/join primitives. Types do not
 # cross the UniFFI boundary; the runtime lives inside `Core`.
 tokio = { version = "1.52.3", features = ["rt", "rt-multi-thread", "sync", "time", "net"] }
+# This phone's security chip as an owner key (owner_key.rs): the signed object
+# format, the owner verifier and the engine's credential view. All already in
+# the reduced graph through filament-peerloop; sha2 0.10 and base64 0.22 as
+# tunlion-owner-proof uses them.
+tunlion-objects = { path = "../tunlion-objects", version = "0.1.0" }
+tunlion-owner-proof = { path = "../tunlion-owner-proof", version = "0.1.0" }
+tunlion-access = { path = "../tunlion-access", version = "0.1.0" }
+sha2 = "0.10"
+base64 = "0.22"
 # Recovery words cross the FFI as a String: held in Zeroizing so they are wiped when dropped.
 zeroize = "1.8"
 
 [dev-dependencies]
 tempfile = "3"
+# A software P-256 key stands in for the Keystore key in owner_key tests.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 # `#[tokio::test]` only; the shipped cdylib does not enable the test macros.
