@@ -680,6 +680,53 @@ pub fn pick_opts(header: &str, items: &[String], opts: PickOpts<'_>) -> std::io:
     Ok(outcome)
 }
 
+/// How a live wait ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Waited<T> {
+    /// `tick` returned an answer.
+    Done(T),
+    /// Esc: step back without acting (C10).
+    Esc,
+    /// Ctrl-C.
+    Interrupted,
+}
+
+/// Keys pressed this soon after a live screen is first drawn are discarded,
+/// so a key typed while the command was starting never answers it (C12).
+pub(crate) const TYPEAHEAD_GUARD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// One live wait at a terminal: `tick` runs at once and then every `every`
+/// (it redraws its own lines, the live block, and returns `Some` when the
+/// wait is over); Esc and Ctrl-C end it. Every other key is ignored. The
+/// terminal is ALWAYS restored, as by the picker.
+pub(crate) fn wait_live<T>(every: std::time::Duration, mut tick: impl FnMut() -> Option<T>) -> std::io::Result<Waited<T>> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    let _guard = RawGuard::enable_inline()?;
+    let drawn = std::time::Instant::now();
+    loop {
+        if let Some(t) = tick() {
+            return Ok(Waited::Done(t));
+        }
+        let until = std::time::Instant::now() + every;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() || !event::poll(left)? {
+                break;
+            }
+            let Event::Key(k) = event::read()? else { continue };
+            if k.kind == KeyEventKind::Release || drawn.elapsed() < TYPEAHEAD_GUARD {
+                continue;
+            }
+            match k.code {
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(Waited::Interrupted),
+                KeyCode::Char('\u{3}') => return Ok(Waited::Interrupted),
+                KeyCode::Esc => return Ok(Waited::Esc),
+                _ => {}
+            }
+        }
+    }
+}
+
 pub fn run(prompt: &str, mode: Mode, prefill: &str, auto_nameplate: &str) -> std::io::Result<Outcome> {
     use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 

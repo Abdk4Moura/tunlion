@@ -23,6 +23,12 @@ interface TunlionCore {
      */
     suspend fun joinInvitation(bytes: ByteArray, name: String): CoreJoinOutcome
     /**
+     * Join a mesh with a join key (`tlk_...`), given as bytes so the caller's copy can be wiped.
+     * The same outcome as [joinInvitation]; a key join never carries an owner question.
+     */
+    suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome =
+        CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this build can't join with a key"))
+    /**
      * The person's answer to the join's consent question, bound to that join by its
      * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything
      * else, including leaving the screen, is a no.
@@ -206,6 +212,8 @@ data class CoreStatus(
     val identityLoaded: Boolean = false,
     val deviceName: String? = null,
     val fingerprint: String? = null,
+    /** The core's membership: a joined phone has no owner fingerprint but is set up. */
+    val membership: CoreMembership = CoreMembership.NONE,
     val engineRunning: Boolean = false,
     val engineLinked: Boolean = false,
     val devices: List<CoreDevice> = emptyList(),
@@ -226,6 +234,7 @@ data class CoreStatus(
     val identityState: CoreIdentityState get() = when {
         !statusLoaded -> CoreIdentityState.LOADING
         fingerprint != null -> CoreIdentityState.LOCAL
+        membership != CoreMembership.NONE -> CoreIdentityState.JOINED
         devices.isNotEmpty() -> CoreIdentityState.JOINED
         else -> CoreIdentityState.BLANK
     }
@@ -423,3 +432,10 @@ enum class CoreErrorKind {
 
 /** A join's owner question still waiting, with the join it belongs to. */
 data class CorePendingConsent(val devicePub: String, val question: String)
+
+/** Mirror of the core's `Membership`: what this device is part of, from its own stores. */
+enum class CoreMembership { NONE, JOINED, MEMBER }
+
+/** Whether this phone is set up: an owner identity, a membership, or devices it knows. Pure. */
+internal fun identityLoadedFrom(fingerprint: String?, membership: CoreMembership, hasDevices: Boolean): Boolean =
+    fingerprint != null || membership != CoreMembership.NONE || hasDevices

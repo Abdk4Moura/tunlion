@@ -258,7 +258,7 @@ impl OverlayKey {
     }
 
     /// The overlay announce identity, for the mesh/fleet features.
-    #[cfg(feature = "mesh")]
+    #[cfg(any(feature = "mesh", feature = "fleet"))]
     pub fn identity(&self) -> Result<filament_overlay::Identity> {
         filament_overlay::Identity::from_pkcs8(&self.load_pkcs8()?)
     }
