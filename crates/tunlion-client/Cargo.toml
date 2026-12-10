@@ -13,8 +13,12 @@ repository = "https://github.com/Abdk4Moura/tunlion"
 description = "tunlion client for the local daemon's control socket"
 
 [dependencies]
-anyhow = "1.0.102"
 serde_json = "1.0.150"
+
+# The control socket is a unix-domain socket; elsewhere every call answers
+# "no daemon" and needs neither.
+[target.'cfg(unix)'.dependencies]
+anyhow = "1.0.102"
 tokio = { version = "1.52.3", features = ["net", "io-util", "time"] }
 
 [dev-dependencies]
