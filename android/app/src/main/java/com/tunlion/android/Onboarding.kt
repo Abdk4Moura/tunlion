@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.Icon
@@ -167,3 +168,61 @@ internal fun NoticeBand(text: String, onDismiss: () -> Unit) {
 }
 
 private fun Int.sp() = androidx.compose.ui.unit.TextUnit(this.toFloat(), androidx.compose.ui.unit.TextUnitType.Sp)
+
+/** The secondary action: a hairline outline, ink text, the primary button's height. */
+@Composable
+internal fun SecondaryButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
+    val tl = LocalTl.current
+    Box(Modifier.fillMaxWidth().heightIn(min = 50.dp).clip(Radii.control).border(1.dp, tl.rule, Radii.control)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick), contentAlignment = Alignment.Center) {
+        Text(text, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = if (enabled) tl.ink else tl.sub)
+    }
+}
+
+/**
+ * A field in the app's language: its label above, a surface with one hairline
+ * that turns ink when focused and red with an error line when wrong.
+ */
+@Composable
+internal fun TlField(value: String, onValue: (String) -> Unit, label: String, enabled: Boolean = true, error: String? = null,
+    mono: Boolean = false, keyboard: androidx.compose.foundation.text.KeyboardOptions = androidx.compose.foundation.text.KeyboardOptions.Default) {
+    val tl = LocalTl.current
+    val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val focused by interaction.collectIsFocusedAsState()
+    val line = when { error != null -> tl.bad; focused -> tl.ink; else -> tl.rule }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, style = TlType.small, color = tl.sub, modifier = Modifier.padding(start = 4.dp))
+        androidx.compose.foundation.text.BasicTextField(value, onValue, enabled = enabled, singleLine = true, interactionSource = interaction,
+            textStyle = (if (mono) TlType.mono.copy(fontSize = 17.sp()) else TlType.body.copy(fontSize = 16.sp())).copy(color = tl.ink),
+            cursorBrush = androidx.compose.ui.graphics.SolidColor(tl.ink), keyboardOptions = keyboard,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = label; if (error != null) this.error(error) },
+            decorationBox = { inner ->
+                Box(Modifier.fillMaxWidth().heightIn(min = 52.dp).background(tl.surf, Radii.control)
+                    .border(if (focused || error != null) 1.5.dp else 1.dp, line, Radii.control)
+                    .padding(horizontal = 14.dp), contentAlignment = Alignment.CenterStart) { inner() }
+            })
+        if (error != null) Text(error, style = TlType.small, color = tl.bad, modifier = Modifier.padding(start = 4.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite })
+    }
+}
+
+/** The recovery words as a two-column grid of numbered cells, read down then across like the printed sheet. */
+@Composable
+internal fun WordGrid(phrase: String) {
+    val tl = LocalTl.current
+    val words = phrase.trim().split(Regex("\\s+"))
+    val half = (words.size + 1) / 2
+    Row(Modifier.fillMaxWidth().panel().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (column in 0 until 2) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (i in column * half until minOf(words.size, (column + 1) * half)) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 42.dp).background(tl.soft, Radii.control).padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("${i + 1}".padStart(2, ' '), style = TlType.mono.copy(fontSize = 12.sp()), color = tl.sub)
+                        Text(words[i], style = TlType.mono.copy(fontSize = 16.sp(), fontWeight = FontWeight.SemiBold), color = tl.ink)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -613,7 +613,7 @@ private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, o
         .semantics { stateDescription = if (checked) "Remember on" else "Remember off" }.padding(vertical = 8.dp))
 
 @Composable
-private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit) {
+internal fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit) {
     val tl = LocalTl.current
     // Two steps: the words, then a check of three of them (spec R-A). Same destination, so
     // FLAG_SECURE and the pending identity stay in force across both.
@@ -631,16 +631,7 @@ private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit)
         return
     }
     Title("Keep these words\nsomewhere safe.", "They recover your identity. They are shown only during setup and are never included in feedback captures.")
-    Column(Modifier.fillMaxWidth().soft(Radii.card).padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        phrase.split(" ").chunked(2).forEachIndexed { row, pair ->
-            Row(Modifier.fillMaxWidth()) {
-                pair.forEachIndexed { column, word ->
-                    Text("${row * 2 + column + 1}. $word", style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink,
-                        modifier = Modifier.weight(1f))
-                }
-            }
-        }
-    }
+    WordGrid(phrase)
     PrimaryButton(RecoveryStrings.WRITTEN, busy, onClick = { checking = true })
     PrintSheetAction(phrase)
     SecondaryText("Your identity is saved on this phone only after you confirm. Going back discards these words.")
