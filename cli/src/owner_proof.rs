@@ -305,6 +305,26 @@ pub(crate) fn build_batch_plan(
 
 /// One line for an object on a confirming screen, safe to print (see
 /// [`crate::access_target::shown`]).
+/// What the Touch ID prompt names for `obj`: the action itself, so one touch
+/// never approves something the person did not read. A join key names its
+/// groups, uses and end (`auth_keys::key_reason`); every other object its
+/// description, cleaned. Pure but for the local time zone.
+pub(crate) fn touch_reason(obj: &Object) -> String {
+    match obj {
+        Object::AuthKey { groups, uses, expires, ephemeral, .. } => {
+            crate::auth_keys::key_reason(groups, *uses, *expires, *ephemeral)
+        }
+        other => describe_object(other),
+    }
+}
+
+/// Sign `object` with this Mac's Touch ID key, the prompt naming it
+/// ([`touch_reason`]).
+pub(crate) fn sign_object_named(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
+    let reason = touch_reason(&object);
+    crate::touchid::sign_object_for(config_dir, object, verifier, &reason)
+}
+
 pub(crate) fn describe_object(obj: &Object) -> String {
     crate::access_target::shown(&describe_object_raw(obj))
 }
@@ -1590,7 +1610,7 @@ fn sign_with_owner_auth_for(
                         verifier,
                         touchid.is_some(),
                         || confirm_yes_no("  Confirm with Touch ID? [Y/n]: ", true),
-                        crate::touchid::sign_object,
+                        sign_object_named,
                     )? {
                         return Ok((signed, None));
                     }
@@ -1668,7 +1688,7 @@ fn phone_first_at_terminal(
     }
     others.push(Way::Phrase);
     let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
-    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet)
+    let chosen = crate::phone_ask::interactive(core, config_dir, payload, &others, &mut crate::phone_ask::TermUi, &vet, None)
         .map_err(crate::phone_ask::stop_error)?;
     match chosen {
         Chosen::Phone(Approval::Object(signed)) => Ok((signed, None)),
@@ -1676,7 +1696,7 @@ fn phone_first_at_terminal(
             Err(err(ExitKind::Denied, "refused: the phone answered for something else; nothing was signed"))
         }
         Chosen::Way(Way::Chip) => {
-            match prompt_touchid(config_dir, &object, verifier, touchid.is_some(), || Ok(true), crate::touchid::sign_object)? {
+            match prompt_touchid(config_dir, &object, verifier, touchid.is_some(), || Ok(true), sign_object_named)? {
                 Some(signed) => Ok((signed, None)),
                 // The failure line is printed; a cancelled presence prompt is
                 // a cancel, never a cue to offer a weaker key (C11).
@@ -1739,7 +1759,7 @@ fn phone_first_unattended(
     let watch = crate::phone_ask::ParentWatch::start();
     let vet = phone_vet(config_dir, self_dev.copied(), verifier, payload);
     let mut announce = |s: &crate::owner_ask_api::AskStarted| crate::ui::json_event(&crate::phone_ask::started_event(s));
-    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce) {
+    let outcome = match crate::phone_ask::unattended(core, config_dir, payload, std::thread::sleep, &|| watch.stopped(), &vet, &mut announce, None) {
         Ok(o) => o,
         Err(e) => match e.downcast_ref::<crate::phone_ask::Stopped>() {
             Some(crate::phone_ask::Stopped(code)) => crate::exit_codes::interrupted_exit(*code),
@@ -1756,7 +1776,7 @@ fn phone_first_unattended(
     // The next proof: this device's chip key, an OS prompt that asks a
     // person at every signature.
     if allow_touchid && offered_touchid_key(config_dir, ps, self_dev, verifier).is_some() {
-        return crate::touchid::sign_object(config_dir, object, verifier)
+        return sign_object_named(config_dir, object, verifier)
             .map(|signed| (signed, None))
             .map_err(|e| err(ExitKind::Denied, format!("refused: nothing was signed: {e:#}")));
     }
@@ -3306,7 +3326,7 @@ async fn add_touchid_key_cmd(
     // KEYDECL: the key's own declaration, signed by the key with one Touch ID
     // touch, made before the phrase is asked for so a refused prompt records
     // nothing. Its adder names this device and the same rank, so it counts.
-    let declaration = crate::touchid::sign_object(config_dir, obj.clone(), verifier)?;
+    let declaration = sign_object_named(config_dir, obj.clone(), verifier)?;
     let (signed, counter_upd) = sign_with_owner_auth(config_dir, ps, obj, auth, false, false, verifier)?;
     require_phrase_signed(ps.store(), &signed)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
@@ -5315,6 +5335,22 @@ mod tests {
         other.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: key.clone(), keep: vec![] })).unwrap();
         drop(other);
         assert!(vet(&approval, &rx).is_err(), "a key removed during the wait still counted");
+    }
+
+    /// Every Touch ID prompt names the action it approves: a join key its
+    /// groups, uses and end; any other object its description. No owner
+    /// proof path raises the unnamed prompt.
+    #[test]
+    fn every_touch_id_prompt_names_the_action() {
+        let key = Object::AuthKey { key_id: [1; 8], public: [2; 32], groups: vec!["ci".into()], uses: None, expires: 1_800_000_000, ephemeral: false };
+        let r = touch_reason(&key);
+        assert!(r.starts_with("make a join key for ci: any number of devices, until "), "{r}");
+        let enrol = Object::Enrol { device: [3; 32], until: None };
+        assert_eq!(touch_reason(&enrol), describe_object(&enrol));
+        assert!(!touch_reason(&enrol).is_empty());
+        let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
+        let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
+        assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");
     }
 
     fn sign_phrase(phrase: &RecoveryPhrase, obj: Object) -> Signed {
