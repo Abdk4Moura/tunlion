@@ -8,7 +8,7 @@ package com.tunlion.android
  * same normalisation as `filament_pair::norm_code`.
  */
 internal enum class JoinText {
-    /** Invitation text, including a join key made with "Make a join key" (a signed invitation). */
+    /** Invitation text, including one made for "An unattended device" (`add --for runner`). */
     INVITATION,
     /** A pairing code such as brave-otter-3141 (the code ceremony). */
     PAIRING_CODE,
