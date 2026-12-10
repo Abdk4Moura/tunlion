@@ -94,6 +94,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var showActions by rememberSaveable { mutableStateOf(false) }
     // A code or key join as one of the owner's devices, waiting on the owner's approval.
     var joinWaiting by rememberSaveable { mutableStateOf(false) }
+    // A join that finished with no question: the joined state, then Home.
+    var joinedDone by rememberSaveable { mutableStateOf(false) }
+    var joinedAs by rememberSaveable { mutableStateOf<JoinAs?>(null) }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     // This phone's security chip as an owner key: the core's word, read when Settings opens.
     var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
@@ -109,6 +112,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             "files" -> navigation.navigate(Screen.FILES.name)
             "connect" -> navigation.navigate(Screen.CONNECT.name)
             "join" -> navigation.navigate(Screen.PAIR.name)
+            "joined" -> { joinedAs = JoinAs.OWN_DEVICE; joinedDone = true; navigation.navigate(Screen.PAIR.name) }
             "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
             "settings" -> navigation.navigate(Screen.SETTINGS.name)
             "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
@@ -189,7 +193,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
 
     // A join that may carry the core's owner question. The question comes
     // first: nothing else is shown until the person answers it.
-    fun performJoin(join: suspend () -> CoreJoinOutcome) {
+    fun performJoin(joinAs: JoinAs? = null, join: suspend () -> CoreJoinOutcome) {
         if (busy) return
         busy = true
         notice = null
@@ -206,7 +210,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             navigate(Screen.CONSENT)
                         }
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
-                        if (question == null) navigate(Screen.HOME)
+                        if (question == null) { joinedAs = joinAs; joinedDone = true }
                     }
                     is CoreJoinOutcome.AwaitingApproval -> {
                         joinWaiting = true
@@ -363,16 +367,13 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 Spacer(Modifier.width(9.dp))
                 Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
-                IconButton(onClick = { showActions = true }) {
-                    Icon(Icons.Outlined.Menu, "Actions")
-                }
+                BarButton(Icons.Outlined.Menu, "Actions") { showActions = true }
             } else {
-                IconButton(onClick = {
+                BarButton(Icons.Outlined.ArrowBack, "Back", enabled = !busy) {
                     if (destination == Screen.CONSENT) leaveConsent()
                     else if (!busy) { notice = null; navigation.popBackStack() }
-                }, enabled = !busy) {
-                    Icon(Icons.Outlined.ArrowBack, "Back")
                 }
+                Spacer(Modifier.width(4.dp))
                 Text(when (destination) {
                     Screen.PAIR -> ""
                     Screen.FILES -> "Files"
@@ -385,25 +386,20 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                     Screen.CONNECT, Screen.INVITE -> ""
                     Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
                     else -> "Tunlion"
-                }, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                }, style = TlType.heading, color = LocalTl.current.ink)
             }
         }
-        HorizontalDivider(color = colors.outline)
+        HorizontalDivider(color = LocalTl.current.rule)
         }
     }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
             AnimatedVisibility(notice != null, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-                Row(Modifier.fillMaxWidth().background(colors.surfaceVariant).padding(start = 20.dp, end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text(notice.orEmpty(), style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f).padding(vertical = 12.dp).semantics { liveRegion = LiveRegionMode.Polite })
-                    IconButton(onClick = { notice = null }) { Icon(Icons.Outlined.Close, "Dismiss message") }
-                }
+                NoticeBand(notice.orEmpty()) { notice = null }
             }
-            if (busy && operation?.isActive == true) TextButton(onClick = {
+            if (busy && operation?.isActive == true) QuietLink("Cancel action") {
                 operation?.cancel()
                 notice = "Cancelled."
-            }) { Text("Cancel action") }
+            }
                 Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
                     .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
                     .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
@@ -429,7 +425,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     }
                                 }
                             } else if (!status.identityLoaded) {
-                                FirstConnection(onJoin = { navigate(Screen.PAIR) }, onSetup = { navigate(Screen.SETUP) })
+                                WelcomeScreen(onJoin = { navigate(Screen.PAIR) }, onSetup = { navigate(Screen.SETUP) })
                             } else {
                             StatusHero(status, enginePhase, busy, onChange = { turnOn ->
                                 if (turnOn) requestNotifications()
@@ -455,13 +451,14 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                             }
                         }
-                        Screen.PAIR -> JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
+                        Screen.PAIR -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
+                        else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
                             status.deviceName, openedInvitation, waitingForApproval = joinWaiting, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
-                                performJoin { core.joinCodeAs(code, name, joinAs) }
+                                performJoin(joinAs) { core.joinCodeAs(code, name, joinAs) }
                             }, onJoinKey = { token, name, joinAs ->
                                 requestNotifications()
-                                performJoin { core.joinKey(token, name, joinAs) }
+                                performJoin(joinAs) { core.joinKey(token, name, joinAs) }
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
@@ -470,26 +467,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
                             }, onWaitingDone = { joinWaiting = false; navigate(Screen.HOME) })
-                        Screen.SETUP -> {
-                            Title("Make this phone yours.", "Your identity lives on this phone. No account or sign-in.")
-                            Step("01", "Keep your recovery words", "Confirm them before the identity is saved.")
-                            Step("02", "Your identity stays here", "Stored privately on this phone, not on a server.")
-                            PrimaryButton("Create identity", busy = busy, onClick = {
-                                if (!busy) scope.launch {
-                                    busy = true
-                                    try {
-                                        recoveryWords = core.prepareIdentity()
-                                        navigate(Screen.RECOVERY)
-                                    } catch (error: Exception) {
-                                        core.discardIdentity()
-                                        notice = "Could not prepare an identity. Nothing has been saved."
-                                    } finally { busy = false }
-                                }
-                            })
-                            TextButton(onClick = { navigate(Screen.PAIR) }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
-                                Text("I already have a code")
+                        Screen.SETUP -> SetupIntro(busy, onCreate = {
+                            if (!busy) scope.launch {
+                                busy = true
+                                try {
+                                    recoveryWords = core.prepareIdentity()
+                                    navigate(Screen.RECOVERY)
+                                } catch (error: Exception) {
+                                    core.discardIdentity()
+                                    notice = "Could not prepare an identity. Nothing has been saved."
+                                } finally { busy = false }
                             }
-                        }
+                        }, onHaveCode = { navigate(Screen.PAIR) })
                         Screen.RECOVERY -> {
                             val phrase = recoveryWords
                             if (phrase == null) {
@@ -618,27 +607,6 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     BackHandler(enabled = busy) { }
 }
 
-
-@Composable
-private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
-    val tl = LocalTl.current
-    // The mark settles in once, then stays still (the desktop's one pulse is for waiting only).
-    var shown by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { shown = true }
-    val rise by animateFloatAsState(if (shown) 1f else 0f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow), label = "rise")
-    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Column(Modifier.fillMaxWidth().panel().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            TunlionMark(Modifier.size(44.dp).graphicsLayer { alpha = rise; scaleX = 0.85f + 0.15f * rise; scaleY = scaleX })
-            Text("Your devices,\nwith no account.", style = TlType.display, color = tl.ink)
-            Text("Set this phone up as your first device, or join with a code or an invitation.", style = TlType.body, color = tl.sub)
-        }
-        PrimaryButton("I have a code or an invitation", onClick = onJoin)
-        OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-            shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Set up this phone as my first device", color = tl.ink) }
-        Text("No account. Nothing uploaded to a cloud drive.", style = TlType.small, color = tl.sub,
-            modifier = Modifier.padding(horizontal = 4.dp))
-    }
-}
 
 private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) =
     this.then(Modifier.clickable(enabled = enabled, role = Role.Checkbox) { onChange(!checked) }
