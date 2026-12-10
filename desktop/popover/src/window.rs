@@ -14,8 +14,9 @@
 //! system terminal running `tl shell NAME` (Q4). No daemon API, no second
 //! reader of tunlion's files, no second signer.
 
+use crate::bridge;
 use crate::window_model as wm;
-use crate::{AppWindow, AskRow, Choice, DeviceItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, SettingRow, WhoPart, model};
+use crate::{AppWindow, AskRow, Choice, DeviceItem, SideItem, EndingRow, Fact, FleetRow, HereRow, Override, PlainRow, SettingRow, WhoPart, model};
 use serde_json::Value;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
@@ -78,6 +79,22 @@ pub struct State {
     /// `devices NAME --json` (#964) for the device shown, when the CLI has it.
     view: Option<(String, Value)>,
     check: HashMap<String, (i32, String)>,
+    /// The round trip the last Check connection measured, by device.
+    rtt: HashMap<String, u64>,
+    /// The sidebar's folds: your offline devices, temporary devices.
+    off_open: bool,
+    temp_open: bool,
+    /// Turning lockdown off is waiting for the owner's approval: on this
+    /// device (None) or on another of yours.
+    lock_busy: Option<Option<String>>,
+    /// The join key just made, until its sheet closes (bridge::join_key:
+    /// never logged; its bytes are wiped on drop).
+    join_key: Option<bridge::join_key::JoinKey>,
+    /// The key's copy on the clipboard, cleared after a minute (or when the
+    /// window closes) if the clipboard still holds it.
+    clip: Option<crate::secret_clip::Stamp>,
+    /// `set lockdown on` is under way: a second press waits.
+    lock_on_busy: bool,
     pinned: Option<i32>,
     focus: Option<i32>,
     /// Updated in place, so a row's controls keep their focus on a refresh.
@@ -166,6 +183,13 @@ impl State {
             filter: String::new(),
             view: None,
             check: HashMap::new(),
+            rtt: HashMap::new(),
+            off_open: false,
+            temp_open: false,
+            lock_busy: None,
+            join_key: None,
+            clip: None,
+            lock_on_busy: false,
             pinned: None,
             focus: None,
             asks: Rc::new(VecModel::default()),
@@ -209,25 +233,30 @@ impl State {
     }
 
     fn is_device(&self) -> bool {
-        !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings")
+        !matches!(self.sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !self.is_group()
     }
 
-    /// The sidebar's order, for Up and Down.
+    /// A group of join-key members is shown (`group:...`).
+    fn is_group(&self) -> bool {
+        self.sel.starts_with("group:")
+    }
+
+    /// The sidebar, as the devices view orders it.
+    fn sidebar(&self) -> wm::Sidebar {
+        wm::sidebar(&self.devices, &self.filter, self.now)
+    }
+
+    /// The sidebar's order, for Up and Down: what is shown, folds included
+    /// only when open (a filter opens them).
     fn order(&self) -> Vec<String> {
         let mut o: Vec<String> = ["requests", "activity", "this"].map(String::from).to_vec();
-        let (mine, people) = self.shown_devices();
-        o.extend(mine.iter().chain(people.iter()).map(|d| d.name.clone()));
+        let all = !self.filter.is_empty();
+        o.extend(self.sidebar().order(self.off_open || all, self.temp_open || all));
         if self.fleet.here {
             o.push("fleet".into());
         }
         o.push("settings".into());
         o
-    }
-
-    /// The devices the filter leaves, yours then people, alphabetical.
-    fn shown_devices(&self) -> (Vec<&wm::Device>, Vec<&wm::Device>) {
-        let f = self.filter.to_lowercase();
-        self.devices.iter().filter(|d| f.is_empty() || d.name.to_lowercase().contains(&f)).partition(|d| wm::is_mine(d))
     }
 
     /// Is the asker one of your devices or a person (None: not known here).
@@ -278,17 +307,90 @@ fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
     let status = wm::status_line(d, now);
     let line = wm::row_line(d);
     DeviceItem {
-        name: d.name.clone().into(),
+        // The key addresses the device by its whole name; the drawn name is
+        // cleaned, and a marked row says why it may look like another.
+        key: d.name.clone().into(),
+        name: d.shown().into(),
         online: match d.online {
             Some(true) => 1,
             Some(false) => 0,
             None => -1,
         },
         person: !wm::is_mine(d),
-        spoken: format!("{}, {status}, {line}", d.name).into(),
-        line: line.into(),
+        kind: if wm::is_mine(d) { 0 } else { 1 },
+        warn: d.lockdown == Some(true),
+        spoken: format!("{}, {status}, {line}", d.shown()).into(),
+        line: d.mark.clone().unwrap_or(line).into(),
         right: wm::short_status(d, now).into(),
         chip: wm::end_chip(d, now).into(),
+    }
+}
+
+/// The sidebar as one list: headings, folds and rows, in the devices
+/// view's order, this device first. A filter opens the folds.
+fn side_items(s: &State) -> Vec<SideItem> {
+    let sb = s.sidebar();
+    let all = !s.filter.is_empty();
+    let head = |t: &str| SideItem { kind: 0, text: t.into(), ..Default::default() };
+    let row = |r: &wm::SideRow| SideItem { kind: 2, device: side_item(r), ..Default::default() };
+    let fold = |key: &str, text: String, open: bool, count: String| SideItem { kind: 1, text: text.into(), fold: key.into(), open, count: count.into(), ..Default::default() };
+    let mut out = vec![head("Your devices")];
+    if all.then(|| s.me.to_lowercase().contains(&s.filter.to_lowercase())).unwrap_or(true) {
+        let version_ok = s.running;
+        let lock = wm::value_of(&s.settings, "lockdown").is_some_and(|x| x.value == "on");
+        let right = if lock { "locked down".to_string() } else if version_ok { crate::lower_first(&s.here) } else { "not running".into() };
+        out.push(SideItem {
+            kind: 2,
+            device: DeviceItem {
+                key: "this".into(),
+                name: s.me.clone().into(),
+                online: if s.running { 1 } else { 0 },
+                warn: lock,
+                spoken: format!("{}, {}, {right}", s.here, s.me).into(),
+                right: right.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    out.extend(sb.own.iter().map(row));
+    if !sb.own_off.is_empty() {
+        if !all {
+            out.push(fold("off", format!("{} offline", sb.own_off.len()), s.off_open, String::new()));
+        }
+        if s.off_open || all {
+            out.extend(sb.own_off.iter().map(row));
+        }
+    }
+    if !sb.temp.is_empty() {
+        if !all {
+            out.push(fold("temp", "Temporary devices".into(), s.temp_open, sb.temp.len().to_string()));
+        }
+        if s.temp_open || all {
+            out.extend(sb.temp.iter().map(row));
+        }
+    }
+    for (t, rows) in [("People", &sb.people), ("Paired", &sb.paired), ("Needs review", &sb.review)] {
+        if !rows.is_empty() {
+            out.push(head(t));
+            out.extend(rows.iter().map(row));
+        }
+    }
+    out
+}
+
+fn side_item(r: &wm::SideRow) -> DeviceItem {
+    DeviceItem {
+        key: r.key.clone().into(),
+        name: r.name.clone().into(),
+        online: r.online,
+        person: r.kind == 1,
+        kind: r.kind,
+        warn: r.warn,
+        line: r.line.clone().into(),
+        right: r.right.clone().into(),
+        chip: r.chip.clone().into(),
+        spoken: r.spoken.clone().into(),
     }
 }
 
@@ -506,14 +608,21 @@ fn render_asks(ui: &AppWindow, s: &State) {
 }
 
 fn render_sidebar(ui: &AppWindow, s: &State) {
-    let (mine, people) = s.shown_devices();
-    sync(ui.get_mine(), mine.iter().map(|d| device_item(d, s.now)).collect(), |m| ui.set_mine(m));
-    sync(ui.get_people(), people.iter().map(|d| device_item(d, s.now)).collect(), |m| ui.set_people(m));
+    let side = side_items(s);
+    ui.set_side_empty(!s.filter.is_empty() && side.iter().all(|i| i.kind != 2));
+    sync(ui.get_side(), side, |m| ui.set_side(m));
+    ui.set_is_group(s.is_group());
     let version = wm::version(&s.status);
     ui.set_me(s.me.clone().into());
     ui.set_this_word(s.here.clone().into());
     ui.set_this_lower(crate::lower_first(&s.here).into());
     ui.set_me_line(if s.running { format!("tunlion {version} · running").replace("tunlion  ·", "tunlion ·") } else { "tunlion not running".into() }.into());
+    // This device's own lockdown, from `set --json` (-1 not read yet).
+    ui.set_me_lock(match wm::value_of(&s.settings, "lockdown").map(|x| x.value.as_str()) {
+        Some("on") => 1,
+        Some(_) => 0,
+        None => -1,
+    });
     let mine_all: Vec<&wm::Device> = s.devices.iter().filter(|d| wm::is_mine(d)).collect();
     let online = mine_all.iter().filter(|d| d.online == Some(true)).count();
     let mut sub = vec![os_word().to_string()];
@@ -586,6 +695,11 @@ fn render_device(ui: &AppWindow, s: &State) {
     });
     ui.set_device(device_item(&d, s.now));
     ui.set_device_status(wm::status_line(&d, s.now).into());
+    let rtt = s.rtt.get(&d.name).copied();
+    sync(ui.get_device_glance(), wm::glance(&d, rtt, s.now).iter().map(fact).collect(), |m| ui.set_device_glance(m));
+    sync(ui.get_device_addrs(), wm::addresses(&d).iter().map(fact).collect(), |m| ui.set_device_addrs(m));
+    ui.set_device_lock(d.lockdown == Some(true));
+    ui.set_lock_busy(s.lock_busy.as_ref().is_some_and(|x| x.as_deref() == Some(d.name.as_str())));
     let their_device = s.preview_str(&format!("/people/{}", d.name));
     ui.set_device_sub(
         if person {
@@ -603,13 +717,14 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_can_folders(can("mount"));
     let terminal = if cfg!(target_os = "macos") { "Terminal" } else { "a terminal" };
     let (kind, why, cmd) = if off {
-        (1, format!("{} is offline, so these wait until it is back.", d.name), String::new())
+        (1, format!("{} is offline, so these wait until it is back.", d.shown()), String::new())
     } else if person {
-        if can("transfer") { (0, String::new(), String::new()) } else { (1, format!("{} hasn't let {} send files.", d.name, crate::lower_first(&s.here)), String::new()) }
+        if can("transfer") { (0, String::new(), String::new()) } else { (1, format!("{} hasn't let {} send files.", d.shown(), crate::lower_first(&s.here)), String::new()) }
     } else if !can("shell") {
-        (2, format!("You can't open a shell on {}.", d.name), String::new())
+        (2, format!("You can't open a shell on {}.", d.shown()), String::new())
     } else {
-        (3, format!("Open a shell starts {terminal} with"), format!("tl shell {}", d.name))
+        // A name with hidden characters is never printed as a command.
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tl shell {}", d.name) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -623,15 +738,15 @@ fn render_device(ui: &AppWindow, s: &State) {
         {
             grant_line = 0;
             lines.push(PlainRow {
-                subj: d.name.clone().into(),
+                subj: d.shown().into(),
                 obj: g["on"].as_str().unwrap_or("").into(),
                 caps: model::cap_word(g["cap"].as_str().unwrap_or("")).into(),
                 extra: "".into(),
                 chip: wm::until_word(until, s.now).into(),
             });
         }
-        lines.push(PlainRow { subj: d.name.clone().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
-        lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.name.clone()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
+        lines.push(PlainRow { subj: d.shown().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
+        lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.shown()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
         ui.set_grant_remote(true);
     } else {
         let p = wm::plain_lines(&d, &s.here, theirs.as_deref(), s.now);
@@ -661,8 +776,8 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_reach(
         if person && !off {
             match d.route.as_deref() {
-                Some("relay") => format!("{} is online through the relay: it works, but slower.", d.name),
-                _ => format!("{} is reachable directly.", d.name),
+                Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
+                _ => format!("{} is reachable directly.", d.shown()),
             }
         } else {
             wm::reach_sentence(&d, &s.here, s.running, paused, s.now)
@@ -674,7 +789,9 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_check_text(text.into());
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
     sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
-    ui.set_menu_cmds(list(wm::device_commands(&d.name, person).into_iter().map(SharedString::from).collect()));
+    // No command to copy for a name with hidden characters.
+    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(&d.name, person) };
+    ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
     // The ask pinned on top, from Details.
     let pinned = s.pinned.and_then(|k| card_rows(s).into_iter().find(|a| a.id == k && a.peer.as_str() == d.name));
     ui.set_pinned(pinned.is_some());
@@ -686,6 +803,27 @@ fn render_device(ui: &AppWindow, s: &State) {
         ui.set_pinned_cmd(cmd.into());
         ui.set_pinned_ask(a);
     }
+}
+
+/// A group of join-key members: its label, what it is, and each member by
+/// its key name (the only name it has; folded, as `devices -v` lists them).
+fn render_group(ui: &AppWindow, s: &State) {
+    let g = wm::key_groups(&s.devices).into_iter().find(|g| g.key == s.sel);
+    ui.set_group_title(g.as_ref().map(wm::KeyGroup::label).unwrap_or_else(|| "No devices".into()).into());
+    ui.set_group_sub(
+        match &g {
+            Some(g) if g.temporary => format!("{}. Temporary: each one is removed when it ends.", crate::upper_first(&g.detail())),
+            Some(g) => format!("{}.", crate::upper_first(&g.detail())),
+            None => "These devices are no longer listed here.".into(),
+        }
+        .into(),
+    );
+    let members: Vec<Fact> = g
+        .iter()
+        .flat_map(|g| g.members.iter())
+        .map(|m| Fact { label: m.shown().into(), value: wm::status_line(m, s.now).into() })
+        .collect();
+    sync(ui.get_group_members(), members, |m| ui.set_group_members(m));
 }
 
 fn render_fleet(ui: &AppWindow, s: &State) {
@@ -759,7 +897,7 @@ fn render_settings(ui: &AppWindow, s: &State) {
     ui.set_term_picked(terms.iter().position(|(v, _)| *v == picked).unwrap_or(0) as i32);
     ui.set_terminal_choices(list(terms.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()));
     sync(ui.get_advanced(), s.settings.iter().map(setting_row).collect(), |m| ui.set_advanced(m));
-    sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.name.clone().into() }).collect(), |m| {
+    sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.shown().into() }).collect(), |m| {
         ui.set_device_choices(m)
     });
     // Start at login, through the tray.
@@ -777,6 +915,11 @@ fn render(ui: &AppWindow, s: &State) {
     if s.is_device() {
         render_device(ui, s);
     }
+    if s.is_group() {
+        render_group(ui, s);
+    }
+    ui.set_proof(wm::proof_word().into());
+    ui.set_me_lock_busy(s.lock_busy.as_ref().is_some_and(Option::is_none));
     render_settings(ui, s);
 }
 
@@ -808,7 +951,7 @@ fn read(w: Want) -> Read {
     let fleet = w.fleet;
     Read {
         me: if w.me { crate::read_me() } else { None },
-        devices: common::run_json(&["devices", "--json"], READ),
+        devices: common::run_json(&bridge::devices::ARGV, READ),
         requests: common::run_json(&["requests", "--json"], READ),
         status: common::run_json(&["status", "--json"], READ),
         settings: if w.settings { common::run_json(&["set", "--json"], READ).filter(Value::is_array) } else { None },
@@ -921,7 +1064,8 @@ impl Ctx {
             let grants = s.is_device() || s.sel == "requests";
             (s.begin(), view, grants)
         };
-        let settings = settings || ui.get_sel() == "settings";
+        // This Mac shows its own lockdown, from `set --json`.
+        let settings = settings || ui.get_sel() == "settings" || ui.get_sel() == "this";
         let fleet = fleet || ui.get_sel() == "fleet";
         let c = self.clone();
         crate::off_thread(
@@ -1041,6 +1185,7 @@ impl Ctx {
         }
         ui.set_menu_open(false);
         ui.set_details_open(false);
+        ui.set_lock_confirm(false);
         ui.set_grant_step(0);
         ui.set_grant_done("".into());
         ui.set_send(0);
@@ -1191,6 +1336,11 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
             match rx.try_recv() {
                 Ok(CodeMsg::Code(code)) => {
                     shown.set(true);
+                    // The QR waits for Show QR code; the code on screen is
+                    // kept out of screenshots and sharing, like a join key.
+                    ui.set_code_qr_shown(false);
+                    crate::keep_out_of_captures(ui.window(), true);
+                    ui.set_code_qr(qr_image(&wm::code_link(&code)));
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
                 }
@@ -1201,6 +1351,9 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet_code("".into());
+                    ui.set_code_qr(slint::Image::default());
+                    ui.set_code_qr_shown(false);
+                    crate::keep_out_of_captures(ui.window(), false);
                     ui.set_sheet("mdone".into());
                     if tone == 1 {
                         c2.load(false, false, false);
@@ -1252,14 +1405,15 @@ fn rename_device(c: &Ctx, new: String) {
     if let Some(ui) = c.ui.upgrade() {
         ui.set_sheet("".into());
     }
-    c.say(3, format!("Renaming {old}…"));
+    let old_shown = c.st.borrow().device(&old).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(&old));
+    c.say(3, format!("Renaming {old_shown}…"));
     c.run(argv, move |c, r| match r {
         Some((0, _)) => {
-            c.say(1, format!("Renamed {old} to {new}."));
+            c.say(1, format!("Renamed {old_shown} to {new}."));
             c.select(&new);
         }
         Some((_, said)) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
-        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old}'s name.")),
+        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
     });
 }
 
@@ -1393,6 +1547,164 @@ fn answer(c: &Ctx, key: i32, accept: bool, no_end: bool) {
     );
 }
 
+/// A QR code of `text`, ink on white, one pixel per module (the Image
+/// scales it, pixelated). An empty image when it cannot be encoded.
+pub(crate) fn qr_image(text: &str) -> slint::Image {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    let Ok(q) = QrCode::encode_text(text, QrCodeEcc::Medium) else { return slint::Image::default() };
+    // Four modules of white all round: the quiet zone a camera needs.
+    const QUIET: i32 = 4;
+    let n = (q.size() + 2 * QUIET) as u32;
+    let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(n, n);
+    for (i, px) in buf.make_mut_slice().iter_mut().enumerate() {
+        let (x, y) = ((i as u32 % n) as i32 - QUIET, (i as u32 / n) as i32 - QUIET);
+        // get_module is false outside the symbol.
+        let v = if q.get_module(x, y) { 0x1d } else { 0xff };
+        *px = slint::Rgb8Pixel { r: v, g: v, b: v };
+    }
+    slint::Image::from_rgb8(buf)
+}
+
+/// The join key's sheet: what it is, in a sentence. Pure.
+pub(crate) fn key_line(k: &bridge::join_key::JoinKey, many: bool, now: u64) -> String {
+    let groups = match k.groups.len() {
+        0 => String::new(),
+        1 => format!(" for group {}", k.groups[0]),
+        _ => format!(" for groups {}", k.groups.join(", ")),
+    };
+    let who = if many { "Any number of devices" } else { "One device" };
+    let until = k.expires.map(|t| format!(" until {}", wm::when_words(t, now))).unwrap_or_default();
+    let stay = if k.temporary { ", each removed when it ends" } else { "" };
+    format!("A join key{groups}. {who} can join with it{until}{stay}.")
+}
+
+/// Make a join key: `key create --json`, where the CLI asks for Touch ID
+/// itself (#1112). The key goes to State only (bridge::join_key).
+fn make_key(c: &Ctx) {
+    let Some(ui) = c.ui.upgrade() else { return };
+    let group = ui.get_key_group().trim().to_string();
+    if group.is_empty() || c.st.borrow().join_key.is_some() {
+        return;
+    }
+    let lens = ["1d", "7d", "30d", "90d"];
+    let len = lens[(ui.get_key_len().max(0) as usize).min(lens.len() - 1)];
+    let temporary = ui.get_key_kind() == 0;
+    let many = ui.get_key_many() == 0;
+    let argv = bridge::join_key::argv(&group, temporary, many, len);
+    ui.set_key_error("".into());
+    ui.set_sheet("keymaking".into());
+    let c2 = c.clone();
+    crate::off_thread(
+        move || bridge::join_key::create(&argv, Duration::from_secs(APPROVE_SECS)),
+        move |r| {
+            let Some(ui) = c2.ui.upgrade() else { return };
+            match r {
+                Some(Ok(k)) => {
+                    let now = common::now_secs();
+                    ui.set_key_line(key_line(&k, many, now).into());
+                    ui.set_key_masked(format!("tlk_{}", "•".repeat(28)).into());
+                    ui.set_key_shown("".into());
+                    ui.set_key_copied(false);
+                    c2.st.borrow_mut().join_key = Some(k);
+                    // Kept out of screenshots and screen sharing while shown.
+                    crate::keep_out_of_captures(ui.window(), true);
+                    ui.set_sheet("keyshow".into());
+                }
+                Some(Err(why)) => {
+                    ui.set_key_error(wm::key_error(&why, &group).into());
+                    ui.set_sheet("key".into());
+                }
+                None => {
+                    ui.set_key_error("Couldn't confirm a key was made; check tl keys.".into());
+                    ui.set_sheet("key".into());
+                }
+            }
+        },
+    );
+}
+
+/// Empty the clipboard if it still holds the join key this window copied.
+fn clear_clip(c: &Ctx) {
+    if let Some(stamp) = c.st.borrow_mut().clip.take() {
+        crate::secret_clip::clear_if_unchanged(&stamp);
+    }
+}
+
+/// Drop the join key, lift the capture block and clear its clipboard copy:
+/// when its sheet closes, and when the window does.
+fn forget_key(c: &Ctx, clear_clipboard: bool) {
+    let had = c.st.borrow_mut().join_key.take().is_some();
+    if had && let Some(ui) = c.ui.upgrade() {
+        ui.set_key_shown("".into());
+        ui.set_key_masked("".into());
+        ui.set_key_copied(false);
+        crate::keep_out_of_captures(ui.window(), false);
+    }
+    if clear_clipboard {
+        clear_clip(c);
+    }
+}
+
+/// The longest the window waits for an approval at the Touch ID prompt.
+const APPROVE_SECS: u64 = 90;
+
+/// Turn lockdown off on `device` (None: this device). On a Mac the CLI asks
+/// for Touch ID itself, without a terminal; where that is not possible (no
+/// Touch ID here, another OS) it opens a terminal running the same command,
+/// where the CLI asks for the owner's approval.
+fn lockdown_off(c: &Ctx, device: Option<String>) {
+    if c.st.borrow().lock_busy.is_some() {
+        return;
+    }
+    // `device` is the row's key, the whole name: it goes only into argv.
+    // Sentences name the device as drawn.
+    let name = match device.as_deref() {
+        Some(k) => c.st.borrow().device(k).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(k)),
+        None => crate::lower_first(&c.st.borrow().here),
+    };
+    if !cfg!(target_os = "macos") {
+        lockdown_off_in_terminal(c, device.as_deref());
+        return;
+    }
+    c.st.borrow_mut().lock_busy = Some(device.clone());
+    c.say(3, format!("Waiting for {} to turn lockdown off on {name}…", wm::proof_word()));
+    if let Some(ui) = c.ui.upgrade() {
+        render(&ui, &c.st.borrow());
+    }
+    c.run_for(bridge::lockdown::off_argv(device.as_deref()), Duration::from_secs(APPROVE_SECS), move |c, r| {
+        c.st.borrow_mut().lock_busy = None;
+        match bridge::lockdown::off_outcome(r) {
+            bridge::lockdown::Off::Done => c.say(1, format!("Lockdown is off on {name}.")),
+            // No Touch ID key here: the same command in a terminal, where
+            // the CLI asks for the recovery phrase.
+            bridge::lockdown::Off::NeedsTerminal => lockdown_off_in_terminal(c, device.as_deref()),
+            bridge::lockdown::Off::Cancelled => c.say(3, format!("Not approved. Lockdown is still on on {name}.")),
+            bridge::lockdown::Off::Refused(why) => c.say(2, format!("Lockdown is still on on {name}: {why}")),
+            bridge::lockdown::Off::Unknown => c.say(2, format!("Couldn't confirm that lockdown went off on {name}; check tl devices.")),
+        }
+    });
+}
+
+/// The fallback: a terminal running `tl set lockdown off [--device NAME]`.
+fn lockdown_off_in_terminal(c: &Ctx, device: Option<&str>) {
+    let tl = common::which_cli::command_exe().display().to_string();
+    let chosen = common::prefs().terminal;
+    let cmds = wm::lockdown_off_commands(os_key(), &tl, device, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
+    if spawn_first(&cmds) {
+        // The printed command names the device as drawn; a name with hidden
+        // characters gets no printed command at all.
+        let marked = device.is_some_and(|k| c.st.borrow().device(k).is_none_or(|d| d.mark.is_some()));
+        let line = if marked {
+            "Lockdown is still on. Approve turning it off in the terminal that opened.".to_string()
+        } else {
+            format!("Lockdown is still on. Approve turning it off in the terminal that opened ({}).", wm::lockdown_off_line(device))
+        };
+        c.say(3, line);
+    } else {
+        c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
+    }
+}
+
 fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
     let c = Ctx { ui: ui.as_weak(), st: st.clone() };
     ui.set_asks(ModelRc::from(st.borrow().asks.clone()));
@@ -1493,7 +1805,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let name = c.st.borrow().sel.clone();
             c.say(3, format!("Opening folders on {name}…"));
             let n2 = name.clone();
-            c.run(vec!["mount".into(), name.clone()], move |c, r| match r {
+            c.run(vec!["mount".into(), "--".into(), name.clone()], move |c, r| match r {
                 Some((0, said)) => {
                     let line = wm::said_line(&said);
                     let dir = home().map(|h| format!("{h}/Tunlion Mounts/{n2}")).unwrap_or_default();
@@ -1517,7 +1829,7 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
         ui.on_ask_for_hour(move || {
             let name = c.st.borrow().sel.clone();
             let n2 = name.clone();
-            c.run(vec!["shell".into(), name, "--request".into(), "--for".into(), "1h".into()], move |c, r| match r {
+            c.run(vec!["shell".into(), "--request".into(), "--for".into(), "1h".into(), "--".into(), name], move |c, r| match r {
                 Some((0, said)) => c.say(1, {
                     let l = wm::said_line(&said);
                     if l.is_empty() { format!("Asked {n2} for a shell for 1 hour.") } else { l }
@@ -1538,15 +1850,122 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             let c2 = c.clone();
             let n = name.clone();
             crate::off_thread(
-                move || common::run_json(&["reach", &n, "--json", "--timeout", &REACH_SECS.to_string()], Duration::from_secs(REACH_SECS + 5)),
+                move || bridge::reach::read(&n, REACH_SECS),
                 move |v| {
-                    let r = wm::reach_result(&name, v.flatten().as_ref(), REACH_SECS);
+                    let v = v.flatten();
+                    let r = wm::reach_result(&name, v.as_ref(), REACH_SECS);
+                    if let Some(ms) = v.as_ref().map(bridge::reach::parse).and_then(|x| x.rtt_ms) {
+                        c2.st.borrow_mut().rtt.insert(name.clone(), ms);
+                    }
                     c2.st.borrow_mut().check.insert(name.clone(), r);
                     if let Some(ui) = c2.ui.upgrade() {
                         render_device(&ui, &c2.st.borrow());
                     }
                 },
             );
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_make_key(move || make_key(&c));
+    }
+    {
+        let c = c.clone();
+        ui.on_reveal_key(move |show| {
+            let Some(ui) = c.ui.upgrade() else { return };
+            let s = c.st.borrow();
+            // One copy, in the SharedString the Text draws; Hide replaces it.
+            let shown = match (&s.join_key, show) {
+                (Some(k), true) => SharedString::from(k.secret()),
+                _ => SharedString::default(),
+            };
+            ui.set_key_shown(shown);
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_copy_key(move || {
+            let Some(ui) = c.ui.upgrade() else { return };
+            // Copied from State, marked for clipboard managers and the OS's
+            // history to skip (secret_clip); never through a toast, a status
+            // line or a log. Cleared after a minute if still there.
+            let stamp = c.st.borrow().join_key.as_ref().and_then(|k| crate::secret_clip::copy_secret(k.secret()));
+            ui.set_key_copied(stamp.is_some());
+            if stamp.is_none() {
+                c.say(2, "Couldn't copy here. Reveal the key and copy it by hand.");
+                return;
+            }
+            c.st.borrow_mut().clip = stamp;
+            let c2 = c.clone();
+            slint::Timer::single_shot(Duration::from_secs(60), move || clear_clip(&c2));
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_sheet_changed(move |sheet| {
+            if sheet != "keyshow" {
+                // The key goes with its sheet: wiped, and no longer shown.
+                // Its clipboard copy keeps its minute.
+                forget_key(&c, false);
+            }
+            if sheet == "" || sheet == "mdone" {
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.set_code_qr(slint::Image::default());
+                    ui.set_code_qr_shown(false);
+                    // The code left the screen: captures may resume, unless
+                    // a join key is still shown (it keeps its own block).
+                    if c.st.borrow().join_key.is_none() {
+                        crate::keep_out_of_captures(ui.window(), false);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let c = c.clone();
+        ui.on_fold(move |which, open| {
+            {
+                let mut s = c.st.borrow_mut();
+                match which.as_str() {
+                    "off" => s.off_open = open,
+                    _ => s.temp_open = open,
+                }
+            }
+            if let Some(ui) = c.ui.upgrade() {
+                render_sidebar(&ui, &c.st.borrow());
+            }
+        });
+    }
+    {
+        let c = c.clone();
+        // "Turn lockdown off": this device ("") or another of yours. The
+        // CLI asks for the challenge, raises Touch ID naming the action and
+        // sends the approval (lockdown_off.rs); the window only waits.
+        ui.on_lockdown_off(move |device| lockdown_off(&c, (!device.is_empty()).then(|| device.to_string())));
+    }
+    {
+        let c = c.clone();
+        ui.on_lockdown_on(move || {
+            if c.st.borrow().lock_on_busy {
+                return;
+            }
+            c.st.borrow_mut().lock_on_busy = true;
+            if let Some(ui) = c.ui.upgrade() {
+                ui.set_me_lock_on_busy(true);
+            }
+            let here = crate::lower_first(&c.st.borrow().here);
+            c.run(bridge::lockdown::on_argv(), move |c, r| {
+                c.st.borrow_mut().lock_on_busy = false;
+                if let Some(ui) = c.ui.upgrade() {
+                    ui.set_me_lock_on_busy(false);
+                    ui.set_lock_confirm(false);
+                }
+                match r {
+                Some((0, _)) => c.say(1, format!("Lockdown is on. No remote shell, command or folder reaches {here}.")),
+                Some((_, said)) => c.say(2, format!("Lockdown is still off: {}", wm::said_line(&said))),
+                None => c.say(2, "Couldn't confirm lockdown; check tl set lockdown."),
+                }
+            });
         });
     }
     {
@@ -2087,6 +2506,14 @@ pub fn run(me: Option<String>, link: Option<String>) -> Result<(), slint::Platfo
     {
         let c = c.clone();
         ui.window().on_close_requested(move || {
+            // A join key on screen goes with the window, and its clipboard
+            // copy too: no timer outlives the window.
+            if let Some(ui) = c.ui.upgrade()
+                && ui.get_sheet().starts_with("key")
+            {
+                ui.set_sheet("".into());
+            }
+            forget_key(&c, true);
             let shared: common::Shared = common::read_json(&common::state_file("state.json")).unwrap_or_default();
             let mut p = common::prefs();
             if p.first_close_seen || !common::tray_running() || shared.no_tray {
@@ -2138,6 +2565,23 @@ pub const FIXTURE: &str = include_str!("../fixtures/window.json");
 /// as `SCREEN/STATE`. `true`: it needs `--preview` (its command has not
 /// landed; the fixture's `preview` block draws it).
 pub const STATES: &[(&str, bool)] = &[
+    // The devices view (devices-view-spec, #1089's lockdown).
+    ("B/devices", false),
+    ("B/devlock", false),
+    ("C/connect", false),
+    ("C/key", true),
+    ("C/keymaking", true),
+    ("C/keyshow", true),
+    ("C/keyshown", true),
+    ("D/list", false),
+    ("D/folds", false),
+    ("D/group", false),
+    ("D/glance", false),
+    ("D/lock", false),
+    ("D/lockwait", false),
+    ("D/thislock", false),
+    ("D/thisoff", false),
+    ("D/thisconfirm", false),
     ("A/pop", false),
     ("A/menu", false),
     ("A/details", false),
@@ -2190,9 +2634,37 @@ pub const STATES: &[(&str, bool)] = &[
 ];
 
 #[cfg(feature = "renders")]
+/// A headless render of the window from this device's own tunlion, read
+/// now, on `route` (`this`, `device=NAME`, ...); `open` lists folds to show
+/// open (`off`, `temp`, `addrs`, `group`). Review only (`--live`).
+pub fn live(ui: &AppWindow, route_to: &str, open: &str) -> Result<Rc<RefCell<State>>, String> {
+    let st = Rc::new(RefCell::new(State::new("this device".into(), common::now_secs())));
+    let (sel, _) = route(route_to);
+    let c = wire(ui, &st);
+    ui.global::<crate::Motion>().set_still(true);
+    ui.global::<crate::Words>().set_proof(wm::proof_word().into());
+    ui.global::<crate::Words>().set_mono(wm::mono_family().into());
+    {
+        let mut s = st.borrow_mut();
+        s.sel = sel.clone();
+        s.off_open = open.contains("off");
+        s.temp_open = open.contains("temp");
+    }
+    let generation = st.borrow_mut().begin();
+    let view = (!matches!(sel.as_str(), "requests" | "activity" | "this" | "fleet" | "settings") && !sel.starts_with("group:")).then(|| sel.clone());
+    let r = read(Want { me: true, settings: true, fleet: true, grants: true, view });
+    apply(ui, &st, generation, r);
+    ui.set_addrs_open(open.contains("addrs"));
+    ui.set_group_open(open.contains("group"));
+    render(ui, &st.borrow());
+    let _ = c;
+    Ok(st)
+}
+
 /// Fill `ui` from the fixture, as a live window would from the CLI, in the
 /// mockup's `state` (`A/pop`). `preview` allows the states whose commands
 /// have not landed. Times are the fixture's.
+#[cfg(feature = "renders")]
 pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<State>>, String> {
     let needs = STATES.iter().find(|(s, _)| *s == state).map(|(_, p)| *p).ok_or_else(|| format!("no state {state}; one of: {}", STATES.iter().map(|s| s.0).collect::<Vec<_>>().join(" ")))?;
     if needs && !preview {
@@ -2260,6 +2732,29 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         }
         _ => {}
     }
+    // The devices view's screen: more kinds of device, one locked down.
+    let mut settings = v["settings"].clone();
+    if scr == "D" {
+        if let Some(d) = devices.pointer_mut("/data/devices").and_then(Value::as_array_mut) {
+            if let Some(st) = d.iter_mut().find(|x| x["name"] == "studio") {
+                st["lockdown"] = Value::Bool(key == "lock" || key == "lockwait");
+            }
+            let ago = |h: u64| serde_json::json!(now - h * 3600);
+            d.push(serde_json::json!({"name": "mini", "tier": "MESH", "online": null, "mesh": "mini.lion", "caps": []}));
+            d.push(serde_json::json!({"name": "pi", "tier": "FLEET", "online": false, "lastSeen": ago(30), "mesh": "pi.lion", "address": "fd7a:115c:a1e0::7", "caps": []}));
+            d.push(serde_json::json!({"name": "guest-box", "tier": "EPHEMERAL", "online": true, "route": "direct", "ephemeral": true, "caps": ["transfer"]}));
+            d.push(serde_json::json!({"name": "devbox", "tier": "NEEDS REVIEW", "online": false, "lastSeen": ago(290), "caps": []}));
+            for (i, on) in [true, true, true, true, true, true, true, false].iter().enumerate() {
+                d.push(serde_json::json!({"name": format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i as u128 * 0x1111), "tier": "KEY", "online": on, "ephemeral": true, "membership": {"groups": ["ci"]}, "caps": []}));
+            }
+            for i in 0..2u128 {
+                d.push(serde_json::json!({"name": format!("{:020x}", 0x5f21a8c09e3d7b4a6c12u128 + i * 0x2222), "tier": "KEY", "online": true, "ephemeral": false, "membership": {"groups": ["servers"]}, "caps": []}));
+            }
+        }
+        if let Some(rows) = settings.as_array_mut() {
+            rows.push(serde_json::json!({"key": "lockdown", "scope": "global", "value": if key == "thislock" { "on" } else { "off" }, "origin": "config", "default": "off", "kind": "enum", "choices": ["on", "off"], "help": "Lockdown"}));
+        }
+    }
     // `grants --json` (#1002, on main): live and preview renders alike.
     let grants = pv.get("grants").cloned();
     let generation = st.borrow_mut().begin();
@@ -2276,7 +2771,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
             devices: (key != "readfail").then(|| devices.clone()),
             requests: Some(requests),
             status: Some(status),
-            settings: Some(v["settings"].clone()),
+            settings: Some(settings),
             owner: Some(Some(v["owner"].clone())),
             pending: Some(v["pending"].clone()),
             keys: Some(v["keys"].clone()),
@@ -2353,6 +2848,31 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "joined" | "ended" => sel(&c, "kim", false),
         "remote" | "rwait" | "rcode" => sel(&c, "dvps", true),
         "rename" => sel(&c, "studio", true),
+        "folds" => {
+            c.st.borrow_mut().off_open = true;
+            c.st.borrow_mut().temp_open = true;
+            sel(&c, "studio", true);
+        }
+        "group" => {
+            c.st.borrow_mut().temp_open = true;
+            sel(&c, "group:t:ci", false);
+            ui.set_group_open(true);
+        }
+        "glance" => {
+            sel(&c, "nas", true);
+            c.st.borrow_mut().rtt.insert("nas".into(), 98);
+            c.st.borrow_mut().check.insert("nas".into(), wm::reach_result("nas", v.pointer("/reach/relay"), REACH_SECS));
+            ui.set_addrs_open(true);
+        }
+        "lock" => sel(&c, "studio", true),
+        "lockwait" => {
+            sel(&c, "studio", true);
+            c.st.borrow_mut().lock_busy = Some(Some("studio".into()));
+        }
+        "thislock" | "thisoff" | "thisconfirm" => {
+            sel(&c, "this", false);
+            ui.set_lock_confirm(key == "thisconfirm");
+        }
         _ => {}
     }
     if key == "noend" {
@@ -2417,7 +2937,23 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
     ui.set_sheet_code(v.pointer("/preview/code").and_then(Value::as_str).unwrap_or_default().into());
     ui.set_sheet_code_until("14:45".into());
     ui.set_sheet_live(preview);
+    if matches!(key, "code" | "mcode") {
+        ui.set_code_qr(qr_image(&wm::code_link(&ui.get_sheet_code())));
+    }
     match key {
+        // Connect a device: the intents, then Make a join key (#1112).
+        "connect" => ui.set_sheet("connect".into()),
+        "key" => ui.set_sheet("key".into()),
+        "keymaking" => ui.set_sheet("keymaking".into()),
+        "keyshow" | "keyshown" => {
+            let k = bridge::join_key::parse(r#"{"ok":true,"key_id":"7d1f3a9c0b2e4d6f","token":"tlk_7d1f3a9c0b2e4d6f_FIXTURE0000000000000000000000","groups":["ci"],"expires":1797000000,"ephemeral":true}"#).map_err(|e| e)?;
+            ui.set_key_line(key_line(&k, true, now).into());
+            ui.set_key_masked(format!("tlk_{}", "•".repeat(28)).into());
+            ui.set_key_shown(if key == "keyshown" { k.secret().into() } else { "".into() });
+            ui.set_key_copied(key == "keyshown");
+            c.st.borrow_mut().join_key = Some(k);
+            ui.set_sheet("keyshow".into());
+        }
         "sheet" => ui.set_sheet("sheet".into()),
         "shell" => {
             ui.set_sheet("sheet".into());

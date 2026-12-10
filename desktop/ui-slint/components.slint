@@ -544,8 +544,9 @@ export component SectionLabel inherits HorizontalLayout {
     spacing: Space.s4;
     accessible-role: AccessibleRole.text;
     accessible-label: spoken != "" ? spoken : text;
+    // Written in sentence case (W2); drawn as spaced capitals.
     Text {
-        text: root.text;
+        text: root.text.to-uppercase();
         font-size: TypeSize.label;
         font-weight: 600;
         letter-spacing: 0.4px;
