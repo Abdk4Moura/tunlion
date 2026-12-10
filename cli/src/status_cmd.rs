@@ -1053,7 +1053,20 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             }
         }
         Some(RequestsAction::Deny { id }) => {
-            let id = request_number(&id)?;
+            // A full 64-hex id is this device's own ask to the owner's
+            // phone: the asker withdraws it (design spec 10.9).
+            if crate::phone_ask::ask_id_arg(&id).is_some() {
+                crate::phone_ask::withdraw_by_id(&crate::settings::config_dir(), &id)?;
+                ui::say(&format!("  {}", crate::owner_ask_api::asker_line(
+                    &crate::owner_ask_api::AskEvent::Withdrawn, &[], 0, 0, 0, true).main));
+                return Ok(());
+            }
+            let id: u64 = id.trim().parse().map_err(|_| {
+                crate::exit_codes::err(
+                    crate::exit_codes::ExitKind::Usage,
+                    format!("no request {id}: give the number `tunlion requests` shows, or an ask's 64-hex id"),
+                )
+            })?;
             let peer = local_request(id).map(|request| request.peer);
             let reply = crate::ctl::try_deny_request(id).await;
             match reply {

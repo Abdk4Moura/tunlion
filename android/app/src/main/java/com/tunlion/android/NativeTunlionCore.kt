@@ -82,7 +82,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val history = receivedFiles()
         try { publishInbox() } catch (_: java.io.IOException) { /* The publication error is included in this snapshot. */ }
         cached = CoreStatus(statusLoaded = true,
-            identityLoaded = snapshot.fingerprint != null || devices.isNotEmpty(),
+            // A joined phone has no owner fingerprint and, right after joining, no devices:
+            // the core's membership says it is set up.
+            identityLoaded = identityLoadedFrom(snapshot.fingerprint, membership(snapshot.membership), devices.isNotEmpty()),
+            membership = membership(snapshot.membership),
             deviceName = Build.MODEL,
             fingerprint = snapshot.fingerprint, engineLinked = true,
             engineRunning = EngineState.phase.value == EnginePhase.AVAILABLE && snapshot.engine == NativeEngineState.RUNNING,
@@ -96,6 +99,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
         cached
+    }
+
+    private fun membership(m: uniffi.tunlion_core.Membership) = when (m) {
+        uniffi.tunlion_core.Membership.NONE -> CoreMembership.NONE
+        uniffi.tunlion_core.Membership.JOINED -> CoreMembership.JOINED
+        uniffi.tunlion_core.Membership.MEMBER -> CoreMembership.MEMBER
     }
 
     override suspend fun prepareIdentity(): String = withContext(Dispatchers.IO) {
@@ -120,6 +129,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         if (EngineState.phase.value != EnginePhase.OFF) return@guarded CoreResult.Failure(CoreErrorKind.DENIED,
             "Confirm the receiver is off before restarting it.")
         EngineState.phase.value = EnginePhase.STARTING
+        // The person's choice: an update or a reboot brings it back (AvailabilityRestart).
+        AvailabilityChoice.set(context, true)
         try {
             ContextCompat.startForegroundService(context, Intent(context, AvailabilityService::class.java))
             EngineState.phase.first { it == EnginePhase.AVAILABLE || it == EnginePhase.FAILED || it == EnginePhase.OFF }
@@ -135,6 +146,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     override suspend fun stop(): CoreResult = guarded {
+        AvailabilityChoice.set(context, false)
         if (EngineState.phase.value == EnginePhase.OFF) {
             withContext(Dispatchers.IO) { session.stop() }
             EngineState.error = null
@@ -201,6 +213,24 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         }
         return when (result) {
             CoreResult.Success -> CoreJoinOutcome.Joined(ownerConsent, devicePub)
+            is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
+        }
+    }
+
+    /** Off the UI thread (runTransfer); the key bytes are wiped here once the core has its copy. */
+    override suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome {
+        var devicePub = ""
+        val result = try {
+            runTransfer {
+                try {
+                    devicePub = session.joinWithKey(key, name, null).devicePub
+                    CoreResult.Success
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: CoreException) { coreFailure(error) }
+            }
+        } finally { key.fill(0) }
+        return when (result) {
+            CoreResult.Success -> CoreJoinOutcome.Joined(null, devicePub)
             is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
         }
     }
@@ -521,7 +551,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             canSendFiles = actions.any { it.kind == CoreActionKind.SEND && isEffective(it.state) },
             canOpenShell = actions.any { it.kind == CoreActionKind.TERMINAL && isEffective(it.state) },
             relationship = mapRelationship(access.relationship),
-            expiry = access.expiresAt?.let { instantText(it.toLong()) },
+            // W7 words, never an ISO timestamp: the row reads "access ends Wed 13 Jan 2027 08:50".
+            expiry = access.expiresAt?.let { "access ends " + whenWords(it.toLong()) },
             revoked = access.revoked,
             actions = actions,
         )
