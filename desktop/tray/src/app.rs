@@ -1139,7 +1139,8 @@ pub fn view_request(req: &str) -> Option<View> {
     let req = req.trim();
     let (verb, rest) = req.split_once(' ').unwrap_or((req, ""));
     match verb {
-        "window" => Some(View::Window(rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || "=-_.%".contains(*c)).take(80).collect())),
+        // `:` and `,` name a group of join-key members (`device=group:t:ci`).
+        "window" => Some(View::Window(rest.trim().chars().filter(|c| c.is_ascii_alphanumeric() || "=-_.%:,".contains(*c)).take(80).collect())),
         "send" => Some(View::Send),
         "code" => Some(View::Code),
         _ => None,
@@ -1189,6 +1190,7 @@ mod tests {
     fn the_popover_can_ask_only_for_a_screen_send_or_code() {
         assert_eq!(view_request("window asks\n"), Some(View::Window("asks".into())));
         assert_eq!(view_request("window device=studio"), Some(View::Window("device=studio".into())));
+        assert_eq!(view_request("window device=group:t:ci,lab"), Some(View::Window("device=group:t:ci,lab".into())));
         assert_eq!(view_request("window"), Some(View::Window(String::new())));
         assert_eq!(view_request("window ask=7"), Some(View::Window("ask=7".into())));
         assert_eq!(super::window_args("device=studio", Some("mac")), ["--window", "--route", "device=studio", "--me", "mac"]);

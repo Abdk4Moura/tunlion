@@ -215,7 +215,7 @@ fn asks_answer_only_on_accept_and_never_on_return() {
     pop::window::fixture(&ui, "C/ended", true).unwrap();
     show(&ui);
     assert_eq!(ui.get_toast().as_str(), "Ended kim's access to this Mac.");
-    let kim = slint::Model::iter(&ui.get_people()).find(|d| d.name == "kim").expect("kim in the sidebar");
+    let kim = slint::Model::iter(&ui.get_side()).map(|i| i.device).find(|d| d.name == "kim").expect("kim in the sidebar");
     assert_eq!((kim.line.as_str(), kim.chip.as_str()), ("nothing here", ""));
     let line = slint::Model::row_data(&ui.get_device_lines(), 0).unwrap();
     assert_eq!((line.caps.as_str(), line.chip.as_str()), ("nothing", ""));

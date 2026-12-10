@@ -13,6 +13,8 @@
 //! Its look comes from desktop/ui-slint (tokens and components), which the
 //! app's native window (`window`, `--window`) shares.
 
+pub mod bridge;
+pub mod secret_clip;
 #[cfg(feature = "renders")]
 pub mod headless;
 pub mod model;
@@ -111,7 +113,7 @@ pub struct Args {
 /// The flags that take a value. `--state` picks what a window render shows
 /// (`A/pop`, the mockup's screen and state); `--route` is a deep link the
 /// tray hands the window (`device=studio`, `ask=7`, `requests`).
-const VALUE_FLAGS: &[&str] = &["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status", "--state", "--route"];
+const VALUE_FLAGS: &[&str] = &["--ask", "--at", "--me", "--png", "--theme", "--scale", "--fixture", "--focus", "--status", "--state", "--route", "--live", "--open"];
 
 pub fn parse_args(args: &[String]) -> Args {
     let mut out = Args::default();
@@ -266,6 +268,15 @@ pub(crate) fn ask_row(r: &model::RowState, picked: Option<usize>, in_flight: Opt
 }
 
 /// "This Mac" in a sentence: "this Mac".
+/// "Relayed" from "relayed": the first letter in upper case.
+pub fn upper_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 pub fn lower_first(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_lowercase().chain(c).collect()).unwrap_or_default()
@@ -370,6 +381,57 @@ fn apply(ui: &Popover, st: &Rc<RefCell<State>>, rep: Option<RequestsReport>, me:
     render(ui, &s);
 }
 
+/// The popover's "Your devices": the window's sidebar rows (one model,
+/// window_model::sidebar), your online devices and those not reached yet,
+/// then one fold line (key "") for the offline and temporary ones, and when
+/// `open` those rows after it. Pure.
+pub fn pop_devices(devs: &[window_model::Device], now: u64, open: bool) -> Vec<PopDevice> {
+    let sb = window_model::sidebar(devs, "", now);
+    let row = |r: &window_model::SideRow| PopDevice {
+        key: r.key.clone().into(),
+        name: r.name.clone().into(),
+        online: r.online,
+        right: r.right.clone().into(),
+        warn: r.warn,
+        spoken: r.spoken.clone().into(),
+    };
+    let mut out: Vec<PopDevice> = sb.own.iter().map(row).collect();
+    let mut parts = vec![];
+    if !sb.own_off.is_empty() {
+        parts.push(format!("{} offline", sb.own_off.len()));
+    }
+    if !sb.temp.is_empty() {
+        parts.push(format!("{} temporary", sb.temp.len()));
+    }
+    if !parts.is_empty() {
+        out.push(PopDevice { name: parts.join(" · ").into(), ..Default::default() });
+        if open {
+            out.extend(sb.own_off.iter().chain(&sb.temp).map(row));
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// The last devices read, so a fold redraws without reading again.
+    static DEVICES: RefCell<(Vec<window_model::Device>, u64)> = const { RefCell::new((Vec::new(), 0)) };
+}
+
+fn set_devices(ui: &Popover, devs: &[window_model::Device], now: u64) {
+    DEVICES.with(|d| *d.borrow_mut() = (devs.to_vec(), now));
+    show_devices(ui);
+}
+
+fn show_devices(ui: &Popover) {
+    let rows = DEVICES.with(|d| {
+        let d = d.borrow();
+        pop_devices(&d.0, d.1, ui.get_more_open())
+    });
+    if ui.get_devices().iter().collect::<Vec<_>>() != rows {
+        ui.set_devices(ModelRc::new(VecModel::from(rows)));
+    }
+}
+
 /// Show the confirmation line; it goes away by itself after a few seconds,
 /// unless a newer one replaced it. `stay`: until replaced.
 fn say(ui: &Popover, st: &Rc<RefCell<State>>, kind: i32, text: String, stay: bool) {
@@ -472,6 +534,16 @@ fn outcome<T>(rx: &std::sync::mpsc::Receiver<T>) -> Option<Option<T>> {
 
 /// Load the asks off the UI thread; the window shows "Loading" meanwhile.
 fn load(ui: &Popover, st: &Rc<RefCell<State>>, need_me: bool, timing: Option<Rc<Timing>>) {
+    // Your devices, read beside the asks: the asks never wait for them.
+    let wd = ui.as_weak();
+    off_thread(
+        || bridge::devices::read(Duration::from_secs(8)),
+        move |d| {
+            if let (Some(ui), Some(Some(devs))) = (wd.upgrade(), d) {
+                set_devices(&ui, &devs, common::now_secs());
+            }
+        },
+    );
     let w = ui.as_weak();
     let st = st.clone();
     off_thread(
@@ -807,6 +879,14 @@ pub fn open(o: Opts, hooks: Hooks, started: Instant) -> Result<Open, slint::Plat
         });
     }
     {
+        let w = ui.as_weak();
+        ui.on_fold_more(move |_| {
+            if let Some(ui) = w.upgrade() {
+                show_devices(&ui);
+            }
+        });
+    }
+    {
         let h = hooks.clone();
         ui.on_open_view(move |what| {
             note(&format!("open {what}"));
@@ -988,6 +1068,46 @@ fn round_corners_mac(w: &winit::window::Window) {
     }
 }
 
+/// Keep `w` out of screenshots, recordings and screen sharing while a
+/// secret is on it (a join key just made): macOS `NSWindowSharingNone`,
+/// Windows `WDA_EXCLUDEFROMCAPTURE`. Linux has no such switch; there the key
+/// stays masked until Reveal.
+pub fn keep_out_of_captures(w: &slint::Window, on: bool) {
+    w.with_winit_window(|w| {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::msg_send;
+            use objc2::runtime::AnyObject;
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = w.window_handle()
+                && let RawWindowHandle::AppKit(h) = h.as_raw()
+            {
+                let view = h.ns_view.as_ptr() as *mut AnyObject;
+                unsafe {
+                    let win: *mut AnyObject = msg_send![view, window];
+                    if !win.is_null() {
+                        // NSWindowSharingNone = 0, NSWindowSharingReadOnly = 1.
+                        let _: () = msg_send![win, setSharingType: if on { 0usize } else { 1usize }];
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = w.window_handle()
+                && let RawWindowHandle::Win32(h) = h.as_raw()
+            {
+                // WDA_EXCLUDEFROMCAPTURE = 0x11, WDA_NONE = 0.
+                unsafe {
+                    windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(h.hwnd.get() as _, if on { 0x11 } else { 0 });
+                }
+            }
+        }
+        let _ = (w, on);
+    });
+}
+
 /// Windows 11: DWM rounds the borderless window (no transparency needed).
 #[cfg(windows)]
 fn round_corners_win11(w: &winit::window::Window) {
@@ -1028,6 +1148,22 @@ pub fn fixture_state(me: &str, rep: RequestsReport, focus: Option<u64>, status: 
 }
 
 #[cfg(feature = "renders")]
+/// A headless render of the popover from this device's own tunlion, read
+/// now (`--png OUT --live -`): what it would show if opened, with no
+/// window on screen. Review only.
+pub fn live_state(ui: &Popover, open_more: bool) {
+    let st = Rc::new(RefCell::new(State::new(read_me(), None)));
+    ui.set_asks(ModelRc::from(st.borrow().model.clone()));
+    ui.global::<Words>().set_mono(window_model::mono_family().into());
+    apply(ui, &st, read_requests(), None);
+    if let Some(d) = bridge::devices::read(Duration::from_secs(8)) {
+        set_devices(ui, &d, common::now_secs());
+    }
+    ui.set_more_open(open_more);
+    show_devices(ui);
+}
+
+#[cfg(feature = "renders")]
 /// The popover beside the window in one of the mockup's B states, from the
 /// window's fixture (fixtures/window.json). `preview` allows the states
 /// whose commands have not landed (a file offer, Receive now).
@@ -1038,10 +1174,10 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     }
     let v: serde_json::Value = serde_json::from_str(window::FIXTURE).map_err(|e| e.to_string())?;
     let mut req = v["requests"].clone();
-    if matches!(key, "first" | "expect" | "ending" | "empty") {
+    if matches!(key, "first" | "expect" | "ending" | "empty" | "devices" | "devlock") {
         req["asks"] = serde_json::Value::Array(vec![]);
     }
-    if matches!(key, "first" | "expect" | "empty") {
+    if matches!(key, "first" | "expect" | "empty" | "devices" | "devlock") {
         req["ending_soon"] = serde_json::Value::Array(vec![]);
     }
     let rep: RequestsReport = serde_json::from_value(req).map_err(|e| e.to_string())?;
@@ -1054,6 +1190,25 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
     let status = (key == "answered").then(|| (1, "Accepted. studio can open folders on this Mac until 15:35.".to_string()));
     fixture_state(v["me"].as_str().unwrap_or("this device"), rep, focus, status, v["now"].as_u64(), ui);
     ui.set_first(key == "first");
+    // Your devices (B/devices, B/devlock): the window's fixture, with
+    // runners and an offline one. The mockup's other states stay as drawn.
+    let devices_state = matches!(key, "devices" | "devlock");
+    let mut devs = window_model::devices(&v["devices"]);
+    let now = v["now"].as_u64().unwrap_or(0);
+    devs.retain(|d| window_model::is_mine(d));
+    devs.push(window_model::Device { name: "pi".into(), tier: "FLEET".into(), online: Some(false), last_seen: Some(now - 30 * 3600), ..Default::default() });
+    for i in 0..8 {
+        devs.push(window_model::Device { name: format!("{:020x}", 0x0c4f1a9e2b7d8a3c5e61u128 + i), tier: "KEY".into(), online: Some(i != 7), ephemeral: true, groups: vec!["ci".into()], ..Default::default() });
+    }
+    if key == "devlock"
+        && let Some(d) = devs.iter_mut().find(|d| d.name == "studio")
+    {
+        d.lockdown = Some(true);
+    }
+    ui.set_more_open(key == "devices");
+    if devices_state {
+        set_devices(ui, &devs, now);
+    }
     if key == "expect" {
         ui.set_receive(2);
         ui.set_receive_until("14:45".into());
@@ -1120,6 +1275,22 @@ pub fn popover_state(ui: &Popover, state: &str, preview: bool) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Your devices in the popover: the window's sidebar rows, offline and
+    /// temporary ones behind one fold line, never a key name.
+    #[test]
+    fn the_popover_glances_at_your_devices() {
+        let d = |name: &str, tier: &str, online: Option<bool>| window_model::Device { name: name.into(), tier: tier.into(), online, ..Default::default() };
+        let mut devs = vec![d("studio", "FLEET", Some(true)), d("pi", "FLEET", Some(false)), d("jane", "EXTERNAL", Some(true))];
+        devs.push(window_model::Device { ephemeral: true, groups: vec!["ci".into()], ..d("0c4f1a9e2b7d8a3c5e61", "KEY", Some(true)) });
+        let closed = pop_devices(&devs, 0, false);
+        let names: Vec<String> = closed.iter().map(|p| p.name.to_string()).collect();
+        assert_eq!(names, ["studio", "1 offline · 1 temporary"], "people are not in the glance");
+        assert_eq!(closed[1].key.as_str(), "", "the fold line");
+        let open: Vec<String> = pop_devices(&devs, 0, true).iter().map(|p| p.name.to_string()).collect();
+        assert_eq!(open, ["studio", "1 offline · 1 temporary", "pi", "1 runner"]);
+        assert!(!open.iter().any(|n| n.contains("0c4f1a9e")), "no key name: {open:?}");
+    }
 
     /// A worker that panics releases what waits on it: its channel reads
     /// as died, not as still working (which left the window's `loading`

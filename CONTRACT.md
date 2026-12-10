@@ -981,7 +981,19 @@ stream kinds are refused, never misinterpreted.
   `exec` op. The daemon sends the SAME `exec-open` over that link, so every
   receiving-side rule above (shell gate, revocation, identity) runs unchanged at request time. The daemon MUST use the existing
   link and its existing per-peer mux: opening a second link defeats the point
-  and is non-conformant. If no live, identity-proven link exists, the daemon
+  and is non-conformant. LINK KIND: a link carries a warm exec only when this
+  daemon holds it, its far end said it is the target device's daemon (its
+  `caps` carry `"daemon": true`), and the target device's identity is proven
+  on that link's current transport (a pair proof, a fleet hello verified
+  against that transport's channel binding, an exact authenticated LAN
+  reservation, or a key-name match on the device key that transport
+  authenticated; a transport adopted later is
+  proven again before it carries one). The transport kind is not a
+  criterion: a direct QUIC, LAN, WebRTC or relayed link that meets this
+  carries the exec, so a device reached only over WebRTC is reached warm. A
+  link to a command process of the device (`shell`, `exec`, `send`, whose
+  far end sends no daemon `caps`) and a link whose identity is not proven
+  never carry one. If no such live link exists, the daemon
   answers `no warm path`; that is the ONLY answer that lets the client
   cold-establish. Once `exec-open` has been sent, any failure is final: the
   command MUST NOT be replayed on a fresh link, because it may already have
@@ -1456,7 +1468,16 @@ device's local settings or switches.
   signed record lives in the mesh. A redemption is the joiner's signature, with
   the key derived from the secret, over (key ID, its device key, the admitting
   member's nonce, time), re-verified by every receiver, and recorded by a device
-  enrolled with owner proof that is not cut. Use counts are settled by when the
+  enrolled with owner proof that is not cut. `key create` without a terminal
+  (`--json`, the desktop app) and with no proof named on the command line
+  signs only through the Secure Enclave key (Touch ID or the Mac password),
+  the prompt naming the key: "make a join key for <groups>: <n> devices,
+  until <date>" (the words inform; the touch is the boundary); with no such
+  key it is refused. A proof named on the command line still signs without
+  a terminal: `--phrase-file -` (the phrase piped in) and
+  `--assertion-file`. On every path `key create` refuses a process
+  carrying the served-session marker before any prompt (the same accident
+  guard). The token is printed once, in that command's result. Use counts are settled by when the
   judging device first held each redemption, then by recorder time.
   Key-joined devices are explicit-only peers and never count as hearing
   from the mesh. An ephemeral membership ends on the device's departure, or
@@ -1588,7 +1609,21 @@ device, how long, and a note.
   refusal. Each device tells its proven same-owner siblings, and nobody else,
   whether it is locked down; `tunlion devices` shows it while the link to
   that sibling lasts, and no access decision reads it.
-  Without a terminal it is refused with prose. A restart finds the latch, or
+  Without a terminal (`--json`, as the desktop app runs it), both forms
+  are approved only through the Secure Enclave key, which asks a person at
+  every signature: Touch ID, or the Mac login password (the key's
+  user-presence check accepts either). The system prompt names the action
+  ("turn lockdown off on <name>", or "on this Mac"), with the name as this
+  device resolved it. There is no recovery-phrase prompt and never a key
+  held in a file on that path; with no such key it is refused as before. A
+  process carrying the served-session marker is refused before any prompt:
+  an accident guard only (a process can drop the marker with `env -u`, or
+  as a `setsid` orphan). The boundary is the person's touch (or password)
+  at every signature, and only that: the prompt's words come from the
+  caller (the helper shows the reason it is handed), so they inform the
+  person and protect nothing. Limit, as with the terminal path: any process
+  running as the user can raise that prompt, with any words.
+  Without a terminal and without Touch ID it is refused with prose. A restart finds the latch, or
   failing that the lockdown journal's last "on" with no approved "off" after
   it, and starts in lockdown. Limit: a process running as the user that stops
   the daemon and removes the latch, the journal and the settings line before a
