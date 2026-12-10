@@ -3470,6 +3470,9 @@ impl identity::KeyStore for ScratchStore {
 
 #[test]
 fn ephemeral_enrolment_never_carries_the_fleet_meeting_point() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-eph");
     // fleet_rv is standing membership. A borrower holds a certificate for one
     // session; handing it the meeting point would make a loan permanent, and
     // nothing later in the fleet path re-checks how the secret was obtained.
@@ -3488,6 +3491,9 @@ fn ephemeral_enrolment_never_carries_the_fleet_meeting_point() {
 
 #[test]
 fn enrolment_ceiling_is_exactly_what_was_asked_for() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-ceil");
     // The posture chosen when adding is the ceiling. If this widens, an
     // operator who added a device deliberately without `shell` gets shell.
     let store = ScratchStore::new("ceiling");
@@ -3508,6 +3514,9 @@ fn enrolment_ceiling_is_exactly_what_was_asked_for() {
 
 #[test]
 fn enrolment_certifies_the_device_key_it_was_given() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-cert");
     // The certificate must name the key that will be proven on the link. If
     // it names anything else, a valid certificate fronts for another device,
     // which is the binding bug the fleet handshake already had once.
@@ -3530,6 +3539,9 @@ fn enrolment_certifies_the_device_key_it_was_given() {
 
 #[test]
 fn a_persistent_member_gets_the_meeting_point() {
+    // mesh_enrolment reads the process config dir, so hold the config lock on a
+    // scratch dir, as the neighbouring tests do.
+    let _cfg = scratch_config_dir("enrol-member");
     // The positive case, so the negatives above cannot be satisfied by a
     // function that simply never returns anything.
     let store = ScratchStore::new("member");
