@@ -4121,7 +4121,7 @@ dependencies = [
 
 [[package]]
 name = "tunlion"
-version = "0.9.4"
+version = "0.9.5-beta.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4198,18 +4198,24 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "filament-cap",
  "filament-id",
  "filament-pair",
  "futures-util",
  "hex",
+ "p256",
  "ring",
  "secret-write",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tunlion-access",
+ "tunlion-objects",
+ "tunlion-owner-proof",
  "tunlion-peerloop",
  "tunlion-signal",
  "tunlion-transport",

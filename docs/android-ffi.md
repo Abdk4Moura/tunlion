@@ -140,7 +140,9 @@ Rejects a missing identity, an unreadable `config`, or an explicitly empty
 real receive dispatch on the Core runtime and waits its readiness edge before
 returning. It never spawns the `tunlion` binary. The reduced Core host refuses
 PTY/exec/ssh/sync/mount/forward/warm/proxy/wireguard/sshd endpoints by name, and
-composes only the default shadow transfer gate. Each start mints a fresh random
+composes only the default shadow transfer gate. It binds no control socket: the
+engine's control channel stays inside the process with the `Core`, which uses it
+only for `probe`. Every warm stream open on it is still refused. Each start mints a fresh random
 consent token; the daemon path accepts proven links, not a guessable token. The
 Android profile does not enable the optional `fleet` feature.
 
@@ -159,6 +161,45 @@ across the FFI boundary. The reduced Core starts no stdin owner, so it has no
 detached stdin to report. A dispatch that does not finish within the 5-second
 bound is retained and reported as `TimedOut` / `CoreError::Stop`, never
 `Stopped`.
+
+`probe(name) -> LinkProbe`
+
+Reads the link the running engine already holds to the known device `name`,
+the same request and reply `tunlion reach` reads from a CLI daemon (a `Ping`
+answered by `daemon_ctl::handle_warm_ping`). It never establishes a link.
+
+- `Link { relayed, route, rtt_ms }`: a held link that answered one liveness
+  round trip just now. `relayed` is the link's own state (its route label or
+  the ICE pair's relayed flag). `route` is the engine's route word: `lan`,
+  `direct-quic`, `relay`, `direct over <interface>`, or `unknown` when the ICE
+  pair could not be read in time. `rtt_ms` is the transport's measured RTT,
+  when it has one.
+- `NoLink`: no held link to that device, or the link did not answer within the
+  liveness window (`TUNLION_REACH_PING_MS`, default 1500 ms), or the engine
+  did not reply within 4 seconds.
+- `NotRunning`: this Core's engine is not running (`start` was not called, it
+  stopped, or it ended). Only a `start` engine serves this; a one-shot
+  `receive_code`, a code send or an access session does not.
+
+Synchronous and bounded at about 4 seconds; call it off the UI thread. On a
+target without unix sockets it is always `NotRunning`.
+
+`device_facts(name) -> Option<DeviceFacts>`
+
+What this device's stores already hold about the known device `name`. Local,
+read-only, no network work. `None` when no device by that name is stored here;
+a corrupt devices store is an error. Each field is `None` when it is not known
+here:
+
+- `mesh_ipv4`, `mesh_ipv6`: the overlay addresses the device last announced on
+  a link here (the store's `overlayV4`/`overlayV6`, the same `address` source
+  as `tunlion devices --json`). The reduced profile does not derive addresses
+  from keys.
+- `mesh_name`: `<device>.<mesh name>`, the `mesh` spelling of
+  `tunlion devices --json`, only when this device's access store names a mesh.
+- `os`: always `None`; no store records another device's operating system.
+- `last_seen`: when a link here last saw the device, in unix seconds.
+- `device_key`: the device's public key in hex, from its stored certificate.
 
 `receive_code(code, dir, yes, timeout) -> ReceiveSummary`
 
@@ -274,6 +315,61 @@ Runs the real shared join driver on this Core's engine slot from a blank config
 directory. It mints no owner identity. The acknowledgement persistence checks
 every signed bound, verifies the invitation against the owner certificate, and
 writes the local certificate last. Blocking; call it off the UI thread.
+For a signed own-device invitation, `JoinResult.owner_consent` carries the
+question the app must put to this device's person, word for word; `None`
+otherwise. The join holds the inviter without recording it.
+
+`answer_owner(device_pub, yes) -> OwnerAnswer`
+
+The person's answer to `owner_consent`, bound to the join it was asked about
+by that join result's `device_pub`. Yes records the held inviter, so the
+device may take that owner's mesh once the owner enrols it; no forgets it.
+Returns what the answer did: `Recorded`, `AlreadyRecorded` (an earlier yes
+stands; this answer changed nothing), `Declined`, or `NothingWaiting`, so the
+app's result line is always true. The app defaults to no: leaving the
+question unanswered answers no.
+
+This phone's security chip as an owner key:
+
+`set_owner_signer(signer)`, where the app implements `OwnerSigner { sign(message,
+prompt) -> signature }`: show `prompt` (title and one detail line) in the
+system's strong-biometric prompt and sign `message` with the hardware P-256 key
+(ECDSA with SHA-256, DER). The core calls it only for an owner action it built
+and named, on the calling thread; a cancel is `OwnerSignError::Cancelled`.
+The core builds the same WebAuthn-shaped assertion the Mac's Touch ID key signs
+(authenticatorData with UP and UV for `tunlion.autumated.com`, a `webauthn.get`
+clientDataJSON) and verifies it with the fleet's owner verifier, UV required,
+before anything is recorded.
+
+`owner_key_status() -> OwnerKeyStatus`
+
+`NoMesh` (not one of the owner's devices with a rooted access store),
+`NotSetUp`, `Ready` (a live owner key held on this phone), `OtherKeyHere` (one
+owner key per device) or `NotCounting` (removed, or this phone was cut off).
+
+`owner_key_enrol(public_key, recovery_words) -> OwnerKeyReceipt`
+
+Records `CredAdd { kind: Passkey, label: "Phone security chip", held_on: this
+phone }` (rank 2), signed by the recovery phrase as `tunlion owner add-passkey`
+requires for a key held elsewhere, then the key's own declaration, signed by
+the chip through the signer (the one biometric). The words are checked against
+the mesh's genesis before any prompt (`PhraseMismatch`). The app checks the
+key's hardware attestation once, before this call.
+
+`owner_enrol_device(device_key) -> EnrolReceipt`
+
+The signing engine for adding a device as one of the owner's devices: the chip
+key signs `Enrol { device }` after the prompt "Add <name> (<key>) as one of
+your devices", which the core builds from the object and this phone's own
+records (`prompt_for`; a kind with no sentence is never signed). Refused before
+any prompt when the chip key does not count, or the mesh already holds an
+`Enrol`, freeze or removal naming the device. Its caller is the request card
+("ask my phone", over the requests engine, #1075); the core discovers nothing.
+
+Accepted residual: the recovery words cross the binding as a Kotlin `String`
+and a Rust `String`. The core wipes its copies (`Zeroizing`), but the JVM
+string and the text field's buffer cannot be wiped; they are dropped when the
+screen goes and left to the garbage collector.
 
 `invitations() -> Vec<OutstandingInvitation>` and
 `withdraw_invitation(selector) -> Vec<String>`

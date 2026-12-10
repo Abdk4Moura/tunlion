@@ -78,7 +78,10 @@ jobs:
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$SUITE" = stable ] && [[ "$SOURCE" == *-* ]]; then
+          # Test the version after the cli-v prefix, not the whole tag: "cli-v"
+          # itself contains a hyphen, so the whole tag always matched and every
+          # stable release was skipped. Same rule as the cli-release prerelease check.
+          if [ "$SUITE" = stable ] && [[ "${SOURCE#cli-v}" == *-* ]]; then
             echo "::notice title=prerelease not published::$SOURCE is a prerelease tag; the stable suite carries plain X.Y.Z releases only."
             echo "enabled=false" >> "$GITHUB_OUTPUT"
             exit 0

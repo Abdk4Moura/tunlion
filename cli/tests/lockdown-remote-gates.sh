@@ -14,7 +14,8 @@
 #   S1 charlie's `devices --json` shows bravo locked down (information only)
 #   R1 an approval with a phrase that is not one of bravo's owner credentials
 #      is refused, and bravo stays locked down
-#   R2 without a terminal, `set lockdown off --device bravo` is refused (exit 4)
+#   R2 without a terminal, `set lockdown off --device bravo` is refused (exit 4);
+#      with --json too (no Touch ID here), and from a served session first
 #   R3 from charlie, `set lockdown off --device bravo` with the owner's phrase
 #      at charlie's terminal turns lockdown off on bravo
 #   S2 charlie's `devices --json` then shows bravo not locked down
@@ -102,6 +103,18 @@ as_node charlie set lockdown off --device bravo >"$WORK/R2.out" 2>&1 </dev/null;
 if [ "$rcR2" = 4 ] && grep -q "needs your approval from a person at this device" "$WORK/R2.out"; then
   ok "gateR2: without a terminal the remote off is refused (exit 4)"
 else bad "gateR2: rc=$rcR2: $(tail -2 "$WORK/R2.out" | tr '\n' ' ')"; fi
+# The same with --json (the desktop app's form): no Touch ID here, so it is
+# refused, and the recovery phrase is never asked for without a terminal.
+as_node charlie set lockdown off --device bravo --json >"$WORK/R2j.out" 2>&1 </dev/null; rcR2j=$?
+if [ "$rcR2j" = 4 ] && grep -q "needs your approval from a person at this device" "$WORK/R2j.out" \
+   && ! grep -qi "recovery phrase to" "$WORK/R2j.out"; then
+  ok "gateR2j: with --json and no Touch ID the remote off is refused (exit 4), no phrase prompt"
+else bad "gateR2j: rc=$rcR2j: $(tail -2 "$WORK/R2j.out" | tr '\n' ' ')"; fi
+# A served session is refused before anything is asked.
+TUNLION_REMOTE_SESSION=1 as_node charlie set lockdown off --device bravo --json >"$WORK/R2s.out" 2>&1 </dev/null; rcR2s=$?
+if [ "$rcR2s" = 4 ] && grep -q "never from a remote session" "$WORK/R2s.out"; then
+  ok "gateR2s: from a served session the remote off is refused before any prompt"
+else bad "gateR2s: rc=$rcR2s: $(tail -2 "$WORK/R2s.out" | tr '\n' ' ')"; fi
 
 say R3
 remote_off R3 "$(access_phrase "$WORK/bravo")"

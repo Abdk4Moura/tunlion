@@ -12,6 +12,12 @@ set -euo pipefail
 TAG="${1:?usage: release-followup.sh cli-vX.Y.Z [--pr]}"
 OPEN_PR="${2:-}"
 VERSION="${TAG#cli-v}"
+# A hyphenated version (0.9.5-beta.1) is a prerelease, the same rule
+# cli-release.yml uses. Homebrew (Formula/tunlion.rb, homebrew-tap) and winget
+# carry stable releases only, so a prerelease changes nothing here.
+case "$VERSION" in
+  *-*) echo "$TAG is a prerelease; Homebrew and winget carry stable releases only. Nothing to do."; exit 0 ;;
+esac
 # Release date for the winget manifest (the validation bot flags it missing
 # otherwise, inconsistent with the published version). Overridable for replays.
 RELEASE_DATE="${RELEASE_DATE:-$(date -u +%Y-%m-%d)}"

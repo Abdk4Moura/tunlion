@@ -93,12 +93,55 @@ pub struct Inviter {
 /// pairing that certified this device), and only once this device's person
 /// said yes to [`consent_question`] at a prompt. Written whole or not at all.
 pub fn record_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
-    let body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
-    let path = config_dir.join(INVITER_FILE);
-    let tmp = config_dir.join(format!("{INVITER_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(&body)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    record_inviter_for(config_dir, inviter, None)
+}
+
+/// [`record_inviter`], also naming the join (this device's key as that join
+/// returned it) whose question the person said yes to.
+fn record_inviter_for(config_dir: &Path, inviter: Inviter, joined: Option<&DeviceKey>) -> Result<()> {
+    let mut body = json!({ "device": hex::encode(inviter.device), "fleet_user": hex::encode(inviter.fleet_user) });
+    if let Some(joined) = joined {
+        body["joined"] = json!(hex::encode(joined));
+    }
+    write_private(&config_dir.join(INVITER_FILE), &serde_json::to_vec(&body)?)
+}
+
+/// The join a recorded yes answered, when it was recorded through
+/// [`accept_pending_inviter`]; `None` for one recorded at a prompt that was
+/// not asked about a held join.
+pub fn recorded_join(config_dir: &Path) -> Option<DeviceKey> {
+    let raw = std::fs::read(config_dir.join(INVITER_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()
+}
+
+/// Write `bytes` to `path` whole: a fresh temporary file of this process
+/// beside it, owner-only (0600), flushed to disk, then renamed over `path`.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| anyhow!("no directory for {}", path.display()))?;
+    let mut nonce = [0u8; 8];
+    getrandom::getrandom(&mut nonce).map_err(|e| anyhow!("{e}"))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("own-enrol");
+    let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), hex::encode(nonce)));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = (|| -> Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// The owner's name as the other side claims it, made safe to print in a
@@ -127,7 +170,9 @@ pub enum ClaimedBy {
 /// The question a person answers before this device may ever take an
 /// owner's mesh. The name is the other side's claim, cleaned and quoted, next
 /// to the start of its fleet key's fingerprint, so a name alone cannot pass
-/// as the owner's and cannot rewrite the line. Pure.
+/// as the owner's and cannot rewrite the line. The plain question, with no
+/// key legend: each client adds its own way to answer (the CLI its
+/// `[y/N]:`, the app its buttons). Pure.
 pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) -> String {
     let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(fleet_user));
     let who = match by {
@@ -135,7 +180,7 @@ pub fn consent_question(owner_name: &str, fleet_user: &[u8; 32], by: ClaimedBy) 
         ClaimedBy::OtherDevice => "The other device says its owner is",
     };
     format!(
-        "  {who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue? [y/N]: ",
+        "{who} \"{}\" (owner key {}). Joining as one of its devices gives that owner full control of this device. Continue?",
         claimed_name(owner_name),
         &fp[..8]
     )
@@ -158,12 +203,86 @@ pub fn inviter_of_join(invitation: &filament_cap::ephemeral::Invitation, ack: &V
     Some(Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
-/// The recorded inviter, if this device joined as the owner's own device.
-pub fn recorded_inviter(config_dir: &Path) -> Option<Inviter> {
-    let raw = std::fs::read(config_dir.join(INVITER_FILE)).ok()?;
+const PENDING_FILE: &str = "own-inviter.pending.json";
+
+/// Keep `inviter` until this device's person answers [`consent_question`] in
+/// a UI that asks later than the join returns (the app). Nothing reads it but
+/// [`accept_pending_inviter`]; adoption reads only the recorded inviter.
+///
+/// `joined` is this device's key as the join returned it: an answer counts
+/// only for the join it was asked about.
+///
+/// `owner_name` is kept, cleaned, so the same question can be asked again
+/// after the app was gone before the person answered ([`held_question`]).
+pub fn hold_pending_inviter(config_dir: &Path, inviter: Inviter, joined: &DeviceKey, owner_name: &str) -> Result<()> {
+    let body = json!({
+        "device": hex::encode(inviter.device),
+        "fleet_user": hex::encode(inviter.fleet_user),
+        "joined": hex::encode(joined),
+        "owner_name": claimed_name(owner_name),
+    });
+    write_private(&config_dir.join(PENDING_FILE), &serde_json::to_vec(&body)?)
+}
+
+/// The held join and its question, worded as when it was first asked: for a
+/// UI that lost the question (the app was closed, or failed after the join)
+/// and must ask it again rather than leave it unanswered.
+pub fn held_question(config_dir: &Path) -> Option<(DeviceKey, String)> {
+    let raw = std::fs::read(config_dir.join(PENDING_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    let joined: DeviceKey = hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()?;
+    let inviter = read_inviter(&config_dir.join(PENDING_FILE))?;
+    let name = v.get("owner_name").and_then(Value::as_str).unwrap_or("");
+    Some((joined, consent_question(&claimed_name(name), &inviter.fleet_user, ClaimedBy::Invitation)))
+}
+
+/// Forget any held question: a new own-device join supersedes it, so a
+/// question from an earlier join never outlives the next one (whose own hold
+/// may fail, leaving the earlier one to refuse every answer).
+pub fn clear_held_join(config_dir: &Path) {
+    let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+}
+
+/// The held join's device key, if one is held.
+pub fn held_join(config_dir: &Path) -> Option<DeviceKey> {
+    let raw = std::fs::read(config_dir.join(PENDING_FILE)).ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    hex::decode(v.get("joined")?.as_str()?).ok()?.try_into().ok()
+}
+
+/// The person said yes to the question the join of `joined` returned: record
+/// the held inviter. `Ok(false)` when none is held; an error when the held
+/// join is another one.
+pub fn accept_pending_inviter(config_dir: &Path, joined: &DeviceKey) -> Result<bool> {
+    let Some(inviter) = read_inviter(&config_dir.join(PENDING_FILE)) else {
+        return Ok(false);
+    };
+    if held_join(config_dir).as_ref() != Some(joined) {
+        bail!("this answer is for another join than the one waiting for it");
+    }
+    record_inviter_for(config_dir, inviter, Some(joined))?;
+    let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+    Ok(true)
+}
+
+/// The person said no to the question the join of `joined` returned: forget
+/// the held inviter. A held join of another device is left as it is.
+pub fn decline_pending_inviter(config_dir: &Path, joined: &DeviceKey) {
+    if held_join(config_dir).as_ref() == Some(joined) {
+        let _ = std::fs::remove_file(config_dir.join(PENDING_FILE));
+    }
+}
+
+fn read_inviter(path: &Path) -> Option<Inviter> {
+    let raw = std::fs::read(path).ok()?;
     let v: Value = serde_json::from_slice(&raw).ok()?;
     let key = |k: &str| -> Option<[u8; 32]> { hex::decode(v.get(k)?.as_str()?).ok()?.try_into().ok() };
     Some(Inviter { device: key("device")?, fleet_user: key("fleet_user")? })
+}
+
+/// The recorded inviter, if this device joined as the owner's own device.
+pub fn recorded_inviter(config_dir: &Path) -> Option<Inviter> {
+    read_inviter(&config_dir.join(INVITER_FILE))
 }
 
 /// Whether the store at `ps` is rootless: never set up and holding no root.
@@ -580,7 +699,7 @@ mod tests {
         let fp = hex::encode(filament_cap::ephemeral::issuer_fingerprint(&FLEET));
         assert!(q.contains(&format!("The other device says its owner is \"alpha\" (owner key {})", &fp[..8])), "{q}");
         assert!(q.contains("gives that owner full control of this device"), "{q}");
-        assert!(q.trim_end().ends_with("[y/N]:"), "{q}");
+        assert!(q.ends_with("Continue?") && !q.contains("[y/N]") && !q.starts_with(' '), "the plain question: {q}");
         assert!(consent_question("alpha", &FLEET, ClaimedBy::Invitation).contains("The invitation says its owner is \"alpha\""));
     }
 
@@ -593,7 +712,7 @@ mod tests {
         let q = consent_question(hostile, &FLEET, ClaimedBy::OtherDevice);
         assert!(!q.chars().any(|c| c.is_control() && c != ' '), "no control character survives: {q:?}");
         assert!(!q.contains('\u{202E}') && !q.contains('\u{200B}'), "{q:?}");
-        assert!(q.contains("gives that owner full control of this device. Continue? [y/N]: "), "{q:?}");
+        assert!(q.ends_with("gives that owner full control of this device. Continue?"), "{q:?}");
         assert!(q.contains("\"[2KTrusted[8m hiddenevil\""), "the name is printed as inert text, in quotes: {q:?}");
         assert_eq!(claimed_name(&"x".repeat(200)).chars().count(), 64);
         assert_eq!(claimed_name("\x1b\r"), "(unnamed)");
@@ -623,6 +742,63 @@ mod tests {
         assert!(!person.own_device());
         assert_eq!(inviter_of_join(&person, &ack), None, "a person's invitation names no inviter");
         assert_eq!(inviter_of_join(&mint(&other), &ack), None, "an invitation another key signed names none");
+    }
+
+    #[test]
+    fn a_held_inviter_counts_only_once_accepted() {
+        let dir = TempDir::new("pending");
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        let (me, other) = ([7u8; 32], [8u8; 32]);
+        assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "nothing held, nothing recorded");
+        hold_pending_inviter(dir.path(), inv, &me, "Ada").unwrap();
+        assert_eq!(recorded_inviter(dir.path()), None, "held is not recorded");
+        assert!(accept_pending_inviter(dir.path(), &other).is_err(), "an answer for another join is refused");
+        decline_pending_inviter(dir.path(), &other);
+        assert!(held_join(dir.path()).is_some(), "a no for another join forgets nothing");
+        decline_pending_inviter(dir.path(), &me);
+        assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "a no forgets it");
+        hold_pending_inviter(dir.path(), inv, &me, "Ada").unwrap();
+        assert!(accept_pending_inviter(dir.path(), &me).unwrap());
+        assert_eq!(recorded_inviter(dir.path()), Some(inv));
+        assert!(!accept_pending_inviter(dir.path(), &me).unwrap(), "accepted once");
+    }
+
+    /// A recorded Yes names the join it answered; one recorded at a prompt
+    /// that named no held join names none. The held question reads back as
+    /// asked, with the owner's name cleaned.
+    #[test]
+    fn a_recorded_yes_names_its_join_and_the_held_question_reads_back() {
+        let dir = TempDir::new("join");
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        record_inviter(dir.path(), inv).unwrap();
+        assert_eq!(recorded_join(dir.path()), None);
+        let me = [7u8; 32];
+        assert_eq!(held_question(dir.path()), None);
+        hold_pending_inviter(dir.path(), inv, &me, "Ada\u{202E}").unwrap();
+        let (joined, question) = held_question(dir.path()).expect("held");
+        assert_eq!(joined, me);
+        assert_eq!(question, consent_question("Ada", &inv.fleet_user, ClaimedBy::Invitation));
+        assert!(accept_pending_inviter(dir.path(), &me).unwrap());
+        assert_eq!(recorded_join(dir.path()), Some(me));
+        assert_eq!(held_question(dir.path()), None);
+    }
+
+    /// Both files are owner-only, and no temporary file is left behind.
+    #[cfg(unix)]
+    #[test]
+    fn the_inviter_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("mode");
+        let inv = Inviter { device: [3; 32], fleet_user: FLEET };
+        hold_pending_inviter(dir.path(), inv, &[7u8; 32], "Ada").unwrap();
+        record_inviter(dir.path(), inv).unwrap();
+        for f in [PENDING_FILE, INVITER_FILE] {
+            let mode = std::fs::metadata(dir.path().join(f)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{f}");
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).collect();
+        assert!(leftovers.is_empty());
     }
 
     #[test]
