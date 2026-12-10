@@ -40,7 +40,7 @@ pub(crate) fn prompt_title(dev: &DeviceKey) -> String {
 }
 
 /// [`prompt_title`] from the name already looked up. Pure.
-fn title_from(dev: &DeviceKey, name: Option<&str>) -> String {
+pub(crate) fn title_from(dev: &DeviceKey, name: Option<&str>) -> String {
     let k = join_mine::short(dev);
     let key = format!("{} {}", &k[..4], &k[4..]);
     match name.map(crate::access_target::prompt_name).filter(|n| !n.is_empty()) {
