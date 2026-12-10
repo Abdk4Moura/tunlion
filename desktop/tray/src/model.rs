@@ -429,6 +429,8 @@ mod tests {
             devices: DeviceCounts { online: Some(1), total: 1 },
             ending_soon: vec![],
             ok: true,
+            owner_asks: vec![],
+            phone_available: false,
             verb: "requests".into(),
         });
         let c = Ctx { snap: &snap, mode: "app", autostart: None, path: &PathState::Ours, starting: false, updates: true, notifications_off: false };
