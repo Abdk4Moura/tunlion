@@ -202,7 +202,7 @@ desktop-window-design.md with the owner's settled answers.
   in the main menu's words: Add one of my devices, Share with someone (both
   Make a code), Make a join key (only where the owner key is), and I have a
   code or an invitation.
-- **Make a join key** runs `key create --group G [--reusable] [--ephemeral]
+- **Make a join key** runs `join-key create --group G [--reusable] [--ephemeral]
   --expires D --json`, signed with Touch ID (#1112). The key is a secret:
   it shows once, masked until Reveal, and Copy key confirms in place; it
   never goes to a toast, a status line or a log, its bytes are wiped when

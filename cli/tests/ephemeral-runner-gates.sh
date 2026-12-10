@@ -76,7 +76,7 @@ wait_gone() {
 # one command, exactly as the CI workflow does it. The shell it serves the
 # owner is an owner-proof grant in the box's own access store (runner_grant).
 start_runner() {
-  env TUNLION_CONFIG_DIR="$1" TUNLION_AUTH_KEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE="$2" \
+  env TUNLION_CONFIG_DIR="$1" TUNLION_JOIN_KEY="$(cat "$WORK/runner-inv.txt")" TUNLION_LEASE="$2" \
     "$BIN" --server "$SERVER" up --dir "$1-drop" --no-interactive \
     >"$WORK/$3.log" 2>&1 &
   FIX_PIDS+=($!)

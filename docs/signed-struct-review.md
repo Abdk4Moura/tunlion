@@ -1,7 +1,7 @@
 # Reviewing signed structures: the field-coverage check
 
 A standing, mechanical review step for any owner/device-signed structure
-(capability ops, device certs, auth keys, headers). It exists because a single
+(capability ops, device certs, join keys, headers). It exists because a single
 class of bug kept recurring across the capability + identity + ephemeral work:
 
 > **The signature commits to less than the semantics read.**
@@ -61,7 +61,7 @@ volunteer to be checked."
   unrepresentable and a caller cannot express the unsafe state (same spirit as
   `PrincipalKind { OwnerDevice, Delegated { caps } }` making a delegated
   principal without caps impossible).
-- This bit the ephemeral auth-key feature three separate times: a dead
+- This bit the ephemeral join-key feature three separate times: a dead
   `auth_key_caps: Option` argument (ceiling inert), a challenge nonce that could
   be a self-chosen value, and a `device_cert: Option` on the enroller so a
   malicious daemon omits it and skips mutual auth. Each was one line; each
@@ -69,7 +69,7 @@ volunteer to be checked."
 
 ## Why it's here (six instances, one feature)
 
-The ephemeral auth-key work (#9) alone produced six findings of this exact shape:
+The ephemeral join-key work (#9) alone produced six findings of this exact shape:
 the bearer secret, caps read as a floor, a case-sensitive mesh ban over
 case-normalized signed bytes, truncated `as u8` length prefixes, a count-less
 caps/audience boundary, and an uncommitted `Reuse::N(n)` count. Each is a

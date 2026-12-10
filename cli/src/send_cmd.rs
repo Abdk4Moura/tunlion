@@ -286,7 +286,7 @@ pub(crate) async fn send_cmd(
             || (fleet_indexed_name(target)
                 && (ctl::daemon_present().await
                     || std::env::var("TUNLION_FLEET_SEND").as_deref() == Ok("1")))
-            // A member through an auth key: reached over the daemon's link.
+            // A member through a join key: reached over the daemon's link.
             || crate::device_names::is_key_member_only(target);
         if !known {
             if fleet_indexed_name(target) {
@@ -527,7 +527,7 @@ pub(crate) async fn send_cmd(
     // that link fails; when there is not, nothing changes. Codes and --relay
     // keep their own paths. Asked before anything is offered, so a miss is
     // free.
-    // A device known here only through its auth key has no pair secret: the
+    // A device known here only through its join key has no pair secret: the
     // daemon's link to it is the only way to it, relayed or not, and a send
     // to it never looks for it any other way (never by a presence name).
     let key_target: Option<String> = to
@@ -2529,7 +2529,7 @@ pub(crate) async fn send_cmd(
                     // matches on its exact authenticated DEVICE reservation while
                     // that binding is still the store's. Either way this decides
                     // which link is the target, not what it may do.
-                    // A member through an auth key has no secret to match: its
+                    // A member through a join key has no secret to match: its
                     // target is the daemon's link to it, which the daemon placed
                     // by the key that link authenticated.
                     let proves_target = known_target

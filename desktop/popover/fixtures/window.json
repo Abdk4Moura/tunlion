@@ -1,5 +1,5 @@
 {
- "_comment": "Sample CLI output for the window's headless renders, with the mockup's sample data (window-mock/index.html), in the shapes the CLI prints: devices --json, requests --json (with #964's access_requests), status --json, set --json, owner list --json, pending list --json, keys --json, reach --json, and #964's devices NAME --json views. `preview` holds the states whose commands have not landed (send-as-request, Receive now, Touch ID, codes from the window); only --preview renders draw them. Times are Unix seconds; `now` is 4 Dec 2026 14:35 UTC (renders run with TZ=UTC).",
+ "_comment": "Sample CLI output for the window's headless renders, with the mockup's sample data (window-mock/index.html), in the shapes the CLI prints: devices --json, requests --json (with #964's access_requests), status --json, set --json, owner list --json, pending list --json, join-keys --json, reach --json, and #964's devices NAME --json views. `preview` holds the states whose commands have not landed (send-as-request, Receive now, Touch ID, codes from the window); only --preview renders draw them. Times are Unix seconds; `now` is 4 Dec 2026 14:35 UTC (renders run with TZ=UTC).",
  "now": 1796394900,
  "me": "work-macbook-pro",
  "devices": {

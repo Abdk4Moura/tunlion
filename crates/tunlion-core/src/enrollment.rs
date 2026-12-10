@@ -521,8 +521,8 @@ impl Core {
         }
     }
 
-    /// Join a mesh with a join key (a `tlk_` key, as `up --auth-key` takes),
-    /// through the shared auth-key join driver the CLI uses. The key arrives
+    /// Join a mesh with a join key (a `tlk_` key, as `up --join-key` takes),
+    /// through the shared join-key driver the CLI uses. The key arrives
     /// as bytes, is held in zeroized memory, and never reaches a log, an error
     /// or the result. A key join never makes this device one of an owner's
     /// own devices, so the result has no owner question. Blocking, like

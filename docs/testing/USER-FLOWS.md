@@ -61,7 +61,7 @@ ones a UX rig is least able to judge. Highest priority is the revoked ×
 direct-blocked-fallback cell (#172), which is the 1.0.0 gate and is currently
 untested. Then: an expired invitation is refused as expired, a spent single-use
 invitation is refused as spent, and a delegated ceiling holds against a signed
-auth-key cap rather than against the party being bounded.
+join-key cap rather than against the party being bounded.
 
 **chief-ux — `cli/tests/surface_*.rs`.** Snapshot tests of the non-interactive
 surface: help text, the banner, error messages, exit codes. Cheap, runs on all
