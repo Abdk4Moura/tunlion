@@ -219,6 +219,7 @@ internal object JoinStrings {
     const val WAITING_ENDED = "Not one of your devices"
     const val THIS_PHONE = "This phone"
     fun numberSpoken(n: Int) = "Number $n"
+    fun homeWaiting(n: Int) = if (n > 0) "Approve this phone on one of your devices with the number $n." else "Approve this phone on one of your devices."
     fun askEnds(whenText: String) = "Ask ends $whenText"
     const val DONE = "Done"
     const val JOIN = "Join"
