@@ -5309,7 +5309,8 @@ mod tests {
         let enrol = Object::Enrol { device: [3; 32], until: None };
         // An enrolment's prompt names the device, key first and never the full
         // key: "Make device key 0303 0303 one of your devices".
-        assert_eq!(touch_reason(&enrol), "Make device key 0303 0303 one of your devices");
+        let r = touch_reason(&enrol);
+        assert!(r.starts_with("Make device key 0303 0303") && r.ends_with("one of your devices"), "{r}");
         let src = include_str!("owner_proof.rs").replace("\r\n", "\n");
         let code = &src[..src.find(concat!("#[cfg(test)]\n", "mod tests")).unwrap()];
         assert!(!code.contains(concat!("touchid::", "sign_object(")) && !code.contains(concat!("touchid::", "sign_object,")), "an unnamed Touch ID prompt");

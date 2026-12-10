@@ -36,17 +36,15 @@ fn name_of(dev: &DeviceKey) -> String {
 /// it between quotes ("named" is a label, not part of the name). The name is
 /// cleaned of quotes and invisible characters so it cannot add words.
 pub(crate) fn prompt_title(dev: &DeviceKey) -> String {
+    title_from(dev, crate::access_target::petname_of(dev).as_deref())
+}
+
+/// [`prompt_title`] from the name already looked up. Pure.
+fn title_from(dev: &DeviceKey, name: Option<&str>) -> String {
     let k = join_mine::short(dev);
     let key = format!("{} {}", &k[..4], &k[4..]);
-    match crate::access_target::petname_of(dev) {
-        Some(n) => {
-            let n = crate::access_target::prompt_name(&n);
-            if n.is_empty() {
-                format!("Make device key {key} one of your devices")
-            } else {
-                format!("Make device key {key}, named \"{n}\", one of your devices")
-            }
-        }
+    match name.map(crate::access_target::prompt_name).filter(|n| !n.is_empty()) {
+        Some(n) => format!("Make device key {key}, named \"{n}\", one of your devices"),
         None => format!("Make device key {key} one of your devices"),
     }
 }
@@ -105,16 +103,22 @@ pub(crate) fn rows() -> Vec<crate::api_types::JoinAskRow> {
     if !engine.owner_enrolled(&device_id(&me)) {
         return Vec::new();
     }
-    join_mine::open_asks(ps.store(), &engine, now).iter().map(|a| row_of(&shown_ask(a))).collect()
+    join_mine::open_asks(ps.store(), &engine, now)
+        .iter()
+        .map(|a| {
+            let a = shown_ask(a);
+            row_of(&a, crate::access_target::petname_of(&a.device).as_deref())
+        })
+        .collect()
 }
 
 /// One ask as a `--json` row. Pure but for the petname lookup.
-fn row_of(a: &OpenAsk) -> crate::api_types::JoinAskRow {
+fn row_of(a: &OpenAsk, name: Option<&str>) -> crate::api_types::JoinAskRow {
     crate::api_types::JoinAskRow {
         id: short_id(&a.ask),
-        device: crate::access_target::petname_of(&a.device).map(|n| crate::access_target::prompt_name(&n)),
+        device: name.map(crate::access_target::prompt_name),
         key: join_mine::short(&a.device),
-        title: prompt_title(&a.device),
+        title: title_from(&a.device, name),
         detail: words::detail(a),
         expires_at: a.expires_at,
     }
@@ -345,9 +349,12 @@ mod tests {
         assert_eq!(t("wor\u{200b}k\u{feff}-mac\u{2060}"), "work-mac");
         assert_eq!(t("a\u{201c}b\u{201d}"), "a'b'");
         // The key comes first and is the device's own, whatever the name says.
-        let title = prompt_title(&dev);
+        let title = title_from(&dev, None);
         assert!(title.starts_with("Make device key "), "{title}");
         assert!(!title.contains('"'), "no name on record: {title}");
+        let named = title_from(&dev, Some("work-mac\" (key 1a2b3c4d), re-adding \"work-mac"));
+        assert_eq!(named.matches('"').count(), 2, "only the label's own quotes: {named}");
+        assert!(named.starts_with("Make device key ") && named.ends_with(", one of your devices"), "{named}");
         let k = join_mine::short(&dev);
         assert!(title.contains(&format!("{} {}", &k[..4], &k[4..])), "{title}");
     }
@@ -355,7 +362,7 @@ mod tests {
     #[test]
     fn a_json_row_never_carries_the_number() {
         let a = OpenAsk { ask: [0xab; 32], device: [7; 32], groups: vec!["ci".into()], made_at: 100, expires_at: 3700, number: 42 };
-        let row = row_of(&a);
+        let row = row_of(&a, None);
         assert_eq!(row.id, "abababababab");
         let text = serde_json::to_string(&row).unwrap();
         assert!(!text.contains("42"), "{text}");
