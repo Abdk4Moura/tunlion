@@ -435,8 +435,8 @@ python3 object_vectors.py --check   # self-check and fail on drift (the CI gate)
 `docs/design-access.md` (CONTRACT.md "Access model"). `Engine.decide` is the
 reference decision (with a reason); the checks are invariants stated from the
 rules and ground truth: per-decision invariants over seeded random scenarios,
-an adversarial enumeration of everything a thief on a stolen owner device can
-sign (with the Mac's rank-2 primary-device key, or a rank-1 key), and
+an adversarial enumeration of everything a thief on a stolen primary device can
+sign (with the rank-2 passkey in the Mac security chip, or a rank-1 key), and
 exhaustive checks of the owner-shell allowance, stolen-key enrolments, auth-key
 redemptions, batches, requests,
 history chains and the stateful per-peer inbound filter. Every mutant must fail.
@@ -476,9 +476,9 @@ model's routing table has no Rust consumer yet (it lands with M2).
 
 Ranks are the credential's kind, never what an object states and never where
 the key is held: the recovery phrase is rank 3 (always the genesis, never
-removed), passkeys rank 2 (the primary-device key is a passkey like any other,
-so a passkey on the phone ranks 2 too), owner-device keys rank 1. Holding
-decides liveness only: a key held on a device (an owner-device key, or a
+removed), passkeys rank 2 (the passkey in the Mac security chip is one like any other,
+so a passkey on the phone ranks 2 too), owner keys rank 1. Holding
+decides liveness only: a key held on a device (an owner key, or a
 passkey made in that device's hardware) counts for nothing while the device is
 cut, so a rank-1 freeze of the primary suspends its rank-2 key, and the
 primary key's rank-2 counter-freeze of the freezing key's device ends it. Only

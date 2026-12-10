@@ -9,6 +9,8 @@
 /// A synchronous child command, no console window on Windows.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut c = std::process::Command::new(program);
+    // A raised open-file limit is this process's, never its children's.
+    crate::fd_limit::restore_in_child(&mut c);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -22,6 +24,7 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 /// An async child command, no console window on Windows.
 pub fn tokio_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let mut c = tokio::process::Command::new(program);
+    crate::fd_limit::restore_in_tokio_child(&mut c);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

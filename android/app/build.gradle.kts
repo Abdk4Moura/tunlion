@@ -30,6 +30,14 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // The build's source head, for design-review notes (debug only).
+    buildTypes.getByName("debug") {
+        val sha = providers.exec { commandLine("git", "rev-parse", "--short=9", "HEAD"); isIgnoreExitValue = true }
+            .standardOutput.asText.map { it.trim().ifEmpty { "unknown" } }.getOrElse("unknown")
+        resValue("string", "build_sha", sha)
+    }
+    buildTypes.getByName("release") { resValue("string", "build_sha", "release") }
+
     buildFeatures {
         compose = true
     }
@@ -48,6 +56,12 @@ dependencies {
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     implementation("androidx.navigation:navigation-compose:2.9.0")
+    // QR codes drawn on the phone (Apache-2.0, pure Java, no network).
+    implementation("com.google.zxing:core:3.5.3")
+    // BiometricPrompt with a Keystore CryptoObject (the sealed recovery copy).
+    implementation("androidx.biometric:biometric:1.1.0")
+    // The recovery sheet goes to the system print dialog, nowhere else.
+    implementation("androidx.print:print:1.0.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.documentfile:documentfile:1.0.1")
     testImplementation("junit:junit:4.13.2")

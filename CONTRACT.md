@@ -981,7 +981,19 @@ stream kinds are refused, never misinterpreted.
   `exec` op. The daemon sends the SAME `exec-open` over that link, so every
   receiving-side rule above (shell gate, revocation, identity) runs unchanged at request time. The daemon MUST use the existing
   link and its existing per-peer mux: opening a second link defeats the point
-  and is non-conformant. If no live, identity-proven link exists, the daemon
+  and is non-conformant. LINK KIND: a link carries a warm exec only when this
+  daemon holds it, its far end said it is the target device's daemon (its
+  `caps` carry `"daemon": true`), and the target device's identity is proven
+  on that link's current transport (a pair proof, a fleet hello verified
+  against that transport's channel binding, an exact authenticated LAN
+  reservation, or a key-name match on the device key that transport
+  authenticated; a transport adopted later is
+  proven again before it carries one). The transport kind is not a
+  criterion: a direct QUIC, LAN, WebRTC or relayed link that meets this
+  carries the exec, so a device reached only over WebRTC is reached warm. A
+  link to a command process of the device (`shell`, `exec`, `send`, whose
+  far end sends no daemon `caps`) and a link whose identity is not proven
+  never carry one. If no such live link exists, the daemon
   answers `no warm path`; that is the ONLY answer that lets the client
   cold-establish. Once `exec-open` has been sent, any failure is final: the
   command MUST NOT be replayed on a fresh link, because it may already have
@@ -1350,7 +1362,7 @@ device's local settings or switches.
   object states and never where the key is held: the recovery phrase is rank 3,
   passkeys rank 2 (a primary-device key is a passkey held in one device's
   secure hardware, unlocked by Touch ID or the OS password; "primary" is a
-  word for people, not a rule), owner-device keys rank 1. On macOS the CLI
+  word for people, not a rule), owner keys rank 1. On macOS the CLI
   creates that key with `owner add-passkey` (no key argument) in the Secure
   Enclave behind Touch ID, and the assertion it produces verifies like any
   passkey's: the hosted origin and the presence flags are a convention the CLI
@@ -1386,8 +1398,8 @@ device's local settings or switches.
   phrase's, the key's own, others'); differing declarations in the deciding
   tier poison the key, a key only other keys declared counts once it
   declares itself (its own declaration decides only where it agrees with a
-  live key that added it), and only live declarations make an owner device.
-  An owner-device key added by another key before keys declared themselves
+  live key that added it), and only live declarations make a primary device.
+  An owner key added by another key before keys declared themselves
   counts again once the device holding it declares it, agreeing with a live
   key that added it: the device does so when it next opens its access store
   (any `tunlion owner` command) and at `tunlion up`, so the daemon path
@@ -1436,7 +1448,7 @@ device's local settings or switches.
 - A8 **Exposure.** Outsiders reach only published services and granted verbs,
   and route nothing. Inside the mesh any listening port is
   reachable by devices enrolled with owner proof, unless the device chose
-  "only what I expose", the default on owner devices; key-joined devices reach
+  "only what I expose", the default on primary devices; key-joined devices reach
   only what grants name. The stateful per-peer inbound filter enforces this: a
   foreign source passes only as the return of a flow we opened through that
   peer, or a related ICMP/ICMPv6 error embedding such a flow; all our interface
@@ -1449,21 +1461,45 @@ device's local settings or switches.
   mesh (a verified object or gossip exchange from a current member enrolled
   with owner proof) within the
   window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
-  exempt. A device without a real-time clock uses the latest signed time it
-  holds as a floor.
+  exempt. A device without a real-time clock uses as a floor the latest
+  time signed by a live credential; no device's signed time moves it.
 - A10 **Join keys** enrol a presenting device into the key's groups only (not
   Everyone), within uses and expiry. The token is `tlk_` + key ID + secret; the
   signed record lives in the mesh. A redemption is the joiner's signature, with
   the key derived from the secret, over (key ID, its device key, the admitting
   member's nonce, time), re-verified by every receiver, and recorded by a device
-  enrolled with owner proof that is not cut. Use counts are settled by recorder
-  time. Key-joined devices are explicit-only peers and never count as hearing
+  enrolled with owner proof that is not cut. `join-key create` without a terminal
+  (`--json`, the desktop app) and with no proof named on the command line
+  signs only through the Secure Enclave key (Touch ID or the Mac password),
+  the prompt naming the key: "make a join key for <groups>: <n> devices,
+  until <date>" (the words inform; the touch is the boundary); with no such
+  key it is refused. A proof named on the command line still signs without
+  a terminal: `--phrase-file -` (the phrase piped in) and
+  `--assertion-file`. On every path `join-key create` refuses a process
+  carrying the served-session marker before any prompt (the same accident
+  guard). The token is printed once, in that command's result. Use counts are settled by when the
+  judging device first held each redemption, then by recorder time.
+  Key-joined devices are explicit-only peers and never count as hearing
   from the mesh. An ephemeral membership ends on the device's departure, or
-  after 30 minutes unheard. A `Left` counts only for a device that has not
-  heard the member since the record's time, so a member that slept while others
-  kept hearing its lease cannot end that lease (model: DEPARTURE). A device
-  that never heard the member honours the record locally: cross-member liveness
-  is not gossiped yet. A key never carries owner powers.
+  after 30 minutes unheard. A `Left` is a member's claim about another device
+  and is advisory: it counts only at a device that has not heard the lease since
+  the record's time and has itself gone the window without hearing it, by its
+  own evidence (model: DEPARTURE, LIVE-LINK, SINGLE-MEMBER). It never
+  counts in the lease's own view (NO-SELF-EVICT): a device loses its
+  membership only by its own departure, its key's expiry or revocation, or an
+  owner-signed cut, and a runtime guard refuses any other path. A refused
+  link on which the device proved its key is not silence (REFUSAL); a
+  claim is never contact; a member signs only after a whole window awake
+  and online (SLEEP-SAFE); a `Left` dated ahead of the receiver's clock is
+  refused, and no device's signed time moves the trusted floor
+  (NO-TIME-WARP). A departure record ends only the membership of the device
+  it names: another device's departure changes nothing about this one
+  (NO-COLLATERAL). A device without a working clock that is held at its floor
+  does not age a stamp kept at that floor, so its departures wait until the
+  floor moves (liveness only). Use counts are settled in the order each device first held
+  the redemptions, so a redemption held later never displaces a device already
+  admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
+  carries owner powers.
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is
@@ -1531,9 +1567,70 @@ device, how long, and a note.
 - **Lockdown** is the target's own state and is checked before any route. For a
   request it refuses the request verbs that are not files: shell and folders get
   no card, while files are allowed, and an answer made meanwhile is recorded and
-  usable when lockdown ends. The rest of lockdown (exec, forwarding, and cutting
-  open sessions) is the engine's and W6's, not claimed here. No incoming answer
-  and no remote approval switches it off.
+  usable when lockdown ends. No incoming answer and no remote approval switches
+  it off.
+- **Lockdown in the engine** (LOCKDOWN). `tunlion set lockdown on` is a device's
+  own setting: local only, never synced, and no signed object sets or clears
+  it. While it is on, the device refuses every inbound ask but files, as
+  LOCKDOWN, whatever it granted or a passkey signed elsewhere: shell and exec
+  (and so ssh), folders and every folder sync, every connect (port forwards,
+  published services, the LAN rule, loopback) and every route through it,
+  refused packet by packet at its own filter (a device installing a route
+  through it cannot know its lockdown). Temporary access is refused too, with or
+  without an access store. `tunlion set lockdown on` ends every served
+  session (shells attached or detached, exec, forwarded streams, syncs,
+  temporary access) before it returns, and, best effort, every process those
+  sessions started, including ones that left their session (`setsid`,
+  `nohup`): every process in a session or process group recorded at spawn,
+  and their descendants (Linux and macOS; on Linux also a process that started
+  with the served-session marker). Temporary access served outside the daemon
+  ends within about a second. Files to it, relay transit and its own outbound
+  asks are unaffected.
+- **Lockdown off takes the owner's approval** (the guarantee; the sweep above
+  is best effort). Turning it on takes nothing. Turning it off takes a person
+  at the device: `tunlion set lockdown off` signs a fresh, single-use
+  challenge the daemon issued (purpose, challenge, device key) with an owner
+  credential that needs a person (a passkey: Touch ID, Windows Hello, a
+  security key or a phone; or the recovery phrase), and the daemon verifies it
+  before it clears lockdown. The owner key held in a file does not count: any
+  process running as the user can read it. A settings-file edit to off, or a
+  removed latch, is ignored and logged; a replayed approval is refused.
+  The owner may also start it from another of their own devices: `tunlion set
+  lockdown off --device <name>` (or the menu's "Turn lockdown off on <name>")
+  asks the target, over the authenticated link, for a challenge; the target
+  issues one only to a proven same-owner sibling, the owner approves at their
+  own device (the prompt names "turn lockdown off on <name>"), and the target
+  verifies the approval against its own owner credentials, as above. The
+  frames carry `v: 2` and a request `id` the answer echoes; an answer with no
+  id, an id nobody on that link asked for, or another version is dropped. A
+  challenge is bound to the link that drew it, and an approval uses it up only
+  once its signature verified. Success is the target's own answer naming the
+  key the link proved and its lockdown now off, never the mere absence of a
+  refusal. Each device tells its proven same-owner siblings, and nobody else,
+  whether it is locked down; `tunlion devices` shows it while the link to
+  that sibling lasts, and no access decision reads it.
+  Without a terminal (`--json`, as the desktop app runs it), both forms
+  are approved only through the Secure Enclave key, which asks a person at
+  every signature: Touch ID, or the Mac login password (the key's
+  user-presence check accepts either). The system prompt names the action
+  ("turn lockdown off on <name>", or "on this Mac"), with the name as this
+  device resolved it. There is no recovery-phrase prompt and never a key
+  held in a file on that path; with no such key it is refused as before. A
+  process carrying the served-session marker is refused before any prompt:
+  an accident guard only (a process can drop the marker with `env -u`, or
+  as a `setsid` orphan). The boundary is the person's touch (or password)
+  at every signature, and only that: the prompt's words come from the
+  caller (the helper shows the reason it is handed), so they inform the
+  person and protect nothing. Limit, as with the terminal path: any process
+  running as the user can raise that prompt, with any words.
+  Without a terminal and without Touch ID it is refused with prose. A restart finds the latch, or
+  failing that the lockdown journal's last "on" with no approved "off" after
+  it, and starts in lockdown. Limit: a process running as the user that stops
+  the daemon and removes the latch, the journal and the settings line before a
+  restart is not stopped by this, and neither is one that replaces the tunlion
+  binary itself; full protection needs the daemon running under its own
+  account. On Windows the recovery phrase approves for now (Windows Hello signing
+  is not in the CLI yet).
 - **Withdraw** closes the request: Esc on the asker's waiting line leaves nothing
   that can be accepted later, and an answer to it counts for nothing. The client
   sends Esc as a withdraw; an asker's own decline is not an answer (the model

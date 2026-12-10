@@ -20,7 +20,7 @@ tunlion up --detach --dir "$WORK"        # receives into $WORK, stays connected
 # wait for the job payload to land in $WORK
 # run the declared command
 # send the bundle back
-tunlion send bundle.tar --to <owner-device> --timeout 600 --json
+tunlion send bundle.tar --to <primary-device> --timeout 600 --json
 tunlion down -y
 ```
 

@@ -25,6 +25,30 @@ mod on {
     pub fn disable_modeb_drop() -> bool {
         std::env::var("TUNLION_TEST_DISABLE_MODEB_DROP").is_ok()
     }
+    /// Revert arm: the stuck-link ladder rebuilds a sid that left signaling.
+    pub fn disable_departed_stop() -> bool {
+        std::env::var("TUNLION_TEST_DISABLE_DEPARTED_STOP").is_ok()
+    }
+    /// Revert arm: the stuck-link ladder rebuilds an answering link that
+    /// never heard an offer.
+    pub fn disable_no_offer_stop() -> bool {
+        std::env::var("TUNLION_TEST_DISABLE_NO_OFFER_STOP").is_ok()
+    }
+    /// Two-machine rig: the digest reconcile keeps a departed sid's link, so
+    /// the stuck-link ladder is what ends it (the production shape).
+    pub fn keep_digest_absent_links() -> bool {
+        std::env::var("TUNLION_TEST_KEEP_DIGEST_ABSENT_LINKS").is_ok()
+    }
+    /// Revert arm: a pending direct attempt declines the stuck ladder's
+    /// WebRTC rebuild, as before.
+    pub fn disable_rebuild_beside_direct() -> bool {
+        std::env::var("TUNLION_TEST_DISABLE_REBUILD_BESIDE_DIRECT").is_ok()
+    }
+    /// Two-machine rig: buffer a peer's transport-offer instead of arming
+    /// direct for it, so the stuck ladder's direct detour has an offer.
+    pub fn hold_transport_offers() -> bool {
+        std::env::var("TUNLION_TEST_HOLD_TRANSPORT_OFFERS").is_ok()
+    }
     /// Disable the deferred-link grace window.
     pub fn no_defer() -> bool {
         std::env::var("TUNLION_TEST_NO_DEFER").is_ok()
@@ -298,6 +322,26 @@ mod off {
     }
     #[inline]
     pub fn disable_modeb_drop() -> bool {
+        false
+    }
+    #[inline]
+    pub fn disable_departed_stop() -> bool {
+        false
+    }
+    #[inline]
+    pub fn disable_no_offer_stop() -> bool {
+        false
+    }
+    #[inline]
+    pub fn keep_digest_absent_links() -> bool {
+        false
+    }
+    #[inline]
+    pub fn disable_rebuild_beside_direct() -> bool {
+        false
+    }
+    #[inline]
+    pub fn hold_transport_offers() -> bool {
         false
     }
     #[inline]

@@ -1,0 +1,89 @@
+# Fail fast on a pull request, and undo it on a passing re-run.
+#
+# Called as the last job of Test and Gate Suite. It checks out nothing and
+# runs no pull request code; it is the only job in those workflows that holds
+# `actions: write`.
+#
+# When a caller's gate or test jobs FAILED, it cancels the head commit's other
+# pull_request workflow runs that are still queued or running. The account
+# runs at its concurrent-job limit, so every job-minute a red push keeps
+# spending is queue time for every other PR. A red push cannot merge, and
+# cancelling never makes a check pass: a cancelled run is not green.
+# Replayed over 14 days of PR history (scripts/gate_risk.py replay), 30% of
+# pushes were red and cancelling the rest of a red push left 66 to 80 of its
+# 119 job-minutes unspent.
+#
+# When a RE-RUN of the caller passes (run_attempt > 1), it re-runs every
+# pull_request run of the same head commit that ended cancelled, so a run
+# cancelled here can never be left cancelled under a commit that later goes
+# green. A PR labelled `ci-no-fail-fast` opts out of both.
+#
+# Runs on the light runner (no hosted slot); see changes.yml for its guards
+# and the OWNER_MAC_RUNNER=off fallback.
+name: fail-fast
+
+on:
+  workflow_call:
+    inputs:
+      failed:
+        description: "true when one of the caller's gate or test jobs failed"
+        type: boolean
+        required: true
+
+permissions:
+  actions: write
+
+jobs:
+  fail-fast:
+    # Not on a draft: a draft's required checks fail on purpose ("the full
+    # suite runs when the PR is marked ready"), and that must not cancel the
+    # draft's other runs. Not on a fork's PR: its token cannot cancel or
+    # re-run runs, so the step could only go red for a reason that is not
+    # the change's.
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      # actions/github-script runs on the runner's own Node, so this step
+      # needs no gh, jq or shell tools and works on any light runner (the
+      # macOS one today, a Linux one later).
+      - name: Cancel this push's other runs, or restore them after a passing re-run
+        uses: actions/github-script@v7
+        env:
+          FAILED: ${{ inputs.failed }}
+          OPT_OUT: ${{ contains(github.event.pull_request.labels.*.name, 'ci-no-fail-fast') }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const runId = context.runId;
+            const attempt = Number(process.env.GITHUB_RUN_ATTEMPT || '1');
+            const sha = context.payload.pull_request && context.payload.pull_request.head.sha;
+            if (process.env.OPT_OUT === 'true') { core.info('fail-fast: the pull request opts out (ci-no-fail-fast)'); return; }
+            if (!sha) { core.info('fail-fast: no pull request head; nothing to do'); return; }
+            const runs = (await github.paginate(github.rest.actions.listWorkflowRunsForRepo,
+              { owner, repo, head_sha: sha, event: 'pull_request', per_page: 100 }))
+              .filter(r => r.id !== runId);
+            let n = 0;
+            if (process.env.FAILED === 'true') {
+              const active = new Set(['queued', 'in_progress', 'waiting', 'pending', 'requested']);
+              for (const r of runs.filter(r => active.has(r.status))) {
+                try {
+                  await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: r.id });
+                  core.info(`fail-fast: cancelled '${r.name}' (run ${r.id})`); n++;
+                } catch (e) { core.info(`fail-fast: could not cancel '${r.name}' (run ${r.id}): ${e.message}`); }
+              }
+              core.info(`fail-fast: a job failed; cancelled ${n} other run(s) of ${sha}. A passing re-run of this workflow re-runs them.`);
+            } else if (attempt > 1) {
+              for (const r of runs.filter(r => r.status === 'completed' && r.conclusion === 'cancelled')) {
+                try {
+                  await github.rest.actions.reRunWorkflow({ owner, repo, run_id: r.id });
+                  core.info(`fail-fast: re-running '${r.name}' (run ${r.id}), cancelled earlier on this commit`); n++;
+                } catch (e) {
+                  core.setFailed(`fail-fast: could not re-run cancelled '${r.name}' (run ${r.id}); re-run it by hand: ${e.message}`);
+                  return;
+                }
+              }
+              core.info(`fail-fast: this re-run passed; re-ran ${n} cancelled run(s) of ${sha}`);
+            } else {
+              core.info('fail-fast: nothing failed; nothing to do');
+            }

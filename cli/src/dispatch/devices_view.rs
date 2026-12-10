@@ -69,18 +69,38 @@ pub(crate) fn silent_names(warm: Option<&Value>) -> std::collections::HashSet<St
 /// The rows of `devices --json` (`data.devices`), one per stored device: what
 /// the gate enforces now, liveness from the daemon's answering links, and the
 /// address. Shared by `devices --json` and `requests --json` so both say the
-/// same.
-pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
+/// same. Read through `listing`'s snapshot of the stores.
+pub(crate) async fn devices_json_rows_in(
+    all: &[(String, String)],
+    listing: &crate::listing_snapshot::Listing,
+) -> Vec<Value> {
     let warm = answering_links(ctl::try_list_warm().await).await;
-    let entries = device_entries(warm.as_ref());
+    listing.run(|| devices_json_rows_from(all, warm.as_ref()))
+}
+
+/// [`devices_json_rows_in`] once the daemon's answering links are known.
+/// Every device's row reads the stores through one snapshot
+/// (`listing_snapshot`): a store open and an engine per answer made the
+/// listing take seconds to minutes on a mesh with many devices.
+pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Value>) -> Vec<Value> {
+    let entries = device_entries(warm);
     let online: std::collections::HashMap<String, Option<bool>> =
         entries.iter().map(|e| (e.name.clone(), e.online)).collect();
-    let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let records: Vec<Value> = crate::listing_snapshot::device_records();
     let now = identity::now_secs();
     let mesh_name = crate::l3::mesh_name();
+    // The first pair secret and the first record under each name, as a
+    // lookup by name finds them, indexed once rather than scanned per row.
+    let mut secrets: std::collections::HashMap<&str, &String> = std::collections::HashMap::new();
+    for (n, s) in all {
+        secrets.entry(n.as_str()).or_insert(s);
+    }
+    let mut by_name: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
+    for r in &records {
+        if let Some(n) = r["name"].as_str() {
+            by_name.entry(n).or_insert(r);
+        }
+    }
     // Every device the human list shows, not only the ones holding a pair
     // secret: a fleet sibling is indexed without one, and one known only from
     // the owner's roster has no record here at all. Listing `all` alone made a
@@ -88,7 +108,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
     let rows: Vec<(String, Option<String>, crate::fleet_ui::devices::DeviceTier)> = entries
         .iter()
         .map(|e| {
-            let secret = all.iter().find(|(n, _)| *n == e.name).map(|(_, s)| s.clone());
+            let secret = secrets.get(e.name.as_str()).map(|s| (*s).clone());
             (e.name.clone(), secret, e.tier)
         })
         .collect();
@@ -120,18 +140,14 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
             let mesh = crate::l3::device_host(n, mesh_name.as_deref());
             // What the gate enforces now: state, effective
             // caps, cert expiry and the access deadline.
-            let access = records
-                .iter()
-                .find(|r| r["name"].as_str() == Some(n.as_str()))
+            let record = by_name.get(n.as_str()).copied();
+            let access = record
                 .map(|r| crate::device_access::device_access_json(r, now))
                 .unwrap_or_else(|| json!({ "state": "active", "effectiveCaps": effective_device_caps(n) }));
             // `caps` IS the effective set: empty once the
             // device expired, lapsed or was revoked.
             let caps = access["effectiveCaps"].clone();
-            let ephemeral = records
-                .iter()
-                .find(|r| r["name"].as_str() == Some(n.as_str()))
-                .is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
+            let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
             json!({
                 "name": n,
                 "tier": tier_word(*tier),
@@ -160,7 +176,10 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
                 "online": online.get(n).copied().flatten(),
                 // The held link's route: `lan`, `direct` or `relay`
                 // (null with no held link).
-                "route": crate::warm_route_kind(warm.as_ref(), n),
+                "route": crate::warm_route_kind(warm, n),
+                // What this own device last said of its lockdown (true,
+                // false, or null when it said nothing): information only.
+                "lockdown": crate::sibling_lockdown(warm, n),
                 // The human row's word for the same
                 // value, not a second opinion.
                 "status": match online.get(n).copied().flatten() {
@@ -172,7 +191,7 @@ pub(crate) async fn devices_json_rows(all: &[(String, String)]) -> Vec<Value> {
         })
         .collect();
     let mut arr = arr;
-    arr.extend(key_member_rows(&records, warm.as_ref()));
+    arr.extend(key_member_rows(&records, warm));
     arr
 }
 
@@ -200,10 +219,7 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
 /// here, for the human `devices` block. Temporary ones are counted there,
 /// not listed; `devices --json` lists each one.
 pub(crate) fn key_member_rows_here(warm: Option<&Value>) -> Vec<Value> {
-    let records: Vec<Value> = std::fs::read_to_string(crate::devices_store::devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let records: Vec<Value> = crate::listing_snapshot::device_records();
     key_member_rows(&records, warm)
 }
 

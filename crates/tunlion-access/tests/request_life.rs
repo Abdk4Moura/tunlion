@@ -104,8 +104,9 @@ fn the_wire_words_are_the_ux_specs() {
 }
 
 #[test]
-fn lockdown_is_off_and_liveness_unknown_until_their_sources_land() {
+fn lockdown_is_the_targets_own_setting_and_liveness_unknown_until_its_source_lands() {
     assert!(!lockdown(&tunlion_access::Local::default()));
+    assert!(lockdown(&tunlion_access::Local { lockdown: true, ..Default::default() }));
     assert_eq!(target_ui("any"), TargetUi::Unknown);
 }
 

@@ -95,7 +95,11 @@ notifications do.
 
 - **What it shows:** this device and how many are online, then the asks,
   with the one a notification was clicked for marked in the accent and
-  scrolled into view.
+  scrolled into view, then Your devices: one quiet line each (a state dot,
+  the name, one word: direct, local network, relayed, locked down), with
+  offline and temporary devices folded behind one line ("2 offline · 9
+  temporary"). A press opens the window on that device. It reads
+  `devices --json` beside the asks, so the asks never wait for it.
 - **Each ask:** a length select, Decline, then Accept, so the first button
   grants nothing, and Details, which opens the window on that ask.
   - The length starts at the shared rule (`length::accept_window` in
@@ -168,11 +172,15 @@ desktop-window-design.md with the owner's settled answers.
   has it), `requests` (with #964's signed requests), `status`, `set`,
   `owner list`, `pending list`, `keys`, `reach`. No daemon API, no second
   reader of tunlion's files, no signing of its own.
-- **Device-first.** The sidebar is the device list: Requests and Activity,
-  then this device pinned first, your devices, people, then Fleet (only on
-  a device that holds a live owner key) and Settings. Alphabetical; rows
-  never reorder on a poll. Status is words beside a dot ("online · via
-  relay", "offline · seen 3d ago"), never a button.
+- **Device-first.** The sidebar is the devices view (devices-view-spec):
+  Requests and Activity, then Your devices with this device first, your
+  offline devices folded, Temporary devices folded, People, Paired and
+  Needs review, then Fleet (only on a device that holds a live owner key)
+  and Settings. One quiet line per device: a dot, the name, one word
+  ("relayed", "3 hours ago", "not reached yet", "locked down").
+  Devices that joined with a join key are one row per group ("8 runners",
+  "7 of 8 online"); their key names show only in the group's fold.
+  Alphabetical; rows never reorder on a poll.
 - **A device's page** leads with its verbs: Open a shell (the system
   terminal running `tl shell NAME`; the window never hosts a shell), Send
   files, Open folders (`tl mount`, then the folder in Finder or Explorer).
@@ -180,15 +188,34 @@ desktop-window-design.md with the owner's settled answers.
   Settings", with Open Settings. Then the plain lines
   ("studio can use this Mac for: files, folders"; the other direction only
   where `devices NAME --json` says it), a reachability sentence with Check
-  now (`reach --json`), recent activity, and Details folded away. A `⋯`
+  connection (`reach --json`), At a glance (Route, Latency from the last
+  check, Last seen when offline), recent activity, Addresses folded (each
+  copies with a press), and Details folded away. A device of yours that is
+  locked down says so in one line, with Turn lockdown off: the CLI asks
+  for Touch ID itself, naming the device (`set lockdown off --device NAME
+  --json`, #1112); without Touch ID the window opens a terminal running the
+  same command. This Mac's page has Lockdown on or off, with Turn on (`set
+  lockdown on`) and Turn off (the same approval). A `⋯`
   menu copies the CLI command for each verb, and has Rename (`devices
   rename`, this device's name for it) and Copy details.
-- **Make a code** (This Mac's Connect another device…, the popover's and
-  the menu's Make a code): pick a device of yours or a person and a name,
+- **Connect a device or share access…** (This Mac) starts with the intent,
+  in the main menu's words: Add one of my devices, Share with someone (both
+  Make a code), Make a join key (only where the owner key is), and I have a
+  code or an invitation.
+- **Make a join key** runs `join-key create --group G [--reusable] [--ephemeral]
+  --expires D --json`, signed with Touch ID (#1112). The key is a secret:
+  it shows once, masked until Reveal, and Copy key confirms in place; it
+  never goes to a toast, a status line or a log, its bytes are wiped when
+  the sheet closes, and while it is on screen the window is kept out of
+  screenshots and screen sharing (macOS `NSWindowSharingNone`, Windows
+  `WDA_EXCLUDEFROMCAPTURE`).
+- **Make a code** (Add one of my devices, Share with someone, the popover's
+  and the menu's Make a code): pick a device of yours or a person and a name,
   and Show code runs `tunlion add --for device|person --name NAME --via
   code --json`. The CLI mints the words; its first line,
-  `{"event":"code","code":"..."}`, is drawn large, with Copy code and Copy
-  link, while the window waits for the result line, whose `outcome`
+  `{"event":"code","code":"..."}`, is drawn large, with a QR of the
+  same link (qrcodegen, ink on white), Copy code and Copy link, while the
+  window waits for the result line, whose `outcome`
   (member, external, paired, browser, unconfirmed) is all the window says about
   what the pairing became. Cancel code, Escape or closing the window ends
   the command (SIGTERM on Unix, the kill on Windows) and says "Code

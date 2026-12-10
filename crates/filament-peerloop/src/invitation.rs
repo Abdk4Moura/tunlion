@@ -278,16 +278,14 @@ pub fn preview_request(request: &InvitationRequest, now: u64) -> Result<Invitati
 /// Preview an already-signed invitation token. Expiry is reported, not
 /// hidden: a UI may show an expired invitation honestly and refuse to join it.
 pub fn preview_invitation(invitation: &Invitation, now: u64) -> InvitationPreview {
-    // The signed wire records authority and ephemerality, not the owner's
-    // display intent. A non-ephemeral token with mount is necessarily an
-    // owner-device posture; without mount it is ambiguous between a device
-    // default and a person, so do not guess.
+    // The signed kind says what the owner invites: a runner, another person's
+    // device, or the owner's own. The ceiling never decides it.
     let relationship = if invitation.ephemeral {
         Relationship::TemporaryWorker
-    } else if invitation.caps.iter().any(|c| c == "mount") {
-        Relationship::OwnDevice
+    } else if invitation.person {
+        Relationship::OtherPerson
     } else {
-        Relationship::Unknown
+        Relationship::OwnDevice
     };
     let scoped = invitation.scoped_caps();
     InvitationPreview {
@@ -341,6 +339,13 @@ pub fn mint_armed(
         preview.owner_name.clone(),
         preview.routes.clone(),
     )?;
+    // The kind is signed: a joiner asks its person to join as one of the
+    // owner's devices only when the token says so (crate::own_enrol).
+    let invitation = if request.kind == InvitationKind::Person && !preview.ephemeral {
+        invitation.for_person(owner_key)?
+    } else {
+        invitation
+    };
     let token = invitation.to_token();
     store.arm_invitation(
         ArmedInvitation {
@@ -583,6 +588,24 @@ mod tests {
         assert!(preview_request(&r, 100).is_err());
         r.confirm_remote_authority = true;
         assert!(preview_request(&r, 100).is_ok());
+    }
+
+    /// The joiner's preview reads the signed kind: a person's invitation
+    /// with mount is still a person's, the owner's own device without mount
+    /// is still the owner's own.
+    #[test]
+    fn the_joiner_preview_reads_the_signed_kind_not_the_ceiling() {
+        let o = owner();
+        let mint = |kind_person: bool, caps: Vec<String>| {
+            let inv = Invitation::mint(&o, [4u8; 32], caps, 4_000_000_000, 600, Reuse::Once, false, "alice".into(), Vec::new()).unwrap();
+            if kind_person { inv.for_person(&o).unwrap() } else { inv }
+        };
+        let person_with_mount = mint(true, vec!["transfer".into(), "mount".into()]);
+        assert_eq!(preview_invitation(&person_with_mount, 100).relationship, Relationship::OtherPerson);
+        assert_eq!(person_with_mount.to_auth_key(&[0u8; 32]).tag, "join-person");
+        let own_without_mount = mint(false, vec!["transfer".into()]);
+        assert_eq!(preview_invitation(&own_without_mount, 100).relationship, Relationship::OwnDevice);
+        assert_eq!(own_without_mount.to_auth_key(&[0u8; 32]).tag, "join-device");
     }
 
     #[test]

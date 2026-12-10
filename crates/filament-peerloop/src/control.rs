@@ -96,7 +96,14 @@ pub enum ReqKind {
     /// `{"ok":true,"live":<bool>}`: `live:true` = applied without a restart;
     /// `live:false` = the key is woven into startup (relay/server, or arming
     /// the L2 acceptor from cold) and needs `tunlion up`. Answered INLINE.
-    Reconfigure { key: String },
+    /// `value` is the value just set, when the change must act on it rather
+    /// than on a re-read of the file (`lockdown`).
+    /// `approval` carries the owner's signed approval for turning lockdown off.
+    /// Turn lockdown off on the owner's own device `peer`: without
+    /// `approval`, ask it for a challenge; with one, send it. Answered with
+    /// the peer's reply.
+    RemoteLockdown { peer: String, approval: Option<serde_json::Value> },
+    Reconfigure { key: String, value: Option<String>, approval: Option<serde_json::Value> },
     /// Tell the daemon to re-read `expose.json` and reconcile its overlay
     /// listeners (`tunlion expose`/`unexpose`). Answered INLINE with
     /// `{"ok":true,"live":true,"count":<n>}` where `n` is the number of ports
@@ -177,6 +184,7 @@ impl ReqKind {
             ReqKind::SendLink { .. } => "SendLink",
             ReqKind::Bootstrap { .. } => "Bootstrap",
             ReqKind::Ping { .. } => "Ping",
+            ReqKind::RemoteLockdown { .. } => "RemoteLockdown",
             ReqKind::Reconfigure { .. } => "Reconfigure",
             ReqKind::ReloadExpose => "ReloadExpose",
             ReqKind::L3State => "L3State",

@@ -976,6 +976,9 @@ fn spawn_mount_server_root(
         // The recheck mechanism is host-driven: the interval and the verdict
         // are both this host's (`revoke_recheck_interval` / `live_session_cut`).
         let mut recheck = RevokeRecheck::new(host.revoke_recheck_interval());
+        // Counted while it lives, and ended at once when lockdown begins even
+        // while it waits idle for the next request.
+        let mut served = crate::access_gate::ServedSession::begin();
         let mut open_files: HashMap<u64, (std::fs::File, PathBuf)> = HashMap::new();
         let mut next_fh: u64 = 1;
         let mut buf = Vec::new();
@@ -1125,8 +1128,20 @@ fn spawn_mount_server_root(
                 log.debug(&format!("mount: unterminated frame over the limit, closing (sid {sid})"));
                 return;
             }
-            // Read next frame
-            match rx.recv().await {
+            // Read next frame, or end now when lockdown begins.
+            let next = tokio::select! {
+                next = rx.recv() => next,
+                _ = served.lockdown_began() => {
+                    let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
+                    let reason = crate::refusal::Refusal::from_verdict(v, "mount", None).reason;
+                    log.critical(&format!("mount: lockdown, closing the live session (sid {sid})"));
+                    let _ = transport
+                        .send_control(&serde_json::json!({ "type": "l2-close", "sid": sid, "err": reason }))
+                        .await;
+                    return;
+                }
+            };
+            match next {
                 Some(Some(data)) => buf.extend_from_slice(&data),
                 Some(None) => break, // EOF
                 None => break,       // channel closed

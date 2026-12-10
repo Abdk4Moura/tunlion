@@ -78,7 +78,7 @@ log) is then confined to whoever reads it, not extended to every peer contacted.
 
 A join-key-enrolled machine is `principal_kind = Delegated`, NOT a device of the
 owner. Without a distinct class two mechanisms would make `auth_key.caps`
-decorative: the same-user full-trust default (an owner device inherits
+decorative: the same-user full-trust default (a primary device inherits
 everything), and `user_pub`-targeted grants (which apply to any device of that
 user). The delegated class closes both, but the rule must be stated as WIDENING,
 not COUNTING, or it fails in one of two opposite directions (empty result, or

@@ -192,6 +192,7 @@ runs:
         # 0644 and work fine, because their entrypoints name the interpreter
         # (`bash x`, `python3 x`) -- this precheck is stricter than the registry.
         rc=0
+        TIMES=()
         case "${{ inputs.shard }}" in
           lan-discovery)
             SHARD_GATES=(
@@ -241,6 +242,27 @@ runs:
             exit 1
             ;;
         esac
+        # ORDER: on a pull request, the gates most likely to fail on THIS
+        # change run first (scripts/gate_risk.py order: a gate whose script
+        # changed, then one whose name shares a word with a changed module or
+        # crate, then the listed order). Only the order changes: the line below
+        # proves the set and the count are the same, and any difference falls
+        # back to the listed order. Main keeps the listed order.
+        if [ "${{ github.event_name }}" = pull_request ]; then
+          base="${{ github.event.pull_request.base.sha }}"
+          paths="$RUNNER_TEMP/changed-paths.txt"
+          : > "$paths"
+          if git fetch -q --depth=1 origin "$base" 2>/dev/null; then
+            git diff --name-only --no-renames "$base" HEAD > "$paths" 2>/dev/null || : > "$paths"
+          fi
+          mapfile -t ORDERED < <(python3 scripts/gate_risk.py order --paths "$paths" "${SHARD_GATES[@]}")
+          if [ "$(printf '%s\n' "${ORDERED[@]}" | sort)" = "$(printf '%s\n' "${SHARD_GATES[@]}" | sort)" ]; then
+            echo "gate order: ${#SHARD_GATES[@]} gates listed, ${#ORDERED[@]} to run, same set: ${ORDERED[*]}"
+            SHARD_GATES=("${ORDERED[@]}")
+          else
+            echo "::warning::gate_risk.py returned a different set; running the listed order"
+          fi
+        fi
         for g in "${SHARD_GATES[@]}"; do
           echo "::group::$g"
           [ -x "$g" ] || { echo "MISSING or not executable: $g"; rc=1; echo "::endgroup::"; continue; }
@@ -257,9 +279,19 @@ runs:
           # Note that this capture is also why a running gate prints nothing until it returns:
           # silence in this log means "still running", not "nothing happened yet".
           bound=${BOUND[$g]:-300}
-          out="$(timeout "$bound" bash "$g" 2>&1)" || code=$?
-          echo "$out"
+          # The output STREAMS (tee) instead of being captured and printed at
+          # the end, so every line carries its own runner timestamp and a slow
+          # gate shows where its time goes. The verdict reads the same text
+          # back from the log file, so the counts below are unchanged. The
+          # brace group on the left of `|| true` keeps errexit off for the
+          # pipeline while PIPESTATUS still names the gate's own exit status.
+          glog="$RUNNER_TEMP/gate-output.log"
+          t0=$SECONDS
+          { timeout "$bound" bash "$g" 2>&1 | tee "$glog"; code=${PIPESTATUS[0]}; } || true
+          secs=$((SECONDS - t0))
+          out="$(cat "$glog")"
           echo "::endgroup::"
+          TIMES+=("$secs $g")
           got=$(printf '%s\n' "$out" | grep -c '^PASS:' || true)
           want=${EXPECT[$g]}
           if [ "$code" -eq 124 ]; then
@@ -272,4 +304,6 @@ runs:
             echo "$g: $got/$want gates passed"
           fi
         done
+        echo "Per-gate wall time (s), slowest first:"
+        printf '%s\n' "${TIMES[@]}" | sort -rn
         exit $rc

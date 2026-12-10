@@ -792,6 +792,28 @@
       ]
     },
     {
+      "path": "cli/tests/lockdown-remote-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/lockdown-remote-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
+      "path": "cli/tests/lockdown-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/lockdown-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/pty-revoke-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion bash cli/tests/pty-revoke-gates.sh",
@@ -1035,6 +1057,17 @@
       ]
     },
     {
+      "path": "proofs/formal/check.sh",
+      "disposition": "required",
+      "entrypoint": "bash proofs/formal/check.sh <out-dir>",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
       "path": "proofs/card_vectors.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/card_vectors.py --check",
@@ -1148,6 +1181,28 @@
       "path": "proofs/identity_expose_model.py",
       "disposition": "required",
       "entrypoint": "python3 proofs/identity_expose_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
+      "path": "proofs/channel_data_gate_model.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/channel_data_gate_model.py",
+      "matrix": [
+        {
+          "platform": "portable",
+          "topology": "model-checker"
+        }
+      ]
+    },
+    {
+      "path": "proofs/channel_kex_vectors.py",
+      "disposition": "required",
+      "entrypoint": "python3 proofs/channel_kex_vectors.py",
       "matrix": [
         {
           "platform": "portable",

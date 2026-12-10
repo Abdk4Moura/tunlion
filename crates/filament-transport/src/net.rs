@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::FutureExt;
 use quinn::{Connection, RecvStream, SendStream};
+use filament_pair::channel::{self as kex, Kind, Sealer};
 use filament_signal::Client;
 use serde_json::{json, Value};
 use std::net::{IpAddr, SocketAddr};
@@ -929,7 +930,7 @@ pub const L3_DATAGRAM_SID: u32 = u32::MAX;
 /// strictly worse than losing it.
 const L3_QUEUE: usize = 256;
 
-/// Serialize the writes of ONE ordered data channel.
+/// Serialize the writes of ONE ordered data channel, and seal each one.
 ///
 /// `webrtc-sctp` 0.17 stamps each fragment of an ordered message with
 /// `Stream::sequence_number` via a `load()` and a separate `fetch_add()`, with
@@ -941,29 +942,68 @@ const L3_QUEUE: usize = 256;
 /// waits out a timeout that looks like an unresponsive peer. Holding this gate
 /// across the whole awaited write gives every message its own SSN. It is per
 /// channel, so separate links keep writing in parallel.
-struct WriteGate(tokio::sync::Mutex<()>);
+///
+/// The gate also owns the link's sealing direction (`filament_pair::channel`):
+/// a message is sealed only once the gate is held, so counters reach the wire
+/// in order. A write abandoned after sealing leaves a gap, which the peer
+/// accepts (counters only have to rise).
+struct WriteGate(tokio::sync::Mutex<Sealer>);
 
 impl WriteGate {
-    fn new() -> Self {
-        Self(tokio::sync::Mutex::new(()))
+    fn new(sealer: Sealer) -> Self {
+        Self(tokio::sync::Mutex::new(sealer))
     }
 
-    async fn write<R>(&self, write: impl std::future::Future<Output = R>) -> R {
-        let _open = self.0.lock().await;
-        write.await
+    /// Seal `body` as `kind` and hand it to `write` as one message, with the
+    /// gate held across the write.
+    async fn send<W, F>(&self, kind: Kind, body: &[u8], write: W) -> Result<()>
+    where
+        W: FnOnce(Bytes) -> F,
+        F: std::future::Future<Output = Result<()>>,
+    {
+        let mut sealer = self.0.lock().await;
+        let sealed = Bytes::from(sealer.seal(kind, body));
+        write(sealed).await
     }
+}
+
+/// Refuse a control message no peer would accept, before it is sealed: a
+/// receiver drops one larger than `MAX_CONTROL_BYTES` unread. Smaller ones are
+/// sent; the data channel itself refuses one above the size the peer
+/// advertised, with its own error. A sender of a larger reply splits it
+/// (`authkey_access::split_redeem_ack`).
+fn control_fits(len: usize) -> Result<()> {
+    if len > crate::control_limits::MAX_CONTROL_BYTES {
+        bail!(
+            "control message of {len} bytes is larger than the {} bytes a peer accepts; split it",
+            crate::control_limits::MAX_CONTROL_BYTES
+        );
+    }
+    Ok(())
+}
+
+/// Write one already sealed message to the channel.
+async fn write_raw(raw: &RawDataChannel, message: Bytes) -> Result<()> {
+    raw.write_data_channel(&message, false).await?;
+    Ok(())
 }
 
 /// Run one gated write with acquisition and the write itself under `stall`.
 /// A wedged producer holding the gate must not park every later write: after
 /// `stall` this returns `None` and the caller tears its producer down, the same
 /// outcome the flat `DC_WRITE_STALL` timeout already gives a stuck write.
-async fn write_within<R>(
+async fn write_within<W, F>(
     gate: &WriteGate,
     stall: std::time::Duration,
-    write: impl std::future::Future<Output = R>,
-) -> Option<R> {
-    tokio::time::timeout(stall, gate.write(write)).await.ok()
+    kind: Kind,
+    body: &[u8],
+    write: W,
+) -> Option<Result<()>>
+where
+    W: FnOnce(Bytes) -> F,
+    F: std::future::Future<Output = Result<()>>,
+{
+    tokio::time::timeout(stall, gate.send(kind, body, write)).await.ok()
 }
 
 pub struct DataChannelTransport {
@@ -1080,18 +1120,13 @@ impl Transport for DataChannelTransport {
         if self.is_dead() {
             return Err(anyhow!("channel closed"));
         }
-        let data = Bytes::from(msg.to_string());
+        let data = msg.to_string();
+        control_fits(data.len())?;
         // The gate is INSIDE `bounded`: a wait for another writer is covered by
         // the same no-acknowledgement deadline as the write itself, so a wedged
         // producer cannot park this control forever.
-        self.bounded(
-            "control write",
-            self.write_gate.write(async {
-                self.raw.write_data_channel(&data, true).await?;
-                Ok::<(), anyhow::Error>(())
-            }),
-        )
-        .await
+        self.bounded("control write", self.write_gate.send(Kind::Control, data.as_bytes(), |m| write_raw(&self.raw, m)))
+            .await
     }
 
     async fn send_frame(&self, sid: u32, offset: u64, payload: &[u8]) -> Result<()> {
@@ -1134,15 +1169,7 @@ impl Transport for DataChannelTransport {
         }
         let bp_us = t_bp.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_write = if trace { Some(crate::clock::Instant::now()) } else { None };
-        let framed = Bytes::from(framed);
-        self.bounded(
-            "write",
-            self.write_gate.write(async {
-                self.raw.write_data_channel(&framed, false).await?;
-                Ok::<(), anyhow::Error>(())
-            }),
-        )
-        .await?;
+        self.bounded("write", self.write_gate.send(Kind::Frame, &framed, |m| write_raw(&self.raw, m))).await?;
         let write_us = t_write.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         if trace {
             static CTR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1413,6 +1440,9 @@ struct RealPeer {
     /// exchange, pair-proofs are bound to them so a MITM'd channel (even by
     /// the signaling server) fails verification.
     fps: Arc<Mutex<(Option<String>, Option<String>)>>,
+    /// The data channel's link key exchange: its binding once keyed, or why
+    /// it refused the link.
+    kex: Arc<std::sync::Mutex<LinkKex>>,
     /// Negotiation operations (signals, ICE restarts) run in order on this
     /// peer's own task, never on the caller's: see [`PcOp`].
     ops: mpsc::UnboundedSender<PcOp>,
@@ -1421,10 +1451,110 @@ struct RealPeer {
     /// TURN over TCP/TLS bridges for this connection (`turn_bridge`); `None`
     /// when the config had no TCP or TLS TURN URL.
     turn_bridges: Option<Arc<crate::turn_bridge::TurnBridges>>,
+    /// Set once the peer connection and its bridges were handed to
+    /// [`teardown`], by [`Peer::close`] or by this peer's drop.
+    torn_down: std::sync::atomic::AtomicBool,
+    /// The runtime the peer was built on. A drop can happen on any thread
+    /// (a blocking task, a plain thread, a runtime's own teardown), and the
+    /// close has to be spawned somewhere that is not this thread's context.
+    rt: tokio::runtime::Handle,
     /// Test seam: while held, the negotiation task cannot start an operation,
     /// standing in for a webrtc-rs lock held across an SCTP handshake.
     #[cfg(test)]
     hold: Arc<Mutex<()>>,
+}
+
+/// A peer dropped without [`Peer::close`] still releases what it holds.
+///
+/// webrtc-rs does not stop a peer connection on drop: its ICE agent, the
+/// gathering and connectivity tasks and every socket they bound (one per
+/// interface and address family, the mDNS sockets, the TURN client sockets)
+/// stay alive until `close()` runs. A daemon serving short exec links lost a
+/// whole connection's worth of descriptors each time a peer went away by a
+/// path that only dropped it, until spawning a command failed with EMFILE.
+impl Drop for RealPeer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        self.closed.store(true, Ordering::Relaxed);
+        if self.torn_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // On the runtime the peer was built on, from whatever thread this
+        // drop runs on. A runtime already shut down cancels the task at once:
+        // then the process is ending and its sockets go with it (and the
+        // bridges stop when their last reference, here, drops).
+        self.rt.spawn(teardown(self.pc.clone(), self.turn_bridges.clone()));
+    }
+}
+
+/// Once ICE settled on a pair that does not ride a TURN bridge, the bridges
+/// have nothing left to carry: their streams to the TURN servers close and
+/// they refuse further allocations at once ([`TurnBridges::settle`]). A pair
+/// whose local candidate IS a bridged relay keeps them (the relay runs through
+/// them). The loopback listeners stay until the link ends: webrtc-ice keeps
+/// their URLs for every later gathering, so an ICE restart allocates through
+/// them again and must get its answer at once (see `settle`). A restart on a
+/// network that now needs a TCP/TLS relay therefore gets none on this link;
+/// the link is rebuilt when the C3 watchdog or the stall ladder gives up on
+/// it, and the rebuilt peer connection installs fresh bridges.
+async fn trim_settled_bridges(
+    pc: std::sync::Weak<RTCPeerConnection>,
+    bridges: std::sync::Weak<crate::turn_bridge::TurnBridges>,
+) {
+    let Some(pc) = pc.upgrade() else { return };
+    let sctp = pc.sctp();
+    let dtls = sctp.transport();
+    let ice = dtls.ice_transport();
+    let pair = match tokio::time::timeout(PC_OP_INLINE_BUDGET, ice.get_selected_candidate_pair()).await {
+        Ok(Some(pair)) => pair,
+        // Not known yet: keep them; the link's own teardown stops them.
+        _ => return,
+    };
+    let Some(bridges) = bridges.upgrade() else { return };
+    if pair.local.typ == RTCIceCandidateType::Relay && bridges.kind_for_port(pair.local.related_port).is_some() {
+        return;
+    }
+    crate::hooks::debug("tunlion: link settled off the TURN bridges; closing their streams");
+    bridges.settle();
+}
+
+/// A peer connection under construction: torn down, on the runtime it was
+/// built on, if `connect` returns early or its future is dropped.
+struct UnfinishedPc(
+    tokio::runtime::Handle,
+    Option<(Arc<RTCPeerConnection>, Option<Arc<crate::turn_bridge::TurnBridges>>)>,
+);
+
+impl Drop for UnfinishedPc {
+    fn drop(&mut self) {
+        if let Some((pc, bridges)) = self.1.take() {
+            self.0.spawn(teardown(pc, bridges));
+        }
+    }
+}
+
+/// How long [`teardown`] waits for `pc.close()` before it stops the TURN
+/// bridges anyway. The close keeps running on its own task after that.
+const PC_CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// Close a peer connection, then its TURN bridges.
+///
+/// The bridges go after the close so its TURN deallocations still reach the
+/// server through them, but never wait on it without bound: `pc.close()` can
+/// block on network teardown against a peer that is gone, and a close that
+/// never returned kept every bridge socket open for the life of the daemon.
+/// The close runs on a task of its own, so giving up the wait never cancels it
+/// half way (a dropped close future would leave the ICE transport running).
+async fn teardown(pc: Arc<RTCPeerConnection>, bridges: Option<Arc<crate::turn_bridge::TurnBridges>>) {
+    let closing = tokio::spawn(async move {
+        let _ = pc.close().await;
+    });
+    if tokio::time::timeout(PC_CLOSE_WAIT, closing).await.is_err() {
+        crate::hooks::debug("tunlion: peer connection close still running; stopping its TURN bridges");
+    }
+    if let Some(b) = bridges {
+        b.shutdown();
+    }
 }
 
 #[cfg(feature = "sim")]
@@ -1690,6 +1820,10 @@ impl Peer {
             })
             .await?,
         );
+        // Until the RealPeer below owns it, an early return (a failed offer)
+        // must still stop this pc: it may already be gathering.
+        let rt = tokio::runtime::Handle::current();
+        let mut unfinished = UnfinishedPc(rt.clone(), Some((pc.clone(), turn_bridges.clone())));
 
         // P2P ICE diagnostic: log gathering state changes to see when/if
         // complete fires vs stalls (used for CI capability-harness debugging).
@@ -1704,17 +1838,24 @@ impl Peer {
 
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+        // Rig hook: this end's first connection to the peer stays silent (no
+        // offer, no candidates), as if signaling lost it. Decided once here,
+        // before gathering can start. Always false outside test-hooks builds.
+        let silent_first = !polite && drop_first_offer_to(&peer_id);
         // Trickle ICE -> relay each candidate.
         {
             let sio = sio.clone();
             let to = peer_id.clone();
             let uid = my_uid.clone();
-            let bridges = turn_bridges.clone();
+            // Weak: the pc owns this closure, and a strong reference here
+            // kept the bridges (and their sockets) alive for as long as the
+            // pc itself, whoever had dropped the Peer.
+            let bridges = turn_bridges.as_ref().map(Arc::downgrade);
             pc.on_ice_candidate(Box::new(move |c: Option<RTCIceCandidate>| {
                 let sio = sio.clone();
                 let to = to.clone();
                 let uid = uid.clone();
-                if let (Some(b), Some(c)) = (&bridges, &c) {
+                if let (Some(b), Some(c)) = (bridges.as_ref().and_then(|b| b.upgrade()), &c) {
                     b.note_candidate(c);
                 }
                 Box::pin(async move {
@@ -1723,6 +1864,9 @@ impl Peer {
                         let addr = c.address.clone();
                         let port = c.port;
                         crate::hooks::trace(&format!("[ice-candidate] type={} addr={} port={}", typ, addr, port));
+                        if silent_first {
+                            return;
+                        }
                         if let Ok(init) = c.to_json() {
                             let _ = sio
                                 .emit(
@@ -1741,46 +1885,71 @@ impl Peer {
         // Latched on the first Connected: the C3 watchdog below judges
         // establishment, not a later ICE restart that is re-converging.
         let established = Arc::new(EstablishLatch::default());
-        pc.on_peer_connection_state_change(pc_state_handler(
+        let mut on_state = pc_state_handler(
             peer_id.clone(),
             source,
             tx.clone(),
             closed.clone(),
             established.clone(),
-        ));
+        );
+        match turn_bridges.as_ref().map(Arc::downgrade) {
+            None => pc.on_peer_connection_state_change(on_state),
+            Some(bridges) => {
+                let weak_pc = Arc::downgrade(&pc);
+                pc.on_peer_connection_state_change(Box::new(move |s| {
+                    if s == RTCPeerConnectionState::Connected {
+                        tokio::spawn(trim_settled_bridges(weak_pc.clone(), bridges.clone()));
+                    }
+                    on_state(s)
+                }));
+            }
+        }
 
         let state = Arc::new(Mutex::new(PeerSignalState {
             pending_candidates: Vec::new(),
             has_remote: false,
             remote_pc: None,
         }));
+        let kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
         if !polite {
             let dc = pc.create_data_channel("filament", None).await?;
-            wire_channel(peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone()).await;
+            wire_channel(
+                peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone(),
+                Arc::downgrade(&pc), kex.clone(),
+            )
+            .await;
             let offer = pc.create_offer(None).await?;
             pc.set_local_description(offer).await?;
             let ld = pc
                 .local_description()
                 .await
                 .ok_or_else(|| anyhow!("no local description"))?;
-            sio.emit(
-                "signal",
-                json!({ "to": peer_id, "data": { "type": "description", "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
-            )
-            .await
-            .ok();
+            if silent_first {
+                crate::hooks::debug(&format!("tunlion: first offer to {peer_id} dropped (test hook)"));
+            } else {
+                sio.emit(
+                    "signal",
+                    json!({ "to": peer_id, "data": { "type": "description", "uid": my_uid.clone(), "pc": generation, "description": advertise_max_message_size(&ld) } }),
+                )
+                .await
+                .ok();
+            }
         } else {
             let tx = tx.clone();
             let closed = closed.clone();
             let pid = peer_id.clone();
             let state = state.clone();
+            let weak_pc = Arc::downgrade(&pc);
+            let kex = kex.clone();
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let tx = tx.clone();
                 let closed = closed.clone();
                 let pid = pid.clone();
                 let state = state.clone();
+                let weak_pc = weak_pc.clone();
+                let kex = kex.clone();
                 Box::pin(async move {
-                    wire_channel(pid, dc, tx, closed, polite, source, state).await;
+                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex).await;
                 })
             }));
         }
@@ -1830,15 +1999,19 @@ impl Peer {
         };
         let ops_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ops = worker.clone().spawn(ops_busy.clone());
+        unfinished.1 = None;
         let real = Box::new(RealPeer {
             id: peer_id.clone(),
             pc: pc.clone(),
             state,
             closed,
             fps,
+            kex,
             ops,
             ops_busy,
             turn_bridges,
+            torn_down: std::sync::atomic::AtomicBool::new(false),
+            rt,
             #[cfg(test)]
             hold: worker.hold,
         });
@@ -1991,11 +2164,10 @@ impl Peer {
         }
         self.mark_closed();
         let real = self.as_real().expect("real peer");
-        let _ = real.pc.close().await;
-        // After pc.close(): its TURN deallocations travel through the bridges.
-        if let Some(b) = &real.turn_bridges {
-            b.shutdown();
+        if real.torn_down.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
         }
+        teardown(real.pc.clone(), real.turn_bridges.clone()).await;
     }
 
     /// Apply one relayed signal (description or candidate), browser-equivalent
@@ -2037,17 +2209,34 @@ impl Peer {
         }
     }
 
-    /// C20: (our fp, their fp) once the handshake exchanged descriptions.
-    ///
-    /// Both are normally recorded by the negotiation already. The fallback
-    /// reads the descriptions from webrtc-rs, whose description locks can be
-    /// held across an SCTP handshake (see [`PC_OP_INLINE_BUDGET`]), so it is
-    /// bounded and never holds `fps` while it waits.
+    /// C20: the link identities (ours, theirs) every link proof binds: each
+    /// DTLS fingerprint followed by the binding of the channel's ML-KEM-768
+    /// key exchange (`filament_pair::channel::link_identity`). `None` until
+    /// the channel is keyed, so nothing can prove or confirm on a link that
+    /// has not run the exchange, and a proof made on another exchange (a man
+    /// in the middle of DTLS running one with each end) does not verify.
     pub async fn fingerprints(&self) -> Option<(String, String)> {
         #[cfg(feature = "sim")]
         if let Some(sim) = self.as_sim() {
             return sim.fingerprints().await;
         }
+        let binding = self.as_real().expect("real peer").kex.lock().expect("kex state").binding?;
+        let (mine, theirs) = self.dtls_fingerprints().await?;
+        Some((kex::link_identity(&mine, &binding), kex::link_identity(&theirs, &binding)))
+    }
+
+    /// Why the link key exchange refused this connection's channel, if it did.
+    pub fn refusal(&self) -> Option<String> {
+        self.as_real()?.kex.lock().expect("kex state").refusal.clone()
+    }
+
+    /// (our fp, their fp) once the handshake exchanged descriptions.
+    ///
+    /// Both are normally recorded by the negotiation already. The fallback
+    /// reads the descriptions from webrtc-rs, whose description locks can be
+    /// held across an SCTP handshake (see [`PC_OP_INLINE_BUDGET`]), so it is
+    /// bounded and never holds `fps` while it waits.
+    async fn dtls_fingerprints(&self) -> Option<(String, String)> {
         let real = self.as_real().expect("real peer");
         let (mine, theirs) = real.fps.lock().await.clone();
         let mine = match mine {
@@ -2383,6 +2572,27 @@ fn pc_state_handler(
     })
 }
 
+/// Rig hook (`TUNLION_TEST_DROP_FIRST_OFFER=1`, test-hooks builds only): the
+/// first initial offer to each peer, and that connection's candidates, are
+/// never sent, as if signaling lost them, so the answering end hears nothing
+/// until this end's own ladder rebuilds.
+#[cfg(feature = "test-hooks")]
+fn drop_first_offer_to(peer_id: &str) -> bool {
+    if std::env::var("TUNLION_TEST_DROP_FIRST_OFFER").map(|v| v == "1").unwrap_or(false) {
+        static SENT_ONCE: std::sync::Mutex<Option<std::collections::HashSet<String>>> =
+            std::sync::Mutex::new(None);
+        let mut seen = SENT_ONCE.lock().unwrap_or_else(|e| e.into_inner());
+        return seen.get_or_insert_with(Default::default).insert(peer_id.to_string());
+    }
+    false
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline]
+fn drop_first_offer_to(_peer_id: &str) -> bool {
+    false
+}
+
 /// The DTLS role this end states when it ANSWERS (a=setup). webrtc-rs answers
 /// `active` (client) by default, which is right for the polite end, whose
 /// first act is answering. The impolite end offers first (`actpass`) and its
@@ -2527,12 +2737,18 @@ pub struct PathInfo {
     pub cand: Option<String>,
     pub relay: bool,
     /// The link's key exchange: the group the QUIC handshake negotiated (read
-    /// from rustls), or the DataChannel's DTLS for a WebRTC link.
+    /// from rustls), or the channel key exchange for a WebRTC link.
     pub key_exchange: Option<String>,
 }
 
-/// How `doctor` names a WebRTC link's key exchange: the DataChannel's DTLS.
-pub const WEBRTC_KEY_EXCHANGE: &str = "DTLS (WebRTC)";
+/// How `doctor` names a WebRTC link's key exchange: the channel's ML-KEM-768
+/// exchange over its DTLS. A channel exists only once that exchange keyed it.
+/// "hybrid" here means two layers, both needed to read a recording: the link
+/// keys come from the ML-KEM secret and the transcript (bound to both DTLS
+/// fingerprints) and seal inside DTLS, whose own secret is not a KDF input.
+/// It is a fixed label, not read from the link, because a WebRTC link has no
+/// other way to be keyed: an unkeyed channel never becomes a transport.
+pub const WEBRTC_KEY_EXCHANGE: &str = "ML-KEM-768 + DTLS (hybrid)";
 
 impl PathInfo {
     pub fn to_json(&self) -> Value {
@@ -2764,6 +2980,129 @@ impl From<mpsc::UnboundedSender<Ev>> for EvSink {
     }
 }
 
+/// What the link key exchange left on a connection: the binding every link
+/// proof covers once it completed, or the reason it refused the link.
+#[derive(Default)]
+struct LinkKex {
+    binding: Option<[u8; 32]>,
+    refusal: Option<String>,
+    /// Data channels seen on this connection. Both ends open exactly one.
+    channels: u32,
+}
+
+/// Admit a data channel onto a connection, or refuse it. A connection carries
+/// ONE channel, keyed once: a second channel, or keying a connection that
+/// already has a binding, is refused (the connection then closes), so a link
+/// that proved itself on one exchange can never move to another without a
+/// new proof. Pure.
+fn admit_channel(state: &mut LinkKex) -> Result<(), KexFailure> {
+    state.channels = state.channels.saturating_add(1);
+    if state.channels > 1 || state.binding.is_some() {
+        return Err(KexFailure::SecondChannel);
+    }
+    Ok(())
+}
+
+/// How long the link key exchange may take once the channel is open. It is
+/// one round trip of about 2.3 KB; this leaves a lossy relay ample time, and
+/// a peer that never answers is refused rather than waited on.
+const KEX_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Why a channel was not keyed.
+#[derive(Debug)]
+enum KexFailure {
+    /// The peer's message was refused (a peer without the exchange, another
+    /// version, a malformed message, or a sealed message that did not open).
+    Refused(kex::ChannelError),
+    /// The peer sent nothing within [`KEX_DEADLINE`].
+    TimedOut,
+    /// The channel or the connection ended first.
+    Closed,
+    /// A second data channel on a connection that already has one.
+    SecondChannel,
+}
+
+impl std::fmt::Display for KexFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KexFailure::Refused(e) => write!(f, "{e}"),
+            KexFailure::TimedOut => write!(
+                f,
+                "the other device did not answer the ML-KEM-768 link key exchange within {}s",
+                KEX_DEADLINE.as_secs()
+            ),
+            KexFailure::Closed => f.write_str("the channel closed during the link key exchange"),
+            KexFailure::SecondChannel => {
+                f.write_str("the other device opened a second data channel on a connection that already has one")
+            }
+        }
+    }
+}
+
+/// Both DTLS fingerprints (ours, theirs) as the descriptions name them.
+async fn sdp_fingerprints(pc: &RTCPeerConnection) -> Option<(String, String)> {
+    let mine = sdp_fingerprint(&pc.local_description().await?.sdp)?;
+    let theirs = sdp_fingerprint(&pc.remote_description().await?.sdp)?;
+    Some((mine, theirs))
+}
+
+/// One whole message of the key exchange. Text is a control message: a peer
+/// that sends one first runs no exchange.
+async fn read_kex_message(raw: &RawDataChannel, buf: &mut [u8]) -> Result<Vec<u8>, KexFailure> {
+    match raw.read_data_channel(buf).await {
+        Ok((0, _)) | Err(_) => Err(KexFailure::Closed),
+        Ok((_, true)) => Err(KexFailure::Refused(kex::ChannelError::NotKeyExchange)),
+        Ok((n, false)) => Ok(buf[..n].to_vec()),
+    }
+}
+
+/// Run the link key exchange on a freshly opened channel. Nothing else is
+/// written to it or read from it before this returns.
+async fn key_channel(
+    raw: &RawDataChannel,
+    offerer: bool,
+    fp_offerer: &str,
+    fp_answerer: &str,
+    buf: &mut [u8],
+) -> Result<kex::Keys, KexFailure> {
+    if offerer {
+        let (o, offer) = kex::Offerer::start();
+        raw.write_data_channel(&Bytes::from(offer), false).await.map_err(|_| KexFailure::Closed)?;
+        let answer = read_kex_message(raw, buf).await?;
+        o.finish(&answer, fp_offerer, fp_answerer).map_err(KexFailure::Refused)
+    } else {
+        let offer = read_kex_message(raw, buf).await?;
+        let (answer, keys) = kex::answer(&offer, fp_offerer, fp_answerer).map_err(KexFailure::Refused)?;
+        raw.write_data_channel(&Bytes::from(answer), false).await.map_err(|_| KexFailure::Closed)?;
+        Ok(keys)
+    }
+}
+
+/// End a link the key exchange refused, visibly: the person sees why, the
+/// connection records it (`Peer::refusal`, for `doctor`), and the connection
+/// closes, so its owner sees it end instead of waiting on a channel that will
+/// never be ready. A channel that closed under us is not a refusal (nothing
+/// is said or recorded), but its connection still closes: it can never be
+/// keyed now, and left open it would wait with no deadline.
+fn refuse_link(
+    peer_id: &str,
+    why: &KexFailure,
+    state: &std::sync::Mutex<LinkKex>,
+    pc: &std::sync::Weak<RTCPeerConnection>,
+) {
+    let line = why.to_string();
+    crate::hooks::trace(&format!("tunlion: CHANNEL-KX-REFUSED ({peer_id}: {line})"));
+    if !matches!(why, KexFailure::Closed) {
+        crate::hooks::say(&format!("tunlion: a link was refused: {line}"));
+        state.lock().expect("kex state").refusal = Some(line);
+    }
+    if let Some(pc) = pc.upgrade() {
+        tokio::spawn(async move {
+            let _ = pc.close().await;
+        });
+    }
+}
+
 async fn wire_channel(
     peer_id: String,
     dc: Arc<RTCDataChannel>,
@@ -2772,7 +3111,15 @@ async fn wire_channel(
     polite: bool,
     source: SourceId,
     signal: Arc<Mutex<PeerSignalState>>,
+    pc: std::sync::Weak<RTCPeerConnection>,
+    kex_state: Arc<std::sync::Mutex<LinkKex>>,
 ) {
+    let admitted = admit_channel(&mut kex_state.lock().expect("kex state"));
+    if let Err(why) = admitted {
+        refuse_link(&peer_id, &why, &kex_state, &pc);
+        let _ = dc.close().await;
+        return;
+    }
     // With detach_data_channels(), on_open still fires but webrtc-rs's
     // managed (65535-byte-buffer) read loop never starts, we detach and run
     // our own with a buffer matching the max-message-size we advertise (C1).
@@ -2782,11 +3129,74 @@ async fn wire_channel(
         let tx = tx.clone();
         let closed = closed.clone();
         let signal = signal.clone();
+        let pc = pc.clone();
+        let kex_state = kex_state.clone();
+        let peer_id = peer_id.clone();
         Box::pin(async move {
             let raw = match dc2.detach().await {
                 Ok(raw) => raw,
                 Err(e) => {
                     crate::hooks::trace(&format!("tunlion: data channel detach failed: {e}"));
+                    return;
+                }
+            };
+            // The link carries nothing but the key exchange until it is keyed,
+            // and no ChannelReady exists before then, so no caller can write.
+            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state));
+        })
+    }));
+}
+
+/// The rest of a channel's opening, once detached: the link key exchange, then
+/// the transport, its writers and its reader.
+#[allow(clippy::too_many_arguments)]
+async fn open_keyed(
+    peer_id: String,
+    raw: Arc<RawDataChannel>,
+    tx: EvSink,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    polite: bool,
+    source: SourceId,
+    signal: Arc<Mutex<PeerSignalState>>,
+    pc: std::sync::Weak<RTCPeerConnection>,
+    kex_state: Arc<std::sync::Mutex<LinkKex>>,
+) {
+    {
+        {
+            let mut buf = vec![0u8; READ_BUF];
+            // The side that created the channel (the impolite one) offers.
+            let keyed = tokio::time::timeout(KEX_DEADLINE, async {
+                let (mine, theirs) = match pc.upgrade() {
+                    Some(pc) => sdp_fingerprints(&pc).await.ok_or(KexFailure::Closed)?,
+                    None => return Err(KexFailure::Closed),
+                };
+                let offerer = !polite;
+                let (fp_o, fp_a) = if offerer { (mine, theirs) } else { (theirs, mine) };
+                key_channel(&raw, offerer, &fp_o, &fp_a, &mut buf).await
+            })
+            .await
+            .unwrap_or(Err(KexFailure::TimedOut));
+            let (sealer, mut opener) = match keyed {
+                Ok(keys) => {
+                    let binding = keys.binding();
+                    crate::hooks::trace(&format!(
+                        "tunlion: CHANNEL-KEYED ({peer_id}: binding {})",
+                        binding[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    ));
+                    {
+                        // Never re-key: a binding is set once per connection.
+                        let mut st = kex_state.lock().expect("kex state");
+                        if st.binding.is_some() {
+                            drop(st);
+                            refuse_link(&peer_id, &KexFailure::SecondChannel, &kex_state, &pc);
+                            return;
+                        }
+                        st.binding = Some(binding);
+                    }
+                    keys.split()
+                }
+                Err(why) => {
+                    refuse_link(&peer_id, &why, &kex_state, &pc);
                     return;
                 }
             };
@@ -2841,8 +3251,9 @@ async fn wire_channel(
                 let first_data = first_data.clone();
                 let keepalives_heard = keepalives_heard.clone();
                 let peer_id = peer_id.clone();
+                let kex_state = kex_state.clone();
+                let pc = pc.clone();
                 async move {
-                    let mut buf = vec![0u8; READ_BUF];
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
                         if matches!(read, Ok((n, _)) if n > 0) {
@@ -2856,9 +3267,27 @@ async fn wire_channel(
                                 drained.notify_waiters(); // wake parked senders
                                 break;
                             }
-                            Ok((n, true)) => {
+                            // A keyed link carries only sealed binary messages.
+                            Ok((_, true)) => {
+                                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                                drained.notify_waiters();
+                                refuse_link(&peer_id, &KexFailure::Refused(kex::ChannelError::Unsealed), &kex_state, &pc);
+                                break;
+                            }
+                            Ok((n, false)) => {
+                                let (kind, body) = match opener.open(&buf[..n]) {
+                                    Ok(opened) => opened,
+                                    Err(e) => {
+                                        dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        drained.notify_waiters();
+                                        refuse_link(&peer_id, &KexFailure::Refused(e), &kex_state, &pc);
+                                        break;
+                                    }
+                                };
+                                match kind {
+                            Kind::Control => {
                                 if !closed.load(std::sync::atomic::Ordering::Relaxed) {
-                                    if let Some(v) = crate::control_limits::decode_control(&buf[..n]) {
+                                    if let Some(v) = crate::control_limits::decode_control(&body) {
                                         if is_keepalive(&v) {
                                             keepalives_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
@@ -2870,8 +3299,8 @@ async fn wire_channel(
                                     }
                                 }
                             }
-                            Ok((n, false)) => {
-                                if n >= 12 && !closed.load(std::sync::atomic::Ordering::Relaxed) {
+                            Kind::Frame => {
+                                if body.len() >= 12 && !closed.load(std::sync::atomic::Ordering::Relaxed) {
                                     // Inbound transfer bytes = link is flowing (#28
                                     // guard). Only data frames count, not control,
                                     // periodic acks/state pings must not keep an
@@ -2880,7 +3309,8 @@ async fn wire_channel(
                                         .store(now_ms(), std::sync::atomic::Ordering::Relaxed);
                                     first_data
                                         .store(true, std::sync::atomic::Ordering::Relaxed);
-                                    let sid = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                                    let body = Bytes::from(body);
+                                    let sid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                                     if sid == L3_DATAGRAM_SID {
                                         // An IP packet, not a transfer frame. Never
                                         // goes to Ev::Chunk: the L2 layer would look
@@ -2888,21 +3318,23 @@ async fn wire_channel(
                                         // so a slow tunnel drops packets instead of
                                         // stalling the whole read loop, which also
                                         // serves file transfer.
-                                        let _ = l3_in_tx.try_send(Bytes::copy_from_slice(&buf[12..n]));
+                                        let _ = l3_in_tx.try_send(body.slice(12..));
                                         continue;
                                     }
                                     let offset = u64::from_be_bytes([
-                                        buf[4], buf[5], buf[6], buf[7],
-                                        buf[8], buf[9], buf[10], buf[11],
+                                        body[4], body[5], body[6], body[7],
+                                        body[8], body[9], body[10], body[11],
                                     ]);
                                     let _ = tx.send(Ev::Sourced {
                                         pid: peer_id.clone(),
                                         source,
                                         inner: Box::new(Ev::Chunk(
                                             peer_id.clone(), sid, Some(offset),
-                                            Bytes::copy_from_slice(&buf[12..n]),
+                                            body.slice(12..),
                                         )),
                                     });
+                                }
+                            }
                                 }
                             }
                         }
@@ -2911,7 +3343,7 @@ async fn wire_channel(
             };
 
             let mut ready = None;
-            let write_gate = Arc::new(WriteGate::new());
+            let write_gate = Arc::new(WriteGate::new(sealer));
             if !closed.load(std::sync::atomic::Ordering::Relaxed) {
                 // Relay/DataChannel links have NO QUIC keepalive, so an idle one
                 // on a container/DERP path is silently evicted in ~10s, after which
@@ -2927,7 +3359,7 @@ async fn wire_channel(
                     let act_k = last_activity.clone();
                     let gate_k = write_gate.clone();
                     tokio::spawn(async move {
-                        let frame = Bytes::from(json!({ "type": "ping", "reason": "keepalive" }).to_string());
+                        let frame = json!({ "type": "ping", "reason": "keepalive" }).to_string();
                         loop {
                             tokio::time::sleep(DC_KEEPALIVE).await;
                             if dead_k.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2944,7 +3376,7 @@ async fn wire_channel(
                             // link read as a silent peer on the other end,
                             // which then severed it (finding 83e2d5588e). The
                             // dead check above still ends the task with its link.
-                            match write_within(&gate_k, DC_WRITE_STALL, raw_k.write_data_channel(&frame, true)).await {
+                            match write_within(&gate_k, DC_WRITE_STALL, Kind::Control, frame.as_bytes(), |m| write_raw(&raw_k, m)).await {
                                 Some(Ok(_)) => {}
                                 Some(Err(_)) => break,
                                 None => continue,
@@ -2972,9 +3404,8 @@ async fn wire_channel(
                             // Deliberately NO backpressure park here: an IP packet
                             // that cannot go now is dropped by the queue bound, and
                             // parking would let the tunnel stall file transfer.
-                            let packet = Bytes::from(framed);
                             if !matches!(
-                                write_within(&gate_d, DC_WRITE_STALL, raw_d.write_data_channel(&packet, false)).await,
+                                write_within(&gate_d, DC_WRITE_STALL, Kind::Frame, &framed, |m| write_raw(&raw_d, m)).await,
                                 Some(Ok(_))
                             ) {
                                 break;
@@ -2997,8 +3428,8 @@ async fn wire_channel(
                 });
             }
             announce_then_read(&tx, ready, reader);
-        })
-    }));
+        }
+    }
 }
 
 /// Queue the channel's `ChannelReady`, THEN start the task that reads it.
@@ -3042,6 +3473,57 @@ mod direct_route_label_tests {
     fn a_same_host_direct_link_is_direct_over_lo() {
         assert_eq!(direct_route_label("127.0.0.1:52986".parse().unwrap()), "direct over lo");
         assert_eq!(direct_route_label("[::1]:4000".parse().unwrap()), "direct over lo");
+    }
+}
+
+/// An ICE restart after the bridges settled gathers at once. webrtc-ice keeps
+/// the bridged relay URLs for every gathering, so the restart allocates
+/// through the bridges again; a settled bridge must answer that at once. A
+/// closed bridge port instead left each allocation retransmitting for about
+/// 25 s, holding gathering-complete (and any offer waiting on it).
+#[cfg(test)]
+mod bridge_settle_tests {
+    use super::*;
+
+    async fn gathered(pc: &RTCPeerConnection, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            if pc.ice_gathering_state() == RTCIceGatheringState::Complete {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn an_ice_restart_after_the_bridges_settle_gathers_at_once() {
+        let sio = Client::offline().await.expect("offline signaling client");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // A closed loopback port: the first allocations are refused fast.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let servers = vec![RTCIceServer {
+            urls: vec![
+                format!("turn:127.0.0.1:{dead}?transport=tcp"),
+                format!("turns:127.0.0.1:{dead}?transport=tcp"),
+            ],
+            username: "u".into(),
+            credential: "p".into(),
+        }];
+        let p = Peer::connect("sid-far".into(), "uid-far".into(), false, servers, false, sio, tx, 1)
+            .await
+            .expect("peer");
+        let pc = p.raw_pc().clone();
+        assert!(gathered(&pc, Duration::from_secs(20)).await, "the first gathering completes");
+        p.as_real().unwrap().turn_bridges.as_ref().expect("bridges installed").settle();
+        let t0 = std::time::Instant::now();
+        pc.restart_ice().await.expect("restart");
+        assert!(
+            gathered(&pc, Duration::from_secs(4)).await,
+            "the restart's gathering is still running after {:?}",
+            t0.elapsed()
+        );
+        p.close().await;
     }
 }
 
@@ -3172,7 +3654,10 @@ mod negotiation_off_loop_tests {
         // when handle_signal returns, as it was when it ran inline.
         let local = answerer.raw_pc().local_description().await.expect("answer applied");
         assert_eq!(local.sdp_type, RTCSdpType::Answer);
-        assert!(answerer.fingerprints().await.is_some());
+        assert!(answerer.dtls_fingerprints().await.is_some());
+        // No channel has been keyed, so there is no link identity to prove
+        // over yet: every proof waits for the link key exchange.
+        assert!(answerer.fingerprints().await.is_none(), "an unkeyed connection offered a link identity");
         assert_eq!(answerer.negotiation_backlog(), 0);
     }
 

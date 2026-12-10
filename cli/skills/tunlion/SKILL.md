@@ -13,7 +13,7 @@ the exit codes that command can return.
 ## Rules
 
 1. Always pass `--json` on commands that support it: `init add join id status
-   set reach send receive sync doctor addr devices skill requests setup owner pending join-key join-keys
+   set reach send receive sync doctor addr devices skill requests setup owner pending key keys
    grant grants revoke never enrol freeze unfreeze remove history`. Other commands refuse
    `--json`; read their exit code and stderr instead.
 2. Decide by exit code, never by parsing human text. Under `--json`,
@@ -59,7 +59,7 @@ status of 3 looks like tunlion's 3; the reason line on stderr says which.
 
 ## Tasks
 
-### Set up a machine with a join key (your own laptop, a server, a CI runner)
+### Set up a machine with a join key
 
 ```bash
 # one command: join if this machine has no identity, then serve
@@ -87,7 +87,7 @@ that already joined with it keep their access; cut one off with
 ### Join an access mesh with a join key (`tlk_`)
 
 ```bash
-# on an owner device: one owner confirmation; the token is shown once
+# on a primary device: one owner confirmation; the token is shown once
 # your own new laptop: one use, valid for a day
 tunlion join-key create --group laptops --expires 1d --json
 # a CI fleet: reusable, and each runner leaves on `tunlion down`

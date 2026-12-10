@@ -101,6 +101,11 @@ impl<P: Eq + Hash + Clone> Conntrack<P> {
         self.flows.insert((peer.clone(), f), now);
     }
 
+    /// Stop tracking a flow (its return no longer passes as ours).
+    pub fn forget(&mut self, peer: &P, f: &Flow) {
+        self.flows.remove(&(peer.clone(), *f));
+    }
+
     pub fn tracked(&self, peer: &P, f: &Flow, now: u64) -> bool {
         self.flows.get(&(peer.clone(), *f)).is_some_and(|t| now.saturating_sub(*t) <= Self::idle(f))
     }

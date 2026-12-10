@@ -35,6 +35,7 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub mod channel;
 pub mod words;
 
 
@@ -709,6 +710,142 @@ mod wasm {
         pub fn secret_js(&self) -> Option<String> {
             self.inner.key().map(|k| super::secret_from_k(k))
         }
+    }
+
+    /// The offerer's half of the link key exchange (`channel`): the side that
+    /// created the DataChannel sends `offer()` first.
+    #[wasm_bindgen]
+    pub struct ChannelOfferer {
+        inner: Option<channel::Offerer>,
+        offer: Vec<u8>,
+    }
+
+    #[wasm_bindgen]
+    impl ChannelOfferer {
+        #[wasm_bindgen(constructor)]
+        pub fn new() -> ChannelOfferer {
+            let (inner, offer) = channel::Offerer::start();
+            ChannelOfferer { inner: Some(inner), offer }
+        }
+
+        /// Vector seam: the key pair from a fixed 64-byte seed.
+        #[wasm_bindgen(js_name = fromSeed)]
+        pub fn from_seed(seed: &[u8]) -> Result<ChannelOfferer, JsValue> {
+            let seed: [u8; 64] = seed.try_into().map_err(|_| JsValue::from_str("seed must be 64 bytes"))?;
+            let (inner, offer) = channel::Offerer::from_seed(seed);
+            Ok(ChannelOfferer { inner: Some(inner), offer })
+        }
+
+        pub fn offer(&self) -> Vec<u8> {
+            self.offer.clone()
+        }
+
+        /// Take the answer; throws the refusal sentence when it is not one.
+        /// Consumes the key pair: a second call throws.
+        pub fn finish(&mut self, answer: &[u8], fp_offerer: &str, fp_answerer: &str) -> Result<ChannelKeys, JsValue> {
+            let inner = self.inner.take().ok_or_else(|| JsValue::from_str("the exchange already finished"))?;
+            inner
+                .finish(answer, fp_offerer, fp_answerer)
+                .map(ChannelKeys::from)
+                .map_err(|e| JsValue::from_str(&e.to_string()))
+        }
+    }
+
+    /// The answerer's half: the answer to send, then the keys.
+    #[wasm_bindgen]
+    pub struct ChannelAnswer {
+        answer: Vec<u8>,
+        keys: Option<channel::Keys>,
+    }
+
+    #[wasm_bindgen]
+    impl ChannelAnswer {
+        pub fn answer(&self) -> Vec<u8> {
+            self.answer.clone()
+        }
+
+        /// The keys; a second call throws.
+        pub fn keys(&mut self) -> Result<ChannelKeys, JsValue> {
+            self.keys.take().map(ChannelKeys::from).ok_or_else(|| JsValue::from_str("keys already taken"))
+        }
+    }
+
+    /// Answer an offer; throws the refusal sentence when it is not one.
+    #[wasm_bindgen(js_name = channelAnswer)]
+    pub fn channel_answer(offer: &[u8], fp_offerer: &str, fp_answerer: &str) -> Result<ChannelAnswer, JsValue> {
+        channel::answer(offer, fp_offerer, fp_answerer)
+            .map(|(answer, keys)| ChannelAnswer { answer, keys: Some(keys) })
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Vector seam: [`channel_answer`] with fixed encapsulation coins.
+    #[wasm_bindgen(js_name = channelAnswerWithCoins)]
+    pub fn channel_answer_with_coins(
+        offer: &[u8],
+        fp_offerer: &str,
+        fp_answerer: &str,
+        coins: &[u8],
+    ) -> Result<ChannelAnswer, JsValue> {
+        let coins: [u8; 32] = coins.try_into().map_err(|_| JsValue::from_str("coins must be 32 bytes"))?;
+        channel::answer_with_coins(offer, fp_offerer, fp_answerer, coins)
+            .map(|(answer, keys)| ChannelAnswer { answer, keys: Some(keys) })
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Both directions of a keyed link.
+    #[wasm_bindgen]
+    pub struct ChannelKeys {
+        binding: [u8; 32],
+        sealer: channel::Sealer,
+        opener: channel::Opener,
+    }
+
+    impl From<channel::Keys> for ChannelKeys {
+        fn from(k: channel::Keys) -> ChannelKeys {
+            let binding = k.binding();
+            let (sealer, opener) = k.split();
+            ChannelKeys { binding, sealer, opener }
+        }
+    }
+
+    #[wasm_bindgen]
+    impl ChannelKeys {
+        /// Seal a control message (the JSON text).
+        #[wasm_bindgen(js_name = sealControl)]
+        pub fn seal_control(&mut self, text: &str) -> Vec<u8> {
+            self.sealer.seal(channel::Kind::Control, text.as_bytes())
+        }
+
+        /// Seal a data frame (`[sid][offset][payload]`).
+        #[wasm_bindgen(js_name = sealFrame)]
+        pub fn seal_frame(&mut self, frame: &[u8]) -> Vec<u8> {
+            self.sealer.seal(channel::Kind::Frame, frame)
+        }
+
+        /// Open a sealed message: one kind byte (0 control, 1 frame), then the
+        /// body. Throws when it does not authenticate.
+        pub fn open(&mut self, msg: &[u8]) -> Result<Vec<u8>, JsValue> {
+            let (kind, body) = self.opener.open(msg).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let mut out = Vec::with_capacity(1 + body.len());
+            out.push(match kind {
+                channel::Kind::Control => 0,
+                channel::Kind::Frame => 1,
+            });
+            out.extend_from_slice(&body);
+            Ok(out)
+        }
+
+        /// The link identity a proof binds for one end (see `channel::link_identity`).
+        #[wasm_bindgen(js_name = linkIdentity)]
+        pub fn link_identity(&self, fingerprint: &str) -> String {
+            channel::link_identity(fingerprint, &self.binding)
+        }
+    }
+
+    /// The refusal sentence, so the browser shows the CLI's words.
+    #[wasm_bindgen(js_name = channelRefusalLine)]
+    pub fn channel_refusal_line() -> String {
+        channel::REFUSAL_LINE.to_string()
     }
 
     /// Canonicalize a JS string[] capability set (for confirm-MAC parity).

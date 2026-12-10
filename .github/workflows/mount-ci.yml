@@ -87,3 +87,9 @@ jobs:
       - name: Check with mount-macos feature
         working-directory: cli
         run: cargo check --features mount-macos
+
+      # The lockdown sweep reads the macOS process table (libproc): its unit
+      # tests, including a real setsid session found from its recorded root,
+      # run here on macOS.
+      - name: Lockdown process sweep tests (macOS)
+        run: cargo test --locked -p tunlion-peerloop --lib served_procs

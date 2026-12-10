@@ -39,6 +39,8 @@ pub enum Reason {
     Never,
     /// Refused: a shell to an owner device with no live grant.
     OwnerShell,
+    /// Refused: the target is in lockdown (everything but files).
+    Lockdown,
 }
 
 impl Reason {
@@ -56,6 +58,7 @@ impl Reason {
             Reason::Expose => "EXPOSE",
             Reason::Never => "NEVER",
             Reason::OwnerShell => "OWNERSHELL",
+            Reason::Lockdown => "LOCKDOWN",
         }
     }
 }
@@ -123,10 +126,22 @@ pub struct Engine<'a> {
     revoked: Vec<Grant>,
     revoked_allowances: Vec<Allowance>,
     mesh_until: Time,
+    /// [`Engine::key_admissions`] of every auth-key record, by its index in
+    /// `objs`, computed on first use. Each is a pass over every redemption
+    /// with an enrolment lookup per recorder, and one decision asks for them
+    /// many times over (`in_mesh`, `member_until` and `groups` each go
+    /// through `key_join`): with a few hundred runner leases that made every
+    /// decision cost a millisecond and a listing of every device minutes.
+    /// Only filled after `new` returns, from state that no longer changes.
+    admissions: std::sync::OnceLock<Vec<(usize, Option<Admissions>)>>,
 }
 
+/// One auth key's admissions: device, first redemption time, admitted by the
+/// use count, and when its recorders stop standing behind it.
+type Admissions = Vec<(Id, Time, bool, Time)>;
+
 static NO_LOCAL: Local =
-    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, local_only: false, left: None };
+    Local { last_heard: 0, never: BTreeSet::new(), explicit_only: None, local_only: false, left: None, lockdown: false };
 
 /// What decides a key (KEYDECL): its rank and holder, and the keys whose
 /// agreeing declarations anchor it (`None`: the genesis or the phrase).
@@ -192,6 +207,7 @@ impl<'a> Engine<'a> {
             revoked: Vec::new(),
             revoked_allowances: Vec::new(),
             mesh_until: 0,
+            admissions: std::sync::OnceLock::new(),
         };
         e.ranks();
         e.live_empty = e.anchor_set(&BTreeSet::new());
@@ -218,6 +234,9 @@ impl<'a> Engine<'a> {
         }
         e.revoked = revoked;
         e.revoked_allowances = revoked_allowances;
+        // Nothing asked during construction is kept: the admissions are
+        // computed from the finished engine.
+        e.admissions = std::sync::OnceLock::new();
         e
     }
 
@@ -649,13 +668,16 @@ impl<'a> Engine<'a> {
 
     /// The admissions of one auth-key record: each device with a valid,
     /// recorded redemption, its first redemption time, and whether the key's
-    /// use count admits it. Use counts are settled by recorder time: a device
-    /// is admitted when fewer than `uses` devices redeemed strictly earlier
-    /// (ties both in). The last field is when the admission's recorders stop
+    /// use count admits it. Use counts are settled by when THIS device first
+    /// held each redemption (`World::first_sight`; none recorded reads as
+    /// latest, so a missing sight displaces nobody), then by recorder time: a device is admitted when fewer than
+    /// `uses` devices came strictly earlier (ties both in). So a redemption
+    /// held later never displaces a device already admitted here
+    /// (FIRST-SIGHT). The last field is when the admission's recorders stop
     /// standing behind it: the earliest end of an owner enrolment among the
     /// device's counted redemptions. `None` when the record's signer is not a
     /// live credential.
-    fn key_admissions<'b>(&'b self, key: &'b Object) -> Option<Vec<(&'b Id, Time, bool, Time)>> {
+    fn key_admissions(&self, key: &Object) -> Option<Admissions> {
         let Object::AuthKey { key_id, uses, expires, public, signer, .. } = key else { return None };
         if !self.cred_ok(signer) {
             return None;
@@ -678,14 +700,33 @@ impl<'a> Engine<'a> {
             firsts
                 .iter()
                 .map(|(dev, (mine, rec_end))| {
+                    let order = |d: &str, t: Time| {
+                        (self.world.first_sight.get(&(key_id.clone(), d.to_string())).copied().unwrap_or(Time::MAX), t)
+                    };
+                    let me = order(dev.as_str(), *mine);
                     let admitted = match uses {
-                        Some(uses) => firsts.values().filter(|(t, _)| t < mine).count() < *uses as usize,
+                        Some(uses) => {
+                            firsts.iter().filter(|(d, (t, _))| order(d.as_str(), *t) < me).count() < *uses as usize
+                        }
                         None => true,
                     };
-                    (*dev, *mine, admitted, *rec_end)
+                    ((*dev).clone(), *mine, admitted, *rec_end)
                 })
                 .collect(),
         )
+    }
+
+    /// Every auth-key record's [`Engine::key_admissions`], with its index in
+    /// `objs`, in `objs` order. Computed once per engine.
+    fn all_key_admissions(&self) -> &[(usize, Option<Admissions>)] {
+        self.admissions.get_or_init(|| {
+            self.objs
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| matches!(o, Object::AuthKey { .. }))
+                .map(|(i, o)| (i, self.key_admissions(o)))
+                .collect()
+        })
     }
 
     /// When an auth key was revoked by a live credential (`FOREVER` if not).
@@ -705,16 +746,16 @@ impl<'a> Engine<'a> {
     /// record for `key_id` signed by a live credential is held.
     pub fn key_redemptions(&self, key_id: &str) -> Option<Vec<(Id, Time, bool)>> {
         let mut out: Option<Vec<(Id, Time, bool)>> = None;
-        for k in &self.objs {
-            if !matches!(k, Object::AuthKey { key_id: kid, .. } if kid == key_id) {
+        for (i, adm) in self.all_key_admissions() {
+            if !matches!(&self.objs[*i], Object::AuthKey { key_id: kid, .. } if kid == key_id) {
                 continue;
             }
-            let Some(adm) = self.key_admissions(k) else { continue };
+            let Some(adm) = adm else { continue };
             let v = out.get_or_insert_with(Vec::new);
             for (d, t, ok, _) in adm {
                 match v.iter_mut().find(|(x, _, _)| x == d) {
-                    Some(e) => e.2 |= ok,
-                    None => v.push((d.clone(), t, ok)),
+                    Some(e) => e.2 |= *ok,
+                    None => v.push((d.clone(), *t, *ok)),
                 }
             }
         }
@@ -730,9 +771,9 @@ impl<'a> Engine<'a> {
     /// (until, groups) for a device admitted by an auth key.
     pub fn key_join(&self, d: &str) -> Option<(Time, BTreeSet<Id>)> {
         let mut best = None;
-        for k in &self.objs {
-            let Object::AuthKey { groups, ephemeral, .. } = k else { continue };
-            let Some(adm) = self.key_admissions(k) else { continue };
+        for (i, adm) in self.all_key_admissions() {
+            let Object::AuthKey { groups, ephemeral, .. } = &self.objs[*i] else { continue };
+            let Some(adm) = adm else { continue };
             let Some(&(_, mine, admitted, rec_end)) = adm.iter().find(|(dev, _, _, _)| dev.as_str() == d) else {
                 continue;
             };
@@ -744,27 +785,9 @@ impl<'a> Engine<'a> {
             // recorders does.
             let mut until = rec_end;
             if *ephemeral {
-                // ends on `tunlion down`, or after 30 minutes unheard by any
-                // owner-enrolled member, which signs the departure. A departure
-                // this device has contradicted by hearing the member afterwards
-                // does not count: a member that slept while others kept hearing
-                // the device must not end its membership.
-                if let Some(left) = self
-                    .objs
-                    .iter()
-                    .filter_map(|x| match x {
-                        Object::Left { device, at, signer }
-                            if device == d
-                                && *at >= mine
-                                && self.owner_enrolled(signer)
-                                && self.world.seen.get(d).copied().unwrap_or(0) <= *at =>
-                        {
-                            Some(*at)
-                        }
-                        _ => None,
-                    })
-                    .min()
-                {
+                // ends on `tunlion down`, or when a member's departure record
+                // counts in this view (DEPARTURE).
+                if let Some(left) = self.departure_end(d, mine) {
                     until = until.min(left);
                 }
                 // The device's own record of its departure: in its own view
@@ -777,6 +800,35 @@ impl<'a> Engine<'a> {
             best = Some((until, groups.iter().cloned().collect()));
         }
         best
+    }
+
+    /// When the members' departure records end `d`'s ephemeral membership in
+    /// this view, or `None`. A record is a member's claim about another
+    /// device, so it is advisory: it never counts in `d`'s own view
+    /// (NO-SELF-EVICT), nor where this device heard `d` at or after the
+    /// record's time, and it takes effect only once this device has itself
+    /// gone the whole departure window without hearing `d` (by its own
+    /// evidence: never heard is silent since 0), and never before its own
+    /// time. As an end, `max(at, seen + window)`: at `now` that is a lapse
+    /// exactly when `seen < at <= now` and `now - seen >= window`, and it
+    /// stays monotone in time.
+    fn departure_end(&self, d: &str, first: Time) -> Option<Time> {
+        if self.world.me.as_deref() == Some(d) {
+            return None;
+        }
+        // Never heard here: silent since 0, by this device's own evidence.
+        let seen = self.world.seen.get(d).copied().unwrap_or(0);
+        self.objs
+            .iter()
+            .filter_map(|x| match x {
+                Object::Left { device, at, signer }
+                    if device == d && *at >= first && seen < *at && self.owner_enrolled(signer) =>
+                {
+                    Some((*at).max(seen.saturating_add(self.world.departure_window)))
+                }
+                _ => None,
+            })
+            .min()
     }
 
     pub fn member_until(&self, d: &str) -> Time {
@@ -1037,13 +1089,18 @@ impl<'a> Engine<'a> {
             Ask::Connect(Service::Named(n)) => Some(n.as_str()),
             _ => None,
         };
+        // The same conjunction in any order; `intro_held` scans every object
+        // for the pairing, so it is asked last, of the few grants that name
+        // this ask, `s` and `t` (asked first, it made a decision cost a scan
+        // of the store per grant held: seconds for a listing of a thousand
+        // paired devices).
         self.objs.iter().filter_map(move |o| match o {
             Object::Grant(g)
-                if self.intro_held(g)
-                    && self.verb_matches(&g.verb, ask, t)
+                if self.verb_matches(&g.verb, ask, t)
                     && self.from_matches(&g.from, s)
                     && self.to_matches(&g.target, t, svc)
-                    && self.signer_may(&g.signer, t) =>
+                    && self.signer_may(&g.signer, t)
+                    && self.intro_held(g) =>
             {
                 Some(g)
             }
@@ -1144,10 +1201,21 @@ impl<'a> Engine<'a> {
             .unwrap_or(Service::Port(port))
     }
 
+    /// Whether `t` is in lockdown, by its own local setting.
+    pub fn locked_down(&self, t: &str) -> bool {
+        self.local(t).lockdown
+    }
+
     /// May `s` do `ask` on `t`?
     pub fn decide(&self, t: &str, s: &str, ask: &Ask) -> (bool, Reason) {
         if !self.device_ok(t) || !self.device_ok(s) {
             return (false, Reason::Freeze);
+        }
+        // Lockdown is the target's own state and wins over every grant,
+        // allowance and rule: only files pass. It is never asked of `s`, so
+        // the locked device's own outbound use is unaffected.
+        if self.locked_down(t) && *ask != Ask::Use(Verb::Files) {
+            return (false, Reason::Lockdown);
         }
         let inside = self.shares_mesh(t, s);
         if inside.is_none() {
@@ -1271,6 +1339,9 @@ impl<'a> Engine<'a> {
     /// Which destinations a packet may reach is still the filter's per-packet
     /// question on `t`.
     pub fn route_prefix_allowed(&self, t: &str, s: &str, prefix: Prefix) -> bool {
+        // Not lockdown: `s` asks this before it installs a route, and only
+        // `t` knows its own lockdown. `t`'s filter refuses every routed packet
+        // while it lasts (`decide` on `Ask::Route`).
         if !self.device_ok(t) || !self.device_ok(s) || self.shares_mesh(t, s).is_none() {
             return false;
         }

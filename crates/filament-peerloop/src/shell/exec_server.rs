@@ -119,14 +119,18 @@ fn build_env(
     dropped: bool,
     account: Result<Vec<(String, String)>, String>,
 ) -> Result<Vec<(String, String)>, String> {
-    super::user_env::child_env(
+    let mut env = super::user_env::child_env(
         cfg!(windows),
         user,
         dropped,
         account,
         &process.daemon_environment(),
         explicit,
-    )
+    )?;
+    // Last, so an explicit `--env` cannot clear it.
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(super::user_env::REMOTE_SESSION_ENV));
+    env.push((super::user_env::REMOTE_SESSION_ENV.to_string(), "1".to_string()));
+    Ok(env)
 }
 
 /// Send `sig` to the session's whole tree (its own process group), or to the
@@ -487,6 +491,9 @@ pub async fn serve_exec(
     // mid-session -- certificate OR shell grant -- loses the live exec.
     let mut revoke_ticker = tokio::time::interval(host.revoke_recheck_interval());
     revoke_ticker.tick().await; // consume the immediate first tick
+    // Counted until it ends, so turning lockdown on can wait for it; the
+    // recheck below also wakes at once when lockdown begins.
+    let mut served = crate::access_gate::ServedSession::begin();
                                 // Liveness of the INITIATOR, not only of the link. A client killed with
                                 // SIGKILL, or one whose host vanished, sends no close, and its link can
                                 // look alive for a long time after (the transport's own idle timeout, or
@@ -700,7 +707,7 @@ pub async fn serve_exec(
                     return;
                 }
             }
-            _ = revoke_ticker.tick() => {
+            _ = served.tick_or_lockdown(&mut revoke_ticker) => {
                 // Re-ask the gate. Cert revoke is re-read from the store
                 // each tick; the shell grant is re-read the same way (the
                 // policy half is static per session). Either way the peer

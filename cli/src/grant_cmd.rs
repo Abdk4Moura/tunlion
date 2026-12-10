@@ -124,6 +124,10 @@ pub(crate) fn grant_text(g: &Grant) -> String {
     ))
 }
 
+/// What a shell grant on this device prints when it is an owner device.
+pub(crate) const PRIMARY_SHELL_LINE: &str =
+    "This is your primary device. A shell here can act as you, e.g. approve devices.";
+
 /// The one line a shell grant on an owner device prints after "ok grant":
 /// who may now open a shell there, in names, never keys. `None` for any other
 /// grant. Pure but for the names this device gave.
@@ -143,10 +147,15 @@ pub(crate) fn owner_shell_warning(
         Grantee::Mesh(_) => "every device in that mesh".into(),
     };
     let (on, account) = match &g.target {
-        Target::Device(t) if t == me => ("this device".to_string(), "you"),
-        Target::Device(t) => (named(t, "that owner device"), "its user"),
-        Target::All => ("owner devices".to_string(), "their users"),
-        Target::Group(n) => (format!("owner devices in group {n}"), "their users"),
+        // On this device, who may, then the owner's words on what a shell
+        // on the primary device means.
+        Target::Device(t) if t == me => {
+            let line = crate::access_target::shown(&format!("{who} may open a shell on this device as you."));
+            return Some(format!("{line}\n  {PRIMARY_SHELL_LINE}"));
+        }
+        Target::Device(t) => (named(t, "that primary device"), "its user"),
+        Target::All => ("primary devices".to_string(), "their users"),
+        Target::Group(n) => (format!("primary devices in group {n}"), "their users"),
         _ => return None,
     };
     // "may" carries the conditionality: another rule (a freeze, a never switch,
@@ -644,6 +653,9 @@ mod tests {
     #[test]
     fn the_printed_shell_remedy_works_end_to_end() {
         use filament_peerloop::access_store::{PersistentAccessStore, decide};
+        // Its own config dir: this process's identity and name are read
+        // there, never from the machine running the test.
+        let _cfg = crate::tests::scratch_config_dir("printed-shell-remedy");
         use ring::signature::{Ed25519KeyPair, KeyPair};
         use tunlion_objects::{CredKind, Credential, PublicKey, Signed};
         use tunlion_owner_proof::phrase::RecoveryPhrase;
@@ -850,11 +862,16 @@ mod tests {
         let shell = GrantVerb::Use(Verb::Shell);
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("that device may open a shell on this device as you.")
+            Some(format!("that device may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str())
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Group("ci".into()), shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
-            Some("every device in group ci may open a shell on this device as you.")
+            Some(format!("every device in group ci may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str())
+        );
+        assert_eq!(
+            owner_shell_warning(&g(Grantee::All, shell.clone(), Target::Device(me)), &me, |_| true).as_deref(),
+            Some(format!("every device may open a shell on this device as you.\n  {PRIMARY_SHELL_LINE}").as_str()),
+            "a shell grant here for every device at once warns once"
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Device(me)), &me, |_| false), None);
         assert_eq!(
@@ -863,11 +880,11 @@ mod tests {
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::All), &me, |_| true).as_deref(),
-            Some("that device may open a shell on owner devices as their users.")
+            Some("that device may open a shell on primary devices as their users.")
         );
         assert_eq!(
             owner_shell_warning(&g(Grantee::Device(other), shell.clone(), Target::Group("ci".into())), &me, |_| true).as_deref(),
-            Some("that device may open a shell on owner devices in group ci as their users.")
+            Some("that device may open a shell on primary devices in group ci as their users.")
         );
         assert_eq!(owner_shell_warning(&g(Grantee::Device(other), shell, Target::All), &me, |_| false), None);
     }

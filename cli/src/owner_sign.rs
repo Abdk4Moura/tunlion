@@ -45,7 +45,7 @@ pub(crate) fn mode(can_prompt: bool, yes: bool, auth: &OwnerAuthArgs) -> Result<
     if auth.owner_device || auth.phrase_file.is_some() || auth.assertion_file.is_some() {
         return Err(err(
             ExitKind::Usage,
-            "without its confirmation prompt (no terminal, --json or --yes) this signs nothing: it queues the change for `tunlion pending confirm`; drop --owner-device, --phrase-file and --assertion-file",
+            "without its confirmation prompt (no terminal, --json or --yes) this signs nothing: it queues the change for `tunlion pending confirm`; drop --primary-device, --phrase-file and --assertion-file",
         ));
     }
     Ok(Mode::Queue)
@@ -184,7 +184,6 @@ mod tests {
             assertion_file: None,
             rp_id: None,
             origin: None,
-            require_uv: false,
             challenge: false,
             passkey: None,
         }

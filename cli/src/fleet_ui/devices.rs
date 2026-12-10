@@ -71,7 +71,7 @@ pub fn review_hint(owner_here: bool) -> &'static str {
     if owner_here {
         "forget strangers; add the ones that are yours"
     } else {
-        "forget strangers; add yours on your owner device"
+        "forget strangers; add yours on your primary device"
     }
 }
 
@@ -459,8 +459,8 @@ mod tests {
         assert!(s3.lines().all(|l| !l.contains("forget strangers") || l.chars().count() <= 80), "{s3}");
         // On a device without the owner key, adding happens on the owner device.
         let member = render_devices_for(&devices, 0, None, false, 12);
-        assert!(member.contains("on your owner device"), "{member}");
-        assert!(!s.contains("on your owner device"), "{s}");
+        assert!(member.contains("on your primary device"), "{member}");
+        assert!(!s.contains("on your primary device"), "{s}");
     }
 
     /// Owner report: on a device with no identity, the owner that paired it

@@ -45,6 +45,13 @@ use std::path::Path;
 /// The variable that moves tunlion's config dir off its platform default.
 pub const CONFIG_DIR_ENV: &str = "TUNLION_CONFIG_DIR";
 
+/// Set in every served shell and exec, last, so `--env` cannot clear it: the
+/// process runs for someone on another device. `tunlion set lockdown off`
+/// refuses inside one. A guard against accidents only: the session can unset
+/// it. What keeps a remote session from turning lockdown off is that turning
+/// it on ends every served session before `set` returns.
+pub const REMOTE_SESSION_ENV: &str = "TUNLION_REMOTE_SESSION";
+
 /// The PATH a Unix child gets when the system's default environment sets
 /// none: OpenSSH's standard path with the local and sbin directories.
 pub const UNIX_DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";

@@ -29,12 +29,15 @@ mod access_target;
 mod owner_sign;
 mod grant_cmd;
 mod freeze_cmd;
+mod own_device;
 mod history_cmd;
 mod ctl;
 mod lan_doctor;
 mod lan_send;
 /// Plain code pairing over the LAN, and the one-winner code state.
 mod lan_pair;
+/// Turning lockdown off: the owner's approval from a person at this device.
+mod lockdown_off;
 mod pair_code;
 mod subnet_forward;
 mod diag;
@@ -172,10 +175,14 @@ pub(crate) use first_screen::{classify_bare_token, first_screen_actions};
 mod update_cmd;
 pub(crate) use update_cmd::update_cmd;
 mod owner_proof;
+/// Roaming owner keys: a security key or a phone, usable from any device.
+mod roaming;
 /// The macOS Touch ID owner key (a Secure Enclave passkey behind Touch ID).
 mod touchid;
 /// The bytes of the Touch ID helper that its pinned digest covers.
 mod touchid_digest;
+/// The bytes of the security key helper that its pinned digest covers.
+mod fido_digest;
 /// Device lookups and views.
 mod device_view;
 pub(crate) use device_view::{devices_store, devices_store_v2, device_cert_for, device_cert_valid_for, device_record_exists, device_name_for_pub, device_cert_revoked, devices_find_by_device_pub, devices_sweep_lapsed, devices_touch, devices_info, device_countdown, device_entries};
@@ -236,6 +243,7 @@ pub(crate) use policy::{cancelled, interactive_allowed, quiet_exit_window, relay
 pub(crate) use crypto_atoms::{chrono_now, fresh_secret, head_hash, hmac_sha256, link_nonce, sha256_hex};
 /// What a known device may do here, as the access engine answers it.
 mod device_access;
+mod listing_snapshot;
 /// `tunlion up --install`: the managed-service unit, per platform.
 mod install_service;
 mod names_doctor;
@@ -1210,7 +1218,11 @@ pub(crate) fn prompt_secret(prompt: &str) -> Result<String> {
 
 fn answer_line(prompt: &str, hidden: bool) -> Result<String> {
     match codeentry::read_line(prompt, codeentry::LineOpts { hidden, ..Default::default() })? {
-        codeentry::LineAnswer::Line(line) => Ok(line.trim().to_string()),
+        codeentry::LineAnswer::Line(line) => {
+            // A hidden answer is a secret: the untrimmed copy is wiped too.
+            let line = zeroize::Zeroizing::new(line);
+            Ok(line.trim().to_string())
+        }
         codeentry::LineAnswer::Cancelled => Err(policy::cancelled()),
         codeentry::LineAnswer::Interrupted => {
             codeentry::leave_alt_screen();
@@ -1315,6 +1327,10 @@ pub(crate) fn request_covered(r: &PendingRequest, now: u64) -> bool {
 pub(crate) fn access_held_until(name: &str, capability: &str, now: u64) -> Option<Option<u64>> {
     let subject = device_cert_for(name)?.device_pub;
     let verb = filament_peerloop::access_gate::verb_of_request(capability)?;
+    // A listing answers every device from one read of the access store.
+    if let Some(held) = crate::listing_snapshot::held_until(subject, verb, now) {
+        return held;
+    }
     let me = crate::overlay::overlay_pubkey_bytes().ok()?;
     filament_peerloop::access_gate::held_until_in_dir(&crate::settings::config_dir(), me, subject, verb, now)
 }
@@ -1392,6 +1408,11 @@ fn enqueue_if_requestable(dev_petname: &str, device: [u8; 32], cap: &str) {
     match cap {
         "shell" | "mount" | "transfer" => {}
         _ => return,
+    }
+    // Lockdown files no request for what it refuses (requests spec 2.6: no
+    // card, no request); files are not refused by it.
+    if cap != "transfer" && filament_peerloop::access_gate::lockdown() {
+        return;
     }
     // A revoked, forgotten or expired device's refusals are final: no grant
     // can let it in, so a request from it only invites an approval that does
@@ -1471,6 +1492,17 @@ pub(crate) fn warm_device_names(value: Option<&Value>) -> HashSet<String> {
 
 /// The route word a `devices` row shows beside "online": only `lan` (a link
 /// met by local discovery) is called out; direct and relay read as before.
+/// What the owner's own device `name` last said of its lockdown, from the
+/// daemon's `list-warm` reply: information only, never an access decision.
+pub(crate) fn sibling_lockdown(value: Option<&Value>, name: &str) -> Option<bool> {
+    value?
+        .get("sibling_lockdown")?
+        .as_object()?
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .and_then(|(_, v)| v.as_bool())
+}
+
 pub(crate) fn warm_device_route(value: Option<&Value>, name: &str) -> Option<String> {
     value?
         .get("links")?
@@ -1979,6 +2011,14 @@ fn main_inner() -> std::process::ExitCode {
     // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();
+    // A daemon started from inside a served session must not pass that
+    // session's marker on to what it starts for itself: lockdown ends every
+    // process that carries it (served_procs). Before any thread exists.
+    if std::env::args().nth(1).as_deref() == Some("up") {
+        // SAFETY: no other thread exists yet, so nothing reads the
+        // environment concurrently.
+        unsafe { std::env::remove_var(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV) };
+    }
     // Build the runtime AFTER deciding how much of one is needed. This is the
     // only reason `main` is not `#[tokio::main]`: that macro picks the runtime
     // before anything can look at the command.
@@ -2003,7 +2043,16 @@ fn main_inner() -> std::process::ExitCode {
     // network actions (and pre-connects signaling while it waits for a key), so
     // it needs worker threads. Bare and non-interactive stays the light tour.
     let menu = first.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let rt = if is_light_command(first.as_deref()) && !menu {
+    let light = is_light_command(first.as_deref()) && !menu;
+    // Every command that opens connections (the daemon `up` under launchd or
+    // systemd, foreground serving, exec and shell) raises its soft open-file
+    // limit first, while this is the only thread: macOS hands every process
+    // 256, which a daemon holding a dozen peer connections exhausts. Children
+    // get the original back (platform::command, pty::spawn_shell).
+    if !light {
+        filament_peerloop::fd_limit::raise();
+    }
+    let rt = if light {
         tokio::runtime::Builder::new_current_thread().enable_all().build()
     } else {
         tokio::runtime::Builder::new_multi_thread().enable_all().build()

@@ -56,7 +56,7 @@ now also NARROWS sibling admission on a joined device:
   roster does not lose the link for good.
 
 Not transitive: listing never authorizes, the certificate is still the evidence,
-and the roster is the OWNER's signed statement, never a peer's. The owner device
+and the roster is the OWNER's signed statement, never a peer's. The primary device
 and paired devices are not governed by it. `proofs/fleet_automesh_v1_model.py` models
 exactly this roster and stays a gate until step 4 deletes it;
 `proofs/fleet_automesh_model.py` models auto-mesh on `Enrol`, `Remove` and
@@ -108,7 +108,7 @@ held.
 > SUPERSEDED: deleted with the access engine ([design-access.md](design-access.md)).
 > History only.
 
-`tunlion grant <subject> <cap> --on <target>` on the owner device (and
+`tunlion grant <subject> <cap> --on <target>` on the primary device (and
 `revoke ... --on`). The owner keeps the grant as local state; its daemon signs
 the current set ABOUT EACH TARGET (`filament_id::FleetGrantSet`: owner, target,
 epoch, valid_until, grants; its own signature domain) and pushes it over the
@@ -232,7 +232,7 @@ human and one key, so there is nothing to delegate.
 
 ### 1. The fleet rendezvous secret
 
-`fleet_rv` is 32 random bytes created once by the owner device and stored as a
+`fleet_rv` is 32 random bytes created once by the primary device and stored as a
 secret file at `<config>/fleet.rv`. It is delivered to each device at
 enrollment inside the existing `identity-auth-key-enroll-ack` control message
 (`cli/src/main.rs:6034`), which is already an authenticated end-to-end message
@@ -339,7 +339,7 @@ Revoking a device must remove both its authorization and its view.
 - **Authorization** is already handled: existing revocation denies at 4(c), and
   that alone is sufficient for security.
 - **View** is not. A revoked device still knows `fleet_rv` and would keep seeing
-  presence. So revocation rotates it: the owner device generates a new
+  presence. So revocation rotates it: the primary device generates a new
   `fleet_rv` and pushes it to each still-trusted device over that device's
   pairwise channel, which is unchanged and remains the durable backbone. A
   device that is offline at rotation receives it on its next pairwise contact,
@@ -368,14 +368,14 @@ is deliberately not taken.
 
 ## Alternative considered: owner-minted pairwise channels
 
-Instead of one shared channel, the owner device could mint a fresh pair secret
+Instead of one shared channel, the primary device could mint a fresh pair secret
 for every (new device, existing device) combination and deliver both halves.
 Every link would stay a private per-pair channel, revocation would need no
 rotation, and the owner would be acting as the introducer the original note
 already sanctions.
 
 Rejected for v1 on cost: it is O(N) deliveries per enrollment and O(N^2) stored
-secrets, it needs the owner device online to add any device, and delivery to an
+secrets, it needs the primary device online to add any device, and delivery to an
 offline peer defers exactly as rotation does, so it does not even remove the
 liveness caveat it would be buying. The fleet channel is one subscription and no
 new state. Because admission is cert-gated either way, the two are equivalent in
@@ -473,7 +473,7 @@ Two things had to be corrected to make that honest:
   It now iterates the raw records.
 - **The FLEET tier on a joined device.** The tier test asked
   `load_owner_key()`, "do I hold the owner's PRIVATE key", which is only ever
-  true on the owner device. Every joined device therefore rendered its own
+  true on the primary device. Every joined device therefore rendered its own
   siblings as EXTERNAL. The question is which owner key we CHAIN TO, which a
   joined device knows from its own certificate.
 

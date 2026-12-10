@@ -1603,8 +1603,9 @@ impl DeviceStore {
             .is_some_and(|d| d.get("introducedBy").is_some_and(|v| !v.is_null()))
     }
 
-    /// Record what the owner invited this device as (`person`). Display only:
-    /// the signed ceiling, not this field, bounds what the device may do.
+    /// Record what the owner invited this device as (`person` or `device`).
+    /// It grants nothing: the signed ceiling bounds what the device may do.
+    /// `device` is what the owner-proof offer for your own devices reads.
     pub fn devices_mark_invited_as(&self, name: &str, kind: &str) -> Result<()> {
         self.with_devices_mut(|arr| {
             if let Some(rec) = arr.iter_mut().find(|d| d["name"].as_str() == Some(name)) {
@@ -1831,6 +1832,40 @@ impl DeviceStore {
             .context("lock identity commit")?;
         anyhow::ensure!(!self.local_device_cert_path().exists(), "this device already has joined identity state");
         pending.commit(&self.keystore())
+    }
+
+    /// Restore the owner identity from its recovery `phrase` and certify this
+    /// device under it, as `tunlion id recover` does (`UserKey::restore`, then
+    /// a device certificate for `device_pub` named `name`). Under the identity
+    /// lock, like the other two identity writers. Refused when an identity is
+    /// already here, or when this device holds a certificate from a different
+    /// owner: recovery never takes a device over from another owner's mesh.
+    /// Those refusals write nothing; a failure after `UserKey::restore` leaves
+    /// the restored identity in place and says so.
+    pub fn restore_identity(&self, phrase: &str, name: &str, device_pub: [u8; 32]) -> Result<UserKey> {
+        let _lock = StoreLock::acquire(&self.root.join("identity.lock"))
+            .context("lock identity restore")?;
+        anyhow::ensure!(UserKey::load(&self.keystore())?.is_none(), "a user identity already exists");
+        let restored = UserKey::public_key_for_phrase(phrase)?;
+        if let Some(owner) = self.local_cert_owner() {
+            anyhow::ensure!(owner == restored, "this device holds another owner's certificate");
+        }
+        let user = UserKey::restore(&self.keystore(), phrase)?;
+        // From here the identity is written: a failure says so rather than
+        // implying nothing changed.
+        let cert = DeviceCert::certify(&user, device_pub, filament_id::now_secs(), filament_id::CERT_TTL_SECS)
+            .context("the identity was restored, but this device could not be certified under it")?;
+        self.write_local_device_cert_record(&serde_json::json!({ "name": name, "cert": cert.to_json() }))
+            .context("the identity was restored, but this device's certificate could not be written")?;
+        Ok(user)
+    }
+
+    /// The owner key that signed this device's local certificate, if one is
+    /// recorded. Read only.
+    pub fn local_cert_owner(&self) -> Option<[u8; 32]> {
+        let raw = read_store_text(&self.local_device_cert_path()).ok()?;
+        let record: Value = serde_json::from_str(&raw).ok()?;
+        DeviceCert::from_json(&record["cert"]).map(|cert| cert.user_pub)
     }
 
     /// One `key value` per line, matching the CLI's long-standing config

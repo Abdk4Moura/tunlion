@@ -506,6 +506,9 @@ mod tests {
 
     #[test]
     fn unidentified_peer_is_not_revoked_but_unknown_device_is() {
+        // Its own empty config dir: the machine's real device store (a live
+        // worker's changes under the test) must not decide the answer.
+        let _cfg = crate::tests::scratch_config_dir("unknown-not-revoked");
         // #157 call-site derivation: a peer with NO resolved device identity
         // (idev=None) must derive cert_revoked=false. The old
         // `.map(device_cert_revoked).unwrap_or(true)` at the call sites
@@ -515,15 +518,13 @@ mod tests {
         // unknown DEVICE (a device_pub with no record) is likewise not revoked:
         // revocation is a decision about a known device, and a fresh code peer
         // legitimately has no record yet (#161 composition).
-        assert!(
-            !cert_revoked_for(None),
-            "no identity must not read as revoked"
-        );
+        // `_cfg` already holds the shared config lock over an empty
+        // TUNLION_CONFIG_DIR: taking the lock again here would deadlock.
+        let none_revoked = !cert_revoked_for(None);
         let unknown = [0x44u8; 32];
-        assert!(
-            !cert_revoked_for(Some(&unknown)),
-            "an unknown device (no record) is not revoked"
-        );
+        let unknown_revoked = cert_revoked_for(Some(&unknown));
+        assert!(none_revoked, "no identity must not read as revoked");
+        assert!(!unknown_revoked, "an unknown device (no record) is not revoked");
     }
 }
 

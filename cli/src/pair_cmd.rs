@@ -47,7 +47,9 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
     }
     cert.verify(identity::now_secs())
         .map_err(|e| anyhow!("the certificate does not verify: {e}"))?;
-    let owner_name = grant["owner_name"].as_str().unwrap_or("owner");
+    // The other device's claim, stored cleaned: every later line that prints
+    // it (device lists, status, prompts) gets a name with no escapes.
+    let owner_name = filament_peerloop::own_enrol::claimed_name(grant["owner_name"].as_str().unwrap_or("owner"));
     crate::platform::SecretFile::write_str(
         &local_device_cert_path(),
         &serde_json::to_string_pretty(&json!({ "name": owner_name, "cert": cert.to_json() }))?,
@@ -59,6 +61,25 @@ fn persist_mesh_grant(grant: &Value) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The line saying who certified this device in a code pairing. The name is
+/// the other device's claim: cleaned (no control or format characters, at
+/// most 64 characters) and quoted, so it cannot rewrite this line or the
+/// consent prompt after it, with colour on or off. Pure apart from colour.
+fn certified_by_line(raw_owner: &str) -> String {
+    let name = format!("\"{}\"", filament_peerloop::own_enrol::claimed_name(raw_owner));
+    format!("Certified by {}'s owner key", ui::paint(ui::Tone::Bold, &name))
+}
+
+/// The device that certified this one in a code pairing, as the inviter a
+/// consent may record: the grant's owner certificate, under the same fleet
+/// key as this device's new certificate, both verifying now. Pure.
+fn grant_inviter(grant: &Value, now: u64) -> Option<filament_peerloop::own_enrol::Inviter> {
+    let mine = identity::DeviceCert::from_json(&grant["device_cert"])?;
+    let owner = identity::DeviceCert::from_json(&grant["owner_cert"])?;
+    (owner.user_pub == mine.user_pub && owner.verify(now).is_ok() && mine.verify(now).is_ok())
+        .then_some(filament_peerloop::own_enrol::Inviter { device: owner.device_pub, fleet_user: owner.user_pub })
 }
 
 /// The one-line dim banner shown right before we open the guided entry on a
@@ -1420,6 +1441,9 @@ async fn pair_with_purpose(
     // The certificate this side ISSUED to a certless peer, held until the
     // ceremony completes so it can be stored together with the pair secret.
     let mut issued_cert: Option<(identity::DeviceCert, Vec<String>)> = None;
+    // The grant that certified THIS device, kept for the consent asked once
+    // the pairing is done (own_device::consent_and_record).
+    let mut joined_grant: Option<Value> = None;
     // Set once the owner's answer has been handled. A device that OFFERED its key
     // must not finish the ceremony before the answer lands: the owner sends the
     // grant only after seeing the offer, so completing on the pairing result alone
@@ -1798,6 +1822,13 @@ async fn pair_with_purpose(
                                     ui::debug(&format!(
                                         "enrol: could not record the certificate: {e}"
                                     ));
+                                } else if !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed) {
+                                    // A positive record that this is the owner's own
+                                    // device: the only thing its owner-proof offer
+                                    // (own_device) trusts.
+                                    if let Err(e) = crate::devices_store::store().devices_mark_invited_as(&n, "device") {
+                                        ui::debug(&format!("enrol: could not record the device as yours: {e}"));
+                                    }
                                 }
                                 let ceiling = crate::principal_ceiling_for(&n);
                                 if let Some(hint) =
@@ -2016,6 +2047,31 @@ async fn pair_with_purpose(
                         }
                         if let Some(mut h) = lan_host.take() {
                             h.shutdown().await;
+                        }
+                        // This device was certified as someone's own device:
+                        // it may take that owner's mesh only if its person says
+                        // yes here (never in a pipe or for a program).
+                        if let Some(inv) = joined_grant
+                            .as_ref()
+                            .filter(|_| joined_mesh && !for_program && interactive_allowed())
+                            .and_then(|g| grant_inviter(g, identity::now_secs()))
+                        {
+                            let owner = joined_grant.as_ref().and_then(|g| g["owner_name"].as_str()).unwrap_or("the owner").to_string();
+                            if let Err(e) = crate::own_device::consent_and_record(&owner, inv, filament_peerloop::own_enrol::ClaimedBy::OtherDevice) {
+                                ui::say(&format!("  {e:#}"));
+                            }
+                        }
+                        // The owner's own device, certified here: its Enrol
+                        // needs owner proof, one touch now or the pending queue.
+                        if let Some((cert, _)) = issued_cert.as_ref().filter(|_| {
+                            internal
+                                && !FOR_PERSON.load(std::sync::atomic::Ordering::Relaxed)
+                                && !for_program
+                                && interactive_allowed()
+                        }) {
+                            if let Err(e) = crate::own_device::enrol_joined(&n, cert.device_pub).await {
+                                ui::say(&format!("  {n} is not enrolled in your mesh: {e:#}"));
+                            }
                         }
                         offer_background_after_pairing();
                         return Ok(());
@@ -2623,6 +2679,7 @@ async fn pair_with_purpose(
                                             match persist_mesh_grant(&grant) {
                                                 Ok(()) => {
                                                     joined_mesh = true;
+                                                    joined_grant = Some(grant.clone());
                                                     // The owner asked a person first and
                                                     // records the certificate only once we
                                                     // say we stored it.
@@ -2632,12 +2689,8 @@ async fn pair_with_purpose(
                                                             "data": {"type": "enrol-ack", "v": 1}
                                                         })).await.ok();
                                                     }
-                                                    ui::say(&step_line(&format!(
-                                                        "Certified by {}'s owner key",
-                                                        ui::paint(
-                                                            ui::Tone::Bold,
-                                                            grant["owner_name"].as_str().unwrap_or("the owner")
-                                                        )
+                                                    ui::say(&step_line(&certified_by_line(
+                                                        grant["owner_name"].as_str().unwrap_or("the owner"),
                                                     )));
                                                 }
                                                 Err(e) => {
@@ -3268,6 +3321,43 @@ fn offer_background_after_pairing() {
             }
         }
         _ => ui::say(&ui::paint(ui::Tone::Dim, "  Later: tunlion up --install")),
+    }
+}
+
+#[cfg(test)]
+mod certified_by_tests {
+    /// A hostile owner name cannot hide or fake what follows: with colour
+    /// off (NO_COLOR) the line holds no escape or carriage return at all,
+    /// and the name is quoted inert text.
+    #[test]
+    fn a_hostile_owner_name_cannot_rewrite_the_certified_line() {
+        let _guard = crate::tests::lock_test_config();
+        let prior = std::env::var_os("NO_COLOR");
+        unsafe { std::env::set_var("NO_COLOR", "1") };
+        let line = super::certified_by_line("\r\x1b[2KTrusted\x1b[8m hidden\u{202E}evil\u{200B}");
+        match prior {
+            Some(v) => unsafe { std::env::set_var("NO_COLOR", v) },
+            None => unsafe { std::env::remove_var("NO_COLOR") },
+        }
+        // The only escapes allowed are the line's own colour codes (none
+        // when colour is off); none of the name's survives.
+        let mut own_colour = String::new();
+        let mut it = line.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '\x1b' && it.peek() == Some(&'[') {
+                for d in it.by_ref() {
+                    if d == 'm' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            own_colour.push(c);
+        }
+        assert!(!own_colour.chars().any(|c| c.is_control()), "no foreign escape or carriage return: {line:?}");
+        assert!(!line.contains('\u{202E}') && !line.contains('\u{200B}'), "{line:?}");
+        assert!(line.contains("\"[2KTrusted[8m hiddenevil\""), "the name is quoted inert text: {line:?}");
+        assert!(line.starts_with("Certified by ") && line.ends_with("'s owner key"), "{line:?}");
     }
 }
 

@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 /// as its absolute expiry (#275). Polls briefly, because the joiner's "joined"
 /// line and the daemon's write to the device store are separate events and the
 /// owner presses Enter between them.
-fn report_invitation_uptake(ttl_abs: u64) {
+fn report_invitation_uptake(ttl_abs: u64) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let joined: Vec<(String, Vec<String>)> = std::fs::read_to_string(devices_path())
@@ -47,6 +47,7 @@ fn report_invitation_uptake(ttl_abs: u64) {
             })
             .collect();
         if !joined.is_empty() {
+            let names = joined.iter().map(|(n, _)| n.clone()).collect();
             for (name, caps) in joined {
                 ui::say(&format!(
                     "{} '{name}' joined, may {}, access ends {}",
@@ -59,7 +60,7 @@ fn report_invitation_uptake(ttl_abs: u64) {
                     format_approval_expiry(ttl_abs)
                 ));
             }
-            return;
+            return names;
         }
         if Instant::now() >= deadline {
             // Deliberately not "waiting" or "pending": we do not know that
@@ -68,7 +69,7 @@ fn report_invitation_uptake(ttl_abs: u64) {
                 "  no one has joined on this invitation yet; it stays usable until {}. `tunlion devices` will show them when they do.",
                 format_approval_expiry(ttl_abs)
             ));
-            return;
+            return Vec::new();
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -395,7 +396,17 @@ pub(crate) async fn add_for_cmd(
         // Says nothing rather than something reassuring when no record appears.
         // A claim of success we cannot support is worse than silence, which is
         // the failure this issue is about in the first place.
-        report_invitation_uptake(ttl_abs);
+        let joined = report_invitation_uptake(ttl_abs);
+        // The owner's own device: its Enrol needs owner proof, one touch now
+        // or the pending queue (own_device).
+        if kind == "device" && caps.interactive && !caps.json {
+            for name in joined {
+                let Some(cert) = crate::device_view::device_cert_for(&name) else { continue };
+                if let Err(e) = crate::own_device::enrol_joined(&name, cert.device_pub).await {
+                    ui::say(&format!("  {name} is not enrolled in your mesh: {e:#}"));
+                }
+            }
+        }
     }
     if caps.json {
         let mut envelope = json!({
@@ -446,6 +457,9 @@ pub(crate) async fn add_for_cmd(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
         ui::say(&join_next_step(&file_name, _invitee_name.as_deref()));
+        if kind == "device" {
+            ui::say(&own_device_next_step());
+        }
     }
     // Non-interactive (--out or a pipe): no offer was printed above. Warn that a
     // receiver must be running to claim, which is the one thing the file write
@@ -898,6 +912,12 @@ mod invitee_name_tests {
 /// device what the owner chose (the joiner otherwise names itself after its
 /// hostname, and that is the name the owner's list showed). The owner's store
 /// uses the chosen name either way (`armed::invitee_name`). Pure.
+/// After an invitation file for your own device: its enrolment in your mesh
+/// needs owner proof once it has joined. Pure.
+pub(crate) fn own_device_next_step() -> String {
+    "  Once it has joined, make it one of your devices with your owner proof:  tunlion pending confirm".to_string()
+}
+
 pub(crate) fn join_next_step(file_name: &str, invitee: Option<&str>) -> String {
     let file = if file_name.chars().any(char::is_whitespace) {
         format!("'{file_name}'")

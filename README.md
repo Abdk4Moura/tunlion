@@ -55,6 +55,51 @@ exposes only `tunlion`: winget can carry several portable aliases, but a
 `.cmd` cannot be a portable nested file, so `tl` comes from the Windows release
 ZIP or PowerShell installer instead.
 
+### Debian, Ubuntu, Fedora, RHEL: signed apt and rpm repositories
+
+The repositories and every package in them are signed with the key in
+[`packaging/repo/tunlion-archive-key.asc`](packaging/repo/tunlion-archive-key.asc),
+fingerprint `D40A 2872 FF46 8DE5 3BD2  3530 9572 FB8F 8039 15D0`. After
+downloading it, `gpg --show-keys /etc/apt/keyrings/tunlion.asc` prints the
+fingerprint to compare.
+
+Debian and Ubuntu (apt; the key goes in its own keyring, no `apt-key`):
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/tunlion.asc \
+  https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc
+sudo tee /etc/apt/sources.list.d/tunlion.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://pkg.tunlion.autumated.com/apt
+Suites: stable
+Components: main
+Signed-By: /etc/apt/keyrings/tunlion.asc
+EOF
+sudo apt update && sudo apt install tunlion
+```
+
+Fedora, RHEL, Rocky, Alma (dnf; package and repository signatures both checked):
+
+```sh
+sudo tee /etc/yum.repos.d/tunlion.repo >/dev/null <<'EOF'
+[tunlion]
+name=Tunlion CLI (stable)
+baseurl=https://pkg.tunlion.autumated.com/rpm/stable
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+metadata_expire=1h
+gpgkey=https://raw.githubusercontent.com/Abdk4Moura/tunlion/main/packaging/repo/tunlion-archive-key.asc
+EOF
+sudo dnf install tunlion
+```
+
+Builds from main are in the `edge` suite: `Suites: edge` for apt, or
+`baseurl=https://pkg.tunlion.autumated.com/rpm/edge` for dnf. These packages
+install only `tunlion`, not `tl`. Upgrade with your package manager (`tunlion
+update` prints the command and leaves the file alone).
+
 Prebuilt binaries for `cli-v0.9.4` (`tunlion-x86_64-unknown-linux-musl.tar.gz`, `tunlion-aarch64-apple-darwin.tar.gz`, `tunlion-x86_64-apple-darwin.tar.gz`, `tunlion-x86_64-pc-windows-msvc.zip`) are published on [GitHub Releases](https://github.com/Abdk4Moura/tunlion/releases/tag/cli-v0.9.4) with `SHA256SUMS` and build-provenance attestations. `tunlion update` self-updates a direct install and defers to your package manager when it manages the binary.
 
 ## Common commands

@@ -339,6 +339,11 @@ impl SyncRecheck {
         if let Some(cut) = self.host.live_session_cut(self.device_pub.as_ref()) {
             return Some(cut.reason);
         }
+        // Lockdown ends a live sync too, even one that asked only "files".
+        if crate::access_gate::lockdown() {
+            let v = crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown);
+            return Some(crate::refusal::Refusal::from_verdict(v, self.access.what, None).reason);
+        }
         self.access.withdrawn(self.host.as_ref(), self.device_pub)
     }
 }
@@ -471,7 +476,13 @@ pub async fn admit_sync_open(
     let delete = v["delete"].as_bool() == Some(true);
     let ask = crate::access_gate::use_ask(sync_verb(delete));
     let what = if delete { "folders" } else { "files" };
-    let verdict = crate::access_gate::decide_link(conn, pid, &ask);
+    // Lockdown refuses every folder sync, with or without delete: a sync is
+    // not a file someone sends and this device accepts.
+    let verdict = if crate::access_gate::lockdown() {
+        crate::access_gate::Verdict::refused(tunlion_access::Reason::Lockdown)
+    } else {
+        crate::access_gate::decide_link(conn, pid, &ask)
+    };
     let engine = verdict.reason;
     let denied_reason = (!verdict.allowed)
         .then(|| crate::refusal::Refusal::from_verdict(verdict, what, None).reason);

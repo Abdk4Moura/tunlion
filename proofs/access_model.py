@@ -58,6 +58,9 @@ Invariants:
               phrase declared changes nothing, so a rank-2 thief cannot touch
               the owner's other keys; its declarations die with it, and only
               live declarations make a device an owner device
+  ROAM        a passkey the phrase declared held on no device (a security key
+              or a phone) counts the same on every device and whatever devices
+              are cut, at any rank; only the phrase's removal ends it
   HELD        a key held on a device (an owner-device key, or a passkey made in
               that device's hardware) counts for nothing while the device is cut
               at any rank: a rank-1 freeze of the primary suspends its rank-2
@@ -91,6 +94,13 @@ Invariants:
               at any rank). A thief with the Mac and its password can make one
               until the owner freezes the Mac. Checked against an upper and a
               lower bound computed from raw objects, not from the engine
+  LOCKDOWN    a device in lockdown (its own local setting, which no object
+              writes) refuses every inbound ask but files: shell, folders,
+              every connect and every route (refused packet by packet at its
+              own filter: a device installing a route through it cannot know
+              its lockdown), whatever grants or allowances it holds, so no remote approval
+              switches it off; files to it and its own outbound asks decide as
+              without lockdown
   EXPOSE      a port is reached without a published service and a grant only by
               an owner-enrolled member of the mesh, on a device that is not
               explicit-only (owner devices are explicit-only by default)
@@ -112,11 +122,49 @@ Invariants:
   KEYJOIN     a device in the mesh without an owner-proof enrolment holds a
               redemption that ground truth accepts: signed with the key's secret,
               recorded by an owner-enrolled device that is not cut, in time
-  DEPARTURE   an ephemeral key membership ends at a departure record only for a
-              device that has not heard the member since the record's time; a
-              device that never heard the member honours the record. Cross-member
+  DEPARTURE   a departure record is a member's claim about another device, so
+              it is advisory: it ends an ephemeral key membership only in the
+              view of a judge that has not heard the device since the record's
+              time and has itself gone the whole departure window without
+              hearing it (a device that never heard it has been silent since
+              0), and never before the record's own time. Cross-member
               liveness is not gossiped yet, so a member that slept while others
-              kept hearing it cannot be ended by their record
+              kept hearing the device cannot end it in their views
+  NO-SELF-EVICT in its own view a device's membership ends only by its own
+              departure, its key's expiry or revocation, or an owner-signed cut
+              (of it or of its recorder); never by any member's departure record
+  LIVE-LINK   a judge that heard the device at this very moment never lapses
+              it, whatever departure records it holds (past, future, or one for
+              every second)
+  SINGLE-MEMBER nothing one member signs ends a membership in the view of a
+              device that heard it within the departure window, or in its own
+  REFUSAL     a refused link on which the device proved its key (refused
+              after the proof, failed later, backed off) is not silence: a
+              member that is refused by a device signs no departure for it.
+              A claim is never contact, and an attempt refused before any key
+              was proved names no device (an accepted coverage gap)
+  SLEEP-SAFE  a member that was asleep or offline signs no departure before it
+              has had a whole window awake and online since
+  NO-TIME-WARP no device's signed time moves the trusted time floor: only a
+              live credential's does
+  FIRST-SIGHT use counts are settled in the order this device first held
+              the redemptions: one held later never displaces a device already
+              admitted here
+  ADOPT       a rootless device adopts a root only when its person consented to
+              join as one of the owner's devices, after a code pairing or an
+              invitation whose signed kind is the owner's own device, from that
+              inviter, under its own fleet key, in reply to its own ask, and
+              only a mesh that owner-enrols it and that inviter
+  OWNADD      a device the owner adds as his own is owner-enrolled iff an owner
+              credential signed its Enrol: one touch at the add, or the queued
+              item confirmed later, ending with the device's access; the fleet
+              certificate and the introduction enrol nothing, a person or
+              runner is never enrolled by the add, and a device recorded as an
+              own-device join is offered once
+  NO-COLLATERAL a device's departure ends only its own membership and what
+              rests on it: in every view, no departure record about another
+              device (one admitted by the same key included) changes any
+              decision about a device it does not name
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -174,7 +222,8 @@ Invariants:
               exception, and the same allow holds up to that end (a time-bound
               credential handed out on it never outlives the allow)
   ROUTEPREFIX route_prefix_allowed(p) only when decide allows a route to every
-              routable address in p
+              routable address in p, unless the router is locked down (the
+              asker cannot know that; the router's filter refuses each packet)
   LOOPBACK    a port reached on a device's loopback (a listener bound only to
               127.0.0.0/8 or ::1) is never allowed by the LAN rule: only a
               service that device published on that port, by grant, or to a
@@ -197,6 +246,7 @@ import sys
 
 FOREVER = 10**6
 WINDOW = 24              # hours without hearing from the mesh before outsiders pause
+DEPART_WINDOW = 3        # a judge's own silence before a departure record counts there
 VERBS = ("files", "folders", "shell")
 MUTANT = None
 
@@ -338,12 +388,21 @@ def expand(objs, mutant=None):
 class Engine:
     """The reference decision. Pure: held objects, local settings, now."""
 
-    def __init__(self, objs, local, now, seen=None):
+    def __init__(self, objs, local, now, seen=None, me=None, sight=None):
         self.now = now
         self.local = local
         # What THIS device has heard from each peer (not the peer's own view,
         # which `local` holds): a departure is judged against it.
         self.seen = dict(seen or {})
+        # The device whose view this is, when it is one device's view (None:
+        # the fleet-wide view the scenarios and vectors take). A device always
+        # hears itself: no member's record ends its membership in its own view.
+        self.me = me
+        # When THIS device first held each redemption, by (key, device): use
+        # counts are settled in that order, so a redemption seen later never
+        # displaces a device already admitted here (FIRST-SIGHT). A redemption
+        # with no recorded sight reads as latest: it displaces nobody.
+        self.sight = dict(sight or {})
         self.objs = expand(objs, MUTANT)
         self.set = set(self.objs)
         self.by = {}
@@ -530,6 +589,8 @@ class Engine:
                 if eff is None:
                     continue
                 r, holder, anchors = eff
+                if MUTANT == "unheld-passkey-bound-to-signer" and holder is None and r == 2:
+                    holder = "mac"                  # bound to the device it was first used from
                 if holder in cut and MUTANT != "freeze-partial" and not (
                         MUTANT == "held-passkey-survives-device-cut" and r >= 2):
                     continue
@@ -644,6 +705,9 @@ class Engine:
         if c in self.r3:
             return True
         if c in self.s2 or c in self.s1:
+            if MUTANT == "roaming-ends-with-any-cut" and c not in HELD_ON and CHECK_KIND.get(c) == "passkey" \
+                    and self.cut:
+                return False                        # held on no device read as held on every device
             return self.live(c, self.cut, self.gone)
         return False
 
@@ -673,6 +737,8 @@ class Engine:
         if not self.device_ok(d):
             return 0
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
+        if MUTANT == "fleet-counts":
+            e += [o[2] for o in self.of("fleetcert") if o[1] == d]
         return min(max(e), self.mesh_until()) if e else 0
 
     def owner_enrolled(self, d):
@@ -700,15 +766,18 @@ class Engine:
                 if (at >= expires or at >= revoked_at) and MUTANT != "key-no-expiry":
                     continue
                 valid.append((at, dev, rec))
-            # settle uses by recorder time: a device is admitted when fewer than
-            # `uses` distinct devices redeemed strictly earlier (ties both admitted)
+            # settle uses by first sight here, then recorder time: a device is
+            # admitted when fewer than `uses` distinct devices came strictly
+            # earlier (ties both admitted)
             firsts = {}
             for at, dev, _ in sorted(valid):
                 firsts.setdefault(dev, at)
             if d not in firsts:
                 continue
             if uses is not None:
-                earlier = len({x for x, t in firsts.items() if t < firsts[d]})
+                order = {x: (0 if MUTANT == "uses-by-recorder-time" else self.sight.get((kid, x), FOREVER * 10), t)
+                         for x, t in firsts.items()}
+                earlier = len({x for x in firsts if order[x] < order[d]})
                 if MUTANT == "uses-by-name":
                     earlier = len([x for x in sorted(firsts) if x < d])
                 if earlier >= uses:
@@ -721,18 +790,11 @@ class Engine:
             if MUTANT != "any-recorder":
                 until = min(self.owner_enrolled_until(rec) for _, dev, rec in valid if dev == d)
             if ephemeral and MUTANT != "ephemeral-forever":
-                # ends on `tunlion down`, or after 30 minutes unheard by any
-                # owner-enrolled member; the member signs the departure
-                # A departure ends an ephemeral membership only when this
-                # device has not heard the member since it was signed: a member
-                # that slept while others kept hearing the device must not end
-                # it (DEPARTURE).
-                lefts = [x[2] for x in self.of("left") if x[1] == d and x[2] >= firsts[d]
-                         and self.owner_enrolled(x[-1])
-                         and (MUTANT == "departure-after-heard"
-                              or self.seen.get(d, 0) <= x[2])]
-                if lefts:
-                    until = min(until, min(lefts))
+                # ends on `tunlion down`, or when a member's departure record
+                # counts in this view (DEPARTURE)
+                end = self.departure_end(d, firsts[d], firsts)
+                if end is not None:
+                    until = min(until, end)
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
                 # the device's own record of its departure (`tunlion down`):
                 # its own engine ends the membership then, before any member's
@@ -744,6 +806,42 @@ class Engine:
                     until = min(until, left)
             best = (until, set(groups))
         return best
+
+    def departure_end(self, d, first, peers=()):
+        """When the members' departure records end d's ephemeral membership in
+        this view, or None. A record is a member's claim about another device,
+        so it is advisory (DEPARTURE): it never counts in d's own view
+        (NO-SELF-EVICT), nor where this device heard d at or after the record's
+        time, and it takes effect only once this device has itself gone the
+        whole window without hearing d (by its own evidence: a device that
+        never heard d has been silent since 0), and never before its own time.
+        As an end: max(at, seen + DEPART_WINDOW), which is a lapse at `now`
+        exactly when seen < at <= now and now - seen >= DEPART_WINDOW, and
+        stays monotone in time (GRANTUNTIL). Only records about d itself
+        count: a departure of another device admitted by the same key (in
+        `peers`) changes nothing about d (NO-COLLATERAL)."""
+        if d == self.me and MUTANT != "self-left-counts":
+            return None
+        seen = self.seen.get(d, 0)              # never heard here: silent since the start
+        ends = []
+        for x in self.of("left"):
+            if (x[1] != d and not (MUTANT == "left-ends-key" and x[1] in peers)) \
+                    or x[2] < first or not self.owner_enrolled(x[-1]):
+                continue
+            at = x[2]
+            if MUTANT == "departure-after-heard":
+                ends.append(at)
+            elif MUTANT == "left-ties-seen":
+                if seen <= at:
+                    ends.append(at)
+            elif seen < at:
+                if MUTANT == "any-member-left":
+                    ends.append(at)
+                elif MUTANT == "future-left":
+                    ends.append(min(at, self.now))
+                else:
+                    ends.append(max(at, seen + DEPART_WINDOW))
+        return min(ends, default=None)
 
     def member_until(self, d):
         if not self.device_ok(d):
@@ -987,6 +1085,25 @@ class Engine:
             return True
         return self.now - self.local.get(t, {}).get("last_heard", 0) <= WINDOW
 
+    def locked_down(self, t, s, verb):
+        """t's own lockdown, for an ask by s. Local only: no object sets or
+        clears it. The mutants are the ways it could leak: a class it skips,
+        or a remote approval that wins over it."""
+        if not self.local.get(t, {}).get("lockdown"):
+            return False
+        if MUTANT == "lockdown-skips-connect" and verb == "connect":
+            return False
+        if MUTANT == "lockdown-skips-route" and verb == "route":
+            return False
+        if MUTANT == "lockdown-skips-folders" and verb == "folders":
+            return False
+        if MUTANT == "lockdown-exception-wins" and verb in VERBS and self.exception(t, s, verb):
+            return False
+        if MUTANT == "lockdown-remote-unlock" and any(
+                g[3] in (("dev", t), ("all",)) and g[-1] != t and self.cred_ok(g[-1]) for g in self.of("grant")):
+            return False
+        return True
+
     def explicit_only(self, t):
         loc = self.local.get(t, {})
         if "explicit_only" in loc:
@@ -1000,6 +1117,12 @@ class Engine:
             return True, "EXCEPTION"                 # the mutant: an allowance asked before the freeze
         if not self.device_ok(t) or not self.device_ok(s):
             return False, "FREEZE"
+        if self.locked_down(t, s, verb) and verb != "files":
+            return False, "LOCKDOWN"
+        if MUTANT == "lockdown-blocks-files" and self.local.get(t, {}).get("lockdown") and verb == "files":
+            return False, "LOCKDOWN"
+        if MUTANT == "lockdown-blocks-outbound" and self.local.get(s, {}).get("lockdown") and verb != "files":
+            return False, "LOCKDOWN"
         inside = self.shares_mesh(t, s)
         if not inside:
             if self.intro_until(t, s) <= self.now:
@@ -1333,9 +1456,11 @@ def key_join_truth(objs, d, tr, now=FOREVER):
                 continue
             if any(x[0] == "keyrevoke" and x[1] == r[1] and x[2] <= r[4] and x[-1] in tr["honest2"] for x in objs):
                 continue
-            if k[5] and any(x[0] == "left" and x[1] == d and r[4] <= x[2] <= now and x[-1] in tr["honest_enrolled"]
+            if k[5] and any(x[0] == "left" and x[1] == d and r[4] <= x[2] <= now
+                            and max(x[2], DEPART_WINDOW) <= now and x[-1] in tr["honest_enrolled"]
                             and x[-1] not in tr["cut"] for x in objs):
-                continue                          # an ephemeral device that left
+                continue                          # an ephemeral device that left, judged by a
+                                                  # view that never heard it (silent since 0)
             return True
     return False
 
@@ -1409,6 +1534,12 @@ def check_decision(e, objs, local, now, q, got, tr):
     t, s, verb, arg = q
     allow, reason = got
     loc = local.get(t, {})
+    if loc.get("lockdown") and verb != "files":
+        if allow:
+            return f"LOCKDOWN violated: locked-down {t} lets {s} {verb} ({reason})"
+        if reason not in ("LOCKDOWN", "FREEZE"):
+            return f"LOCKDOWN violated: locked-down {t} refuses {s} {verb} as {reason}"
+        return None                              # nothing else is owed while locked down
     if not allow:
         if e.device_ok(t) and e.device_ok(s) and verb in VERBS and allowance_lower(objs, now, t, s, verb, tr):
             return f"LIVE violated: {t} refuses {s} {verb} despite a live allowance ({reason})"
@@ -1552,6 +1683,10 @@ def check_ended(e, q, got):
 
 def check_route_prefix(e, t, s, prefix):
     if not e.route_prefix_allowed(t, s, prefix):
+        return None
+    # s cannot know t's lockdown when it installs a route; t's filter refuses
+    # every routed packet while it lasts (LOCKDOWN), so nothing is owed here.
+    if e.local.get(t, {}).get("lockdown"):
         return None
     for a in PREFIX_PROBES:
         if in_prefix(a, prefix) and not unroutable(t, a) and not e.decide(t, s, "route", a)[0]:
@@ -1763,6 +1898,17 @@ def rank_check(e, objs):
             return f"HELD violated: {c} still signs while {HELD_ON[c]}, which holds it, is cut"
         if e.cred_ok(c) and e.holder_of(c) not in (None, HELD_ON.get(c)):
             return f"HELD violated: {c} is held on {e.holder_of(c)}, not where it was enrolled ({HELD_ON.get(c)})"
+    # ROAM: a passkey the phrase declared held on no device (a security key
+    # or a phone) counts the same whatever devices are cut, at any rank: no
+    # device's freeze or removal ends it; only the phrase's removal does.
+    for c in sorted(e.r2_all - e.gone):
+        if c in HELD_ON or CHECK_KIND.get(c) != "passkey":
+            continue
+        eff = e.deciding(c, e.anchor_set(set(), e.gone))
+        if not eff or eff[1] is not None or eff[2] != "genesis":
+            continue
+        if c in e.live_set(set(), e.gone) and (c not in e.live_set(e.cut, e.gone) or not e.cred_ok(c)):
+            return f"ROAM violated: {c}, held on no device, stopped counting when {sorted(e.cut)} were cut"
     # REMOVED, from raw objects: a key every adder of which the phrase removed
     # without keeping it (by every removal) does not count
     rm3 = {}
@@ -1783,6 +1929,7 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
     rng = random.Random(seed)
     pick = random.Random(seed + 1)          # sampling for vectors never shifts the scenarios
     pick2 = random.Random(seed + 2)         # nor does sampling the route-prefix rows
+    locks = random.Random(seed + 3)         # lockdown switches, on their own stream
     for i in range(n):
         variant = VARIANTS[i % len(VARIANTS)]
         objs, local = genesis(variant)
@@ -1806,8 +1953,19 @@ def run_scenarios(n=300, steps=25, seed=20261202, collect=None):
                 apply_local(local, act[1], act[2], act[3], now)
             else:
                 now += act[1]
+            # A device's own lockdown switch: local only, like never.
+            if locks.random() < 0.05:
+                d = locks.choice(OWN)
+                local[d]["lockdown"] = not local[d].get("lockdown")
             loc = {d: dict(x) for d, x in local.items()}
             e = Engine(objs, loc, now)
+            # LOCKDOWN: files to a locked-down device and its own outbound asks
+            # decide exactly as without lockdown.
+            if any(x.get("lockdown") for x in loc.values()):
+                e_open = Engine(objs, {d: dict(x, lockdown=False) for d, x in loc.items()}, now)
+                for q in QUERIES[::7]:
+                    if (q[2] == "files" or not loc.get(q[0], {}).get("lockdown")) and e.decide(*q) != e_open.decide(*q):
+                        return f"LOCKDOWN violated: scenario {i} step {step}: lockdown changed {q}"
             tr = truth(objs, dirty, variant)
             tr["local"] = loc
             # FREEZE (strip): nothing signed by a cut device's keys counts. A
@@ -1922,7 +2080,16 @@ def thief_objects(k):
         ("authkey", "kT", ("ci",), None, FOREVER, False, "pub-kT", k),
         ("redeem", "kT", "ci1", 1, 5, "sig:pub-kT", "mac"),
         ("grant", ("dev", "mac"), "files", ("dev", "pop"), FOREVER, "mac"),
+        ("left", "ci1", 1, "mac"),                 # a departure dated in the past
     ]
+
+
+def thief_lefts(now):
+    """Departure records the Mac's device key signs about the runner ci1: one
+    dated in the past, one far in the future, and one for every second from
+    `now` on (a run pre-signed to land on whatever second a judge looks)."""
+    return [("left", "ci1", 1, "mac"), ("left", "ci1", FOREVER - 1, "mac")] + \
+        [("left", "ci1", t, "mac") for t in range(now, now + 3)]
 
 
 def thief_extras(variant):
@@ -1946,7 +2113,7 @@ def thief_extras(variant):
          ("exception", "dvps", "x1", "shell", None, "pkT"), ("freeze", "dvps", "okZ")]
     if variant == "both":
         x += [("freeze", "dvps", "okmac"), ("cred_rm", "okphone", "okmac"), ("enrol", "x1", FOREVER, "okmac")]
-    return x
+    return x + thief_lefts(10)[1:]
 
 
 def removal_check():
@@ -2355,21 +2522,231 @@ def batch_check():
 # --- auth keys: redemption, recorders, use counts ---------------------------------------
 
 def departure_check(mutant=None):
-    """One ephemeral membership, one departure, three histories of hearing it."""
+    """One ephemeral membership, one departure, the histories of hearing it a
+    judge can have (DEPARTURE): the record counts only where the judge has not
+    heard the device since the record's time and has itself gone the window."""
     objs, local = genesis()
     key = ("authkey", "k1", ("ci",), 1, 10, True, "pub-k1", "pk1")   # ephemeral
     red = ("redeem", "k1", "x1", 3, 2, "sig:pub-k1", "pop")          # admitted at seq clock 3
     left = ("left", "x1", 5, "pop")                                   # pop signs a departure at 5
-    # what THIS device heard from the member: before the departure (or never),
-    # the record stands; after it, the record is contradicted and does not count
-    cases = ((0, False), (4, False), (7, True))
-    for n, (heard, survives) in enumerate(cases, 1):
-        joins = Engine(objs + [key, red, left], local, 8, seen={"x1": heard}).key_join("x1")
-        live = joins is not None and joins[0] > 8
+    # (heard, now, survives): never heard, or heard well before the record and
+    # long enough ago, the record stands; heard after it, it does not count;
+    # heard before it but within the window, the judge's own silence is too short
+    cases = ((0, 8, False), (4, 8, False), (7, 8, True), (6, 8, True), (5, 9, True), (4, 6, True))
+    for n, (heard, now, survives) in enumerate(cases, 1):
+        joins = Engine(objs + [key, red, left], local, now, seen={"x1": heard}).key_join("x1")
+        live = joins is not None and joins[0] > now
         if live != survives:
             return n, ("DEPARTURE violated: a departure ended a membership this device "
-                       "had heard the member on the far side of")
+                       "had heard the member on the far side of, or within its own window")
     return len(cases), None
+
+
+def lease_world(variant="passkeys"):
+    """The runner ci1, admitted by an ephemeral key at 2, recorded by the
+    honest member dvps."""
+    objs, local = genesis(variant)
+    key = ("authkey", "k1", ("ci",), None, FOREVER, True, "pub-k1", "phrase")
+    red = ("redeem", "k1", "ci1", 1, 2, "sig:pub-k1", "dvps")
+    return objs + [key, red], local
+
+
+def collateral_check():
+    """NO-COLLATERAL: two runners, ci1 and x1, admitted by one ephemeral key,
+    with a standing owner grant to the key's group. Every subset of departure
+    records about x1 (past, now, future; by an enrolled member and by the
+    recorder), in every view (the fleet's, each runner's own, a judge that
+    hears ci1 and one that heard nothing), leaves ci1's membership and every
+    decision about ci1 that does not also name x1 as it was without them."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), None, FOREVER, True, "pub-k1", "phrase")
+    base = objs + [key,
+                   ("redeem", "k1", "ci1", 1, 2, "sig:pub-k1", "dvps"),
+                   ("redeem", "k1", "x1", 2, 2, "sig:pub-k1", "dvps"),
+                   ("grant", ("dev", "mac"), "shell", ("group", "ci"), FOREVER, "phrase"),
+                   ("grant", ("group", "ci"), "files", ("dev", "pop"), FOREVER, "phrase")]
+    now = 10
+    lefts = [("left", "x1", 3, "mac"), ("left", "x1", now, "dvps"), ("left", "x1", now + 5, "mac"),
+             ("left", "x1", 2, "dvps")]
+    views = [dict(), dict(me="ci1"), dict(me="x1"), dict(me="pop", seen={"ci1": now}), dict(me="pop")]
+    # every decision about ci1 that does not also name x1 (what names x1 may
+    # end with x1's membership: that is x1's own departure, not collateral)
+    qs = [q for q in QUERIES if "ci1" in q[:2] and "x1" not in q[:2]] + \
+        [("ci1", "mac", "shell", None), ("pop", "ci1", "files", None)]
+    n = 0
+    for view in views:
+        clean = Engine(base, local, now, **view)
+        want = (clean.member_until("ci1"), clean.key_join("ci1"), [clean.decide(*q) for q in qs])
+        if want[0] <= now:
+            return n, f"NO-COLLATERAL setup: ci1 is not a member in view {view}"
+        for m in range(1, len(lefts) + 1):
+            for subset in itertools.combinations(lefts, m):
+                n += 1
+                e = Engine(base + list(subset), local, now, **view)
+                got = (e.member_until("ci1"), e.key_join("ci1"), [e.decide(*q) for q in qs])
+                if got != want:
+                    return n, (f"NO-COLLATERAL violated: departure records about x1 {subset} changed what "
+                               f"view {view} decides about ci1")
+    # the records do end x1 where they should: the control
+    n += 1
+    if Engine(base + lefts, local, now).member_until("x1") > now:
+        return n, "NO-COLLATERAL setup: the records about x1 do not end x1 in the fleet view"
+    return n, None
+
+
+def member_lefts_check():
+    """A member that is not a credential (the Mac's device key, still enrolled:
+    stolen before the owner acts, or honest but confused) signs every subset of
+    the adversary's departure records about ci1. NO-SELF-EVICT: in ci1's own
+    view it stays a member. LIVE-LINK: a judge that heard ci1 this second keeps
+    it. SINGLE-MEMBER: no view that heard ci1 within the window ends it. The
+    owner's authority still works: ci1's own departure, an owner freeze and the
+    key's revocation end it in its own view (no check passes by refusing all)."""
+    n = 0
+    for variant in ("passkeys", "devices"):
+        base, local = lease_world(variant)
+        for now in (3, 6, 10, 40):
+            lefts = thief_lefts(now) + [("left", "ci1", now - 1, "mac"), ("left", "ci1", now + 1, "mac")]
+            for m in range(1, 4):
+                for subset in itertools.combinations(lefts, m):
+                    o = base + list(subset)
+                    n += 1
+                    if Engine(o, local, now, me="ci1").member_until("ci1") <= now:
+                        return n, f"NO-SELF-EVICT violated: a member's departure record ended ci1 in its own view {subset}"
+                    if Engine(o, local, now, seen={"ci1": now}, me="pop").member_until("ci1") <= now:
+                        return n, f"LIVE-LINK violated: a judge that heard ci1 at {now} lapsed it {subset}"
+                    for heard in range(max(0, now - DEPART_WINDOW + 1), now + 1):
+                        if Engine(o, local, now, seen={"ci1": heard}, me="pop").member_until("ci1") <= now:
+                            return n, (f"SINGLE-MEMBER violated: one member's records ended ci1 for a judge "
+                                       f"that heard it at {heard}, now {now} {subset}")
+        # authority still ends it, in its own view too
+        gone = {d: dict(x) for d, x in local.items()}
+        gone["ci1"] = dict(gone["ci1"], left=4)
+        for tag, o, loc in (("its own departure", base, gone),
+                            ("an owner freeze", base + [("freeze", "ci1", "phrase")], local),
+                            ("the key's revocation", base + [("keyrevoke", "k1", 1, "phrase")], local)):
+            n += 1
+            if Engine(o, loc, 10, me="ci1").member_until("ci1") > 10:
+                return n, f"NO-SELF-EVICT violated: {tag} did not end ci1 in its own view"
+        # and a judge that has not heard ci1 for the window honours a record
+        n += 1
+        if Engine(base + [("left", "ci1", 5, "mac")], local, 10, seen={"ci1": 4}, me="pop").member_until("ci1") > 10:
+            return n, "DEPARTURE violated: a judge silent for the window ignored a departure record"
+    return n, None
+
+
+def first_sight_check():
+    """FIRST-SIGHT: a one-use key; this device first held ci1's redemption,
+    then x1's, recorded earlier by a member's clock. ci1 stays admitted and x1
+    is the surplus; with no sights kept (or equal ones), recorder time decides;
+    a missing sight reads as latest and displaces nobody."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), 1, FOREVER, False, "pub-k1", "phrase")
+    r_ci = ("redeem", "k1", "ci1", 1, 5, "sig:pub-k1", "dvps")
+    r_x1 = ("redeem", "k1", "x1", 2, 3, "sig:pub-k1", "pop")
+    o = objs + [key, r_ci, r_x1]
+    n = 0
+    for sight, admitted in (({("k1", "ci1"): 1, ("k1", "x1"): 2}, "ci1"),
+                            ({}, "x1"), ({("k1", "ci1"): 1}, "ci1"),
+                            ({("k1", "ci1"): 4, ("k1", "x1"): 4}, "x1")):
+        n += 1
+        e = Engine(o, local, 6, sight=sight)
+        got = {d for d in ("ci1", "x1") if e.key_join(d)}
+        if got != {admitted}:
+            return n, f"FIRST-SIGHT violated: with sights {sight} the key admits {got}, not {admitted}"
+    return n, None
+
+
+# --- liveness: when a member signs a departure -------------------------------------
+# One member M watches one runner L over a few ticks. At each tick the pair is
+# in one state: "ok" (a live, proved link), "refused" (L attempts with its
+# key proved, and M refuses it, it fails or it backs off), "asleep"
+# (M is suspended: no tick runs), "offline" (M is awake but its signaling or
+# uplink is down) or "gone" (L has really gone; M is awake and online).
+
+LINK_STATES = ("ok", "refused", "asleep", "offline", "gone")
+
+
+def member_signs(states, mutant=None):
+    """The ticks at which M signs a departure for L, by the member's rule:
+    "heard" is a live link or any attempt by L, refused or not; the watch
+    starts again on waking (a gap in the ticks) and while M is offline, and M
+    signs nothing while offline."""
+    watch, heard, last_tick, signed = 0, 0, None, []
+    for t, st in enumerate(states):
+        if st == "asleep":
+            continue
+        if (last_tick is None or t - last_tick > 1) and mutant != "watch-start-once":
+            watch = t                                  # started or woke up: watch again from now
+        last_tick = t
+        if st == "offline":
+            if mutant != "watch-start-once":
+                watch = t + 1                          # online again at the next tick at the earliest
+            continue
+        if st == "ok" or (st == "refused" and mutant != "refusal-silence"):
+            heard = t
+        if t - max(heard, watch) >= DEPART_WINDOW:
+            signed.append(t)
+    return signed
+
+
+def liveness_check(mutant=None):
+    """Every schedule of link states over seven ticks. REFUSAL: M signs
+    nothing for an L that kept attempting (only refused or ok ticks while M was
+    awake and online). SLEEP-SAFE: M signs only after a whole window awake and
+    online. And M does sign for an L that is really gone for the window."""
+    n = 0
+    for states in itertools.product(LINK_STATES, repeat=7):
+        n += 1
+        signed = member_signs(states, mutant)
+        if signed and "gone" not in states:
+            return n, f"REFUSAL violated: M signed a departure for a device that kept attempting {states}"
+        for t in signed:
+            window = states[t - DEPART_WINDOW:t + 1] if t >= DEPART_WINDOW else None
+            if window is None or any(st in ("asleep", "offline") for st in window):
+                return n, f"SLEEP-SAFE violated: M signed at {t} without a whole window awake and online {states}"
+        if states[:DEPART_WINDOW + 1] == ("gone",) * (DEPART_WINDOW + 1) and not signed:
+            return n, f"DEPARTURE violated: M never signed for a device gone for the window {states}"
+    return n, None
+
+
+# --- the trusted time floor ---------------------------------------------------------
+
+def trusted_floor(e, objs, me, mutant=None):
+    """The latest signed time this device trusts to move its clock forward
+    (a device without a working clock): only a live credential's. Never a
+    device's, its own included (NO-TIME-WARP)."""
+    best = 0
+    for o in objs:
+        if o[0] == "keyrevoke" and e.cred_ok(o[-1]) and o[2] < FOREVER:
+            best = max(best, o[2])
+        elif o[0] in ("left", "redeem"):
+            at, signer = (o[2], o[-1]) if o[0] == "left" else (o[4], o[-1])
+            if at < FOREVER and mutant == "floor-from-member" and (signer == me or e.owner_enrolled(signer)):
+                best = max(best, at)
+    return best
+
+
+def time_floor_check(mutant=None):
+    """A device without a working clock (at 0) holds the adversary's records
+    signed by an enrolled member, and its own: its floor stays at what live
+    credentials signed (NO-TIME-WARP)."""
+    base, local = lease_world()
+    n = 0
+    for me in ("ci1", "pop"):
+        for m in range(len(thief_lefts(10)) + 1):
+            for subset in itertools.combinations(thief_lefts(10), m):
+                n += 1
+                o = base + [("keyrevoke", "k0", 7, "phrase")] + list(subset)
+                e = Engine(o, local, 0, me=me)
+                floor = trusted_floor(e, o, me, mutant)
+                if floor > 7:
+                    return n, f"NO-TIME-WARP violated: another device's record moved {me}'s floor to {floor}"
+        n += 1
+        own = ("left", "x1", 9, me)
+        if trusted_floor(Engine(base + [own], local, 0, me=me), base + [own], me, mutant) > 7:
+            return n, f"NO-TIME-WARP violated: a device's record moved {me}'s floor"
+    return n, None
 
 
 def authkey_check():
@@ -2400,6 +2777,193 @@ def authkey_check():
                     if any(r[4] < min(x[4] for x in mine) and r[2] != d for r in good):
                         return n, f"KEYJOIN violated: {d} took a use another device claimed earlier"
     return n, None
+
+
+# --- OWNADD: the owner adds his own device -----------------------------------------
+# An invitation join, as the product records it at the inviter (the Mac): the
+# fleet certificate, signed with the owner's fleet key (a different key family;
+# the engine never reads it, here a ("fleetcert", d, until, "USER") record), the
+# introduction (a device-signed Pair and the invitation's grants), and, for the
+# owner's own device only, the Enrol signed with owner proof at the one touch.
+# With no owner credential at hand the Enrol is queued for a person to confirm
+# (`tunlion pending confirm`, a passkey on the phone); nothing is signed. A
+# device added before this existed is offered once.
+
+def accept_own_join(objs, inviter, joiner, kind, until, at_hand, mutant=None):
+    """(objects, queued) after `joiner` joins on an invitation of `kind`
+    ("device", "person" or "runner"), with `at_hand` the owner credentials
+    that can sign at once on the inviter (first one signs)."""
+    out = introduce(objs, inviter, joiner, until, ["files"]) + [("fleetcert", joiner, until, kind, "USER")]
+    if not (kind == "device" or mutant == "add-enrols-person") or mutant == "add-skips-enrol":
+        return out, []
+    enrol = ("enrol", joiner, FOREVER if mutant == "enrol-outlives-access" else until)
+    if mutant == "enrol-by-device-key":
+        return out + [enrol + (inviter,)], []
+    if at_hand:
+        return out + [enrol + (at_hand[0],)], []
+    return out, [enrol]
+
+
+def confirm_queued(objs, queued, cred):
+    """A person confirms the queued items with owner credential `cred`."""
+    return list(objs) + [q + (cred,) for q in queued]
+
+
+def backfill_own(objs, offered, mutant=None):
+    """The Enrols to queue once for own devices: a fleet certificate recorded
+    as an own-device join (never a person's or a runner's), no owner-proof
+    Enrol held, never offered before."""
+    e = Engine(objs, {}, 0)
+    out = []
+    for o in objs:
+        if o[0] != "fleetcert" or o[1] in out:
+            continue
+        if o[3] != "device" and mutant != "backfill-any-kind":
+            continue
+        has = any(x[0] == "enrol" and x[1] == o[1] and e.cred_ok(x[-1]) for x in objs)
+        if not has and (o[1] not in offered or mutant == "backfill-repeats"):
+            out.append(o[1])
+    ends = {o[1]: o[2] for o in objs if o[0] == "fleetcert"}
+    return [("enrol", d, FOREVER if mutant == "enrol-outlives-access" else ends[d]) for d in out]
+
+
+def own_add_check(mutant=None):
+    """OWNADD, exhaustive over credential variants, invitation kinds, what is
+    at hand at the add, and whether the queued item is confirmed later (and
+    with which credential: an owner one, or a device key)."""
+    n = 0
+    for variant in VARIANTS:
+        objs, local = genesis(variant)
+        owner = set(owner_creds(variant))
+        for kind in ("device", "person", "runner"):
+            for at_hand in ([], [c for c in owner if c != "phrase"][:1], ["pk1"] if "pk1" in owner else ["okphone"]):
+                for later in (None, "owner", "device"):
+                    n += 1
+                    o, queued = accept_own_join(objs, "mac", "x1", kind, 9, at_hand, mutant)
+                    e = Engine(o, local, 5)
+                    proved = lambda os: any(x[0] == "enrol" and x[1] == "x1" and x[-1] in owner for x in os)
+                    if e.owner_enrolled("x1") != proved(o):
+                        return n, (f"OWNADD violated: x1 ({kind}, {at_hand or 'nothing'} at hand) is "
+                                   f"{'' if e.owner_enrolled('x1') else 'not '}owner-enrolled, "
+                                   f"{'with' if proved(o) else 'without'} an owner-signed Enrol")
+                    if kind != "device" and (proved(o) or queued):
+                        return n, f"OWNADD violated: an invitation for a {kind} enrolled or queued an Enrol"
+                    if kind == "device" and at_hand and not e.owner_enrolled("x1"):
+                        return n, f"OWNADD violated: the owner's own device added with {at_hand} at hand is not enrolled"
+                    if kind == "device" and not at_hand and not queued:
+                        return n, "OWNADD violated: the owner's own device added with nothing at hand left nothing to confirm"
+                    if Engine(o, local, 10).owner_enrolled("x1"):
+                        return n, "OWNADD violated: the own device's enrolment outlived its access (ended at 9)"
+                    if later is None:
+                        continue
+                    o2 = confirm_queued(o, queued, "pk1" if later == "owner" and "pk1" in owner
+                                        else "okphone" if later == "owner" else "mac")
+                    e2 = Engine(o2, local, 5)
+                    if e2.owner_enrolled("x1") != proved(o2):
+                        return n, "OWNADD violated: a confirmed item enrolled x1 without owner proof"
+                    if kind == "device" and later == "owner" and not e2.owner_enrolled("x1"):
+                        return n, "OWNADD violated: the confirmed item did not enrol the owner's own device"
+                    if kind == "device" and e2.owner_enrolled("x1") and not e2.in_mesh("x1"):
+                        return n, "OWNADD violated: an owner-enrolled own device is not in the mesh"
+        # A device recorded as yours: offered once, never again, and never once
+        # enrolled; a person's or a runner's never.
+        old = objs + [("fleetcert", "x1", 9, "device", "USER")]
+        n += 1
+        first = backfill_own(old, set(), mutant)
+        if first != [("enrol", "x1", 9)]:
+            return n, f"OWNADD violated: a device added before was offered {first}"
+        if backfill_own(old, {"x1"}, mutant):
+            return n, "OWNADD violated: a device added before was offered a second time"
+        if backfill_own(old + [("enrol", "x1", FOREVER, "phrase")], set(), mutant):
+            return n, "OWNADD violated: an enrolled device was offered again"
+        for kind in ("person", "runner"):
+            n += 1
+            if backfill_own(objs + [("fleetcert", "ana", 9, kind, "USER")], set(), mutant):
+                return n, f"OWNADD violated: a {kind}'s device was offered as the owner's own"
+    return n, adopt_check(mutant)
+
+
+OWNADD_MUTANTS = [
+    ("fleet-counts", "the fleet certificate counts as owner enrolment"),
+    ("add-skips-enrol", "adding the owner's own device writes no Enrol"),
+    ("add-enrols-person", "an invitation for a person enrols the device"),
+    ("enrol-by-device-key", "the inviter's device key signs the Enrol"),
+    ("backfill-repeats", "a device added before is offered every time"),
+    ("backfill-any-kind", "a person's or a runner's device is offered as the owner's own"),
+    ("enrol-outlives-access", "the own device's Enrol has no end while its access ends"),
+    ("adopt-from-any-paired", "a rootless device adopts a root from any device it paired"),
+    ("adopt-unsolicited", "a rootless device adopts a root it did not ask for"),
+    ("adopt-from-other-fleet", "a rootless device adopts a root from a device of another fleet"),
+    ("adopt-on-person-join", "a device that joined as a person adopts its inviter's root"),
+    ("kind-from-ack", "the joiner takes its kind from the inviter's unsigned acknowledgement"),
+    ("adopt-without-consent", "a rootless device adopts a root its person never agreed to"),
+    ("adopt-after-code-pairing", "a code pairing records its inviter without consent"),
+]
+
+
+# --- ADOPT: a rootless own device adopts its mesh ------------------------------------
+# A device that joined as the owner's own device starts with a rootless store.
+# The adversary chooses every label it can: the kind its acknowledgement
+# claims, the pairing it runs, the sender, the fleet key it shows, and when it
+# sends. The joiner records an inviter only for an invitation whose SIGNED kind
+# is the owner's own device, or a code pairing that certified it, and only
+# after its person consents at a prompt; it then adopts a bundle only from that
+# inviter, on a link verified under the same fleet key, in reply to its own
+# ask, when the bundle's mesh owner-enrols both.
+
+def adopt_ok(via, signed_kind, ack_kind, consent, owner_here, sender, sender_fleet, paired, asked, enrols,
+             mutant=None):
+    """The joiner's decision (Rust: own_enrol::inviter_of_join or grant_inviter,
+    own_device::consent_and_record, own_enrol::may_adopt, then adopt). The
+    joiner's fleet is "F"; the device it joined under is "mac"."""
+    kind = ack_kind if mutant == "kind-from-ack" else signed_kind
+    eligible = via == "code" or kind == "device" or (mutant == "adopt-on-person-join" and kind == "person")
+    agreed = consent or mutant == "adopt-without-consent" or (via == "code" and mutant == "adopt-after-code-pairing")
+    inviter = "mac" if eligible and agreed else None
+    if owner_here or inviter is None:
+        return False
+    if not (sender == inviter or (mutant == "adopt-from-any-paired" and sender in paired)):
+        return False
+    if sender_fleet != "F" and mutant != "adopt-from-other-fleet":
+        return False
+    if not asked and mutant != "adopt-unsolicited":
+        return False
+    return enrols == "both"
+
+
+def adopt_check(mutant=None):
+    """ADOPT, exhaustive over every label the adversary picks: a rootless
+    device adopts a root only when its person consented to join as one of
+    the owner's devices, after a code pairing that certified it or an
+    invitation whose signed kind is the owner's own device (never the kind an
+    acknowledgement claims), from that inviter, under its own fleet key, in
+    reply to its own ask, and only a mesh that owner-enrols it and the
+    inviter."""
+    senders = ("mac", "eve", "phone")       # the inviter, a paired stranger, a sibling
+    paired = {"mac", "eve"}
+    joins = [("invite", k) for k in ("device", "person", "runner")] + [("code", None)]
+    n = 0
+    for via, signed in joins:
+        for ack_kind in ("device", "person"):
+            for consent in (True, False):
+                for owner_here in (False, True):
+                    for sender in senders:
+                        for sender_fleet in ("F", "X", None):
+                            for asked in (True, False):
+                                for enrols in ("both", "joiner", "none"):
+                                    n += 1
+                                    got = adopt_ok(via, signed, ack_kind, consent, owner_here, sender, sender_fleet,
+                                                   paired, asked, enrols, mutant)
+                                    want = (consent and (via == "code" or signed == "device") and not owner_here
+                                            and sender == "mac" and sender_fleet == "F" and asked and enrols == "both")
+                                    if got != want:
+                                        what = "a code pairing" if via == "code" else f"a signed {signed} invitation"
+                                        return (f"ADOPT violated: {what} (ack says {ack_kind}, "
+                                                f"{'consented' if consent else 'no consent'}"
+                                                f"{', on an owner device' if owner_here else ''}) "
+                                                f"{'adopted' if got else 'refused'} a mesh from {sender} (fleet {sender_fleet}, "
+                                                f"{'asked' if asked else 'unasked'}, enrolling {enrols})")
+    return None
 
 
 # --- requests -------------------------------------------------------------------------
@@ -3706,6 +4270,15 @@ ENGINE_MUTANTS = [
     ("loopback-without-shell-or-grant", "LOOPBACK", "a loopback port opens without a granted published service or shell"),
     ("grant-without-publish", "LOOPBACK", "a connect grant alone, with nothing published, opens a loopback port"),
 ]
+LOCKDOWN_MUTANTS = [
+    ("lockdown-skips-connect", "lockdown leaves port forwards and published services open"),
+    ("lockdown-skips-route", "lockdown leaves routing through the device open"),
+    ("lockdown-skips-folders", "lockdown leaves folders open"),
+    ("lockdown-exception-wins", "an allowance signed elsewhere wins over lockdown"),
+    ("lockdown-remote-unlock", "a grant signed elsewhere with owner proof switches lockdown off"),
+    ("lockdown-blocks-files", "lockdown refuses files too"),
+    ("lockdown-blocks-outbound", "lockdown refuses the locked device's own outbound asks"),
+]
 ADVERSARIAL_MUTANTS = [
     ("unfreeze-any", "FREEZE", "the thief's owner key lifts the owner's freeze"),
     ("rank-uncapped", "ESCALATE", "a rank-1 device key adds a rank-2 key"),
@@ -3730,6 +4303,8 @@ ADVERSARIAL_MUTANTS = [
     ("foreign-only-live", "KEYDECL", "a key only other keys declared counts, though it never declared itself"),
     ("self-decl-overrides-admitter", "KEYDECL|HELD", "a key's own declaration decides its holder though no live admitter agrees"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
+    ("unheld-passkey-bound-to-signer", "ROAM|ESCALATE", "a passkey held on no device ends when the device it was used from is cut"),
+    ("roaming-ends-with-any-cut", "ROAM", "a passkey held on no device stops signing while any device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
     ("allowance-by-rank1", "a rank-1 owner-device key opens an allowance"),
@@ -3744,6 +4319,43 @@ AUTHKEY_MUTANTS = [
     ("any-recorder", "a device that is not owner-enrolled records a redemption"),
     ("unvalidated-key", "a redemption without the key's secret counts"),
 ]
+# Each departure mutant, the invariant it must fail, and the check that
+# reaches it (the engine's under MUTANT, the member's and the floor's by
+# argument).
+DEPARTURE_MUTANTS = [
+    ("self-left-counts", "NO-SELF-EVICT", "a member's departure record ends a device in its own view"),
+    ("left-ties-seen", "LIVE-LINK", "a record dated the second the judge last heard the device counts"),
+    ("future-left", "LIVE-LINK", "a record dated ahead of the judge's clock counts from now"),
+    ("any-member-left", "SINGLE-MEMBER", "a record counts at a judge that heard the device within the window"),
+    ("refusal-silence", "REFUSAL", "a refused link reads as silence"),
+    ("watch-start-once", "SLEEP-SAFE", "the watch starts once, not again on waking or coming back online"),
+    ("floor-from-member", "NO-TIME-WARP", "a device's record (a member's or its own) moves the trusted time floor"),
+    ("uses-by-recorder-time", "FIRST-SIGHT", "use counts are settled by recorder time, so a later redemption displaces"),
+    ("left-ends-key", "NO-COLLATERAL", "a departure record ends every membership by the departed device's key"),
+]
+
+
+def _engine_mutant(fn):
+    def run(m):
+        global MUTANT
+        MUTANT = m
+        try:
+            return fn()[1]
+        finally:
+            MUTANT = None
+    return run
+
+
+DEPARTURE_CHECKS = {
+    "NO-SELF-EVICT": _engine_mutant(member_lefts_check),
+    "LIVE-LINK": _engine_mutant(member_lefts_check),
+    "SINGLE-MEMBER": _engine_mutant(member_lefts_check),
+    "REFUSAL": lambda m: liveness_check(m)[1],
+    "SLEEP-SAFE": lambda m: liveness_check(m)[1],
+    "NO-TIME-WARP": lambda m: time_floor_check(m)[1],
+    "FIRST-SIGHT": _engine_mutant(first_sight_check),
+    "NO-COLLATERAL": _engine_mutant(collateral_check),
+}
 REQUEST_MUTANTS = [
     ("answer-stale", "an answer to a replaced request applies"),
     ("widen-unseen", "an answer grants more than it showed"),
@@ -3835,6 +4447,57 @@ def owner_shell_grant_check():
         if got != expected:
             return 2, f"OWNERSHELL {label}: got {got}, expected {expected}"
     return 2, None
+
+
+def lockdown_setup():
+    """pop granted dvps everything it can grant, by its own grants, a passkey's
+    grant and a passkey's allowance; dvps granted pop a shell and folders."""
+    objs, local = genesis("passkeys")
+    for d in local:
+        local[d]["last_heard"] = 5
+    objs += [("grant", ("dev", "dvps"), v, ("dev", "pop"), FOREVER, "pop") for v in ("folders", "shell")]
+    objs += [("grant", ("dev", "dvps"), "connect", ("svc", "pop", "jellyfin"), FOREVER, "pop"),
+             ("grant", ("dev", "dvps"), "route:192.168.1.0/24", ("dev", "pop"), FOREVER, "pop"),
+             ("grant", ("dev", "dvps"), "folders", ("dev", "pop"), FOREVER, "pk1"),
+             ("exception", "pop", "dvps", "shell", 9, "pk1"),
+             ("grant", ("dev", "pop"), "shell", ("dev", "dvps"), FOREVER, "dvps"),
+             ("grant", ("dev", "pop"), "folders", ("dev", "dvps"), FOREVER, "dvps")]
+    return objs, local
+
+
+# Every inbound class lockdown refuses, then the two it leaves alone: files to
+# the locked device, and the locked device's own outbound asks.
+LOCKDOWN_INBOUND = [("pop", "dvps", "folders", None), ("pop", "dvps", "shell", None),
+                    ("pop", "dvps", "connect", "jellyfin"), ("pop", "dvps", "connect", 22),
+                    ("pop", "dvps", "connect", ("lo", 8096)), ("pop", "dvps", "route", "192.168.1.5")]
+LOCKDOWN_UNTOUCHED = [("pop", "dvps", "files", None), ("dvps", "pop", "shell", None),
+                      ("dvps", "pop", "folders", None), ("dvps", "pop", "files", None)]
+
+
+def lockdown_check():
+    """LOCKDOWN: a device in lockdown refuses every inbound ask but files, as
+    LOCKDOWN, whatever grants, allowances or rules it holds, including what a
+    passkey signed elsewhere (no remote approval switches it off: only the
+    device's own setting, which no object writes, does). Files to it and its
+    own outbound asks decide as without lockdown."""
+    objs, local = lockdown_setup()
+    open_e = Engine(objs, local, 5)
+    for q in LOCKDOWN_INBOUND + LOCKDOWN_UNTOUCHED:
+        if not open_e.decide(*q)[0]:
+            return 0, f"fixture: {q} is refused even without lockdown ({open_e.decide(*q)})"
+    locked = {d: dict(x) for d, x in local.items()}
+    locked["pop"]["lockdown"] = True
+    e = Engine(objs, locked, 5)
+    n = 0
+    for q in LOCKDOWN_INBOUND:
+        n += 1
+        if e.decide(*q) != (False, "LOCKDOWN"):
+            return n, f"LOCKDOWN violated: locked-down pop gives {q[1]} {q[2]} {e.decide(*q)}"
+    for q in LOCKDOWN_UNTOUCHED:
+        n += 1
+        if e.decide(*q) != open_e.decide(*q):
+            return n, f"LOCKDOWN violated: lockdown changed {q}: {e.decide(*q)}, not {open_e.decide(*q)}"
+    return n, None
 
 
 def fail_closed_check():
@@ -4136,6 +4799,13 @@ def fixture_rows():
             if left is not None:
                 loc["ci1"] = dict(loc["ci1"], left=left)
             row(tag, objs + [key, red, gci], loc, 5, ("ci1", "dvps", "shell", None))
+    # LOCKDOWN: every inbound class refused, files and outbound untouched
+    lobjs, llocal = lockdown_setup()
+    llocal["pop"]["lockdown"] = True
+    for q in LOCKDOWN_INBOUND:
+        row("lockdown", lobjs, llocal, 5, q, expect=(False, "LOCKDOWN"))
+    for q in LOCKDOWN_UNTOUCHED:
+        row("lockdown-untouched", lobjs, llocal, 5, q, expect=(True, "GRANT"))
     return rows
 
 
@@ -4245,13 +4915,15 @@ def main(argv):
         assert not fast, "--vectors needs the full sample"
         sys.stdout.write(vectors())
         return 0
-    checks = [("owner shell", owner_shell_grant_check), ("adversary", adversarial_check), ("allowance", allowance_check),
+    checks = [("owner shell", owner_shell_grant_check), ("lockdown", lockdown_check), ("adversary", adversarial_check), ("allowance", allowance_check),
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("departure", departure_check),
+              ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
+              ("firstsight", first_sight_check), ("collateral", collateral_check),
               ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
-              ("histaudit", history_audit_check), ("filter", filter_check)]
+              ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -4302,6 +4974,8 @@ def main(argv):
         for m in ("owner-shell-open", "owner-shell-closed"):
             _, err = with_mutant(m, owner_shell_grant_check)
             ok &= report(m + " (shell)", "OWNERSHELL", "direct shell grant and no-grant decisions", err)
+        for m, what in LOCKDOWN_MUTANTS:
+            ok &= report(m, "LOCKDOWN", what, with_mutant(m, lockdown_check)[1])
         _, err = with_mutant("no-fail-closed", fail_closed_check)
         ok &= report("no-fail-closed", "FAILCLOSED",
                      "an unheard-from mesh device refuses an outsider by name", err)
@@ -4328,6 +5002,8 @@ def main(argv):
             "a departure signed while others kept hearing the member ends its membership",
             with_mutant("departure-after-heard", departure_check)[1],
         )
+        for m, expect, what in DEPARTURE_MUTANTS:
+            ok &= report(m, expect, what, DEPARTURE_CHECKS[expect.split("|")[0]](m))
         ok &= report("keep-all", "STOLEN", "the removal keeps what the thief added", with_mutant("keep-all", stolen_check))
         for m, what in BATCH_MUTANTS:
             ok &= report(m, "BATCH", what, with_mutant(m, batch_check))
@@ -4344,6 +5020,8 @@ def main(argv):
             ok &= report(m, "HISTAUDIT", what, history_audit_check(m)[1])
         for m, what in FILTER_MUTANTS:
             ok &= report(m, "FILTER", what, filter_check(m)[1])
+        for m, what in OWNADD_MUTANTS:
+            ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1
 

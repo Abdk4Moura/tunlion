@@ -1485,6 +1485,17 @@ async fn bring_up_to_known_in_span(
                 // Was fatal; now just rotate, the overall command timeout
                 // (or the user) bounds how long we keep trying.
                 if peer.as_ref().is_some_and(|p| p.id == pid) {
+                    // Unless the link key exchange refused it: another attempt
+                    // meets the same peer, so say why now instead of rotating
+                    // until the timeout.
+                    if let Some(why) = peer.as_ref().and_then(|p| p.refusal()) {
+                        let p = peer.take().unwrap();
+                        p.mark_closed();
+                        tokio::spawn(async move { p.close().await });
+                        let why = format!("the link was refused: {why}");
+                        diag.fail(&why);
+                        return Err(anyhow!(why));
+                    }
                     let p = peer.take().unwrap();
                     p.mark_closed();
                     tokio::spawn(async move { p.close().await });
@@ -1884,6 +1895,12 @@ fn forward_probe_verdict(peer: &str, rport: u16, probe: ForwardProbe) -> Result<
         ForwardProbe::Accepted | ForwardProbe::Silent => Ok(ForwardTarget::Open),
         ForwardProbe::Refused(reason) => match classify_forward_refusal(&reason) {
             ForwardRefusal::Policy => {
+                if let Some([first, files]) = crate::refusal::lockdown_refusal(peer, &reason) {
+                    return Err(crate::exit_codes::err(
+                        crate::exit_codes::ExitKind::Denied,
+                        format!("tunlion: {first}\n  {files}"),
+                    ));
+                }
                 let mut fix = match forward_refusal_fix(peer, &reason) {
                     Some((text, Some(c))) => format!("\n  {text}\n    {c}"),
                     Some((text, None)) => format!("\n  {text}"),
@@ -2315,6 +2332,12 @@ impl ForwardActivity {
     /// warm path, the cold path and a probe all come through here, so the
     /// forward stops the same way whichever learned it first.
     fn denied_by_policy(&self, reason: &str) {
+        if let Some([first, files]) = crate::refusal::lockdown_refusal(&self.peer, reason) {
+            crate::ui::critical(&format!("tunlion: {first}"));
+            crate::ui::critical(&format!("  {files}"));
+            let _ = self.denied.send(reason.trim().to_string());
+            return;
+        }
         crate::ui::critical(&format!(
             "tunlion: {}:{} refused the connection: {reason}",
             self.peer, self.rport

@@ -58,7 +58,7 @@ const STATUS_LABEL = {
   declined: 'declined',
   failed: 'failed',
 }
-const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'unreachable', away: 'away, back soon' }
+const PEER_STATUS_LABEL = { ready: 'ready', connecting: 'connecting', failed: 'unreachable', away: 'away, back soon', refused: 'refused' }
 
 function peerName(p) {
   return p.known || p.verified || p.name
@@ -572,6 +572,9 @@ function PeerRow({ peer, onSendFiles, onOpenSheet, onOpenTerminal, staged, onSen
           {peer.route === 'relayed' && <span style={{ color: T.warn }}> · via relay</span>}
           {peer.lastSeen ? <span> · {peer.lastSeen}</span> : null}
         </span>
+        {peer.status === 'refused' && peer.refusal && (
+          <span data-testid="peer-refusal" style={{ fontSize: 13, lineHeight: 1.45, color: statusColor, whiteSpace: 'normal', overflowWrap: 'anywhere' }}>{peer.refusal}</span>
+        )}
       </span>
       {ready && (
         <span style={{ display: 'flex', gap: 8, alignItems: 'center', flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>

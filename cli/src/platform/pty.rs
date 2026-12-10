@@ -41,6 +41,9 @@ mod android {
         pub fn spawn_command(&self, _cmd: CommandBuilder) -> anyhow::Result<Never> {
             match *self {}
         }
+        pub fn process_id(&self) -> Option<u32> {
+            match *self {}
+        }
         pub fn try_clone_reader(&self) -> anyhow::Result<Box<dyn std::io::Read + Send>> {
             match *self {}
         }
@@ -115,8 +118,12 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
     {
         let size = PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| format!("pty: {e}"))?;
-        let mut cmd = CommandBuilder::new(&argv[0]);
-        for a in &argv[1..] {
+        // A raised open-file limit is the daemon's, not the shell's:
+        // portable-pty takes no pre-exec hook, so /bin/sh puts the original
+        // soft limit back and execs the shell (fd_limit::argv_restoring_limit).
+        let run = filament_peerloop::fd_limit::argv_restoring_limit(argv);
+        let mut cmd = CommandBuilder::new(&run[0]);
+        for a in &run[1..] {
             cmd.arg(a);
         }
         // Like sshd: the account's default environment and identity, never
@@ -160,8 +167,12 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
         // truecolor fine, so set this to get full-color output (verified: opencode
         // emits 38;2;R;G;B with this set, 38;5;N without).
         cmd.env("COLORTERM", "truecolor");
+        cmd.env(filament_peerloop::shell::user_env::REMOTE_SESSION_ENV, "1");
         cmd.cwd(crate::platform::Paths::home_dir());
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("spawn: {e}"))?;
+        // Lockdown ends this shell's whole tree from its recorded ids, for as
+        // long as the session lives (the guard goes with `end` below).
+        let mut root = child.process_id().map(filament_peerloop::served_procs::record_root);
         drop(pair.slave); // close our copy so the shell owns the only slave
         let master = pair.master;
         let reader = master.try_clone_reader().map_err(|e| format!("pty: {e}"))?;
@@ -173,6 +184,7 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
             end: Box::new(move || {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(root.take());
             }),
         };
         Ok((reader, writer, control))

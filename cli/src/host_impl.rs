@@ -288,6 +288,9 @@ impl HostServices for CliHost {
     fn device_known(&self, device_pub: &[u8; 32]) -> bool {
         crate::device_view::devices_find_by_device_pub(device_pub).is_some()
     }
+    fn approve_lockdown_off(&self, approval: Option<&serde_json::Value>, requester: Option<&str>) -> Result<(), String> {
+        crate::lockdown_off::approve_here(approval, requester)
+    }
     fn cert_revoked_for(&self, device_pub: Option<&[u8; 32]>) -> bool {
         crate::identity_state::cert_revoked_for(device_pub)
     }

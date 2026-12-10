@@ -419,14 +419,19 @@ impl EnrollmentService {
                     self.deny(&t, "enrollment denied").await;
                     return;
                 }
-                if persistent
-                    && self.store.invitee_kind(&hex::encode(enroll_pub)).as_deref()
-                        == Some("person")
-                {
-                    if let Err(error) = self.store.devices_mark_invited_as(&stored_name, "person") {
-                        self.log.debug(&format!(
-                            "enroll response: could not record the invited kind: {error}"
-                        ));
+                let invited_kind = self.store.invitee_kind(&hex::encode(enroll_pub));
+                // The invited kind, recorded positively. The owner-proof offer
+                // for your own device (`tunlion pending`) trusts only a
+                // "device" record, so a failed write offers nothing.
+                let mut own_recorded = false;
+                if persistent {
+                    if let Some(kind @ ("person" | "device")) = invited_kind.as_deref() {
+                        match self.store.devices_mark_invited_as(&stored_name, kind) {
+                            Ok(()) => own_recorded = kind == "device",
+                            Err(error) => self.log.say(&format!(
+                                "  could not record {stored_name} as invited for a {kind}: {error}"
+                            )),
+                        }
                     }
                 }
                 if let Some(link) = conn.link_mut(&pid) {
@@ -452,10 +457,18 @@ impl EnrollmentService {
                     format!(", until it leaves or in {}", short_secs(access_end.saturating_sub(now_secs())))
                 };
                 self.log.say(&format!(
-                    "  {} {kind} {stored_name} enrolled (caps: {}{until})",
+                    "  {} {kind} {stored_name} joined (caps: {}{until})",
                     self.log.paint(Tone::Ok, self.log.glyph_ok()),
                     capability_summary(&ak.caps)
                 ));
+                // The owner's own device: the join made it a fleet device, not
+                // a member of the mesh. That takes owner proof, which only a
+                // person gives (the pending queue holds its Enrol).
+                if own_device_needs_proof(persistent, own_recorded) {
+                    self.log.say(&format!(
+                        "  {stored_name} is not in your mesh until you confirm it with your owner proof:  tunlion pending confirm"
+                    ));
+                }
             }
             Err(e) => {
                 self.log
@@ -484,6 +497,13 @@ impl EnrollmentService {
             persistent,
         )
     }
+}
+
+/// Whether a join just accepted was the owner's own device, whose mesh
+/// enrolment still needs owner proof: persistent, and positively recorded as
+/// invited for a device. Pure.
+pub fn own_device_needs_proof(persistent: bool, recorded_as_device: bool) -> bool {
+    persistent && recorded_as_device
 }
 
 /// One enrolment builder for the enrollment handler and the pairing ceremony.
@@ -1160,5 +1180,17 @@ mod tests {
             "cut peer must not be persisted into devices store"
         );
         let _ = std::fs::remove_dir_all(&owner_root);
+    }
+}
+
+#[cfg(test)]
+mod own_device_tests {
+    use super::own_device_needs_proof;
+
+    #[test]
+    fn only_the_owners_own_persistent_device_waits_for_owner_proof() {
+        assert!(own_device_needs_proof(true, true));
+        assert!(!own_device_needs_proof(true, false), "not recorded as a device: nothing offered (fail closed)");
+        assert!(!own_device_needs_proof(false, true), "a runner leaves; it is never enrolled");
     }
 }

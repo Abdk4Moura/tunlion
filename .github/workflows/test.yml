@@ -13,7 +13,11 @@ name: Test
 on:
   push:
     branches: [main]
+  # ready_for_review: a draft runs only the fast lane (the warm pool's
+  # `fast-lane` status); marking the PR ready runs this whole workflow on its
+  # head, and every later push to a ready PR runs it again.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch: {}
 
 concurrency:
@@ -22,12 +26,12 @@ concurrency:
 
 env:
   RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
   CARGO_INCREMENTAL: "0"
 
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
+    if: ${{ !github.event.pull_request.draft }}
     uses: ./.github/workflows/changes.yml
 
   # The Linux suite runs as parallel shards on separate runners, and the
@@ -45,9 +49,27 @@ jobs:
   # in all. On separate runners they overlap.
   test:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: cargo test (linux, cli)
     runs-on: ubuntu-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +94,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -82,8 +108,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -182,9 +234,27 @@ jobs:
   # harness alone is about as long to compile as every other crate together.
   test-crates-peerloop:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: crate tests (linux, peerloop)
     runs-on: ubuntu-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -207,7 +277,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -217,8 +291,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -308,9 +408,27 @@ jobs:
   # The other crates; same steps, its own runner and its own impact output.
   test-crates-rest:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.crates_rest != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.crates_rest != 'false') }}
     name: crate tests (linux, rest)
     runs-on: ubuntu-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -333,7 +451,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -343,8 +465,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -437,9 +585,27 @@ jobs:
   # is the exact-head gate for the library API.
   test-l3:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: l3 library tests (linux)
     runs-on: ubuntu-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -462,7 +628,11 @@ jobs:
               echo "CXX=sccache c++"
             } >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -472,8 +642,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -519,9 +715,22 @@ jobs:
     needs: [changes, test, test-crates-peerloop, test-crates-rest, test-l3]
     if: ${{ always() }}
     name: cargo test (linux)
-    runs-on: ubuntu-latest
+    # Reads the shards' results and runs nothing else, so it runs on
+    # owner-mac like the classify job (changes.yml says why, and names the
+    # OWNER_MAC_RUNNER switch). It waited 20 min p50 for a hosted slot.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
+      # A DRAFT gets a red required check, never a skipped one: branch
+      # protection counts skipped as passed, so a skipped result would read
+      # green on this commit in the window after it is marked ready and
+      # before the full run reports. ready_for_review starts that run.
+      - name: Draft, the full suite runs when the PR is marked ready
+        if: ${{ github.event.pull_request.draft }}
+        shell: bash
+        run: |
+          echo "::error::draft: the full suite runs when the pull request is marked ready"
+          exit 1
       - name: Every Linux shard passed
         env:
           RUST: ${{ needs.changes.outputs.rust }}
@@ -547,9 +756,27 @@ jobs:
   # with Windows-only arms on another, and `cargo test (windows)` at the end.
   test-windows-cli:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
     name: cargo test (windows, cli)
     runs-on: windows-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -565,7 +792,11 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -575,8 +806,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -606,9 +863,27 @@ jobs:
   # job the Windows-specific arms in a path dependency would run nowhere.
   test-windows-crates:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.windows_crates != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.windows_crates != 'false') }}
     name: crate tests (windows)
     runs-on: windows-latest
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -624,7 +899,11 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
@@ -634,8 +913,34 @@ jobs:
           key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache target dir (ci-test deps + fingerprints)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            target/ci-test/.fingerprint/
+            target/ci-test/deps/
+            target/ci-test/build/
+          key: ${{ runner.os }}-target-ci-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-target-ci-test-
+      - name: Cache target dir (ci-test deps + fingerprints) (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             target/ci-test/.fingerprint/
@@ -696,9 +1001,22 @@ jobs:
     needs: [changes, test-windows-cli, test-windows-crates]
     if: ${{ always() }}
     name: cargo test (windows)
-    runs-on: ubuntu-latest
+    # Reads the shards' results and runs nothing else, so it runs on
+    # owner-mac like the classify job (changes.yml says why, and names the
+    # OWNER_MAC_RUNNER switch). It waited 20 min p50 for a hosted slot.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
+      # A DRAFT gets a red required check, never a skipped one: branch
+      # protection counts skipped as passed, so a skipped result would read
+      # green on this commit in the window after it is marked ready and
+      # before the full run reports. ready_for_review starts that run.
+      - name: Draft, the full suite runs when the PR is marked ready
+        if: ${{ github.event.pull_request.draft }}
+        shell: bash
+        run: |
+          echo "::error::draft: the full suite runs when the pull request is marked ready"
+          exit 1
       - name: Every Windows shard passed
         env:
           RUST: ${{ needs.changes.outputs.rust }}
@@ -725,9 +1043,30 @@ jobs:
     # never report. The job therefore always runs (and expands its matrix),
     # and each STEP is gated instead: a browser-only change gives three
     # fast, green, correctly named checks.
+    # On a draft the job still runs (so the three required checks report)
+    # and fails at its first step, on the light runner rather than a hosted
+    # macOS or Windows slot.
     if: ${{ !cancelled() }}
     name: build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.event.pull_request.draft && ((github.event.pull_request.head.repo.full_name == github.repository && vars.OWNER_MAC_RUNNER != 'off' && fromJSON(vars.OWNER_MAC_LIGHT_RUNS_ON || '["self-hosted","macOS","owner-mac"]')) || 'ubuntu-latest') || matrix.os }}
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -746,6 +1085,18 @@ jobs:
             features: ""
             use_sccache_c: false
     steps:
+      # A DRAFT gets a red required check, never a skipped one: branch
+      # protection counts skipped as passed, so a skipped result would read
+      # green on this commit in the window after it is marked ready and
+      # before the full run reports. ready_for_review starts that run.
+      - name: Draft, the full suite runs when the PR is marked ready
+        # The gate output keeps the per-step contract scripts/check_ci_paths.py
+        # checks; on a draft the changes job is skipped, so it reads '' here.
+        if: ${{ github.event.pull_request.draft && needs.changes.outputs.rust != 'false' }}
+        shell: bash
+        run: |
+          echo "::error::draft: the full suite runs when the pull request is marked ready"
+          exit 1
       - name: Browser-only change, build skipped
         if: ${{ needs.changes.outputs.rust == 'false' }}
         run: echo "Only browser or docs paths changed (see the changes job); nothing for the CLI build to check."
@@ -765,9 +1116,21 @@ jobs:
             echo "::warning::sccache unavailable; building without it"
             echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
           fi
-      - if: ${{ needs.changes.outputs.rust != 'false' }}
+      # Only main saves this cache (see the shards above for why).
+      - if: ${{ needs.changes.outputs.rust != 'false' && github.event_name != 'pull_request' }}
         name: Cache cargo registry
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      - if: ${{ needs.changes.outputs.rust != 'false' && github.event_name == 'pull_request' }}
+        name: Cache cargo registry (restore only on PRs)
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -819,7 +1182,7 @@ jobs:
           fi
           cargo build --profile "$BUILD_PROFILE" --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Show sccache stats
-        if: ${{ always() && needs.changes.outputs.rust != 'false' }}
+        if: ${{ always() && !github.event.pull_request.draft && needs.changes.outputs.rust != 'false' }}
         run: sccache --show-stats
 
       # Keep the binary, but only when someone asked for it. Debugging a report
@@ -887,10 +1250,28 @@ jobs:
   # check and not on the release path; it changes no artefact.
   warm-pr-build:
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.changes.outputs.rust != 'false' }}
+    if: ${{ !github.event.pull_request.draft && (!cancelled() && github.event_name == 'push' && needs.changes.outputs.rust != 'false') }}
     name: warm pr-build cache (${{ matrix.target }})
     continue-on-error: true
     runs-on: ${{ matrix.os }}
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -906,8 +1287,23 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+      # Only main saves this cache: a PR-scoped entry can be read by no other
+      # PR, and those entries were what pushed the repo past its 10 GB cache
+      # limit and evicted main's. A PR restores main's entry, as before.
       - name: Cache cargo registry
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+      - name: Cache cargo registry (restore only on PRs)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -949,6 +1345,24 @@ jobs:
     name: pty flows (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
+    # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
+    # nightly schedule use the read-write token; every other run (pull
+    # requests, manual dispatch) uses the read-only token, so no PR code,
+    # build.rs or test can write an object a main or release build reuses.
+    # Set per job, not workflow-wide, so jobs that do not compile never see
+    # either token. Without the secrets (a fork's PR) the bucket name is
+    # empty and sccache stays on the Actions cache backend, as before; the
+    # two backends are never on together.
+    env:
+      SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
+      SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
+      SCCACHE_REGION: auto
+      SCCACHE_S3_USE_SSL: "true"
+      SCCACHE_S3_KEY_PREFIX: sccache/
+      SCCACHE_S3_RW_MODE: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'READ_WRITE' || 'READ_ONLY' }}
+      AWS_ACCESS_KEY_ID: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_ACCESS_KEY_ID || secrets.SCCACHE_R2_RO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && secrets.SCCACHE_R2_SECRET_ACCESS_KEY || secrets.SCCACHE_R2_RO_SECRET_ACCESS_KEY }}
     continue-on-error: true
     timeout-minutes: 30
     strategy:
@@ -973,3 +1387,15 @@ jobs:
         working-directory: cli
         shell: bash
         run: cargo test --profile ci-test --locked --test pty_flows -- --ignored --nocapture --test-threads=1
+
+  # Fail fast on a red push, and re-run what that cancelled once a re-run
+  # passes (fail-fast.yml says why this removes nothing a merge needs). The
+  # only job here with actions: write; it runs no pull request code.
+  fail-fast:
+    needs: [test, test-crates-peerloop, test-crates-rest, test-l3, test-windows-cli, test-windows-crates, cross-build, pty-flows]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    permissions:
+      actions: write
+    uses: ./.github/workflows/fail-fast.yml
+    with:
+      failed: ${{ contains(needs.*.result, 'failure') }}

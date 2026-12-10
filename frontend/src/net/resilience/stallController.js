@@ -88,7 +88,9 @@ export class StallController {
       try {
         // A control send over the reliable channel: success ⇒ transport up (data
         // path dark, link alive). A throw ⇒ truly dead; let C4 / _failActive own it.
-        h.channel.send(JSON.stringify({ type: 'ping', v: 1, reason: 'stall-probe' }))
+        // Sealed like every message on a keyed channel; a channel that is not
+        // up (or not keyed) throws here, which is the dead-link answer.
+        h.channel.send(h._keys.sealControl(JSON.stringify({ type: 'ping', v: 1, reason: 'stall-probe' })))
       } catch {
         rlog.debug('stall: control send threw: link is dead, deferring to C4', h.id.slice(-6))
         return

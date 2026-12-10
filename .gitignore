@@ -63,3 +63,6 @@ frontend/tests/.browser-ui-bundle.css
 frontend/tests/.browser-ui-shots/
 frontend/tests/filament_pake_bg-*.wasm
 chaos-results/
+
+# Local dev loop (docs/dev-fast-loop.md)
+.bacon-locations

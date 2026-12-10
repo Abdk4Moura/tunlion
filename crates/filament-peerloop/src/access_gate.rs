@@ -49,7 +49,8 @@ impl Verdict {
             Reason::NoGrant => "no grant allows it",
             Reason::Expose => "that port is not shared",
             Reason::Never => "switched off on this device",
-            Reason::OwnerShell => "this is an owner device, and it opens a shell only to a device granted one on it",
+            Reason::OwnerShell => "this is a primary device, and it opens a shell only to a device granted one on it",
+            Reason::Lockdown => "this device is in lockdown",
         };
         format!("{what} refused: {why}")
     }
@@ -98,6 +99,432 @@ pub fn set_relayed_ports(mut ports: Vec<u16>) {
     if *cur != ports {
         *cur = ports;
         RELAYED_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// This device's lockdown (`tunlion set lockdown`). The settings file is the
+/// one source: every process that serves anything names it once
+/// ([`set_lockdown_file`]), and [`lockdown`] reads it again whenever it
+/// changes (checked at most once a second, by its modification time and
+/// length), so a daemon, a foreground `pair` serving a temporary shell or any
+/// other serving process sees a change without being told. A generation
+/// counter moves with every change, so the L3 gate and every live session's
+/// next recheck ask again. Nothing received over the network writes it.
+#[derive(Debug, Default)]
+struct LockState {
+    file: Option<std::path::PathBuf>,
+    checked: Option<std::time::Instant>,
+    stamp: Option<(Option<(Option<std::time::SystemTime>, u64)>, bool)>,
+    on: bool,
+    generation: u64,
+    /// The owner approved turning lockdown off: the next read that finds it
+    /// off may clear it, once.
+    approved_off: bool,
+    /// An ignored "off" was already logged for the current stamp.
+    logged_ignored: bool,
+}
+
+impl LockState {
+    fn put(&mut self, on: bool) {
+        if self.on != on {
+            self.on = on;
+            self.generation += 1;
+            if on {
+                // Wake every served session's recheck: it asks again now,
+                // not at its next tick.
+                signal_lockdown();
+            }
+        }
+    }
+
+    fn refresh(&mut self, force: bool) {
+        let Some(file) = self.file.clone() else { return };
+        let now = std::time::Instant::now();
+        if !force && self.checked.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        self.checked = Some(now);
+        let latch = latch_path_for(&file);
+        let stamp = (
+            std::fs::metadata(&file).ok().map(|m| (m.modified().ok(), m.len())),
+            latch.exists(),
+        );
+        if !force && Some(stamp) == self.stamp {
+            return;
+        }
+        self.stamp = Some(stamp);
+        // On: the settings file says so, or the latch turning it on left is
+        // still there. Turning it on takes nothing; turning it off takes the
+        // owner's approval (`approve_lockdown_off`), so a process that only
+        // edits the file (or removes the latch) changes nothing.
+        let want = read_lockdown_file(&file).0 || stamp.1;
+        if want {
+            // Lockdown (re)applied: an approval that raced it is spent, so a
+            // later edit to off cannot use it.
+            self.approved_off = false;
+            self.logged_ignored = false;
+            self.put(true);
+        } else if self.on {
+            if self.approved_off {
+                self.approved_off = false;
+                self.put(false);
+            } else if !self.logged_ignored {
+                self.logged_ignored = true;
+                filament_transport::hooks::say(
+                    "lockdown stays on: the settings say off, but turning it off needs the owner's approval at this device",
+                );
+            }
+        }
+    }
+}
+
+/// The latch next to the settings file: present while lockdown is on, removed
+/// only with the owner's approval. A process restarted while it is there
+/// starts in lockdown, whatever the settings file says.
+pub fn latch_path_for(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_file_name("lockdown.latch")
+}
+
+/// This device's lockdown journal next to the settings file: one line per
+/// change, "on <time>" or "off <time>" (off only after the owner's approval).
+pub fn journal_path_for(file: &std::path::Path) -> std::path::PathBuf {
+    file.with_file_name("lockdown.journal")
+}
+
+fn journal(file: &std::path::Path, word: &str) {
+    use std::io::Write;
+    let path = journal_path_for(file);
+    // Bounded: a journal past 64 KiB starts again.
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
+        let _ = std::fs::write(&path, "");
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{word} {now}");
+    }
+}
+
+/// Record that lockdown went on for the settings `file`: the latch, and an
+/// "on" in the journal. For a process that turns it on without the daemon.
+pub fn record_lockdown_on(file: &std::path::Path) {
+    let _ = std::fs::write(latch_path_for(file), b"lockdown\n");
+    journal(file, "on");
+}
+
+/// The last change the journal records ("on" or "off"), if any.
+pub fn journal_last(file: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(journal_path_for(file)).ok()?;
+    text.lines().rev().find_map(|l| l.split_whitespace().next().map(str::to_string))
+}
+
+#[cfg(not(test))]
+static LOCK: std::sync::Mutex<LockState> = std::sync::Mutex::new(LockState {
+    file: None,
+    checked: None,
+    stamp: None,
+    on: false,
+    generation: 0,
+    approved_off: false,
+    logged_ignored: false,
+});
+// Unit tests run side by side in one process: each test thread keeps its own.
+#[cfg(test)]
+thread_local! {
+    static LOCK_T: std::cell::RefCell<LockState> = std::cell::RefCell::new(LockState::default());
+}
+
+fn with_lock<R>(f: impl FnOnce(&mut LockState) -> R) -> R {
+    #[cfg(not(test))]
+    return f(&mut LOCK.lock().unwrap_or_else(|p| p.into_inner()));
+    #[cfg(test)]
+    return LOCK_T.with(|c| f(&mut c.borrow_mut()));
+}
+
+/// Counts every time this device goes into lockdown. A served session holds a
+/// receiver from its start, so a lockdown that begins while it is busy in
+/// another branch is still seen at its next wait: a watch keeps the change,
+/// where a bare notify would be lost.
+fn lockdown_watch() -> &'static tokio::sync::watch::Sender<u64> {
+    static W: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> = std::sync::OnceLock::new();
+    W.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+fn signal_lockdown() {
+    lockdown_watch().send_modify(|n| *n += 1);
+}
+
+static SERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held by every served session for its whole life (shells attached or
+/// detached, exec, forwarded streams, mounts, temporary access): it counts the
+/// session, so turning lockdown on can wait until none is left, and it wakes
+/// the session's recheck the moment lockdown begins.
+pub struct ServedSession {
+    lockdown: tokio::sync::watch::Receiver<u64>,
+}
+
+impl ServedSession {
+    pub fn begin() -> Self {
+        SERVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ServedSession { lockdown: lockdown_watch().subscribe() }
+    }
+
+    /// Resolves once lockdown has begun since this session last asked (or
+    /// since it began). Never lost: a lockdown that began while the session
+    /// was busy elsewhere resolves this at once.
+    pub async fn lockdown_began(&mut self) {
+        if self.lockdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Wait for `tick` or for lockdown, whichever comes first.
+    pub async fn tick_or_lockdown(&mut self, tick: &mut tokio::time::Interval) {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = self.lockdown_began() => {}
+        }
+    }
+}
+
+impl Drop for ServedSession {
+    fn drop(&mut self) {
+        SERVED.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// How many served sessions are open now.
+pub fn served_sessions() -> usize {
+    SERVED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Go into lockdown NOW, on the value the caller was sent (not a re-read of
+/// the file): every served session is woken to end itself, and this waits,
+/// up to `bound`, until none is left. Returns how many were still open when it
+/// gave up (0: all ended).
+pub async fn lock_down_now(bound: std::time::Duration) -> usize {
+    set_lockdown(true);
+    signal_lockdown();
+    let until = std::time::Instant::now() + bound;
+    while served_sessions() > 0 && std::time::Instant::now() < until {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    served_sessions()
+}
+
+/// The lockdown a settings file holds, and what is wrong with it when it
+/// cannot be trusted: unreadable, or a `lockdown` line with a value other than
+/// `on` or `off`. Either way the answer is off (the default), and `status`
+/// says why. A missing file is the default, with nothing wrong. Pure but for
+/// the read.
+pub fn read_lockdown_file(file: &std::path::Path) -> (bool, Option<String>) {
+    let text = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (false, None),
+        Err(e) => return (false, Some(format!("the settings file could not be read ({e})"))),
+    };
+    let Ok(text) = String::from_utf8(text) else {
+        return (false, Some("the settings file is not text".into()));
+    };
+    let value = text.lines().find_map(|l| {
+        let (k, v) = l.split_once(char::is_whitespace)?;
+        (k == "lockdown").then(|| v.trim().to_string())
+    });
+    match value.as_deref() {
+        None | Some("off") => (false, None),
+        Some("on") => (true, None),
+        Some(other) => (false, Some(format!("its lockdown value '{other}' is neither on nor off"))),
+    }
+}
+
+/// Name the settings file this process takes its lockdown from, and read it
+/// now.
+pub fn set_lockdown_file(file: std::path::PathBuf) {
+    // Hardening against a restart: a latch and a settings line both gone while
+    // the journal's last word is still "on" (no approval followed) put the
+    // latch back. A process running as the user can still remove all three;
+    // that limit is documented.
+    if !read_lockdown_file(&file).0
+        && !latch_path_for(&file).exists()
+        && journal_last(&file).as_deref() == Some("on")
+    {
+        let _ = std::fs::write(latch_path_for(&file), b"lockdown\n");
+    }
+    with_lock(|l| {
+        l.file = Some(file);
+        l.refresh(true);
+    });
+}
+
+/// Read the settings file again now (a `tunlion set lockdown` the daemon was
+/// told about).
+pub fn refresh_lockdown() {
+    with_lock(|l| l.refresh(true));
+}
+
+/// Record this device's lockdown directly, for a process with no settings
+/// file and for tests. Turning it on also writes the latch next to a named
+/// settings file.
+pub fn set_lockdown(on: bool) {
+    with_lock(|l| {
+        if on {
+            // An approval that raced this is spent.
+            l.approved_off = false;
+            if let Some(file) = &l.file {
+                let _ = std::fs::write(latch_path_for(file), b"lockdown\n");
+                if !l.on {
+                    journal(file, "on");
+                }
+            }
+        }
+        l.put(on)
+    });
+}
+
+/// Clear lockdown after the owner's approval was verified (the caller checked
+/// a person's signature over a fresh challenge, and already wrote "off" to
+/// the settings file): the latch goes, and the next read clears it.
+pub fn approve_lockdown_off() {
+    with_lock(|l| {
+        if let Some(file) = &l.file {
+            let _ = std::fs::remove_file(latch_path_for(file));
+            journal(file, "off");
+        }
+        l.approved_off = true;
+        l.refresh(true);
+        if l.file.is_none() {
+            l.approved_off = false;
+            l.put(false);
+        }
+    });
+}
+
+/// One issued challenge: the nonce, when, and who asked (`None`: a process on
+/// this device; `Some(pid)`: a sibling over that link).
+/// A challenge: its nonce, when it was issued, the link it is bound to (None:
+/// this device's own), and whose quota it counts against (the sibling's
+/// proven device key, `lockdown_remote::requester`).
+type Challenge = ([u8; 32], std::time::Instant, Option<String>, Option<String>);
+
+/// The challenges this process issued for turning lockdown off.
+static CHALLENGES: std::sync::Mutex<Vec<Challenge>> = std::sync::Mutex::new(Vec::new());
+
+/// How long a challenge stays usable.
+const CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// At most this many challenges are pending at once, half of them kept for
+/// this device's own use, and at most two for any one sibling: no sibling can
+/// fill the table and block an unlock here or from another device.
+const MAX_CHALLENGES: usize = 64;
+const MAX_REMOTE: usize = MAX_CHALLENGES / 2;
+const MAX_PER_SIBLING: usize = 2;
+
+/// A fresh challenge for turning lockdown off at this device: single-use, for
+/// two minutes. A pending one is never evicted; a full share is refused
+/// (`None`) until one is used or expires.
+pub fn new_lockdown_challenge() -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), None)
+}
+
+/// [`new_lockdown_challenge`] for the sibling on link `pid`: only that link
+/// can spend it, and it counts against `requester`'s quota (its proven
+/// device key: `lockdown_remote::requester`), so a sibling with several
+/// links counts once.
+pub fn new_lockdown_challenge_for(pid: &str, requester: &str) -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some((pid, requester)))
+}
+
+/// Issue a challenge for this device (None) or a sibling (its link, its
+/// quota key).
+fn issue_challenge(c: &mut Vec<Challenge>, sibling: Option<(&str, &str)>) -> Option<[u8; 32]> {
+    use ring::rand::SecureRandom;
+    c.retain(|(_, at, _, _)| at.elapsed() < CHALLENGE_TTL);
+    let local = c.iter().filter(|(_, _, link, _)| link.is_none()).count();
+    let remote = c.len() - local;
+    let allowed = match sibling {
+        None => local < MAX_CHALLENGES - MAX_REMOTE,
+        Some((_, quota)) => {
+            remote < MAX_REMOTE
+                && c.iter().filter(|(_, _, _, q)| q.as_deref() == Some(quota)).count() < MAX_PER_SIBLING
+        }
+    };
+    if !allowed {
+        return None;
+    }
+    let mut nonce = [0u8; 32];
+    ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
+    c.push((
+        nonce,
+        std::time::Instant::now(),
+        sibling.map(|(link, _)| link.to_string()),
+        sibling.map(|(_, quota)| quota.to_string()),
+    ));
+    Some(nonce)
+}
+
+/// Whether `nonce` is a challenge this process issued to `requester` (`None`:
+/// a process on this device; `Some(pid)`: the sibling on that link), still
+/// fresh and unused. It uses nothing up: a caller checks an approval with it
+/// first and takes the challenge only once the approval holds, so a bad
+/// approval cannot spend the owner's challenge.
+pub fn lockdown_challenge_pending(nonce: &[u8; 32], requester: Option<&str>) -> bool {
+    let c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
+    find_challenge(&c, nonce, requester).is_some()
+}
+
+/// Use up `nonce`: true only for a challenge this process issued to
+/// `requester`, still fresh and never used before. A replayed approval finds
+/// it gone, and one sent by another requester than the one it was issued to
+/// finds nothing. Call it after the approval verified.
+pub fn take_lockdown_challenge(nonce: &[u8; 32], requester: Option<&str>) -> bool {
+    let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
+    match find_challenge(&c, nonce, requester) {
+        Some(i) => {
+            c.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+fn find_challenge(c: &[Challenge], nonce: &[u8; 32], requester: Option<&str>) -> Option<usize> {
+    c.iter()
+        .position(|(n, at, link, _)| n == nonce && at.elapsed() < CHALLENGE_TTL && link.as_deref() == requester)
+}
+
+/// What an owner credential signs to turn lockdown off on `device`: the
+/// purpose, the challenge and the device, so a signature is good for one
+/// device, once.
+pub fn lockdown_off_message(nonce: &[u8; 32], device: &[u8; 32]) -> Vec<u8> {
+    let mut m = b"tunlion lockdown-off v1\0".to_vec();
+    m.extend_from_slice(nonce);
+    m.extend_from_slice(device);
+    m
+}
+
+/// Whether this device is in lockdown now.
+pub fn lockdown() -> bool {
+    with_lock(|l| {
+        l.refresh(false);
+        l.on
+    })
+}
+
+/// Moves whenever this device's lockdown changes.
+pub fn lockdown_generation() -> u64 {
+    with_lock(|l| {
+        l.refresh(false);
+        l.generation
+    })
+}
+
+/// Put this device's lockdown into the engine's local settings for `me`.
+pub fn apply_lockdown(local: &mut BTreeMap<tunlion_access::Id, tunlion_access::Local>, me: &str) {
+    if lockdown() {
+        local.entry(me.to_string()).or_default().lockdown = true;
     }
 }
 
@@ -180,17 +607,38 @@ pub fn decide_in_at(
     clock_now: u64,
     own: &OwnAddrs,
 ) -> Verdict {
-    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
-        return Verdict::refused(Reason::FailClosed);
-    };
+    // A Route ask that cannot reach this host needs no engine, but a store
+    // with no time still refuses it as fail-closed first.
     if matches!(ask, Ask::Route(_)) && !own.known {
-        return Verdict::refused(Reason::NoGrant);
+        return match engine_now(clock_now, store, Some(self_key), local) {
+            None => Verdict::refused(Reason::FailClosed),
+            Some(_) => Verdict::refused(Reason::NoGrant),
+        };
     }
+    with_decider(store, local, self_key, clock_now, own, |decide| decide(peer, ask))
+}
+
+/// [`decide_in_at`] for many asks from one snapshot: the engine is built once
+/// and `f` asks it as often as it likes. Building it is the costly part (it
+/// walks every object in the store), so a view that decides for every device
+/// it lists asks here rather than building one engine per answer. Each answer
+/// is the one [`decide_in_at`] gives for the same peer and ask. Pure.
+pub fn with_decider<R>(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    clock_now: u64,
+    own: &OwnAddrs,
+    f: impl FnOnce(&dyn Fn(&DeviceKey, &Ask) -> Verdict) -> R,
+) -> R {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
+        return f(&|_, _| Verdict::refused(Reason::FailClosed));
+    };
     let me = access_store::device_id(self_key);
     let listening = BTreeMap::from([(me.clone(), Ports::Any)]);
     let interfaces =
         BTreeMap::from([(me.clone(), Interfaces { addrs: own.addrs.clone(), subnets: own.subnets.clone() })]);
-    let b = access_store::bridge_store(
+    let mut b = access_store::bridge_store(
         store,
         Some(self_key),
         local,
@@ -199,21 +647,27 @@ pub fn decide_in_at(
         overlay_prefixes(),
         now,
     );
+    apply_lockdown(&mut b.local, &me);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    let them = access_store::device_id(peer);
-    let (allowed, reason) = engine.decide(&me, &them, ask);
-    // Only an allow can end, and only a refusal for want of a grant can have
-    // ended: neither query runs for the other answer.
-    let until = allowed
-        .then(|| engine.grant_until(&me, &them, ask))
-        .flatten()
-        .filter(|t| *t != tunlion_access::FOREVER)
-        .map(|t| t.max(0) as u64);
-    let ended = (!allowed && reason == Reason::NoGrant)
-        .then(|| engine.ended_at(&me, &them, ask))
-        .flatten()
-        .map(|t| t.max(0) as u64);
-    Verdict { allowed, reason, until, ended }
+    f(&|peer: &DeviceKey, ask: &Ask| {
+        if matches!(ask, Ask::Route(_)) && !own.known {
+            return Verdict::refused(Reason::NoGrant);
+        }
+        let them = access_store::device_id(peer);
+        let (allowed, reason) = engine.decide(&me, &them, ask);
+        // Only an allow can end, and only a refusal for want of a grant can
+        // have ended: neither query runs for the other answer.
+        let until = allowed
+            .then(|| engine.grant_until(&me, &them, ask))
+            .flatten()
+            .filter(|t| *t != tunlion_access::FOREVER)
+            .map(|t| t.max(0) as u64);
+        let ended = (!allowed && reason == Reason::NoGrant)
+            .then(|| engine.ended_at(&me, &them, ask))
+            .flatten()
+            .map(|t| t.max(0) as u64);
+        Verdict { allowed, reason, until, ended }
+    })
 }
 
 /// The device key this link authenticated, or `None`.
@@ -427,6 +881,27 @@ pub fn held_until_in_dir(
     let ps = PersistentAccessStore::open(config_dir).ok()?;
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
+}
+
+/// [`held_until_in_dir`] for many `(subject, verb)` pairs from one opened
+/// store: one engine answers them all, in order. A listing that asks for
+/// every device it shows opened and verified the whole store, and built the
+/// engine, once per answer. Pure over the opened store.
+pub fn held_until_many(
+    ps: &PersistentAccessStore,
+    self_key: DeviceKey,
+    queries: &[(DeviceKey, Verb)],
+    clock_now: u64,
+) -> Vec<Option<Option<u64>>> {
+    with_decider(ps.store(), ps.local_state(), &self_key, clock_now, &OwnAddrs::default(), |decide| {
+        queries
+            .iter()
+            .map(|(subject, verb)| {
+                let v = decide(subject, &use_ask(*verb));
+                v.allowed.then_some(v.until)
+            })
+            .collect()
+    })
 }
 
 /// Does the store in `config_dir` hold any grant of a shell that could name
@@ -920,6 +1395,174 @@ mod tests {
         // ...but never a port on localhost (rule 6): that needs a published
         // service and a grant.
         assert_eq!(m.ask(&Ask::Connect(Service::Loopback(22))), Verdict::refused(Reason::Expose));
+    }
+
+    /// What an own device says of its lockdown is information only: it
+    /// changes no decision here, about it or anyone else.
+    #[test]
+    fn a_siblings_claimed_lockdown_changes_no_decision() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let before = [m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))];
+        crate::lockdown_remote::note_state("ag-peer", &crate::petname::key_name(&m.peer), true);
+        crate::lockdown_remote::note_state("ag-me", &crate::petname::key_name(&m.me), true);
+        assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
+    }
+
+    /// Lockdown wins over every grant on this device but files, and leaves
+    /// what this device asks of others alone. Per test thread (see LOCKDOWN_T).
+    #[test]
+    fn lockdown_refuses_everything_but_files() {
+        let mut m = Mesh::new();
+        for v in [ObjVerb::Shell, ObjVerb::Folders, ObjVerb::Files] {
+            m.grant(GrantVerb::Use(v));
+        }
+        assert!(m.ask(&use_ask(Verb::Shell)).allowed && m.ask(&connect_ask(22)).allowed);
+        set_lockdown(true);
+        let gen = lockdown_generation();
+        let got: Vec<Verdict> =
+            [use_ask(Verb::Shell), use_ask(Verb::Folders), connect_ask(22), use_ask(Verb::Files)].iter().map(|a| m.ask(a)).collect();
+        set_lockdown(false);
+        assert_ne!(gen, lockdown_generation(), "turning it off moves the generation");
+        for v in &got[..3] {
+            assert_eq!(*v, Verdict::refused(Reason::Lockdown));
+        }
+        assert!(got[3].allowed, "files still allowed: {:?}", got[3]);
+        assert_eq!(Verdict::refused(Reason::Lockdown).text("shell"), "shell refused: this device is in lockdown");
+        assert!(m.ask(&use_ask(Verb::Shell)).allowed, "lockdown off: the grant counts again");
+    }
+
+    /// Lockdown off takes the owner's approval: a settings-file edit to off
+    /// (or removing the latch) is ignored; after the approval it clears. A
+    /// challenge is good once (a replayed approval finds it gone) and only
+    /// if this process issued it.
+    #[test]
+    fn lockdown_off_takes_an_approval_and_a_challenge_is_single_use() {
+        let dir = std::env::temp_dir().join(format!("ld-approve-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("config");
+        std::fs::write(&config, "lockdown on\n").unwrap();
+        set_lockdown_file(config.clone());
+        set_lockdown(true);
+        assert!(latch_path_for(&config).exists(), "turning it on leaves the latch");
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        let _ = std::fs::remove_file(latch_path_for(&config));
+        refresh_lockdown();
+        let after_edit = lockdown();
+        approve_lockdown_off();
+        let after_approval = lockdown();
+        let nonce = new_lockdown_challenge().expect("a challenge");
+        let first = take_lockdown_challenge(&nonce, None);
+        let replay = take_lockdown_challenge(&nonce, None);
+        let foreign = take_lockdown_challenge(&[7; 32], None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(after_edit, "a file edit and a removed latch leave lockdown on");
+        assert!(!after_approval, "the approval clears it");
+        assert!(first && !replay && !foreign, "single use, and only what this process issued");
+        assert_ne!(lockdown_off_message(&nonce, &[1; 32]), lockdown_off_message(&nonce, &[2; 32]));
+    }
+
+    /// A challenge is usable only by the requester it was issued to (the link
+    /// that asked, or this device), and checking it uses nothing up.
+    #[test]
+    fn a_challenge_is_bound_to_its_requester() {
+        let nonce = new_lockdown_challenge_for("link-a", "link-a").expect("a challenge");
+        assert!(lockdown_challenge_pending(&nonce, Some("link-a")));
+        assert!(lockdown_challenge_pending(&nonce, Some("link-a")), "a check spends nothing");
+        assert!(!lockdown_challenge_pending(&nonce, Some("link-b")));
+        assert!(!lockdown_challenge_pending(&nonce, None));
+        assert!(!take_lockdown_challenge(&nonce, Some("link-b")), "another link cannot use it");
+        assert!(!take_lockdown_challenge(&nonce, None), "nor this device");
+        assert!(take_lockdown_challenge(&nonce, Some("link-a")));
+        assert!(!take_lockdown_challenge(&nonce, Some("link-a")), "single use");
+        let local = new_lockdown_challenge().expect("a challenge");
+        assert!(!take_lockdown_challenge(&local, Some("link-a")), "a sibling cannot use this device's own");
+        assert!(take_lockdown_challenge(&local, None));
+    }
+
+    /// An approval that races `set lockdown on` is spent when lockdown is
+    /// (re)applied: a later edit to off does not use it.
+    #[test]
+    fn an_approval_racing_lockdown_on_is_spent() {
+        let dir = std::env::temp_dir().join(format!("ld-race-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("config");
+        std::fs::write(&config, "lockdown on\n").unwrap();
+        set_lockdown_file(config.clone());
+        set_lockdown(true);
+        // The approval lands while the file still says on (the race): the
+        // read that follows reapplies lockdown and spends the approval.
+        approve_lockdown_off();
+        let still_on = lockdown();
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        let _ = std::fs::remove_file(latch_path_for(&config));
+        refresh_lockdown();
+        let after_edit = lockdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(still_on, "the file still said on");
+        assert!(after_edit, "a later edit to off finds no approval left");
+    }
+
+    /// Pending challenges are never evicted. A sibling gets at most two at
+    /// once; siblings together at most half the table; this device keeps the
+    /// other half, so no sibling can block an unlock here or elsewhere.
+    #[test]
+    fn a_burst_of_challenges_never_evicts_a_pending_one() {
+        let mut table = Vec::new();
+        let first = issue_challenge(&mut table, None).expect("a local challenge");
+        assert!(issue_challenge(&mut table, Some(("sib", "sib"))).is_some());
+        assert!(issue_challenge(&mut table, Some(("sib", "sib"))).is_some());
+        assert!(issue_challenge(&mut table, Some(("sib", "sib"))).is_none(), "two per sibling");
+        let mut siblings = 2;
+        let mut n = 0;
+        while issue_challenge(&mut table, Some((&format!("other-{n}"), &format!("other-{n}")))).is_some() {
+            siblings += 1;
+            n += 1;
+        }
+        assert_eq!(siblings, MAX_REMOTE, "siblings share half the table");
+        assert!(issue_challenge(&mut table, None).is_some(), "this device still gets its own");
+        let mut local = 2;
+        while issue_challenge(&mut table, None).is_some() {
+            local += 1;
+        }
+        assert_eq!(local, MAX_CHALLENGES - MAX_REMOTE);
+        assert!(table.iter().any(|(c, _, _, _)| *c == first), "the owner's pending challenge survived the burst");
+    }
+
+    /// A restart after the latch and the settings line were both removed, with
+    /// the journal's last word "on" (no approval followed), starts in
+    /// lockdown again; after an approved off it does not.
+    #[test]
+    fn a_restart_with_the_latch_and_file_gone_relatches_from_the_journal() {
+        let dir = std::env::temp_dir().join(format!("ld-journal-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let config = dir.join("config");
+        std::fs::write(&config, "lockdown off\n").unwrap();
+        std::fs::write(journal_path_for(&config), "on 1\n").unwrap();
+        set_lockdown_file(config.clone());
+        let relatched = latch_path_for(&config).exists() && lockdown();
+        approve_lockdown_off();
+        set_lockdown_file(config.clone());
+        let after_off = lockdown();
+        let last = journal_last(&config);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(relatched, "the journal's last 'on' puts the latch back");
+        assert!(!after_off, "an approved off is not undone");
+        assert_eq!(last.as_deref(), Some("off"));
+    }
+
+    /// A lockdown that begins while a served session is busy in another
+    /// branch (not waiting on its recheck) is still seen at its next wait: the
+    /// watch keeps the change, where a bare notify would have been lost.
+    #[tokio::test]
+    async fn a_session_busy_elsewhere_still_sees_lockdown_begin() {
+        let mut session = ServedSession::begin();
+        // Busy elsewhere: nobody is waiting while lockdown begins and ends.
+        set_lockdown(true);
+        set_lockdown(false);
+        tokio::time::timeout(std::time::Duration::from_millis(200), session.lockdown_began())
+            .await
+            .expect("the session saw the lockdown that began while it was busy");
     }
 
     #[test]

@@ -413,6 +413,12 @@ pub(crate) async fn apply_reconfigure(
         // auto-extract is re-read on every received file (finalize_incoming), so
         // it is already live; nothing to mutate here.
         "auto-extract" => true,
+        // Lockdown takes effect at once: the gates' next decision and every
+        // live session's next recheck see it.
+        "lockdown" => {
+            filament_peerloop::access_gate::refresh_lockdown();
+            true
+        }
         "name" => {
             // Re-announce presence with the fresh name. Same uid + room, so peers
             // update the label without minting a new presence identity (no ghost).

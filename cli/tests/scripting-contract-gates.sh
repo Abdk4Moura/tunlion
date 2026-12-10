@@ -507,7 +507,7 @@ print(d.get("code","") if d.get("event")=="code" else "")' "$3" 2>/dev/null)
   done
 }
 
-say "K6b: add --for device --via code --json on an owner device: the joiner becomes one of its devices"
+say "K6b: add --for device --via code --json on a primary device: the joiner becomes one of its devices"
 DK6B="$WORK/cfg-K6b"; mkdir -p "$DK6B"
 k_add laptop6b device "$WORK/k6b.json"
 [ -n "$KCODE" ] && env TUNLION_CONFIG_DIR="$DK6B" timeout 60 "$BIN" --server "$SERVER" join "$KCODE" -y >"$WORK/k6b-join.log" 2>&1
