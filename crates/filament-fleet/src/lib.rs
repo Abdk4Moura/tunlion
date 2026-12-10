@@ -85,6 +85,15 @@ pub fn verify_hello(
     bind_cert_to_possession(&cert, ann.pubkey, my_owner_pub, now, name)
 }
 
+/// The device key a `fleet-hello` proves on THIS link (its announce, bound to
+/// `cb`), whatever owner its certificate names. It admits nothing: a caller
+/// uses it only to ask whether its own access mesh already counts that key.
+pub fn hello_link_key(v: &Value, cb: &[u8]) -> Result<[u8; 32]> {
+    let ann = Announce::from_json(&v["announce"])?;
+    ann.verify(cb)?;
+    Ok(ann.pubkey)
+}
+
 /// The non-crypto half, split out so the binding rule is unit-testable without
 /// forging signatures over a channel binding.
 fn bind_cert_to_possession(

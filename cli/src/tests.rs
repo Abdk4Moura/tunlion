@@ -5411,8 +5411,11 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", announce, 1, Some("is_own_device(")),
         // One-shot FleetSession hello verdict.
         ("crates/filament-fleet/src/session.rs", hello, 1, Some("own_device")),
-        // Inside verify_hello itself: the hello's own announce.
-        ("crates/filament-fleet/src/lib.rs", announce, 1, None),
+        // Inside verify_hello itself: the hello's own announce; and in
+        // hello_link_key, which admits nothing (it only names the key a hello
+        // proved on its link, for the access-mesh vouching lookup, asked only
+        // for another owner's hello, so never this device's own key).
+        ("crates/filament-fleet/src/lib.rs", announce, 2, None),
         // Test-only occurrences.
         ("crates/filament-peerloop/src/recv/fleet_rv.rs", announce, 1, None),
         ("crates/filament-overlay/src/lib.rs", announce, 3, None),

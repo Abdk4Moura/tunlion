@@ -848,6 +848,28 @@ pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey
     hits.next().is_none().then_some(first)
 }
 
+/// Whether this device's access mesh vouches for `peer`: both this device and
+/// `peer` are current members (enrolled with owner proof, or admitted by a
+/// join key and in the mesh), and neither is cut. A device in no mesh vouches
+/// for nobody.
+pub fn mesh_vouches(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> bool {
+    let Some(me) = local_device else { return false };
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let member = |d: &DeviceKey| {
+        let id = device_id(d);
+        engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_join(&id).is_some() && engine.in_mesh(&id)))
+    };
+    member(me) && member(peer)
+}
+
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
 pub fn is_owner_enrolled(
     store: &Store,

@@ -271,6 +271,27 @@ impl RecvLoop<'_> {
             &pid,
             ports.identity.fleet_rv().as_deref(),
         );
+        // Asked only for another owner's hello on a fleet-shaped link: does
+        // this device's access mesh count the key the hello proved on THIS
+        // link? (Never for this owner's hello, whose handling is unchanged.)
+        let mesh_vouched = sibling_link
+            && cross_owner
+            && hello_cbs.iter().find_map(|cb| fleet::hello_link_key(&v, cb).ok()).is_some_and(|peer| {
+                let dir = host.config_dir();
+                !dir.as_os_str().is_empty()
+                    && crate::access_store::PersistentAccessStore::exists(&dir)
+                    && access_cache
+                        .with_store(&dir, |ps| {
+                            Ok(crate::access_store::mesh_vouches(
+                                ps.store(),
+                                host.device_pubkey_bytes().as_ref(),
+                                ps.local_state(),
+                                &peer,
+                                crate::access_store::now_utc_secs(),
+                            ))
+                        })
+                        .unwrap_or(false)
+            });
         match (cb, owner) {
             (Some(cb), Some(owner)) => {
                 let now_s = identity::now_secs();
@@ -774,11 +795,28 @@ impl RecvLoop<'_> {
                             ok.device_pub,
                         );
                     }
+                    // Another owner's device that this device's access mesh
+                    // counts (a key member, or the mesh's own devices seen
+                    // from a key member): the mesh vouches for the link, not
+                    // the fleet. Nothing is admitted; the link stays.
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
+                        == crate::recv::fleet::RejectedHello::KeepForMesh =>
+                    {
+                        log.say_folded(&format!(
+                            "a device of another owner ({}) is connected through your mesh: it stays connected as a member of the mesh, not as one of your devices",
+                            &claimed_dev
+                        ));
+                        fleet_hello_note(
+                            log.as_ref(),
+                            fleet_trace.as_deref(),
+                            &format!("fhello-verdict {fhello_ctx} outcome=kept-for-mesh why={:?}", e.to_string()),
+                        );
+                    }
                     // A paired link carries its own, pairwise, authority: a
                     // hello that is not this owner's (a device of another
                     // owner, paired by code, answers every nonce) admits
                     // nothing and ends nothing there.
-                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
                         == crate::recv::fleet::RejectedHello::Ignore =>
                     {
                         log.debug(&format!("fleet-hello from {pid} ignored on a paired link: {e}"));
@@ -791,7 +829,7 @@ impl RecvLoop<'_> {
                             ),
                         );
                     }
-                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner)
+                    Err(e) if crate::recv::fleet::rejected_hello_action(sibling_link, cross_owner, mesh_vouched)
                         == crate::recv::fleet::RejectedHello::Unadmit =>
                     {
                         log.debug(&format!("fleet-hello from {pid} failed on a paired link; its fleet standing ends: {e}"));
