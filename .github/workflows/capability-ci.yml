@@ -869,7 +869,10 @@ jobs:
           # The test must NOT compile in release builds (cfg gate).
           # cargo test --no-run will compile it regardless, but then `cargo test`
           # will report 0 tests (all functions cfg'd out).
-          out=$(cargo test --release --test capability_harness 2>&1)
+          # A failing cargo must show its output: with the default `bash -e` the
+          # assignment alone ends the step and the reason is never printed.
+          out=$(cargo test --release --test capability_harness 2>&1) \
+            || { echo "$out" | tail -60; echo "ERROR: cargo test failed"; exit 1; }
           echo "$out"
           echo "$out" | grep -q "0 passed; 0 failed" || { echo "ERROR: test-hooks test compiled in release build!"; exit 1; }
         env:
@@ -927,8 +930,11 @@ jobs:
       - name: POLLHUP is a hangup, a half-close is not
         shell: bash
         run: |
+          # A failing cargo must show its output: with the default `bash -e` the
+          # assignment alone ends the step and the reason is never printed.
           out=$(cargo test --profile ci-test --locked -p tunlion-peerloop --lib -- --exact \
-            daemon_ctl::warm_pty_end_tests::a_closed_client_is_a_hangup_and_a_half_close_is_not 2>&1)
+            daemon_ctl::warm_pty_end_tests::a_closed_client_is_a_hangup_and_a_half_close_is_not 2>&1) \
+            || { echo "$out" | tail -60; echo "ERROR: the hangup probe test failed"; exit 1; }
           echo "$out" | tail -20
           echo "$out" | grep -q "test result: ok. 1 passed" \
             || { echo "ERROR: the hangup probe test did not run and pass exactly once"; exit 1; }
