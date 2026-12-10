@@ -1008,3 +1008,32 @@ mod tests {
         assert!(session.ended, "the decline path did not finish the session");
     }
 }
+
+/// The library's pairing driver runs this session over its ceremony.
+#[async_trait::async_trait]
+impl filament_peerloop::pair::TemporaryAccess for Session {
+    fn ceremony(&self, password: &str, nameplate: &str) -> Ceremony {
+        Session::ceremony(self, password, nameplate)
+    }
+    fn is_active(&self) -> bool {
+        Session::is_active(self)
+    }
+    fn poll_interval(&self) -> std::time::Duration {
+        Session::poll_interval(self)
+    }
+    fn code_window_line(&self) -> String {
+        Session::code_window_line(self)
+    }
+    async fn progress(&mut self, ceremony: &Ceremony, conn: &crate::conn::Conn, pid: &str) -> Result<bool> {
+        Session::progress(self, ceremony, conn, pid).await
+    }
+    async fn control(&mut self, ceremony: &Ceremony, conn: &crate::conn::Conn, pid: &str, payload: Value) -> Result<()> {
+        Session::control(self, ceremony, conn, pid, payload).await
+    }
+    async fn chunk(&mut self, sid: u32, data: Bytes) {
+        Session::chunk(self, sid, data).await
+    }
+    async fn shutdown(&mut self) {
+        Session::shutdown(self).await
+    }
+}
