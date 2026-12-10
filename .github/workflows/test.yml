@@ -156,7 +156,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" mold clang
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -338,7 +338,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
+          command -v mold >/dev/null && command -v clang >/dev/null || { bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -513,7 +513,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
+          command -v mold >/dev/null && command -v clang >/dev/null || { bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -688,7 +688,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
+          command -v mold >/dev/null && command -v clang >/dev/null || { bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -1161,7 +1161,7 @@ jobs:
             ${{ runner.os }}-cargo-registry-
       - name: musl toolchain
         if: ${{ needs.changes.outputs.rust != 'false' && (contains(matrix.target, 'musl')) }}
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" musl-tools
       - if: ${{ needs.changes.outputs.rust != 'false' }}
         run: rustup target add ${{ matrix.target }}
       # Pull requests build the light `pr-build` profile (no LTO, 256 codegen
@@ -1334,7 +1334,7 @@ jobs:
             ${{ runner.os }}-cargo-registry-
       - name: musl toolchain
         if: ${{ contains(matrix.target, 'musl') }}
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" musl-tools
       - run: rustup target add ${{ matrix.target }}
       # Same environment as the matching `build (<target>)` step, so the
       # cache keys match what a PR computes.

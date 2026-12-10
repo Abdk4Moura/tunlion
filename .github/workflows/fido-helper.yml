@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build dependencies
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" libdbus-1-dev libudev-dev pkg-config
       - name: Build the helper and the software key
         run: |
           set -euo pipefail
@@ -59,7 +59,7 @@ jobs:
         run: |
           set -euo pipefail
           # The hosted runner's kernel keeps uhid in the extra modules package.
-          sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+          CI_APT_TRIES=1 bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" "linux-modules-extra-$(uname -r)" || true
           sudo modprobe uhid
           ls -l /dev/uhid
           mkdir -p vk

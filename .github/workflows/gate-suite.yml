@@ -283,7 +283,7 @@ jobs:
       # mold+clang accelerate linking the binaries.
       - name: Install fast linker (mold)
         run: |
-          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
+          command -v mold >/dev/null && command -v clang >/dev/null || { bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       # Only main saves this cache: a PR-scoped entry can be read by no other
@@ -499,7 +499,7 @@ jobs:
       # trap; ask-tty drives a real terminal in tmux. (mold+clang moved to the
       # build job with the build.)
       - name: Install FUSE and tmux
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq fuse3 tmux
+        run: bash "$GITHUB_WORKSPACE/scripts/ci-apt.sh" fuse3 tmux
 
       # Every script is named explicitly and its gate count asserted. An exit
       # code alone is not enough: `bad` only increments a counter, so a script
