@@ -201,10 +201,6 @@ impl ProofFor {
 struct Proof {
     run: bridge::owner_ask::ProofRun,
     what: ProofFor,
-    /// Touch ID chosen over the phone: its ask is withdrawn as soon as the
-    /// run reports it, and the same run goes on to Touch ID (v1.2, 2).
-    skip_phone: bool,
-    withdrawn: bool,
 }
 
 impl State {
@@ -1745,16 +1741,22 @@ fn start_proof(c: &Ctx, what: ProofFor, skip_phone: bool) {
             return;
         }
     };
+    // Touch ID chosen over the phone: the person's own choice goes to the run
+    // on its stdin, so it withdraws its ask and goes on to Touch ID itself.
+    // (A withdraw sent over the wire, `requests deny`, ends the run.)
+    if skip_phone {
+        run.choose_next_proof();
+    }
     {
         let mut s = c.st.borrow_mut();
-        // With Touch ID chosen, no asking row: the ask is withdrawn at once.
+        // With Touch ID chosen, no asking row: the run drops its ask at once.
         s.phone_for = if skip_phone { String::new() } else { what.place() };
         s.phone_ask = None;
         s.last_proof = Some(what.clone());
         if let ProofFor::Lock(d) = &what {
             s.lock_busy = Some(d.clone());
         }
-        s.proof = Some(Proof { run, what, skip_phone, withdrawn: false });
+        s.proof = Some(Proof { run, what });
     }
     if let Some(ui) = c.ui.upgrade() {
         render(&ui, &c.st.borrow());
@@ -1798,29 +1800,7 @@ fn read_asks(c: &Ctx) {
                 s.asks_mine = bridge::owner_ask::rows(&v);
                 s.phone_ok = bridge::owner_ask::phone_offered(&v);
             }
-            // Touch ID chosen: withdraw the run's own ask (the id it
-            // announced, nothing else) once it shows; the run goes on to
-            // Touch ID.
-            let own = s.phone_ask.as_ref().map(|a| a.ask_id.clone());
-            let deny = match s.proof.as_mut() {
-                Some(p) if p.skip_phone && !p.withdrawn => {
-                    let id = own;
-                    if let Some(p) = s.proof.as_mut()
-                        && id.is_some()
-                    {
-                        p.withdrawn = true;
-                    }
-                    id.and_then(|i| bridge::owner_ask::withdraw_argv(&i))
-                }
-                _ => None,
-            };
             drop(s);
-            if let Some(argv) = deny {
-                std::thread::spawn(move || {
-                    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-                    let _ = common::run_cli(&a, Duration::from_secs(10));
-                });
-            }
             if let Some(ui) = c2.ui.upgrade() {
                 render_phone(&ui, &c2.st.borrow());
             }

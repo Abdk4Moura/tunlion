@@ -305,12 +305,6 @@ pub mod owner_ask {
         report["phone_available"].as_bool() == Some(true)
     }
 
-    /// Withdraw an ask as its asker (v1.2): the same `--json` run then goes
-    /// on to the next proof (Touch ID or Windows Hello, then a security key).
-    pub fn withdraw_argv(ask_id: &str) -> Option<Vec<String>> {
-        (ask_id.len() == 64 && ask_id.chars().all(|c| c.is_ascii_hexdigit())).then(|| vec!["requests".into(), "deny".into(), "--".into(), ask_id.into()])
-    }
-
     /// An owner action that may wait on the phone: running, cancellable.
     /// Cancel closes the CLI's stdin first (on every OS the CLI then
     /// withdraws its ask and exits, v1.2, 4), and ends it only if it is still
@@ -393,6 +387,17 @@ pub mod owner_ask {
         /// Its exit and everything it said, once it ended.
         pub fn done(&self) -> Option<(Option<i32>, String)> {
             self.rx.try_recv().ok()
+        }
+
+        /// The person chose the next proof (Touch ID or Windows Hello) over
+        /// the phone: one line on the run's stdin, which the CLI takes as the
+        /// person's own choice (never a withdraw over the wire, which ends the
+        /// run). The run withdraws its ask and goes on to the OS prompt.
+        pub fn choose_next_proof(&self) {
+            use std::io::Write;
+            if let Some(w) = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+                let _ = w.write_all(b"next-proof\n").and_then(|_| w.flush());
+            }
         }
 
         /// Close the run's stdin first (the CLI withdraws its ask and exits,
@@ -490,8 +495,6 @@ mod tests {
         let cur = owner_ask::mine(&rows, Some(&asked)).unwrap();
         assert_eq!((cur.number, cur.open(), cur.second_line.as_str()), (42, true, ""));
         assert!(!cur.line.contains("Esc"), "the card's words, never the terminal's: {}", cur.line);
-        assert_eq!(owner_ask::withdraw_argv(&"a".repeat(64)).unwrap(), ["requests", "deny", "--", &"a".repeat(64)]);
-        assert!(owner_ask::withdraw_argv("-x").is_none());
         assert!(owner_ask::mine(&rows, None).is_none(), "no row before the run announced its ask");
         assert!(owner_ask::phone_offered(&report));
         assert!(!owner_ask::phone_offered(&json!({})));
