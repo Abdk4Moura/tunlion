@@ -254,7 +254,9 @@ fn refs(o: &Object, signer: &PublicKey) -> Vec<Ref> {
         Object::Unfreeze { freeze: h } | Object::Revoke { grant: h } | Object::Answer { request: h, .. } => {
             vec![Ref::Object(*h)]
         }
-        Object::Pair { .. } | Object::Publish { .. } | Object::History { .. } => me().into_iter().collect(),
+        Object::Pair { .. } | Object::Publish { .. } | Object::History { .. } | Object::OwnerAsk { .. } => {
+            me().into_iter().collect()
+        }
         Object::Grant(g) | Object::Request { grant: g, .. } => grant_target(&g.target).into_iter().collect(),
         Object::AuthKey { key_id, .. } | Object::Redeem { key_id, .. } | Object::KeyRevoke { key_id, .. } => {
             vec![Ref::AuthKey(*key_id)]

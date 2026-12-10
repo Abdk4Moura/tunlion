@@ -324,6 +324,77 @@ impl RecvLoop<'_> {
                 }
                 Step::Proceed
             }
+            // "Ask my phone": owner asks and their replies, between proven
+            // same-owner siblings only, each checked against the link's
+            // proven device key (owner_ask/link.rs). They open nothing.
+            Some(crate::owner_ask::link::ASK)
+            | Some(crate::owner_ask::link::WITHDRAW)
+            | Some(crate::owner_ask::link::REPLY)
+            | Some(crate::owner_ask::link::ACK) => {
+                use crate::owner_ask::link;
+                let sibling = self.fleet.fleet_verified.contains(&pid)
+                    && self.conn.link(&pid).is_some_and(|l| l.fleet_admitted());
+                let peer = self.conn.link(&pid).and_then(crate::access_gate::peer_device_key);
+                let (Some(peer), Some(me), true) = (peer, self.host.device_pubkey_bytes(), sibling) else {
+                    return Ok(Step::Proceed);
+                };
+                // A per-link budget, and repeats and floods settled in
+                // memory, before any store work; the store work itself runs
+                // off this loop.
+                if !link::admit_frame(&peer) {
+                    return Ok(Step::Proceed);
+                }
+                let dir = self.host.config_dir();
+                let kind = v["type"].as_str().unwrap_or_default().to_string();
+                let mut ask_id = None;
+                if kind == link::ASK {
+                    match link::admit_ask(&peer, &v) {
+                        link::Admit::Go(id) => ask_id = Some(id),
+                        link::Admit::Drop(_) => return Ok(Step::Proceed),
+                        link::Admit::Flood(n) => {
+                            let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
+                            self.log.say(&format!("owner asks from {who}: past the bound, counted ({n} more)"));
+                            let _ = tokio::task::spawn_blocking(move || link::note_flood(&dir, &peer, n)).await;
+                            return Ok(Step::Proceed);
+                        }
+                    }
+                }
+                let host = self.host.clone();
+                let v = v.clone();
+                let work = tokio::task::spawn_blocking(move || -> (Option<Value>, Option<&'static str>) {
+                    match kind.as_str() {
+                        link::ASK => {
+                            let sign = |m: &[u8]| host.device_sign_bytes(m).ok();
+                            let title = |a: &tunlion_objects::Signed| {
+                                crate::owner_ask::phone_card(&dir, &me, a, 0).ok().map(|c| c.title)
+                            };
+                            let (back, outcome) = link::on_ask(&dir, &me, &peer, &v, &sign, &title);
+                            (back, Some(outcome))
+                        }
+                        link::WITHDRAW => {
+                            link::on_withdraw(&dir, &peer, &v);
+                            (None, None)
+                        }
+                        link::REPLY => (link::on_reply(&dir, &me, &peer, &v), None),
+                        _ => {
+                            link::on_ack(&dir, &peer, &v);
+                            (None, None)
+                        }
+                    }
+                });
+                let Ok((back, outcome)) = work.await else { return Ok(Step::Proceed) };
+                if let (Some(id), Some(o)) = (ask_id, outcome) {
+                    link::settle_ask(&peer, &id, o);
+                }
+                if let Some(outcome) = outcome.filter(|o| *o != "duplicate") {
+                    let who = self.conn.link_peer_name(&pid).unwrap_or_else(|| "a device".into());
+                    self.log.say(&format!("owner ask from {who}: {outcome}"));
+                }
+                if let (Some(frame), Some(t)) = (back, self.conn.transport_of(&pid)) {
+                    let _ = t.send_control(&frame).await;
+                }
+                Step::Proceed
+            }
             Some(crate::lockdown_remote::CHALLENGE) => {
                 crate::lockdown_remote::complete(&pid, crate::lockdown_remote::CHALLENGE, v);
                 Step::Proceed

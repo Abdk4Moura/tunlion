@@ -123,6 +123,46 @@ impl CoreSession {
         crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
     }
 
+    /// "Ask my phone": every ask on this phone now (its cards, flood rows and
+    /// notifications), with every sentence built by the core. Cheap; the
+    /// service refetches it when `owner_ask_generation` moves.
+    pub fn owner_asks(&self, utc_offset_minutes: i32) -> Result<crate::OwnerAsks, CoreError> {
+        crate::owner_ask::asks(self.inner.config_dir(), utc_offset_minutes)
+    }
+
+    /// Moves whenever anything `owner_asks` returns changes. Poll it every 2 s.
+    pub fn owner_ask_generation(&self) -> u64 {
+        crate::owner_ask::generation(self.inner.config_dir())
+    }
+
+    /// The card or its notification for `ask_id` is on screen: the asker is
+    /// told its request is being shown.
+    pub fn mark_owner_ask_shown(&self, ask_id: String) -> Result<(), CoreError> {
+        crate::owner_ask::mark_shown(self.inner.config_dir(), &ask_id)
+    }
+
+    /// The person's answer to the card `ask_id`. `accept` with the number the
+    /// asker shows: the strong-biometric prompt (the card's title, sub and
+    /// detail), then the chip key signs exactly the asked change. A wrong
+    /// number or a decline: this phone's signed decline, no prompt. Blocking:
+    /// call it off the UI thread. `line` is the result to show, word for word.
+    pub fn answer_owner_ask(&self, ask_id: String, number: u8, accept: bool) -> Result<crate::OwnerAskAnswer, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_ask::answer(self.inner.config_dir(), &ask_id, number, accept, signer.as_ref())
+    }
+
+    /// The last 30 days of asks on this phone, newest first. Local only.
+    pub fn owner_ask_history(&self, utc_offset_minutes: i32) -> Result<Vec<crate::OwnerAskHistoryRow>, CoreError> {
+        crate::owner_ask::history(self.inner.config_dir(), utc_offset_minutes)
+    }
+
+    /// The flood row's freeze: the chip key signs `Freeze { device_key }`
+    /// after its prompt. Returns the result line to show.
+    pub fn owner_freeze_device(&self, device_key: String) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_ask::freeze_device(self.inner.config_dir(), &device_key, signer.as_ref())
+    }
+
     pub fn status(&self) -> Result<Status, CoreError> {
         self.inner.status()
     }
