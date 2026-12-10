@@ -137,10 +137,26 @@ wrong_code() {
   init_pair || return
   start_host "$WORK/host2.log" || { bad "host never showed a code"; return; }
   local wrong="wrong-code-9999"
-  if asB env TUNLION_TRANSPORTS=lan "$BIN" --server "$SERVER" join "$wrong" --nearby >"$WORK/join2.log" 2>&1; then
+  # A joiner with a wrong code does not exit when the host refuses it: it
+  # keeps listening for another nearby host until the code's lifetime
+  # (CODE_TTL, 600 s) runs out, so that a bad nearby device cannot end a
+  # search before the right one is heard. Waiting that out made this arm
+  # about 600 of this script's 654 s, and all it then checked was a
+  # non-zero exit. The bound is the gate's own `timeout 60`; the product
+  # is unchanged. Within it the gate now requires positive evidence of a
+  # refusal: the host logged a failed pairing attempt, the joiner logged
+  # that the candidate rejected its code, and the join did not exit 0.
+  # The storage check below (nothing stored on either side) is unchanged.
+  local jrc=0
+  asB env TUNLION_TRANSPORTS=lan TUNLION_LOG=debug timeout 60 "$BIN" --server "$SERVER" join "$wrong" --nearby >"$WORK/join2.log" 2>&1 || jrc=$?
+  if [ "$jrc" = 0 ]; then
     bad "a wrong code was accepted"
+  elif ! grep -aq "pairing attempt failed" "$WORK/host2.log"; then
+    bad "wrong code: the host logged no refused pairing attempt within 60 s (join exit $jrc): $(tail -3 "$WORK/host2.log" | tr '\n' ' ')"
+  elif ! grep -aq "candidate rejected the code" "$WORK/join2.log"; then
+    bad "wrong code: the joiner never saw the host reject its code within 60 s (join exit $jrc): $(tail -3 "$WORK/join2.log" | tr '\n' ' ')"
   else
-    ok "wrong code refused"
+    ok "wrong code refused: the host refused the attempt, the joiner saw the rejection, join exit $jrc (not 0)"
   fi
   if grep -aq 'boxa' "$DB/devices.json" 2>/dev/null || grep -aq 'boxb' "$DA/devices.json" 2>/dev/null; then
     bad "a wrong code stored a device"

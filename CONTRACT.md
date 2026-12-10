@@ -1471,7 +1471,11 @@ device's local settings or switches.
   claim is never contact; a member signs only after a whole window awake
   and online (SLEEP-SAFE); a `Left` dated ahead of the receiver's clock is
   refused, and no device's signed time moves the trusted floor
-  (NO-TIME-WARP). Use counts are settled in the order each device first held
+  (NO-TIME-WARP). A departure record ends only the membership of the device
+  it names: another device's departure changes nothing about this one
+  (NO-COLLATERAL). A device without a working clock that is held at its floor
+  does not age a stamp kept at that floor, so its departures wait until the
+  floor moves (liveness only). Use counts are settled in the order each device first held
   the redemptions, so a redemption held later never displaces a device already
   admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
   carries owner powers.
@@ -1575,9 +1579,15 @@ device, how long, and a note.
   asks the target, over the authenticated link, for a challenge; the target
   issues one only to a proven same-owner sibling, the owner approves at their
   own device (the prompt names "turn lockdown off on <name>"), and the target
-  verifies the approval against its own owner credentials, as above. Each
-  device tells its proven same-owner siblings, and nobody else, whether it is
-  locked down; `tunlion devices` shows it, and no access decision reads it.
+  verifies the approval against its own owner credentials, as above. The
+  frames carry `v: 2` and a request `id` the answer echoes; an answer with no
+  id, an id nobody on that link asked for, or another version is dropped. A
+  challenge is bound to the link that drew it, and an approval uses it up only
+  once its signature verified. Success is the target's own answer naming the
+  key the link proved and its lockdown now off, never the mere absence of a
+  refusal. Each device tells its proven same-owner siblings, and nobody else,
+  whether it is locked down; `tunlion devices` shows it while the link to
+  that sibling lasts, and no access decision reads it.
   Without a terminal it is refused with prose. A restart finds the latch, or
   failing that the lockdown journal's last "on" with no approved "off" after
   it, and starts in lockdown. Limit: a process running as the user that stops

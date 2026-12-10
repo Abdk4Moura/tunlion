@@ -90,6 +90,8 @@ relation redeem_obj(D:device, R:device, T:time) # Redeem of D recorded (signed) 
 relation holds_redeem(V:device, D:device, R:device, T:time)
 relation evicted(V:device, D:device)    # membership ended by a peer departure record
 relation evicted_by(V:device, D:device, S:device, T:time) # ghost: which record did it
+relation evicted_at(V:device, D:device, T:time) # ghost: the date of the record that did it
+relation held_about(V:device, D:device, T:time) # ghost: V holds a record naming D, dated T
 relation self_departed(V:device, D:device) # ended by D's own departure (signed by D)
 relation cut(V:device, D:device)        # ended by a credential-signed object
 relation cut_by(V:device, D:device, C:cred) # ghost: which credential
@@ -121,6 +123,8 @@ after init {
     holds_redeem(V,D,R,T) := false;
     evicted(V,D) := false;
     evicted_by(V,D,S,T) := false;
+    evicted_at(V,D,T) := false;
+    held_about(V,D,T) := false;
     self_departed(V,D) := false;
     cut(V,D) := false;
     cut_by(V,D,C) := false;
@@ -176,6 +180,7 @@ action observe(v:device, d:device) = {
     heard(v,d) := clk(v);
     evicted(v,d) := false;
     evicted_by(v,d,S,T) := false;
+    evicted_at(v,d,T) := false;
 }
 
 # ---------------------------------------------------------------------------
@@ -282,6 +287,7 @@ action enrol(v:device, d:device, c:cred) = {
 action deliver_left(v:device, s:device, d:device, t:time) = {
     require left_obj(s,d,t);
     holds_left(v,s,d,t) := true;
+    held_about(v,d,t) := true;
 }
 
 # A peer's departure record about D. FIX (CRITICAL-1/2/3): never about the
@@ -295,6 +301,7 @@ action evict(v:device, s:device, d:device, t:time) = {
     require win(heard(v,d), clk(v));
     evicted(v,d) := true;
     evicted_by(v,d,s,t) := true;
+    evicted_at(v,d,t) := true;
 }
 
 # D's own departure record, signed by D's key: a device is believed about itself.
@@ -417,6 +424,15 @@ invariant [no_displacement] honest(V) & admitted(V,D) -> ~surplus(V,D)
 invariant [no_future_or_backdated_left]
     honest(V) & evicted_by(V,D,S,T) -> le(T, clk(V)) & ~le(T, heard(V,D)) & holds_left(V,S,D,T)
 
+# NO-COLLATERAL: a peer departure record ends, in an honest view, only the
+# membership of the device it names. One device's departure (another runner
+# of the same key included) never ends another device's membership, nor what
+# rests on it.
+invariant [no_collateral] honest(V) & evicted_by(V,D,S,T) -> holds_left(V,S,D,T) & left_obj(S,D,T)
+# The same over the membership itself: an eviction always has the date of a
+# held record naming D (so a step that set `evicted` alone could not prove).
+invariant [no_collateral_membership] honest(V) & evicted(V,D) -> exists T. evicted_at(V,D,T) & held_about(V,D,T)
+
 # NO-TIME-WARP: nothing a device signs moves an honest view's clock beyond
 # real time plus the skew bound; only a compromised credential could.
 invariant [no_time_warp] honest(V) -> skew_ok(clk(V), rt) | cred_warp(V)
@@ -432,6 +448,9 @@ invariant [honest_left_past] honest(M) & left_obj(M,D,T) -> le(T, clk(M))
 invariant [own_left_only_on_down] honest(D) & left_obj(D,D,T) -> down(D)
 invariant [self_departed_honest] honest(D) & self_departed(V,D) -> down(D)
 invariant [evicted_has_record] honest(V) & evicted(V,D) -> V ~= D
+invariant [evicted_has_date] evicted(V,D) -> exists T. evicted_at(V,D,T)
+invariant [evicted_at_held] evicted_at(V,D,T) -> held_about(V,D,T)
+invariant [held_about_held] holds_left(V,S,D,T) -> held_about(V,D,T)
 invariant [cut_has_cred] cut(V,D) -> exists C. cut_by(V,D,C)
 invariant [cut_by_signed] cut_by(V,D,C) -> signed_cut(C)
 invariant [expired_by_clock] honest(V) & expired(V,D) -> le(expiry(D), clk(V))

@@ -244,6 +244,16 @@ impl CoreSession {
         self.inner.join_invitation(bytes, name, timeout)
     }
 
+    /// The person's answer to a join's `owner_consent` question. The app MUST
+    /// show that question word for word, with No as the default, and call
+    /// this only from the person's explicit choice: Yes gives the owner full
+    /// control of this device. `device_pub` is the join result's; an answer
+    /// for another join is refused. Yes lets this device take that owner's
+    /// mesh once it is enrolled; no forgets it.
+    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<bool, CoreError> {
+        self.inner.answer_owner(device_pub, yes)
+    }
+
     pub fn invitations(&self) -> Result<Vec<crate::CoreOutstandingInvitation>, CoreError> {
         self.inner.invitations()
     }
@@ -263,7 +273,58 @@ impl CoreSession {
     pub fn set_device_name(&self, name: String) -> Result<(), CoreError> {
         self.inner.set_device_name(name)
     }
+
+    /// Make a code that brings in one of the owner's own devices, a person,
+    /// or any device with a join key: the CLI's signed invitation for that
+    /// kind, with the CLI's defaults. Starts this device's receiver when it
+    /// is off. Blocking; call it off the UI thread. The code is a credential:
+    /// never log it.
+    pub fn make_join_code(
+        &self,
+        kind: crate::JoinCodeKind,
+        request: crate::JoinCodeRequest,
+    ) -> Result<crate::JoinCode, CoreError> {
+        self.inner.make_join_code(kind, request)
+    }
+
+    /// Where a code stands and who joined with it. Reads only.
+    pub fn join_code_status(&self, id: String) -> Result<crate::JoinCodeStatus, CoreError> {
+        self.inner.join_code_status(&id)
+    }
+
+    /// Block until the code changes, or `timeout_secs` passes (at most an
+    /// hour). Call again to keep following it. Call it off the UI thread.
+    pub fn wait_join_code(
+        &self,
+        id: String,
+        timeout_secs: u64,
+    ) -> Result<crate::JoinCodeStatus, CoreError> {
+        self.inner.wait_join_code(&id, timeout_secs)
+    }
+
+    /// Take a code back so it can never be claimed. Who already joined keeps
+    /// their access.
+    pub fn end_join_code(&self, id: String) -> Result<crate::JoinCodeStatus, CoreError> {
+        self.inner.end_join_code(&id)
+    }
+
+    /// Check typed or scanned recovery words in full (count, word list,
+    /// checksum) without restoring. Writes nothing.
+    pub fn check_recovery_phrase(&self, words: String) -> crate::RecoveryPhraseCheck {
+        let words = zeroize::Zeroizing::new(words);
+        self.inner.check_recovery_phrase(&words)
+    }
+
+    /// Restore the owner identity from the 12 recovery words (typed, or the
+    /// printed sheet's QR text) and certify this device under it, as `tunlion
+    /// id recover` does. A refusal before the identity is restored writes
+    /// nothing; see `Core::restore_identity` for the one later failure.
+    pub fn restore_identity(&self, words: String) -> Result<crate::RestoreReceipt, CoreError> {
+        let words = zeroize::Zeroizing::new(words);
+        self.inner.restore_identity(&words)
+    }
 }
+
 
 #[uniffi::export]
 impl PendingIdentity {

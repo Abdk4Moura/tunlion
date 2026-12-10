@@ -287,7 +287,23 @@ signs as a batch:
   installed, it performs the passkey ceremony itself through platform APIs.
 - The browser path depends on the `tunlion.autumated.com` origin page (or a
   self-hoster's domain); native apps and security keys do not. Open for the
-  owner: whether that origin moves to tunlion.com, the site (section 20).
+  owner: whether that origin moves to tunlion.com, the site (section 20). That
+  page is not built yet; when it is, it asks with `userVerification:
+  "required"`, because every device refuses a passkey signature that carries
+  a touch without user verification (a PIN, fingerprint or face).
+- A security key or a phone is a roaming key: a passkey held on no device,
+  added once with the phrase and usable from any device. A security key is
+  created with credProtect level 3 and its PIN; one that reports neither is
+  refused when it is added.
+- A stored, integrity-valid restriction always stands. Objects a device
+  already holds that a newer rule refuses (a passkey signature with a touch
+  but no user verification, from before that was required) do not stop its
+  store from opening: those that only take authority away (revocations,
+  removals, freezes, nevers, key revocations, departures) still count on
+  their signature, together with the key declarations their signer rests on;
+  those that grant are ignored. A credential removal that keeps keys counts
+  as a grant here. New ones arriving by gossip
+  are refused, whatever they do.
 - A device marked "only accept decisions made on this device" (opt-in, for
   shared or family machines) refuses remote grants, exceptions and remote
   nevers, but still honours freeze and removal.
@@ -914,7 +930,7 @@ verify path.
 | `AuthKey` | owner proof | key ID, public key derived from the secret, groups, uses, expiry, ephemeral |
 | `Redemption` | the joiner (with the key's secret), recorded by an owner-enrolled member | key ID, joiner's device key, member's nonce, time |
 | `KeyRevoke` | owner proof | key ID |
-| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view) | departed device's key, time (refused when ahead of the receiver's clock) |
+| `Left` | an owner-enrolled member (advisory: never counts in the departed device's own view; ends only the device it names) | departed device's key, time (refused when ahead of the receiver's clock) |
 | `Pair` | the device | outside device key, until, introduced_by |
 | `Publish` | the device | service name, port |
 | `Grant` | the target device, or owner proof | from, verb (route: CIDR prefix), target, until, intro (the `Pair` it was made under) |

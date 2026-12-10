@@ -47,6 +47,8 @@ backdated-left|    require le(t, clk(v)) & ~le(t, heard(v,d));|    require le(t,
 watch-start-once|    watch(d) := t;||sleep_safe
 refusal-is-silence|    heard(v,d) := clk(v);|    if link_up(v,d) { heard(v,d) := clk(v); }|refusal_not_silence_sign
 floor-from-any-signer|    require honest(v) & time_obj(c,t) & cred_live(v,c) & le(clk(v), t);|    require honest(v) & le(clk(v), t);|no_time_warp
+left-ends-key|    require honest(v) & holds_left(v,s,d,t) & owner_enr(v,s) & s ~= d;|    require honest(v) & owner_enr(v,s) & s ~= d & (exists E. holds_left(v,s,E,t));|no_collateral
+evicted-alone|    evicted_at(v,d,t) := true;||no_collateral_membership
 settle-by-recorder-at|# A9-FIRST-SIGHT: no action re-settles an admission after first sight.|action resettle(v:device, d:device, rd:device, td:time, e:device, re:device, te:time) = { require honest(v) & admitted(v,d) & e ~= d & holds_redeem(v,d,rd,td) & holds_redeem(v,e,re,te) & owner_enr(v,re) & le(te,td) & te ~= td; surplus(v,d) := true; } export resettle|no_displacement'
 while IFS='|' read -r name line repl prop; do
   python3 - "$here/membership.ivy" "$work/m.ivy" "$name" "$line" "$repl" <<'PY'
@@ -68,7 +70,10 @@ PY
     echo "killed  mutant $name: proof fails at $(grep ' FAIL$' "$out/mutant-$name.log" | sed 's/.*: \(.*\) \.\.\. FAIL/\1/' | sort -u | tr '\n' ' ')"
   fi
   sed '/^# SAFETY PROPERTIES/,$d' "$work/m.ivy" > "$work/mb.ivy"
-  grep "^invariant \[$prop\]" "$here/membership_current.ivy" >> "$work/mb.ivy"
+  # The headline property as stated for the current design, or, for one the
+  # current design does not violate (no_collateral), as the fixed design states it.
+  grep "^invariant \[$prop\]" "$here/membership_current.ivy" >> "$work/mb.ivy" \
+    || grep "^invariant \[$prop\]" "$here/membership.ivy" >> "$work/mb.ivy"
   ivy_check "method=bmc[$bmc_depth]" "$work/mb.ivy" > "$out/mutant-$name-trace.log" 2>&1 || true
   if grep -q 'found a counter-example' "$out/mutant-$name-trace.log"; then
     echo "        mutant $name: reachable violation of $prop (mutant-$name-trace.log)"

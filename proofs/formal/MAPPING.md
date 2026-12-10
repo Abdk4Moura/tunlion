@@ -40,17 +40,24 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   REFUSAL-IS-NOT-SILENCE (signing and counting), SLEEP-SAFE,
   OWNER-ONLY-DESTRUCTION (third-party views and the device's own identity),
   NO-DISPLACEMENT (use counts), NO-ROLLBACK (no future-dated or backdated
-  Left counts), NO-TIME-WARP, and the supporting invariants.
+  Left counts), NO-TIME-WARP, NO-COLLATERAL (a departure record ends only the
+  device it names), and the supporting invariants.
 - **Bounded (BMC depth 10):** existence claims only. (a) Against the current
   design, a trace for each of the 12 headline properties, so none is vacuous
   and the model catches the real incident. (b) Each mutant's trace. (c) The
   control: the fixed design shows no trace for any property at depth 10
   (implied by the proof; it checks that BMC is not trivially failing).
-- **Mutants:** eight single-rule reversions of the fixed design
+- **Mutants:** ten single-rule reversions of the fixed design
   (`self-left-counts`, `no-own-evidence`, `future-left`, `backdated-left`,
   `watch-start-once`, `refusal-is-silence`, `floor-from-any-signer`,
-  `settle-by-recorder-at`); each must break the unbounded proof AND give a
-  reachable trace violating its headline property.
+  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`); each must break
+  the unbounded proof AND give a reachable trace violating its headline
+  property. `no_collateral` and `no_collateral_membership` hold on the current
+  design too (the incident was not collateral), so their traces are checked
+  against the fixed design's statement. `evicted-alone` drops the record's
+  date from an eviction: the membership (`evicted`) is tied to a held record
+  naming the device (`evicted_has_date`, `evicted_at_held`), so a step that
+  sets `evicted` alone cannot prove.
 - **Not covered here:** the rank rules themselves (above). Restoration
   (Unfreeze, a re-redeem) is not modelled: it cannot violate a destruction
   property. Liveness (that a live lease IS eventually heard, or admitted) is
@@ -72,6 +79,7 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
 | `no_displacement` | An admitted device is never made a surplus use (`KEY_USED_UP`) by a later or backdated redemption of another device, in any honest view, its own included. |
 | `no_future_or_backdated_left` | A counted Left is dated no later than the viewer's clock and strictly after the viewer's last contact. |
 | `no_time_warp` | An honest view's clock stays within real time plus the skew bound, unless it accepted a time from a compromised credential. |
+| `no_collateral`, `no_collateral_membership` | A peer departure record ends, in an honest view, only the membership of the device it names: one device's departure (another runner of the same key included) never ends another device's membership. Ivy models memberships, not grants: that nothing resting on another device's membership (its grants and decisions) changes is checked by `proofs/access_model.py` (NO-COLLATERAL) and the Rust tests named in requirement 6, not by Ivy. |
 
 ## Assumptions (each is explicit in the model; quote these with the result)
 
@@ -150,6 +158,14 @@ Paths: `access/` is `crates/tunlion-access/src/`, `peerloop/` is
 5. Use counts are settled at first sight by each judge and persisted: once a
    device is admitted, no later-arriving redemption (whatever its `at`)
    makes it surplus.
+6. A departure record is judged only for the device it names
+   (`access/engine.rs` `departure_end`, the `device == d` filter): it ends no
+   other device's membership, and no decision about another device changes
+   with it. Checked by `proofs/access_model.py` (NO-COLLATERAL, mutant
+   `left-ends-key`) and the tests
+   `a_departure_record_about_one_device_changes_nothing_about_another`
+   (engine) and `another_runner_s_departure_changes_nothing_here` (real
+   ingest).
 
 ## The incident, as found by the tool
 
