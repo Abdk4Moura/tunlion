@@ -870,6 +870,38 @@ pub fn is_owner_enrolled(
     engine.owner_enrolled(&device_id(peer))
 }
 
+/// Every device enrolled with owner proof, live and not cut, in `store`, in
+/// key order: the owner's devices as the signed objects say, whichever
+/// device signed the `Enrol` (an approval on the phone, `enrol` on the Mac).
+pub fn owner_enrolled_devices(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    clock_now: u64,
+) -> Vec<DeviceKey> {
+    let now = effective_now(clock_now, store, local_device, local_state);
+    let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
+    let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
+    let named: BTreeSet<DeviceKey> = store
+        .of_kind(Kind::Enrol)
+        .filter_map(|(_, s)| match &s.object {
+            Object::Enrol { device, .. } => Some(*device),
+            _ => None,
+        })
+        .chain(store.of_kind(Kind::Batch).flat_map(|(_, s)| match &s.object {
+            Object::Batch { items } => items
+                .iter()
+                .filter_map(|i| match &i.object {
+                    Object::Enrol { device, .. } => Some(*device),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }))
+        .collect();
+    named.into_iter().filter(|d| engine.owner_enrolled(&device_id(d))).collect()
+}
+
 /// Return every device key in `candidates` that is currently cut (frozen or
 /// removed) in `store`.
 pub fn cut_devices(
@@ -1942,8 +1974,10 @@ fn object_visible_to_scope(
         GossipPeerScope::OwnerEnrolled => match s.object.kind() {
             Kind::History => retained_history.is_none_or(|set| set.contains(h)),
             // Owner asks travel only between the asker and the phones that
-            // receive them; until that routing lands, no gossip carries one.
-            Kind::OwnerAsk => false,
+            // receive them, over links, never by gossip. The one exception is
+            // a key-joined device's ask to be one of the owner's devices
+            // (`join_mine`): it travels to and among the owner's devices.
+            Kind::OwnerAsk => crate::join_mine::subject(s).is_some(),
             _ => true,
         },
         GossipPeerScope::KeyJoined(ref peer) => object_visible_to_key_joined(store, s, peer),
@@ -2548,7 +2582,7 @@ fn is_phase1_gossip_object(obj: &Object) -> bool {
     )
 }
 
-fn filter_gossip_incoming_objects<'a>(
+pub(crate) fn filter_gossip_incoming_objects<'a>(
     store: &Store,
     scope: GossipPeerScope,
     objects: &'a [Vec<u8>],
@@ -2663,8 +2697,19 @@ fn filter_gossip_incoming_objects_with_caps<'a>(
         let allow = match scope {
             GossipPeerScope::OwnerEnrolled | GossipPeerScope::KeyJoined(_) => match &decoded.object {
                 Object::History { .. } => signer_owner_enrolled,
-                // Not taken from gossip until the ask's routing lands.
-                Object::OwnerAsk { .. } => false,
+                // Owner asks never come by gossip, except a key-joined
+                // device's ask to be one of the owner's devices, from that
+                // device itself or passed on by one of the owner's devices.
+                Object::OwnerAsk { .. } => crate::join_mine::gossip_takes(
+                    &decoded,
+                    &engine,
+                    eval_now,
+                    matches!(scope, GossipPeerScope::OwnerEnrolled),
+                    match scope {
+                        GossipPeerScope::KeyJoined(ref peer) => Some(peer),
+                        _ => None,
+                    },
+                ),
                 Object::Left { .. } => signer_member || signer_is_cred,
                 Object::Request { .. } => {
                     signer_member

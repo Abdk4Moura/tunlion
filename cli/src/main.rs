@@ -45,7 +45,7 @@ mod subnet_forward;
 mod diag;
 use filament_transport::direct;
 mod doctor;
-/// `tunlion ephemeral`: auth-key delegation for ephemeral devices, pre-authorized
+/// `tunlion ephemeral`: join-key delegation for ephemeral devices, pre-authorized
 /// self-enrollment, and delegated principal ceiling enforcement.
 mod ephemeral;
 mod fleet;
@@ -118,7 +118,7 @@ mod session;
 /// Receive-file leaf helpers (assembly, resume, whole-file verification).
 /// Daemon control-socket + warm-reuse handlers, lifted out of this file.
 mod daemon_ctl;
-/// Certificate-renewal + auth-key enrolment lifecycle handlers.
+/// Certificate-renewal + join-key enrolment lifecycle handlers.
 /// Peer-identity proof/expose lifecycle handlers.
 mod identity_lifecycle;
 /// `tunlion enroll` and its shared helpers.
@@ -698,6 +698,7 @@ mod api_types;
 #[cfg(test)]
 mod api_types_tests;
 mod requests_report;
+mod join_mine_cmd;
 mod daemon_version;
 #[cfg(test)]
 pub(crate) use cli_def::EXAMPLES;
@@ -1666,7 +1667,7 @@ fn load_delegation(path: &std::path::Path) -> Result<crate::ephemeral::Invitatio
 
 /// Respond to an identity-auth-key-enroll-request with a nonce challenge.
 /// Step 1: rate-limit BEFORE expensive ops (anti-flood).
-/// Step 2: verify auth key against owner.
+/// Step 2: verify join key against owner.
 /// Step 3: generate CSPRNG nonce, store, send challenge.
 /// The requesting device's standing, lifted from its stored record.
 ///
@@ -2010,7 +2011,7 @@ fn main() -> std::process::ExitCode {
 }
 
 fn main_inner() -> std::process::ExitCode {
-    // First, while this is the only thread: take an auth key out of the
+    // First, while this is the only thread: take a join key out of the
     // environment so nothing started from here inherits it.
     crate::authkey::take_from_env_before_threads();
     // A daemon started from inside a served session must not pass that

@@ -215,7 +215,11 @@ internal object JoinStrings {
     const val AS_TEMP_SUB = "It gets only what was shared, and leaves when that ends."
     const val WAITING_TITLE = "Waiting for your approval"
     const val WAITING_SUB = "This phone becomes one of your devices once you approve it with your owner key."
-    const val WAITING_NOTE = "You can leave this screen. The approval reaches this phone when you give it."
+    const val WAITING_NOTE = "This phone is a temporary member until then. You can leave this screen: the approval reaches it when you give it."
+    const val WAITING_ENDED = "Not one of your devices"
+    const val THIS_PHONE = "This phone"
+    fun numberSpoken(n: Int) = "Number $n"
+    fun askEnds(whenText: String) = "Ask ends $whenText"
     const val DONE = "Done"
     const val JOIN = "Join"
 }

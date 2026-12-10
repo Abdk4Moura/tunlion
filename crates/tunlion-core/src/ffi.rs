@@ -369,8 +369,32 @@ impl CoreSession {
         key: Vec<u8>,
         name: String,
         timeout: Option<u64>,
+        join_as: crate::CoreJoinAs,
     ) -> Result<crate::CoreJoinResult, CoreError> {
-        self.inner.join_with_key(key, name, timeout)
+        self.inner.join_with_key(key, name, timeout, join_as)
+    }
+
+    /// After `join_with_key(.., Mine)`: where this device's ask to be one of
+    /// the owner's devices stands, with the number, short key and line to
+    /// show. `None` when it never asked. Local; poll every few seconds.
+    pub fn join_approval(&self) -> Option<crate::JoinApproval> {
+        self.inner.join_approval()
+    }
+
+    /// On the owner's phone: the open asks of devices that joined with a join
+    /// key and asked to be one of the owner's devices. Empty unless this
+    /// phone is one of the owner's devices. Local; poll with `owner_asks`.
+    pub fn join_asks(&self) -> Result<Vec<crate::JoinAskCard>, CoreError> {
+        crate::join_mine::asks(self.inner.config_dir())
+    }
+
+    /// The person's answer to the join ask card `ask_id`: `accept` with the
+    /// picked number opens the chip prompt for exactly that device's `Enrol`
+    /// (a wrong number declines, nothing signed); `accept` false declines with
+    /// no prompt. Blocking: call it off the UI thread. Show `line` word for word.
+    pub fn answer_join_ask(&self, ask_id: String, number: u8, accept: bool) -> Result<crate::JoinAskAnswer, CoreError> {
+        let signer = self.signer()?;
+        crate::join_mine::answer(self.inner.config_dir(), &ask_id, number, accept, signer.as_ref())
     }
 
     /// The person's answer to a join's `owner_consent` question. The app MUST

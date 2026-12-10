@@ -384,6 +384,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_after_open_reply_never_falls_back_to_cold() {
+        let _cfg = crate::tests::scratch_config_dir("a_failed_after_open_reply_never_falls_ba");
         use crate::exec_send::ExecOpts;
         use serde_json::{Value, json};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

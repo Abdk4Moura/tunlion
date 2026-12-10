@@ -319,10 +319,10 @@ For a signed own-device invitation, `JoinResult.owner_consent` carries the
 question the app must put to this device's person, word for word; `None`
 otherwise. The join holds the inviter without recording it.
 
-`join_with_key(key, name, timeout) -> JoinResult`
+`join_with_key(key, name, timeout, join_as) -> JoinResult`
 
-Joins a mesh with a join key (`tlk_...`, as `tunlion up --auth-key` takes),
-through the shared auth-key join driver. The key is passed as bytes. The core
+Joins a mesh with a join key (`tlk_...`, as `tunlion up --join-key` takes),
+through the shared join-key driver. The key is passed as bytes. The core
 holds its copy in zeroized memory and never puts it in an error, a log or the
 result; the copies the binding layer makes (UniFFI, JNA) are not wiped, so the
 app should hold the key no longer than the call. A key longer than 128 bytes, or not a join key, is
@@ -330,8 +330,40 @@ refused (`Usage`, "that is not a join key") before anything is sent; a device
 that already holds a mesh is refused (`Refused`). The result is the same
 `JoinResult` as an invitation join, with `ceiling` the key's groups,
 `expires` the membership's end (0 when it has none) and `owner_consent` always
-`None`: a join key never makes this device one of an
+`None`: a join key alone never makes this device one of an
 owner's own devices. Blocking; call it off the UI thread.
+
+`join_as` is the person's choice at the join: `CoreJoinAs::Temporary` (the
+default to offer) or `CoreJoinAs::Mine`. With `Mine` the device still joins as
+a temporary member, then asks the owner to make it one of their devices, and
+`JoinResult.approval` is a `JoinApproval`: `state` (`Waiting`, `Approved`,
+`Declined`, `Expired`, `Closed`), the `number` and `device_short` to show large
+while it waits, `expires_at`, and the `line` to show word for word. An
+ephemeral key cannot make an own device: `state` is `Closed` and `line` says so.
+
+`join_approval() -> JoinApproval?`
+
+The same state later: poll it every few seconds while the waiting screen
+shows. `None` when this device never asked. Local read.
+
+`join_asks() -> [JoinAskCard]` (owner's phone)
+
+The open asks of key-joined devices that want to be one of the owner's
+devices; empty unless this phone is one of them. Each card: `ask_id` and
+`device_key` (never shown), `title`, `detail` lines (the short device key, the
+key's groups, what it becomes), `caution`, `question` ("Which number does it
+show?"), and three `choices`. Poll it with `owner_asks`. Lay it out as the owner
+ask card: title, detail, caution, question, the three numbers, `Decline`.
+
+`answer_join_ask(ask_id, number, accept) -> JoinAskAnswer`
+
+`accept` with the picked number: a right number opens the chip prompt for
+exactly that device's `Enrol` (the prompt is the core's "Add ... as one of your
+devices"); a wrong number declines it, with no prompt. `accept` false declines,
+with no prompt. Results: `Approved`, `Declined`, `WrongNumber`, `Gone` (no
+longer open). Show `line` word for word. Blocking: call it off the UI thread.
+There is no default yes: only a tap on a number followed by the fingerprint
+approves.
 
 `answer_owner(device_pub, yes) -> OwnerAnswer`
 

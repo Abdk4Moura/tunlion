@@ -113,7 +113,7 @@ pub(crate) fn identity_fields(membership: Option<&(SelfMembership, String)>) -> 
         Ok(Some(key)) => (json!(key.fingerprint()), json!("owner")),
         _ => match local_device_cert() {
             Some(cert) => (json!(owner_fingerprint(&cert.user_pub)), json!("joined-device")),
-            // Joined with an auth key: no owner key, no certificate. The
+            // Joined with a join key: no owner key, no certificate. The
             // device belongs to a mesh, not to an owner fingerprint it holds.
             None => match membership {
                 Some((SelfMembership::Key(_), _)) => (Value::Null, json!("key-joined")),
@@ -153,7 +153,7 @@ pub(crate) fn membership_json(m: Option<&(SelfMembership, String)>) -> Value {
 }
 
 /// What `id` says on a device that holds no owner key and no certificate but
-/// joined its mesh with an auth key: what it is, instead of "no identity yet".
+/// joined its mesh with a join key: what it is, instead of "no identity yet".
 /// `None` for anything else, which keeps the no-identity answer. The text
 /// names no key, device or mesh ID; `--json` carries the same `membership`
 /// object as `status --json`. Pure.
@@ -180,7 +180,7 @@ pub(crate) fn id_key_member_view(m: Option<&(SelfMembership, String)>, name: &st
     };
     let groups = if k.groups.is_empty() { "none".to_string() } else { k.groups.join(", ") };
     Some(format!(
-        "  role:              mesh member by auth key (no owner signing key)\n  groups:            {groups}\n  membership:        {ends}"
+        "  role:              mesh member by join key (no owner signing key)\n  groups:            {groups}\n  membership:        {ends}"
     ))
 }
 
@@ -284,6 +284,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(serving_pid(pid_alive, responding));
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
+        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         let exposed: Vec<Value> = expose::load()
             .iter()
             .map(|b| {
@@ -291,7 +292,11 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                     "port": b.port,
                     "target": b.target,
                     "peers": b.peers.clone().unwrap_or_default(),
+                    "reachableBy": expose::reach_text(&b.peers, runners),
+                    "everyoneByDefault": expose::legacy_flag(b).is_some(),
                     "bound": expose::bound_now(&bound, b, l3_ready),
+                    "addrs": bound.addrs.get(&b.port).cloned().unwrap_or_default(),
+                    "addrErrors": bound.addr_errors.get(&b.port).cloned().unwrap_or_default(),
                 })
             })
             .collect();
@@ -372,7 +377,7 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 // null when the key cannot be read.
                 "device": device_json(crate::overlay::overlay_pubkey_bytes().ok().as_ref()),
                 // Its membership in its access mesh: `by` "owner" (enrolled
-                // with owner proof) or "key" (an auth key, with the key, its
+                // with owner proof) or "key" (a join key, with the key, its
                 // groups, its end and whether it is ephemeral), and the
                 // mesh's ID; null when it is not a member now.
                 "membership": membership_json(membership.as_ref()),
@@ -506,13 +511,12 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
         let bound = expose::bound_state(serving_pid(pid_alive, responding));
         let l3 = crate::l3_state::current().await;
         let l3_ready = crate::l3_state::is_ready(&l3);
+        let runners = expose::reachers().iter().filter(|r| r.kind == expose::Kind::Runner).count();
         ui::say(&ui::paint(ui::Tone::Dim, "  exposed on the overlay:"));
         for b in exposed {
-            let scope = match &b.peers {
-                Some(p) if !p.is_empty() => p.join(","),
-                _ => "any".into(),
-            };
-            let state = if expose::bound_now(&bound, &b, l3_ready) {
+            let scope = format!("reachable by {}", expose::reach_text(&b.peers, runners));
+            let is_bound = expose::bound_now(&bound, &b, l3_ready);
+            let state = if is_bound {
                 String::new()
             } else if !l3_ready {
                 ui::paint(ui::Tone::Warn, "  NOT bound (no live L3 endpoint)")
@@ -526,6 +530,15 @@ pub(crate) async fn status_cmd(json: bool) -> Result<()> {
                 b.target,
                 scope
             ));
+            if is_bound {
+                let at = expose::where_text(&bound, b.port);
+                if !at.is_empty() {
+                    ui::say(&ui::paint(ui::Tone::Dim, &format!("      on {at}")));
+                }
+            }
+            if let Some(flag) = expose::legacy_flag(&b) {
+                ui::say(&ui::paint(ui::Tone::Warn, &format!("      {flag}")));
+            }
         }
     }
     if let Some(p) = &proxy {
@@ -689,7 +702,7 @@ mod status_exit_tests {
         assert_eq!(super::departed_error(serde_json::Value::Null, Some(5)), serde_json::Value::Null);
     }
 
-    /// A device that joined with an auth key is a member: status says by
+    /// A device that joined with a join key is a member: status says by
     /// what, in which mesh, with which key and groups; its own key is named.
     #[test]
     fn a_key_joined_device_reports_its_membership_and_key() {
@@ -716,7 +729,7 @@ mod status_exit_tests {
         assert_eq!(super::device_json(None), serde_json::Value::Null);
     }
 
-    /// `id` on an auth-key member says what it is, with no key, device or
+    /// `id` on a join-key member says what it is, with no key, device or
     /// mesh ID in the text; on a device that is no member it gives nothing,
     /// so the caller keeps the no-identity answer.
     #[test]
@@ -732,7 +745,7 @@ mod status_exit_tests {
         let mesh = "ed746647ec436dda".to_string();
         let m = (SelfMembership::Key(k(tunlion_access::FOREVER, true)), mesh.clone());
         let text = super::id_key_member_view(Some(&m), "box", false).expect("a key member is described");
-        assert!(text.contains("mesh member by auth key"), "{text}");
+        assert!(text.contains("mesh member by join key"), "{text}");
         assert!(text.contains("groups:            ci"), "{text}");
         assert!(text.contains("ephemeral: ends on `tunlion down`"), "{text}");
         for id in ["79f5a827", "ed746647", "0707070707"] {
@@ -887,11 +900,37 @@ mod deadline_text_tests {
 
 /// CLI handler for `tunlion requests`
 pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
+    // A device that joined with a join key and asked to be one of yours:
+    // answered here by its hex id (`join_mine_cmd`), listed first.
+    let join_ask = match &action {
+        Some(RequestsAction::Approve { id, .. }) | Some(RequestsAction::Deny { id }) => crate::join_mine_cmd::resolve(id),
+        _ => None,
+    };
+    if let Some(ask) = join_ask {
+        return match action {
+            Some(RequestsAction::Approve { .. }) => crate::join_mine_cmd::approve(ask).await,
+            _ => crate::join_mine_cmd::deny(ask),
+        };
+    }
+    let join_lines = if matches!(action, None | Some(RequestsAction::List { .. })) {
+        crate::join_mine_cmd::list_lines()
+    } else {
+        Vec::new()
+    };
+    for line in &join_lines {
+        ui::say(line);
+    }
+    // "Nothing waiting" under a join ask just listed would contradict it.
+    let say_list = |text: String| {
+        if join_lines.is_empty() || text != fleet_ui::requests::render_empty() {
+            ui::say(&text);
+        }
+    };
     match action {
         None | Some(RequestsAction::List { all: false }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => ui::say(&fleet_ui::requests::render_requests(&request_entries(
+                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, false,
                 ))),
                 // `None` means the control socket did not answer, which is not
@@ -910,7 +949,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         Some(RequestsAction::List { all: true }) => {
             let reply = crate::ctl::try_list_pending().await;
             match reply {
-                Some(v) => ui::say(&fleet_ui::requests::render_requests(&request_entries(
+                Some(v) => say_list(fleet_ui::requests::render_requests(&request_entries(
                     &v, true,
                 ))),
                 None => ui::say("  daemon not running; no request state"),
@@ -921,6 +960,7 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
             allow,
             duration,
         }) => {
+            let id = request_number(&id)?;
             let now = crate::capability::now_secs();
             let req = local_request(id);
             // What to grant: the capability asked for, unless --allow names
@@ -1058,6 +1098,17 @@ pub(crate) async fn requests_cmd(action: Option<RequestsAction>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A request number from `requests approve|deny <id>`, once the id named no
+/// join ask. A hex id that names none is said as such.
+fn request_number(id: &str) -> Result<u64> {
+    id.trim().parse::<u64>().map_err(|_| {
+        crate::exit_codes::err(
+            crate::exit_codes::ExitKind::Usage,
+            format!("no request {}: `tunlion requests` lists the ones waiting", crate::access_target::shown(id)),
+        )
+    })
 }
 
 /// What a `requests approve` grants. Pure.

@@ -133,7 +133,7 @@ runs:
           # member), K7 (a closed stdin pipe ends the code), K8 (temporary
           # access under --json is still refused).
           [cli/tests/scripting-contract-gates.sh]=17
-          [cli/tests/net-blockers-gates.sh]=19
+          [cli/tests/net-blockers-gates.sh]=20
           [cli/tests/daemon-path-gates.sh]=8
           # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from
           # the enrollment UX change: no trace lines at default verbosity).
@@ -158,7 +158,7 @@ runs:
           [cli/tests/core-invitation-join-gates.sh]=4
           # 6: K0 bad keys refused, K1 join, K2 key never printed or stored,
           # K5 the owner's record, K3 joiner state, K4 a second join refused.
-          [cli/tests/core-key-join-gates.sh]=6
+          [cli/tests/core-key-join-gates.sh]=12
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).

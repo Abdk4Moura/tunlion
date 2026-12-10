@@ -64,7 +64,7 @@ pub(crate) fn require_known_device(name: &str) -> Result<()> {
             known.push(n);
         }
     }
-    // Members through an auth key, by petname or key name: reached over the
+    // Members through a join key, by petname or key name: reached over the
     // link the daemon holds with them (what they may do is the engine's call).
     for m in crate::device_names::key_members_here() {
         let n = filament_peerloop::petname::key_name(&m.device);

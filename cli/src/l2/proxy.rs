@@ -803,7 +803,7 @@ async fn serve_mesh_connect(
     let _warm_deadline = started + proxy_warm_budget();
     let peer = peer.to_string();
     let paired = mesh_peer_known(&peer);
-    // A device in an access mesh (setup, join, or an auth key) also reaches
+    // A device in an access mesh (setup, join, or a join key) also reaches
     // members it never paired with, over the overlay only, and only by a name
     // the store gives them: their device key (or a 20+ hex prefix of it). The
     // daemon dials the overlay address of exactly that key.

@@ -64,11 +64,11 @@ internal fun JoinScreen(core: TunlionCore, busy: Boolean, invitationsSupported: 
     onJoinCode: (String, String, JoinAs?) -> Unit, onJoinKey: (ByteArray, String, JoinAs?) -> Unit,
     onJoinInvitation: (ByteArray, String) -> Unit, onReceiveFile: (String) -> Unit,
     /** A code or key join as one of the owner's devices is waiting on the owner's approval. */
-    waitingForApproval: Boolean = false, onWaitingDone: () -> Unit = {},
+    waitingForApproval: Boolean = false, approval: CoreJoinApproval? = null, onWaitingDone: () -> Unit = {},
     /** Capture tests start the field with text and a choice; the app never does. */
     initialText: String = "", initialJoinAs: JoinAs? = null) {
     val tl = LocalTl.current
-    if (waitingForApproval) { WaitingForApproval(onWaitingDone); return }
+    if (waitingForApproval) { WaitingForApproval(approval, onWaitingDone); return }
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -513,18 +513,49 @@ private fun JoinAsCard(title: String, sub: String, on: Boolean, enabled: Boolean
     }
 }
 
-/** Joined as one of the owner's devices, waiting on the owner's approval (the core's AwaitingApproval). */
+/**
+ * Joined as a temporary member and asking to be one of the owner's devices: the core's number
+ * and this phone's short key, large, to match on the owner's screen, and the core's line word
+ * for word. When the ask ends any other way than approved, the line says so and it stays temporary.
+ */
 @Composable
-private fun WaitingForApproval(onDone: () -> Unit) {
+internal fun WaitingForApproval(approval: CoreJoinApproval?, onDone: () -> Unit) {
     val tl = LocalTl.current
-    Column(Modifier.fillMaxWidth().panel().padding(20.dp).testTag("join-waiting"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatusDot(online = null, pulsing = true, size = 9.dp)
-            Text(JoinStrings.WAITING_TITLE, style = TlType.title, color = tl.ink,
-                modifier = Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
+    val waiting = approval == null || approval.state == CoreApprovalState.WAITING
+    Column(Modifier.fillMaxWidth().panel().testTag("join-waiting")) {
+        // The core's line leads, word for word; it already names the state, so a title is drawn
+        // only when there is no line, or when the ask has ended.
+        val line = approval?.line?.takeIf { it.isNotBlank() }
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (line == null || !waiting) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                StatusDot(online = null, pulsing = waiting, size = 9.dp)
+                Text(if (waiting) JoinStrings.WAITING_TITLE else JoinStrings.WAITING_ENDED, style = TlType.title, color = tl.ink,
+                    modifier = Modifier.semantics { heading() })
+            }
+            if (line != null) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (waiting) StatusDot(online = null, pulsing = true, size = 9.dp)
+                Text(line, style = if (waiting) TlType.heading else TlType.body, color = tl.ink,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite; if (waiting) heading() })
+            } else Text(JoinStrings.WAITING_SUB, style = TlType.body, color = tl.ink)
         }
-        Text(JoinStrings.WAITING_SUB, style = TlType.body, color = tl.ink)
-        Text(JoinStrings.WAITING_NOTE, style = TlType.small, color = tl.sub)
+        if (waiting && approval != null && approval.number > 0) {
+            HorizontalDivider(color = tl.rule)
+            Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+                Text(approval.number.toString(), style = TlType.mono.copy(fontSize = 56.sp, fontWeight = FontWeight.SemiBold),
+                    color = tl.ink, modifier = Modifier.semantics { contentDescription = JoinStrings.numberSpoken(approval.number) })
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(JoinStrings.THIS_PHONE, style = TlType.small, color = tl.sub)
+                    Text(approval.deviceShort, style = TlType.mono.copy(fontSize = 17.sp, fontWeight = FontWeight.Medium), color = tl.ink)
+                    if (approval.expiresAt > 0) Text(JoinStrings.askEnds(whenWords(approval.expiresAt)), style = TlType.small, color = tl.sub)
+                }
+            }
+        }
+        if (waiting) {
+            HorizontalDivider(color = tl.rule)
+            Text(JoinStrings.WAITING_NOTE, style = TlType.small, color = tl.sub,
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp))
+        }
     }
     PrimaryButton(JoinStrings.DONE, onClick = onDone)
 }

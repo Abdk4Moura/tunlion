@@ -924,7 +924,7 @@ stream kinds are refused, never misinterpreted.
   from the password database. On Windows, `--shell-user` is refused because
   deriving another account's environment requires its token. Names are
   case-insensitive and de-duplicated on Windows.
-  Secrets the daemon was started with (`TUNLION_AUTH_KEY`, proxy credentials,
+  Secrets the daemon was started with (`TUNLION_JOIN_KEY`, proxy credentials,
   `SSH_AUTH_SOCK`, tokens) cannot reach the child by construction: it reaches
   the child only if the account's own default environment defines it.
   `--env` is the explicit opt-in. Nothing from either side's environment
@@ -1063,7 +1063,7 @@ resolved again.
 
 A bootstrap card is a short self-describing string that says "this key,
 reachable maybe at these addresses, until this instant", signed by the
-key it names. It is what `tunlion addr --card` prints, what an auth key
+key it names. It is what `tunlion addr --card` prints, what a join key
 or code exchange carries, what a pair QR encodes, and what a DNS TXT record
 publishes. It exists so a peer can be reached when the signaling server
 is unreachable, untrusted, or unwanted. It is also the ONLY artifact in
@@ -1356,7 +1356,7 @@ device's local settings or switches.
 
 - A1 **Two layers.** A device grants access to itself from itself (device
   layer), including pairing people by a short or long code.
-  Fleet-wide actions (enrol, auth keys, remove, freeze, groups, fleet rules,
+  Fleet-wide actions (enrol, join keys, remove, freeze, groups, fleet rules,
   links, owner keys, remote nevers) need owner proof.
 - A2 **Credentials by rank.** A credential's rank is its kind's, never what an
   object states and never where the key is held: the recovery phrase is rank 3,
@@ -1463,19 +1463,19 @@ device's local settings or switches.
   window (default 24 h, per mesh) refuses outsiders. Devices in no mesh are
   exempt. A device without a real-time clock uses as a floor the latest
   time signed by a live credential; no device's signed time moves it.
-- A10 **Auth keys** enrol a presenting device into the key's groups only (not
+- A10 **Join keys** enrol a presenting device into the key's groups only (not
   Everyone), within uses and expiry. The token is `tlk_` + key ID + secret; the
   signed record lives in the mesh. A redemption is the joiner's signature, with
   the key derived from the secret, over (key ID, its device key, the admitting
   member's nonce, time), re-verified by every receiver, and recorded by a device
-  enrolled with owner proof that is not cut. `key create` without a terminal
+  enrolled with owner proof that is not cut. `join-key create` without a terminal
   (`--json`, the desktop app) and with no proof named on the command line
   signs only through the Secure Enclave key (Touch ID or the Mac password),
   the prompt naming the key: "make a join key for <groups>: <n> devices,
   until <date>" (the words inform; the touch is the boundary); with no such
   key it is refused. A proof named on the command line still signs without
   a terminal: `--phrase-file -` (the phrase piped in) and
-  `--assertion-file`. On every path `key create` refuses a process
+  `--assertion-file`. On every path `join-key create` refuses a process
   carrying the served-session marker before any prompt (the same accident
   guard). The token is printed once, in that command's result. Use counts are settled by when the
   judging device first held each redemption, then by recorder time.
@@ -1499,7 +1499,18 @@ device's local settings or switches.
   floor moves (liveness only). Use counts are settled in the order each device first held
   the redemptions, so a redemption held later never displaces a device already
   admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
-  carries owner powers.
+  carries owner powers. A key-joined device whose person chose "one of my
+  devices" at the join stays a temporary member and signs one `OwnerAsk`
+  carrying exactly `Enrol { itself, until: None }` (a join ask: bound to its
+  own signer, gossiped only to and among owner-enrolled devices, one hour).
+  It becomes one of the owner's devices only by that `Enrol` signed with owner
+  proof after a person approved the open ask on one of the owner's devices,
+  entering the number the device shows (terminal or phone alike); the ask is
+  checked against a fresh read after the answer and again after the owner
+  proof, before publishing. A decline (an owner device's `Answer` with no
+  scope) sticks to the device for its membership: it does not ask again. An
+  expiry or silence leaves it temporary. Every device lists the owner's
+  devices from their signed `Enrol`s, record or not (model: KEYMINE).
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is

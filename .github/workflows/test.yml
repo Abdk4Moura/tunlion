@@ -221,7 +221,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --profile ci-test --locked --test cli_integration l3_state_cli:: -- --nocapture | tee "$RUNNER_TEMP/l3-state-cli.log"
-          grep -q 'test result: ok. 2 passed' "$RUNNER_TEMP/l3-state-cli.log"
+          grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/l3-state-cli.log"
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats
@@ -236,7 +236,8 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.peerloop != 'false') }}
     name: crate tests (linux, peerloop)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -337,7 +338,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -360,7 +361,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof; do
+                   tunlion-owner-proof tunlion-client; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -410,7 +411,8 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false' && needs.changes.outputs.crates_rest != 'false') }}
     name: crate tests (linux, rest)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -511,7 +513,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -534,7 +536,7 @@ jobs:
           for c in filament-signal filament-cap filament-id filament-overlay \
                    filament-fleet filament-peerloop filament-pair filament-proto \
                    filament-transfer filament-transport tunlion-core tunlion-lan tunlion-access tunlion-objects \
-                   tunlion-owner-proof; do
+                   tunlion-owner-proof tunlion-client; do
             case "$SHARD:$c" in
               peerloop:filament-peerloop) ;;
               rest:filament-peerloop) continue ;;
@@ -686,7 +688,7 @@ jobs:
         run: pip install flask==3.1.0 flask-socketio==5.5.1 flask-cors==5.0.1 eventlet==0.39.0
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
       # cargo-nextest runs every test binary of a package concurrently (cargo
       # test runs them one after another) and each test in its own process.
@@ -701,6 +703,24 @@ jobs:
           set -euo pipefail
           cargo nextest run --cargo-profile ci-test --locked --no-fail-fast -p tunlion-peerloop --features l3
           cargo test --profile ci-test --locked --doc -p tunlion-peerloop --features l3
+      # A published port must answer on the IPv4 AND the IPv6 overlay address
+      # on a real kernel TUN: mesh DNS answers a device name with both, and a
+      # client tries the IPv4 answer first. Root and /dev/net/tun, so the test
+      # is `#[ignore]` above; only the built test binary runs under sudo (no
+      # root-owned files in target/). `--exact` plus the "1 passed" check stop
+      # a renamed test from turning this into an empty, green filter.
+      - name: Expose on both overlay families on a real kernel (root, TUN)
+        run: |
+          set -euo pipefail
+          exe=$(cargo test --profile ci-test --locked -p tunlion-peerloop --features l3 --lib --no-run --message-format=json \
+                | jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .executable!=null) | .executable' \
+                | tail -1)
+          echo "test binary: $exe"
+          [ -x "$exe" ]
+          sudo env TUNLION_KERNEL_RIG=1 "$exe" --ignored --exact --nocapture \
+            l3::peerlink_tests::a_published_port_answers_on_both_families_on_a_real_kernel 2>&1 | tee /tmp/kernel-expose.log
+          grep -q 'test result: ok. 1 passed' /tmp/kernel-expose.log
+          grep -c 'published port answered on' /tmp/kernel-expose.log | grep -qx 2
       - name: Show sccache stats
         if: always()
         run: sccache --show-stats

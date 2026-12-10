@@ -28,6 +28,7 @@ pub use api_types::API_VERSION;
 pub mod answer;
 pub mod grants;
 pub mod length;
+pub mod request_ux;
 pub mod which_cli;
 
 /// The binaries ship side by side in one directory, on every platform:

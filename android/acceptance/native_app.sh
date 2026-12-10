@@ -25,9 +25,29 @@ export TUNLION_NONINTERACTIVE=1
 adb wait-for-device
 adb install -r "$ROOT/app-apk/app-debug.apk"
 adb install -r "$ROOT/test-apk/app-debug-androidTest.apk"
-adb shell am instrument -w -e class com.tunlion.android.NativeCoreAcceptanceTest,com.tunlion.android.DevicePolicyFfiTest,com.tunlion.android.DeviceAuthorityUiTest,com.tunlion.android.OwnerConsentUiTest \
+# The classes this run covers, and how many tests they hold, counted from the source: the
+# run must report exactly that many, so a new test never breaks this check and a test that
+# silently stops running still fails it.
+UI_CLASSES="NativeCoreAcceptanceTest DevicePolicyFfiTest DeviceAuthorityUiTest OwnerConsentUiTest"
+EXPECTED="$(python3 - "$ROOT/android/app/src/androidTest/java/com/tunlion/android" $UI_CLASSES <<'PY'
+import re, sys, pathlib
+src = pathlib.Path(sys.argv[1])
+total = 0
+for name in sys.argv[2:]:
+    text = next(p.read_text() for p in src.glob('*.kt') if re.search(r'\bclass ' + name + r'\b', p.read_text()))
+    # The class's own body: from its declaration to the next top-level class (a file may hold two).
+    start = re.search(r'^(?=\S).*?\bclass ' + name + r'\b', text, re.M).start()
+    nxt = re.search(r'^(?=\S).*?\bclass \w+', text[start + 1:], re.M)
+    body = text[start: start + 1 + nxt.start()] if nxt else text[start:]
+    count = len(re.findall(r'^\s*@Test\b', body, re.M))
+    assert count > 0, f'no tests found in {name}'
+    total += count
+print(total)
+PY
+)"
+adb shell am instrument -w -e class "$(printf 'com.tunlion.android.%s,' $UI_CLASSES | sed 's/,$//')" \
     com.tunlion.android.test/androidx.test.runner.AndroidJUnitRunner | tee "$RESULTS/native-core-ui.txt"
-grep -F 'OK (29 tests)' "$RESULTS/native-core-ui.txt"
+grep -F "OK ($EXPECTED tests)" "$RESULTS/native-core-ui.txt" || { echo "expected OK ($EXPECTED tests) from the source count"; exit 1; }
 
 (cd "$ROOT/backend"; exec timeout -k 5 480 env PORT=8188 FIL_ASYNC_MODE=eventlet \
     FIL_SELF_MONKEYPATCH=1 FIL_CLAIM_LIMIT=1000000 FIL_PING_TIMEOUT=120 \

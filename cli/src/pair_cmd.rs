@@ -3075,6 +3075,7 @@ mod promise_tests {
     // truly excludes shell.
     #[test]
     fn the_suggested_shell_command_parses_and_grant_accepts_it() {
+        let _cfg = crate::tests::scratch_config_dir("the_suggested_shell_command_parses_and_g");
         use clap::Parser;
         let parse = |hint: &str, verb: &str| -> Vec<String> {
             let start = hint.find(verb).expect("the hint names a command");

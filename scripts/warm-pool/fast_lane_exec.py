@@ -13,6 +13,12 @@ as its build is done and run while the next set builds, because running from
 the binaries-metadata never takes cargo's lock. Every set runs to the end
 (--no-fail-fast) and one failure never hides another.
 
+A hung test is killed after WARM_POOL_TEST_TIMEOUT_S (default 120 s) and
+reported as TIMEOUT with its name, so the job ends in a fail verdict that names
+the test instead of running out the pool's job clock. The limit lives in a
+nextest tool config written to OUT, so the repo's own nextest profiles (used by
+CI) are untouched.
+
 With --build-only (a prewarm, runner.sh prewarm) the sets are built exactly as
 a job builds them and nothing is run: the verdict is the builds' verdict.
 
@@ -31,6 +37,17 @@ import time
 from pathlib import Path
 
 PROFILE = "fast-test"
+NEXTEST_PROFILE = "warm-pool"
+
+
+def write_tool_config(out: Path) -> Path:
+    """A nextest profile that kills one hung test, not the whole job."""
+    limit = max(2, int(os.environ.get("WARM_POOL_TEST_TIMEOUT_S", "120")))
+    period = limit // 2
+    path = out / "nextest-warm-pool.toml"
+    path.write_text(f'[profile.{NEXTEST_PROFILE}]\n'
+                    f'slow-timeout = {{ period = "{period}s", terminate-after = 2 }}\n')
+    return path
 
 
 def main() -> int:
@@ -51,6 +68,7 @@ def main() -> int:
     tests: list[tuple[str, threading.Thread]] = []
     rcs: dict[str, int] = {}
     t_begin = time.monotonic()
+    tool_config = write_tool_config(out)
 
     def target_dir(key: str) -> str:
         return a.target_base if key == "main" else f"{a.target_base}-{key}"
@@ -86,6 +104,7 @@ def main() -> int:
             log = open(out / f"test-{name}.log", "w")
             p = subprocess.Popen(["cargo", "nextest", "run", "--binaries-metadata", str(bins),
                                   "--cargo-metadata", str(meta), *c["filter"], "--no-fail-fast", "--no-tests", "warn",
+                                  "--tool-config-file", f"warm-pool:{tool_config}", "--profile", NEXTEST_PROFILE,
                                   "--test-threads", str(a.test_threads)],
                                  cwd=a.src, env=env, stdout=log, stderr=subprocess.STDOUT)
             started = time.monotonic()

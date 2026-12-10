@@ -299,6 +299,7 @@ mod membership_ended_tests {
     /// which never advises a reset, is `refusal::an_ended_membership_never_advises_a_reset`.
     #[test]
     fn a_send_refused_for_an_ended_chain_is_worded_as_exec_words_it() {
+        let _cfg = crate::tests::scratch_config_dir("a_send_refused_for_an_ended_chain_is_wor");
         let r = filament_peerloop::refusal::Refusal::from_verdict(
             filament_peerloop::access_gate::Verdict::refused(tunlion_access::Reason::Cascade),
             "files",

@@ -94,12 +94,28 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var showActions by rememberSaveable { mutableStateOf(false) }
     // A code or key join as one of the owner's devices, waiting on the owner's approval.
     var joinWaiting by rememberSaveable { mutableStateOf(false) }
+    // The core's waiting state for that ask (the number, the short key, the line), polled.
+    var approval by remember { mutableStateOf<CoreJoinApproval?>(null) }
     // A join that finished with no question: the joined state, then Home.
     var joinedDone by rememberSaveable { mutableStateOf(false) }
     var joinedAs by rememberSaveable { mutableStateOf<JoinAs?>(null) }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     // This phone's security chip as an owner key: the core's word, read when Settings opens.
     var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
+    // While an ask to be one of the owner's devices waits, read where it stands every few seconds
+    // (local). Approved goes to the joined state; any other end stays on the card with its line.
+    LaunchedEffect(joinWaiting) {
+        while (joinWaiting) {
+            delay(3_000)
+            val now = try { core.joinApproval() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+            if (now != null) approval = now
+            if (now?.state == CoreApprovalState.APPROVED) {
+                joinWaiting = false; approval = null; joinedAs = JoinAs.OWN_DEVICE; joinedDone = true
+                try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
+            }
+            if (now != null && now.state != CoreApprovalState.WAITING) break
+        }
+    }
     LaunchedEffect(demoScreen) {
         when (demoScreen) {
             "consent" -> core.demoConsentQuestion?.let { sample ->
@@ -229,6 +245,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         if (question == null) { joinedAs = joinAs; joinedDone = true }
                     }
                     is CoreJoinOutcome.AwaitingApproval -> {
+                        approval = result.approval
+                        joinedAs = joinAs
                         joinWaiting = true
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
                     }
@@ -471,7 +489,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                         Screen.PAIR -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, onJoinCode = { code, name, joinAs ->
+                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) {
                                     when (val result = core.joinCode(code, true)) {
@@ -489,7 +507,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }, onReceiveFile = { code ->
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
-                            }, onWaitingDone = { joinWaiting = false; navigate(Screen.HOME) })
+                            }, onWaitingDone = { joinWaiting = false; approval = null; navigate(Screen.HOME) })
                         Screen.SETUP -> SetupIntro(busy, onCreate = {
                             if (!busy) scope.launch {
                                 busy = true

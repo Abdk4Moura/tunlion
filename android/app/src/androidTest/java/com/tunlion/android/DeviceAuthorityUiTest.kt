@@ -102,6 +102,24 @@ class DeviceAuthorityUiTest {
         compose.onNodeWithText(OnboardingStrings.JOINED).assertExists()
     }
 
+    @Test fun aKeyJoinAsOneOfMyDevicesShowsTheCoresWaitingState() {
+        val core = MineKeyCore()
+        open(core)
+        compose.onNodeWithContentDescription("Actions").performClick()
+        compose.onNodeWithText("Connect a device or share access").performClick()
+        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
+        compose.onNodeWithTag("join-field").performTextInput("tlk_fG94cPF6QuesCJLeFYz1ghNdA2NFxhkM")
+        // The choice is offered, nothing preselected: Join waits for it.
+        compose.onNodeWithText(JoinStrings.JOIN_KEY).performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText(JoinStrings.AS_MINE).performScrollTo().performClick()
+        compose.onNodeWithText(JoinStrings.JOIN_KEY).performScrollTo().assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertEquals(JoinAs.OWN_DEVICE, core.asked)
+        compose.onNodeWithTag("join-waiting").assertExists()
+        compose.onNodeWithText("57").assertExists()
+        compose.onNodeWithText("approve a0533b3a with the number 57", substring = true).assertExists()
+    }
+
     private fun review(core: InvitationCore, invitation: ByteArray, onJoin: (ByteArray, String) -> Unit) {
         compose.setContent {
             TunlionTheme {
@@ -440,6 +458,21 @@ private fun receipt(mode: CoreRemovalMode, name: String) = when (mode) {
 }
 
 /** Returns a fixed core preview and records the exact arrays it is handed. */
+private class MineKeyCore : FakeCore() {
+    var asked: JoinAs? = null
+    override val canJoinWithKey: Boolean get() = true
+    override val joinAsChoice: Boolean get() = true
+    override fun status() = CoreStatus(statusLoaded = true, identityLoaded = true, fingerprint = "12345678",
+        engineLinked = true, enrollmentSupported = true, deviceName = "Pixel test")
+    override suspend fun refresh() = status()
+    override suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome {
+        asked = joinAs
+        key.fill(0)
+        return CoreJoinOutcome.AwaitingApproval("00".repeat(32), CoreJoinApproval(57, "a0533b3a", 0L, CoreApprovalState.WAITING,
+            "Waiting for your approval. On one of your devices, approve a0533b3a with the number 57:  tunlion requests"))
+    }
+}
+
 private class KeyCore : FakeCore() {
     var joined: Pair<String, String>? = null
     var wiped = false

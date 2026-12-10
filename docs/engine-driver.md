@@ -109,11 +109,11 @@ The loop no longer names a CLI function. The remaining machine-bound sectors
 arrive through grouped capability traits in `recv::ports` (their method count is
 the host-effect surface, not a split target):
 
-- `RecvIdentity` — proof/expose, cert renewal, auth-key enrolment, provisional
+- `RecvIdentity` — proof/expose, cert renewal, join-key enrolment, provisional
   identity, device naming/revocation and the fleet host answers. Proof/expose,
   renewal, provisional identity, naming/revocation and the local certificate
   now live in `recv::identity::IdentityService` and `recv::store`, with an
-  explicit store root, overlay-key path and log sink. Auth-key enrolment lives
+  explicit store root, overlay-key path and log sink. Join-key enrolment lives
   in `recv::enrollment` with its own `EnrollmentState` (nonces, live burns,
   rate-limit windows) and the durable `used-invitations`/`armed` reads on the
   same explicit store. Roster verification/storage and the depart signature
