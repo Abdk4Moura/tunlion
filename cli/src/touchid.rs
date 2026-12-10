@@ -206,9 +206,10 @@ pub(crate) fn sign_bytes(
     Ok((checked, encoded))
 }
 
-/// Sign `object` with the key stored here, after self-verifying the assertion.
 /// `sign_object`, with the system prompt naming what is approved (`reason`,
-/// built by the caller from the action, never from outside text).
+/// built by the caller from the action, never from outside text). The words
+/// inform the person; they are no boundary (the helper shows whatever reason
+/// it is given). The boundary is the touch.
 pub(crate) fn sign_object_for(config_dir: &Path, object: Object, verifier: &OwnerVerifier, reason: &str) -> Result<Signed> {
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
     let sealed = paths(config_dir).sealed;
@@ -217,6 +218,7 @@ pub(crate) fn sign_object_for(config_dir: &Path, object: Object, verifier: &Owne
     })
 }
 
+/// Sign `object` with the key stored here, after self-verifying the assertion.
 pub(crate) fn sign_object(config_dir: &Path, object: Object, verifier: &OwnerVerifier) -> Result<Signed> {
     let public = stored_public_key(config_dir).ok_or_else(|| anyhow!("no Touch ID key is stored on this device"))?;
     let sealed = paths(config_dir).sealed;

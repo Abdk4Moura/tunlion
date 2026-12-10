@@ -1458,8 +1458,12 @@ device's local settings or switches.
   member's nonce, time), re-verified by every receiver, and recorded by a device
   enrolled with owner proof that is not cut. `key create` without a terminal
   (`--json`, the desktop app) and with no proof named on the command line
-  signs only with Touch ID, the prompt naming "make a join key"; with no
-  Touch ID key it is refused. On every path `key create` refuses a process
+  signs only through the Secure Enclave key (Touch ID or the Mac password),
+  the prompt naming the key: "make a join key for <groups>: <n> devices,
+  until <date>" (the words inform; the touch is the boundary); with no such
+  key it is refused. A proof named on the command line still signs without
+  a terminal: `--phrase-file -` (the phrase piped in) and
+  `--assertion-file`. On every path `key create` refuses a process
   carrying the served-session marker before any prompt (the same accident
   guard). The token is printed once, in that command's result. Use counts are settled by when the
   judging device first held each redemption, then by recorder time.
@@ -1588,16 +1592,19 @@ device, how long, and a note.
   device tells its proven same-owner siblings, and nobody else, whether it is
   locked down; `tunlion devices` shows it, and no access decision reads it.
   Without a terminal (`--json`, as the desktop app runs it), both forms
-  are approved only with Touch ID: the Secure Enclave key asks a person at
-  every signature, and the system prompt names the action ("turn lockdown
-  off on <name>", or "on this Mac"), with the name as this device resolved
-  it. There is no recovery-phrase prompt and never a key held in a file on
-  that path; with no Touch ID key it is refused as before. A process
-  carrying the served-session marker is refused before any prompt: an
-  accident guard only (a process can drop the marker with `env -u`, or as a
-  `setsid` orphan). The boundary is the person's finger at every signature,
-  and the prompt text naming the action. Limit, as with the terminal path:
-  any process running as the user can raise that Touch ID prompt.
+  are approved only through the Secure Enclave key, which asks a person at
+  every signature: Touch ID, or the Mac login password (the key's
+  user-presence check accepts either). The system prompt names the action
+  ("turn lockdown off on <name>", or "on this Mac"), with the name as this
+  device resolved it. There is no recovery-phrase prompt and never a key
+  held in a file on that path; with no such key it is refused as before. A
+  process carrying the served-session marker is refused before any prompt:
+  an accident guard only (a process can drop the marker with `env -u`, or
+  as a `setsid` orphan). The boundary is the person's touch (or password)
+  at every signature, and only that: the prompt's words come from the
+  caller (the helper shows the reason it is handed), so they inform the
+  person and protect nothing. Limit, as with the terminal path: any process
+  running as the user can raise that prompt, with any words.
   Without a terminal and without Touch ID it is refused with prose. A restart finds the latch, or
   failing that the lockdown journal's last "on" with no approved "off" after
   it, and starts in lockdown. Limit: a process running as the user that stops

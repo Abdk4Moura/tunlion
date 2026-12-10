@@ -124,8 +124,39 @@ fn state_text(k: &AuthKeySummary) -> &'static str {
 /// What the Touch ID prompt names for `key create` without a terminal.
 pub(crate) const KEY_REASON: &str = "make a join key";
 
+/// The Touch ID prompt's words for this key: the action, its groups, how many
+/// devices may join and until when, so one touch never makes a different key
+/// than the person read (a reusable 90-day key reads as one). Group names are
+/// printed with every control, bidirectional and zero-width character
+/// removed and are capped. `expires` is UTC seconds, shown as a local date.
+/// Pure but for the local time zone.
+pub(crate) fn key_reason(groups: &[String], uses: Option<u64>, expires: u64, ephemeral: bool) -> String {
+    let clean = |g: &str| {
+        let s: String = g
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(*c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'))
+            .take(32)
+            .collect();
+        if s.chars().count() < g.chars().count() { format!("{s}...") } else { s }
+    };
+    let mut names: Vec<String> = groups.iter().take(4).map(|g| clean(g)).collect();
+    if groups.len() > 4 {
+        names.push(format!("{} more", groups.len() - 4));
+    }
+    let who = match uses {
+        Some(1) => "1 device".to_string(),
+        Some(n) => format!("{n} devices"),
+        None => "any number of devices".to_string(),
+    };
+    let until = chrono::DateTime::from_timestamp(expires as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%a %-d %b %Y %H:%M").to_string())
+        .unwrap_or_default();
+    let temporary = if ephemeral { ", temporary devices" } else { "" };
+    format!("{KEY_REASON} for {}: {who}{temporary}, until {until}", names.join(", "))
+}
+
 /// `key create` without a terminal, where this device holds no Touch ID key.
-pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID, which this device does not hold; run `tunlion key create` at its terminal, or pass --phrase-file -";
+pub(crate) const KEY_NEEDS_TOUCH_ID: &str = "refused: without a terminal, a join key is made only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion key create` at its terminal, or pass --phrase-file -";
 
 /// `key create` from a served shell or exec.
 pub(crate) const KEY_SERVED: &str = "refused: a join key is made only by someone at this device, never from a remote session";
@@ -182,16 +213,19 @@ pub(crate) async fn key_create_cmd(
         ephemeral,
     };
     // Without a terminal (`--json`, the desktop app) and with no proof
-    // named on the command line, only Touch ID signs: the Secure Enclave key
-    // asks a person at every signature and the prompt names the action. A
-    // served session is refused before any prompt; the phrase and the key
-    // held in a file are never used here.
+    // named on the command line, only the Secure Enclave key signs: it asks a
+    // person (Touch ID or the Mac password) at every signature, and the
+    // prompt names the key: its groups, uses and end. A served session is
+    // refused before any prompt; the phrase and the key held in a file are
+    // never prompted for here (`--phrase-file -` and `--assertion-file` still
+    // sign when passed explicitly).
     let (signed, counter) = if !can_prompt && touch_id_only(&auth) {
         let self_dev = crate::overlay::overlay_pubkey_bytes().ok();
         if crate::owner_proof::offered_touchid_key(&config_dir, &ps, self_dev.as_ref(), &verifier).is_none() {
             return Err(err(ExitKind::Denied, KEY_NEEDS_TOUCH_ID));
         }
-        let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, KEY_REASON)
+        let reason = key_reason(&groups, uses, expires_at, ephemeral);
+        let signed = crate::touchid::sign_object_for(&config_dir, object, &verifier, &reason)
             .map_err(|e| err(ExitKind::Denied, format!("refused: no join key was made: {e}")))?;
         (signed, None)
     } else {
@@ -500,6 +534,15 @@ mod tests {
         assert!(!touch_id_only(&OwnerAuthArgs { owner_device: true, ..Default::default() }));
         assert!(!touch_id_only(&OwnerAuthArgs { assertion_file: Some("a.json".into()), ..Default::default() }));
         assert_eq!(KEY_REASON, "make a join key");
+        // The prompt names the key itself, so a reusable long-lived key never
+        // reads as a single one, and no group name can smuggle control text.
+        let one = key_reason(&["ci".into()], Some(1), 1_800_000_000, false);
+        assert!(one.starts_with("make a join key for ci: 1 device, until "), "{one}");
+        let many = key_reason(&["ci".into(), "build".into()], None, 1_800_000_000, true);
+        assert!(many.starts_with("make a join key for ci, build: any number of devices, temporary devices, until "), "{many}");
+        let five = key_reason(&["a\u{202e}b\u{200b}c\u{1b}[2J".into(), "x".repeat(40), "c".into(), "d".into(), "e".into()], Some(3), 1_800_000_000, false);
+        assert!(five.contains("abc[2J") && five.contains(&format!("{}...", "x".repeat(32))) && five.contains(", 1 more: 3 devices"), "{five}");
+        assert!(!five.chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200b}')), "{five:?}");
         assert!(KEY_NEEDS_TOUCH_ID.starts_with("refused: without a terminal"));
         assert!(!KEY_NEEDS_TOUCH_ID.contains("tlk_"), "no secret in a hint");
         let e = crate::lockdown_off::served_refusal(true, KEY_SERVED).unwrap_err().to_string();

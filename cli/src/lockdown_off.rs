@@ -17,7 +17,7 @@
 //! dialog shows on this device's screen and needs a finger here, and the
 //! phrase is never stored.
 //!
-//! Without a terminal (`--json`, the desktop app) only Touch ID approves:
+//! Without a terminal (`--json`, the desktop app) only the Secure Enclave key approves (Touch ID or the Mac password):
 //! the phrase needs typing, so it is never asked for there, and a served
 //! session is refused before any prompt.
 //!
@@ -34,10 +34,10 @@ use crate::owner_proof::CredentialSummary;
 /// carries a secret).
 pub(crate) const NEEDS_A_PERSON: &str = "refused: turning lockdown off needs your approval from a person at this device (Touch ID, Windows Hello, a security key or your recovery phrase); run `tunlion set lockdown off` at its terminal";
 
-/// Without a terminal (`--json`, the desktop app) only Touch ID approves:
+/// Without a terminal (`--json`, the desktop app) only the Secure Enclave key approves (Touch ID or the Mac password):
 /// the Secure Enclave key asks a person at every signature. The recovery
 /// phrase needs typing, so it is never asked for here.
-pub(crate) const NEEDS_TOUCH_ID: &str = "refused: without a terminal, turning lockdown off is approved only with Touch ID, which this device does not hold; run `tunlion set lockdown off` at its terminal";
+pub(crate) const NEEDS_TOUCH_ID: &str = "refused: without a terminal, turning lockdown off is approved only with Touch ID or your Mac password, through a key this device does not hold; run `tunlion set lockdown off` at its terminal";
 
 /// After an approved off: a `pair` already serving in the foreground keeps
 /// its own lockdown until it restarts.
