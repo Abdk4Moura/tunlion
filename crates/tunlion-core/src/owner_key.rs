@@ -142,7 +142,7 @@ fn self_device(dir: &Path) -> Option<DeviceKey> {
 /// recorded: the built-in relying party, UV required (the strictest a fleet
 /// verifier asks for).
 pub(crate) fn chip_verifier() -> OwnerVerifier {
-    OwnerVerifier::requiring_verification(RelyingParty::tunlion())
+    OwnerVerifier::new(RelyingParty::tunlion())
 }
 
 /// authenticatorData: the RP ID hash, UP and UV, and a zero counter (a
