@@ -122,10 +122,14 @@ impl TerminalJob {
         };
         if let Some(outcome) = pipe_outcome { self.finish(outcome.clone()); return Some(outcome); }
         let input_outcome = {
-            let Some(input) = self.input.as_ref() else { return None; };
+            if self.input.is_none() { return None; }
             let mut outcome = None;
             loop {
-                match input.try_recv() {
+                // Read one item and let go of the receiver before any await:
+                // it is not Sync, and this future runs on the library's
+                // pairing driver, which is Send.
+                let Some(item) = self.input.as_ref().map(|input| input.try_recv()) else { break };
+                match item {
                     Ok(StdinItem::Bytes(bytes)) => {
                         if let Err(error) = self.mux.transport().send_frame(self.sid, 0, &bytes).await {
                             outcome = Some(Err(format!("terminal input could not be sent: {error}")));
