@@ -1,0 +1,25 @@
+# tunlion-client: the client side of the local control socket. The calls a
+# process makes to the RUNNING daemon (open a warm stream, ping, reconfigure,
+# list or answer pending requests, ...), one JSON request line and one JSON
+# reply line each. It never hosts an engine; the daemon owns the mesh. The
+# server and its handlers stay in the CLI.
+[package]
+name = "tunlion-client"
+version = "0.1.0"
+authors = ["Abdk4Moura <30421571+Abdk4Moura@users.noreply.github.com>"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Abdk4Moura/tunlion"
+description = "tunlion client for the local daemon's control socket"
+
+[dependencies]
+serde_json = "1.0.150"
+
+# The control socket is a unix-domain socket; elsewhere every call answers
+# "no daemon" and needs neither.
+[target.'cfg(unix)'.dependencies]
+anyhow = "1.0.102"
+tokio = { version = "1.52.3", features = ["net", "io-util", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.52.3", features = ["full"] }

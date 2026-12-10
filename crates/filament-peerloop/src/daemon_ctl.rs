@@ -502,6 +502,9 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "verified": &name,
                 // The device key the link authenticated (64 hex), or null.
                 "key": key.map(hex::encode),
+                // Admitted as one of this owner's own devices by a verified
+                // fleet hello (never for another owner's device in the mesh).
+                "fleet": link.fleet_admitted(),
                 "path": Value::Null,
                 "pid": pid,
                 // Overwritten by the read below; kept if that read fails.

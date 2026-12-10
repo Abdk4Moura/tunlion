@@ -289,11 +289,34 @@ pub struct RequestsReport {
     /// ("Ask my phone"); absent when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_asks: Vec<OwnerAskRow>,
+    /// Devices that joined with a join key and asked to be one of yours,
+    /// waiting on this device's answer; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub join_asks: Vec<JoinAskRow>,
     /// A phone can receive an ask from this device now, with or without a
     /// request waiting. Absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub phone_available: bool,
     pub verb: String,
+}
+
+/// A device that joined with a join key and asks to be one of the owner's
+/// devices, for `requests --json`. The number the joining device shows is
+/// never here: the person reads it there and types it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinAskRow {
+    /// The ask's first 12 hex digits: what `requests approve|deny` takes.
+    pub id: String,
+    /// The name this device has for it, if any (not a key).
+    pub device: Option<String>,
+    /// Its short key, the label the joining device shows too ("key 81eb37bf").
+    pub key: String,
+    /// The title: "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices".
+    pub title: String,
+    /// Which device and what it becomes, as sentences.
+    pub detail: Vec<String>,
+    /// UTC seconds.
+    pub expires_at: u64,
 }
 
 /// One of this device's asks to the owner's phone, for `requests --json`
