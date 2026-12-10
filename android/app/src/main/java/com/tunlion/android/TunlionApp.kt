@@ -92,6 +92,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
     var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
     var showActions by rememberSaveable { mutableStateOf(false) }
+    // A code or key join as one of the owner's devices, waiting on the owner's approval.
+    var joinWaiting by rememberSaveable { mutableStateOf(false) }
     var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
     // This phone's security chip as an owner key: the core's word, read when Settings opens.
     var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
@@ -205,6 +207,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                         try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
                         if (question == null) navigate(Screen.HOME)
+                    }
+                    is CoreJoinOutcome.AwaitingApproval -> {
+                        joinWaiting = true
+                        try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
                     }
                     is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
                 }
@@ -450,12 +456,12 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }
                         }
                         Screen.PAIR -> JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, openedInvitation, onJoinCode = { code ->
+                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
-                                perform({ core.joinCode(code, true) }) { navigate(Screen.HOME) }
-                            }, onJoinKey = { token, name ->
+                                performJoin { core.joinCodeAs(code, name, joinAs) }
+                            }, onJoinKey = { token, name, joinAs ->
                                 requestNotifications()
-                                performJoin { core.joinKey(token, name) }
+                                performJoin { core.joinKey(token, name, joinAs) }
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
@@ -463,7 +469,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             }, onReceiveFile = { code ->
                                 requestNotifications()
                                 perform({ core.receiveCode(code) }) { navigate(Screen.FILES) }
-                            })
+                            }, onWaitingDone = { joinWaiting = false; navigate(Screen.HOME) })
                         Screen.SETUP -> {
                             Title("Make this phone yours.", "Your identity lives on this phone. No account or sign-in.")
                             Step("01", "Keep your recovery words", "Confirm them before the identity is saved.")

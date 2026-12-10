@@ -25,11 +25,21 @@ interface TunlionCore {
     /** Whether [joinKey] joins in this build. The join screen still recognises a key when it doesn't, and says so. */
     val canJoinWithKey: Boolean get() = false
     /**
-     * Join with a join key (`tlk_` token), as `TUNLION_AUTH_KEY=… tunlion up` does. The key is a
-     * credential: never log it. The join screen only recognises its shape; the core decides.
+     * Join with a join key (`tlk_` token), as `TUNLION_AUTH_KEY=… tunlion up` does, as [joinAs]
+     * chose. The key is a credential: never log it. The join screen only recognises its shape;
+     * the core decides. One of the owner's devices may come back [CoreJoinOutcome.AwaitingApproval].
      */
-    suspend fun joinKey(token: String, name: String): CoreJoinOutcome =
+    suspend fun joinKey(token: String, name: String, joinAs: JoinAs): CoreJoinOutcome =
         CoreJoinOutcome.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, JoinStrings.KEY_OFF))
+    /**
+     * Join with a pairing code as [joinAs] chose. Until the core takes the choice, this is
+     * [joinCode] (which ignores it); a core that links it overrides this.
+     */
+    suspend fun joinCodeAs(code: String, name: String, joinAs: JoinAs): CoreJoinOutcome =
+        when (val result = joinCode(code, true)) {
+            is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
+            else -> CoreJoinOutcome.Joined(ownerConsent = null, devicePub = "")
+        }
     /**
      * The person's answer to the join's consent question, bound to that join by its
      * `devicePub`. Only an explicit yes lets this phone take that owner's mesh; anything
@@ -330,8 +340,13 @@ sealed interface InvitationPreviewResult {
  * One invitation join. `Joined.ownerConsent` is the core's question, verbatim; null when none
  * is due. `devicePub` binds the answer to this join (the core's hex public key, never a secret).
  */
+/** How a code or a join key joins this phone: chosen at join time. An invitation carries its own. */
+enum class JoinAs { OWN_DEVICE, TEMPORARY }
+
 sealed interface CoreJoinOutcome {
     data class Joined(val ownerConsent: String?, val devicePub: String) : CoreJoinOutcome
+    /** Joined as one of the owner's devices, waiting on the owner's approval with their owner key. */
+    data class AwaitingApproval(val devicePub: String) : CoreJoinOutcome
     data class Failed(val failure: CoreResult.Failure) : CoreJoinOutcome
 }
 

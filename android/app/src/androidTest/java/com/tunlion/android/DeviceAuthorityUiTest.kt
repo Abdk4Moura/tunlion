@@ -41,7 +41,7 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true))
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performClick()
+        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         compose.onNodeWithText(JoinStrings.EMPTY_HINT).assertExists()
         compose.onNodeWithText(JoinStrings.FILE).performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText(JoinStrings.INVITATION_OFF).performScrollTo().assertExists()
@@ -60,7 +60,7 @@ class DeviceAuthorityUiTest {
         open(CoreStatus(identityLoaded = true, fingerprint = "12345678", engineLinked = true, enrollmentSupported = true))
         compose.onNodeWithContentDescription("Actions").performClick()
         compose.onNodeWithText("Connect a device or share access").performClick()
-        compose.onNodeWithText("I have a code or an invitation").performClick()
+        compose.onNodeWithText("I have a code or an invitation").performScrollTo().performClick()
         compose.onNodeWithText(JoinStrings.JOIN_CODE).performScrollTo().assertIsNotEnabled()
         compose.onNodeWithText(JoinStrings.FILE).performScrollTo().assertIsEnabled()
         // No bytes have been previewed, so nothing can be joined.

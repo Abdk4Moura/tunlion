@@ -218,6 +218,16 @@ internal object JoinStrings {
     fun ended(whenText: String, owner: String) = "This invitation ended $whenText. Ask $owner for a new one."
     const val SIGNED = "This is what the invitation asks for, as signed. Each device still decides what it allows."
     const val NAME = "This phone's name"
+    const val JOIN_AS = "Join as"
+    const val SET_BY_INVITATION = "Join as, set by the invitation"
+    const val AS_MINE = "One of my devices"
+    const val AS_MINE_SUB = "It stays, and your other devices treat it as yours."
+    const val AS_TEMP = "Temporary"
+    const val AS_TEMP_SUB = "It gets only what was shared, and leaves when that ends."
+    const val WAITING_TITLE = "Waiting for your approval"
+    const val WAITING_SUB = "This phone becomes one of your devices once you approve it with your owner key."
+    const val WAITING_NOTE = "You can leave this screen. The approval reaches this phone when you give it."
+    const val DONE = "Done"
     const val JOIN = "Join"
 }
 
