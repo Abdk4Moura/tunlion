@@ -452,18 +452,34 @@ fn issue_challenge(c: &mut Vec<Challenge>, requester: Option<&str>) -> Option<[u
     Some(nonce)
 }
 
-/// Use up `nonce`: true only for a challenge this process issued, still fresh
-/// and never used before. A replayed approval finds it gone.
-pub fn take_lockdown_challenge(nonce: &[u8; 32]) -> bool {
+/// Whether `nonce` is a challenge this process issued to `requester` (`None`:
+/// a process on this device; `Some(pid)`: the sibling on that link), still
+/// fresh and unused. It uses nothing up: a caller checks an approval with it
+/// first and takes the challenge only once the approval holds, so a bad
+/// approval cannot spend the owner's challenge.
+pub fn lockdown_challenge_pending(nonce: &[u8; 32], requester: Option<&str>) -> bool {
+    let c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
+    find_challenge(&c, nonce, requester).is_some()
+}
+
+/// Use up `nonce`: true only for a challenge this process issued to
+/// `requester`, still fresh and never used before. A replayed approval finds
+/// it gone, and one sent by another requester than the one it was issued to
+/// finds nothing. Call it after the approval verified.
+pub fn take_lockdown_challenge(nonce: &[u8; 32], requester: Option<&str>) -> bool {
     let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
-    let found = c.iter().position(|(n, at, _)| n == nonce && at.elapsed() < CHALLENGE_TTL);
-    match found {
+    match find_challenge(&c, nonce, requester) {
         Some(i) => {
             c.remove(i);
             true
         }
         None => false,
     }
+}
+
+fn find_challenge(c: &[Challenge], nonce: &[u8; 32], requester: Option<&str>) -> Option<usize> {
+    c.iter()
+        .position(|(n, at, r)| n == nonce && at.elapsed() < CHALLENGE_TTL && r.as_deref() == requester)
 }
 
 /// What an owner credential signs to turn lockdown off on `device`: the
@@ -1328,8 +1344,8 @@ mod tests {
         let mut m = Mesh::new();
         m.grant(GrantVerb::Use(ObjVerb::Shell));
         let before = [m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))];
-        crate::lockdown_remote::note_state(&crate::petname::key_name(&m.peer), true);
-        crate::lockdown_remote::note_state(&crate::petname::key_name(&m.me), true);
+        crate::lockdown_remote::note_state("ag-peer", &crate::petname::key_name(&m.peer), true);
+        crate::lockdown_remote::note_state("ag-me", &crate::petname::key_name(&m.me), true);
         assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
     }
 
@@ -1376,14 +1392,32 @@ mod tests {
         approve_lockdown_off();
         let after_approval = lockdown();
         let nonce = new_lockdown_challenge().expect("a challenge");
-        let first = take_lockdown_challenge(&nonce);
-        let replay = take_lockdown_challenge(&nonce);
-        let foreign = take_lockdown_challenge(&[7; 32]);
+        let first = take_lockdown_challenge(&nonce, None);
+        let replay = take_lockdown_challenge(&nonce, None);
+        let foreign = take_lockdown_challenge(&[7; 32], None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(after_edit, "a file edit and a removed latch leave lockdown on");
         assert!(!after_approval, "the approval clears it");
         assert!(first && !replay && !foreign, "single use, and only what this process issued");
         assert_ne!(lockdown_off_message(&nonce, &[1; 32]), lockdown_off_message(&nonce, &[2; 32]));
+    }
+
+    /// A challenge is usable only by the requester it was issued to (the link
+    /// that asked, or this device), and checking it uses nothing up.
+    #[test]
+    fn a_challenge_is_bound_to_its_requester() {
+        let nonce = new_lockdown_challenge_for("link-a").expect("a challenge");
+        assert!(lockdown_challenge_pending(&nonce, Some("link-a")));
+        assert!(lockdown_challenge_pending(&nonce, Some("link-a")), "a check spends nothing");
+        assert!(!lockdown_challenge_pending(&nonce, Some("link-b")));
+        assert!(!lockdown_challenge_pending(&nonce, None));
+        assert!(!take_lockdown_challenge(&nonce, Some("link-b")), "another link cannot use it");
+        assert!(!take_lockdown_challenge(&nonce, None), "nor this device");
+        assert!(take_lockdown_challenge(&nonce, Some("link-a")));
+        assert!(!take_lockdown_challenge(&nonce, Some("link-a")), "single use");
+        let local = new_lockdown_challenge().expect("a challenge");
+        assert!(!take_lockdown_challenge(&local, Some("link-a")), "a sibling cannot use this device's own");
+        assert!(take_lockdown_challenge(&local, None));
     }
 
     /// An approval that races `set lockdown on` is spent when lockdown is

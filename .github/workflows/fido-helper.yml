@@ -1,0 +1,114 @@
+# The roaming owner key helper, tunlion-fido (cli/fido-helper), on Linux and
+# macOS. A runner has no security key and no phone, so this checks what a
+# runner can: the helper builds (Linux on an older glibc base, macOS for both
+# architectures); it refuses a malformed request; with no key plugged in it
+# waits and then times out without a result; and on Linux it runs a full
+# create and assert against a software security key on a real hidraw device
+# (lab/roaming-keys/virt-key over UHID), with each touch given by the test.
+# Real keys and phones are checked by hand (the owner's session script).
+name: Security key helper
+
+on:
+  pull_request:
+    paths:
+      - "cli/fido-helper/**"
+      - "lab/roaming-keys/**"
+      - "cli/src/roaming.rs"
+      - "cli/src/platform/fido.rs"
+      - "cli/src/fido_digest.rs"
+      - "cli/build.rs"
+      - ".github/workflows/cli-release.yml"
+      - ".github/workflows/fido-helper.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fido-helper-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Security key helper (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev libudev-dev pkg-config
+      - name: Build the helper and the software key
+        run: |
+          set -euo pipefail
+          (cd cli/fido-helper && cargo build --release --locked)
+          (cd lab/roaming-keys/virt-key && cargo build --release --locked)
+          ldd cli/fido-helper/target/release/tunlion-fido
+          objdump -T cli/fido-helper/target/release/tunlion-fido | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - name: A malformed request is refused; with no key, it times out
+        run: |
+          set -euo pipefail
+          h=cli/fido-helper/target/release/tunlion-fido
+          rc=0; echo 'not json' | "$h" >bad.json || rc=$?
+          test "$rc" = 1; grep -q '"reason":"bad_request"' bad.json
+          req='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","transport":"usb","uv":"required","timeout_ms":1500}'
+          rc=0; { echo "$req"; sleep 5; } | "$h" >none.json || rc=$?
+          cat none.json
+          test "$rc" = 1; grep -q '"event":"waiting_for_key"' none.json; grep -q '"reason":"timeout"' none.json
+          if grep -q '"ok":true' none.json; then echo "a result with no key"; exit 1; fi
+      - name: Create and assert against a software key on hidraw
+        run: |
+          set -euo pipefail
+          # The hosted runner's kernel keeps uhid in the extra modules package.
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+          sudo modprobe uhid
+          ls -l /dev/uhid
+          mkdir -p vk
+          sudo lab/roaming-keys/virt-key/target/release/virt-key "$PWD/vk" > vk.log 2>&1 &
+          sleep 2
+          for d in /sys/class/hidraw/hidraw*; do
+            if grep -q "tunlion virtual security key" "$d/device/uevent"; then sudo chmod 0666 "/dev/$(basename "$d")"; fi
+          done
+          ( for i in $(seq 1 240); do touch vk/touch; sleep 0.5; done ) & toucher=$!
+          h=cli/fido-helper/target/release/tunlion-fido
+          create='{"op":"create","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","transport":"usb","uv":"discouraged","timeout_ms":20000,"user_id":"AAAAAAAAAAAAAAAAAAAAAA"}'
+          { echo "$create"; sleep 25; } | "$h" | tee create.json
+          grep -q '"ok":true' create.json; grep -q '"auth_data":"' create.json
+          assert='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE","transport":"usb","uv":"discouraged","timeout_ms":20000}'
+          { echo "$assert"; sleep 25; } | "$h" | tee assert.json
+          grep -q '"ok":true' assert.json; grep -q '"signature":"' assert.json
+          # The key was asked for a touch both times.
+          test "$(grep -c 'virt-key: touched' vk.log)" -ge 2
+          # Closing stdin is the CLI's Esc: the helper cancels and says so.
+          kill "$toucher" || true; rm -f vk/touch
+          rc=0; { echo "$assert"; sleep 1; } | "$h" >esc.json || rc=$?
+          cat esc.json; test "$rc" = 1; grep -q '"reason":"cancelled"' esc.json
+          sudo pkill -f virt-key/target/release/virt-key || true
+      - name: The helper keeps the PIN out of argv and the environment
+        run: |
+          set -euo pipefail
+          if grep -nE 'std::env::(var|args)' cli/fido-helper/src/main.rs; then echo "the helper reads argv or the environment"; exit 1; fi
+
+  macos:
+    name: Security key helper (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the helper (arm64 and x86_64)
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-apple-darwin
+          (cd cli/fido-helper && cargo build --release --locked --target aarch64-apple-darwin && cargo build --release --locked --target x86_64-apple-darwin)
+          file cli/fido-helper/target/*/release/tunlion-fido
+          otool -L cli/fido-helper/target/aarch64-apple-darwin/release/tunlion-fido
+          if otool -L cli/fido-helper/target/aarch64-apple-darwin/release/tunlion-fido | grep -q dbus; then echo "D-Bus linked on macOS"; exit 1; fi
+      - name: A malformed request is refused; with no key, it times out
+        run: |
+          set -euo pipefail
+          h=cli/fido-helper/target/aarch64-apple-darwin/release/tunlion-fido
+          rc=0; echo 'not json' | "$h" >bad.json || rc=$?
+          test "$rc" = 1; grep -q '"reason":"bad_request"' bad.json
+          req='{"op":"assert","rp_id":"tunlion.autumated.com","origin":"https://tunlion.autumated.com","challenge":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","transport":"usb","uv":"required","timeout_ms":1500}'
+          rc=0; { echo "$req"; sleep 5; } | "$h" >none.json || rc=$?
+          cat none.json
+          test "$rc" = 1; grep -q '"reason":"timeout"' none.json
