@@ -93,13 +93,8 @@ pub(crate) fn create_key(_sealed: &Path) -> Result<[u8; 33]> {
     anyhow::bail!("a Touch ID owner key is available on macOS only")
 }
 
-/// Sign `message` with the key at `sealed`; the system prompt is the helper's.
-#[cfg(target_os = "macos")]
-pub(crate) fn sign_message(sealed: &Path, message: &[u8]) -> Result<Vec<u8>> {
-    sign_message_for(sealed, message, None)
-}
-
-/// [`sign_message`] with the prompt naming what the touch approves.
+/// Sign `message` with the key at `sealed`, the prompt naming what the touch
+/// approves (every owner-proof caller passes the action).
 #[cfg(target_os = "macos")]
 pub(crate) fn sign_message_for(sealed: &Path, message: &[u8], reason: Option<&str>) -> Result<Vec<u8>> {
     use anyhow::Context as _;
@@ -123,11 +118,6 @@ pub(crate) fn sign_message_for(sealed: &Path, message: &[u8], reason: Option<&st
         anyhow::bail!("cancelled, nothing signed");
     }
     Ok(signature)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn sign_message(_sealed: &Path, _message: &[u8]) -> Result<Vec<u8>> {
-    anyhow::bail!("a Touch ID owner key is available on macOS only")
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -159,7 +149,7 @@ mod tests {
                 // Not a sealed key: the helper refuses it before any prompt.
                 let garbage = dir.join("garbage.bin");
                 std::fs::write(&garbage, [0u8; 8]).unwrap();
-                let e = sign_message(&garbage, b"message").unwrap_err();
+                let e = sign_message_for(&garbage, b"message", Some("test")).unwrap_err();
                 assert!(!e.to_string().is_empty());
             }
             // A Mac without a Secure Enclave: create refuses, nothing was made.

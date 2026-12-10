@@ -399,6 +399,7 @@ pub async fn admit_sync_open(
     if !l2::is_l2_sid(sid) {
         return SyncAdmission::Ignored;
     }
+    l2::note_inbound_sid(t.as_ref(), sid, "sync-open");
 
     // Bounds first, as before: an out-of-root request never widens to a
     // grant-only decision it would have failed anyway, and the gate sees the
@@ -1269,6 +1270,10 @@ pub mod serving {
             fn max_payload(&self) -> usize { 64 * 1024 }
             fn is_alive(&self) -> bool { true }
             fn is_dead(&self) -> bool { false }
+            // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+            fn sid_answerer(&self) -> bool {
+                true
+            }
             fn as_any(&self) -> &dyn std::any::Any { self }
         }
 
@@ -2301,6 +2306,10 @@ mod tests {
         }
         fn is_dead(&self) -> bool {
             false
+        }
+        // This end answers, so the peer's opens (L2_SID_BASE | n) are in the peer's half.
+        fn sid_answerer(&self) -> bool {
+            true
         }
         fn as_any(&self) -> &dyn std::any::Any {
             self
