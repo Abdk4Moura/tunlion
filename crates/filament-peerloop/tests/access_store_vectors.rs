@@ -42,7 +42,7 @@ fn load_vector_store() -> (Store, u64) {
     let now = d["now"].as_u64().unwrap();
     let mut store = Store::new(root);
     let objs = d["objects"].as_array().unwrap();
-    assert_eq!(objs.len(), 41);
+    assert_eq!(objs.len(), 44);
     for entry in objs {
         let name = entry["name"].as_str().unwrap();
         let raw = hex::decode(entry["bytes"].as_str().unwrap()).unwrap();

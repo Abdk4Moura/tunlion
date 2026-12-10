@@ -40,17 +40,25 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   REFUSAL-IS-NOT-SILENCE (signing and counting), SLEEP-SAFE,
   OWNER-ONLY-DESTRUCTION (third-party views and the device's own identity),
   NO-DISPLACEMENT (use counts), NO-ROLLBACK (no future-dated or backdated
-  Left counts), NO-TIME-WARP, and the supporting invariants.
+  Left counts), NO-TIME-WARP, NO-COLLATERAL (a departure record ends only the
+  device it names), ONLY-SIGNS-WHAT-IT-SHOWED (an honest chip key signs a cut
+  only after showing it and its acceptance), and the supporting invariants.
 - **Bounded (BMC depth 10):** existence claims only. (a) Against the current
   design, a trace for each of the 12 headline properties, so none is vacuous
   and the model catches the real incident. (b) Each mutant's trace. (c) The
   control: the fixed design shows no trace for any property at depth 10
   (implied by the proof; it checks that BMC is not trivially failing).
-- **Mutants:** eight single-rule reversions of the fixed design
+- **Mutants:** fourteen single-rule reversions of the fixed design
   (`self-left-counts`, `no-own-evidence`, `future-left`, `backdated-left`,
   `watch-start-once`, `refusal-is-silence`, `floor-from-any-signer`,
-  `settle-by-recorder-at`); each must break the unbounded proof AND give a
-  reachable trace violating its headline property.
+  `settle-by-recorder-at`, `left-ends-key`, `evicted-alone`, `sign-unshown`, `show-unasked`, `cut-by-held-key`, `accept-unnumbered`); each must break
+  the unbounded proof AND give a reachable trace violating its headline
+  property. `no_collateral` and `no_collateral_membership` hold on the current
+  design too (the incident was not collateral), so their traces are checked
+  against the fixed design's statement. `evicted-alone` drops the record's
+  date from an eviction: the membership (`evicted`) is tied to a held record
+  naming the device (`evicted_has_date`, `evicted_at_held`), so a step that
+  sets `evicted` alone cannot prove.
 - **Not covered here:** the rank rules themselves (above). Restoration
   (Unfreeze, a re-redeem) is not modelled: it cannot violate a destruction
   property. Liveness (that a live lease IS eventually heard, or admitted) is
@@ -67,11 +75,14 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
 | `live_link_not_lapsed` | A device V heard at V's current clock is not evicted in V's view. |
 | `refusal_not_silence_sign` / `_count` | A refused attempt is contact: an honest member never signs, and a view never counts, a departure within the window after observing the device, live or refused. |
 | `sleep_safe` | An honest member signs no departure until a whole window after it woke. |
+| `held_signs_only_shown`, `ask_signs_only_accepted` | An honest chip key held in a phone signs a destructive object only for a cut that some device asked for and whose card its phone showed and the person accepted (`held_signs_only_shown`, through the per-object ghosts `asked_cut`, `shown_cut`, `accepted_cut`); and each ask signature is on exactly the object of an existing ask, from a device the phone's own view holds as the owner's, shown and accepted (`ask_signs_only_accepted`). No existential, so the proof stays in the decidable fragment. Mutants `sign-unshown`, `show-unasked`, `cut-by-held-key` (an honest chip key signs a cut directly). |
+| `honest_screen_own_ask` | A person who accepts while reading an honest device's screen accepts that device's own ask: another device's ask cannot pass for it (number matching; mutant `accept-unnumbered`). A phished approval therefore needs the person to be reading a device the adversary holds. |
 | `owner_only_destruction` | An honest device's membership ends in an honest view only by a credential-signed object (counted under a credential that view holds live), its own expiry, its own `tunlion down`, or (third-party views only) that view's own liveness evidence. |
 | `identity_owner_only` | In its own view (where KEY-tier identity is derived from membership): only a credential, its own expiry, or its own `down`. |
 | `no_displacement` | An admitted device is never made a surplus use (`KEY_USED_UP`) by a later or backdated redemption of another device, in any honest view, its own included. |
 | `no_future_or_backdated_left` | A counted Left is dated no later than the viewer's clock and strictly after the viewer's last contact. |
 | `no_time_warp` | An honest view's clock stays within real time plus the skew bound, unless it accepted a time from a compromised credential. |
+| `no_collateral`, `no_collateral_membership` | A peer departure record ends, in an honest view, only the membership of the device it names: one device's departure (another runner of the same key included) never ends another device's membership. Ivy models memberships, not grants: that nothing resting on another device's membership (its grants and decisions) changes is checked by `proofs/access_model.py` (NO-COLLATERAL) and the Rust tests named in requirement 6, not by Ivy. |
 
 ## Assumptions (each is explicit in the model; quote these with the result)
 
@@ -108,6 +119,23 @@ no wheel for 3.12+), then `bash proofs/formal/check.sh [out-dir]`. CI:
   delay, or never. Devices sleep and wake at arbitrary times.
 - **A5 Honest viewer.** Properties are stated for honest views. An
   adversary's own view is whatever it likes.
+- **A6 The person reads the card ("Ask my phone").** When the owner's phone
+  shows a card for an asked object and the person picks the asker's number
+  and touches the sensor, the person meant it. This is outside the proof: a
+  phished approval is still the owner's signature, so `owner_only_destruction`
+  is unchanged. It is mitigated, not removed, by number matching (the person
+  must be looking at the asking device), by the line "Only accept what you
+  just started on {asker}." and by the asker's verified name and short key on
+  the card. What the proof does show is `held_signs_only_shown`: an honest
+  chip key (`held`, not `compromised`) signs a cut only after its phone showed
+  that cut for an existing ask from one of the owner's devices in its own view,
+  and the person accepted it (`ask`, `ask_show`, `ask_accept`, `ask_sign`);
+  `cred_cut` is never an honest chip key's action. `honest_screen_own_ask`
+  states number matching: the person accepts only the number the screen they
+  are reading shows, and an honest device shows only its own asks.
+  The number itself is derived from the ask's hash (outside the model), so
+  a device the adversary holds can choose an ask whose number collides; the
+  card's asker name and short key remain the gate there.
 
 ## Action to code (at `d109ccafc`; the fix PRs move these lines)
 
@@ -126,6 +154,7 @@ Paths: `access/` is `crates/tunlion-access/src/`, `peerloop/` is
 | `admit`, `record_more` | `access/engine.rs:658-690` `key_admissions` | FIX (A9): settled at first sight by the judge |
 | `resettle` (current; mutant `settle-by-recorder-at`) | `access/engine.rs:675-683` (`firsts ... t < mine`), recomputed on every evaluation; effect `peerloop/authkey_access.rs:1138-1156` `self_membership` | a backdated Redeem of another device makes an admitted device surplus |
 | `enrol` | `Enrol` with owner proof, `access/engine.rs:626-645` (`enrolments`, `owner_enrolled_until`) | |
+| `ask_show`, `ask_accept`, `ask_sign` | "Ask my phone": the phone's card and BiometricPrompt from one core function over the decoded `OwnerAsk` payload (`docs/requests-contract.md` section 7), the number match, then the chip key's signature over `signing_bytes_for(object, chip key)` (`tunlion-core` `owner_key.rs`) | the card is built from the object and the phone's own store only (`proofs/access_model.py` ASK-SHOWN) |
 | `cred_cut` | `Remove`/`Freeze` `access/engine.rs:473-575`, `KeyRevoke` `access/engine.rs:692-702`, `Mesh { until }` `access/engine.rs:199-207`, `CredRm` | all credential-signed |
 | `cred_time`, `time_floor` | `peerloop/access_store.rs:215-246` `collect_trusted_floor_time` | FIX: credential-signed objects only |
 | `member_floor` (current only) | `peerloop/access_store.rs:236-246` | Left/Redeem/History `at` of any owner-enrolled device |
@@ -150,6 +179,14 @@ Paths: `access/` is `crates/tunlion-access/src/`, `peerloop/` is
 5. Use counts are settled at first sight by each judge and persisted: once a
    device is admitted, no later-arriving redemption (whatever its `at`)
    makes it surplus.
+6. A departure record is judged only for the device it names
+   (`access/engine.rs` `departure_end`, the `device == d` filter): it ends no
+   other device's membership, and no decision about another device changes
+   with it. Checked by `proofs/access_model.py` (NO-COLLATERAL, mutant
+   `left-ends-key`) and the tests
+   `a_departure_record_about_one_device_changes_nothing_about_another`
+   (engine) and `another_runner_s_departure_changes_nothing_here` (real
+   ingest).
 
 ## The incident, as found by the tool
 

@@ -25,6 +25,8 @@ impl RecvLoop<'_> {
             ref mut l2_muxes,
             #[cfg(unix)]
             ref sync_tasks,
+            #[cfg(unix)]
+            ref fleet,
             run: RunArgs {
                 #[cfg(unix)]
                 server,
@@ -95,10 +97,17 @@ impl RecvLoop<'_> {
                     ReqKind::Reconfigure { key, value: Some(v), .. } if key == "lockdown" => Some(v.clone()),
                     _ => None,
                 };
-                if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge") {
+                if matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge" || key == "lockdown-challenge-ask") {
                     // A fresh, single-use challenge for the owner's approval
-                    // to turn lockdown off, bound to this device.
-                    let nonce = crate::access_gate::new_lockdown_challenge().map(hex::encode);
+                    // to turn lockdown off, bound to this device. One asked
+                    // of the owner's phone lives as long as the ask (D4).
+                    let for_ask = matches!(&req.kind, ReqKind::Reconfigure { key, .. } if key == "lockdown-challenge-ask");
+                    let nonce = if for_ask {
+                        crate::access_gate::new_lockdown_challenge_for_ask()
+                    } else {
+                        crate::access_gate::new_lockdown_challenge()
+                    }
+                    .map(hex::encode);
                     let device = host.device_pubkey_bytes().map(hex::encode);
                     req.reply(&json!({ "ok": true, "live": true, "nonce": nonce, "device": device })).await;
                 } else if let Some(value) = lockdown_value {
@@ -121,6 +130,7 @@ impl RecvLoop<'_> {
                         log.say(&format!(
                             "lockdown on: {left} served session(s) still closing; ended {killed} process(es) they started"
                         ));
+                        crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;
                         req.reply(&json!({ "ok": true, "live": true, "left": left })).await;
                     } else {
                         // Off only with the owner's approval: a person's
@@ -129,9 +139,10 @@ impl RecvLoop<'_> {
                             ReqKind::Reconfigure { approval, .. } => approval.clone(),
                             _ => None,
                         };
-                        match host.approve_lockdown_off(approval.as_ref()) {
+                        match host.approve_lockdown_off(approval.as_ref(), None) {
                             Ok(()) => {
                                 log.say("lockdown off: approved by the owner");
+                                crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;
                                 req.reply(&json!({ "ok": true, "live": true })).await;
                             }
                             Err(why) => {

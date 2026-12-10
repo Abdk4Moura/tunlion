@@ -10,7 +10,7 @@
 //! fifteen has a cfg attribute, a spawn, a nested fn or a function-local use.
 //! The fourteen that other files call are `pub(crate)` here because anyhow::{ Result };
 use crate::delegated_device_state;
-use crate::devices_store::{devices_path, devices_upsert_atomic};
+use crate::devices_store::devices_upsert_atomic;
 use crate::fleet_ui;
 use crate::identity;
 use crate::load_owner_key;
@@ -65,6 +65,9 @@ pub(crate) fn devices_store_v2(name: &str, secret: &str, caps: &[String]) -> Res
 /// is stored and never reopens when that certificate dies. Use
 /// [`device_cert_valid_for`] for any decision that should reopen on expiry.
 pub(crate) fn device_cert_for(name: &str) -> Option<identity::DeviceCert> {
+    if let Some(record) = crate::listing_snapshot::record(name) {
+        return record.and_then(|d| identity::DeviceCert::from_json(&d["deviceCert"]));
+    }
     crate::devices_store::store().device_cert_for(name)
 }
 
@@ -152,6 +155,12 @@ pub(crate) fn devices_touch_at(
 
 /// Read the `lastSeen` timestamp and overlay addresses for a known device.
 pub(crate) fn devices_info(name: &str) -> Option<(u64, Option<String>, Option<String>)> {
+    if let Some(record) = crate::listing_snapshot::record(name) {
+        let d = record?;
+        let v6 = d["overlayV6"].as_str().map(str::to_string);
+        let v4 = d["overlayV4"].as_str().map(str::to_string);
+        return Some((d["lastSeen"].as_u64().unwrap_or(0), v6, v4));
+    }
     crate::devices_store::store().devices_info(name)
 }
 
@@ -509,12 +518,22 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
-    let records: Vec<Value> = std::fs::read_to_string(devices_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Value>>(&raw).ok())
-        .unwrap_or_default();
+    let records: Vec<Value> = crate::listing_snapshot::device_records();
     // The roster closure below is `move`; it dedupes against these.
     let known = records.clone();
+    // The first record under each name (what a by-name lookup finds), and
+    // the names any record of which is revoked: one pass, not a scan of
+    // every record for every row.
+    let mut first: std::collections::HashMap<&str, &Value> = std::collections::HashMap::new();
+    let mut revoked_names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in &records {
+        if let Some(n) = r["name"].as_str() {
+            first.entry(n).or_insert(r);
+            if record_is_revoked(r) {
+                revoked_names.insert(n);
+            }
+        }
+    }
 
     // Iterate the RAW records, not devices_load(): that helper requires a pair
     // secret, and a fleet sibling is indexed without one, so listing through it
@@ -524,14 +543,9 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
         .filter_map(|r| r["name"].as_str().map(str::to_string))
         .map(|name| {
             let cert = device_cert_for(&name);
-            let invited_as_person = records
-                .iter()
-                .find(|r| r["name"].as_str() == Some(name.as_str()))
-                .is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
-            let ephemeral = records
-                .iter()
-                .find(|r| r["name"].as_str() == Some(name.as_str()))
-                .is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
+            let record = first.get(name.as_str()).copied();
+            let invited_as_person = record.is_some_and(|r| r["invitedAs"].as_str() == Some("person"));
+            let ephemeral = record.is_some_and(filament_peerloop::recv::store::record_is_ephemeral);
             let tier = if ephemeral && cert.is_some() {
                 fleet_ui::devices::DeviceTier::Ephemeral
             } else {
@@ -568,17 +582,13 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             // A revoked device has no access, whatever its record still lists:
             // the row used to read "idle  inbox mount ... revoked", offering
             // capabilities the gate refuses.
-            let revoked = records.iter().any(|r| {
-                r["name"].as_str() == Some(name.as_str()) && record_is_revoked(r)
-            });
+            let revoked = revoked_names.contains(name.as_str());
             // An expired delegated device has no access either: its row used
             // to sit under FLEET with an "OWNER-EQUIVALENT shell" badge next
             // to "lapsed", while devices --json said caps [] and the gate
             // refused it.
             // Same state word `devices --json` reports.
-            let ended = records
-                .iter()
-                .find(|r| r["name"].as_str() == Some(name.as_str()))
+            let ended = record
                 .map(|r| crate::device_access::device_access_json(r, now)["state"].as_str().unwrap_or("").to_string())
                 .filter(|st| st == "expired" || st == "lapsed");
             let own_ended_here = own_ended
@@ -589,9 +599,7 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
             // other capability is this device's own grant or an owner-signed
             // grant about this device. The owner's roster dropping it is a
             // revocation (DeviceStore::device_cert_revoked).
-            let sibling_pub = records
-                .iter()
-                .find(|r| r["name"].as_str() == Some(name.as_str()))
+            let sibling_pub = record
                 .filter(|r| r["secret"].as_str().is_none_or(str::is_empty))
                 .and(cert.as_ref())
                 .filter(|c| same_owner.as_ref() == Some(&c.user_pub) && load_owner_key().is_none())
@@ -611,9 +619,16 @@ pub(crate) fn device_entries(warm: Option<&Value>) -> Vec<fleet_ui::devices::Dev
                 fleet: tier == fleet_ui::devices::DeviceTier::Fleet,
             };
             let (verdict, detail) = row_verdict(&facts, now);
+            // An own device that says it is locked down, as information.
+            let detail = match crate::sibling_lockdown(warm, &name) {
+                Some(true) if detail.is_empty() => "locked down".to_string(),
+                Some(true) => format!("locked down, {detail}"),
+                _ => detail,
+            };
             // An access deadline keeps its severity colour; it is not said
             // twice when the verdict already says it ("revoked", "expired").
-            let countdown = delegated_device_state(&name, cert.as_ref(), now, &records)
+            // Only `name`'s first record: the one the state reads.
+            let countdown = delegated_device_state(&name, cert.as_ref(), now, record.map(std::slice::from_ref).unwrap_or_default())
                 .filter(|(text, _)| !verdict.as_ref().is_some_and(|v| text.starts_with(v.word)))
                 .map(|(text, tone)| ui::paint(tone, &text))
                 .unwrap_or_default();

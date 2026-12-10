@@ -108,6 +108,7 @@ fn run() -> Result<(), String> {
             "ceiling": joined.ceiling,
             "expires": joined.expires,
             "ephemeral": joined.ephemeral,
+            "owner_consent": joined.owner_consent,
         })
     );
     Ok(())

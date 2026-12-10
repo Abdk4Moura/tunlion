@@ -229,6 +229,39 @@ pub fn liveness_pong(ping: &Value) -> Value {
     json!({ "type": "reach-pong", "n": ping["n"].clone() })
 }
 
+/// What a warm `Ping` reply says about the held link. Every reader of that
+/// reply (`tunlion reach`, the Core library) reads it through
+/// [`warm_reach`], so they cannot disagree about a relayed path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmReach {
+    /// The link's own state (its route label, or the ICE pair's relayed
+    /// flag), not a guess from the address.
+    pub relayed: bool,
+    pub route: String,
+    pub addr: Option<String>,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Read a warm `Ping` reply (one whose `ok` is true). Pure.
+pub fn warm_reach(v: &Value) -> WarmReach {
+    let route = v["route"].as_str().unwrap_or("?").to_string();
+    let path = &v["path"];
+    WarmReach {
+        relayed: is_relay_route(&route) || path["relay"].as_bool().unwrap_or(false),
+        route,
+        addr: path["remote"]
+            .as_str()
+            .or_else(|| v["remote_addr"].as_str())
+            .map(str::to_string),
+        rtt_ms: v["rtt_ms"].as_u64(),
+    }
+}
+
+/// Is `route` the label of a relayed path? Pure.
+pub fn is_relay_route(route: &str) -> bool {
+    matches!(route, "relay" | "relayed")
+}
+
 /// How long a warm link has to answer `reach-ping` (TUNLION_REACH_PING_MS,
 /// default 1500 ms) before reach treats it as unconfirmed.
 // Called only by the unix control socket's warm ping (no control socket
@@ -320,6 +353,80 @@ pub async fn handle_warm_ping(conn: &Conn, probes: &LivenessProbes, req: control
     });
 }
 
+/// Ask the owner's own device `peer` for a lockdown-off challenge, or send it
+/// the owner's approval, and answer with its reply. Only over a link to a
+/// proven same-owner sibling; the reply is awaited off the event loop.
+#[cfg(unix)]
+pub async fn handle_remote_lockdown(conn: &Conn, req: control::Req) {
+    use crate::lockdown_remote as lr;
+    let control::ReqKind::RemoteLockdown { peer, approval } = &req.kind else {
+        return;
+    };
+    let (peer, approval) = (peer.clone(), approval.clone());
+    let Some((pid, t)) = warm_link_for(conn, &peer) else {
+        req.reject(&format!("no link to '{peer}' now; is it up?")).await;
+        return;
+    };
+    if !conn.link(&pid).is_some_and(|l| l.fleet_admitted()) {
+        req.reject(&format!("'{peer}' is not one of your own devices")).await;
+        return;
+    }
+    let (kind, answer_kind) = match &approval {
+        None => (lr::CHALLENGE_REQ, lr::CHALLENGE),
+        Some(_) => (lr::OFF, lr::OFF_RESULT),
+    };
+    // Each request has its own id; only the answer that echoes it, on this
+    // link, completes it.
+    let Some(id) = lr::new_id() else {
+        req.reject("this device could not draw a random request id").await;
+        return;
+    };
+    let frame = lr::request(kind, &id, approval.as_ref());
+    // The key this link proved: a challenge must name it, so a sibling cannot
+    // relay another device's challenge for the owner to sign, and a result
+    // must name it with lockdown off, or it is no success.
+    let proven = conn.link(&pid).and_then(|l| l.identity_device_pub);
+    let answer = lr::expect(&pid, answer_kind, &id);
+    if t.send_control(&frame).await.is_err() {
+        lr::give_up(&pid, answer_kind, &id);
+        req.reject(&format!("the link to '{peer}' closed")).await;
+        return;
+    }
+    tokio::spawn(async move {
+        let got = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        let Ok(Ok(v)) = got else {
+            lr::give_up(&pid, answer_kind, &id);
+            req.reject(&format!("'{peer}' did not answer")).await;
+            return;
+        };
+        req.reply(&remote_lockdown_reply(answer_kind, &v, proven)).await;
+    });
+}
+
+/// The reply to the CLI for a sibling's answer `v`. `ok` is this daemon's
+/// own finding, never copied from the answer: a challenge that names the
+/// proven key, or a result that names it with lockdown off. Pure.
+pub fn remote_lockdown_reply(kind: &str, v: &Value, proven: Option<[u8; 32]>) -> Value {
+    use crate::lockdown_remote as lr;
+    let checked = if let Some(why) = v["refused"].as_str() {
+        Err(why.to_string())
+    } else if kind == lr::CHALLENGE {
+        lr::check_named(v, proven)
+    } else {
+        lr::check_off(v, proven)
+    };
+    match checked {
+        Err(why) => json!({ "ok": false, "refused": why }),
+        Ok(()) if kind == lr::CHALLENGE => json!({
+            "ok": true,
+            "nonce": v["nonce"],
+            "device": v["device"],
+            "link_device": proven.map(hex::encode),
+        }),
+        Ok(()) => json!({ "ok": true, "device": v["device"], "lockdown": false }),
+    }
+}
+
 /// The route word for a link, the same in every daemon reply that carries
 /// one (`reach`, `list-warm`, a warm send). A direct QUIC link has its own
 /// label; a WebRTC link's path is whatever its selected ICE pair is, which is
@@ -406,6 +513,10 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         }
     }
     let refused = refused_json(&conn.refused, held.iter().filter_map(|(e, _)| e["name"].as_str()));
+    // Sibling states only over links that are still admitted siblings: what a
+    // link said goes with it.
+    let siblings: std::collections::HashSet<String> =
+        conn.links.iter().filter(|(_, l)| l.fleet_admitted()).map(|(pid, _)| pid.clone()).collect();
     // Read concurrently, so the reply waits one budget at most, not one per
     // link (the client gives up after a second).
     tokio::spawn(async move {
@@ -419,7 +530,20 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 links[i]["route"] = json!(route);
             }
         }
-        req.reply(&json!({ "ok": true, "links": links, "refused": refused })).await;
+        // What each of the owner's own devices last said of its lockdown:
+        // information for `tunlion devices`, never an access decision.
+        let sibling_lockdown = crate::lockdown_remote::states(|pid| siblings.contains(pid));
+        // Diagnostics: inbound opens whose sid was in this end's half (a link
+        // whose two ends did not take opposite sid roles). Accepted, counted.
+        let our_half_sid_opens = crate::l2::our_half_sid_opens();
+        req.reply(&json!({
+            "ok": true,
+            "links": links,
+            "refused": refused,
+            "sibling_lockdown": sibling_lockdown,
+            "our_half_sid_opens": our_half_sid_opens,
+        }))
+        .await;
     });
 }
 
@@ -622,6 +746,7 @@ pub async fn handle_warm_req(
             crate::l2::warm_send::handle_warm_send(conn, probes, req).await
         }
         control::ReqKind::Ping { .. } => handle_warm_ping(conn, probes, req).await,
+        control::ReqKind::RemoteLockdown { .. } => handle_remote_lockdown(conn, req).await,
         // Bootstrap is dispatched before this (it defers its reply), so it never
         // reaches here; reject defensively so a future caller falls back to cold.
         control::ReqKind::Bootstrap { .. } => req.reject("bootstrap not handled here").await,
@@ -739,9 +864,13 @@ pub async fn handle_warm_open(
     // timeout (the 25s ssh ConnectTimeout we measured). Spawned so the verify wait
     // never blocks the event loop (F8).
     tokio::spawn(async move {
-        match crate::l2::open_stream_verified_reason(&mux, rport, crate::l2::warm_verify_window())
-            .await
-        {
+        let verdict =
+            crate::l2::open_stream_verified_reason(&mux, rport, crate::l2::warm_verify_window())
+                .await;
+        if !warm_open_keeps_link(&verdict) {
+            let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
+        }
+        match verdict {
             crate::l2::WarmOpen::Opened(sid, first, rx) => {
                 let sock = req.accept().await;
                 crate::l2::serve_verified_stream(mux, sid, sock, first, rx).await;
@@ -754,16 +883,38 @@ pub async fn handle_warm_open(
                 ));
                 req.reject(&format!("refused: {reason}")).await;
             }
+            // This end refused its own fresh sid. Nothing was sent and the
+            // link says nothing about its health (it may carry live shells),
+            // so keep it; the client falls back to a fresh path.
+            crate::l2::WarmOpen::Unavailable(why) => {
+                log.debug(&format!(
+                    "tunlion: warm open to '{peer}':{rport} not possible on this link ({why}); keeping the link"
+                ));
+                req.reject(&format!("no warm path: {why}")).await;
+            }
             crate::l2::WarmOpen::Dead(e) => {
                 log.debug(&format!(
                     "tunlion: warm link to '{peer}' is a zombie ({e}); dropping + establishing fresh"
                 ));
-                let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
                 req.reject("warm link unresponsive; establishing fresh")
                     .await;
             }
         }
     });
+}
+
+/// Does the daemon keep the warm link after this open verdict? Only a link
+/// that failed to deliver (`Dead`) is dropped. A refusal is the peer
+/// answering, and `Unavailable` is this end's own sid bookkeeping: neither
+/// says anything against a link that may carry live shells.
+pub(crate) fn warm_open_keeps_link(v: &crate::l2::WarmOpen) -> bool {
+    !matches!(v, crate::l2::WarmOpen::Dead(_))
+}
+
+/// [`warm_open_keeps_link`] for the warm PTY open.
+#[cfg(unix)]
+pub(crate) fn warm_pty_keeps_link(v: &crate::l2::WarmPtyVerdict) -> bool {
+    !matches!(v, crate::l2::WarmPtyVerdict::LinkDead)
 }
 
 /// Warm-reuse: open a PTY on `peer` over its existing link and bridge it to the
@@ -820,9 +971,13 @@ pub async fn handle_warm_pty(
     // pty rather than getting a dead terminal. Spawned so the verify wait never
     // blocks the event loop (F8).
     tokio::spawn(async move {
-        match crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, verify)
-            .await
-        {
+        let verdict =
+            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, verify)
+                .await;
+        if !warm_pty_keeps_link(&verdict) {
+            let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
+        }
+        match verdict {
             crate::l2::WarmPtyVerdict::Opened(sid, first, rx_pipe) => {
                 // A new bridge owns this session's reason slot: never let a
                 // previous run's scoped close answer a later clean exit.
@@ -948,11 +1103,16 @@ pub async fn handle_warm_pty(
                 ));
                 req.reject(&format!("refused: {reason}")).await;
             }
+            crate::l2::WarmPtyVerdict::Unavailable(why) => {
+                log.debug(&format!(
+                    "tunlion: warm pty to '{peer}' not possible on this link ({why}); keeping the link"
+                ));
+                req.reject(&format!("no warm path: {why}")).await;
+            }
             crate::l2::WarmPtyVerdict::LinkDead => {
                 log.debug(&format!(
                     "tunlion: warm pty link to '{peer}' died; dropping + establishing fresh"
                 ));
-                let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
                 req.reject("warm link unresponsive; establishing fresh")
                     .await;
             }

@@ -471,16 +471,12 @@ pub mod policy_route {
     }
 }
 
-/// Spawn a routing/system command without flashing a console window on Windows.
+/// Spawn a routing/system command through the crate's one spawn helper
+/// ([`crate::process::command`]): no console window flashes on Windows, and
+/// the child gets the original open-file limit, not the daemon's raised one
+/// (fd_limit).
 pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    let mut c = std::process::Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    c
+    crate::process::command(program)
 }
 
 impl L3 {
@@ -1862,6 +1858,22 @@ mod route_reconcile_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A routing command gets the original open-file limit back, like every
+    /// other child (fd_limit): it goes through the crate's spawn helper.
+    #[cfg(unix)]
+    #[test]
+    fn a_routing_command_gets_the_original_open_file_limit() {
+        crate::fd_limit::raise();
+        let out = super::command("/bin/sh").args(["-c", "ulimit -S -n"]).output().unwrap();
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if let Some(original) = crate::fd_limit::child_soft_limit() {
+            assert_eq!(got, original.to_string());
+        }
+        let src = include_str!("mod.rs");
+        let bare = ["std::process::Command", "::new("].concat();
+        assert!(!src.contains(&bare), "a bare spawn in l3 skips the helper");
+    }
 
     /// Incident on a Windows device: a kernel adapter without its IPv4 looked like a working
     /// start. Explicit kernel mode must refuse it; auto keeps the kernel path

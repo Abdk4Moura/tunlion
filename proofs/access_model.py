@@ -58,6 +58,9 @@ Invariants:
               phrase declared changes nothing, so a rank-2 thief cannot touch
               the owner's other keys; its declarations die with it, and only
               live declarations make a device an owner device
+  ROAM        a passkey the phrase declared held on no device (a security key
+              or a phone) counts the same on every device and whatever devices
+              are cut, at any rank; only the phrase's removal ends it
   HELD        a key held on a device (an owner-device key, or a passkey made in
               that device's hardware) counts for nothing while the device is cut
               at any rank: a rank-1 freeze of the primary suspends its rank-2
@@ -158,6 +161,10 @@ Invariants:
               certificate and the introduction enrol nothing, a person or
               runner is never enrolled by the add, and a device recorded as an
               own-device join is offered once
+  NO-COLLATERAL a device's departure ends only its own membership and what
+              rests on it: in every view, no departure record about another
+              device (one admitted by the same key included) changes any
+              decision about a device it does not name
   STOLEN      a device the thief enrolled is out once the Mac is frozen, unless
               the owner keeps it; honest enrolments are cut provisionally
   LIVE        a direct live grant by the target to a live subject, or a live
@@ -180,7 +187,9 @@ Invariants:
               owner picks
   REQ-END     a length ends when its own rule says: now + its hours, or local
               midnight for today
-  REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask
+  REQ-TTL     a request expires 24 h after it was made, 1 h for a shell ask;
+              an ask for several verbs carries its full verb set in each
+              request's note (`ask:<verb>[,...]`), so one request gives it
   REQ-SIGN    the one touch signs with the primary key first, then a passkey;
               a failure or a cancel drops that credential and routes again
   REQ-CARD    the signed answer is the card: its verbs within the ask and a
@@ -191,6 +200,8 @@ Invariants:
               but files, with no card, and no answer or route switches it off
   REQ-WITHDRAW a withdrawn request is never answered
   REQ-ONCE    one answer counts at most once, and a decline closes the request
+  REQ-PRECEDENCE a withdraw or a decline beats an accept held on the same
+              request: its grant counts for nothing once either is held
   REQ-STALE   an answer to a superseded request counts for nothing
   REQ-EXPIRY  an answer counts only before the request's TTL, measured from
               when the request was made; a new request restarts the clock
@@ -227,6 +238,25 @@ Invariants:
               at or before now; the time is the latest such end (a refusal says
               the access ended, not that there never was any). It never changes
               a decision.
+  ASK-BIND    "Ask my phone": an approval counts only as a signature by the
+              receiving key on the ask's exact object; the asker publishes
+              nothing else
+  ASK-SHOWN   the card a phone shows is a function of the asked object and the
+              phone's own store only, never of the asker's words; it signs only
+              after showing that card and the person picking the asker's number
+  ASK-RANK    an ask never yields more than a receiver's rank allows: an object
+              only the recovery phrase may sign never routes to a phone, and a
+              phone never signs one
+  ASK-ROUTE   only an owner-enrolled, uncut device asks, in the phone's own
+              view; only a device holding a live rank-2 key held on itself
+              receives (rank-1 keys, unheld and removed keys never do)
+  ASK-CLOSE   an honest asker publishes nothing after it holds a withdraw, a
+              decline or its ask's expiry
+  ASK-SILENCE no answer is never a decline and never a consent; a decline ends
+              the action, and never leads to a weaker credential
+  ASK-ONCE    one answer per ask per receiver, however often the ask arrives
+  ASK-FLOOD   per asker one open ask and at most 5 shown per 10 minutes; at most
+              20 open asks per phone
 """
 
 import hashlib
@@ -582,6 +612,8 @@ class Engine:
                 if eff is None:
                     continue
                 r, holder, anchors = eff
+                if MUTANT == "unheld-passkey-bound-to-signer" and holder is None and r == 2:
+                    holder = "mac"                  # bound to the device it was first used from
                 if holder in cut and MUTANT != "freeze-partial" and not (
                         MUTANT == "held-passkey-survives-device-cut" and r >= 2):
                     continue
@@ -696,6 +728,9 @@ class Engine:
         if c in self.r3:
             return True
         if c in self.s2 or c in self.s1:
+            if MUTANT == "roaming-ends-with-any-cut" and c not in HELD_ON and CHECK_KIND.get(c) == "passkey" \
+                    and self.cut:
+                return False                        # held on no device read as held on every device
             return self.live(c, self.cut, self.gone)
         return False
 
@@ -780,7 +815,7 @@ class Engine:
             if ephemeral and MUTANT != "ephemeral-forever":
                 # ends on `tunlion down`, or when a member's departure record
                 # counts in this view (DEPARTURE)
-                end = self.departure_end(d, firsts[d])
+                end = self.departure_end(d, firsts[d], firsts)
                 if end is not None:
                     until = min(until, end)
             if ephemeral and MUTANT not in ("ephemeral-forever", "self-left-ignored"):
@@ -795,7 +830,7 @@ class Engine:
             best = (until, set(groups))
         return best
 
-    def departure_end(self, d, first):
+    def departure_end(self, d, first, peers=()):
         """When the members' departure records end d's ephemeral membership in
         this view, or None. A record is a member's claim about another device,
         so it is advisory (DEPARTURE): it never counts in d's own view
@@ -805,13 +840,16 @@ class Engine:
         never heard d has been silent since 0), and never before its own time.
         As an end: max(at, seen + DEPART_WINDOW), which is a lapse at `now`
         exactly when seen < at <= now and now - seen >= DEPART_WINDOW, and
-        stays monotone in time (GRANTUNTIL)."""
+        stays monotone in time (GRANTUNTIL). Only records about d itself
+        count: a departure of another device admitted by the same key (in
+        `peers`) changes nothing about d (NO-COLLATERAL)."""
         if d == self.me and MUTANT != "self-left-counts":
             return None
         seen = self.seen.get(d, 0)              # never heard here: silent since the start
         ends = []
         for x in self.of("left"):
-            if x[1] != d or x[2] < first or not self.owner_enrolled(x[-1]):
+            if (x[1] != d and not (MUTANT == "left-ends-key" and x[1] in peers)) \
+                    or x[2] < first or not self.owner_enrolled(x[-1]):
                 continue
             at = x[2]
             if MUTANT == "departure-after-heard":
@@ -1883,6 +1921,17 @@ def rank_check(e, objs):
             return f"HELD violated: {c} still signs while {HELD_ON[c]}, which holds it, is cut"
         if e.cred_ok(c) and e.holder_of(c) not in (None, HELD_ON.get(c)):
             return f"HELD violated: {c} is held on {e.holder_of(c)}, not where it was enrolled ({HELD_ON.get(c)})"
+    # ROAM: a passkey the phrase declared held on no device (a security key
+    # or a phone) counts the same whatever devices are cut, at any rank: no
+    # device's freeze or removal ends it; only the phrase's removal does.
+    for c in sorted(e.r2_all - e.gone):
+        if c in HELD_ON or CHECK_KIND.get(c) != "passkey":
+            continue
+        eff = e.deciding(c, e.anchor_set(set(), e.gone))
+        if not eff or eff[1] is not None or eff[2] != "genesis":
+            continue
+        if c in e.live_set(set(), e.gone) and (c not in e.live_set(e.cut, e.gone) or not e.cred_ok(c)):
+            return f"ROAM violated: {c}, held on no device, stopped counting when {sorted(e.cut)} were cut"
     # REMOVED, from raw objects: a key every adder of which the phrase removed
     # without keeping it (by every removal) does not count
     rm3 = {}
@@ -2525,6 +2574,49 @@ def lease_world(variant="passkeys"):
     return objs + [key, red], local
 
 
+def collateral_check():
+    """NO-COLLATERAL: two runners, ci1 and x1, admitted by one ephemeral key,
+    with a standing owner grant to the key's group. Every subset of departure
+    records about x1 (past, now, future; by an enrolled member and by the
+    recorder), in every view (the fleet's, each runner's own, a judge that
+    hears ci1 and one that heard nothing), leaves ci1's membership and every
+    decision about ci1 that does not also name x1 as it was without them."""
+    objs, local = genesis()
+    key = ("authkey", "k1", ("ci",), None, FOREVER, True, "pub-k1", "phrase")
+    base = objs + [key,
+                   ("redeem", "k1", "ci1", 1, 2, "sig:pub-k1", "dvps"),
+                   ("redeem", "k1", "x1", 2, 2, "sig:pub-k1", "dvps"),
+                   ("grant", ("dev", "mac"), "shell", ("group", "ci"), FOREVER, "phrase"),
+                   ("grant", ("group", "ci"), "files", ("dev", "pop"), FOREVER, "phrase")]
+    now = 10
+    lefts = [("left", "x1", 3, "mac"), ("left", "x1", now, "dvps"), ("left", "x1", now + 5, "mac"),
+             ("left", "x1", 2, "dvps")]
+    views = [dict(), dict(me="ci1"), dict(me="x1"), dict(me="pop", seen={"ci1": now}), dict(me="pop")]
+    # every decision about ci1 that does not also name x1 (what names x1 may
+    # end with x1's membership: that is x1's own departure, not collateral)
+    qs = [q for q in QUERIES if "ci1" in q[:2] and "x1" not in q[:2]] + \
+        [("ci1", "mac", "shell", None), ("pop", "ci1", "files", None)]
+    n = 0
+    for view in views:
+        clean = Engine(base, local, now, **view)
+        want = (clean.member_until("ci1"), clean.key_join("ci1"), [clean.decide(*q) for q in qs])
+        if want[0] <= now:
+            return n, f"NO-COLLATERAL setup: ci1 is not a member in view {view}"
+        for m in range(1, len(lefts) + 1):
+            for subset in itertools.combinations(lefts, m):
+                n += 1
+                e = Engine(base + list(subset), local, now, **view)
+                got = (e.member_until("ci1"), e.key_join("ci1"), [e.decide(*q) for q in qs])
+                if got != want:
+                    return n, (f"NO-COLLATERAL violated: departure records about x1 {subset} changed what "
+                               f"view {view} decides about ci1")
+    # the records do end x1 where they should: the control
+    n += 1
+    if Engine(base + lefts, local, now).member_until("x1") > now:
+        return n, "NO-COLLATERAL setup: the records about x1 do not end x1 in the fleet view"
+    return n, None
+
+
 def member_lefts_check():
     """A member that is not a credential (the Mac's device key, still enrolled:
     stolen before the owner acts, or honest but confused) signs every subset of
@@ -3089,6 +3181,9 @@ REQ_ONE_CLICK = (
 
 # A request expires 24 h after it was made, 1 h for a shell ask (CONTRACT A12,
 # design-access section 10); a request that carries a shell expires with it.
+# An ask for several verbs travels as one request per verb, each carrying the
+# full verb set in its signed note (`ask:<verb>[,...]`), so any one of them
+# gives the ask's TTL here; the model's rule is the minimum over the set.
 # The life clock visits only the first hours, so the 24 h boundary is checked
 # by the expiry rows below and the 1 h boundary by the life search as well.
 REQ_TTL_HOURS = {"shell": 1, "files": 24, "folders": 24}
@@ -3413,7 +3508,8 @@ def route_violation(creds, asker, target, headless, lock, verb, mutant):
 # req_expiry_cases' rows as well.
 # State: (now, requests as (made, verbs, wants), lockdown, grants as (rid,
 # verbs, until), withdrawn, answered, declined); ends past the clock are kept
-# as LIFE_CLOCK + 1.
+# as LIFE_CLOCK + 1. A withdraw or a decline takes the grant an accept made on
+# the same request with it (REQ-PRECEDENCE); nothing else removes a grant.
 #
 # A shell into a device that holds an owner key is an ordinary grant like any
 # other (CONTRACT A7, the by-grant rule), so the shell asks are exercised on
@@ -3434,7 +3530,10 @@ LIFE_CLOCK = 3
 
 
 def req_answer(setup, st, ans, mutant=None):
-    """The answer rule: the state after `ans` arrives."""
+    """The state after `ans` arrives, `ans` one answer held from now on. A
+    decline is not an answer: it may close a request somebody already accepted,
+    and the grant that accept made counts for nothing from then on
+    (REQ-PRECEDENCE). Only one accept counts (REQ-ONCE)."""
     asker, target = setup[0], setup[1]
     now, reqs, lock, grants, withdrawn, answered, declined = st
     rid, signer, verbs, length = ans
@@ -3445,7 +3544,7 @@ def req_answer(setup, st, ans, mutant=None):
         return st
     if rid != len(reqs) and mutant != "answer-superseded":
         return st
-    if rid in answered and mutant != "answer-replay":
+    if rid in answered and verbs is not None and mutant != "answer-replay":
         return st
     if rid in declined and mutant != "decline-stays-open":
         return st
@@ -3459,7 +3558,8 @@ def req_answer(setup, st, ans, mutant=None):
     if verbs is None:
         if mutant == "decline-stays-open":
             return st
-        return (now, reqs, lock, grants, withdrawn, answered | {rid}, declined | {rid})
+        kept = grants if mutant == "accept-beats-decline" else frozenset(g for g in grants if g[0] != rid)
+        return (now, reqs, lock, kept, withdrawn, answered | {rid}, declined | {rid})
     if not verbs <= asked and mutant != "card-widen":
         return st
     if length not in req_lengths(wants, mutant) and not (length == "never" and mutant == "answer-never-accepted"):
@@ -3485,6 +3585,12 @@ def req_allows(st, verb, mutant=None):
 def life_violation(setup, prev, ev, st, mutant):
     asker, target = setup[0], setup[1]
     now, reqs, lock, grants, withdrawn, answered, declined = st
+    # REQ-PRECEDENCE: a withdraw or a decline beats any accept held on the same
+    # request, however the two arrived; its grant counts for nothing from then.
+    for rid in withdrawn | declined:
+        if any(g[0] == rid for g in grants):
+            return (f"REQ-PRECEDENCE violated: request {rid} is withdrawn or declined "
+                    f"and its grant still counts")
     if lock:
         for verb in VERBS:
             if verb != "files" and req_allows(st, verb, mutant):
@@ -3530,7 +3636,7 @@ def life_violation(setup, prev, ev, st, mutant):
         why = f"REQ-WITHDRAW violated: an answer counted for withdrawn request {rid}"
     elif rid != len(p_reqs):
         why = f"REQ-STALE violated: an answer counted for request {rid}, superseded by {len(p_reqs)}"
-    elif rid in p_answered:
+    elif rid in p_answered and verbs is not None:
         why = f"REQ-ONCE violated: request {rid} counted a second answer"
     elif rid in p_declined:
         why = f"REQ-ONCE violated: an answer counted for declined request {rid}"
@@ -3595,7 +3701,8 @@ def life_check(setup, mutant=None):
                 new = req_ask(now, reqs, kept, wants, mutant) if kept else reqs
                 succ.append((("ask", verbs), (now, new, lock, grants, withdrawn, answered, declined)))
         for rid in range(1, len(reqs) + 1):
-            succ.append((("withdraw", rid), (now, reqs, lock, grants, withdrawn | {rid}, answered, declined)))
+            kept = grants if mutant == "accept-beats-withdraw" else frozenset(g for g in grants if g[0] != rid)
+            succ.append((("withdraw", rid), (now, reqs, lock, kept, withdrawn | {rid}, answered, declined)))
             for signer in (target, REQ_PERSON[target], other, asker):
                 for verbs in REQ_ANSWER_VERBS:
                     for length in (REQ_ANSWER_LENGTHS if verbs else ("-",)):
@@ -3650,6 +3757,346 @@ def request_route_check(mutant=None):
     if mutant is not None and mutant not in REQ_ROUTE_MUTANTS | REQ_LIFE_MUTANTS:
         return 0, f"REQ-MUTANT violated: {mutant} runs in no check"
     return n, None
+
+
+# --- "Ask my phone" (ASK-*) ------------------------------------------------------
+#
+# One of the owner's devices that needs owner proof signs an OwnerAsk carrying
+# the exact object it will publish; it goes to every device holding a live
+# rank-2 key held on itself (the owner's phones). The phone shows a card built
+# from the object and its own store, the person picks the number the asker
+# shows, and the chip key signs exactly that object. A decline is the phone's
+# signed Answer; an approval goes back to the asker over the link only, and
+# the asker publishes it only while its ask is open.
+#
+# Time is in ticks: an ask lives ASK_TTL_TICKS from each side's own receipt.
+ASK_TTL_TICKS = 2
+ASK_SHOWN_PER_WINDOW = 5
+ASK_WINDOW_TICKS = 2
+ASK_OPEN_PER_PHONE = 20
+
+# The phone's view of the devices that might ask: (owner-enrolled, cut).
+ASK_ASKERS = {"mac": (True, False), "lost_mac": (True, True), "ana_laptop": (False, False),
+              "guest": (False, False)}
+# The phone's view of the owner keys: (rank, held on, live).
+ASK_KEYS = {"chip_phone": (2, "phone", True), "chip_tablet": (2, "tablet", True),
+            "file_key": (1, "pc", True), "roaming": (2, None, True), "old_chip": (2, "old_phone", False),
+            "chip_mac": (2, "mac", True)}
+ASK_DEVICES = ("phone", "tablet", "pc", "old_phone", "mac")
+# What an ask may carry, with the least rank that may sign it; None: a phone
+# cannot show it (no card), so it never signs it. "cred_add_here" is a key
+# held on the asking device (owner decision D8); any other key needs the
+# phrase, as do removing a key and lifting a rank-2 freeze.
+ASK_PAYLOADS = {"enrol": 2, "freeze": 2, "remove": 2, "grant": 2, "exception": 2, "authkey": 2,
+                "batch": 2, "lockdown_off": 2, "cred_add_here": 2, "cred_add_other": 3, "cred_rm": 3,
+                "unfreeze_rank2": 3, "meshname": None}
+# What the phone's store names each device (its own names, never the asker's).
+ASK_NAMES = {"mac": "Mac", "lost_mac": "old Mac", "ana_laptop": "a device", "guest": "a device"}
+
+
+def ask_receivers(asker, mutant=None):
+    """ASK-ROUTE: the devices an ask from `asker` goes to, in the phone's view:
+    each device holding a live rank-2 key held on itself, but the asker."""
+    enrolled, cut = ASK_ASKERS[asker]
+    if not enrolled or cut:
+        if mutant != "outsider-asks":
+            return ()
+    out = []
+    for rank, holder, live in ASK_KEYS.values():
+        if holder is None or not live or holder == asker:
+            continue
+        if rank == 2 or mutant == "rank1-receives":
+            out.append(holder)
+    return tuple(sorted(set(out)))
+
+
+def ask_routes(payload, mutant=None):
+    """ASK-RANK: whether the asker offers the phone at all for `payload`."""
+    need = ASK_PAYLOADS[payload]
+    if need is None:
+        return False
+    return need <= 2 or mutant == "phone-signs-phrase-only"
+
+
+def ask_card(payload, asker, words, mutant=None):
+    """ASK-SHOWN: the card, from the object and the phone's names only. `words`
+    is whatever the asker says about itself (its claimed name); the honest
+    card never reads them, except to quote a device the phone does not name."""
+    name = words if mutant == "card-from-ask-text" else ASK_NAMES[asker]
+    return (payload, name)
+
+
+def ask_phone_takes(asker, receiver, payload, answered, mutant=None):
+    """What the phone does with an ask arriving: 'card', or why not. A phone
+    that already answered it drops it (ASK-ONCE)."""
+    if (asker, payload) in answered and mutant != "answer-twice":
+        return "answered"
+    enrolled, cut = ASK_ASKERS[asker]
+    if (not enrolled or cut) and mutant != "outsider-asks":
+        return "unknown_asker"
+    if receiver not in ask_receivers(asker, mutant):
+        return "not_receiver"
+    need = ASK_PAYLOADS[payload]
+    if need is None:
+        return "unsupported"
+    if need > 2 and mutant != "phone-signs-phrase-only":
+        return "unsupported"
+    return "card"
+
+
+def ask_signed_object(payload, mutant=None):
+    """What the chip key signs on accept: exactly the asked object (ASK-BIND)."""
+    return payload + "+wider" if mutant == "sign-other-object" else payload
+
+
+# One ask's life. State: (now, asker_status, phone states, wire, held,
+# published, signatures, picker).
+#   asker_status: open | withdrawn | declined | expired | published
+#   phones: per receiver (status, card); status none | card | accepted | declined
+#   wire: answers sent but not yet held by the asker: (receiver, kind, object)
+#   held: answers the asker holds; published: objects it published
+#   signs: (receiver, object, shown card, number right) for every signature
+#   answers: per receiver, how many answers it made
+#   picker: whether the asker offered other ways
+def ask_life(asker, payload, words, honest, mutant=None):
+    receivers = ask_receivers(asker, mutant)
+    if not ask_routes(payload, mutant) and honest:
+        return 0, None
+    targets = ASK_DEVICES if not honest else receivers
+    truth = ask_card(payload, asker, None)
+    start = (0, "open", tuple((r, "none", None) for r in ASK_DEVICES), frozenset(), frozenset(),
+             frozenset(), frozenset(), tuple((r, 0) for r in ASK_DEVICES), False)
+    seen, stack = {start}, [start]
+    while stack:
+        st = stack.pop()
+        now, status, phones, wire, held, published, signs, answers, picker = st
+        ph = dict((r, (s_, c)) for r, s_, c in phones)
+        ans = dict(answers)
+        succ = []
+
+        def mk(**kw):
+            v = dict(now=now, status=status, phones=phones, wire=wire, held=held, published=published,
+                     signs=signs, answers=answers, picker=picker)
+            v.update(kw)
+            return (v["now"], v["status"], v["phones"], v["wire"], v["held"], v["published"], v["signs"],
+                    v["answers"], v["picker"])
+
+        def set_phone(r, s_, c):
+            return tuple((x, s_, c) if x == r else (x, a, b) for x, a, b in phones)
+
+        # the clock: past the TTL the asker's open ask expires and it offers
+        # other ways; the phone's card closes (from its own receipt)
+        if now < ASK_TTL_TICKS + 1:
+            n_status, n_picker = status, picker
+            if now + 1 >= ASK_TTL_TICKS and status == "open":
+                n_status = "declined" if mutant == "silence-is-decline" else "expired"
+                n_picker = n_status == "expired"
+            closed = tuple((r, "none" if s_ == "card" and now + 1 >= ASK_TTL_TICKS else s_, c) for r, s_, c in phones)
+            succ.append((("tick",), mk(now=now + 1, status=n_status, picker=n_picker, phones=closed)))
+        # Esc: the asker withdraws and offers other ways
+        if status == "open":
+            succ.append((("withdraw",), mk(status="withdrawn", picker=True)))
+        # the ask arrives at a device (gossip or link, any number of times)
+        if now < ASK_TTL_TICKS:
+            for r in targets:
+                done = frozenset((asker, payload) for _ in [0] if ph[r][0] in ("accepted", "declined"))
+                took = ask_phone_takes(asker, r, payload, done, mutant)
+                if took == "card":
+                    succ.append((("arrive", r), mk(phones=set_phone(r, "card", ask_card(payload, asker, words, mutant)))))
+                elif took == "unsupported" and ph[r][0] == "none":
+                    sig = ("decline", None)
+                    succ.append((("arrive", r), mk(phones=set_phone(r, "declined", None),
+                                                    wire=wire | {(r, "decline", None)},
+                                                    answers=tuple((x, n + (x == r)) for x, n in answers))))
+        # the person on a phone with a card: the right number and the
+        # fingerprint, a wrong number, or Decline
+        for r in ASK_DEVICES:
+            s_, card = ph[r]
+            if s_ != "card":
+                continue
+            counted = tuple((x, n + (x == r)) for x, n in answers)
+            obj = ask_signed_object(payload, mutant)
+            succ.append((("accept", r), mk(phones=set_phone(r, "accepted", card), wire=wire | {(r, "approve", obj)},
+                                           signs=signs | {(r, obj, card, True)}, answers=counted)))
+            succ.append((("wrong", r), mk(phones=set_phone(r, "declined", card), wire=wire | {(r, "decline", None)},
+                                          answers=counted)))
+            succ.append((("decline", r), mk(phones=set_phone(r, "declined", card), wire=wire | {(r, "decline", None)},
+                                            answers=counted)))
+        # an answer reaches the asker (the link, or gossip for a decline)
+        for a in wire:
+            n_status, n_picker = status, picker
+            if a[1] == "decline" and status == "open":
+                n_status = "declined"
+                n_picker = mutant == "fallback-after-decline"
+            succ.append((("hold", a), mk(wire=wire - {a}, held=held | {a}, status=n_status, picker=n_picker)))
+        # the asker publishes an approval it holds: verified (signed by a live
+        # receiver, on the exact object) and only while its ask is open
+        for a in held:
+            r, kind, obj = a
+            if kind != "approve":
+                continue
+            if honest:
+                ok = status == "open" or (mutant == "publish-after-decline" and status in ("declined", "withdrawn", "expired"))
+                ok = ok and r in receivers and (obj == payload or mutant == "sign-other-object")
+            else:
+                ok = True  # a compromised asker publishes what it holds
+            if ok and (a not in published):
+                succ.append((("publish", a), mk(published=published | {a},
+                                                status="published" if status == "open" else status)))
+        for ev, n in succ:
+            err = ask_violation(asker, payload, words, honest, receivers, truth, st, ev, n, mutant)
+            if err:
+                return len(seen), err
+            if n not in seen:
+                seen.add(n)
+                stack.append(n)
+    return len(seen), None
+
+
+def ask_violation(asker, payload, words, honest, receivers, truth, prev, ev, st, mutant):
+    now, status, phones, wire, held, published, signs, answers, picker = st
+    for r, obj, card, right in signs:
+        # ASK-RANK: never a signature on what only the phrase may sign
+        need = ASK_PAYLOADS[payload]
+        if need is None or need > 2:
+            return f"ASK-RANK violated: {r} signed {payload}, which needs rank {need}"
+        # ASK-ROUTE: only a receiver of an ask from an owner-enrolled, uncut device
+        enrolled, cut = ASK_ASKERS[asker]
+        if not enrolled or cut:
+            return f"ASK-ROUTE violated: {r} signed for {asker}, which is not one of the owner's devices"
+        if r not in receivers:
+            return f"ASK-ROUTE violated: {r} signed though it is not a receiver"
+        # ASK-SHOWN: after showing the object's own card and the right number
+        if card != truth or not right:
+            return f"ASK-SHOWN violated: {r} signed after showing {card}, not {truth}"
+        # ASK-BIND: the signature is on the exact object
+        if obj != payload:
+            return f"ASK-BIND violated: {r} signed {obj}, not the asked {payload}"
+    for r, s_, card in phones:
+        if s_ == "card":
+            enrolled, cut = ASK_ASKERS[asker]
+            if not enrolled or cut:
+                return f"ASK-ROUTE violated: {r} shows a card for {asker}, not one of the owner's devices"
+            if card != truth:
+                return f"ASK-SHOWN violated: {r} shows {card}, not {truth}, the object's own card"
+    for r, n in answers:
+        if n > 1:
+            return f"ASK-ONCE violated: {r} answered one ask {n} times"
+    for r, kind, obj in published:
+        if obj != payload:
+            return f"ASK-BIND violated: {obj} was published for an ask of {payload}"
+    if honest and ev[0] == "publish":
+        p_status = prev[1]
+        if p_status != "open":
+            return f"ASK-CLOSE violated: published after the ask was {p_status}"
+    if status == "declined" and not any(k == "decline" for _, k, _ in held):
+        return "ASK-SILENCE violated: the ask counts as declined with no decline held"
+    if status == "declined" and picker:
+        return "ASK-SILENCE violated: a decline offered a weaker way"
+    if status == "expired" and published:
+        pass
+    return None
+
+
+def ask_flood(mutant=None):
+    """ASK-FLOOD: a phone receiving asks. Per asker, one open (a new one
+    replaces the old) and at most 5 shown per window; at most 20 open asks in
+    all. `asks` is the arrivals, each (asker, tick)."""
+    def phone(asks):
+        open_, shown = {}, []
+        for asker, t in asks:
+            recent = [x for x in shown if x[0] == asker and t - x[1] < ASK_WINDOW_TICKS]
+            if len(recent) >= ASK_SHOWN_PER_WINDOW and mutant != "unbounded-asks":
+                continue  # collapsed into the one "asked n times" row
+            if mutant != "unbounded-asks":
+                open_.pop(asker, None)
+                if asker not in open_ and len(open_) >= ASK_OPEN_PER_PHONE:
+                    continue
+            open_.setdefault(asker, []).append(t)
+            shown.append((asker, t))
+        return open_, shown
+    cases = []
+    cases.append([("mac", 0)] * 7)
+    cases.append([("mac", t) for t in range(6)])
+    cases.append([(f"dev{i}", 0) for i in range(25)])
+    cases.append([("mac", 0)] * 6 + [("mac", ASK_WINDOW_TICKS)])
+    n = 0
+    for asks in cases:
+        n += 1
+        open_, shown = phone(asks)
+        if any(len(v) > 1 for v in open_.values()):
+            return n, f"ASK-FLOOD violated: an asker has {max(len(v) for v in open_.values())} open asks"
+        if len(open_) > ASK_OPEN_PER_PHONE:
+            return n, f"ASK-FLOOD violated: {len(open_)} open asks on one phone"
+        for asker, t in shown:
+            k = sum(1 for a, u in shown if a == asker and t - ASK_WINDOW_TICKS < u <= t)
+            if k > ASK_SHOWN_PER_WINDOW:
+                return n, f"ASK-FLOOD violated: {asker} shown {k} times in one window"
+        # the flood is bounded, not deaf: a new window shows again
+        if asks == [("mac", 0)] * 6 + [("mac", ASK_WINDOW_TICKS)] and shown[-1] != ("mac", ASK_WINDOW_TICKS):
+            return n, "ASK-FLOOD violated: an ask in a new window was not shown"
+    return n, None
+
+
+def ask_route_cases(mutant=None):
+    """ASK-ROUTE and ASK-RANK, as tables."""
+    n = 0
+    for asker, (enrolled, cut) in ASK_ASKERS.items():
+        n += 1
+        got = ask_receivers(asker, mutant)
+        if (not enrolled or cut) and got:
+            return n, f"ASK-ROUTE violated: {asker}, not one of the owner's uncut devices, asks {got}"
+        for rank, holder, live in ASK_KEYS.values():
+            if holder in got and (rank != 2 or not live):
+                return n, f"ASK-ROUTE violated: {holder} receives with a rank {rank} key (live {live})"
+        if enrolled and not cut and got != ("phone", "tablet"):
+            return n, f"ASK-ROUTE violated: {asker}'s ask goes to {got}, not the owner's phones"
+    for payload, need in ASK_PAYLOADS.items():
+        n += 1
+        if ask_routes(payload, mutant) != (need is not None and need <= 2):
+            return n, f"ASK-RANK violated: {payload} (rank {need}) routes {ask_routes(payload, mutant)}"
+    return n, None
+
+
+ASK_SETUPS = tuple((asker, payload, words, honest)
+                   for asker in ASK_ASKERS
+                   for payload in ASK_PAYLOADS
+                   for words, honest in ((None, True), ("Ana's phone", False))
+                   if honest or asker in ("mac", "lost_mac", "ana_laptop"))
+
+
+def ask_check(mutant=None):
+    """ASK-*: the routing tables, the flood bound, then every ask's life."""
+    n = 0
+    k, err = ask_route_cases(mutant)
+    n += k
+    if err:
+        return n, err
+    k, err = ask_flood(mutant)
+    n += k
+    if err:
+        return n, err
+    for asker, payload, words, honest in ASK_SETUPS:
+        w = ASK_NAMES[asker] if honest else words
+        k, err = ask_life(asker, payload, w, honest, mutant)
+        n += k
+        if err:
+            return n, err
+    return n, None
+
+
+ASK_MUTANTS = [
+    ("sign-other-object", "ASK-BIND", "the phone signs an object other than the asked one"),
+    ("card-from-ask-text", "ASK-SHOWN", "the card shows the asker's words, not the object's own card"),
+    ("phone-signs-phrase-only", "ASK-RANK", "a phrase-only object routes to the phone and is signed"),
+    ("outsider-asks", "ASK-ROUTE", "a device that is not one of the owner's uncut devices asks"),
+    ("rank1-receives", "ASK-ROUTE", "a rank-1 key's device receives asks"),
+    ("publish-after-decline", "ASK-CLOSE", "the asker publishes an approval after a decline, withdraw or expiry"),
+    ("silence-is-decline", "ASK-SILENCE", "an unanswered ask counts as declined"),
+    ("fallback-after-decline", "ASK-SILENCE", "a decline offers a weaker way"),
+    ("answer-twice", "ASK-ONCE", "a phone answers the same ask again when it arrives again"),
+    ("unbounded-asks", "ASK-FLOOD", "asks are shown without the per-asker and per-phone bounds"),
+]
 
 
 # The codec's row sets: a plain asker, each single credential, and two sets
@@ -4234,6 +4681,8 @@ ADVERSARIAL_MUTANTS = [
     ("foreign-only-live", "KEYDECL", "a key only other keys declared counts, though it never declared itself"),
     ("self-decl-overrides-admitter", "KEYDECL|HELD", "a key's own declaration decides its holder though no live admitter agrees"),
     ("held-passkey-survives-device-cut", "HELD", "a passkey held on a device still signs after the device is cut"),
+    ("unheld-passkey-bound-to-signer", "ROAM|ESCALATE", "a passkey held on no device ends when the device it was used from is cut"),
+    ("roaming-ends-with-any-cut", "ROAM", "a passkey held on no device stops signing while any device is cut"),
 ]
 ALLOWANCE_MUTANTS = [
     ("allowance-by-rank1", "a rank-1 owner-device key opens an allowance"),
@@ -4260,6 +4709,7 @@ DEPARTURE_MUTANTS = [
     ("watch-start-once", "SLEEP-SAFE", "the watch starts once, not again on waking or coming back online"),
     ("floor-from-member", "NO-TIME-WARP", "a device's record (a member's or its own) moves the trusted time floor"),
     ("uses-by-recorder-time", "FIRST-SIGHT", "use counts are settled by recorder time, so a later redemption displaces"),
+    ("left-ends-key", "NO-COLLATERAL", "a departure record ends every membership by the departed device's key"),
 ]
 
 
@@ -4282,6 +4732,7 @@ DEPARTURE_CHECKS = {
     "SLEEP-SAFE": lambda m: liveness_check(m)[1],
     "NO-TIME-WARP": lambda m: time_floor_check(m)[1],
     "FIRST-SIGHT": _engine_mutant(first_sight_check),
+    "NO-COLLATERAL": _engine_mutant(collateral_check),
 }
 REQUEST_MUTANTS = [
     ("answer-stale", "an answer to a replaced request applies"),
@@ -4308,6 +4759,7 @@ REQ_LIFE_MUTANTS = frozenset({
     "owner-any-device", "asker-answers", "ask-keeps-clock", "withdraw-ignored", "answer-replay",
     "decline-stays-open", "answer-superseded", "card-widen", "sign-wants-not-pick",
     "grant-ignores-end", "answer-after-expiry", "temp-after-end", "temp-outlives",
+    "accept-beats-withdraw", "accept-beats-decline",
 })
 REQ_MUTANTS = [
     ("lock-routes-card", "REQ-LOCK", "lockdown routes a forbidden request to a card"),
@@ -4344,6 +4796,8 @@ REQ_MUTANTS = [
     ("grant-ignores-end", "REQ-UNTIL", "a counted grant allows its verb after its end"),
     ("temp-after-end", "REQ-TEMP", "an expired temporary guest can be answered"),
     ("temp-outlives", "REQ-TEMP", "a temporary guest's grant outlives its access"),
+    ("accept-beats-withdraw", "REQ-PRECEDENCE", "a withdraw leaves the grant an accept made"),
+    ("accept-beats-decline", "REQ-PRECEDENCE", "a decline after an accept leaves its grant"),
 ]
 FILTER_MUTANTS = [
     ("filter-icmp-any", "any ICMP error passes, not only those embedding our flows"),
@@ -4846,9 +5300,9 @@ def main(argv):
               ("stolen", lambda: (0, stolen_check())),
               ("authkeys", authkey_check), ("departure", departure_check),
               ("lefts", member_lefts_check), ("liveness", liveness_check), ("timefloor", time_floor_check),
-              ("firstsight", first_sight_check),
+              ("firstsight", first_sight_check), ("collateral", collateral_check),
               ("batch", lambda: (0, batch_check())),
-              ("requests", request_check), ("req-life", request_route_check), ("history", lambda: (0, history_check())),
+              ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
               ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check)]
     for name, fn in checks:
@@ -4938,6 +5392,8 @@ def main(argv):
             ok &= report(m, "REQUEST", what, request_check(m)[1])
         for m, expect, what in REQ_MUTANTS:
             ok &= report(m, expect, what, request_route_check(m)[1])
+        for m, expect, what in ASK_MUTANTS:
+            ok &= report(m, expect, what, ask_check(m)[1])
         ok &= report("length-only", "HISTORY", "peers compare only the history length", history_check("length-only"))
         for m, what in ITEMNAME_MUTANTS:
             ok &= report(m, "ITEMNAME", what, item_names_check(m)[1])

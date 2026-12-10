@@ -4,7 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,7 +15,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -40,7 +42,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-fun TunlionTheme(content: @Composable () -> Unit) {
+fun TunlionTheme(content: @Composable () -> Unit) = TlTheme(content)
+
+@Composable
+private fun LegacyTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     val scheme = if (dark) darkColorScheme(
         primary = Color(0xFFE36927), onPrimary = Color(0xFF141412),
@@ -58,11 +63,19 @@ fun TunlionTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY }
+private enum class Screen { HOME, PAIR, FILES, SETTINGS, DEVICE, SEND, SETUP, RECOVERY, CONSENT, CONNECT, INVITE, OWNER_KEY }
 
+@OptIn(ExperimentalSharedTransitionApi::class)
 @Composable
 fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
-    onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit) {
+    onFeedbackEnabled: (Boolean) -> Unit, onFeedback: () -> Unit, onSensitiveScreen: (Boolean) -> Unit,
+    /**
+     * Bytes of an invitation file already in hand (the join screen starts from them instead of the
+     * picker). No caller passes it yet: opening an invitation file with tunlion is not wired up.
+     */
+    openedInvitation: ByteArray? = null,
+    /** Debug demo only: open one screen with sample data for design review (MainActivity passes it only in demo mode). */
+    demoScreen: String? = null) {
     val navigation = rememberNavController()
     val currentEntry by navigation.currentBackStackEntryAsState()
     var status by remember { mutableStateOf(core.status()) }
@@ -73,6 +86,31 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     var loadFailed by remember { mutableStateOf(false) }
     var removalOutcome by remember { mutableStateOf<CoreRemovalNotice?>(null) }
     var capabilityOutcome by remember { mutableStateOf<CoreCapabilityNotice?>(null) }
+    // The core's consent question after an own-device join, and the person's answer.
+    var ownerQuestion by rememberSaveable { mutableStateOf<String?>(null) }
+    // The join the question belongs to: the answer counts only for it.
+    var ownerJoin by rememberSaveable { mutableStateOf<String?>(null) }
+    var consentOutcome by rememberSaveable { mutableStateOf<ConsentOutcome?>(null) }
+    var showActions by rememberSaveable { mutableStateOf(false) }
+    var inviteKind by rememberSaveable { mutableStateOf(CoreInviteKind.OWN_DEVICE) }
+    // This phone's security chip as an owner key: the core's word, read when Settings opens.
+    var ownerKey by remember { mutableStateOf(CoreOwnerKeyState.UNAVAILABLE) }
+    LaunchedEffect(demoScreen) {
+        when (demoScreen) {
+            "consent" -> core.demoConsentQuestion?.let { sample ->
+                ownerQuestion = sample
+                ownerJoin = "00".repeat(32)
+                navigation.navigate(Screen.CONSENT.name)
+            }
+            "send-code" -> navigation.navigate(Screen.SEND.name)
+            "setup" -> navigation.navigate(Screen.SETUP.name)
+            "files" -> navigation.navigate(Screen.FILES.name)
+            "connect" -> navigation.navigate(Screen.CONNECT.name)
+            "invite" -> { inviteKind = CoreInviteKind.OWN_DEVICE; navigation.navigate(Screen.INVITE.name) }
+            "settings" -> navigation.navigate(Screen.SETTINGS.name)
+            "owner-key" -> navigation.navigate(Screen.OWNER_KEY.name)
+        }
+    }
     val scope = rememberCoroutineScope()
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -89,7 +127,20 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED)
             notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     }
-    LaunchedEffect(currentEntry?.id) { notice = null }
+    LaunchedEffect(currentEntry?.id) {
+        notice = null
+        CurrentScreen.name = currentEntry?.destination?.route ?: "HOME"
+    }
+    // A join's owner question left unanswered (closed, or failed after the join) is asked again.
+    LaunchedEffect(core) {
+        val pending = try { core.pendingOwnerConsent() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+        if (pending != null && ownerQuestion == null) {
+            ownerQuestion = pending.question
+            ownerJoin = pending.devicePub
+            consentOutcome = null
+            navigation.navigate(Screen.CONSENT.name) { launchSingleTop = true }
+        }
+    }
 
     fun navigate(to: Screen) {
         if (to == Screen.HOME) {
@@ -99,11 +150,25 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
         }
         notice = null
     }
+    // Ask my phone: the core's asks, fetched again only when its generation moves.
+    var asks by remember { mutableStateOf<CoreOwnerAsks?>(null) }
+    var askGeneration by remember { mutableStateOf(-1L) }
+    var askRefetch by remember { mutableStateOf(0) }
+    suspend fun pollAsks(force: Boolean = false) {
+        val generation = core.ownerAskGeneration()
+        if (!force && generation == askGeneration && asks != null) return
+        val next = core.ownerAsks(utcOffsetMinutes()) ?: return
+        askGeneration = next.generation
+        if (next != asks) asks = next
+        AskNotifier.markShown(core, next, AskNotifier.sync(context, next.notices))
+    }
+    LaunchedEffect(askRefetch) { if (askRefetch > 0) try { pollAsks(force = true) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { } }
     LaunchedEffect(core, lifecycle) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
                 notificationsEnabled = androidx.core.app.NotificationManagerCompat.from(context).areNotificationsEnabled()
-                if (!busy) try { status = core.refresh(); loadFailed = false }
+                // An unchanged snapshot keeps the same objects, so nothing on the page recomposes.
+                if (!busy) try { core.refresh().let { next -> if (next != status) status = next }; loadFailed = false; pollAsks() }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     loadFailed = true
@@ -129,6 +194,87 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             } catch (_: Exception) {
                 notice = "That action could not finish. Your existing devices have not been changed."
             } finally { busy = false }
+        }
+    }
+
+    // A join that may carry the core's owner question. The question comes
+    // first: nothing else is shown until the person answers it.
+    fun performJoin(bytes: ByteArray, name: String, withKey: Boolean = false) {
+        if (busy) return
+        busy = true
+        notice = null
+        operation = scope.launch {
+            try {
+                val outcome = if (withKey) core.joinWithKey(bytes, name) else core.joinInvitation(bytes, name)
+                // Navigation and screen state change on the main thread whatever thread the core
+                // call came back on.
+                withContext(Dispatchers.Main.immediate) { when (val result = outcome) {
+                    is CoreJoinOutcome.Joined -> {
+                        // The question first: a failing refresh must not lose it.
+                        val question = result.ownerConsent
+                        if (question != null) {
+                            ownerQuestion = question
+                            ownerJoin = result.devicePub
+                            consentOutcome = null
+                            navigate(Screen.CONSENT)
+                        }
+                        try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
+                        if (question == null) navigate(Screen.HOME)
+                    }
+                    is CoreJoinOutcome.Failed -> { status = core.refresh(); notice = result.failure.message }
+                } }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                notice = "That action could not finish. Your existing devices have not been changed."
+            } finally { busy = false }
+        }
+    }
+
+    // Only the Yes button sends yes. A failed answer keeps the question.
+    fun answerOwner(yes: Boolean) {
+        val join = ownerJoin
+        if (busy || ownerQuestion == null || join == null) return
+        busy = true
+        scope.launch {
+            consentOutcome = try {
+                when (val answer = core.answerOwner(join, yes)) {
+                    is CoreOwnerAnswer.Answered -> consentOutcomeOf(answer.outcome)
+                    is CoreOwnerAnswer.Failed -> ConsentOutcome.FAILED
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { ConsentOutcome.FAILED }
+            finally { busy = false }
+            if (consentOutcome != ConsentOutcome.FAILED) { ownerQuestion = null; ownerJoin = null }
+        }
+    }
+
+    // Leaving an unanswered question answers No (the default). After an
+    // answer, Back goes home rather than to the join screen.
+    fun leaveConsent() {
+        if (busy) return
+        if (ownerQuestion != null && ownerJoin != null) answerOwner(false) else {
+            ownerQuestion = null
+            ownerJoin = null
+            consentOutcome = null
+            navigate(Screen.HOME)
+        }
+    }
+
+    // The main menu's entries this phone can do, in its order and words
+    // (cli/src/first_screen.rs `first_screen_actions`).
+    fun homeActions(): List<HomeAction> {
+        fun go(to: Screen) = { showActions = false; navigate(to) }
+        val identity = status.identityLoaded
+        return buildList {
+            if (identity) add(HomeAction("Send something", SendIcon) { showActions = false; selectedDevice = null; navigate(Screen.SEND) })
+            add(HomeAction("Receive something", Icons.Outlined.Download, go(Screen.FILES)))
+            add(HomeAction("Connect a device or share access", Icons.Outlined.AddLink, go(Screen.CONNECT)))
+            if (!identity || status.identityState == CoreIdentityState.JOINED)
+                add(HomeAction("I have a code or an invitation", Icons.Outlined.QrCode, go(Screen.PAIR)))
+            add(HomeAction("Change settings", Icons.Outlined.Settings, go(Screen.SETTINGS)))
+            if (identity) add(HomeAction("Show this phone's identity", Icons.Outlined.Badge, go(Screen.SETTINGS)))
         }
     }
 
@@ -180,13 +326,18 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
 
     // NavHost owns gesture progress, cancellation, state restoration and the
     // actual back stack. Animate the whole destination, including its header.
-    NavHost(navigation, startDestination = Screen.HOME.name, modifier = Modifier.fillMaxSize(),
-        enterTransition = { slideInHorizontally(tween(220)) { it } },
-        exitTransition = { slideOutHorizontally(tween(220)) { -it / 4 } },
-        popEnterTransition = { slideInHorizontally(tween(220)) { -it / 4 } },
-        popExitTransition = { slideOutHorizontally(tween(220)) { it } }) {
+    // Motion: a short fade and drift for every page, and the device row
+    // growing into the device page (shared bounds, a damped spring).
+    SharedTransitionLayout {
+    CompositionLocalProvider(LocalShared provides this) {
+    NavHost(navigation, startDestination = Screen.HOME.name, modifier = Modifier.fillMaxSize().background(colors.background),
+        enterTransition = { fadeIn(tween(220, delayMillis = 60)) + slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { it / 8 } },
+        exitTransition = { fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { -it / 16 } },
+        popEnterTransition = { fadeIn(tween(220, delayMillis = 60)) + slideInHorizontally(spring(stiffness = Spring.StiffnessMediumLow)) { -it / 16 } },
+        popExitTransition = { fadeOut(tween(140)) + slideOutHorizontally(tween(220)) { it / 8 } }) {
     Screen.entries.forEach { destination ->
     composable(destination.name) {
+    CompositionLocalProvider(LocalNavScope provides this) {
     if (destination == Screen.RECOVERY) {
         // Keep protection and the pending identity until this destination is
         // actually disposed. A cancelled back gesture must not discard either.
@@ -201,7 +352,19 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             }
         }
     }
-    Scaffold(containerColor = colors.background, topBar = {
+    val pageScroll = rememberScrollState()
+    Scaffold(containerColor = colors.background, floatingActionButton = {
+        // Hidden while asks wait: the cards are what needs the person, and Send never covers them.
+        if (destination == Screen.HOME && status.identityLoaded && !asksPending(asks)) {
+            val tl = LocalTl.current
+            // Extended at the top of the page; a round button once the list scrolls.
+            ExtendedFloatingActionButton(onClick = { selectedDevice = null; navigate(Screen.SEND) },
+                expanded = pageScroll.value < 24,
+                containerColor = tl.ink, contentColor = tl.inv, shape = Radii.card,
+                icon = { Icon(SendIcon, null) }, text = { Text("Send", fontWeight = FontWeight.SemiBold) },
+                modifier = Modifier.navigationBarsPadding().semantics { contentDescription = "Send files" })
+        }
+    }, topBar = {
         Column {
         Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)
             .padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -210,21 +373,27 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 Spacer(Modifier.width(9.dp))
                 Text("tunlion", fontSize = 20.sp, fontWeight = FontWeight.SemiBold,
                     letterSpacing = (-.5).sp, modifier = Modifier.weight(1f))
-                IconButton(onClick = { navigate(Screen.SETTINGS) }) {
-                    Icon(Icons.Outlined.Settings, "Settings")
+                IconButton(onClick = { showActions = true }) {
+                    Icon(Icons.Outlined.Menu, "Actions")
                 }
             } else {
-                IconButton(onClick = { if (!busy) { notice = null; navigation.popBackStack() } }, enabled = !busy) {
+                IconButton(onClick = {
+                    if (destination == Screen.CONSENT) leaveConsent()
+                    else if (!busy) { notice = null; navigation.popBackStack() }
+                }, enabled = !busy) {
                     Icon(Icons.Outlined.ArrowBack, "Back")
                 }
                 Text(when (destination) {
                     Screen.PAIR -> "Connect a device"
                     Screen.FILES -> "Files"
                     Screen.SETTINGS -> "Settings"
-                    Screen.DEVICE -> selectedDevice?.name ?: "Device"
+                    Screen.DEVICE -> ""
                     Screen.SEND -> "Send a file"
                     Screen.SETUP -> "Set up this phone"
                     Screen.RECOVERY -> "Recovery words"
+                    Screen.CONSENT -> ConsentStrings.TITLE
+                    Screen.CONNECT, Screen.INVITE -> ""
+                    Screen.OWNER_KEY -> OwnerKeyStrings.TITLE
                     else -> "Tunlion"
                 }, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             }
@@ -245,9 +414,10 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                 operation?.cancel()
                 notice = "Cancelled."
             }) { Text("Cancel action") }
-                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp).padding(top = 24.dp, bottom = 32.dp),
-                    verticalArrangement = Arrangement.spacedBy(24.dp)) {
+                Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(pageScroll)
+                    .padding(horizontal = 16.dp).padding(top = 16.dp, bottom = 32.dp).navigationBarsPadding()
+                    .padding(bottom = if (destination == Screen.HOME) 120.dp else 0.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (destination == Screen.HOME) 16.dp else 24.dp)) {
                     when (destination) {
                         Screen.HOME -> {
                             if (!status.statusLoaded) {
@@ -271,7 +441,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             } else if (!status.identityLoaded) {
                                 FirstConnection(onJoin = { navigate(Screen.PAIR) }, onSetup = { navigate(Screen.SETUP) })
                             } else {
-                            Availability(status, busy, onChange = { turnOn ->
+                            StatusHero(status, enginePhase, busy, onChange = { turnOn ->
                                 if (turnOn) requestNotifications()
                                 perform({ if (turnOn) core.start() else core.stop() })
                             })
@@ -280,35 +450,33 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 OutlinedButton(onClick = { perform({ core.stop() }) }, enabled = !busy) { Text("Confirm receiver is off") }
                             }
                             if (status.identityState == CoreIdentityState.JOINED)
-                                SecondaryText("This phone is joined through stored device records. No local owner identity fingerprint is present.")
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Eyebrow("DEVICES", Modifier.weight(1f))
-                                TextButton(onClick = { navigate(Screen.PAIR) }) { Text("Add device") }
-                            }
-                            if (status.devices.isEmpty()) {
-                                Text("No other devices yet.", style = MaterialTheme.typography.titleMedium)
-                                SecondaryText("No stored device relationships. Fleet discovery and enrollment are not connected yet. File codes work without adding a device.")
-                            }
-                            status.devices.forEach { device ->
-                                key(device.id) { DeviceRow(device) {
+                                SecondaryText("This phone joined through another device. It holds no owner key.")
+                            AskSection(core, asks, onChanged = { askRefetch++ })
+                            if (status.devices.isEmpty()) NoDevices(onConnect = { navigate(Screen.CONNECT) })
+                            else DevicesPanel(status.devices, remember {
+                                { device: CoreDevice ->
                                     selectedDevice = device
                                     removalOutcome = null
                                     capabilityOutcome = null
                                     navigate(Screen.DEVICE)
-                                } }
+                                }
+                            })
+                            Column(Modifier.fillMaxWidth().soft().padding(horizontal = 16.dp)) {
+                                ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
-                            HorizontalDivider(color = colors.outline)
-                            ActionRow(Icons.Outlined.FolderOpen, "Files", "Send a file or receive with a code") { navigate(Screen.FILES) }
                             }
                         }
                         Screen.PAIR -> PairScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, onJoin = { code, remember ->
+                            status.deviceName, openedInvitation, onJoin = { code, remember ->
                                 requestNotifications()
                                 perform({ core.joinCode(code, remember) }) { navigate(Screen.HOME) }
                             }, onJoinInvitation = { bytes, name ->
                                 requestNotifications()
                                 // The exact array the core previewed. Never re-read or rebuilt.
-                                perform({ core.joinInvitation(bytes, name) }) { navigate(Screen.HOME) }
+                                performJoin(bytes, name)
+                            }, onJoinKey = { key, name ->
+                                requestNotifications()
+                                performJoin(key, name, withKey = true)
                             })
                         Screen.SETUP -> {
                             Title("Make this phone yours.", "Your identity lives on this phone. No account or sign-in.")
@@ -339,14 +507,26 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                 perform({ core.confirmIdentity(phrase) }) { navigate(Screen.HOME) }
                             }
                         }
+                        Screen.CONSENT -> {
+                            // Back answers No; while an answer is under way it is held, so the
+                            // screen never leaves before the core's result is shown.
+                            BackHandler(enabled = true) { if (!busy) leaveConsent() }
+                            OwnerConsentScreen(ownerQuestion.takeIf { ownerJoin != null }, consentOutcome, busy,
+                                onAnswer = { yes -> answerOwner(yes) },
+                                onDone = { consentOutcome = null; navigate(Screen.HOME) })
+                        }
+                        Screen.CONNECT -> ConnectChooser(core.canInvite,
+                            onPick = { kind -> inviteKind = kind; navigate(Screen.INVITE) },
+                            onHaveCode = { navigate(Screen.PAIR) })
+                        Screen.INVITE -> InviteScreen(core, inviteKind, onDone = { navigate(Screen.HOME) })
                         Screen.FILES -> FilesScreen(status, busy, onReceive = { code -> requestNotifications(); perform({ core.receiveCode(code) }) },
                             onMakeCode = { selectedDevice = null; navigate(Screen.SEND) },
                             onConnect = { navigate(Screen.PAIR) }, onPickDevice = { device ->
                                 selectedDevice = device; navigate(Screen.SEND)
                             })
                         Screen.DEVICE -> {
-                            val device = selectedDevice?.let { selected ->
-                                status.devices.firstOrNull { it.id == selected.id }
+                            val device = remember(status.devices, selectedDevice?.id) {
+                                selectedDevice?.let { selected -> status.devices.firstOrNull { it.id == selected.id } }
                             }
                             var pendingRemoval by remember { mutableStateOf<CoreRemovalMode?>(null) }
                             removalOutcome?.let { notice ->
@@ -359,6 +539,7 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                                     onCutOff = { pendingRemoval = CoreRemovalMode.CUT_OFF },
                                     onDismiss = { capabilityOutcome = null })
                             }
+                            if (device != null) DeviceHeader(device)
                             if (device == null) SecondaryText("This device is no longer in the current core snapshot. Return to Devices and refresh.")
                             else DeviceDetails(core, device, busy,
                                 onSend = { navigate(Screen.SEND) },
@@ -385,40 +566,49 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                             requestNotifications()
                             perform({ core.sendFiles(selectedDevice?.id, files, onCode) }) { navigate(Screen.FILES) }
                         }
+                        Screen.OWNER_KEY -> OwnerKeyScreen(core, onSensitiveScreen,
+                            onChanged = { scope.launch { ownerKey = core.ownerKey() } })
                         Screen.SETTINGS -> {
-                            Eyebrow("THIS PHONE")
-                            DetailRow("Name", status.deviceName ?: android.os.Build.MODEL)
-                            DetailRow("Identity", when (status.identityState) {
-                                CoreIdentityState.LOCAL -> status.fingerprint ?: "Local identity"
-                                CoreIdentityState.JOINED -> "Joined device; no local owner fingerprint"
-                                CoreIdentityState.BLANK -> "Not set up"
-                                CoreIdentityState.LOADING -> "Not read yet"
-                            })
-                            DetailRow("Notifications", if (notificationsEnabled) "Allowed" else "Off in Android settings")
-                            if (!notificationsEnabled) SecondaryText("Transfer and availability notices may not appear in the notification drawer. Android 13+ still lists foreground services in Task Manager.")
-                            OutlinedButton(onClick = {
+                            val openNotifications = {
                                 context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                                     .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
-                            }) { Text("Notification settings") }
-                            if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
-                            HorizontalDivider(color = colors.outline)
-                            Eyebrow("EXPERIMENTAL")
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text("Shake to give feedback", fontWeight = FontWeight.Medium)
-                                    SecondaryText("Select a section and tell us what should change.")
-                                }
-                                Switch(feedbackEnabled, onFeedbackEnabled,
-                                    colors = tunlionSwitchColors(),
-                                    modifier = Modifier.semantics { contentDescription = "Shake to give feedback" })
                             }
-                            OutlinedButton(onClick = onFeedback, shape = RoundedCornerShape(7.dp)) { Text("Give feedback") }
-                            HorizontalDivider(color = colors.outline)
-                            Eyebrow("ABOUT")
-                            SecondaryText("Tunlion for Android · Preview\nNo account. Your devices, your permissions.")
-                            SecondaryText(if (status.engineLinked) "Backend: shared native core (UniFFI). No CLI subprocess." else "Native core has not been opened yet.")
-                            SecondaryText("Availability uses a foreground notification. Android can still stop the app or enforce background limits. Transfers do not resume automatically after process death. Reopen Tunlion, inspect Files, then retry any unacknowledged transfer.")
-                            SecondaryText("Recovery phrase import is not connected yet. Do not uninstall or clear app storage to troubleshoot an existing identity.")
+                            SettingGroup("This phone") {
+                                SettingRow("Name", status.deviceName ?: android.os.Build.MODEL)
+                                Hairline()
+                                SettingRow("Identity", when (status.identityState) {
+                                    CoreIdentityState.LOCAL -> "Owner key on this phone"
+                                    CoreIdentityState.JOINED -> "Joined; no owner key on this phone"
+                                    CoreIdentityState.BLANK -> "Not set up"
+                                    CoreIdentityState.LOADING -> "Not read yet"
+                                })
+                                Hairline()
+                                SettingRow("Notifications", if (notificationsEnabled) "Allowed" else "Off",
+                                    detail = if (notificationsEnabled) null else "Files and requests can't reach you while they're off.",
+                                    onClick = openNotifications)
+                            }
+                            LaunchedEffect(Unit) { ownerKey = core.ownerKey() }
+                            if (ownerKey != CoreOwnerKeyState.UNAVAILABLE) SettingGroup(OwnerKeyStrings.GROUP) {
+                                SettingRow(OwnerKeyStrings.ROW, ownerKeyValue(ownerKey), onClick = { navigate(Screen.OWNER_KEY) })
+                            }
+                            if (android.os.Build.VERSION.SDK_INT < 29) ReceiveFolderSetting()
+                            if (status.identityState == CoreIdentityState.LOCAL) RecoveryWordsGroup(onSensitiveScreen)
+                            SettingGroup("Experimental") {
+                                SettingRow("Shake to give feedback", detail = "Select a section and tell us what should change.",
+                                    onClick = { onFeedbackEnabled(!feedbackEnabled) }) {
+                                    Switch(feedbackEnabled, onFeedbackEnabled, colors = tunlionSwitchColors(),
+                                        modifier = Modifier.semantics { contentDescription = "Shake to give feedback" })
+                                }
+                                Hairline()
+                                SettingRow("Give feedback", onClick = onFeedback)
+                            }
+                            SettingGroup("About") {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SecondaryText("tunlion for Android, preview\nNo account. Your devices, your permissions.")
+                                    SecondaryText("Android can stop tunlion in the background. A transfer that stops isn't resumed: open Files and send it again.")
+                                    SecondaryText("Restoring from the recovery phrase isn't available on this phone yet, so don't uninstall tunlion or clear its storage: that would lose this phone's identity.")
+                                }
+                            }
                         }
                     }
                 }
@@ -427,60 +617,48 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
     }
     }
     }
+    }
+    }
+    }
+    if (showActions) ActionsSheet(homeActions(), onDismiss = { showActions = false })
     // Block back only while an operation owns the destination. Otherwise the
     // NavHost's predictive handler, or Android's root back-to-home, handles it.
     BackHandler(enabled = busy) { }
 }
 
-@Composable
-private fun Availability(status: CoreStatus, busy: Boolean, onChange: (Boolean) -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    val phase by EngineState.phase.collectAsState()
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.size(42.dp).background(colors.surfaceVariant, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
-            Icon(Icons.Outlined.Smartphone, null, Modifier.size(22.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(status.deviceName ?: android.os.Build.MODEL, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-            val label = when (phase) {
-                EnginePhase.STARTING -> "Starting…"
-                EnginePhase.STOPPING -> "Stopping…"
-                EnginePhase.FAILED -> "Needs attention"
-                else -> if (status.engineRunning) "Available" else "Off"
-            }
-            AnimatedContent(label, label = "availability") { text ->
-                Text(text, color = if (status.engineRunning) colors.primary else colors.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-        Switch(status.engineRunning, onChange, enabled = !busy,
-            colors = tunlionSwitchColors(),
-            modifier = Modifier.semantics { contentDescription = "Make this phone available" })
-    }
-    SecondaryText("Availability accepts inbox transfers only. This phone does not serve a terminal or expose folders. Turn it off before using a file code; the native core currently runs one engine at a time.")
-}
 
 @Composable
 private fun FirstConnection(onJoin: () -> Unit, onSetup: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(top = 20.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        Title("Your files,\ndirect to this phone.", "Create an identity, then send or receive files with a transfer code. Native device enrollment is still being connected.")
-        PrimaryButton("Device enrollment options", onClick = onJoin)
-        OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            shape = RoundedCornerShape(7.dp), border = BorderStroke(1.dp, colors.outline)) { Text("Set up my first device", color = colors.onBackground) }
-        SecondaryText("No account. Nothing uploaded to a cloud drive.")
+    val tl = LocalTl.current
+    // The mark settles in once, then stays still (the desktop's one pulse is for waiting only).
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val rise by animateFloatAsState(if (shown) 1f else 0f, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessLow), label = "rise")
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.fillMaxWidth().panel().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            TunlionMark(Modifier.size(44.dp).graphicsLayer { alpha = rise; scaleX = 0.85f + 0.15f * rise; scaleY = scaleX })
+            Text("Your devices,\nwith no account.", style = TlType.display, color = tl.ink)
+            Text("Set this phone up as your first device, or join with a code or an invitation.", style = TlType.body, color = tl.sub)
+        }
+        PrimaryButton("I have a code or an invitation", onClick = onJoin)
+        OutlinedButton(onClick = onSetup, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+            shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Set up this phone as my first device", color = tl.ink) }
+        Text("No account. Nothing uploaded to a cloud drive.", style = TlType.small, color = tl.sub,
+            modifier = Modifier.padding(horizontal = 4.dp))
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, unsupportedReason: String?, codeSupported: Boolean, deviceName: String?,
-    onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit) {
+    openedInvitation: ByteArray?, onJoin: (String, Boolean) -> Unit, onJoinInvitation: (ByteArray, String) -> Unit,
+    onJoinKey: (ByteArray, String) -> Unit = { _, _ -> }) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    var code by rememberSaveable { mutableStateOf("") }
+    // Not saveable: a pasted join key or invitation must not land in saved instance state.
+    var code by remember { mutableStateOf("") }
     // Read once per pick. This same instance goes to preview and to join.
-    var invitation by remember { mutableStateOf<ByteArray?>(null) }
+    var invitation by remember { mutableStateOf(openedInvitation) }
     var readError by remember { mutableStateOf<String?>(null) }
     val invitationPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -494,65 +672,101 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
             }
         }
     }
-    var carrier by rememberSaveable { mutableStateOf("Spoken code") }
-    var relationship by rememberSaveable { mutableStateOf("My device") }
+    var carrier by rememberSaveable { mutableStateOf(if (openedInvitation != null) "An invitation file" else "A code") }
+    var codeLine by remember { mutableStateOf<String?>(null) }
+    var relationship by rememberSaveable { mutableStateOf("One of my devices") }
     fun selectCarrier(next: String) {
         carrier = next
-        if (next != "Invitation file" && relationship == "Temporary worker") relationship = "My device"
+        if (next != "An invitation file" && relationship == "A temporary device") relationship = "One of my devices"
     }
-    Title("How are you\nconnecting?", "Carrier first. A spoken code, invitation file or nearby discovery carries the request; only a signed invitation or core acknowledgment can establish a relationship.")
-    Eyebrow("CARRIER")
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FilterChip(carrier == "Spoken code", { selectCarrier("Spoken code") },
-            label = { Text("Spoken code") }, enabled = !busy)
-        FilterChip(carrier == "Invitation file", { selectCarrier("Invitation file") },
-            label = { Text("Invitation file") }, enabled = !busy)
+    Title("Join with a code\nor an invitation", "Nothing is joined until you see who invited this phone and choose Join.")
+    val tl = LocalTl.current
+    Eyebrow("What you have")
+    // One choice, two segments (the desktop's segmented control).
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        listOf("A code", "An invitation file").forEachIndexed { index, option ->
+            SegmentedButton(selected = carrier == option, onClick = { selectCarrier(option) }, enabled = !busy,
+                shape = SegmentedButtonDefaults.itemShape(index, 2, Radii.control),
+                colors = SegmentedButtonDefaults.colors(activeContainerColor = tl.ink, activeContentColor = tl.inv,
+                    inactiveContainerColor = tl.surf, inactiveContentColor = tl.ink, activeBorderColor = tl.ink,
+                    inactiveBorderColor = tl.rule),
+                icon = {}) { Text(option) }
+        }
     }
     SecondaryText(when (carrier) {
-        "Spoken code" -> "A spoken code is a carrier fact only. It cannot select or prove a relationship."
-        else -> if (supported) "The shared core reads and verifies the invitation file. You see its signed facts before anything is joined."
-            else "Invitation preview is not linked in this build. No file is read and nothing is joined."
+        "A code" -> "Type the code exactly as you were given it."
+        else -> if (supported) "Choose the file. You see who invited this phone, and what it may do, before anything is joined."
+            else "Invitations can't be opened in this version. Nothing is read or joined."
     })
-    if (carrier == "Spoken code") {
+    if (carrier == "A code") {
         OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-            label = { Text("Device code") }, placeholder = { Text("brave-otter-3141") },
-            textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
-            shape = RoundedCornerShape(7.dp), enabled = codeSupported && !busy,
+            label = { Text("Code") }, placeholder = { Text("brave-otter-3141") },
+            textStyle = TlType.mono.copy(fontSize = 20.sp, letterSpacing = 0.5.sp),
+            // A spoken code needs the core's code surface; a pasted invitation needs only invitations.
+            shape = Radii.control, enabled = (codeSupported || supported) && !busy,
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
-        SecondaryText("A spoken code never selects or proves a relationship. Temporary worker requires a signed invitation file.")
-        if (!codeSupported) SecondaryText("Spoken-code enrollment is not linked in this build. Use an invitation file, or Files for a one-time transfer code.")
+        SecondaryText("A code can't make this phone a temporary device: that needs an invitation file.")
+        if (!codeSupported && !supported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
     } else {
         InvitationReview(core, invitation, deviceName, busy, enabled = supported,
-            onChooseFile = { invitationPicker.launch(arrayOf("*/*")) }, onJoin = onJoinInvitation)
+            onChooseFile = { invitationPicker.launch(arrayOf("text/*", "application/octet-stream", "*/*")) }, onJoin = onJoinInvitation)
         readError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
-    Eyebrow("INTENDED RELATIONSHIP")
-    SecondaryText("This choice is an intent only, not a signed fact. It records no relationship and grants no permission.")
-    listOf("My device", "Someone else's", "Temporary worker").forEach { choice ->
-        val optionEnabled = !busy && (choice != "Temporary worker" || carrier == "Invitation file")
+    Eyebrow("Who it's for")
+    Column(Modifier.fillMaxWidth().panel().padding(horizontal = 8.dp, vertical = 8.dp)) {
+    Text("For your reference only: the invitation itself says what this phone becomes.", style = TlType.small, color = tl.sub,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+    listOf("One of my devices", "Someone else", "A temporary device").forEach { choice ->
+        val optionEnabled = !busy && (choice != "A temporary device" || carrier == "An invitation file")
         Row(Modifier.fillMaxWidth().clickable(enabled = optionEnabled) { relationship = choice }.padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(relationship == choice, onClick = { relationship = choice }, enabled = optionEnabled)
+            RadioButton(relationship == choice, onClick = { relationship = choice }, enabled = optionEnabled,
+                colors = RadioButtonDefaults.colors(selectedColor = tl.ink, unselectedColor = tl.sub))
             Text(choice, color = if (optionEnabled) MaterialTheme.colorScheme.onBackground else MaterialTheme.colorScheme.onSurfaceVariant)
-            if (choice == "Temporary worker" && carrier != "Invitation file") {
+            if (choice == "A temporary device" && carrier != "An invitation file") {
                 Spacer(Modifier.width(8.dp))
                 SecondaryText("invitation file only")
             }
         }
     }
+    }
     SecondaryText(when (relationship) {
-        "My device" -> "Fleet discovery and inbox transfers by default. No terminal or folder authority."
-        "Someone else's" -> "External pair with explicitly confirmed permissions, not fleet membership."
-        else -> "Temporary access must have a bounded expiry confirmed by the core. Invitation file only."
+        "One of my devices" -> "It finds your other devices and receives files from them. No shell or folders."
+        "Someone else" -> "You share only what you both confirm. It doesn't join your devices."
+        else -> "Its access ends at a time the invitation sets. Invitation file only."
     })
     if (!supported) {
-        SecondaryText("Enrollment review is unavailable until the shared core exposes enrollment facts. These choices do not record a relationship or grant permission. Use Files for a one-time transfer code.")
+        SecondaryText("Joining can't be reviewed in this version, so these choices record nothing. Use Files to receive with a one-time code.")
         // The core's own reason. Not a client guess about why invitations are off.
-        unsupportedReason?.let { SecondaryText("The core reports: $it") }
+        unsupportedReason?.let { SecondaryText("Reason: $it") }
     }
-    SecondaryText("The actual relationship is shown only after the core verifies signed enrollment facts. Nearby enrollment is not supported in this build.")
-    if (carrier == "Spoken code") PrimaryButton("Review enrollment", busy, enabled = codeSupported && code.isNotBlank(),
-        onClick = { onJoin(code.trim(), true) })
+    SecondaryText("What this phone becomes is shown from the signed invitation, before you join.")
+    if (carrier == "A code") PrimaryButton("Join with this code", busy, enabled = (codeSupported || supported) && code.isNotBlank(),
+        onClick = {
+            // One field takes whatever the person was given; route it to the core call that joins it.
+            codeLine = null
+            when (joinRoute(joinText(code), codeSupported)) {
+                JoinRoute.CODE -> onJoin(normCode(code).trim('-'), true)
+                JoinRoute.CODE_NOT_YET -> codeLine = JoinTextStrings.CODE_NOT_YET
+                JoinRoute.TRANSFER -> codeLine = JoinTextStrings.TRANSFER
+                // A tlk_ join key: as bytes, joined by the core off the UI thread, which wipes them;
+                // the field is cleared so the key does not stay on screen.
+                JoinRoute.KEY -> {
+                    val key = code.trim().toByteArray(Charsets.UTF_8)
+                    code = ""
+                    onJoinKey(key, deviceName ?: android.os.Build.MODEL)
+                }
+                // Invitation text (and a join key made with "Make a join key", which is one), or
+                // anything else: the core previews it like a file and alone decides whether it is an
+                // invitation; Join and the owner question follow as for a file.
+                JoinRoute.INVITATION_REVIEW -> {
+                    invitation = code.trim().toByteArray(Charsets.UTF_8)
+                    readError = null
+                    selectCarrier("An invitation file")
+                }
+            }
+        })
+    codeLine?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
 }
 
 /** Memory guard for the picker only. The core alone decides whether the bytes are an invitation. */
@@ -592,52 +806,56 @@ internal fun InvitationReview(core: TunlionCore, invitation: ByteArray?, default
             "The invitation could not be previewed. Nothing was joined.")) }
     }
     OutlinedButton(onClick = onChooseFile, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text(if (invitation == null) "Choose invitation file" else "Choose another invitation file") }
+        shape = Radii.control) { Text(if (invitation == null) "Choose the invitation file" else "Choose another file") }
     // The carrier text above already explains an unlinked build.
     if (!enabled) return
     val preview = (result as? InvitationPreviewResult.Previewed)?.preview
     when (val current = result) {
-        null -> SecondaryText(if (invitation == null) "Nothing is joined until the core shows the invitation and you confirm."
-            else "The core is reading the invitation…")
+        null -> SecondaryText(if (invitation == null) "Nothing is joined until you see the invitation and choose Join."
+            else "Reading the invitation…")
         is InvitationPreviewResult.Failed -> {
-            Eyebrow("CORE COULD NOT PREVIEW")
+            Eyebrow("Couldn't open this invitation")
             Text(current.failure.message, color = MaterialTheme.colorScheme.error)
         }
         is InvitationPreviewResult.Previewed -> {
             val facts = current.preview
-            Eyebrow("INVITATION PREVIEW")
-            DetailRow("Owner", facts.ownerName)
-            DetailRow("Relationship", invitationRelationshipLabel(facts.relationship))
-            DetailRow("Requested capabilities",
-                if (facts.requestedCapabilities.isEmpty()) "None listed" else facts.requestedCapabilities.joinToString("\n"))
-            DetailRow("Expires", java.time.Instant.ofEpochSecond(facts.expires).toString())
-            DetailRow("Max offline", "${facts.maxOffline} seconds")
-            DetailRow("Uses", if (facts.reusable) "Reusable" else facts.maxUses?.toString() ?: "Not stated")
-            DetailRow("Ephemeral", if (facts.ephemeral) "Yes" else "No")
-            DetailRow("Expired", if (facts.expired) "Yes" else "No")
+            Eyebrow("The invitation")
+            DetailRow("From", facts.ownerName)
+            DetailRow("This phone becomes", invitationRelationshipLabel(facts.relationship))
+            DetailRow("Access asked for",
+                if (facts.requestedCapabilities.isEmpty()) "Nothing beyond joining" else facts.requestedCapabilities.joinToString("\n"))
+            DetailRow("Invitation ends", whenWords(facts.expires))
+            DetailRow("Can be offline for", spanWords(facts.maxOffline))
+            DetailRow("Can be used", when {
+                facts.reusable -> "More than once"
+                facts.maxUses == 1L -> "Once"
+                facts.maxUses != null -> "${facts.maxUses} times"
+                else -> "Not stated"
+            })
+            DetailRow("Temporary", if (facts.ephemeral) "Yes" else "No")
             if (facts.relationship == InvitationRelationship.TEMPORARY_WORKER)
-                SecondaryText("The core reports temporary-worker access. It is bounded by the signed expiry above.")
-            if (facts.expired) Text("The core reports this invitation has expired. It cannot be joined.",
+                SecondaryText("This phone would be a temporary device: its access ends when the invitation says.")
+            if (facts.expired) Text("This invitation has ended, so it can't be used. Ask its owner for a new one.",
                 color = MaterialTheme.colorScheme.error)
-            SecondaryText("These are the requested capabilities as signed, not a confirmation that any action will work. The intended relationship on this screen records nothing.")
+            SecondaryText("This is what the invitation asks for, as signed. Each device still decides what it allows.")
         }
     }
     OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-        label = { Text("This device's name") }, shape = RoundedCornerShape(7.dp), enabled = !busy,
+        label = { Text("This phone's name") }, shape = Radii.control, enabled = !busy,
         keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(autoCorrectEnabled = false))
     val joinable = preview != null && !preview.expired
-    PrimaryButton("Join with this invitation", busy, enabled = joinable, onClick = {
+    PrimaryButton("Join", busy, enabled = joinable, onClick = {
         val bytes = invitation
         if (bytes != null && preview != null && !preview.expired) onJoin(bytes, name)
     })
 }
 
 private fun invitationRelationshipLabel(relationship: InvitationRelationship) = when (relationship) {
-    InvitationRelationship.ORDINARY_PAIR -> "Ordinary pair"
-    InvitationRelationship.OWN_DEVICE -> "Own device"
-    InvitationRelationship.OTHER_PERSON -> "Other person"
-    InvitationRelationship.TEMPORARY_WORKER -> "Temporary worker"
-    InvitationRelationship.UNKNOWN -> "Not stated in the invitation"
+    InvitationRelationship.ORDINARY_PAIR -> "A paired device"
+    InvitationRelationship.OWN_DEVICE -> "One of their devices"
+    InvitationRelationship.OTHER_PERSON -> "A device they share access with"
+    InvitationRelationship.TEMPORARY_WORKER -> "A temporary device"
+    InvitationRelationship.UNKNOWN -> "Not stated"
 }
 
 private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) =
@@ -646,24 +864,35 @@ private fun Modifier.toggleableForRemember(checked: Boolean, enabled: Boolean, o
 
 @Composable
 private fun RecoveryScreen(phrase: String, busy: Boolean, onConfirm: () -> Unit) {
-    var saved by remember { mutableStateOf(false) }
+    val tl = LocalTl.current
+    // Two steps: the words, then a check of three of them (spec R-A). Same destination, so
+    // FLAG_SECURE and the pending identity stay in force across both.
+    var checking by rememberSaveable { mutableStateOf(false) }
+    var offering by rememberSaveable { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    if (offering) {
+        SealOffer(phrase, busy, onDone = onConfirm)
+        return
+    }
+    if (checking) {
+        RecoveryCheck(phrase, busy, onShowAgain = { checking = false },
+            // A sealed copy is offered only where a strong biometric can guard it.
+            onConfirm = { if (SealedPhrase.available(context)) offering = true else onConfirm() })
+        return
+    }
     Title("Keep these words\nsomewhere safe.", "They recover your identity. They are shown only during setup and are never included in feedback captures.")
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp))
-        .padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(Modifier.fillMaxWidth().soft(Radii.card).padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         phrase.split(" ").chunked(2).forEachIndexed { row, pair ->
             Row(Modifier.fillMaxWidth()) {
                 pair.forEachIndexed { column, word ->
-                    Text("${row * 2 + column + 1}. $word", fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1f), fontSize = 15.sp)
+                    Text("${row * 2 + column + 1}. $word", style = TlType.mono.copy(fontSize = 15.sp), color = tl.ink,
+                        modifier = Modifier.weight(1f))
                 }
             }
         }
     }
-    Row(Modifier.fillMaxWidth().toggleableForRemember(saved, !busy) { saved = it }, verticalAlignment = Alignment.CenterVertically) {
-        Checkbox(saved, null)
-        Text("I have saved my recovery words", modifier = Modifier.padding(start = 8.dp))
-    }
-    PrimaryButton("Finish setup", busy, saved, onConfirm)
+    PrimaryButton(RecoveryStrings.WRITTEN, busy, onClick = { checking = true })
+    PrintSheetAction(phrase)
     SecondaryText("Your identity is saved on this phone only after you confirm. Going back discards these words.")
 }
 
@@ -672,21 +901,27 @@ private fun FilesScreen(status: CoreStatus, busy: Boolean, onReceive: (String) -
     onConnect: () -> Unit, onPickDevice: (CoreDevice) -> Unit) {
     var receiveExpanded by rememberSaveable { mutableStateOf(false) }
     var code by rememberSaveable { mutableStateOf("") }
-    Title("Files, straight\nto your device.", "Choose a stored device to attempt a send, or use a file code. The real receiver checks permission and reachability.")
-    Eyebrow("SEND TO")
+    val tl = LocalTl.current
+    Text("Send to a device, or with a one-time code anyone can use.", style = TlType.body, color = tl.sub)
     val recipients = status.devices.filter { it.canSendFiles || it.canAttemptSend }
     if (recipients.isEmpty()) {
-        SecondaryText("Connect another device to send your first file.")
-        OutlinedButton(onClick = onConnect, shape = RoundedCornerShape(7.dp)) { Text("Connect a device") }
-    } else recipients.forEach { device -> DeviceRow(device) { onPickDevice(device) } }
-    OutlinedButton(onClick = onMakeCode, enabled = !busy, shape = RoundedCornerShape(7.dp)) { Text("Send with a code") }
-    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-    ActionRow(Icons.Outlined.Download, "Receive with a code", "Someone shared a file with you") { receiveExpanded = !receiveExpanded }
-    AnimatedVisibility(receiveExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
-        Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-            OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
-                label = { Text("File code") }, shape = RoundedCornerShape(7.dp), enabled = !busy)
-            PrimaryButton("Receive file", busy, code.isNotBlank()) { onReceive(code.trim()) }
+        Column(Modifier.fillMaxWidth().panel().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SecondaryText("Connect another device to send your first file.")
+            OutlinedButton(onClick = onConnect, shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Connect a device", color = tl.ink) }
+        }
+    } else DeviceGroup("Send to", recipients) { device -> onPickDevice(device) }
+    Column(Modifier.fillMaxWidth().panel()) {
+        SettingRow("Send with a code", detail = "For a device that isn't yours yet", onClick = if (busy) null else onMakeCode)
+        Hairline()
+        SettingRow("Receive with a code", detail = "Someone shared a file with you", onClick = { receiveExpanded = !receiveExpanded })
+        AnimatedVisibility(receiveExpanded, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+            exit = shrinkVertically() + fadeOut()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(code, { code = it }, modifier = Modifier.fillMaxWidth(), singleLine = true,
+                    label = { Text("File code") }, shape = Radii.control, enabled = !busy,
+                    textStyle = TlType.mono.copy(fontSize = 17.sp))
+                PrimaryButton("Receive file", busy, code.isNotBlank()) { onReceive(code.trim()) }
+            }
         }
     }
     SecondaryText(if (android.os.Build.VERSION.SDK_INT >= 29) "Received files are saved to Download/Tunlion after verification." else "Choose a receiving folder in Settings. Files remain in the private inbox until a folder is chosen.")
@@ -738,28 +973,21 @@ private fun ReceiveFolderSetting() {
     message?.let { SecondaryText(it) }
 }
 
-@Composable
-private fun DeviceRow(device: CoreDevice, onClick: () -> Unit) {
-    val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().clipForRow().clickable(onClick = onClick).padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(8.dp).background(if (device.online == true) Color(0xFF137738) else colors.onSurfaceVariant,
-            androidx.compose.foundation.shape.CircleShape))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(device.name, fontWeight = FontWeight.Medium,
-                color = if (device.online == true) colors.onBackground else colors.onSurfaceVariant)
-            SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
-            SecondaryText(relationshipLabel(device.relationship) + if (device.revoked) " · revoked locally" else "")
-            if (device.actions.isNotEmpty()) SecondaryText(actionSummary(device.actions))
+
+/** "You can send files to it and receive its files." from the actions the core reports as available. */
+internal fun canLine(device: CoreDevice): String {
+    val can = device.actions.filter { it.state == CoreAccessState.AVAILABLE }.map {
+        when (it.kind) {
+            CoreActionKind.SEND -> "send files to it"
+            CoreActionKind.RECEIVE_INBOX -> "receive its files"
+            CoreActionKind.TERMINAL -> "open a shell on it"
+            CoreActionKind.FOLDER -> "open its folders"
         }
-        if (device.online == true && device.route != null) {
-            Text(if (device.route == "relayed") "RELAYED" else if (device.route == "direct") "DIRECT" else "",
-                fontSize = 10.sp, fontFamily = FontFamily.Monospace,
-                color = if (device.route == "relayed") {
-                    if (isSystemInDarkTheme()) Color(0xFFFFC857) else Color(0xFF9A6B00)
-                } else colors.onSurfaceVariant)
-        }
-        Icon(Icons.Outlined.ChevronRight, null, tint = colors.onSurfaceVariant)
+    }
+    return when (can.size) {
+        0 -> "Nothing works with it yet."
+        1 -> "You can ${can[0]}."
+        else -> "You can " + can.dropLast(1).joinToString(", ") + " and " + can.last() + "."
     }
 }
 
@@ -784,6 +1012,50 @@ private fun DeviceDetails(
         catch (_: Exception) { CoreDevicePolicyResult.Failed(CoreResult.Failure(CoreErrorKind.INTERNAL,
             "The native core could not read this device's local policy. Nothing was changed.")) }
     }
+    val tl = LocalTl.current
+    // One plain line: what works with this device now (only what the core reports as available).
+    Text(canLine(device), style = TlType.body, color = tl.sub)
+    // Verbs first (the window's device page): what you can do with it now.
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    if (device.route == "relayed") SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
+    if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
+    else if (device.canAttemptSend) {
+        SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
+        OutlinedButton(onClick = onSend, shape = Radii.control, border = BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) { Text("Try sending a file", color = tl.ink) }
+    } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
+    if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
+    }
+    // How it is doing, its addresses and keys: progressive disclosure, calm by default.
+    var facts by remember(device.name) { mutableStateOf<CoreDeviceFacts?>(null) }
+    var lastLink by remember(device.name) { mutableStateOf<CoreProbe.Link?>(null) }
+    var checking by rememberSaveable(device.name) { mutableStateOf(false) }
+    LaunchedEffect(device.name) {
+        facts = try { core.deviceFacts(device.name) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+    }
+    if (core.canProbe && device.online == true) {
+        OutlinedButton(onClick = { checking = true }, shape = Radii.control, border = BorderStroke(1.dp, tl.rule),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+            Icon(Icons.Outlined.NetworkCheck, null, tint = tl.ink, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Check connection", color = tl.ink)
+        }
+    }
+    GlancePanel(device, facts, lastLink)
+    facts?.let { AddressesPanel(it) }
+    if (checking) ReachSheet(core, device, onLink = { lastLink = it }, onDismiss = { checking = false })
+    // Everything technical sits behind Details, folded by default (the window's "Details" row).
+    var detailsOpen by rememberSaveable(device.name) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().panel()) {
+    Row(Modifier.fillMaxWidth().clickable { detailsOpen = !detailsOpen }.padding(horizontal = 16.dp, vertical = 14.dp)
+        .semantics { stateDescription = if (detailsOpen) "shown" else "hidden" },
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("Details", style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink, modifier = Modifier.weight(1f))
+        val turn by animateFloatAsState(if (detailsOpen) 180f else 0f, spring(stiffness = Spring.StiffnessMediumLow), label = "details")
+        Icon(Icons.Outlined.ExpandMore, null, tint = tl.sub, modifier = Modifier.graphicsLayer { rotationZ = turn })
+    }
+    AnimatedVisibility(detailsOpen, enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
+        exit = shrinkVertically() + fadeOut()) {
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
     SecondaryText(when (device.online) { true -> "Online"; false -> "Offline"; null -> "Availability unknown" })
     DetailRow("Relationship", relationshipLabel(device.relationship))
     device.expiry?.let { DetailRow("Expiry recorded by core", it) }
@@ -825,25 +1097,22 @@ private fun DeviceDetails(
                         SecondaryText(accessStateChip(action.state) + " · " + policySourceLabel(action.source).lowercase())
                     }
                     OutlinedButton(onClick = { pendingRevoke = action.kind }, enabled = !busy,
-                        shape = RoundedCornerShape(7.dp)) { Text("Revoke") }
+                        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Revoke", color = tl.ink) }
                 }
             }
         }
     }
-    if (device.route == "relayed") SecondaryText("On relay, not a direct link. Still end-to-end encrypted.")
-    if (device.canSendFiles) PrimaryButton("Send a file", onClick = onSend)
-    else if (device.canAttemptSend) {
-        SecondaryText("Remote permission and reachability have not been checked. You can attempt a transfer; the receiver may refuse it. This is not an effective permission grant.")
-        OutlinedButton(onClick = onSend, shape = RoundedCornerShape(7.dp)) { Text("Try sending a file") }
-    } else SecondaryText("Sending is not available for this device in the current core snapshot. The reason above is the core's own fact, not a client guess.")
-    if (device.canOpenShell) SecondaryText("The core reports terminal service as effective. A terminal client is not connected in this build.")
-    Eyebrow("REMOVAL")
     SecondaryText("Cutting a device off keeps its record on this phone and marks it revoked; the device is refused when it next checks in. Forget removes the record and writes a key block that refuses the old device key. Neither contacts the device, so nothing here claims a remote change or an ended session.")
-    OutlinedButton(onClick = onRequestCutOff, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text("Cut this device off") }
-    OutlinedButton(onClick = onRequestForget, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        shape = RoundedCornerShape(7.dp)) { Text("Forget this device") }
     SecondaryText("Pending deliveries, offline peers and active sessions cannot be resolved from this snapshot. A removal is not acknowledged by the device, and an existing session is not shown as ended.")
+    }
+    }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    OutlinedButton(onClick = onRequestCutOff, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Cut this device off", color = tl.bad) }
+    OutlinedButton(onClick = onRequestForget, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = Radii.control, border = BorderStroke(1.dp, tl.rule)) { Text("Forget this device", color = tl.bad) }
+    }
     pendingRevoke?.let { kind ->
         AlertDialog(onDismissRequest = { pendingRevoke = null },
             title = { Text("Revoke ${actionShortLabel(kind)}?") },
@@ -856,13 +1125,13 @@ private fun DeviceDetails(
 /** The receipt the core returned, in the core's own terms. Never a success line for a refusal. */
 @Composable
 private fun RemovalOutcome(notice: CoreRemovalNotice, busy: Boolean, onRestore: (String) -> Unit, onDismiss: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp))
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Eyebrow("RESULT")
         Text(notice.title, fontWeight = FontWeight.SemiBold)
         notice.lines.forEach { SecondaryText(it) }
         notice.forgottenName?.let { name ->
-            OutlinedButton(onClick = { onRestore(name) }, enabled = !busy, shape = RoundedCornerShape(7.dp)) {
+            OutlinedButton(onClick = { onRestore(name) }, enabled = !busy, shape = Radii.control) {
                 Text("Lift the key block for $name")
             }
             SecondaryText("A restore lifts this phone's refusal. It does not recreate the record that was removed.")
@@ -874,14 +1143,14 @@ private fun RemovalOutcome(notice: CoreRemovalNotice, busy: Boolean, onRestore: 
 /** One capability edit's outcome. A ceiling refusal offers cut off instead of success. */
 @Composable
 private fun CapabilityOutcomeCard(notice: CoreCapabilityNotice, busy: Boolean, onCutOff: () -> Unit, onDismiss: () -> Unit) {
-    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(9.dp))
+    Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, Radii.card)
         .padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Eyebrow(if (notice.applied) "CAPABILITY RESULT" else "CAPABILITY REFUSED")
         Text(notice.title, fontWeight = FontWeight.SemiBold,
             color = if (notice.applied) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.error)
         notice.lines.forEach { SecondaryText(it) }
         if (notice.offerCutOff) {
-            OutlinedButton(onClick = onCutOff, enabled = !busy, shape = RoundedCornerShape(7.dp)) {
+            OutlinedButton(onClick = onCutOff, enabled = !busy, shape = Radii.control) {
                 Text("Cut this device off")
             }
         }
@@ -918,28 +1187,28 @@ private fun ActionPolicyRow(action: CoreActionPolicy) {
         verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(actionLabel(action.kind), fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Text(actionLabel(action.kind), style = TlType.body.copy(fontWeight = FontWeight.Medium), color = LocalTl.current.ink, modifier = Modifier.weight(1f))
             StateChip(action.state)
         }
         SecondaryText(policySourceLabel(action.source))
         // The core's reason is the authority. Shown verbatim, never re-worded.
-        Text(action.reason, fontSize = 14.sp, lineHeight = 21.sp)
+        Text(action.reason, style = TlType.small, color = LocalTl.current.sub)
     }
 }
 
+/** A state word in the doctor's manner: lowercase-looking, coloured by meaning, no fill (C2). */
 @Composable
 private fun StateChip(state: CoreAccessState) {
-    val colors = MaterialTheme.colorScheme
-    val (background, foreground) = when (state) {
-        CoreAccessState.AVAILABLE -> colors.primary to colors.onPrimary
-        CoreAccessState.PENDING -> colors.surfaceVariant to colors.onSurface
-        CoreAccessState.BLOCKED -> colors.error.copy(alpha = .14f) to colors.error
-        else -> colors.surfaceVariant to colors.onSurfaceVariant
+    val tl = LocalTl.current
+    val tone = when (state) {
+        CoreAccessState.AVAILABLE -> tl.ok
+        CoreAccessState.PENDING -> tl.warnText
+        CoreAccessState.BLOCKED -> tl.bad
+        else -> tl.sub
     }
-    Text(accessStateChip(state), color = foreground, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-        fontFamily = FontFamily.Monospace, modifier = Modifier
-            .background(background, RoundedCornerShape(5.dp))
-            .padding(horizontal = 7.dp, vertical = 2.dp)
+    Text(accessStateChip(state), color = tone, style = TlType.small.copy(fontWeight = FontWeight.SemiBold),
+        modifier = Modifier.border(1.dp, tone.copy(alpha = 0.45f), Radii.badge)
+            .padding(horizontal = 6.dp, vertical = 1.dp)
             .semantics { contentDescription = "Access ${accessStateChip(state)}" })
 }
 
@@ -977,21 +1246,40 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
         "Choose files with Android's file picker. They stay on this phone until you send them.")
     if (device != null && !device.canSendFiles && device.canAttemptSend) SecondaryText("Remote permission is unknown, not granted. The receiver will decide whether to accept this attempt.")
     if (!sendable) SecondaryText("The current core snapshot does not allow a send attempt to this device. Nothing will be sent.")
-    sendCode?.let { code ->
-        Eyebrow("YOUR FILE CODE")
-        Text(code, fontFamily = FontFamily.Monospace, fontSize = 22.sp)
-        SecondaryText("Enter this code on the receiving device. Waiting for it to connect…")
-    }
-    if (names.isNotEmpty()) {
-        Eyebrow("SELECTED FILES · ${names.size}")
-        names.forEach { name ->
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Outlined.InsertDriveFile, null)
-                Text(name, modifier = Modifier.weight(1f))
+    val tl = LocalTl.current
+    AnimatedVisibility(sendCode != null, enter = fadeIn() + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)), exit = fadeOut() + shrinkVertically()) {
+        val code = sendCode.orEmpty()
+        // The code is read out across a room: the one size above display (tokens.slint `code`).
+        Column(Modifier.fillMaxWidth().panel().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Eyebrow("Your file code")
+            Text(code, style = TlType.mono.copy(fontSize = 32.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp), color = tl.ink)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StatusDot(online = null, pulsing = true, size = 8.dp)
+                Text("Enter this code on the receiving device. Waiting for it to connect…", style = TlType.small, color = tl.sub)
             }
         }
     }
-    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = RoundedCornerShape(7.dp)) { Text(if (names.isEmpty()) "Choose files" else "Choose different files") }
+    if (names.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Eyebrow("Selected files · ${names.size}")
+            Column(Modifier.fillMaxWidth().panel().animateContentSize()) {
+                names.forEachIndexed { index, name ->
+                    if (index > 0) Hairline()
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.InsertDriveFile, null, tint = tl.sub, modifier = Modifier.size(20.dp))
+                        Text(name, style = TlType.body, color = tl.ink, modifier = Modifier.weight(1f), maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+    OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && !reading, shape = Radii.control,
+        border = BorderStroke(1.dp, tl.rule), modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)) {
+        Text(if (names.isEmpty()) "Choose files" else "Choose different files", color = tl.ink)
+    }
     val sendLabel = when {
         !sendable -> "Sending unavailable"
         device == null -> "Make a file code"
@@ -1005,57 +1293,63 @@ private fun SendScreen(device: CoreDevice?, busy: Boolean, onSend: (List<android
 }
 
 @Composable private fun Step(number: String, title: String, detail: String) {
+    val tl = LocalTl.current
     Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text(number, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
+        Text(number, style = TlType.mono, color = tl.accText)
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(title, fontWeight = FontWeight.SemiBold)
+            Text(title, style = TlType.body.copy(fontWeight = FontWeight.SemiBold), color = tl.ink)
             SecondaryText(detail)
         }
     }
 }
 
 @Composable private fun Title(title: String, subtitle: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title, fontSize = 28.sp, lineHeight = 34.sp, fontWeight = FontWeight.SemiBold, letterSpacing = (-.7).sp)
+    val tl = LocalTl.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(title, style = TlType.display, color = tl.ink)
         SecondaryText(subtitle)
     }
 }
 
-@Composable private fun SecondaryText(text: String) {
-    Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 21.sp)
+@Composable internal fun SecondaryText(text: String) {
+    Text(text, color = LocalTl.current.sub, fontSize = 14.sp, lineHeight = 20.sp)
 }
 
+/** A section label: the desktop's small spaced capitals, drawn from a sentence-case string. */
 @Composable private fun Eyebrow(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp,
-        letterSpacing = 1.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+    Text(text.uppercase(), modifier.padding(top = 4.dp), style = TlType.label, color = LocalTl.current.sub)
 }
 
 @Composable private fun DetailRow(label: String, value: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        SecondaryText(label)
-        Text(value, fontWeight = FontWeight.Medium)
+    val tl = LocalTl.current
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, style = TlType.small, color = tl.sub)
+        Text(value, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
     }
 }
 
 @Composable private fun ActionRow(icon: ImageVector, title: String, subtitle: String, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clipForRow().clickable(onClick = onClick).padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Icon(icon, null, Modifier.size(23.dp))
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(title, fontWeight = FontWeight.Medium)
-            SecondaryText(subtitle)
+    val tl = LocalTl.current
+    Row(Modifier.fillMaxWidth().clip(Radii.control).clickable(onClick = onClick).padding(vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Icon(icon, null, Modifier.size(22.dp), tint = tl.sub)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = TlType.body.copy(fontWeight = FontWeight.Medium), color = tl.ink)
+            Text(subtitle, style = TlType.small, color = tl.sub)
         }
-        Icon(Icons.Outlined.ChevronRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(Icons.Outlined.ChevronRight, null, tint = tl.sub)
     }
 }
 
-private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, RoundedCornerShape(7.dp)))
+private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transparent, Radii.control))
 
-@Composable private fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, onClick: () -> Unit) {
+@Composable internal fun PrimaryButton(text: String, busy: Boolean = false, enabled: Boolean = true, spoken: String? = null,
+    onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val showProgress = delayedBusy(busy)
-    Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
-        shape = RoundedCornerShape(7.dp), colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
+    Button(onClick, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
+        .then(if (spoken != null) Modifier.semantics { contentDescription = spoken } else Modifier),
+        shape = Radii.control, colors = ButtonDefaults.buttonColors(containerColor = colors.onBackground, contentColor = colors.background)) {
         if (showProgress) {
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.onSurfaceVariant)
             Spacer(Modifier.width(9.dp))
@@ -1074,7 +1368,7 @@ private fun Modifier.clipForRow() = this.then(Modifier.background(Color.Transpar
 }
 
 @Composable private fun tunlionSwitchColors() = SwitchDefaults.colors(
-    checkedTrackColor = MaterialTheme.colorScheme.primary,
+    checkedTrackColor = MaterialTheme.colorScheme.onBackground,
     checkedThumbColor = MaterialTheme.colorScheme.background,
     uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
     uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -118,8 +118,12 @@ pub fn spawn_shell(argv: &[String], cols: u16, rows: u16, term: &str) -> Result<
     {
         let size = PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 };
         let pair = native_pty_system().openpty(size).map_err(|e| format!("pty: {e}"))?;
-        let mut cmd = CommandBuilder::new(&argv[0]);
-        for a in &argv[1..] {
+        // A raised open-file limit is the daemon's, not the shell's:
+        // portable-pty takes no pre-exec hook, so /bin/sh puts the original
+        // soft limit back and execs the shell (fd_limit::argv_restoring_limit).
+        let run = filament_peerloop::fd_limit::argv_restoring_limit(argv);
+        let mut cmd = CommandBuilder::new(&run[0]);
+        for a in &run[1..] {
             cmd.arg(a);
         }
         // Like sshd: the account's default environment and identity, never

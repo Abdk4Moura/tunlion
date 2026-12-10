@@ -711,6 +711,10 @@ pub(crate) enum Cmd {
         /// `prefer` only.
         #[arg(long, conflicts_with = "hard")]
         soft: bool,
+        /// With `lockdown off`: turn lockdown off on this other device of
+        /// yours, approving here with Touch ID or your recovery phrase.
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["peer", "dry_run", "reset", "unset", "hard", "soft"])]
+        device: Option<String>,
     },
     // ── Mesh ────────────────────────────────────────────────────────
     /// Show this machine's overlay address, or a device's info
@@ -1303,10 +1307,11 @@ pub(crate) enum RequestsAction {
         #[arg(long = "for")]
         duration: Option<String>,
     },
-    /// Deny a pending request by id.
+    /// Deny a pending request by id, or withdraw this device's own ask to
+    /// your phone by its 64-hex ask id (`requests --json` `owner_asks`).
     Deny {
-        /// Request id
-        id: u64,
+        /// Request id, or an ask id (64 hex digits)
+        id: String,
     },
 }
 
@@ -1342,9 +1347,6 @@ pub(crate) struct OwnerAuthArgs {
     /// Additional allowed WebAuthn origin URL.
     #[arg(long, value_name = "URL")]
     pub(crate) origin: Option<String>,
-    /// Require WebAuthn user verification (PIN/biometric) in addition to touch.
-    #[arg(long)]
-    pub(crate) require_uv: bool,
     /// Print the WebAuthn challenge for this action without modifying the store.
     #[arg(long)]
     pub(crate) challenge: bool,

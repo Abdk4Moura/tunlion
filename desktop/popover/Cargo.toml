@@ -39,6 +39,9 @@ slint = { version = "=1.19.1", default-features = false, features = ["std", "com
 # Headless renders to PNG (--png), for review and CI only: the `renders`
 # feature, which release builds leave out.
 png = { version = "0.18", optional = true }
+# The QR on the code card (the join link Copy link copies): Nayuki's
+# encoder, no dependencies, MIT.
+qrcodegen = "=1.8.0"
 
 [features]
 # The review and CI harness: `--png`, `--states`, the mockup fixtures and the
@@ -49,7 +52,7 @@ renders = ["dep:png"]
 objc2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory"] }
 
 [dev-dependencies]
 # Element queries and simulated input for the window's tests

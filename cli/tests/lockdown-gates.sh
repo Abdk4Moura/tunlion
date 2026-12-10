@@ -25,6 +25,8 @@
 #   E  files still arrive at alpha while it is locked down
 #   H1 a settings-file edit to off (any process as the user) leaves lockdown on
 #   H2 removing the latch as well leaves the running daemon in lockdown
+#   K1-K3 without a terminal key create is refused (no Touch ID here); from
+#      a served session key create and lockdown off are refused first
 #   H3 without a terminal, `set lockdown off` is refused (exit 4): it needs a
 #      person at the device, and lockdown holds
 #   F  `tunlion set lockdown off` at alpha, approved with the recovery phrase
@@ -88,9 +90,22 @@ for _ in $(seq 1 20); do [ -s "$WORK/orphan.pid" ] && break; sleep 0.5; done
 ORPHAN=$(cat "$WORK/orphan.pid" 2>/dev/null)
 echo "## left-behind process: ${ORPHAN:-none} ($(tail -2 "$WORK/orphan.out" | tr '\n' ' '))"
 
+# Whether PID is still running. `kill -0` also succeeds on a zombie: a
+# process already killed whose parent has not reaped it yet, which made B1
+# flake. Gone means no such process, or state Z (zombie).
+running() { # running PID
+  local st
+  if [ -r "/proc/$1/stat" ]; then
+    st=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1)
+  else
+    st=$(ps -o stat= -p "$1" 2>/dev/null | tr -d ' ')
+  fi
+  [ -n "$st" ] && [ "${st#Z}" = "$st" ]
+}
+
 say B
 at_alpha set lockdown on >"$WORK/on.out" 2>&1; on_rc=$?
-orphan_alive=0; [ -n "$ORPHAN" ] && kill -0 "$ORPHAN" 2>/dev/null && orphan_alive=1
+orphan_alive=0; [ -n "$ORPHAN" ] && running "$ORPHAN" && orphan_alive=1
 n_at_return=$(ticks)
 cat "$WORK/on.out"
 sleep 3
@@ -121,7 +136,7 @@ if grep -q SHELL-MARK-C "$WORK/C.out"; then bad "gateC1: a locked-down device op
 elif [ "$rcC" != 0 ] && ! grep -q "can't reach" "$WORK/C.out"; then ok "gateC1: refused (rc $rcC), not reported as unreachable"
 else bad "gateC1: rc=$rcC"; fi
 if grep -q "alpha is in lockdown, so it refuses shells and folders" "$WORK/C.out" \
-   && grep -q "by running there:  tunlion set lockdown off" "$WORK/C.out" \
+   && grep -qE "To turn it off from your own device:  tunlion set lockdown off --device alpha|Only its owner can turn lockdown off" "$WORK/C.out" \
    && grep -q "Sending files still works:  tunlion send <file> --to alpha" "$WORK/C.out"; then
   ok "gateC2: the refusal names lockdown, the way off and the files line"
 else bad "gateC2: the lockdown refusal text is missing"; fi
@@ -169,6 +184,22 @@ at_alpha set lockdown off >"$WORK/H3.out" 2>&1 </dev/null; rcH3=$?
 if [ "$rcH3" = 4 ] && grep -q "needs your approval from a person at this device" "$WORK/H3.out" && remote_refused H3; then
   ok "gateH3: without a terminal, lockdown off is refused (exit 4) and lockdown holds"
 else bad "gateH3: rc=$rcH3: $(tail -2 "$WORK/H3.out" | tr '\n' ' ')"; fi
+# The desktop's no-terminal owner actions: key create signs only with Touch
+# ID (none here: refused, no key, no phrase prompt), and a served session is
+# refused before anything is asked, with or without a terminal flag.
+at_alpha key create --group ci --json >"$WORK/K1.out" 2>&1 </dev/null; rcK1=$?
+if [ "$rcK1" = 4 ] && grep -q "a join key is made only with Touch ID" "$WORK/K1.out" \
+   && ! grep -q "tlk_" "$WORK/K1.out" && ! grep -qi "recovery phrase:" "$WORK/K1.out"; then
+  ok "gateK1: without a terminal and Touch ID, key create is refused (exit 4), no key made"
+else bad "gateK1: rc=$rcK1: $(tail -2 "$WORK/K1.out" | tr '\n' ' ')"; fi
+TUNLION_REMOTE_SESSION=1 at_alpha key create --group ci >"$WORK/K2.out" 2>&1 </dev/null; rcK2=$?
+if [ "$rcK2" = 4 ] && grep -q "never from a remote session" "$WORK/K2.out" && ! grep -q "tlk_" "$WORK/K2.out"; then
+  ok "gateK2: from a served session, key create is refused before any prompt"
+else bad "gateK2: rc=$rcK2: $(tail -2 "$WORK/K2.out" | tr '\n' ' ')"; fi
+TUNLION_REMOTE_SESSION=1 at_alpha set lockdown off --json >"$WORK/K3.out" 2>&1 </dev/null; rcK3=$?
+if [ "$rcK3" = 4 ] && grep -q "never from a remote session" "$WORK/K3.out" && remote_refused K3; then
+  ok "gateK3: from a served session, lockdown off is refused before any prompt, and it holds"
+else bad "gateK3: rc=$rcK3: $(tail -2 "$WORK/K3.out" | tr '\n' ' ')"; fi
 
 say F
 # The owner approves at alpha's terminal with the recovery phrase.

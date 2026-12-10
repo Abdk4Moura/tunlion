@@ -76,7 +76,7 @@ pub struct CoreInvitationReuse {
 }
 
 impl CoreInvitationReuse {
-    fn to_policy(self) -> Result<Reuse, CoreError> {
+    pub(crate) fn to_policy(self) -> Result<Reuse, CoreError> {
         if self.reusable {
             if self.max_uses.is_some() {
                 return Err(CoreError::Usage(
@@ -135,7 +135,8 @@ fn reuse_fields(reuse: &Reuse) -> (Option<u32>, bool) {
 fn preview_from_policy(preview: policy::InvitationPreview) -> CoreInvitationPreview {
     let (max_uses, reusable) = reuse_fields(&preview.reuse);
     CoreInvitationPreview {
-        owner_name: preview.owner_name,
+        // A claim the invitation makes: cleaned before any screen prints it.
+        owner_name: filament_peerloop::own_enrol::claimed_name(&preview.owner_name),
         relationship: preview.relationship.into(),
         requested_capabilities: preview.review.requested_capabilities,
         expires: preview.expires,
@@ -208,9 +209,85 @@ pub struct CoreJoinResult {
     pub ceiling: Vec<String>,
     pub expires: u64,
     pub ephemeral: bool,
+    /// For a signed own-device invitation: the question the app MUST show
+    /// this device's person, word for word (the owner's name cleaned and
+    /// quoted), with a No that is the default. Joining as one of that owner's
+    /// devices gives the owner full control of this device. Only the person's
+    /// explicit Yes, passed to [`Core::answer_owner`] with this result's
+    /// `device_pub`, lets this device take that owner's mesh; never answer it
+    /// on the person's behalf. `None` for a person's or a runner's invitation.
+    pub owner_consent: Option<String>,
+}
+
+/// A join's owner question still waiting for an answer (see
+/// [`Core::pending_owner_consent`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PendingOwnerConsent {
+    pub device_pub: String,
+    pub question: String,
+}
+
+/// What an answer to a join's `owner_consent` question did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum OwnerAnswer {
+    /// Yes: this device may now take that owner's mesh once enrolled.
+    Recorded,
+    /// An earlier Yes is already recorded; this answer changed nothing.
+    AlreadyRecorded,
+    /// No: the held question is forgotten; nothing was recorded.
+    Declined,
+    /// No question was waiting for this join; nothing changed.
+    NothingWaiting,
 }
 
 impl Core {
+    /// The person's answer to a join's `owner_consent` question, which the
+    /// app MUST have shown them. Call it only from the person's explicit
+    /// choice, never by default or on their behalf. `device_pub` is the join
+    /// result's: an answer counts only for the join it was asked about. Yes
+    /// records the device it joined under as the one that may hand it its
+    /// mesh; no forgets it. Returns what the answer did, so the app's result
+    /// line is true whatever happened before (a Yes already recorded, say).
+    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<OwnerAnswer, CoreError> {
+        use filament_peerloop::own_enrol;
+        let joined: [u8; 32] = hex::decode(device_pub.trim())
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or_else(|| CoreError::Usage("device_pub is not a 32-byte hex key".into()))?;
+        match own_enrol::held_join(&self.dir) {
+            Some(held) if held != joined => {
+                Err(CoreError::Refused("this answer is for another join than the one waiting for it".into()))
+            }
+            Some(_) if !yes => {
+                own_enrol::decline_pending_inviter(&self.dir, &joined);
+                Ok(OwnerAnswer::Declined)
+            }
+            Some(_) => match own_enrol::accept_pending_inviter(&self.dir, &joined) {
+                Ok(true) => Ok(OwnerAnswer::Recorded),
+                Ok(false) => Ok(OwnerAnswer::NothingWaiting),
+                Err(e) => Err(CoreError::Refused(format!("{e:#}"))),
+            },
+            // Nothing waiting: say whether an earlier Yes for THIS join stands,
+            // never "declined", and never another join's Yes.
+            None if own_enrol::recorded_inviter(&self.dir).is_some()
+                && own_enrol::recorded_join(&self.dir) == Some(joined) =>
+            {
+                Ok(OwnerAnswer::AlreadyRecorded)
+            }
+            None => Ok(OwnerAnswer::NothingWaiting),
+        }
+    }
+
+    /// The owner question of a join still waiting for the person's answer,
+    /// worded as when it was first asked, with that join's `device_pub`. The
+    /// app asks it again on launch when it lost the question (closed, or
+    /// failed after the join), so a held join is never left unanswered.
+    /// `None` when nothing is waiting.
+    pub fn pending_owner_consent(&self) -> Option<PendingOwnerConsent> {
+        filament_peerloop::own_enrol::held_question(&self.dir)
+            .map(|(joined, question)| PendingOwnerConsent { device_pub: hex::encode(joined), question })
+    }
+
     /// Preview an invitation token. The bytes are the text file's contents
     /// (`filament-invite:v2:...`); UTF-8 input is required.
     pub fn preview_invitation(&self, bytes: Vec<u8>) -> Result<CoreInvitationPreview, CoreError> {
@@ -338,6 +415,12 @@ impl Core {
             return Err(CoreError::Usage("a device name cannot be empty".into()));
         }
         let timeout = timeout.unwrap_or(JOIN_BUDGET.as_secs()).max(1);
+        // A new own-device join supersedes any question an earlier one left
+        // unanswered: it is forgotten now, so it can never refuse this join's
+        // answers (say, when this join's own hold then fails).
+        if invitation.own_device() {
+            filament_peerloop::own_enrol::clear_held_join(&self.dir);
+        }
 
         let mut claim = crate::StartClaim::acquire(self)?;
         let (parts, lease) = self.prepare_join()?;
@@ -352,7 +435,9 @@ impl Core {
         } = parts;
 
         let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<CoreJoinResult, CoreError>>();
+        let dir = self.dir.clone();
         let dispatch = move |stop: Cancellation, _readiness: filament_peerloop::driver::Readiness| async move {
+            let hold_log = log.clone();
             let request = JoinRequest {
                 server,
                 invitation,
@@ -374,14 +459,36 @@ impl Core {
             )
             .await;
             let mapped = match result {
-                Ok(outcome) => Ok(CoreJoinResult {
-                    name: outcome.name,
-                    owner_name: outcome.owner_name,
-                    device_pub: hex::encode(outcome.device_pub),
-                    ceiling: outcome.ceiling,
-                    expires: outcome.expires,
-                    ephemeral: outcome.ephemeral,
-                }),
+                Ok(outcome) => {
+                    // Held, not recorded: only the person's yes (answer_owner)
+                    // records it. A failed hold still asks: the person's Yes
+                    // then reads "nothing was recorded" (NothingWaiting), so
+                    // they learn the truth; the failure is logged, not dropped.
+                    let owner_consent = outcome.own_inviter.map(|inv| {
+                        if let Err(e) = filament_peerloop::own_enrol::hold_pending_inviter(
+                            &dir,
+                            inv,
+                            &outcome.device_pub,
+                            &outcome.owner_name,
+                        ) {
+                            hold_log.say(&format!("own-device join: could not hold the owner question: {e:#}"));
+                        }
+                        filament_peerloop::own_enrol::consent_question(
+                            &outcome.owner_name,
+                            &inv.fleet_user,
+                            filament_peerloop::own_enrol::ClaimedBy::Invitation,
+                        )
+                    });
+                    Ok(CoreJoinResult {
+                        name: outcome.name,
+                        owner_name: filament_peerloop::own_enrol::claimed_name(&outcome.owner_name),
+                        device_pub: hex::encode(outcome.device_pub),
+                        ceiling: outcome.ceiling,
+                        expires: outcome.expires,
+                        ephemeral: outcome.ephemeral,
+                        owner_consent,
+                    })
+                }
                 Err(JoinFailure::Cancelled) => Err(CoreError::Cancelled),
                 Err(JoinFailure::Usage(text)) => Err(CoreError::Usage(text)),
                 Err(JoinFailure::Timeout(text)) => Err(CoreError::Unreachable(text)),
@@ -402,6 +509,95 @@ impl Core {
             Err(CoreError::Engine(
                 "the join dispatch ended without a result".into(),
             ))
+        });
+        let settled = self.settle_one_shot(generation);
+        match result {
+            Err(CoreError::Cancelled) => Err(CoreError::Cancelled),
+            other => {
+                published?;
+                settled?;
+                other
+            }
+        }
+    }
+
+    /// Join a mesh with a join key (a `tlk_` key, as `up --auth-key` takes),
+    /// through the shared auth-key join driver the CLI uses. The key arrives
+    /// as bytes, is held in zeroized memory, and never reaches a log, an error
+    /// or the result. A key join never makes this device one of an owner's
+    /// own devices, so the result has no owner question. Blocking, like
+    /// [`Self::join_invitation`], with the same budget; call it off the UI
+    /// thread. A device that already holds a mesh is refused before anything
+    /// is sent.
+    pub fn join_with_key(
+        &self,
+        key: Vec<u8>,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<CoreJoinResult, CoreError> {
+        let key = zeroize::Zeroizing::new(key);
+        let token = parse_join_key(&key)?;
+        let proposed_name = sanitize_device_name(&name);
+        if proposed_name.is_empty() {
+            return Err(CoreError::Usage("a device name cannot be empty".into()));
+        }
+        if filament_peerloop::access_store::PersistentAccessStore::exists(&self.dir) {
+            return Err(CoreError::Refused(
+                "this device already belongs to a mesh, so the join key was not used".into(),
+            ));
+        }
+        let timeout = timeout.unwrap_or(JOIN_BUDGET.as_secs()).max(1);
+
+        let mut claim = crate::StartClaim::acquire(self)?;
+        let (parts, lease) = self.prepare_join()?;
+        let JoinParts { server, relay, transport_context, log, host, overlay, .. } = parts;
+        let self_key = overlay
+            .public_key_bytes()
+            .map_err(|e| CoreError::Identity(format!("this device's key: {e}")))?;
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<CoreJoinResult, CoreError>>();
+        let dir = self.dir.clone();
+        let dispatch = move |stop: Cancellation, _readiness: filament_peerloop::driver::Readiness| async move {
+            let run = filament_peerloop::recv::join_authkey::join_with_authkey(
+                &server,
+                &token,
+                &dir,
+                self_key,
+                &proposed_name,
+                relay,
+                Duration::from_secs(timeout),
+                transport_context,
+                host,
+                log,
+            );
+            let mapped = match stop.run(run).await {
+                filament_peerloop::driver::DriverOutcome::Cancelled => Err(CoreError::Cancelled),
+                filament_peerloop::driver::DriverOutcome::Returned(Ok(outcome)) => Ok(CoreJoinResult {
+                    name: proposed_name.clone(),
+                    owner_name: String::new(),
+                    device_pub: hex::encode(self_key),
+                    ceiling: outcome.groups,
+                    expires: key_member_until(&dir, &self_key),
+                    ephemeral: outcome.ephemeral,
+                    owner_consent: None,
+                }),
+                // The driver's words name no key material (the token is
+                // never formatted), so they are safe to show.
+                filament_peerloop::driver::DriverOutcome::Returned(Err(e)) => {
+                    Err(CoreError::Refused(format!("join key refused: {e:#}")))
+                }
+            };
+            drop(token);
+            let _ = done_tx.send(mapped);
+            Ok::<(), String>(())
+        };
+
+        let generation = claim.generation();
+        let (_handle, engine, _watch) = self.spawn_engine(dispatch)?;
+        claim.install(engine)?;
+        let published = self.publish_one_shot(lease);
+        let result = done_rx.recv().unwrap_or_else(|_| {
+            Err(CoreError::Engine("the join dispatch ended without a result".into()))
         });
         let settled = self.settle_one_shot(generation);
         match result {
@@ -456,6 +652,32 @@ impl Core {
     }
 }
 
+/// The longest join key accepted: a `tlk_` key is 4 + about 33 characters.
+pub const MAX_JOIN_KEY_BYTES: usize = 128;
+
+/// When this device's key membership ends, from its own store right after the
+/// join: the engine's `until` for it. 0 when it has no end or cannot be read.
+fn key_member_until(dir: &std::path::Path, self_key: &[u8; 32]) -> u64 {
+    use filament_peerloop::authkey_access::{self_membership, SelfMembership};
+    let Ok(ps) = filament_peerloop::access_store::PersistentAccessStore::open(dir) else { return 0 };
+    let now = filament_peerloop::access_store::now_utc_secs();
+    match self_membership(ps.store(), self_key, ps.local_state(), now) {
+        Some(SelfMembership::Key(m)) if m.until > 0 && m.until < i64::MAX / 2 => m.until as u64,
+        _ => 0,
+    }
+}
+
+/// A join key from the app's bytes: bounded, UTF-8, `tlk_` and 24 bytes of
+/// payload. The error never repeats the input.
+fn parse_join_key(key: &[u8]) -> Result<filament_peerloop::authkey_access::AuthKeyToken, CoreError> {
+    if key.is_empty() || key.len() > MAX_JOIN_KEY_BYTES {
+        return Err(CoreError::Usage("that is not a join key".into()));
+    }
+    let text = std::str::from_utf8(key).map_err(|_| CoreError::Usage("that is not a join key".into()))?;
+    filament_peerloop::authkey_access::AuthKeyToken::parse(text)
+        .map_err(|_| CoreError::Usage("that is not a join key".into()))
+}
+
 struct JoinParts {
     server: String,
     relay: bool,
@@ -469,6 +691,32 @@ struct JoinParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_join_key_is_bounded_and_never_echoed() {
+        let root = [7u8; 32];
+        let token = filament_peerloop::authkey_access::AuthKeyToken::generate(&root).unwrap();
+        let text = token.encode();
+        let parsed = parse_join_key(text.as_bytes()).unwrap();
+        assert_eq!(parsed, token);
+        // surrounding whitespace, as pasted
+        assert!(parse_join_key(format!("  {text}\n").as_bytes()).is_ok());
+        for bad in [
+            Vec::new(),
+            b"tlk_".to_vec(),
+            b"tlinv1-abc".to_vec(),
+            vec![0xff, 0xfe, 0x00],
+            vec![b'x'; MAX_JOIN_KEY_BYTES + 1],
+            format!("{text}{}", "1".repeat(MAX_JOIN_KEY_BYTES)).into_bytes(),
+        ] {
+            let e = parse_join_key(&bad).unwrap_err().to_string();
+            assert_eq!(e, "that is not a join key");
+        }
+        // the error for a near-miss names nothing of the input
+        let near = format!("{}X", &text[..text.len() - 1]);
+        let e = parse_join_key(near.as_bytes()).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains(&text[4..12]), "{e}");
+    }
 
     fn input(kind: CoreInvitationKind) -> CoreInvitationInput {
         CoreInvitationInput {
@@ -485,6 +733,107 @@ mod tests {
             routes: Vec::new(),
             confirm_remote_authority: false,
         }
+    }
+
+    /// An own-device join through the app holds the inviter until the
+    /// person answers: no records nothing, yes records it once.
+    #[test]
+    fn the_apps_answer_decides_whether_the_device_takes_the_mesh() {
+        use filament_peerloop::own_enrol::{hold_pending_inviter, recorded_inviter, Inviter};
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
+        let me = hex::encode([7u8; 32]);
+        assert_eq!(core.answer_owner(me.clone(), true).unwrap(), OwnerAnswer::NothingWaiting, "no join held, nothing recorded");
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
+        assert!(core.answer_owner(hex::encode([8u8; 32]), true).is_err(), "an answer for another join is refused");
+        assert!(core.answer_owner("not hex".into(), true).is_err());
+        assert_eq!(core.answer_owner(me.clone(), false).unwrap(), OwnerAnswer::Declined);
+        assert_eq!(recorded_inviter(root.path()), None, "a no records nothing");
+        assert_eq!(core.answer_owner(me.clone(), true).unwrap(), OwnerAnswer::NothingWaiting, "and forgets the held one");
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
+        assert_eq!(core.answer_owner(me.clone(), true).unwrap(), OwnerAnswer::Recorded);
+        assert_eq!(recorded_inviter(root.path()), Some(inv));
+        // After a recorded Yes, a later No (say, from a screen restored after a
+        // rotation) is not reported as a decline: the Yes stands.
+        assert_eq!(core.answer_owner(me.clone(), false).unwrap(), OwnerAnswer::AlreadyRecorded);
+        assert_eq!(core.answer_owner(me, true).unwrap(), OwnerAnswer::AlreadyRecorded);
+        assert_eq!(recorded_inviter(root.path()), Some(inv));
+        // Another join's answer never reads the Yes recorded for this one.
+        assert_eq!(core.answer_owner(hex::encode([8u8; 32]), true).unwrap(), OwnerAnswer::NothingWaiting);
+        assert_eq!(core.answer_owner(hex::encode([8u8; 32]), false).unwrap(), OwnerAnswer::NothingWaiting);
+    }
+
+    /// A Yes recorded by a prompt that named no held join (the CLI's) is not
+    /// reported as this join's.
+    #[test]
+    fn an_earlier_yes_for_no_named_join_is_not_this_joins() {
+        use filament_peerloop::own_enrol::{record_inviter, Inviter};
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        record_inviter(root.path(), Inviter { device: [5; 32], fleet_user: [6; 32] }).unwrap();
+        assert_eq!(core.answer_owner(hex::encode([7u8; 32]), true).unwrap(), OwnerAnswer::NothingWaiting);
+    }
+
+    /// A held question survives the app: it can be read back, worded as asked,
+    /// until it is answered either way.
+    #[test]
+    fn a_held_question_is_asked_again_until_answered() {
+        use filament_peerloop::own_enrol::{hold_pending_inviter, Inviter};
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        assert_eq!(core.pending_owner_consent(), None);
+        let inv = Inviter { device: [5; 32], fleet_user: [6; 32] };
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada\u{202E}\r").unwrap();
+        let pending = core.pending_owner_consent().expect("held");
+        assert_eq!(pending.device_pub, hex::encode([7u8; 32]));
+        assert!(pending.question.contains("\"Ada\""), "{}", pending.question);
+        assert!(!pending.question.contains('\u{202E}') && !pending.question.contains('\r'));
+        assert_eq!(core.answer_owner(pending.device_pub.clone(), false).unwrap(), OwnerAnswer::Declined);
+        assert_eq!(core.pending_owner_consent(), None, "answered: nothing waits");
+        hold_pending_inviter(root.path(), inv, &[7u8; 32], "Ada").unwrap();
+        assert_eq!(core.answer_owner(hex::encode([7u8; 32]), true).unwrap(), OwnerAnswer::Recorded);
+        assert_eq!(core.pending_owner_consent(), None);
+    }
+
+    /// A new own-device join forgets a question an earlier join left
+    /// unanswered, even when the new join then fails: answers never sit
+    /// refused on a stale question.
+    #[test]
+    fn a_new_own_device_join_forgets_an_earlier_unanswered_question() {
+        use filament_peerloop::own_enrol::{hold_pending_inviter, Inviter};
+        let owner = tempfile::tempdir().unwrap();
+        let owner_core = Core::open(owner.path()).unwrap();
+        UserKey::generate(&DeviceStore::open(owner.path()).keystore()).unwrap();
+        let token = owner_core.create_invitation(input(CoreInvitationKind::Device)).unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let a = [7u8; 32];
+        hold_pending_inviter(root.path(), Inviter { device: [5; 32], fleet_user: [6; 32] }, &a, "Ada").unwrap();
+        assert!(core.pending_owner_consent().is_some());
+        // Join B: an own-device invitation; nothing serves it here, so it fails.
+        let _ = core.join_invitation(token, "phone".into(), Some(1));
+        assert_eq!(core.pending_owner_consent(), None, "join A's question is gone");
+        let b = hex::encode([9u8; 32]);
+        assert_eq!(core.answer_owner(b.clone(), true).unwrap(), OwnerAnswer::NothingWaiting);
+        assert_eq!(core.answer_owner(b, false).unwrap(), OwnerAnswer::NothingWaiting);
+    }
+
+    /// The preview prints the invitation's owner name as a cleaned claim.
+    #[test]
+    fn the_preview_cleans_the_owner_name() {
+        let root = tempfile::tempdir().unwrap();
+        let core = Core::open(root.path()).unwrap();
+        let store = DeviceStore::open(root.path());
+        UserKey::generate(&store.keystore()).unwrap();
+        let mut request = input(CoreInvitationKind::Device);
+        // Minting refuses control characters, but a bidi override is a format
+        // character the token parser lets through: the preview must not print it.
+        request.owner_name = "ali\u{202E}ce".into();
+        let token = core.create_invitation(request).unwrap();
+        let preview = core.preview_invitation(token).unwrap();
+        assert_eq!(preview.owner_name, "alice");
     }
 
     #[test]

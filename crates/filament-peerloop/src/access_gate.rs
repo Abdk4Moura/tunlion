@@ -402,47 +402,104 @@ pub fn approve_lockdown_off() {
     });
 }
 
-/// The challenges this process issued for turning lockdown off, with when.
-static CHALLENGES: std::sync::Mutex<Vec<([u8; 32], std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+/// A challenge: its nonce, when it was issued, the link it is bound to (None:
+/// this device's own), whose quota it counts against (the sibling's proven
+/// device key, `lockdown_remote::requester`), and how long it lives.
+type Challenge = ([u8; 32], std::time::Instant, Option<String>, Option<String>, std::time::Duration);
+
+/// The challenges this process issued for turning lockdown off.
+static CHALLENGES: std::sync::Mutex<Vec<Challenge>> = std::sync::Mutex::new(Vec::new());
 
 /// How long a challenge stays usable.
 const CHALLENGE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// At most this many challenges are pending at once.
+/// At most this many challenges are pending at once, half of them kept for
+/// this device's own use, and at most two for any one sibling: no sibling can
+/// fill the table and block an unlock here or from another device.
 const MAX_CHALLENGES: usize = 64;
+const MAX_REMOTE: usize = MAX_CHALLENGES / 2;
+const MAX_PER_SIBLING: usize = 2;
 
-/// A fresh challenge for turning lockdown off: single-use, for two minutes.
-/// A pending one is never evicted, so a burst of requests cannot take the
-/// owner's from under them; while the table is full of live ones, none is
-/// issued (`None`) until one is used or expires.
+/// A fresh challenge for turning lockdown off at this device: single-use, for
+/// two minutes. A pending one is never evicted; a full share is refused
+/// (`None`) until one is used or expires.
 pub fn new_lockdown_challenge() -> Option<[u8; 32]> {
-    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()))
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), None, CHALLENGE_TTL)
 }
 
-fn issue_challenge(c: &mut Vec<([u8; 32], std::time::Instant)>) -> Option<[u8; 32]> {
+/// [`new_lockdown_challenge`] for an approval asked of the owner's phone: it
+/// lives as long as the ask (owner decision D4), still single-use and from
+/// this device's own share.
+pub fn new_lockdown_challenge_for_ask() -> Option<[u8; 32]> {
+    let ttl = std::time::Duration::from_secs(tunlion_access::owner_ask::ASK_TTL as u64);
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), None, ttl)
+}
+
+/// [`new_lockdown_challenge`] for the sibling on link `pid`: only that link
+/// can spend it, and it counts against `requester`'s quota (its proven
+/// device key: `lockdown_remote::requester`), so a sibling with several
+/// links counts once.
+pub fn new_lockdown_challenge_for(pid: &str, requester: &str) -> Option<[u8; 32]> {
+    issue_challenge(&mut CHALLENGES.lock().unwrap_or_else(|p| p.into_inner()), Some((pid, requester)), CHALLENGE_TTL)
+}
+
+/// Issue a challenge for this device (None) or a sibling (its link, its
+/// quota key), living `ttl`.
+fn issue_challenge(c: &mut Vec<Challenge>, sibling: Option<(&str, &str)>, ttl: std::time::Duration) -> Option<[u8; 32]> {
     use ring::rand::SecureRandom;
-    c.retain(|(_, at)| at.elapsed() < CHALLENGE_TTL);
-    if c.len() >= MAX_CHALLENGES {
+    c.retain(|(_, at, _, _, life)| at.elapsed() < *life);
+    let local = c.iter().filter(|(_, _, link, _, _)| link.is_none()).count();
+    let remote = c.len() - local;
+    let allowed = match sibling {
+        None => local < MAX_CHALLENGES - MAX_REMOTE,
+        Some((_, quota)) => {
+            remote < MAX_REMOTE
+                && c.iter().filter(|(_, _, _, q, _)| q.as_deref() == Some(quota)).count() < MAX_PER_SIBLING
+        }
+    };
+    if !allowed {
         return None;
     }
     let mut nonce = [0u8; 32];
     ring::rand::SystemRandom::new().fill(&mut nonce).ok()?;
-    c.push((nonce, std::time::Instant::now()));
+    c.push((
+        nonce,
+        std::time::Instant::now(),
+        sibling.map(|(link, _)| link.to_string()),
+        sibling.map(|(_, quota)| quota.to_string()),
+        ttl,
+    ));
     Some(nonce)
 }
 
-/// Use up `nonce`: true only for a challenge this process issued, still fresh
-/// and never used before. A replayed approval finds it gone.
-pub fn take_lockdown_challenge(nonce: &[u8; 32]) -> bool {
+/// Whether `nonce` is a challenge this process issued to `requester` (`None`:
+/// a process on this device; `Some(pid)`: the sibling on that link), still
+/// fresh and unused. It uses nothing up: a caller checks an approval with it
+/// first and takes the challenge only once the approval holds, so a bad
+/// approval cannot spend the owner's challenge.
+pub fn lockdown_challenge_pending(nonce: &[u8; 32], requester: Option<&str>) -> bool {
+    let c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
+    find_challenge(&c, nonce, requester).is_some()
+}
+
+/// Use up `nonce`: true only for a challenge this process issued to
+/// `requester`, still fresh and never used before. A replayed approval finds
+/// it gone, and one sent by another requester than the one it was issued to
+/// finds nothing. Call it after the approval verified.
+pub fn take_lockdown_challenge(nonce: &[u8; 32], requester: Option<&str>) -> bool {
     let mut c = CHALLENGES.lock().unwrap_or_else(|p| p.into_inner());
-    let found = c.iter().position(|(n, at)| n == nonce && at.elapsed() < CHALLENGE_TTL);
-    match found {
+    match find_challenge(&c, nonce, requester) {
         Some(i) => {
             c.remove(i);
             true
         }
         None => false,
     }
+}
+
+fn find_challenge(c: &[Challenge], nonce: &[u8; 32], requester: Option<&str>) -> Option<usize> {
+    c.iter()
+        .position(|(n, at, link, _, life)| n == nonce && at.elapsed() < *life && link.as_deref() == requester)
 }
 
 /// What an owner credential signs to turn lockdown off on `device`: the
@@ -557,12 +614,33 @@ pub fn decide_in_at(
     clock_now: u64,
     own: &OwnAddrs,
 ) -> Verdict {
-    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
-        return Verdict::refused(Reason::FailClosed);
-    };
+    // A Route ask that cannot reach this host needs no engine, but a store
+    // with no time still refuses it as fail-closed first.
     if matches!(ask, Ask::Route(_)) && !own.known {
-        return Verdict::refused(Reason::NoGrant);
+        return match engine_now(clock_now, store, Some(self_key), local) {
+            None => Verdict::refused(Reason::FailClosed),
+            Some(_) => Verdict::refused(Reason::NoGrant),
+        };
     }
+    with_decider(store, local, self_key, clock_now, own, |decide| decide(peer, ask))
+}
+
+/// [`decide_in_at`] for many asks from one snapshot: the engine is built once
+/// and `f` asks it as often as it likes. Building it is the costly part (it
+/// walks every object in the store), so a view that decides for every device
+/// it lists asks here rather than building one engine per answer. Each answer
+/// is the one [`decide_in_at`] gives for the same peer and ask. Pure.
+pub fn with_decider<R>(
+    store: &Store,
+    local: &LocalState,
+    self_key: &DeviceKey,
+    clock_now: u64,
+    own: &OwnAddrs,
+    f: impl FnOnce(&dyn Fn(&DeviceKey, &Ask) -> Verdict) -> R,
+) -> R {
+    let Some(now) = engine_now(clock_now, store, Some(self_key), local) else {
+        return f(&|_, _| Verdict::refused(Reason::FailClosed));
+    };
     let me = access_store::device_id(self_key);
     let listening = BTreeMap::from([(me.clone(), Ports::Any)]);
     let interfaces =
@@ -578,20 +656,25 @@ pub fn decide_in_at(
     );
     apply_lockdown(&mut b.local, &me);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
-    let them = access_store::device_id(peer);
-    let (allowed, reason) = engine.decide(&me, &them, ask);
-    // Only an allow can end, and only a refusal for want of a grant can have
-    // ended: neither query runs for the other answer.
-    let until = allowed
-        .then(|| engine.grant_until(&me, &them, ask))
-        .flatten()
-        .filter(|t| *t != tunlion_access::FOREVER)
-        .map(|t| t.max(0) as u64);
-    let ended = (!allowed && reason == Reason::NoGrant)
-        .then(|| engine.ended_at(&me, &them, ask))
-        .flatten()
-        .map(|t| t.max(0) as u64);
-    Verdict { allowed, reason, until, ended }
+    f(&|peer: &DeviceKey, ask: &Ask| {
+        if matches!(ask, Ask::Route(_)) && !own.known {
+            return Verdict::refused(Reason::NoGrant);
+        }
+        let them = access_store::device_id(peer);
+        let (allowed, reason) = engine.decide(&me, &them, ask);
+        // Only an allow can end, and only a refusal for want of a grant can
+        // have ended: neither query runs for the other answer.
+        let until = allowed
+            .then(|| engine.grant_until(&me, &them, ask))
+            .flatten()
+            .filter(|t| *t != tunlion_access::FOREVER)
+            .map(|t| t.max(0) as u64);
+        let ended = (!allowed && reason == Reason::NoGrant)
+            .then(|| engine.ended_at(&me, &them, ask))
+            .flatten()
+            .map(|t| t.max(0) as u64);
+        Verdict { allowed, reason, until, ended }
+    })
 }
 
 /// The device key this link authenticated, or `None`.
@@ -805,6 +888,27 @@ pub fn held_until_in_dir(
     let ps = PersistentAccessStore::open(config_dir).ok()?;
     let v = decide_in(ps.store(), ps.local_state(), &self_key, &subject, &use_ask(verb), clock_now);
     v.allowed.then_some(v.until)
+}
+
+/// [`held_until_in_dir`] for many `(subject, verb)` pairs from one opened
+/// store: one engine answers them all, in order. A listing that asks for
+/// every device it shows opened and verified the whole store, and built the
+/// engine, once per answer. Pure over the opened store.
+pub fn held_until_many(
+    ps: &PersistentAccessStore,
+    self_key: DeviceKey,
+    queries: &[(DeviceKey, Verb)],
+    clock_now: u64,
+) -> Vec<Option<Option<u64>>> {
+    with_decider(ps.store(), ps.local_state(), &self_key, clock_now, &OwnAddrs::default(), |decide| {
+        queries
+            .iter()
+            .map(|(subject, verb)| {
+                let v = decide(subject, &use_ask(*verb));
+                v.allowed.then_some(v.until)
+            })
+            .collect()
+    })
 }
 
 /// Does the store in `config_dir` hold any grant of a shell that could name
@@ -1300,6 +1404,18 @@ mod tests {
         assert_eq!(m.ask(&Ask::Connect(Service::Loopback(22))), Verdict::refused(Reason::Expose));
     }
 
+    /// What an own device says of its lockdown is information only: it
+    /// changes no decision here, about it or anyone else.
+    #[test]
+    fn a_siblings_claimed_lockdown_changes_no_decision() {
+        let mut m = Mesh::new();
+        m.grant(GrantVerb::Use(ObjVerb::Shell));
+        let before = [m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))];
+        crate::lockdown_remote::note_state("ag-peer", &crate::petname::key_name(&m.peer), true);
+        crate::lockdown_remote::note_state("ag-me", &crate::petname::key_name(&m.me), true);
+        assert_eq!([m.ask(&use_ask(Verb::Shell)), m.ask(&connect_ask(22))], before);
+    }
+
     /// Lockdown wins over every grant on this device but files, and leaves
     /// what this device asks of others alone. Per test thread (see LOCKDOWN_T).
     #[test]
@@ -1343,14 +1459,54 @@ mod tests {
         approve_lockdown_off();
         let after_approval = lockdown();
         let nonce = new_lockdown_challenge().expect("a challenge");
-        let first = take_lockdown_challenge(&nonce);
-        let replay = take_lockdown_challenge(&nonce);
-        let foreign = take_lockdown_challenge(&[7; 32]);
+        let first = take_lockdown_challenge(&nonce, None);
+        let replay = take_lockdown_challenge(&nonce, None);
+        let foreign = take_lockdown_challenge(&[7; 32], None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(after_edit, "a file edit and a removed latch leave lockdown on");
         assert!(!after_approval, "the approval clears it");
         assert!(first && !replay && !foreign, "single use, and only what this process issued");
         assert_ne!(lockdown_off_message(&nonce, &[1; 32]), lockdown_off_message(&nonce, &[2; 32]));
+    }
+
+    /// A challenge is usable only by the requester it was issued to (the link
+    /// that asked, or this device), and checking it uses nothing up.
+    #[test]
+    fn a_challenge_is_bound_to_its_requester() {
+        let nonce = new_lockdown_challenge_for("link-a", "link-a").expect("a challenge");
+        assert!(lockdown_challenge_pending(&nonce, Some("link-a")));
+        assert!(lockdown_challenge_pending(&nonce, Some("link-a")), "a check spends nothing");
+        assert!(!lockdown_challenge_pending(&nonce, Some("link-b")));
+        assert!(!lockdown_challenge_pending(&nonce, None));
+        assert!(!take_lockdown_challenge(&nonce, Some("link-b")), "another link cannot use it");
+        assert!(!take_lockdown_challenge(&nonce, None), "nor this device");
+        assert!(take_lockdown_challenge(&nonce, Some("link-a")));
+        assert!(!take_lockdown_challenge(&nonce, Some("link-a")), "single use");
+        let local = new_lockdown_challenge().expect("a challenge");
+        assert!(!take_lockdown_challenge(&local, Some("link-a")), "a sibling cannot use this device's own");
+        assert!(take_lockdown_challenge(&local, None));
+    }
+
+    /// A signature for lockdown off is never a signature on an object, and
+    /// back: the two signed messages start with different domains, neither a
+    /// prefix of the other, so no bytes are both. An ask for the owner's
+    /// phone can carry either (ASK-BIND), so the phone's one key signs both.
+    #[test]
+    fn the_lockdown_and_object_domains_never_collide() {
+        use tunlion_objects::{AskPayload, OBJECT_DOMAIN};
+        let lock = lockdown_off_message(&[0; 32], &[0; 32]);
+        let purpose = &lock[..lock.len() - 64];
+        let n = purpose.len().min(OBJECT_DOMAIN.len());
+        assert_ne!(purpose[..n], OBJECT_DOMAIN[..n], "the domains differ within the shorter one");
+        let ask = Object::OwnerAsk {
+            at: 1,
+            nonce: [0; 16],
+            ask: AskPayload::LockdownOff { challenge: [0; 32], device: [0; 32] },
+        };
+        let signed = Signed::sign(ask, PublicKey::ed25519([0; 32]), |_| vec![]);
+        let bytes = signed.signing_bytes();
+        assert!(bytes.starts_with(OBJECT_DOMAIN) && !bytes.starts_with(purpose));
+        assert!(lock.starts_with(purpose) && !lock.starts_with(OBJECT_DOMAIN));
     }
 
     /// An approval that races `set lockdown on` is spent when lockdown is
@@ -1376,19 +1532,46 @@ mod tests {
         assert!(after_edit, "a later edit to off finds no approval left");
     }
 
-    /// Pending challenges are never evicted: a burst fills the table and is
-    /// refused, and the first one is still good.
+    /// Pending challenges are never evicted. A sibling gets at most two at
+    /// once; siblings together at most half the table; this device keeps the
+    /// other half, so no sibling can block an unlock here or elsewhere.
     #[test]
     fn a_burst_of_challenges_never_evicts_a_pending_one() {
         let mut table = Vec::new();
-        let first = issue_challenge(&mut table).expect("a challenge");
-        let mut issued = 1;
-        while issue_challenge(&mut table).is_some() {
-            issued += 1;
-            assert!(issued <= MAX_CHALLENGES, "the table is bounded");
+        let first = issue_challenge(&mut table, None, CHALLENGE_TTL).expect("a local challenge");
+        assert!(issue_challenge(&mut table, Some(("sib", "sib")), CHALLENGE_TTL).is_some());
+        assert!(issue_challenge(&mut table, Some(("sib", "sib")), CHALLENGE_TTL).is_some());
+        assert!(issue_challenge(&mut table, Some(("sib", "sib")), CHALLENGE_TTL).is_none(), "two per sibling");
+        let mut siblings = 2;
+        let mut n = 0;
+        while issue_challenge(&mut table, Some((&format!("other-{n}"), &format!("other-{n}"))), CHALLENGE_TTL).is_some() {
+            siblings += 1;
+            n += 1;
         }
-        assert_eq!(issued, MAX_CHALLENGES);
-        assert!(table.iter().any(|(n, _)| *n == first), "the owner's pending challenge survived the burst");
+        assert_eq!(siblings, MAX_REMOTE, "siblings share half the table");
+        assert!(issue_challenge(&mut table, None, CHALLENGE_TTL).is_some(), "this device still gets its own");
+        let mut local = 2;
+        while issue_challenge(&mut table, None, CHALLENGE_TTL).is_some() {
+            local += 1;
+        }
+        assert_eq!(local, MAX_CHALLENGES - MAX_REMOTE);
+        assert!(table.iter().any(|(c, ..)| *c == first), "the owner's pending challenge survived the burst");
+    }
+
+    /// A challenge for an ask of the owner's phone lives as long as the ask
+    /// (D4), and is still single-use.
+    #[test]
+    fn a_challenge_for_a_phone_ask_lives_as_long_as_the_ask() {
+        let mut table: Vec<Challenge> = Vec::new();
+        let ask = std::time::Duration::from_secs(tunlion_access::owner_ask::ASK_TTL as u64);
+        let n = issue_challenge(&mut table, None, ask).expect("a challenge");
+        let old = std::time::Instant::now() - std::time::Duration::from_secs(300);
+        table[0].1 = old;
+        issue_challenge(&mut table, None, CHALLENGE_TTL).expect("another");
+        assert!(table.iter().any(|(c, ..)| *c == n), "five minutes on, the ask's challenge is still pending");
+        table.push(([9; 32], old, None, None, CHALLENGE_TTL));
+        issue_challenge(&mut table, None, CHALLENGE_TTL);
+        assert!(!table.iter().any(|(c, ..)| *c == [9; 32]), "a plain challenge is gone after two minutes");
     }
 
     /// A restart after the latch and the settings line were both removed, with

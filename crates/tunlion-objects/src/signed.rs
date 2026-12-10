@@ -91,6 +91,14 @@ impl PublicKey {
 /// dispatches on `key.alg`.
 pub trait Verifier {
     fn verify(&self, key: &PublicKey, message: &[u8], signature: &[u8]) -> bool;
+
+    /// The same verifier with its policy checks off: only that each
+    /// signature is the signer's. A store re-reading its own log uses it to
+    /// tell a broken log (corrupt) from objects a newer policy no longer
+    /// accepts (ignored). `None`: this verifier has no policy to set apart.
+    fn integrity_only(&self) -> Option<Box<dyn Verifier + Send + Sync>> {
+        None
+    }
 }
 
 /// Ed25519 only.

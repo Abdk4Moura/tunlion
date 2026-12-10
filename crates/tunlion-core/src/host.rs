@@ -12,6 +12,8 @@
 use async_trait::async_trait;
 use filament_id::{now_secs, DeviceCert, UserKey};
 use filament_peerloop::conn::Conn;
+use filament_peerloop::control::Req;
+use filament_peerloop::daemon_ctl::LivenessProbes;
 use filament_peerloop::host::{
     DelegatedAccess, HostServices, LiveCut, LiveCutCause, LogSink, PersistedPrincipal,
 };
@@ -155,6 +157,32 @@ pub struct CoreHost {
     store: DeviceStore,
     settings: CoreSettings,
     overlay: OverlayKey,
+    control: Option<ControlSlot>,
+}
+
+/// The daemon engine's control channel, kept inside this process. No socket
+/// is bound, so nothing outside the process can reach the engine through it;
+/// the Core that started the engine holds the sender for its read-only calls
+/// (`Core::probe` sends a `Ping` and nothing else).
+#[derive(Clone, Default)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct ControlSlot(Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<Req>>>>);
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl ControlSlot {
+    fn hand_over(&self, tx: mpsc::UnboundedSender<Req>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
+    /// The running loop's sender. `None` before a daemon engine served it, and
+    /// once that loop has ended (its receiver is gone).
+    pub(crate) fn sender(&self) -> Option<mpsc::UnboundedSender<Req>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|tx| !tx.is_closed())
+    }
 }
 
 /// This device's key at `path`, only when the file exists: asking for the
@@ -177,7 +205,15 @@ impl CoreHost {
             store,
             settings,
             overlay,
+            control: None,
         }
+    }
+
+    /// Serve the engine's control requests into `slot` instead of refusing
+    /// them. Only the Core's own daemon engine is composed this way.
+    pub(crate) fn with_control(mut self, slot: ControlSlot) -> Self {
+        self.control = Some(slot);
+        self
     }
 }
 
@@ -380,10 +416,18 @@ impl HostServices for CoreHost {
 
     async fn serve_control(
         &self,
-        _tx: mpsc::UnboundedSender<filament_peerloop::control::Req>,
-        _ready: Option<tokio::sync::oneshot::Sender<()>>,
+        tx: mpsc::UnboundedSender<Req>,
+        ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<(), String> {
-        Err("this core profile serves no control socket".to_string())
+        // No socket: the loop's sender stays in this process, with the Core.
+        let Some(slot) = &self.control else {
+            return Err("this core profile serves no control socket".to_string());
+        };
+        slot.hand_over(tx);
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
+        Ok(())
     }
 
     #[cfg(not(feature = "access-endpoints"))]
@@ -814,6 +858,9 @@ pub struct CoreDaemon {
     root: PathBuf,
     store: DeviceStore,
     overlay: OverlayKey,
+    /// This invocation's reach probes: a `Ping` registers one, the peer's
+    /// `reach-pong` wakes it.
+    liveness: LivenessProbes,
 }
 
 impl CoreDaemon {
@@ -822,6 +869,7 @@ impl CoreDaemon {
             root,
             store,
             overlay,
+            liveness: LivenessProbes::new(),
         }
     }
 
@@ -837,15 +885,35 @@ impl CoreDaemon {
 impl RecvDaemon for CoreDaemon {
     async fn warm_req(
         &mut self,
-        _conn: &Conn,
+        conn: &Conn,
         _muxes: &mut HashMap<String, Arc<Mux>>,
         _tx: &mpsc::UnboundedSender<Ev>,
         req: filament_peerloop::control::Req,
     ) {
+        // A `Ping` only reads the link this engine already holds, the same
+        // answer `tunlion reach` gets from a CLI daemon. Every stream-opening
+        // request stays refused.
+        #[cfg(unix)]
+        {
+            if matches!(req.kind, filament_peerloop::control::ReqKind::Ping { .. }) {
+                filament_peerloop::daemon_ctl::handle_warm_ping(conn, &self.liveness, req).await;
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = conn;
         Self::reject(req, "warm-link reuse");
     }
-    async fn list_warm(&mut self, req: filament_peerloop::control::Req, _conn: &Conn) {
-        Self::reject(req, "warm-link listing");
+    /// The engine's passive snapshot of links whose peer is present now (the
+    /// one `tunlion devices` reads for "online"); it probes nothing.
+    async fn list_warm(&mut self, req: filament_peerloop::control::Req, conn: &Conn) {
+        #[cfg(unix)]
+        filament_peerloop::daemon_ctl::handle_list_warm(conn, req).await;
+        #[cfg(not(unix))]
+        {
+            let _ = conn;
+            Self::reject(req, "warm-link listing");
+        }
     }
     async fn mount(&mut self, req: filament_peerloop::control::Req, _server: &str, _relay: bool) {
         Self::reject(req, "mount");
@@ -873,7 +941,12 @@ impl RecvDaemon for CoreDaemon {
             "core: reach is not served in this profile (peer {pid})"
         ));
     }
-    async fn reach_pong(&mut self, _conn: &Conn, _pid: &str, _v: &Value) {}
+    async fn reach_pong(&mut self, conn: &Conn, pid: &str, v: &Value) {
+        // Only the peer that link proves may wake its probe (see the CLI's
+        // `reach_pong`): never a display or roster name.
+        let peer = conn.link_peer_name(pid);
+        self.liveness.answered(peer.as_deref(), pid, v);
+    }
     fn peer_present(
         &self,
         _alive: bool,
@@ -955,7 +1028,11 @@ impl RecvDaemon for CoreDaemon {
         Vec::new()
     }
     fn daemon_alive(&self) -> Option<u32> {
-        None
+        // A Core drives an engine only while it holds this root's `up.lock`
+        // lease (`Core::prepare_engine`), so this process is the elected one.
+        // This relies on every daemon engine this Core builds being given its
+        // control slot (`with_control`); keep it so when adding engines.
+        Some(std::process::id())
     }
     async fn start_proxy(
         &mut self,

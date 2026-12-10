@@ -43,6 +43,7 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.event.workflow_run.head_branch }}
 
       - name: Validate release tag
+        id: tag
         run: |
           set -euo pipefail
           # Belt-and-suspenders: the tag flows into shell + URLs downstream, so
@@ -50,9 +51,19 @@ jobs:
           # using it. (Releases are owner-created, but validate regardless.)
           echo "$TAG" | grep -qE '^cli-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$' \
             || { echo "::error::unexpected tag format: '$TAG'"; exit 1; }
+          # A hyphenated version (cli-v0.9.5-beta.1) is a prerelease, the same
+          # rule cli-release.yml uses. winget carries stable releases only, so
+          # a prerelease opens no winget-pkgs PR and does not touch Homebrew.
+          if [[ "${TAG#cli-v}" == *-* ]]; then
+            echo "::notice title=prerelease not submitted::$TAG is a prerelease; winget and Homebrew carry stable releases only."
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Compare our pinned schema vs winget's latest
         id: schema
+        if: steps.tag.outputs.prerelease == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -73,7 +84,7 @@ jobs:
           echo "pinned=$pinned  latest=$latest"
 
       - name: Schema bumped — file a review issue, skip auto-submit
-        if: steps.schema.outputs.match != 'yes'
+        if: steps.tag.outputs.prerelease == 'false' && steps.schema.outputs.match != 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
           PINNED: ${{ steps.schema.outputs.pinned }}
@@ -99,7 +110,7 @@ jobs:
           gh issue create --title "winget schema $LATEST released — review before publishing $TAG (templates at $PINNED)" --body-file body.md
 
       - name: Submit winget-pkgs PR (schema unchanged)
-        if: steps.schema.outputs.match == 'yes'
+        if: steps.tag.outputs.prerelease == 'false' && steps.schema.outputs.match == 'yes'
         env:
           GH_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |

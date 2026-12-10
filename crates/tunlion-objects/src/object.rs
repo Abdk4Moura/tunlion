@@ -153,6 +153,20 @@ pub struct Grant {
     pub intro: Option<Hash>,
 }
 
+/// What an [`Object::OwnerAsk`] asks a receiver to sign: never display text,
+/// only the thing the receiver's own code turns into a card and signs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AskPayload {
+    /// The exact owner-proof object the asker will publish. Any kind an owner
+    /// credential signs (`Owner` or `Either`); never an ask, a genesis or a
+    /// device-signed kind.
+    Object(Box<Object>),
+    /// Turning lockdown off on `device`, for the single-use `challenge` that
+    /// device issued: the receiver builds the exact lockdown-off message from
+    /// these two fields itself.
+    LockdownOff { challenge: [u8; 32], device: DeviceKey },
+}
+
 /// One item of a batch: an owner-proof object and the device that queued it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BatchItem {
@@ -225,6 +239,13 @@ pub enum Object {
     /// One entry of the signer's history: `prev` is the previous entry's hash
     /// (zero for `seq` 0).
     History { seq: u64, at: Time, subject: DeviceKey, verb: String, outcome: String, prev: Hash },
+    /// The signer, one of the owner's devices, asks the owner's phone to sign
+    /// `ask` with its owner key ("Ask my phone"). Signed by the asker's device
+    /// key; it grants nothing and counts for nothing in any decision. `at` is
+    /// the asker's clock when it asked; `nonce` makes every ask a new object.
+    /// The receiver declines with its device key's `Answer { request: this
+    /// ask's hash, scope: None }`; an approval is the signed `ask` itself.
+    OwnerAsk { at: Time, nonce: [u8; 16], ask: AskPayload },
 }
 
 macro_rules! kinds {
@@ -268,6 +289,7 @@ kinds! {
     Request "request" Device,
     Answer "answer" Either,
     History "history" Device,
+    OwnerAsk "owner_ask" Device,
 }
 
 /// The signer class of a kind.
@@ -313,6 +335,7 @@ impl Object {
             Object::Request { .. } => Kind::Request,
             Object::Answer { .. } => Kind::Answer,
             Object::History { .. } => Kind::History,
+            Object::OwnerAsk { .. } => Kind::OwnerAsk,
         }
     }
 
@@ -384,6 +407,17 @@ impl Object {
                 .put("verb", text(verb))
                 .put("outcome", text(outcome))
                 .put("prev", bytes(prev)),
+            Object::OwnerAsk { at, nonce, ask } => {
+                m.put("at", uint(*at)).put("nonce", bytes(nonce));
+                match ask {
+                    AskPayload::Object(o) => m.put("object", Value::Array(vec![text(o.kind().name()), o.body()])),
+                    AskPayload::LockdownOff { challenge, device } => {
+                        let mut l = Map::default();
+                        l.put("challenge", bytes(challenge)).put("device", bytes(device));
+                        m.put("lockdown_off", Value::Map(l.0))
+                    }
+                }
+            }
         };
         Value::Map(m.0)
     }
@@ -482,6 +516,16 @@ impl Object {
                 outcome: get_text(f.req("outcome")?)?,
                 prev: arr(f.req("prev")?)?,
             },
+            Kind::OwnerAsk => {
+                let at = get_uint(f.req("at")?)?;
+                let nonce = arr(f.req("nonce")?)?;
+                let ask = match (f.opt("object", asked_object)?, f.opt("lockdown_off", lockdown_off)?) {
+                    (Some(o), None) => AskPayload::Object(Box::new(o)),
+                    (None, Some(l)) => l,
+                    _ => return Err(Refusal::Malformed),
+                };
+                Object::OwnerAsk { at, nonce, ask }
+            }
         };
         f.done()?;
         Ok(o)
@@ -762,6 +806,26 @@ fn batch_items(v: &Value) -> Result<Vec<BatchItem>, Refusal> {
             Ok(BatchItem { queued_by: arr(queued_by)?, object: Object::from_body(kind, body)? })
         })
         .collect()
+}
+
+/// An ask's object: `[kind, body]` of a kind an owner credential signs. An
+/// ask inside an ask, a genesis, or a device-signed kind is malformed, so an
+/// ask nests at most a batch's depth.
+fn asked_object(v: &Value) -> Result<Object, Refusal> {
+    let Value::Array(pair) = v else { return Err(Refusal::Malformed) };
+    let [Value::Text(k), body] = pair.as_slice() else { return Err(Refusal::Malformed) };
+    let kind = Kind::parse(k).ok_or(Refusal::Malformed)?;
+    if !matches!(kind.signed_by(), SignedBy::Owner | SignedBy::Either) {
+        return Err(Refusal::Malformed);
+    }
+    Object::from_body(kind, body)
+}
+
+fn lockdown_off(v: &Value) -> Result<AskPayload, Refusal> {
+    let mut f = Fields::new(v)?;
+    let l = AskPayload::LockdownOff { challenge: arr(f.req("challenge")?)?, device: arr(f.req("device")?)? };
+    f.done()?;
+    Ok(l)
 }
 
 #[cfg(test)]
