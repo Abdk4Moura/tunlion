@@ -686,7 +686,7 @@ private fun PairScreen(core: TunlionCore, busy: Boolean, supported: Boolean, uns
         if (!codeSupported && !supported) SecondaryText("Joining with a code isn't available in this version. Use an invitation file, or Files to receive with a one-time code.")
     } else {
         InvitationReview(core, invitation, deviceName, busy, enabled = supported,
-            onChooseFile = { invitationPicker.launch(arrayOf("*/*")) }, onJoin = onJoinInvitation)
+            onChooseFile = { invitationPicker.launch(arrayOf("text/*", "application/octet-stream", "*/*")) }, onJoin = onJoinInvitation)
         readError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
     Eyebrow("Who it's for")
