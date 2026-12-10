@@ -1845,3 +1845,244 @@ mod tests {
         }
     }
 }
+
+
+/// End to end against the REAL bridge (`filament_peerloop::owner_ask`), in
+/// process: two config directories, the asker's and the phone's, each with
+/// the owner's store (a phone holding a P-256 chip key, declared by the
+/// phrase). The asker runs this module's flow on the real core; the phone
+/// takes the ask from the asker's push frame into its own book, answers
+/// there, and its reply frame reaches the asker's book, as the daemons carry
+/// them over a direct link.
+#[cfg(test)]
+mod bridge_e2e {
+    use super::*;
+    use filament_peerloop::access_store::PersistentAccessStore;
+    use filament_peerloop::owner_ask::{book, link, PHONE_CHIP_LABEL};
+    use filament_peerloop::recv::store::OverlayKey;
+    use tunlion_objects::{owner_fingerprint, Alg, CredKind, Credential, Object, PublicKey, Signed};
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+    struct Two {
+        asker_dir: PathBuf,
+        phone_dir: PathBuf,
+        asker: tunlion_objects::DeviceKey,
+        phone: tunlion_objects::DeviceKey,
+        chip: (ring::signature::EcdsaKeyPair, [u8; 33]),
+    }
+
+    impl Drop for Two {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.asker_dir);
+            let _ = std::fs::remove_dir_all(&self.phone_dir);
+        }
+    }
+
+    fn two(tag: &str) -> Two {
+        let base = std::env::temp_dir().join(format!("tl-ask-e2e-{tag}-{}", std::process::id()));
+        let (asker_dir, phone_dir) = (base.join("asker"), base.join("phone"));
+        for d in [&asker_dir, &phone_dir] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d.join("access")).unwrap();
+        }
+        let asker = OverlayKey::new(asker_dir.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let phone = OverlayKey::new(phone_dir.join("overlay.ed25519")).public_key_bytes().unwrap();
+        let chip = crate::owner_proof::gen_p256();
+        let phrase = tunlion_owner_proof::phrase::RecoveryPhrase::parse(PHRASE).unwrap();
+        let sk = phrase.signing_key();
+        let by_phrase = |o: Object| Signed::sign(o, sk.public_key(), |m| sk.sign(m).to_vec());
+        let objects = [
+            by_phrase(Object::Genesis {
+                cred: Credential { kind: CredKind::Phrase, key: sk.public_key(), label: "paper".into(), held_on: None },
+            }),
+            by_phrase(Object::Enrol { device: asker, until: None }),
+            by_phrase(Object::Enrol { device: phone, until: None }),
+            by_phrase(Object::CredAdd {
+                cred: Credential {
+                    kind: CredKind::Passkey,
+                    key: PublicKey { alg: Alg::P256, key: chip.1.to_vec() },
+                    label: PHONE_CHIP_LABEL.into(),
+                    held_on: Some(phone),
+                },
+            }),
+        ];
+        for d in [&asker_dir, &phone_dir] {
+            let mut ps = PersistentAccessStore::open(d).unwrap();
+            ps.set_root(owner_fingerprint(&sk.public_key())).unwrap();
+            for o in &objects {
+                ps.insert_signed(o).unwrap();
+            }
+        }
+        Two { asker_dir, phone_dir, asker, phone, chip }
+    }
+
+    impl Two {
+        /// The asker's daemon pushes; the phone's daemon takes the ask into
+        /// its book. Returns the ask's id.
+        fn deliver_ask(&self) -> Hash {
+            let frames = link::due_frames(&self.asker_dir, &[(self.phone, "to-phone".into())]);
+            let (_, frame) = frames.iter().find(|(_, f)| f["type"] == link::ASK).expect("the asker pushes its ask");
+            let key = OverlayKey::new(self.phone_dir.join("overlay.ed25519"));
+            let (_, outcome) = link::on_ask(
+                &self.phone_dir,
+                &self.phone,
+                &self.asker,
+                frame,
+                &|m| key.sign(m).ok(),
+                &|_| Some("Add a device".to_string()),
+            );
+            assert_eq!(outcome, "card", "the phone took the ask");
+            let raw = hex::decode(frame["ask"].as_str().unwrap()).unwrap();
+            Signed::decode(&raw).unwrap().hash()
+        }
+
+        /// The phone's answer, through its own book, then its reply frame to
+        /// the asker.
+        fn answer(&self, id: &Hash, frame: serde_json::Value, accepted: bool) {
+            let now = filament_peerloop::access_store::now_utc_secs();
+            assert!(book::update(&self.phone_dir, now, |b| b.answer(id, accepted, frame, now)).unwrap());
+            for (_, f) in link::due_frames(&self.phone_dir, &[(self.asker, "to-asker".into())]) {
+                if f["type"] == link::REPLY {
+                    assert!(link::on_reply(&self.asker_dir, &self.asker, &self.phone, &f).is_some(), "the asker held the reply");
+                }
+            }
+        }
+
+        /// The chip key's approval of `object`: a WebAuthn assertion with
+        /// presence and verification, as the phone's prompt makes.
+        fn approve(&self, id: &Hash, object: &Object) -> serde_json::Value {
+            let key = PublicKey { alg: Alg::P256, key: self.chip.1.to_vec() };
+            let sb = crate::owner_proof::signing_bytes_for(object, &key);
+            let a = crate::owner_proof::sign_webauthn_assertion(
+                &self.chip.0,
+                &self.chip.1,
+                "tunlion.autumated.com",
+                "https://tunlion.autumated.com",
+                &tunlion_owner_proof::challenge(&sb),
+                0x05,
+                1,
+            );
+            let (signer, sig, _) = crate::owner_proof::verify_and_encode_assertion(&tunlion_owner_proof::OwnerVerifier::tunlion(), &sb, &a, 0).unwrap();
+            link::approval_frame(id, &Approval::Object(Signed { object: object.clone(), signer, sig }))
+        }
+
+        fn decline(&self, id: &Hash) -> serde_json::Value {
+            let key = OverlayKey::new(self.phone_dir.join("overlay.ed25519"));
+            let d = Signed::sign(link::decline_object(id), PublicKey::ed25519(self.phone), |m| key.sign(m).unwrap().to_vec());
+            link::decline_frame(id, &d, api::DeclineReason::Declined)
+        }
+
+        fn vet(&self, payload: &AskPayload) -> impl Fn(&Approval, &[AskReceiver]) -> Result<(), String> + '_ {
+            let v = tunlion_owner_proof::OwnerVerifier::tunlion();
+            let me = self.asker;
+            let dir = self.asker_dir.clone();
+            let payload = payload.clone();
+            move |a: &Approval, rx: &[AskReceiver]| crate::owner_proof::phone_vet(&dir, Some(me), &v, &payload)(a, rx)
+        }
+    }
+
+    fn new_device() -> Object {
+        Object::Enrol { device: [77; 32], until: None }
+    }
+
+    /// The phone receives, the person accepts on it, and the asker gets the
+    /// exact object, verified and claimed: it publishes into the store.
+    #[test]
+    fn an_accept_on_the_phone_publishes_the_object() {
+        let t = two("accept");
+        let core = Core(t.asker_dir.clone());
+        let now = filament_peerloop::access_store::now_utc_secs();
+        assert_eq!(core.receivers(now).iter().map(|r| r.device).collect::<Vec<_>>(), [t.phone], "the phone receives");
+        let payload = AskPayload::Object(Box::new(new_device()));
+        assert!(core.offered(&payload));
+        let played = std::cell::Cell::new(false);
+        let vet = t.vet(&payload);
+        let got = unattended(
+            &core,
+            &t.asker_dir,
+            &payload,
+            |_| {
+                if !played.replace(true) {
+                    let id = t.deliver_ask();
+                    t.answer(&id, t.approve(&id, &new_device()), true);
+                }
+            },
+            &|| None,
+            &vet,
+            &mut |_| {},
+        )
+        .expect("the run");
+        let Unattended::Approved(Approval::Object(signed)) = got else { panic!("not approved") };
+        assert_eq!(signed.object, new_device(), "the phone signed the exact object");
+        let mut ps = PersistentAccessStore::open_with_verifier(&t.asker_dir, std::sync::Arc::new(tunlion_owner_proof::OwnerVerifier::tunlion())).unwrap();
+        ps.insert_signed(&signed).expect("the store takes the phone's signature");
+        let b = book::load(&t.asker_dir);
+        assert_eq!(b.mine.len(), 1);
+        assert_eq!(b.mine[0].state, book::MineState::Published, "claimed before it was published");
+    }
+
+    /// A decline on the phone is final: the run stops (exit 4), nothing is
+    /// published, and the ask can no longer be claimed.
+    #[test]
+    fn a_decline_on_the_phone_is_final() {
+        let t = two("decline");
+        let core = Core(t.asker_dir.clone());
+        let payload = AskPayload::Object(Box::new(new_device()));
+        let played = std::cell::Cell::new(false);
+        let vet = t.vet(&payload);
+        let e = unattended(
+            &core,
+            &t.asker_dir,
+            &payload,
+            |_| {
+                if !played.replace(true) {
+                    let id = t.deliver_ask();
+                    t.answer(&id, t.decline(&id), false);
+                }
+            },
+            &|| None,
+            &vet,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
+        assert!(e.to_string().starts_with("Declined on "), "{e}");
+        let id = crate::phone_ask::ask_id_arg(&book::load(&t.asker_dir).mine[0].id).unwrap();
+        assert!(core.published(&id).is_err(), "a declined ask is never claimed");
+    }
+
+    /// A withdraw closes the ask on both sides: the asker's book, and the
+    /// phone's once the withdraw frame reaches it.
+    #[test]
+    fn a_withdraw_closes_the_ask_on_both_sides() {
+        let t = two("withdraw");
+        let core = Core(t.asker_dir.clone());
+        let payload = AskPayload::Object(Box::new(new_device()));
+        let delivered = std::cell::Cell::new(None);
+        let vet = t.vet(&payload);
+        let e = unattended(
+            &core,
+            &t.asker_dir,
+            &payload,
+            |_| {
+                if delivered.get().is_none() {
+                    delivered.set(Some(t.deliver_ask()));
+                }
+            },
+            &|| delivered.get().map(|_| 130),
+            &vet,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(e.downcast_ref::<Stopped>(), Some(&Stopped(130)));
+        let id = delivered.get().unwrap();
+        assert_eq!(book::load(&t.asker_dir).mine[0].state, book::MineState::Withdrawn);
+        let frames = link::due_frames(&t.asker_dir, &[(t.phone, "to-phone-w".into())]);
+        let (_, w) = frames.iter().find(|(_, f)| f["type"] == link::WITHDRAW).expect("the withdraw is pushed");
+        link::on_withdraw(&t.phone_dir, &t.asker, w);
+        let pb = book::load(&t.phone_dir);
+        assert_eq!(pb.to_me[0].state, book::ToMeState::Withdrawn, "the phone's card closed");
+        assert!(core.published(&id).is_err(), "a withdrawn ask is never claimed");
+    }
+}
