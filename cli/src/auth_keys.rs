@@ -167,6 +167,10 @@ pub(crate) fn touch_id_only(auth: &OwnerAuthArgs) -> bool {
     auth.phrase_file.is_none() && auth.assertion_file.is_none() && !auth.owner_device
 }
 
+/// What `join-key create` asks at a terminal when no --group was given.
+pub(crate) const GROUP_QUESTION: &str =
+    "  Which group does a device that joins with this key go into? (for example laptops; Enter to cancel): ";
+
 /// `tunlion join-key create`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
@@ -181,6 +185,19 @@ pub(crate) async fn key_create_cmd(
     // A served shell or exec never makes a join key, on any path (an
     // accident guard on the session marker; lockdown_off::refuse_served).
     crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), KEY_SERVED)?;
+    // From the main menu (or typed bare) at a terminal: ask for the group
+    // instead of refusing. Without a terminal, --group stays required.
+    let groups = if groups.is_empty() && !json_output && interactive_allowed() {
+        let g = crate::prompt_line(GROUP_QUESTION)?;
+        let g = g.trim();
+        if g.is_empty() {
+            ui::say("  Nothing was made.");
+            return Ok(());
+        }
+        vec![g.to_string()]
+    } else {
+        groups
+    };
     let groups = key_groups(&groups)?;
     let uses = key_uses(uses, reusable)?;
     let now = now_utc_secs();

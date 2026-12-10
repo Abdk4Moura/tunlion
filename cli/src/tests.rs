@@ -2209,12 +2209,15 @@ fn a_device_with_no_identity_is_offered_both_ways_in() {
         !owner_verbs.contains(&"join"),
         "an owner is not claiming an invitation: {owner_verbs:?}"
     );
-    // A join key is for any device; its entry says so and never implies CI.
+    // A join key is for any device; its entry says so, never implies CI, and
+    // makes a join key (the `tlk_` token), not an invitation file.
     let key_entry = first_screen_actions(true, false, 1)
         .into_iter()
-        .find(|(_, v)| *v == "add --for runner")
-        .map(|(l, _)| l);
-    assert_eq!(key_entry, Some("Make a join key"));
+        .find(|(l, _)| *l == "Make a join key")
+        .map(|(_, v)| v);
+    assert_eq!(key_entry, Some("join-key create"));
+    // Whatever runs it, the verb parses as it stands on the list.
+    assert!(<crate::Cli as clap::Parser>::try_parse_from(["tunlion", "join-key", "create"]).is_ok());
 }
 
 /// Every product source under cli/src, recursively, as (path relative to the
