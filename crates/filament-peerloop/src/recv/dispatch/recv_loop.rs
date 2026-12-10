@@ -346,6 +346,7 @@ impl RecvLoop<'_> {
         self.l3_tick();
         self.expose_reload().await;
         self.state_ping();
+        self.owner_ask_push().await;
         Ok(())
     }
 }

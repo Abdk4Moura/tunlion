@@ -111,6 +111,17 @@
       ]
     },
     {
+      "path": "cli/tests/core-key-join-gates.sh",
+      "disposition": "required",
+      "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_KEY_BIN=target/release/join-key bash cli/tests/core-key-join-gates.sh",
+      "matrix": [
+        {
+          "platform": "linux",
+          "topology": "local-fixture"
+        }
+      ]
+    },
+    {
       "path": "cli/tests/core-receive-e2e-gates.sh",
       "disposition": "required",
       "entrypoint": "TUNLION_BIN=target/release/tunlion TUNLION_CORE_BIN=target/release/receive-code bash cli/tests/core-receive-e2e-gates.sh",

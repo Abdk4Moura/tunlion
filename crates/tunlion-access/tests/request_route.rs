@@ -6,8 +6,7 @@
 //! whose `target_owner` disagrees with it fails the test, so the two cannot
 //! drift apart silently.
 //!
-//! M2 is done when this passes with the `#[ignore]` removed
-//! (docs/requests-contract.md).
+//! Every row runs: the replay is M2's proof (docs/requests-contract.md).
 
 use serde_json::Value;
 use tunlion_access::requests::{route, AtHand, CredKind, Refusal, Route, RouteQuery, TargetUi};
@@ -88,7 +87,6 @@ fn at_hand(v: &Value) -> Vec<AtHand> {
 }
 
 #[test]
-#[ignore = "enabled by M2"]
 fn every_route_vector_row_routes_as_the_model() {
     let rows: Vec<Value> = serde_json::from_str(VECTORS).expect("parse proofs/request_route_vectors.json");
     assert_eq!(rows.len(), 8064, "the model's route grid");
@@ -124,7 +122,6 @@ fn every_route_vector_row_routes_as_the_model() {
 /// with the target's person, even under lockdown for files only), and a
 /// passkey at hand on a device that is not its person's primary.
 #[test]
-#[ignore = "enabled by M2"]
 fn the_routes_the_grid_does_not_cover() {
     let passkey = [AtHand { person: "person_a".into(), kind: CredKind::Passkey }];
     #[allow(clippy::too_many_arguments)]
@@ -152,4 +149,37 @@ fn the_routes_the_grid_does_not_cover() {
         route(&q(&passkey, "device_c", "device_e", "person_a", Some("device_a"), TargetUi::Headless, false, Verb::Files)),
         Route::OneTouch("device_c".into())
     );
+}
+
+/// REQ-SIGN, engine side: the one touch's order is the target owner's primary
+/// key first, then its passkeys; a primary key held somewhere other than its
+/// own primary is not at hand; and a route that is not one touch has no
+/// signing order. The client drops a failed or cancelled credential from
+/// `at_hand` and routes again.
+#[test]
+fn the_one_touch_signs_with_the_primary_key_first() {
+    use tunlion_access::requests::one_touch_order;
+
+    fn q<'a>(asker: &'a str, at_hand: &'a [AtHand]) -> RouteQuery<'a> {
+        RouteQuery {
+            at_hand,
+            asker,
+            target: "device_c",
+            target_owner: "person_a",
+            owner_primary: Some("device_a"),
+            target_ui: TargetUi::Headless,
+            lockdown: false,
+            verb: Verb::Files,
+        }
+    }
+
+    let primary = AtHand { person: "person_a".into(), kind: CredKind::Primary };
+    let passkey = AtHand { person: "person_a".into(), kind: CredKind::Passkey };
+    let other = AtHand { person: "person_b".into(), kind: CredKind::Passkey };
+    let creds = [passkey.clone(), primary.clone(), other];
+    assert_eq!(one_touch_order(&q("device_a", &creds)), vec![primary, passkey.clone()]);
+    // The primary key is at hand only on its own primary; the passkey stays.
+    assert_eq!(one_touch_order(&q("device_b", &creds)), vec![passkey]);
+    // No credential of the target owner at hand: the card goes to a person.
+    assert!(one_touch_order(&q("device_b", &[])).is_empty());
 }

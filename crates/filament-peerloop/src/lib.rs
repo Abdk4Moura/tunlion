@@ -67,6 +67,7 @@ pub mod authkey_access;
 pub mod own_enrol;
 #[cfg(feature = "dispatch")]
 pub mod pair;
+pub mod owner_ask;
 pub mod conn;
 pub mod consent;
 pub mod control;

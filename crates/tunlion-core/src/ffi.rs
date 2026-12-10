@@ -123,6 +123,46 @@ impl CoreSession {
         crate::owner_key::enrol(self.inner.config_dir(), &public_key, &words, signer.as_ref())
     }
 
+    /// "Ask my phone": every ask on this phone now (its cards, flood rows and
+    /// notifications), with every sentence built by the core. Cheap; the
+    /// service refetches it when `owner_ask_generation` moves.
+    pub fn owner_asks(&self, utc_offset_minutes: i32) -> Result<crate::OwnerAsks, CoreError> {
+        crate::owner_ask::asks(self.inner.config_dir(), utc_offset_minutes)
+    }
+
+    /// Moves whenever anything `owner_asks` returns changes. Poll it every 2 s.
+    pub fn owner_ask_generation(&self) -> u64 {
+        crate::owner_ask::generation(self.inner.config_dir())
+    }
+
+    /// The card or its notification for `ask_id` is on screen: the asker is
+    /// told its request is being shown.
+    pub fn mark_owner_ask_shown(&self, ask_id: String) -> Result<(), CoreError> {
+        crate::owner_ask::mark_shown(self.inner.config_dir(), &ask_id)
+    }
+
+    /// The person's answer to the card `ask_id`. `accept` with the number the
+    /// asker shows: the strong-biometric prompt (the card's title, sub and
+    /// detail), then the chip key signs exactly the asked change. A wrong
+    /// number or a decline: this phone's signed decline, no prompt. Blocking:
+    /// call it off the UI thread. `line` is the result to show, word for word.
+    pub fn answer_owner_ask(&self, ask_id: String, number: u8, accept: bool) -> Result<crate::OwnerAskAnswer, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_ask::answer(self.inner.config_dir(), &ask_id, number, accept, signer.as_ref())
+    }
+
+    /// The last 30 days of asks on this phone, newest first. Local only.
+    pub fn owner_ask_history(&self, utc_offset_minutes: i32) -> Result<Vec<crate::OwnerAskHistoryRow>, CoreError> {
+        crate::owner_ask::history(self.inner.config_dir(), utc_offset_minutes)
+    }
+
+    /// The flood row's freeze: the chip key signs `Freeze { device_key }`
+    /// after its prompt. Returns the result line to show.
+    pub fn owner_freeze_device(&self, device_key: String) -> Result<String, CoreError> {
+        let signer = self.signer()?;
+        crate::owner_ask::freeze_device(self.inner.config_dir(), &device_key, signer.as_ref())
+    }
+
     pub fn status(&self) -> Result<Status, CoreError> {
         self.inner.status()
     }
@@ -329,6 +369,31 @@ impl CoreSession {
         timeout: Option<u64>,
     ) -> Result<crate::CoreJoinResult, CoreError> {
         self.inner.join_code(code, name, timeout)
+    }
+
+    /// The person's answer to a join's `owner_consent` question. The app MUST
+    /// show that question word for word, with No as the default, and call
+    /// this only from the person's explicit choice: Yes gives the owner full
+    /// control of this device. `device_pub` is the join result's; an answer
+    /// for another join is refused. Yes lets this device take that owner's
+    /// mesh once it is enrolled; no forgets it.
+    pub fn answer_owner(&self, device_pub: String, yes: bool) -> Result<crate::OwnerAnswer, CoreError> {
+        self.inner.answer_owner(device_pub, yes)
+    }
+
+    /// Join a mesh with a join key (`tlk_...`), passed as bytes. The core
+    /// zeroizes its own copy; the binding layer's copies (UniFFI, JNA) are
+    /// not wiped, so the app should keep the key no longer than the call.
+    /// Returns the same result as [`Self::join_invitation`], with `expires`
+    /// the membership's end (0: none); a key join never carries an owner
+    /// question. Blocking; call off the UI thread.
+    pub fn join_with_key(
+        &self,
+        key: Vec<u8>,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<crate::CoreJoinResult, CoreError> {
+        self.inner.join_with_key(key, name, timeout)
     }
 
     /// The person's answer to a join's `owner_consent` question. The app MUST
