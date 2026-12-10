@@ -1,5 +1,10 @@
 //! User identity layer: SSH-CA shaped user-key over device-certs.
 pub mod enrollment;
+mod recovery_input;
+pub use recovery_input::{
+    check_recovery_phrase, normalize_recovery_input, recovery_words, PhraseProblem,
+    RECOVERY_QR_PREFIX, RECOVERY_WORD_COUNT,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use bip39::{Language, Mnemonic};
 use hkdf::Hkdf;
@@ -98,6 +103,19 @@ impl PendingIdentity {
     }
 }
 
+/// The identity seed a recovery phrase derives: the BIP39 parse (word list
+/// and checksum), exactly 12 words, then the recovery HKDF. One derivation for
+/// [`UserKey::restore`] and [`UserKey::public_key_for_phrase`].
+fn phrase_seed(phrase: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let mnemonic = Mnemonic::parse_in(Language::English, phrase)
+        .map_err(|_| anyhow!("recovery phrase is invalid"))?;
+    if mnemonic.word_count() != 12 {
+        bail!("recovery phrase must contain exactly 12 words");
+    }
+    let entropy = Zeroizing::new(mnemonic.to_entropy());
+    Ok(Zeroizing::new(recovery_seed(entropy.as_ref())?))
+}
+
 fn recovery_seed(entropy: &[u8]) -> Result<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(RECOVERY_KEY_DOMAIN), entropy);
     let mut seed = [0u8; 32];
@@ -147,13 +165,7 @@ impl UserKey {
         if path.exists() {
             bail!("a user identity already exists ({})", path.display());
         }
-        let mnemonic = Mnemonic::parse_in(Language::English, phrase)
-            .map_err(|_| anyhow!("recovery phrase is invalid"))?;
-        if mnemonic.word_count() != 12 {
-            bail!("recovery phrase must contain exactly 12 words");
-        }
-        let entropy = Zeroizing::new(mnemonic.to_entropy());
-        let seed = Zeroizing::new(recovery_seed(entropy.as_ref())?);
+        let seed = phrase_seed(phrase)?;
         let keypair = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
             .map_err(|_| anyhow!("failed to restore user identity key"))?;
         let mut encoded = Zeroizing::new(Vec::with_capacity(RECOVERY_SEED_PREFIX.len() + seed.len()));
@@ -163,6 +175,13 @@ impl UserKey {
             .write_secret(&path, &encoded)
             .with_context(|| format!("write restored identity to {}", path.display()))?;
         Ok(UserKey { keypair })
+    }
+
+    /// The public key `phrase` restores, touching no key store. Lets a caller
+    /// check which owner the words belong to before anything is written.
+    pub fn public_key_for_phrase(phrase: &str) -> Result<[u8; 32]> {
+        let seed = phrase_seed(phrase)?;
+        Ok(Self::from_seed(&seed)?.public_key_bytes())
     }
 
     /// Build a user key deterministically from a 32-byte seed, touching no

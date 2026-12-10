@@ -76,7 +76,7 @@ pub struct CoreInvitationReuse {
 }
 
 impl CoreInvitationReuse {
-    fn to_policy(self) -> Result<Reuse, CoreError> {
+    pub(crate) fn to_policy(self) -> Result<Reuse, CoreError> {
         if self.reusable {
             if self.max_uses.is_some() {
                 return Err(CoreError::Usage(

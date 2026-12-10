@@ -23,6 +23,8 @@ class Tunlion < Formula
 
   def install
     bin.install "tunlion"
+    # The security key helper, invoked from beside the CLI only (macOS, Linux).
+    bin.install "tunlion-fido"
     on_macos do
       # The Touch ID owner key's helper, invoked from beside the CLI only.
       bin.install "tunlion-touchid"
