@@ -101,18 +101,84 @@ pub fn record_inviter(config_dir: &Path, inviter: Inviter) -> Result<()> {
     Ok(())
 }
 
+/// A character never printed from a claim or a signed label: control (Cc),
+/// format (Cf), line and paragraph separators (Zl, Zp), private use (Co),
+/// noncharacters and unassigned planes (Cn, by range), and the Hangul fillers
+/// that render as nothing. Pure.
+pub fn hidden_char(c: char) -> bool {
+    let u = c as u32;
+    let r = |a: u32, b: u32| (a..=b).contains(&u);
+    c.is_control()
+        || matches!(u, 0x00AD | 0x034F | 0x061C | 0x06DD | 0x070F | 0x08E2 | 0x115F | 0x1160 | 0x180E | 0x3164)
+        || matches!(u, 0xFEFF | 0xFFA0 | 0x110BD | 0x110CD)
+        || r(0x0600, 0x0605)
+        || r(0x0890, 0x0891)
+        || r(0x200B, 0x200F)
+        || r(0x2028, 0x202E)
+        || r(0x2060, 0x206F)
+        || r(0xFFF9, 0xFFFB)
+        || r(0x13430, 0x1343F)
+        || r(0x1BCA0, 0x1BCA3)
+        || r(0x1D173, 0x1D17A)
+        || r(0xE0000, 0xE007F)
+        // private use
+        || r(0xE000, 0xF8FF)
+        || u >= 0xF0000
+        // noncharacters, and planes nothing is assigned in
+        || r(0xFDD0, 0xFDEF)
+        || (u & 0xFFFE) == 0xFFFE
+        || r(0x40000, 0xDFFFF)
+        || (r(0xE0080, 0xEFFFF) && !r(0xE0100, 0xE01EF))
+}
+
+/// At most this many combining marks are kept on one base character, so
+/// stacked marks cannot spill over the lines around a name.
+pub const MAX_MARKS: usize = 2;
+
+/// `raw` without hidden characters and with at most [`MAX_MARKS`] combining
+/// marks per base character. Pure.
+fn visible(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut marks = 0;
+    // Wide and blank-looking spaces read as one space, and a run of spaces
+    // as one, so a name cannot push the words after it out of sight.
+    let wide = |c: char| matches!(c as u32, 0x2000..=0x200A | 0x3000 | 0x2800);
+    for c in raw.chars().filter(|c| !hidden_char(*c)).map(|c| if wide(c) { ' ' } else { c }) {
+        if c == ' ' && out.ends_with(' ') {
+            continue;
+        }
+        if unicode_normalization::char::is_combining_mark(c) {
+            marks += 1;
+            if marks > MAX_MARKS {
+                continue;
+            }
+        } else {
+            marks = 0;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// The owner's name as the other side claims it, made safe to print in a
-/// prompt: control and format characters (escapes, carriage returns, bidi
-/// overrides, zero-width marks) removed, trimmed, at most 64 characters.
-/// Pure.
+/// prompt: hidden characters ([`hidden_char`]: escapes, carriage returns, bidi
+/// overrides, zero-width marks, line separators, tags, fillers) removed,
+/// combining marks capped, trimmed, at most 64 characters. Pure.
 pub fn claimed_name(raw: &str) -> String {
-    let format = |c: char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}');
-    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !format(*c)).collect();
+    let cleaned = visible(raw);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return "(unnamed)".to_string();
     }
     trimmed.chars().take(64).collect()
+}
+
+/// Whether a signed label or name prints exactly as it is: nothing hidden,
+/// no stacked marks, not padded, not empty, at most 64 characters. A signed
+/// object whose text fails this is never shown (and so never signed) by a
+/// phone: cleaning it would show something other than what is signed. Pure.
+pub fn shows_as_signed(raw: &str) -> bool {
+    !raw.is_empty() && raw.chars().count() <= 64 && raw.trim() == raw && visible(raw) == raw
 }
 
 /// Where the owner's name in the question comes from.
@@ -597,6 +663,28 @@ mod tests {
         assert!(q.contains("\"[2KTrusted[8m hiddenevil\""), "the name is printed as inert text, in quotes: {q:?}");
         assert_eq!(claimed_name(&"x".repeat(200)).chars().count(), 64);
         assert_eq!(claimed_name("\x1b\r"), "(unnamed)");
+            // Every hidden class the phone's card must not print.
+        for hidden in ['\u{2028}', '\u{2029}', '\u{061C}', '\u{00AD}', '\u{034F}', '\u{180E}', '\u{E0041}', '\u{115F}', '\u{3164}', '\u{E000}', '\u{FFFF}', '\u{50000}']
+        {
+            let name = format!("Mac{hidden}book");
+            assert_eq!(claimed_name(&name), "Macbook", "{:X}", hidden as u32);
+            assert!(!shows_as_signed(&name), "{:X}", hidden as u32);
+        }
+        // Stacked combining marks are capped at two per base.
+        let zalgo = format!("a{}b", "\u{0301}".repeat(30));
+        assert_eq!(claimed_name(&zalgo), "a\u{0301}\u{0301}b");
+        assert!(!shows_as_signed(&zalgo));
+        // Ordinary names pass unchanged, accents and scripts included.
+        for ok in ["Touch ID", "Pixel 9", "café", "Ana's phone", "\u{0645}\u{0631}\u{062D}\u{0628}\u{0627}", "\u{7814}\u{7A76}\u{6240}", "e\u{0301}"] {
+            assert!(shows_as_signed(ok), "{ok}");
+            assert_eq!(claimed_name(ok), ok);
+        }
+        assert!(!shows_as_signed(" padded"));
+        // Wide spaces and runs of spaces read as one space.
+        assert_eq!(claimed_name("Mac\u{3000}\u{2003}\u{2800}  book"), "Mac book");
+        assert!(!shows_as_signed("Touch\u{2003}ID"));
+        assert!(!shows_as_signed("Touch  ID"));
+        assert!(!shows_as_signed(""));
     }
 
     #[test]
