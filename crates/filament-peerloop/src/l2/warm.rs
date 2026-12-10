@@ -43,6 +43,14 @@ pub async fn open_stream(mux: &Arc<Mux>, rport: u16) -> Result<(u32, mpsc::Recei
     Ok((sid, rx))
 }
 
+/// The peer refused our open because the sid we chose is already live on its
+/// end (crossed opens on a link whose ends took the same sid role). That is
+/// bookkeeping, not the peer's answer about the target, so it reads as
+/// `Unavailable`: the link is kept and the client falls back to a fresh path.
+fn sid_in_use_on_peer(sid: u32) -> String {
+    format!("the peer already uses sid {sid:#x} on this link")
+}
+
 /// This end could not register a fresh sid for a new stream. That is local
 /// bookkeeping (the stream table refused the sid), NOT evidence about the
 /// link: nothing was sent, and the link may be carrying live sessions.
@@ -162,6 +170,9 @@ pub async fn open_stream_verified_reason(
         // on_close records the reason BEFORE it closes the pipe the verify
         // reads, so a refusal is always visible here.
         Err(e) => match mux.take_close_err(sid).await {
+            Some(reason) if reason == crate::l2::mux::SID_IN_USE => {
+                WarmOpen::Unavailable(sid_in_use_on_peer(sid))
+            }
             Some(reason) => WarmOpen::Refused(reason),
             None => WarmOpen::Dead(e),
         },
@@ -287,7 +298,11 @@ pub async fn open_pty_stream_verified(
             // flap (the mux entry dies with the link) -- fall back. Silent
             // close on a live link stays the legacy refusal.
             if let Some(reason) = mux.take_close_err(sid).await {
-                WarmPtyVerdict::Refused(reason)
+                if reason == crate::l2::mux::SID_IN_USE {
+                    WarmPtyVerdict::Unavailable(sid_in_use_on_peer(sid))
+                } else {
+                    WarmPtyVerdict::Refused(reason)
+                }
             } else if !mux.transport().is_alive() {
                 WarmPtyVerdict::LinkDead
             } else {

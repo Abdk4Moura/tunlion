@@ -52,6 +52,12 @@ pub fn is_l2_sid(sid: u32) -> bool {
     sid & L2_SID_BASE != 0
 }
 
+/// The refusal an acceptor sends when the peer's open names a sid already
+/// live on the link (for example our own stream on a mis-roled link, where
+/// both ends allocate from the same half). It says nothing about the target:
+/// the initiator should fall back, not report it as the peer's answer.
+pub const SID_IN_USE: &str = "sid in use";
+
 /// The role bit `alloc_sid` sets on the answerer's sids.
 const SID_ANSWERER_BIT: u32 = 0x4000_0000;
 
@@ -79,6 +85,11 @@ pub fn our_half_sid_opens() -> u64 {
 /// shells and forwards on such a link. It is logged and counted so mis-roled
 /// links are visible, and [`Mux`] never lets such a sid move this end's PTY
 /// watermark (see `note_pty_sid`), so it cannot fence our own allocations.
+///
+/// The cost on such a link: the peer's PTY sids get no reuse fence. A delayed
+/// duplicate `pty-open` after a detach can reattach, and a stale `l2-close`
+/// can close a later stream of ours on the same sid; data is never misrouted.
+/// [`our_half_sid_opens`] tracks how often this happens.
 pub fn note_inbound_sid(t: &dyn Transport, sid: u32, what: &str) {
     if is_l2_sid(sid) && !is_peer_sid(t, sid) {
         OUR_HALF_OPENS.fetch_add(1, Ordering::Relaxed);
@@ -180,6 +191,14 @@ pub struct Mux {
     /// retire every sid the other end could allocate (`0x8000_000x`), and an
     /// inbound sid in OUR half (a mis-roled or misbehaving peer) could do the
     /// same; neither can move it now.
+    ///
+    /// Known gap: on a link where both ends took the SAME sid role (the WebRTC
+    /// fallback answering a held offer, or the legacy role election), the
+    /// peer's PTY sids fall in our half and get no reuse fence. A delayed
+    /// duplicate `pty-open` after a detach can then reattach, and a stale
+    /// `l2-close` can close a later stream of ours that took the same sid.
+    /// Data is never misrouted to another stream. Such links are counted by
+    /// [`our_half_sid_opens`].
     pty_high_water: AtomicU32,
     /// Acceptor only: sids we have seen `l2-open` for and accepted, so a late
     /// duplicate open is ignored. (Initiator allocates, so it can't double-open.)
@@ -1373,7 +1392,7 @@ impl Mux {
                     self.accepted.lock().await.remove(&sid);
                     return OpenVerdict::Deny {
                         sid,
-                        err: "sid in use",
+                        err: SID_IN_USE,
                     };
                 };
                 OpenVerdict::Accept {
@@ -1771,6 +1790,54 @@ mod tests {
         let _poison = mux.register_pty_stream(0xBFFF_FFFF, "poison".into()).await.expect("pty");
         let (sid, _rx) = crate::l2::open_stream(&mux, 22).await.expect("opens");
         assert_eq!(sid, L2_SID_BASE);
+    }
+
+    /// A peer's "sid in use" close is crossed-open bookkeeping, not its answer
+    /// about the target: the warm open reads it as `Unavailable` (the link is
+    /// kept and the client falls back). Any other close reason stays a
+    /// definitive refusal.
+    #[tokio::test]
+    async fn a_peer_sid_in_use_close_falls_back_instead_of_refusing() {
+        async fn open_answered_with(reason: &'static str) -> crate::l2::WarmOpen {
+            let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+            let m = mux.clone();
+            tokio::spawn(async move {
+                // The open allocates L2_SID_BASE first; answer it with `reason`.
+                while !m.has_stream(L2_SID_BASE).await {
+                    tokio::task::yield_now().await;
+                }
+                m.on_close(L2_SID_BASE, Some(reason)).await;
+            });
+            crate::l2::open_stream_verified_reason(&mux, 22, Duration::from_secs(5)).await
+        }
+        let v = open_answered_with(SID_IN_USE).await;
+        assert!(matches!(v, crate::l2::WarmOpen::Unavailable(_)), "falls back");
+        assert!(crate::daemon_ctl::warm_open_keeps_link(&v));
+        let v = open_answered_with("connection refused").await;
+        assert!(matches!(v, crate::l2::WarmOpen::Refused(ref r) if r == "connection refused"));
+
+        #[cfg(unix)]
+        {
+            async fn pty_answered_with(reason: &'static str) -> crate::l2::WarmPtyVerdict {
+                let mux = Mux::new(MockTransport::new(), Arc::new(NoHost));
+                let m = mux.clone();
+                tokio::spawn(async move {
+                    while !m.has_stream(L2_SID_BASE).await {
+                        tokio::task::yield_now().await;
+                    }
+                    m.on_close(L2_SID_BASE, Some(reason)).await;
+                });
+                crate::l2::open_pty_stream_verified(
+                    &mux, "s", 80, 24, "xterm", "", None, Duration::from_secs(5),
+                )
+                .await
+            }
+            let v = pty_answered_with(SID_IN_USE).await;
+            assert!(matches!(v, crate::l2::WarmPtyVerdict::Unavailable(_)), "falls back");
+            assert!(crate::daemon_ctl::warm_pty_keeps_link(&v));
+            let v = pty_answered_with("shell not allowed").await;
+            assert!(matches!(v, crate::l2::WarmPtyVerdict::Refused(_)));
+        }
     }
 
     /// The daemon drops a warm link only when it failed to deliver. A refusal
