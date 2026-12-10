@@ -318,6 +318,19 @@ impl CoreSession {
         self.inner.join_invitation(bytes, name, timeout)
     }
 
+    /// Join a mesh with a join key (`tlk_...`), passed as bytes so the app
+    /// can wipe its copy. Returns the same result as [`Self::join_invitation`];
+    /// a key join never carries an owner question. Blocking; call off the UI
+    /// thread.
+    pub fn join_with_key(
+        &self,
+        key: Vec<u8>,
+        name: String,
+        timeout: Option<u64>,
+    ) -> Result<crate::CoreJoinResult, CoreError> {
+        self.inner.join_with_key(key, name, timeout)
+    }
+
     /// The person's answer to a join's `owner_consent` question. The app MUST
     /// show that question word for word, with No as the default, and call
     /// this only from the person's explicit choice: Yes gives the owner full
