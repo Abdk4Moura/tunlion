@@ -2209,6 +2209,12 @@ fn a_device_with_no_identity_is_offered_both_ways_in() {
         !owner_verbs.contains(&"join"),
         "an owner is not claiming an invitation: {owner_verbs:?}"
     );
+    // A join key is for any device; its entry says so and never implies CI.
+    let key_entry = first_screen_actions(true, false, 1)
+        .into_iter()
+        .find(|(_, v)| *v == "add --for runner")
+        .map(|(l, _)| l);
+    assert_eq!(key_entry, Some("Make a join key"));
 }
 
 /// Every product source under cli/src, recursively, as (path relative to the
