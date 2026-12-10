@@ -158,7 +158,7 @@ runs:
           [cli/tests/core-invitation-join-gates.sh]=4
           # 6: K0 bad keys refused, K1 join, K2 key never printed or stored,
           # K5 the owner's record, K3 joiner state, K4 a second join refused.
-          [cli/tests/core-key-join-gates.sh]=6
+          [cli/tests/core-key-join-gates.sh]=15
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).

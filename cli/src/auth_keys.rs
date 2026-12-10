@@ -167,6 +167,10 @@ pub(crate) fn touch_id_only(auth: &OwnerAuthArgs) -> bool {
     auth.phrase_file.is_none() && auth.assertion_file.is_none() && !auth.owner_device
 }
 
+/// What `join-key create` asks at a terminal when no --group was given.
+pub(crate) const GROUP_QUESTION: &str =
+    "  Which group does a device that joins with this key go into? (for example laptops; Enter to cancel): ";
+
 /// `tunlion join-key create`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn key_create_cmd(
@@ -181,6 +185,19 @@ pub(crate) async fn key_create_cmd(
     // A served shell or exec never makes a join key, on any path (an
     // accident guard on the session marker; lockdown_off::refuse_served).
     crate::lockdown_off::served_refusal(crate::lockdown_off::served_marked(), KEY_SERVED)?;
+    // From the main menu (or typed bare) at a terminal: ask for the group
+    // instead of refusing. Without a terminal, --group stays required.
+    let groups = if groups.is_empty() && !json_output && interactive_allowed() {
+        let g = crate::prompt_line(GROUP_QUESTION)?;
+        let g = g.trim();
+        if g.is_empty() {
+            ui::say("  Nothing was made.");
+            return Ok(());
+        }
+        vec![g.to_string()]
+    } else {
+        groups
+    };
     let groups = key_groups(&groups)?;
     let uses = key_uses(uses, reusable)?;
     let now = now_utc_secs();
@@ -513,9 +530,18 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         )?;
         if !json_output {
             ui::say("  already a member of this key's mesh; the join key is not needed");
+            // A temporary member with no open ask may still ask, once more,
+            // to be one of the owner's devices (after an expiry or a decline).
+            if still_temporary_unasked(&config_dir) && ask_mine()? {
+                file_mine(&config_dir);
+            }
         }
         return Ok(());
     }
+    // The join-time choice: one of my devices, or temporary. Asked only of a
+    // person at a terminal, before anything is sent; Enter, a pipe and
+    // `--json` are temporary, as a key join always was.
+    let mine = !json_output && ask_mine()?;
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
     // No key, device or mesh ID in this output: `up` runs in CI logs. `status
     // --json` names them for a caller that needs them.
@@ -543,12 +569,77 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
             outcome.groups.join(", "),
             if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
         ));
+        if mine {
+            file_mine(&config_dir);
+        }
     }
     Ok(())
 }
 
+/// The join-time choice, only with a person at the prompt: one of my devices
+/// or temporary. Enter picks Temporary, as a key join always was; Esc too.
+fn ask_mine() -> Result<bool> {
+    if !crate::policy::interactive_allowed() {
+        return Ok(false);
+    }
+    let items = mine_choices();
+    let picked = crate::codeentry::pick_opts(MINE_HEADER, &items, crate::codeentry::PickOpts { initial: 1, ..Default::default() })
+        .context("the join-time choice")?;
+    match picked {
+        crate::codeentry::Picked::Item(i) => Ok(i == 0),
+        crate::codeentry::Picked::Interrupted => crate::exit_codes::interrupted_exit(crate::exit_codes::INTERRUPTED),
+        _ => Ok(false),
+    }
+}
+
+/// The join-time choice's heading.
+const MINE_HEADER: &str = "THIS DEVICE IS";
+
+/// The join-time choice's two answers, in this order: one of my devices,
+/// then Temporary (the default). Pure.
+fn mine_choices() -> Vec<String> {
+    vec![
+        "One of my devices \u{b7} once the owner approves it, asked on their phone first".to_string(),
+        "Temporary \u{b7} a member of the key's groups only".to_string(),
+    ]
+}
+
+/// Whether this device is a temporary member with no join ask waiting.
+fn still_temporary_unasked(config_dir: &std::path::Path) -> bool {
+    use filament_peerloop::join_mine::{mine, AskState};
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
+    let now = now_utc_secs();
+    let temporary = !filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &me, now)
+        && !filament_peerloop::authkey_access::is_self_ephemeral_key_joined(ps.store(), &me, ps.local_state(), now);
+    temporary && !matches!(mine(config_dir, now), Some((_, AskState::Waiting | AskState::Approved)))
+}
+
+/// File the ask to be one of the owner's devices and say what happens next.
+/// The join itself already succeeded, so a refusal here is said, not an
+/// error: the device stays temporary.
+fn file_mine(config_dir: &std::path::Path) {
+    match filament_peerloop::join_mine::file(config_dir, now_utc_secs()) {
+        Ok(filed) => ui::say(&format!("  {}", filament_peerloop::join_mine::words::waiting(&filed))),
+        Err(e) => ui::say(&format!("  {e:#}. This device stays temporary.")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_join_time_choice_offers_mine_then_temporary_and_enter_is_temporary() {
+        let items = super::mine_choices();
+        assert_eq!(items.len(), 2);
+        assert!(items[0].starts_with("One of my devices"), "{items:?}");
+        assert!(items[0].contains("owner approves"), "{items:?}");
+        assert!(items[1].starts_with("Temporary"), "{items:?}");
+        // `ask_mine` opens the picker on row 1: Enter alone keeps a key join
+        // temporary, as it always was.
+        let src = include_str!("auth_keys.rs").replace("\r\n", "\n");
+        assert!(src.contains(concat!("PickOpts { initial", ": 1,")), "Enter must pick Temporary");
+    }
+
     use super::*;
 
     /// Without a terminal, Touch ID is the only signer unless the command

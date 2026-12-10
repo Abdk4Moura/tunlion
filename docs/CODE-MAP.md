@@ -24,6 +24,7 @@ The root `Cargo.toml` defines a single workspace covering `cli` and all crates u
 | `crates/tunlion-lan` | LAN discovery beacons, mDNS/local sweep, and LAN pairing records. |
 | `crates/tunlion-objects` | Signed CBOR object model, chains, store, and gossip sync. |
 | `crates/tunlion-owner-proof` | Owner identity proofs, phrase derivation, and WebAuthn helpers. |
+| `crates/tunlion-client` | Client calls to the running daemon over its local control socket. |
 | `crates/secret-write` | Safe atomic writes for private keys and secret material. |
 
 ## Top-level directories

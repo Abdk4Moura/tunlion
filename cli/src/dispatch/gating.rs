@@ -24,6 +24,8 @@ pub(crate) fn json_supported(cmd: &Cmd) -> bool {
             | Cmd::Devices { action: None, .. }
             | Cmd::Skill { .. }
             | Cmd::Requests { action: None }
+            // Only a join ask's approval answers in JSON (join_mine_cmd).
+            | Cmd::Requests { action: Some(crate::cli_def::RequestsAction::Approve { .. }) }
             | Cmd::Setup { .. }
             | Cmd::Owner { .. }
             | Cmd::Pending { .. }

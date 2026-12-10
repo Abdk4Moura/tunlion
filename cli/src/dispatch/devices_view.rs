@@ -191,6 +191,19 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
         })
         .collect();
     let mut arr = arr;
+    // The owner's devices known only by their signed Enrol (no record): the
+    // row names its key, and how it is a member.
+    let enrolled = crate::device_names::enrolled_members_here();
+    for row in arr.iter_mut() {
+        let Some(n) = row["name"].as_str().map(str::to_string) else { continue };
+        if by_name.contains_key(n.as_str()) {
+            continue;
+        }
+        if let Some(d) = enrolled.iter().find(|d| filament_peerloop::petname::key_name(d) == n) {
+            row["key"] = json!(hex::encode(d));
+            row["membership"] = json!({ "by": "owner" });
+        }
+    }
     arr.extend(key_member_rows(&records, warm));
     arr
 }

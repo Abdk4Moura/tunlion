@@ -2209,12 +2209,15 @@ fn a_device_with_no_identity_is_offered_both_ways_in() {
         !owner_verbs.contains(&"join"),
         "an owner is not claiming an invitation: {owner_verbs:?}"
     );
-    // A join key is for any device; its entry says so and never implies CI.
+    // A join key is for any device; its entry says so, never implies CI, and
+    // makes a join key (the `tlk_` token), not an invitation file.
     let key_entry = first_screen_actions(true, false, 1)
         .into_iter()
-        .find(|(_, v)| *v == "add --for runner")
-        .map(|(l, _)| l);
-    assert_eq!(key_entry, Some("Make a join key"));
+        .find(|(l, _)| *l == "Make a join key")
+        .map(|(_, v)| v);
+    assert_eq!(key_entry, Some("join-key create"));
+    // Whatever runs it, the verb parses as it stands on the list.
+    assert!(<crate::Cli as clap::Parser>::try_parse_from(["tunlion", "join-key", "create"]).is_ok());
 }
 
 /// Every product source under cli/src, recursively, as (path relative to the
@@ -5408,8 +5411,11 @@ fn every_fleet_proof_verify_site_is_listed_and_refuses_the_own_key() {
         ("crates/filament-peerloop/src/recv/dispatch/handlers/control_fleet.rs", announce, 1, Some("is_own_device(")),
         // One-shot FleetSession hello verdict.
         ("crates/filament-fleet/src/session.rs", hello, 1, Some("own_device")),
-        // Inside verify_hello itself: the hello's own announce.
-        ("crates/filament-fleet/src/lib.rs", announce, 1, None),
+        // Inside verify_hello itself: the hello's own announce; and in
+        // other_owner_hello, which admits nothing (it only names the key a hello
+        // proved on its link, for the access-mesh vouching lookup, asked only
+        // for another owner's hello, so never this device's own key).
+        ("crates/filament-fleet/src/lib.rs", announce, 2, None),
         // Test-only occurrences.
         ("crates/filament-peerloop/src/recv/fleet_rv.rs", announce, 1, None),
         ("crates/filament-overlay/src/lib.rs", announce, 3, None),
@@ -5518,7 +5524,7 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     assert_eq!(
         owner,
         vec![
-            "send", "receive", "add", "mount", "devices", "add --for", "add --for runner",
+            "send", "receive", "add", "mount", "devices", "add --for", "join-key create",
             "add --withdraw", "up --install", "set", "id",
         ]
     );
