@@ -64,6 +64,9 @@ jobs:
     # empty and sccache stays on the Actions cache backend, as before; the
     # two backends are never on together.
     env:
+      # Linux builds the thin-LTO gate profile (same optimisation as release,
+      # no debug assertions); macOS and Windows keep the release profile.
+      CAP_PROFILE: ${{ matrix.os == 'ubuntu-latest' && 'gate' || 'release' }}
       SCCACHE_GHA_ENABLED: ${{ secrets.SCCACHE_R2_BUCKET == '' && 'true' || 'false' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_R2_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_R2_ENDPOINT }}
@@ -188,29 +191,29 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            target/release/.fingerprint/
-            target/release/deps/
-            target/release/build/
-            target/release/libtunlion_cli*
-          key: ${{ runner.os }}-target-${{ hashFiles('Cargo.lock') }}
+            target/${{ env.CAP_PROFILE }}/.fingerprint/
+            target/${{ env.CAP_PROFILE }}/deps/
+            target/${{ env.CAP_PROFILE }}/build/
+            target/${{ env.CAP_PROFILE }}/libtunlion_cli*
+          key: ${{ runner.os }}-target-${{ matrix.os == 'ubuntu-latest' && 'gate-' || '' }}${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-target-
+            ${{ runner.os }}-target-${{ matrix.os == 'ubuntu-latest' && 'gate-' || '' }}
       - name: Cache target dir (deps + fingerprints) (restore only on PRs)
         if: github.event_name == 'pull_request'
         uses: actions/cache/restore@v4
         with:
           path: |
-            target/release/.fingerprint/
-            target/release/deps/
-            target/release/build/
-            target/release/libtunlion_cli*
-          key: ${{ runner.os }}-target-${{ hashFiles('Cargo.lock') }}
+            target/${{ env.CAP_PROFILE }}/.fingerprint/
+            target/${{ env.CAP_PROFILE }}/deps/
+            target/${{ env.CAP_PROFILE }}/build/
+            target/${{ env.CAP_PROFILE }}/libtunlion_cli*
+          key: ${{ runner.os }}-target-${{ matrix.os == 'ubuntu-latest' && 'gate-' || '' }}${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-target-
+            ${{ runner.os }}-target-${{ matrix.os == 'ubuntu-latest' && 'gate-' || '' }}
 
       - name: Build tunlion (test-hooks)
         working-directory: cli
-        run: cargo build --features test-hooks --release
+        run: cargo build --features test-hooks --profile ${{ env.CAP_PROFILE }}
         env:
           RUST_MIN_STACK: 8388608
           CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'sccache' || '' }}
@@ -255,7 +258,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           TUNLION_SKIP_BUILD: "1"
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+          TUNLION_BIN: ${{ github.workspace }}/target/${{ env.CAP_PROFILE }}/tunlion
           TUNLION_TEST_SERVER: http://127.0.0.1:8077
         run: |
           set -euo pipefail
@@ -646,10 +649,10 @@ jobs:
           # opposite here and briefly declared every macOS harness green
           # invalid; it was wrong and the greens were always valid.
           if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo test --features test-hooks --release --test capability_harness \
+            cargo test --features test-hooks --profile ${{ env.CAP_PROFILE }} --test capability_harness \
               -- --nocapture --test-threads=1 2>&1 | tee /tmp/harness-macos.log
           else
-            cargo test --features test-hooks --release --test capability_harness \
+            cargo test --features test-hooks --profile ${{ env.CAP_PROFILE }} --test capability_harness \
               -- --nocapture --test-threads=1
           fi
         env:
@@ -677,7 +680,7 @@ jobs:
         shell: bash
         run: bash cli/tests/expiry-race-gates.sh
         env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+          TUNLION_BIN: ${{ github.workspace }}/target/${{ env.CAP_PROFILE }}/tunlion
         timeout-minutes: 6
 
       - name: Loop-stall exit gate (Linux)
@@ -685,7 +688,7 @@ jobs:
         shell: bash
         run: bash cli/tests/loop-stall-exit-gates.sh
         env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+          TUNLION_BIN: ${{ github.workspace }}/target/${{ env.CAP_PROFILE }}/tunlion
         timeout-minutes: 6
 
       # The launch line, end to end: `tunlion add --allow shell --expires ...`
@@ -729,7 +732,7 @@ jobs:
           set -euo pipefail
           TA_OUT="$RUNNER_TEMP/temporary-access" node frontend/tests/temporary-access.spec.cjs
         env:
-          TUNLION_BIN: ${{ github.workspace }}/target/release/tunlion
+          TUNLION_BIN: ${{ github.workspace }}/target/${{ env.CAP_PROFILE }}/tunlion
         timeout-minutes: 12
       - name: Temporary access evidence
         if: always() && runner.os == 'Linux'
@@ -762,7 +765,7 @@ jobs:
           bash runner/sim/relay_upgrade_test.sh
           echo "relay upgrade gate took $(( $(date +%s) - t0 ))s"
         env:
-          FILJOB_BIN: ${{ github.workspace }}/target/release/tunlion
+          FILJOB_BIN: ${{ github.workspace }}/target/${{ env.CAP_PROFILE }}/tunlion
           TUNLION_REQUIRE_TURN: "1"
         timeout-minutes: 10
 
