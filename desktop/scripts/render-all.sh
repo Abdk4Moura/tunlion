@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Render every window state in light and dark and check them, the way CI does.
+#
+#   desktop/scripts/render-all.sh OUT_DIR [path/to/tunlion-popover]
+#
+# The binary must be built with `--features renders`. Names are
+# OUT_DIR/<state, / as ->-<theme>.png. Exits non-zero if a render fails or
+# check-renders rejects one.
+set -euo pipefail
+out=${1:?usage: render-all.sh OUT_DIR [tunlion-popover]}
+bin=${2:-$(dirname "$0")/../target/debug/tunlion-popover}
+mkdir -p "$out"
+# `--states --window` prints "STATE live" or "STATE preview" (a state whose
+# command has not landed renders only with --preview).
+while read -r state kind; do
+    extra=()
+    [ "$kind" = preview ] && extra=(--preview)
+    for theme in light dark; do
+        "$bin" --window --state "$state" "${extra[@]}" --png "$out/${state//\//-}-$theme.png" --theme "$theme" >/dev/null
+    done
+done < <("$bin" --states --window | grep '/')
+python3 "$(dirname "$0")/check-renders.py" --window "$out"
