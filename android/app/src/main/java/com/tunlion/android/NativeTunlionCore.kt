@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import uniffi.tunlion_core.ActionKind as NativeActionKind
 import uniffi.tunlion_core.CapabilityReceipt as NativeCapabilityReceipt
 import uniffi.tunlion_core.CoreException
+import uniffi.tunlion_core.CoreJoinAs as NativeJoinAs
 import uniffi.tunlion_core.CoreSession
 import uniffi.tunlion_core.DeviceAccess as NativeDeviceAccess
 import uniffi.tunlion_core.DevicePolicy as NativeDevicePolicy
@@ -82,7 +83,10 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         val history = receivedFiles()
         try { publishInbox() } catch (_: java.io.IOException) { /* The publication error is included in this snapshot. */ }
         cached = CoreStatus(statusLoaded = true,
-            identityLoaded = snapshot.fingerprint != null || devices.isNotEmpty(),
+            // A joined phone has no owner fingerprint and, right after joining, no devices:
+            // the core's membership says it is set up.
+            identityLoaded = identityLoadedFrom(snapshot.fingerprint, membership(snapshot.membership), devices.isNotEmpty()),
+            membership = membership(snapshot.membership),
             deviceName = Build.MODEL,
             fingerprint = snapshot.fingerprint, engineLinked = true,
             engineRunning = EngineState.phase.value == EnginePhase.AVAILABLE && snapshot.engine == NativeEngineState.RUNNING,
@@ -96,6 +100,12 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
                 CoreTransfer(it.optString("file"), it.optString("direction") == "in", it.optBoolean("ok"), history.saved(it))
             })
         cached
+    }
+
+    private fun membership(m: uniffi.tunlion_core.Membership) = when (m) {
+        uniffi.tunlion_core.Membership.NONE -> CoreMembership.NONE
+        uniffi.tunlion_core.Membership.JOINED -> CoreMembership.JOINED
+        uniffi.tunlion_core.Membership.MEMBER -> CoreMembership.MEMBER
     }
 
     override suspend fun prepareIdentity(): String = withContext(Dispatchers.IO) {
@@ -120,6 +130,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
         if (EngineState.phase.value != EnginePhase.OFF) return@guarded CoreResult.Failure(CoreErrorKind.DENIED,
             "Confirm the receiver is off before restarting it.")
         EngineState.phase.value = EnginePhase.STARTING
+        // The person's choice: an update or a reboot brings it back (AvailabilityRestart).
+        AvailabilityChoice.set(context, true)
         try {
             ContextCompat.startForegroundService(context, Intent(context, AvailabilityService::class.java))
             EngineState.phase.first { it == EnginePhase.AVAILABLE || it == EnginePhase.FAILED || it == EnginePhase.OFF }
@@ -135,6 +147,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
     }
 
     override suspend fun stop(): CoreResult = guarded {
+        AvailabilityChoice.set(context, false)
         if (EngineState.phase.value == EnginePhase.OFF) {
             withContext(Dispatchers.IO) { session.stop() }
             EngineState.error = null
@@ -204,6 +217,49 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
         }
     }
+
+    override val canJoinWithKey: Boolean get() = true
+    // The core takes One of my devices or Temporary for a key join (CoreJoinAs).
+    override val joinAsChoice: Boolean get() = true
+
+    override suspend fun joinWithKey(key: ByteArray, name: String): CoreJoinOutcome = joinWithKey(key, name, JoinAs.TEMPORARY)
+
+    /** Off the UI thread (runTransfer); the key bytes are wiped here once the core has its copy. */
+    override suspend fun joinWithKey(key: ByteArray, name: String, joinAs: JoinAs?): CoreJoinOutcome {
+        var devicePub = ""
+        var approval: CoreJoinApproval? = null
+        val result = try {
+            runTransfer {
+                try {
+                    val joined = session.joinWithKey(key, name, null,
+                        if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY)
+                    devicePub = joined.devicePub
+                    approval = joined.approval?.let(::approvalOf)
+                    CoreResult.Success
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: CoreException) { coreFailure(error) }
+            }
+        } finally { key.fill(0) }
+        return when (result) {
+            CoreResult.Success -> approval?.let { CoreJoinOutcome.AwaitingApproval(devicePub, it) }
+                ?: CoreJoinOutcome.Joined(null, devicePub)
+            is CoreResult.Failure -> CoreJoinOutcome.Failed(result)
+        }
+    }
+
+    override suspend fun joinApproval(): CoreJoinApproval? = withContext(Dispatchers.IO) {
+        session.joinApproval()?.let(::approvalOf)
+    }
+
+    private fun approvalOf(a: uniffi.tunlion_core.JoinApproval) = CoreJoinApproval(
+        number = a.number.toInt(), deviceShort = a.deviceShort, expiresAt = a.expiresAt.toLong(),
+        state = when (a.state) {
+            uniffi.tunlion_core.JoinApprovalState.WAITING -> CoreApprovalState.WAITING
+            uniffi.tunlion_core.JoinApprovalState.APPROVED -> CoreApprovalState.APPROVED
+            uniffi.tunlion_core.JoinApprovalState.DECLINED -> CoreApprovalState.DECLINED
+            uniffi.tunlion_core.JoinApprovalState.EXPIRED -> CoreApprovalState.EXPIRED
+            uniffi.tunlion_core.JoinApprovalState.CLOSED -> CoreApprovalState.CLOSED
+        }, line = a.line)
 
     /** Only an explicit yes records the inviter; a no forgets it. The core decides what is recorded. */
     override suspend fun pendingOwnerConsent(): CorePendingConsent? = withContext(Dispatchers.IO) {
@@ -521,7 +577,8 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             canSendFiles = actions.any { it.kind == CoreActionKind.SEND && isEffective(it.state) },
             canOpenShell = actions.any { it.kind == CoreActionKind.TERMINAL && isEffective(it.state) },
             relationship = mapRelationship(access.relationship),
-            expiry = access.expiresAt?.let { instantText(it.toLong()) },
+            // W7 words, never an ISO timestamp: the row reads "access ends Wed 13 Jan 2027 08:50".
+            expiry = access.expiresAt?.let { "access ends " + whenWords(it.toLong()) },
             revoked = access.revoked,
             actions = actions,
         )

@@ -4164,6 +4164,7 @@ dependencies = [
  "tar",
  "tokio",
  "tunlion-access",
+ "tunlion-client",
  "tunlion-fleet",
  "tunlion-lan",
  "tunlion-objects",
@@ -4190,6 +4191,15 @@ dependencies = [
  "hex",
  "serde_json",
  "sha2 0.11.0",
+]
+
+[[package]]
+name = "tunlion-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

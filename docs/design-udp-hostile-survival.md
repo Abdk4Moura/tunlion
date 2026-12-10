@@ -243,7 +243,7 @@ exactly where it is most used. So:
   | Pairing (PAKE) | `confirm_mac` (folded alongside the sorted fingerprints) |
   | Reconnect — PAKE path | `possession_msg` `binding_value` (currently `cmv`) |
   | Reconnect — introduce path | `possession_msg` `binding_value` (currently receiver nonce) |
-  | Auth-key enrollment | the daemon-held challenge nonce |
+  | Join-key enrollment | the daemon-held challenge nonce |
 
 Four invariants, each of which we have been bitten by in a different form:
 

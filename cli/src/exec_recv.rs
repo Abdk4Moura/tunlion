@@ -493,6 +493,7 @@ mod tests {
             let out = crate::platform::command(std::env::current_exe().unwrap())
                 .args([NAME, "--exact", "--test-threads=1", "--nocapture"])
                 .env(CHILD, "1")
+                .env("TUNLION_TEST_SUBPROCESS", "1")
                 .env("TUNLION_CONFIG_DIR", &dir)
                 .output()
                 .unwrap();

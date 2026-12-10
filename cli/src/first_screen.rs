@@ -85,13 +85,14 @@ fn rarer_actions(owner: bool) -> Vec<(&'static str, &'static str)> {
             ("Open files on another device", "mount"),
             ("See my devices", "devices"),
             ("Invite with a file they claim later", "add --for"),
-            // A join key is a THIRD thing, not pairing: nobody is there to
-            // consent live, so the device that uses it joins on its own and
-            // holds a temporary key (a runner, a server, a borrowed machine;
-            // a laptop that joins this way is temporary too, not one of
-            // `mine`). Named for what it makes, never as if it were for CI
-            // alone.
-            ("Make a join key", "add --for runner"),
+            // A join key is a THIRD thing, not pairing: it lets any device
+            // (your laptop, a server, a runner) join with no one at it. Whether
+            // that device becomes one of yours (once the owner approves) or a
+            // temporary one is chosen at join, not by the key: `up` with a
+            // `tlk_` key asks. The entry makes exactly that key (`join-key
+            // create` asks for the group at a terminal), never an invitation
+            // file; those stay under "Invite with a file they claim later".
+            ("Make a join key", "join-key create"),
             // The way back from the two entries above: an invitation file that
             // leaked stays claimable until it runs out, unless withdrawn.
             ("Withdraw an invitation", "add --withdraw"),

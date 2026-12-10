@@ -20,8 +20,10 @@
 
 mod host;
 mod devices;
+mod engine_log;
 mod enrollment;
 mod join_codes;
+mod join_mine;
 mod lifecycle;
 mod recovery;
 mod link;
@@ -48,6 +50,7 @@ pub use join_codes::{
     JoinCode, JoinCodeKind, JoinCodeRequest, JoinCodeState, JoinCodeStatus, JoinedDevice,
     OwnerProofStep, MAX_WAIT_SECS, OWN_DEVICE_DEFAULT_SECS, SHORT_DEFAULT_SECS,
 };
+pub use join_mine::{CoreJoinAs, JoinApproval, JoinApprovalState, JoinAskAnswer, JoinAskCard, JoinAskResult};
 pub use recovery::{RecoveryPhraseCheck, RecoveryPhraseProblem, RestoreReceipt};
 pub use link::{DeviceFacts, LinkProbe};
 pub use lifecycle::{
@@ -70,7 +73,7 @@ use filament_id::{user_key_path, KeyStore, PendingIdentity, UserKey};
 use filament_peerloop::driver::{
     Cancellation, DriverOutcome, Engine, Readiness, ReadyWatch, StopError,
 };
-use filament_peerloop::host::{HostServices, LogSink, NoLog};
+use filament_peerloop::host::{HostServices, LogSink};
 use filament_peerloop::present::NoScreen;
 use filament_peerloop::recv::dispatch::{drive, DispatchFailure, DispatchFailureKind, RecvCleanup};
 use filament_peerloop::recv::identity::IdentityService;
@@ -389,6 +392,25 @@ impl OneShotArgs {
     }
 }
 
+/// Bootstrap this device's internal identity for a mutation, except on a
+/// device that joined a mesh with a join key and holds no identity: it stays
+/// without one, as the CLI's `up` serves such a device. Minting one there made
+/// the device the owner of a fleet of its own, so every fleet hello from the
+/// mesh's owner devices named "another owner" and the link was dropped: no
+/// presence, and no join ask ever reached the owner.
+pub(crate) fn ensure_identity_unless_key_joined(dir: &Path, store: &DeviceStore) -> Result<(), CoreError> {
+    if key_joined_without_identity(dir, store) {
+        return Ok(());
+    }
+    store.ensure_identity_on_mutation().map_err(id_err)
+}
+
+/// Whether this device is in an access mesh (joined with a key) and holds no
+/// owner key and no certificate.
+fn key_joined_without_identity(dir: &Path, store: &DeviceStore) -> bool {
+    filament_peerloop::access_store::PersistentAccessStore::exists(dir) && !store.has_identity()
+}
+
 /// Validate and normalize a receive claim exactly like the CLI's code entry:
 /// a well-formed claim is words followed by a trailing 3-5 digit nameplate
 /// (`brave-otter-ruby-3141`). Malformed input never reaches the network.
@@ -547,6 +569,36 @@ pub enum EngineState {
 pub struct Status {
     pub fingerprint: Option<String>,
     pub engine: EngineState,
+    /// What this device is part of, from its own stores: a joined device has
+    /// no owner fingerprint, so this, not `fingerprint`, says it is set up.
+    pub membership: Membership,
+}
+
+/// Where this device stands, read from its own stores only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Membership {
+    /// Nothing yet: no owner identity, no certificate, no mesh.
+    None,
+    /// It joined: it holds a device certificate from an owner, but has not
+    /// taken that owner's mesh (yet, or as a person's device).
+    Joined,
+    /// It holds a mesh: its access store is set up (its own, or one it
+    /// adopted as an owner's device).
+    Member,
+}
+
+/// [`Membership`] from the stores in `dir`. Reads only.
+pub(crate) fn membership_in(dir: &std::path::Path) -> Membership {
+    use filament_peerloop::access_store::PersistentAccessStore;
+    let set_up = PersistentAccessStore::has_files(dir)
+        && PersistentAccessStore::open(dir).map(|ps| ps.local_state().setup_complete).unwrap_or(false);
+    if set_up {
+        return Membership::Member;
+    }
+    if DeviceStore::open(dir).local_cert_owner().is_some() {
+        return Membership::Joined;
+    }
+    Membership::None
 }
 
 /// One file a one-shot receive stored, after whole-file verification and final
@@ -761,6 +813,7 @@ impl Core {
         Ok(Status {
             fingerprint: self.fingerprint()?,
             engine: self.engine_state()?,
+            membership: membership_in(&self.dir),
         })
     }
 
@@ -1193,7 +1246,7 @@ impl Core {
         let settings =
             CoreSettings::load(&self.dir).map_err(|e| CoreError::Config(e.to_string()))?;
         let server = resolve_server(&settings)?;
-        store.ensure_identity_on_mutation().map_err(id_err)?;
+        ensure_identity_unless_key_joined(&self.dir, &store)?;
         let relay = settings.relay_only();
         let lease = store
             .try_acquire_engine_lease()
@@ -1212,7 +1265,7 @@ impl Core {
                 .unwrap_or(0)
         );
         let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
-        let log: Arc<dyn LogSink> = Arc::new(NoLog);
+        let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&self.dir);
         let settle_ms = settings
             .u64("gate.settle_ms")
             .filter(|n| *n > 0)
@@ -1265,7 +1318,7 @@ impl Core {
         let settings =
             CoreSettings::load(&self.dir).map_err(|e| CoreError::Config(e.to_string()))?;
         let server = resolve_server(&settings)?;
-        store.ensure_identity_on_mutation().map_err(id_err)?;
+        ensure_identity_unless_key_joined(&self.dir, &store)?;
         let lease = store
             .try_acquire_engine_lease()
             .map_err(|e| CoreError::Engine(format!("engine lease: {e}")))?
@@ -1285,7 +1338,7 @@ impl Core {
         );
         let consent_token = new_consent_token()?;
         let overlay = OverlayKey::new(self.dir.join("overlay.ed25519"));
-        let log: Arc<dyn LogSink> = Arc::new(NoLog);
+        let log: Arc<dyn LogSink> = crate::engine_log::engine_log(&self.dir);
         let settle_ms = settings
             .u64("gate.settle_ms")
             .filter(|n| *n > 0)
@@ -2112,6 +2165,38 @@ fn set_private_dir(dir: &Path) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A joined device has no owner fingerprint: membership, not the
+    /// fingerprint, says it is set up (the app keyed off the fingerprint and
+    /// sent a joined phone back to the first screen).
+    #[test]
+    fn membership_reads_joined_and_member_from_the_stores() {
+        use filament_id::{DeviceCert, UserKey};
+        use filament_peerloop::access_store::PersistentAccessStore;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(membership_in(dir.path()), Membership::None);
+
+        let owner_dir = tempfile::tempdir().unwrap();
+        let owner = UserKey::generate(&DeviceStore::open(owner_dir.path()).keystore()).unwrap();
+        let cert = DeviceCert::certify(&owner, [9u8; 32], filament_id::now_secs(), filament_id::CERT_TTL_SECS).unwrap();
+        DeviceStore::open(dir.path())
+            .write_local_device_cert_record(&serde_json::json!({ "name": "phone", "cert": cert.to_json() }))
+            .unwrap();
+        assert_eq!(membership_in(dir.path()), Membership::Joined);
+        assert_eq!(Core::open(dir.path()).unwrap().status().unwrap().fingerprint, None, "a joined device has no owner key");
+
+        // A store marked set up (as adoption or setup leaves it): membership reads
+        // only that flag, so the test writes it as the store records it.
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        ps.set_root([3u8; 32]).unwrap();
+        drop(ps);
+        let local = dir.path().join("access").join("local.json");
+        let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&local).unwrap()).unwrap();
+        state["setup_complete"] = serde_json::json!(true);
+        std::fs::write(&local, serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(membership_in(dir.path()), Membership::Member);
+        assert_eq!(Core::open(dir.path()).unwrap().status().unwrap().membership, Membership::Member);
+    }
     use std::sync::Arc;
 
     fn core() -> Core {
@@ -3518,6 +3603,29 @@ mod tests {
         let unreadable = tempfile::tempdir().unwrap();
         std::fs::create_dir(unreadable.path().join("config")).unwrap();
         assert!(CoreSettings::load(unreadable.path()).is_err());
+    }
+
+    /// A device that joined a mesh with a join key holds no identity, and
+    /// starting its engine (or a send) mints none: an owner key of its own
+    /// made every owner hello "another owner's" and dropped the link.
+    #[test]
+    fn a_key_joined_device_mints_no_identity_when_its_engine_starts() {
+        let joiner = core();
+        // A key join leaves an active access store (the joiner holds the
+        // mesh) and no identity; only the store's active marker matters here.
+        std::fs::create_dir_all(joiner.dir.join("access")).unwrap();
+        std::fs::write(joiner.dir.join("access").join(filament_peerloop::access_store::ACTIVE_MARKER), b"").unwrap();
+        assert!(filament_peerloop::access_store::PersistentAccessStore::exists(&joiner.dir));
+        let (_parts, lease) = joiner.prepare_engine(joiner.dir.join("inbox")).unwrap();
+        drop(lease);
+        assert_eq!(joiner.fingerprint().unwrap(), None, "the engine minted no owner key");
+        let (_parts, lease) = joiner.prepare_send().unwrap();
+        drop(lease);
+        assert_eq!(joiner.fingerprint().unwrap(), None, "a send minted no owner key");
+        // Without a mesh, the engine still bootstraps one (unchanged).
+        let other = core();
+        let (_parts, _lease) = other.prepare_engine(other.dir.join("inbox")).unwrap();
+        assert!(other.fingerprint().unwrap().is_some());
     }
 
     #[test]

@@ -1190,6 +1190,10 @@ async fn cutting_a_device_ends_all_its_sessions_and_no_others() {
 /// session within one recheck. Control: an uncut session keeps running.
 #[tokio::test]
 async fn the_session_ticker_ends_a_device_cut_in_the_access_store() {
+    // The session recheck reads the process config dir (devices, revoke markers),
+    // so hold the config lock on a scratch dir: another test's config must not end
+    // the uncut session.
+    let _cfg = crate::tests::scratch_config_dir("h1-ticker");
     let _slot_guard = PTY_SLOT_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());

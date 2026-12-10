@@ -310,6 +310,7 @@ mod tests {
                 .args(["--ignored", "--exact", "transfer_history::tests::history_writer_child"])
                 .env("TUNLION_CONFIG_DIR", &dir.0)
                 .env("TUNLION_HISTORY_TEST_DIR", &dir.0)
+                .env("TUNLION_TEST_SUBPROCESS", "1")
                 .env("TUNLION_HISTORY_TEST_MODE", mode)
                 .spawn().unwrap());
             let ready_deadline = Instant::now() + Duration::from_secs(10);

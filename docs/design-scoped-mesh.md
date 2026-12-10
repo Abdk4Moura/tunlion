@@ -3,7 +3,7 @@
 Status: designed, pending adversarial review + implementation. This is the fix for
 the accepted WG limit (`cli/src/capability.rs`, "LIMIT, WireGuard / serve-tun mesh").
 It is the single lever that (1) makes capabilities authoritative over L3, (2) lets
-ephemeral / auth-key devices join a mesh safely, and (3) de-escalates the tray
+ephemeral / join-key devices join a mesh safely, and (3) de-escalates the tray
 consent card so weight scales with scope, not with the word "mesh".
 
 ## The problem (as built)
@@ -67,8 +67,8 @@ inside the scoped mesh.
 
 - **Closes the WG limit.** The accepted posture in `capability.rs` becomes revisable:
   capabilities finally constrain L3, so mesh admission stops being the coarsest grant.
-- **Ephemeral / auth-key mesh, safely.** `design-ephemeral-auth-keys.md` currently
-  disallows `mesh` in an auth key *because* the mesh is flat. With scoped mesh the
+- **Ephemeral / join-key mesh, safely.** `design-ephemeral-auth-keys.md` currently
+  disallows `mesh` in a join key *because* the mesh is flat. With scoped mesh the
   ban relaxes to "allowed but scoped": a `gpu-run`-only borrower can be on the mesh
   reaching only the lender's GPU service, off everything else.
 - **De-escalates consent.** The tray consent card (and `tunlion mesh add`) can scale

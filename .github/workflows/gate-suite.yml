@@ -59,7 +59,8 @@
 #                              fast, a forward to a dead peer closes its
 #                              clients within the bound, `logs -f | head`
 #                              exits, and status reports the exposed ports
-#                              the daemon actually bound across a restart
+#                              the daemon actually bound across a restart,
+#                              on both overlay addresses (IPv4 and IPv6)
 #   daemon-path-gates.sh       the daemon (`--to`) path answers behind a GHOST
 #                              session of the receiver (its signaling socket
 #                              blackholed, so the server keeps listing it): a
@@ -99,6 +100,10 @@
 #                              and a blank Core joins it through
 #                              `Core::join_invitation`: preview, stored transfer
 #                              ceiling, local cert/name, and the owner's record
+#   core-key-join-gates.sh     a real CLI owner makes a join key and a blank
+#                              Core joins with it through `Core::join_with_key`:
+#                              bad keys refused, the key's group, no owner
+#                              question, the key never printed, no second join
 #   promote-mbb-gates.sh       a code transfer starts on the WebRTC link the
 #                              ceremony authenticated instead of waiting for
 #                              direct QUIC, moves to QUIC mid-file at a frame
@@ -176,6 +181,7 @@ on:
       - 'cli/tests/core-receive-relay-nat-gates.sh'
       - 'cli/tests/core-send-e2e-gates.sh'
       - 'cli/tests/core-invitation-join-gates.sh'
+      - 'cli/tests/core-key-join-gates.sh'
       - 'cli/tests/demo-gates.sh'
       - 'cli/tests/pair-bystander-gates.sh'
       - 'cli/tests/promote-mbb-gates.sh'
@@ -231,7 +237,8 @@ jobs:
     needs: changes
     if: ${{ !github.event.pull_request.draft && (!cancelled() && (needs.changes.outputs.rust != 'false' || needs.changes.outputs.core_web != 'false')) }}
     name: gate suite (build)
-    runs-on: ubuntu-latest
+    # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}
     # sccache on R2 (the tunlion-ci-sccache bucket). Push to main and the
     # nightly schedule use the read-write token; every other run (pull
     # requests, manual dispatch) uses the read-only token, so no PR code,
@@ -276,7 +283,7 @@ jobs:
       # mold+clang accelerate linking the binaries.
       - name: Install fast linker (mold)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq mold clang
+          command -v mold >/dev/null && command -v clang >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq mold clang; }
           echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-Clinker=clang -Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       # Only main saves this cache: a PR-scoped entry can be read by no other
@@ -339,12 +346,12 @@ jobs:
       # drive real `Core` paths (`receive-code`, `send-code`, `join-invitation`);
       # the core-web shard runs them.
       - name: Build Core E2E helpers
-        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation
+        run: cargo build --profile ci-test --locked -p tunlion-core --bin receive-code --bin send-code --bin join-invitation --bin join-key
 
       - name: Stage
         run: |
           mkdir -p gate-bins
-          for b in tunlion receive-code send-code join-invitation; do
+          for b in tunlion receive-code send-code join-invitation join-key; do
             cp "target/ci-test/$b" "gate-bins/$b"
           done
           sha256sum gate-bins/*

@@ -502,6 +502,9 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
                 "verified": &name,
                 // The device key the link authenticated (64 hex), or null.
                 "key": key.map(hex::encode),
+                // Admitted as one of this owner's own devices by a verified
+                // fleet hello (never for another owner's device in the mesh).
+                "fleet": link.fleet_admitted(),
                 "path": Value::Null,
                 "pid": pid,
                 // Overwritten by the read below; kept if that read fails.
@@ -533,8 +536,17 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         // What each of the owner's own devices last said of its lockdown:
         // information for `tunlion devices`, never an access decision.
         let sibling_lockdown = crate::lockdown_remote::states(|pid| siblings.contains(pid));
-        req.reply(&json!({ "ok": true, "links": links, "refused": refused, "sibling_lockdown": sibling_lockdown }))
-            .await;
+        // Diagnostics: inbound opens whose sid was in this end's half (a link
+        // whose two ends did not take opposite sid roles). Accepted, counted.
+        let our_half_sid_opens = crate::l2::our_half_sid_opens();
+        req.reply(&json!({
+            "ok": true,
+            "links": links,
+            "refused": refused,
+            "sibling_lockdown": sibling_lockdown,
+            "our_half_sid_opens": our_half_sid_opens,
+        }))
+        .await;
     });
 }
 
@@ -855,9 +867,13 @@ pub async fn handle_warm_open(
     // timeout (the 25s ssh ConnectTimeout we measured). Spawned so the verify wait
     // never blocks the event loop (F8).
     tokio::spawn(async move {
-        match crate::l2::open_stream_verified_reason(&mux, rport, crate::l2::warm_verify_window())
-            .await
-        {
+        let verdict =
+            crate::l2::open_stream_verified_reason(&mux, rport, crate::l2::warm_verify_window())
+                .await;
+        if !warm_open_keeps_link(&verdict) {
+            let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
+        }
+        match verdict {
             crate::l2::WarmOpen::Opened(sid, first, rx) => {
                 let sock = req.accept().await;
                 crate::l2::serve_verified_stream(mux, sid, sock, first, rx).await;
@@ -870,16 +886,38 @@ pub async fn handle_warm_open(
                 ));
                 req.reject(&format!("refused: {reason}")).await;
             }
+            // This end refused its own fresh sid. Nothing was sent and the
+            // link says nothing about its health (it may carry live shells),
+            // so keep it; the client falls back to a fresh path.
+            crate::l2::WarmOpen::Unavailable(why) => {
+                log.debug(&format!(
+                    "tunlion: warm open to '{peer}':{rport} not possible on this link ({why}); keeping the link"
+                ));
+                req.reject(&format!("no warm path: {why}")).await;
+            }
             crate::l2::WarmOpen::Dead(e) => {
                 log.debug(&format!(
                     "tunlion: warm link to '{peer}' is a zombie ({e}); dropping + establishing fresh"
                 ));
-                let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
                 req.reject("warm link unresponsive; establishing fresh")
                     .await;
             }
         }
     });
+}
+
+/// Does the daemon keep the warm link after this open verdict? Only a link
+/// that failed to deliver (`Dead`) is dropped. A refusal is the peer
+/// answering, and `Unavailable` is this end's own sid bookkeeping: neither
+/// says anything against a link that may carry live shells.
+pub(crate) fn warm_open_keeps_link(v: &crate::l2::WarmOpen) -> bool {
+    !matches!(v, crate::l2::WarmOpen::Dead(_))
+}
+
+/// [`warm_open_keeps_link`] for the warm PTY open.
+#[cfg(unix)]
+pub(crate) fn warm_pty_keeps_link(v: &crate::l2::WarmPtyVerdict) -> bool {
+    !matches!(v, crate::l2::WarmPtyVerdict::LinkDead)
 }
 
 /// Warm-reuse: open a PTY on `peer` over its existing link and bridge it to the
@@ -936,9 +974,13 @@ pub async fn handle_warm_pty(
     // pty rather than getting a dead terminal. Spawned so the verify wait never
     // blocks the event loop (F8).
     tokio::spawn(async move {
-        match crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, verify)
-            .await
-        {
+        let verdict =
+            crate::l2::open_pty_stream_verified(&mux, &session, cols, rows, &term, &cmd, ask, verify)
+                .await;
+        if !warm_pty_keeps_link(&verdict) {
+            let _ = tx.send(filament_transport::net::Ev::DropLink(pid.clone()));
+        }
+        match verdict {
             crate::l2::WarmPtyVerdict::Opened(sid, first, rx_pipe) => {
                 // A new bridge owns this session's reason slot: never let a
                 // previous run's scoped close answer a later clean exit.
@@ -1064,11 +1106,16 @@ pub async fn handle_warm_pty(
                 ));
                 req.reject(&format!("refused: {reason}")).await;
             }
+            crate::l2::WarmPtyVerdict::Unavailable(why) => {
+                log.debug(&format!(
+                    "tunlion: warm pty to '{peer}' not possible on this link ({why}); keeping the link"
+                ));
+                req.reject(&format!("no warm path: {why}")).await;
+            }
             crate::l2::WarmPtyVerdict::LinkDead => {
                 log.debug(&format!(
                     "tunlion: warm pty link to '{peer}' died; dropping + establishing fresh"
                 ));
-                let _ = tx.send(filament_transport::net::Ev::DropLink(pid));
                 req.reject("warm link unresponsive; establishing fresh")
                     .await;
             }

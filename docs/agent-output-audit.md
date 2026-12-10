@@ -292,7 +292,7 @@ substrate, which land first. *Accept* is the gate; `jq -e` means the run must al
     `--json` is not implemented for the code transport. It must not print prose.
 21. **`ephemeral enroll`.** Pass the real flag at `main.rs:1358` instead of `false` and add
     the verb to the `dispatch.rs:407-419` allowlist.
-    *Accept:* `tunlion ephemeral enroll --auth-key-file k --json | jq -e .ok`.
+    *Accept:* `tunlion ephemeral enroll --join-key-file k --json | jq -e .ok`.
 22. **`down`.** Confirm the daemon stopped before claiming it (`main.rs:1439-1443` ignores
     `kill`'s status); `--json`; exit 5 if it is still alive after the stop.
     *Accept:* `tunlion down --json | jq -e .ok`; stopping a wedged daemon exits 5.

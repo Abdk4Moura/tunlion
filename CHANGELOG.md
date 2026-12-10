@@ -13,10 +13,25 @@ release build failed and nothing was published under it.
 
 ## [Unreleased]
 
+- The join key (was `auth key`) is one concept for any device that joins
+  your mesh with a key, your own laptop as much as a server or a CI runner.
+  The verbs are `tunlion join-key create`, `tunlion join-key revoke` and
+  `tunlion join-keys` (were `tunlion key create`, `tunlion key revoke`, `tunlion keys`).
+  `up` takes `--join-key` and `--join-key-file` (were `--auth-key`, `--auth-key-file`),
+  and the environment variable is `TUNLION_JOIN_KEY` (was `TUNLION_AUTH_KEY`).
+  The `--json` actions are `join-key-create` and `join-key-revoke`. The old
+  spellings are gone, with no aliases.
+- A join key can make one of your own devices. At a terminal, `up` with a
+  key asks "One of my devices" or "Temporary" (Enter, a pipe and `--json`
+  are Temporary). "One of my devices" joins as a temporary member and waits
+  for your approval: `tunlion requests` lists it, and `tunlion requests
+  approve <id>` takes the number the device shows, then your owner proof,
+  with your phone asked first when you have one. A decline or an hour with no answer leaves
+  it temporary. A key alone never makes one of your devices.
 - `tunlion devices`, `devices --json` and `requests --json` no longer take
   seconds to minutes on a mesh with a long access history or many devices:
   they read and verify the access store once per listing instead of once
-  per device and capability, and the access engine works out each auth
+  per device and capability, and the access engine works out each join
   key's admissions once per decision snapshot instead of on every lookup.
   The output is unchanged.
 - `tunlion dashboard` is gone. The desktop app's native window is this

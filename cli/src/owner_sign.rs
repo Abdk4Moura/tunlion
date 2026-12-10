@@ -87,6 +87,21 @@ pub(crate) async fn sign_now(
     auth: &OwnerAuthArgs,
     allow_rank1: bool,
 ) -> Result<Signed> {
+    sign_now_checked(ps, objects, self_dev, auth, allow_rank1, |_| Ok(())).await
+}
+
+/// [`sign_now`], with `still_valid` run on the store read again after the
+/// owner proof returned and before the signed object is recorded: a prompt
+/// (Touch ID, the phrase, the phone) can sit open while the world changes.
+/// An error from it records nothing.
+pub(crate) async fn sign_now_checked(
+    ps: &mut PersistentAccessStore,
+    objects: &[Object],
+    self_dev: DeviceKey,
+    auth: &OwnerAuthArgs,
+    allow_rank1: bool,
+    still_valid: impl Fn(&PersistentAccessStore) -> Result<()>,
+) -> Result<Signed> {
     let config_dir = crate::settings::config_dir();
     let verifier = verifier_from_args(auth)?;
     let object = one_object(objects, self_dev)?;
@@ -99,6 +114,8 @@ pub(crate) async fn sign_now(
         objects_allow_touchid(objects),
         &verifier,
     )?;
+    ps.reload_incremental().map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
+    still_valid(&*ps)?;
     ps.insert_signed(&signed).map_err(|e| err(ExitKind::Denied, format!("{e}")))?;
     persist_counter_update(&config_dir, counter)?;
     let _ = crate::ctl::try_access_sync().await;

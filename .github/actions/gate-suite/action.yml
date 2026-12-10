@@ -36,7 +36,7 @@ runs:
         set -euo pipefail
         bins=(tunlion)
         if [ "${{ inputs.shard }}" = core-web ]; then
-          bins+=(receive-code send-code join-invitation)
+          bins+=(receive-code send-code join-invitation join-key)
         fi
         for b in "${bins[@]}"; do
           f="target/ci-test/$b"
@@ -105,6 +105,7 @@ runs:
         TUNLION_CORE_BIN: ${{ github.workspace }}/target/ci-test/receive-code
         TUNLION_CORE_SEND_BIN: ${{ github.workspace }}/target/ci-test/send-code
         TUNLION_CORE_JOIN_BIN: ${{ github.workspace }}/target/ci-test/join-invitation
+        TUNLION_CORE_KEY_BIN: ${{ github.workspace }}/target/ci-test/join-key
       shell: bash
       run: |
         set -uo pipefail
@@ -132,7 +133,7 @@ runs:
           # member), K7 (a closed stdin pipe ends the code), K8 (temporary
           # access under --json is still refused).
           [cli/tests/scripting-contract-gates.sh]=17
-          [cli/tests/net-blockers-gates.sh]=19
+          [cli/tests/net-blockers-gates.sh]=20
           [cli/tests/daemon-path-gates.sh]=8
           # 8: R1 R2 K F1 Q P F2 X (fix/state-ux-blockers, plus Q from
           # the enrollment UX change: no trace lines at default verbosity).
@@ -155,6 +156,9 @@ runs:
           # 4: P1 preview, J1 join, J2 local cert/name and no owner key,
           # J3 the owner records the same transfer-only ceiling.
           [cli/tests/core-invitation-join-gates.sh]=4
+          # 6: K0 bad keys refused, K1 join, K2 key never printed or stored,
+          # K5 the owner's record, K3 joiner state, K4 a second join refused.
+          [cli/tests/core-key-join-gates.sh]=15
           # 6: A T I C N Z (feat/demo-command: the offline guided tour).
           [cli/tests/demo-gates.sh]=6
           # 3: P1 P2 P3 (fix/pair-ceremony-bystander: a bystander in the room links first).
@@ -216,6 +220,7 @@ runs:
               cli/tests/core-receive-e2e-gates.sh
               cli/tests/core-send-e2e-gates.sh
               cli/tests/core-invitation-join-gates.sh
+              cli/tests/core-key-join-gates.sh
               cli/tests/pair-bystander-gates.sh
               cli/tests/promote-mbb-gates.sh
               cli/tests/demo-gates.sh

@@ -167,6 +167,15 @@ pub struct DevicePolicy {
     pub actions: Vec<ActionPolicy>,
 }
 
+/// A device counts as live when the engine's link snapshot names its key, or,
+/// for a record without a key, its name. Pure.
+pub(crate) fn is_live(access: &DeviceAccess, live: &crate::link::LiveLinks) -> bool {
+    match &access.device_key {
+        Some(k) => live.keys.contains(&k.to_ascii_lowercase()),
+        None => live.names.contains(&access.name),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct DeviceAccess {
     pub name: String,
@@ -215,11 +224,20 @@ impl Core {
         let owner = store.owner_pub_for_resources(None);
         let now = filament_id::now_secs();
         let profile = ProfileFacts::reduced();
+        // Which devices the running engine holds a present link to now: the
+        // engine's passive snapshot, never a probe. No engine: all unknown.
+        let live = self.live_links();
         records
             .iter()
             .map(|record| {
                 project_with(record, &store, owner, &granted, now, &profile)
                     .map(access_from_policy)
+                    .map(|mut access| {
+                        if is_live(&access, &live) {
+                            access.presence = DevicePresence::Live;
+                        }
+                        access
+                    })
             })
             .collect()
     }
