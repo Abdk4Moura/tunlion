@@ -708,7 +708,7 @@ async fn a_cut_after_a_proof_closes_the_proven_link_while_the_store_lane_is_stuc
         let _ = wait.await;
         StoreDone::CertAdopted
     });
-    let record = identity::ExposeRecord { principal_kind: PrincipalKind::Delegated { caps: Vec::new() }, deadline: 0, recognized: false };
+    let record = crate::recv::identity::ExposeRecord { principal_kind: PrincipalKind::Delegated { caps: Vec::new() }, deadline: 0, recognized: false };
     let rec = record.clone();
     priority_lane.write(move || StoreDone::IdentityExposed {
         pid: "lease".into(),
