@@ -57,13 +57,22 @@ mod imp {
                 return None;
             }
             let _: isize = msg_send![pb, clearContents];
+            // The concealed and transient markers go on FIRST: a clipboard
+            // manager that reads the pasteboard the moment it changes must
+            // already see that this item is not to be kept or shown. Without
+            // them nothing is written.
+            for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
+                let marked: Bool = msg_send![pb, setString: ns("")?, forType: ns(marker)?];
+                if !marked.as_bool() {
+                    let _: isize = msg_send![pb, clearContents];
+                    return None;
+                }
+            }
             let value = ns(text)?;
             let ok: Bool = msg_send![pb, setString: value, forType: ns("public.utf8-plain-text")?];
             if !ok.as_bool() {
+                let _: isize = msg_send![pb, clearContents];
                 return None;
-            }
-            for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"] {
-                let _: Bool = msg_send![pb, setString: ns("")?, forType: ns(marker)?];
             }
             let n: isize = msg_send![pb, changeCount];
             Some(Stamp::Mac(n))

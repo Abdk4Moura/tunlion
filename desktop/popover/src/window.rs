@@ -358,8 +358,10 @@ fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
     let status = wm::status_line(d, now);
     let line = wm::row_line(d);
     DeviceItem {
+        // The key addresses the device by its whole name; the drawn name is
+        // cleaned, and a marked row says why it may look like another.
         key: d.name.clone().into(),
-        name: d.name.clone().into(),
+        name: d.shown().into(),
         online: match d.online {
             Some(true) => 1,
             Some(false) => 0,
@@ -368,8 +370,8 @@ fn device_item(d: &wm::Device, now: u64) -> DeviceItem {
         person: !wm::is_mine(d),
         kind: if wm::is_mine(d) { 0 } else { 1 },
         warn: d.lockdown == Some(true),
-        spoken: format!("{}, {status}, {line}", d.name).into(),
-        line: line.into(),
+        spoken: format!("{}, {status}, {line}", d.shown()).into(),
+        line: d.mark.clone().unwrap_or(line).into(),
         right: wm::short_status(d, now).into(),
         chip: wm::end_chip(d, now).into(),
     }
@@ -766,13 +768,14 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_can_folders(can("mount"));
     let terminal = if cfg!(target_os = "macos") { "Terminal" } else { "a terminal" };
     let (kind, why, cmd) = if off {
-        (1, format!("{} is offline, so these wait until it is back.", d.name), String::new())
+        (1, format!("{} is offline, so these wait until it is back.", d.shown()), String::new())
     } else if person {
-        if can("transfer") { (0, String::new(), String::new()) } else { (1, format!("{} hasn't let {} send files.", d.name, crate::lower_first(&s.here)), String::new()) }
+        if can("transfer") { (0, String::new(), String::new()) } else { (1, format!("{} hasn't let {} send files.", d.shown(), crate::lower_first(&s.here)), String::new()) }
     } else if !can("shell") {
-        (2, format!("You can't open a shell on {}.", d.name), String::new())
+        (2, format!("You can't open a shell on {}.", d.shown()), String::new())
     } else {
-        (3, format!("Open a shell starts {terminal} with"), format!("tl shell {}", d.name))
+        // A name with hidden characters is never printed as a command.
+        (3, format!("Open a shell starts {terminal} with"), if d.mark.is_some() { String::new() } else { format!("tl shell {}", d.name) })
     };
     ui.set_why_kind(kind);
     ui.set_why(why.into());
@@ -786,15 +789,15 @@ fn render_device(ui: &AppWindow, s: &State) {
         {
             grant_line = 0;
             lines.push(PlainRow {
-                subj: d.name.clone().into(),
+                subj: d.shown().into(),
                 obj: g["on"].as_str().unwrap_or("").into(),
                 caps: model::cap_word(g["cap"].as_str().unwrap_or("")).into(),
                 extra: "".into(),
                 chip: wm::until_word(until, s.now).into(),
             });
         }
-        lines.push(PlainRow { subj: d.name.clone().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
-        lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.name.clone()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
+        lines.push(PlainRow { subj: d.shown().into(), obj: crate::lower_first(&s.here).into(), caps: "nothing".into(), extra: "".into(), chip: "".into() });
+        lines.push(PlainRow { subj: s.here.clone().into(), obj: their_device.unwrap_or(d.shown()).into(), caps: "files".into(), extra: "".into(), chip: "".into() });
         ui.set_grant_remote(true);
     } else {
         let p = wm::plain_lines(&d, &s.here, theirs.as_deref(), s.now);
@@ -824,8 +827,8 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_reach(
         if person && !off {
             match d.route.as_deref() {
-                Some("relay") => format!("{} is online through the relay: it works, but slower.", d.name),
-                _ => format!("{} is reachable directly.", d.name),
+                Some("relay") => format!("{} is online through the relay: it works, but slower.", d.shown()),
+                _ => format!("{} is reachable directly.", d.shown()),
             }
         } else {
             wm::reach_sentence(&d, &s.here, s.running, paused, s.now)
@@ -837,7 +840,9 @@ fn render_device(ui: &AppWindow, s: &State) {
     ui.set_check_text(text.into());
     sync(ui.get_device_recent(), wm::recent(&s.status, &s.here, Some(&d.name), 3).iter().map(fact).collect(), |m| ui.set_device_recent(m));
     sync(ui.get_device_facts(), wm::facts(&d, &groups, s.now).iter().map(fact).collect(), |m| ui.set_device_facts(m));
-    ui.set_menu_cmds(list(wm::device_commands(&d.name, person).into_iter().map(SharedString::from).collect()));
+    // No command to copy for a name with hidden characters.
+    let cmds = if d.mark.is_some() { vec![] } else { wm::device_commands(&d.name, person) };
+    ui.set_menu_cmds(list(cmds.into_iter().map(SharedString::from).collect()));
     // The ask pinned on top, from Details.
     let pinned = s.pinned.and_then(|k| card_rows(s).into_iter().find(|a| a.id == k && a.peer.as_str() == d.name));
     ui.set_pinned(pinned.is_some());
@@ -867,7 +872,7 @@ fn render_group(ui: &AppWindow, s: &State) {
     let members: Vec<Fact> = g
         .iter()
         .flat_map(|g| g.members.iter())
-        .map(|m| Fact { label: m.name.clone().into(), value: wm::status_line(m, s.now).into() })
+        .map(|m| Fact { label: m.shown().into(), value: wm::status_line(m, s.now).into() })
         .collect();
     sync(ui.get_group_members(), members, |m| ui.set_group_members(m));
 }
@@ -943,7 +948,7 @@ fn render_settings(ui: &AppWindow, s: &State) {
     ui.set_term_picked(terms.iter().position(|(v, _)| *v == picked).unwrap_or(0) as i32);
     ui.set_terminal_choices(list(terms.into_iter().map(|(v, l)| Choice { value: v.into(), label: l.into() }).collect()));
     sync(ui.get_advanced(), s.settings.iter().map(setting_row).collect(), |m| ui.set_advanced(m));
-    sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.name.clone().into() }).collect(), |m| {
+    sync(ui.get_device_choices(), s.devices.iter().map(|d| Choice { value: d.name.clone().into(), label: d.shown().into() }).collect(), |m| {
         ui.set_device_choices(m)
     });
     // Start at login, through the tray.
@@ -1388,6 +1393,10 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
             match rx.try_recv() {
                 Ok(CodeMsg::Code(code)) => {
                     shown.set(true);
+                    // The QR waits for Show QR code; the code on screen is
+                    // kept out of screenshots and sharing, like a join key.
+                    ui.set_code_qr_shown(false);
+                    crate::keep_out_of_captures(ui.window(), true);
                     ui.set_code_qr(qr_image(&wm::code_link(&code)));
                     ui.set_sheet_code(code.into());
                     ui.set_sheet("mcode".into());
@@ -1399,6 +1408,9 @@ fn make_code(c: &Ctx, kind: i32, name: String) {
                     ui.set_make_tone(tone);
                     ui.set_make_line(line.into());
                     ui.set_sheet_code("".into());
+                    ui.set_code_qr(slint::Image::default());
+                    ui.set_code_qr_shown(false);
+                    crate::keep_out_of_captures(ui.window(), false);
                     ui.set_sheet("mdone".into());
                     if tone == 1 {
                         c2.load(false, false, false);
@@ -1450,14 +1462,15 @@ fn rename_device(c: &Ctx, new: String) {
     if let Some(ui) = c.ui.upgrade() {
         ui.set_sheet("".into());
     }
-    c.say(3, format!("Renaming {old}…"));
+    let old_shown = c.st.borrow().device(&old).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(&old));
+    c.say(3, format!("Renaming {old_shown}…"));
     c.run(argv, move |c, r| match r {
         Some((0, _)) => {
-            c.say(1, format!("Renamed {old} to {new}."));
+            c.say(1, format!("Renamed {old_shown} to {new}."));
             c.select(&new);
         }
         Some((_, said)) => c.say(2, format!("Not renamed: {}", wm::failure(&said))),
-        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old}'s name.")),
+        None => c.say(2, format!("Couldn't confirm the rename; tunlion devices shows {old_shown}'s name.")),
     });
 }
 
@@ -1823,7 +1836,12 @@ fn finish_proof(c: &Ctx, what: ProofFor, (code, mut said): (Option<i32>, String)
     match what {
         ProofFor::Lock(device) => {
             c.st.borrow_mut().lock_busy = None;
-            let name = device.clone().unwrap_or_else(|| crate::lower_first(&c.st.borrow().here));
+            // `device` is the row's key (the whole name, for argv only); the
+            // sentences name the device as drawn.
+            let name = match device.as_deref() {
+                Some(k) => c.st.borrow().device(k).map(|d| d.shown()).unwrap_or_else(|| wm::safe_text(k)),
+                None => crate::lower_first(&c.st.borrow().here),
+            };
             match bridge::lockdown::off_outcome(Some((code.unwrap_or(-1), said))) {
                 bridge::lockdown::Off::Done => {
                     c.say(1, format!("Lockdown is off on {name}."));
@@ -1895,7 +1913,15 @@ fn lockdown_off_in_terminal(c: &Ctx, device: Option<&str>) {
     let chosen = common::prefs().terminal;
     let cmds = wm::lockdown_off_commands(os_key(), &tl, device, chosen.as_deref(), std::env::var("TERMINAL").ok().as_deref());
     if spawn_first(&cmds) {
-        c.say(3, format!("Lockdown is still on. Approve turning it off in the terminal that opened ({}).", wm::lockdown_off_line(device)));
+        // The printed command names the device as drawn; a name with hidden
+        // characters gets no printed command at all.
+        let marked = device.is_some_and(|k| c.st.borrow().device(k).is_none_or(|d| d.mark.is_some()));
+        let line = if marked {
+            "Lockdown is still on. Approve turning it off in the terminal that opened.".to_string()
+        } else {
+            format!("Lockdown is still on. Approve turning it off in the terminal that opened ({}).", wm::lockdown_off_line(device))
+        };
+        c.say(3, line);
     } else {
         c.toast("No terminal found; pick one in Settings.", wm::PICK_TERMINAL, false);
     }
@@ -2150,9 +2176,15 @@ fn wire(ui: &AppWindow, st: &Rc<RefCell<State>>) -> Ctx {
             if sheet == "" && c.st.borrow().proof.is_none() && c.st.borrow().phone_for == "key" {
                 c.st.borrow_mut().phone_for.clear();
             }
-            if sheet == "" {
+            if sheet == "" || sheet == "mdone" {
                 if let Some(ui) = c.ui.upgrade() {
                     ui.set_code_qr(slint::Image::default());
+                    ui.set_code_qr_shown(false);
+                    // The code left the screen: captures may resume, unless
+                    // a join key is still shown (it keeps its own block).
+                    if c.st.borrow().join_key.is_none() {
+                        crate::keep_out_of_captures(ui.window(), false);
+                    }
                 }
             }
         });

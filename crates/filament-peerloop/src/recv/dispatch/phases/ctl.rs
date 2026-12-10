@@ -132,7 +132,7 @@ impl RecvLoop<'_> {
                             ReqKind::Reconfigure { approval, .. } => approval.clone(),
                             _ => None,
                         };
-                        match host.approve_lockdown_off(approval.as_ref()) {
+                        match host.approve_lockdown_off(approval.as_ref(), None) {
                             Ok(()) => {
                                 log.say("lockdown off: approved by the owner");
                                 crate::lockdown_remote::send_state(conn, &fleet.fleet_verified).await;

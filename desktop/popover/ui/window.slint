@@ -1148,7 +1148,7 @@ export component AppWindow inherits Window {
     in property <int> me-lock: -1;
     in property <bool> me-lock-busy;
     // Asking your phone (ask-my-phone-spec 10.5): where its row shows
-    // ("lock:NAME", "lock:" for this device, "key"; "" none), and the row
+    // ("lock:KEY" with the row's key, "lock:" for this device, "key"; "" none), and the row
     // as the core words it. `phone-ok`: a phone can be asked here, so Ask
     // your phone is the primary button.
     in property <string> phone-for;
@@ -1317,6 +1317,9 @@ export component AppWindow inherits Window {
     in property <string> key-error;
     // The code as a QR code (the link Copy link copies).
     in property <image> code-qr;
+    // The QR shows only once the person asks for it (Show QR code): a code
+    // on screen is a credential, and a camera across the room reads a QR.
+    in-out property <bool> code-qr-shown;
     in-out property <string> make-name;
     // A line above the form, and the form locked to a person (Show code
     // from Let someone in); "" for the plain Make a code.
@@ -2037,8 +2040,10 @@ export component AppWindow inherits Window {
                                             }
                                             if root.me-lock == 0 && root.lock-confirm: HorizontalLayout {
                                                 spacing: Space.s8;
+                                                // Cancel is the default: Return keeps lockdown as it is.
                                                 Button {
                                                     text: "Cancel";
+                                                    is-default: true;
                                                     enabled: !root.me-lock-on-busy;
                                                     clicked => {
                                                         root.lock-confirm = false;
@@ -2205,17 +2210,18 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                         accessible-role: AccessibleRole.text;
                                     }
-                                    if root.phone-for != "lock:" + root.device.name: Button {
+                                    if root.phone-for != "lock:" + root.device.key: Button {
                                         text: root.phone-ok ? "Ask your phone" : "Turn lockdown off";
                                         kind: root.phone-ok ? ButtonKind.primary : ButtonKind.secondary;
                                         enabled: !root.lock-busy;
                                         spoken: "Turn lockdown off on " + root.device.name + (root.phone-ok ? ", approved on your phone" : ", with " + root.proof);
                                         clicked => {
-                                            root.lockdown-off(root.device.name);
+                                            // The key addresses the device; the name is only drawn.
+                                            root.lockdown-off(root.device.key);
                                         }
                                     }
                                 }
-                                if root.device-lock && root.phone-for == "lock:" + root.device.name: VerticalLayout {
+                                if root.device-lock && root.phone-for == "lock:" + root.device.key: VerticalLayout {
                                     padding-top: Space.s8;
                                     PhoneWait {
                                         state: root.phone-state;
@@ -3939,7 +3945,20 @@ export component AppWindow inherits Window {
                         }
                         // Or the other device's camera: the same link Copy
                         // link copies, ink on white so every camera reads it.
-                        if root.code-qr.width > 0: HorizontalLayout {
+                        if root.code-qr.width > 0 && !root.code-qr-shown: HorizontalLayout {
+                            padding-top: Space.s8;
+                            Button {
+                                text: "Show QR code";
+                                spoken: "Show a QR code of the link, for the other device's camera";
+                                clicked => {
+                                    root.code-qr-shown = true;
+                                }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if root.code-qr.width > 0 && root.code-qr-shown: HorizontalLayout {
                             padding-top: Space.s8;
                             spacing: Space.s12;
                             Rectangle {

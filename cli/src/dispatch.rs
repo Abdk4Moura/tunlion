@@ -92,7 +92,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod devices_view;
 mod gating;
-pub(crate) use devices_view::{devices_json_envelope, devices_json_rows, silent_names};
+pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
+#[cfg(test)]
+pub(crate) use devices_view::devices_json_rows_from;
 use devices_view::answering_links;
 pub(crate) use gating::json_supported;
 use gating::state_check_exempt;
@@ -1664,14 +1666,19 @@ pub(crate) async fn async_main() -> Result<()> {
             match action {
                 None => {
                     let all = devices_load();
+                    // Every row below reads the device and access stores
+                    // through this one snapshot (`listing_snapshot`).
+                    let listing = crate::listing_snapshot::Listing::new();
                     // Nothing to list and no identity: the same answer `id`
                     // gives (exit 9), not an empty list with exit 0 beside a
                     // `status` that exits nonzero. A keyless device that
                     // paired by code still lists its devices, with the hint.
-                    let nothing_to_list = crate::identity_flow::devices_has_nothing_to_list(
-                        crate::identity_flow::has_identity_or_membership(),
-                        crate::device_view::device_entries(None).len(),
-                    );
+                    let nothing_to_list = listing.run(|| {
+                        crate::identity_flow::devices_has_nothing_to_list(
+                            crate::identity_flow::has_identity_or_membership(),
+                            crate::device_view::device_entries(None).len(),
+                        )
+                    });
                     if nothing_to_list && (json || ui_caps.json) {
                         return Err(crate::identity_flow::no_identity(true));
                     }
@@ -1683,7 +1690,7 @@ pub(crate) async fn async_main() -> Result<()> {
                         // device the human list showed online and a send
                         // reached. null when no daemon answers: then nothing
                         // here can know, as the human row omits it (#217).
-                        let arr = devices_json_rows(&all).await;
+                        let arr = devices_json_rows_in(&all, &listing).await;
                         // The envelope every other --json verb uses
                         // (docs/agent-output-audit.md section 4): the array
                         // is `data.devices`, unchanged one level down.
@@ -1729,8 +1736,9 @@ pub(crate) async fn async_main() -> Result<()> {
                         };
                         // One name column for the whole screen: the device
                         // list and the key-joined block line up.
-                        let entries = device_entries(warm.as_ref());
-                        let key_rows = devices_view::key_member_rows_here(warm.as_ref());
+                        let (entries, key_rows) = listing.run(|| {
+                            (device_entries(warm.as_ref()), devices_view::key_member_rows_here(warm.as_ref()))
+                        });
                         let w = fleet_ui::devices::name_width(
                             entries
                                 .iter()
