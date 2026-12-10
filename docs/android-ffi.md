@@ -506,7 +506,7 @@ daemon) serves the claim itself. Blocking; call it off the UI thread.
 |---|---|---|---|
 | `OwnDevice` | `add --for device` (#1082) | 30 days | the owner's own device: the joiner is asked, in the core's words, whether it joins as one of the owner's devices (`JoinResult.owner_consent` on a Core joiner) |
 | `Person` | `add --for person` | 1 hour | kind `person` is signed in: the joiner is never asked to hand over control |
-| `JoinKey` | main menu `Make a join key` (`add --for runner`) | 1 hour | ephemeral, for any device; one box unless `reuse` says more |
+| `JoinKey` | main menu `An unattended device` (`add --for runner`; not a `tlk_` join key, which `join-key create` makes) | 1 hour | ephemeral, for any device; one box unless `reuse` says more |
 
 ```text
 JoinCodeRequest { length_secs: Option<u64>, name: Option<String>,
@@ -517,7 +517,7 @@ JoinCode { id, kind, token: Vec<u8>, expires_at, capabilities, max_uses: Option<
 
 Empty `capabilities` is send files only. `route:<cidr>[,<cidr>]` entries are
 split into the signed `route` ability and its prefixes, as the CLI's
-`--allow` does. `reuse` is for join keys; a code for one device or one person
+`--allow` does. `reuse` is for unattended devices; a code for one device or one person
 is used once (`Usage` otherwise). `token` is the invitation another device
 joins with, as UTF-8 bytes, returned once (like `create_invitation`): the app
 shows it as text and draws the QR from the same bytes (`tunlion join` takes it
@@ -540,19 +540,19 @@ OwnerProofStep = NotNeeded | NoMesh | NeedsOwnerProof | Enrolled
 The state is read from the files the CLI reads: the durable invitation use
 count and the device record the claim wrote (an own device or a person carries
 the invitation's end as its access end, the rule `add` reports uptake by; a
-join key's box is a new ephemeral record). `Waiting`: claimable and this
+unattended device's box is a new ephemeral record). `Waiting`: claimable and this
 device listens. `NotListening`: claimable, but no receiver runs here, so nobody
 can join until it is on. `Joined`: every join it allows happened. `Expired`:
-its time ran out (a reusable join key still lists who joined). `Withdrawn`:
+its time ran out (a reusable invitation for unattended devices still lists who joined). `Withdrawn`:
 taken back. `Failed { reason }`: it was counted, but no device record followed
 (the claim was refused after the count, for example a revoked device key).
 
 `wait_join_code` blocks until the state leaves `Waiting`, or someone joins (a
-reusable join key stays `Waiting` with a longer `joined`), or `timeout_secs`
+reusable invitation for unattended devices stays `Waiting` with a longer `joined`), or `timeout_secs`
 (at most 3600) passes, which returns the current status. Call it again to keep
 following the code; it is the live stream as repeated calls, like `wait_send`.
 A code made by another process, or before a restart, is still found by its id
-in `armed.json`; a join key's boxes can then not be attributed.
+in `armed.json`; an unattended device's boxes can then not be attributed.
 
 `owner_proof` is for an own device: `NoMesh` when this device keeps no owner
 mesh (no access store; the join made it one of the owner's devices),

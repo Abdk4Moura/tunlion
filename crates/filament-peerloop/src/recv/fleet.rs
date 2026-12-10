@@ -38,15 +38,24 @@ pub enum RejectedHello {
     /// The link was met on the fleet channel and claims fleet standing it
     /// cannot prove: refused and dropped.
     Drop,
+    /// Another owner's hello on a fleet-shaped link whose peer key (proven by
+    /// the hello on this link) is a current, uncut member of this device's
+    /// access mesh: the mesh vouches for the link, not the fleet. Never
+    /// admitted as fleet; the link stays; a plain line says so.
+    KeepForMesh,
 }
 
 /// The rule behind [`RejectedHello`]: a fleet-shaped (sibling) link,
-/// [`shaped_link`], is dropped; on a paired link only another owner's hello is
-/// ignored, and this owner's failing one ends the link's fleet standing.
+/// [`shaped_link`], is dropped, unless the hello is another owner's and the
+/// access mesh vouches for the peer (`mesh_vouched`: the key the hello proved
+/// on this link is a current, uncut member of this device's access mesh),
+/// when it is kept for the mesh; on a paired link only another owner's hello
+/// is ignored, and this owner's failing one ends the link's fleet standing.
 /// `cross_owner`: the hello's certificate names an owner other than this one.
-/// Pure.
-pub fn rejected_hello_action(sibling_link: bool, cross_owner: bool) -> RejectedHello {
+/// A hello of this owner is never kept for the mesh. Pure.
+pub fn rejected_hello_action(sibling_link: bool, cross_owner: bool, mesh_vouched: bool) -> RejectedHello {
     match (sibling_link, cross_owner) {
+        (true, true) if mesh_vouched => RejectedHello::KeepForMesh,
         (true, _) => RejectedHello::Drop,
         (false, true) => RejectedHello::Ignore,
         (false, false) => RejectedHello::Unadmit,
@@ -104,11 +113,19 @@ mod rejected_hello_tests {
     /// nothing else (no record, principal, proven key, standing or link role).
     #[test]
     fn a_rejected_hello_drops_only_a_sibling_link() {
-        assert_eq!(rejected_hello_action(true, true), RejectedHello::Drop, "an impostor on the fleet channel is dropped");
-        assert_eq!(rejected_hello_action(true, false), RejectedHello::Drop, "a failing sibling is dropped");
-        assert_eq!(rejected_hello_action(false, true), RejectedHello::Ignore, "another owner's hello on a paired link");
+        for vouched in [false, true] {
+            assert_eq!(rejected_hello_action(true, false, vouched), RejectedHello::Drop, "a failing sibling is dropped");
+            assert_eq!(rejected_hello_action(false, true, vouched), RejectedHello::Ignore, "another owner's hello on a paired link");
+            assert_eq!(rejected_hello_action(false, false, vouched), RejectedHello::Unadmit);
+        }
+        assert_eq!(rejected_hello_action(true, true, false), RejectedHello::Drop, "an impostor on the fleet channel is dropped");
         assert_eq!(
-            rejected_hello_action(false, false),
+            rejected_hello_action(true, true, true),
+            RejectedHello::KeepForMesh,
+            "another owner's device the access mesh counts keeps its link"
+        );
+        assert_eq!(
+            rejected_hello_action(false, false, false),
             RejectedHello::Unadmit,
             "this owner's failing hello ends the paired link's fleet standing"
         );
@@ -124,6 +141,28 @@ mod rejected_hello_tests {
             assert!(!arm.contains(effect), "the ignore arm changes state ({effect}): {arm}");
         }
         assert!(arm.contains("fleet_hello_note"), "the ignore arm still notes the hello");
+        // The mesh-vouched arm: another owner's hello is never admitted and
+        // never drops the link; it only says so, in plain words.
+        let start = src.find("== crate::recv::fleet::RejectedHello::KeepForMesh =>").expect("the kept-for-mesh arm");
+        let arm = &src[start..];
+        let arm = &arm[..arm.find("\n                    // A paired link carries").expect("the ignore arm follows")];
+        for effect in [
+            "drop_link", "link_mut", "admit", "insert(", "remove(", "fleet_standing", "fleet_verified",
+            "fleet_pending", "set_peer", "identity_", "queue_gossip", "fleet_step", "with_store", "reload",
+        ] {
+            assert!(!arm.contains(effect), "the kept-for-mesh arm changes state ({effect}): {arm}");
+        }
+        // Its one effect: the proved key on the link, for the cut sweep.
+        assert_eq!(arm.matches("conn.").count(), 1, "one link effect only: {arm}");
+        assert!(arm.contains("conn.note_announced_key(&pid, proved)"), "{arm}");
+        // The vouching is read from the published snapshot, never the store.
+        let decide = &src[src.find("let vouched_key").expect("the vouching")..];
+        let decide = &decide[..decide.find("let mesh_vouched").expect("its end")];
+        assert!(decide.contains("mesh_vouches_now(") && decide.contains("other_owner_hello("), "{decide}");
+        for blocking in ["with_store", "reload", "PersistentAccessStore", "flock", ".open("] {
+            assert!(!decide.contains(blocking), "the vouching touches the store on the loop ({blocking})");
+        }
+        assert!(arm.contains("log.say_folded(") && arm.contains("not as one of your devices"), "it says so: {arm}");
         let start = src.find("== crate::recv::fleet::RejectedHello::Unadmit =>").expect("the unadmit arm");
         let arm = &src[start..];
         let arm = &arm[..arm.find("\n                    Err(e) => {").expect("the drop arm follows")];

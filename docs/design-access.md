@@ -612,8 +612,8 @@ its use count and expiry. It is a first-class way to join, alongside the code.
 It is for any device, your own laptop as much as a server or a CI runner: it
 lets a device join with no one at it. Whether that device becomes one of
 yours or a temporary one is a choice made when it joins, not a property of
-the key. Today a device that joins by key is a member of the key's groups,
-not one of yours; joining as one of yours by key is not built yet.
+the key: "One of my devices" or "Temporary" (below), and one of your
+devices only once you approve it.
 
 - **Options:** `--uses N` or `--reusable`; `--expires <duration|date>`;
   `--ephemeral`; `--group <g>...`.

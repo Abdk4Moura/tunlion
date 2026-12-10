@@ -1331,14 +1331,20 @@ mod tests {
     }
 
     mod tempfile_dir {
-        pub(crate) struct Dir(pub(crate) std::path::PathBuf);
+        /// A scratch config dir. Holding it holds the lock that keeps the
+        /// tests of the process-wide open ask ([`super::super::OPEN`]) from
+        /// running at once: one test's `set_open(None)` after another's
+        /// `start` made `withdraw_open_with` find no ask.
+        pub(crate) struct Dir(pub(crate) std::path::PathBuf, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
         impl Dir {
             pub(crate) fn new() -> Dir {
                 use std::sync::atomic::{AtomicUsize, Ordering};
+                static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
                 static N: AtomicUsize = AtomicUsize::new(0);
                 let p = std::env::temp_dir().join(format!("tl-phone-ask-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
                 std::fs::create_dir_all(p.join("access")).unwrap();
-                Dir(p)
+                Dir(p, guard)
             }
         }
         impl Drop for Dir {
@@ -1810,9 +1816,8 @@ mod tests {
         assert!(core.calls().contains(&"withdraw".to_string()), "the ask is withdrawn by this run");
         assert_eq!(rows::report_for(&d.0, now(), false)[0].state, "withdrawn");
         // Withdrawn on the wire, with no choice made: the run ends.
-        let d2 = dir();
         let core = phone(vec![vec![ev(2, "withdrawn")]]);
-        let e = unattended(&core, &d2.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
+        let e = unattended(&core, &d.0, &payload(), |_| {}, &|| None, &|| false, OK_VET, &mut |_| {}, None).unwrap_err();
         assert_eq!(crate::exit_codes::classify(&e), ExitKind::Denied);
     }
 

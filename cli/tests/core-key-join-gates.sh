@@ -28,6 +28,8 @@ DJ="$WORK/joiner"
 DX="$WORK/again"
 DM="$WORK/mine"
 DN="$WORK/mine2"
+DK="$WORK/mine3"
+DL="$WORK/mine4"
 export TUNLION_NONINTERACTIVE=1
 export TUNLION_SHUTDOWN_GRACE_MS=1500
 
@@ -57,7 +59,7 @@ fi
 KEYTEXT=$(cat "$WORK/key")
 echo "## made a join key (not printed)"
 
-for d in "$DJ" "$DX" "$DM" "$DN"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
+for d in "$DJ" "$DX" "$DM" "$DN" "$DK" "$DL"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
 
 # ------------------------------------------------------------------ K0 refusals
 printf 'not-a-key' >"$WORK/bad"
@@ -181,7 +183,7 @@ for _ in $(seq 1 45); do
   sleep 1
 done
 echo "## owner requests: $REQS"
-if grep -qF -- "$ASK_ID  Make a device one of your devices" <<<"$REQS" \
+if grep -qF -- "$ASK_ID  Make device key" <<<"$REQS" \
    && grep -qF -- "Device key $ASK_DEV. It joined with a join key for ci and is temporary now." <<<"$REQS" \
    && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
   ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
@@ -194,10 +196,55 @@ OUT8=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID"
 rc8=$?
 REQS8=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
 echo "## approve without a terminal rc=$rc8: $OUT8"
-if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make a device" <<<"$REQS8"; then
+if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8"; then
   ok "K8: no approval without a person at a terminal; nothing signed, still temporary"
 else
   bad "K8: an approval without a person was not refused"
+fi
+
+# K8b: the window's path, `--json` with no terminal. The ask is listed with
+# no number; a served session is refused before anything is read; one line
+# `<id> <number>` on stdin is the only way in; a right number with no proof
+# available here (no phone, no Touch ID on this box) signs nothing and leaves
+# the ask open.
+JROW=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests --json 2>/dev/null)
+ROWOK=$(JROW="$JROW" ASK_ID="$ASK_ID" ASK_NUM="$ASK_NUM" ASK_DEV="$ASK_DEV" "$PYV" - <<'PY' 2>&1
+import json, os
+doc = json.loads(os.environ["JROW"])
+rows = [r for r in doc.get("join_asks", []) if r["id"] == os.environ["ASK_ID"]]
+assert len(rows) == 1, doc
+r = rows[0]
+assert r["key"] == os.environ["ASK_DEV"], r
+assert "number" not in r, r
+assert os.environ["ASK_NUM"] not in json.dumps([v for k, v in r.items() if k != "expires_at"]), r
+assert r["title"].startswith("Make device key ") and r["title"].endswith("one of your devices"), r
+print("ok")
+PY
+)
+SERVED_OUT=$(printf '%s %s\n' "$ASK_ID" "$ASK_NUM" | timeout 30 env TUNLION_CONFIG_DIR="$DA" TUNLION_REMOTE_SESSION=1 "$BIN" requests approve "$ASK_ID" --json 2>&1)
+rcS=$?
+SERVED_DENY=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" TUNLION_REMOTE_SESSION=1 "$BIN" requests deny "$ASK_ID" 2>&1)
+rcSD=$?
+SERVED_TTY=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" TUNLION_REMOTE_SESSION=1 "$BIN" requests approve "$ASK_ID" 2>&1)
+rcST=$?
+FLAG_OUT=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" --for 2d 2>&1)
+rcF=$?
+BAD_OUT=$(printf '%s\n' "$ASK_ID" | timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" --json 2>&1)
+rcB=$?
+NOPROOF_OUT=$(printf '%s %s\n' "$ASK_ID" "$ASK_NUM" | timeout 40 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" --json 2>&1)
+rcN=$?
+REQS8B=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+echo "## json approve: served rc=$rcS bad-line rc=$rcB no-proof rc=$rcN: $NOPROOF_OUT"
+if [ "$ROWOK" = ok ] && [ "$rcS" != 0 ] && grep -qF "served one" <<<"$SERVED_OUT" \
+   && [ "$rcSD" != 0 ] && grep -qF "served one" <<<"$SERVED_DENY" \
+   && [ "$rcST" != 0 ] && grep -qF "served one" <<<"$SERVED_TTY" \
+   && [ "$rcF" != 0 ] && grep -qF "do not apply" <<<"$FLAG_OUT" \
+   && [ "$rcB" != 0 ] && grep -qF "<id> <number>" <<<"$BAD_OUT" \
+   && [ "$rcN" != 0 ] && ! grep -qF "join-approve" <<<"$NOPROOF_OUT" && grep -qF -- "$ASK_ID  Make device key" <<<"$REQS8B"; then
+  ok "K8b: --json lists the ask with no number; a served session (approve, decline, json), a flag that does not apply, a bad line and a missing proof each sign nothing and leave it open"
+else
+  echo "## rows: $ROWOK $JROW"
+  bad "K8b: the --json approval path signed, or hid the ask, or showed the number"
 fi
 
 OUT9=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests deny "$ASK_ID" 2>&1)
@@ -279,6 +326,72 @@ if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB"; then
 else
   echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"
   bad "K11: an enrolled key member is not listed as one of the owner's devices"
+fi
+
+# ------------------------------- K13 a Core joiner's mine ask, served by Core
+# The phone's path: the Core joins with a key choosing mine, then its own
+# engine serves (Core::start, as the app's availability service does), not a
+# CLI daemon. Its ask reaches the owner, and the owner holds a live link to it.
+KEYJSON4=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate4.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON4" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key4" \
+  || { cat "$WORK/keycreate4.err"; bad "K13: the fourth key was not made"; }
+timeout 200 "$CORE_BIN" --config-dir "$DK" --key-file "$WORK/key4" --name phone --timeout 60 --mine --serve 120 \
+  >"$WORK/joink.out" 2>"$WORK/joink.err" &
+FIX_PIDS+=($!)
+for _ in $(seq 1 90); do grep -q '"serving"' "$WORK/joink.out" 2>/dev/null && break; sleep 1; done
+read -r ASK_K PUB_K <<<"$(head -1 "$WORK/joink.out" | "$PYV" -c '
+import json, sys
+d = json.loads(sys.stdin.read()); print(d["approval"]["ask_id"][:12], d["device_pub"])' 2>/dev/null)"
+REQS13=""; DEVS13=""
+for _ in $(seq 1 60); do
+  REQS13=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+  DEVS13=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+  grep -qF -- "${ASK_K:-none}  Make " <<<"$REQS13" && DEVS="$DEVS13" PUB="${PUB_K:-}" "$PYV" -c '
+import json, os, sys
+rows = json.loads(os.environ["DEVS"])["data"]["devices"]
+sys.exit(0 if any(r.get("key") == os.environ["PUB"] and r.get("online") is True for r in rows) else 1)' && break
+  sleep 1
+done
+if [ -n "${ASK_K:-}" ] && grep -qF -- "$ASK_K  Make " <<<"$REQS13" && DEVS="$DEVS13" PUB="$PUB_K" "$PYV" -c '
+import json, os, sys
+rows = json.loads(os.environ["DEVS"])["data"]["devices"]
+sys.exit(0 if any(r.get("key") == os.environ["PUB"] and r.get("online") is True for r in rows) else 1)'; then
+  ok "K13: a Core joiner's mine ask, served by the Core engine, reaches the owner, and the owner sees it online"
+else
+  echo "## core joiner: $(head -c 400 "$WORK/joink.out") $(tail -3 "$WORK/joink.err" | tr '\n' ' ')"
+  echo "## owner requests: $REQS13"; echo "## owner devices: $DEVS13"
+  bad "K13: a Core joiner's mine ask did not reach the owner"
+fi
+
+# ------------------------ K14 the same, with the engine started only later
+# The app's order: the Core joins choosing mine and the call ends; only later
+# does the availability service start the engine. The ask still reaches the
+# owner then.
+KEYJSON5=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate5.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON5" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key5" \
+  || { cat "$WORK/keycreate5.err"; bad "K14: the fifth key was not made"; }
+JOINEDL=$(timeout 90 "$CORE_BIN" --config-dir "$DL" --key-file "$WORK/key5" --name phone2 --timeout 60 --mine 2>"$WORK/joinl.err")
+read -r ASK_L PUB_L <<<"$(JOINEDL="$JOINEDL" "$PYV" -c '
+import json, os
+d = json.loads(os.environ["JOINEDL"]); print(d["approval"]["ask_id"][:12], d["device_pub"])' 2>/dev/null)"
+REQS14_EARLY=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+sleep 10
+timeout 200 "$CORE_BIN" --config-dir "$DL" --serve 120 >"$WORK/serve-l.out" 2>"$WORK/serve-l.err" &
+FIX_PIDS+=($!)
+REQS14=""
+for _ in $(seq 1 60); do
+  REQS14=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+  grep -qF -- "${ASK_L:-none}  Make" <<<"$REQS14" && break
+  sleep 1
+done
+if [ -n "${ASK_L:-}" ] && ! grep -qF -- "$ASK_L" <<<"$REQS14_EARLY" && grep -qF -- "$ASK_L  Make" <<<"$REQS14"; then
+  ok "K14: a Core that joined choosing mine and starts its engine only later still gets its ask to the owner"
+else
+  echo "## core joiner: $JOINEDL $(tail -3 "$WORK/joinl.err" "$WORK/serve-l.err" | tr '\n' ' ')"
+  echo "## owner requests: $REQS14"
+  bad "K14: the ask of a Core whose engine started later did not reach the owner"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
