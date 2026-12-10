@@ -46,7 +46,52 @@ interface TunlionCore {
     /** Revoke one action's enforcing capability. A ceiling-held capability is refused, not reported as success. */
     suspend fun revokeCapability(device: String, action: CoreActionKind): CoreCapabilityResult
     suspend fun sendFiles(deviceId: String?, files: List<android.net.Uri>, onCode: (String) -> Unit): CoreResult
+    /** Whether [probe] reads a real link in this build. The UI offers "Check connection" only when it does. */
+    val canProbe: Boolean get() = false
+    /** The design demo's sample consent question (debug builds only); null in every real core. */
+    val demoConsentQuestion: String? get() = null
+    /** One look at the running engine's link to a device (route, rtt), never a new connection. */
+    suspend fun probe(name: String): CoreProbe = CoreProbe.Unavailable
+    /** What the core knows about a device beyond its policy: addresses, kind, keys. Null when it knows nothing more. */
+    suspend fun deviceFacts(name: String): CoreDeviceFacts? = null
+    /** Whether this phone can show a code that brings a device or a person in. Off until the core links it. */
+    val canInvite: Boolean get() = false
+    /** Make a code for [kind], ending after [lengthSecs] (0: at midnight). */
+    suspend fun invite(kind: CoreInviteKind, lengthSecs: Long): CoreInviteResult =
+        CoreInviteResult.Failed(CoreResult.Failure(CoreErrorKind.FEATURE_NOT_LINKED, "this phone can't make codes yet"))
+    /** Wait until the current code is used, or ends. */
+    suspend fun waitInvite(): CoreInviteEnd = CoreInviteEnd.Expired
 }
+
+enum class CoreInviteKind { OWN_DEVICE, PERSON, JOIN_KEY }
+/** A code to show: the code, the QR payload (exactly what the code carries), and its end in Unix seconds. */
+data class CoreInvite(val code: String, val qr: String, val expiresAt: Long)
+sealed interface CoreInviteResult {
+    data class Made(val invite: CoreInvite) : CoreInviteResult
+    data class Failed(val failure: CoreResult.Failure) : CoreInviteResult
+}
+sealed interface CoreInviteEnd {
+    data class Joined(val device: CoreDevice) : CoreInviteEnd
+    data object Expired : CoreInviteEnd
+}
+
+/** One probe of a held link, as `tunlion reach` reads it. */
+sealed interface CoreProbe {
+    data class Link(val relayed: Boolean, val route: String, val rttMs: Long?) : CoreProbe
+    data object NoLink : CoreProbe
+    data object Unavailable : CoreProbe
+}
+
+/** Facts for the device page. Keys are short fingerprints for reading; `full` forms are for copying. */
+data class CoreDeviceFacts(
+    val meshIpv4: String?,
+    val meshIpv6: String?,
+    val meshName: String?,
+    val os: String?,
+    val lastSeen: Long?,
+    val deviceKeyShort: String?,
+    val deviceKeyFull: String?,
+)
 
 data class CoreStatus(
     val statusLoaded: Boolean = false,
@@ -87,6 +132,7 @@ data class CoreSendReport(val files: List<CoreSentFile>, val target: String? = n
 data class CoreSentFile(val name: String, val delivered: Boolean, val storedName: String?) : java.io.Serializable
 
 /** Rendering projection of one core `DeviceAccess` record. It evaluates no authority. */
+@androidx.compose.runtime.Immutable
 data class CoreDevice(
     val id: String,
     val name: String,
@@ -108,6 +154,7 @@ enum class CoreRelationship { PAIRED, FLEET, TEMPORARY, UNKNOWN }
 enum class CoreAccessState { AVAILABLE, PENDING, BLOCKED, UNSUPPORTED, UNKNOWN }
 enum class CoreActionKind { SEND, RECEIVE_INBOX, TERMINAL, FOLDER }
 /** One direction-named core action fact, preserved for rendering. */
+@androidx.compose.runtime.Immutable
 data class CoreAction(val kind: CoreActionKind, val state: CoreAccessState, val reason: String) : java.io.Serializable
 
 /**

@@ -1,12 +1,13 @@
 package com.tunlion.android
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private var feedbackEnabled by mutableStateOf(true)
     private var feedbackImage by mutableStateOf<android.graphics.Bitmap?>(null)
     private var capturing = false
@@ -15,11 +16,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var shake: FeedbackShake
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Draw behind the system bars; each screen pads by the insets it needs.
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         feedbackEnabled = getPreferences(MODE_PRIVATE).getBoolean("shake_feedback", true)
         shake = FeedbackShake(this) { openFeedback() }
         setContent {
-            val core = remember { NativeTunlionCore.get(this.applicationContext) }
+            val core = remember { demoCore() ?: NativeTunlionCore.get(this.applicationContext) }
             TunlionTheme {
                 TunlionApp(core, feedbackEnabled,
                     onFeedbackEnabled = { enabled ->
@@ -27,13 +30,27 @@ class MainActivity : ComponentActivity() {
                         getPreferences(MODE_PRIVATE).edit().putBoolean("shake_feedback", enabled).apply()
                         shake.stop()
                         if (enabled && resumed) shake.start()
-                    }, onFeedback = { openFeedback() }, onSensitiveScreen = { sensitiveScreen = it })
+                    }, onFeedback = { openFeedback() }, onSensitiveScreen = { sensitiveScreen = it },
+                    demoScreen = if (core is NativeTunlionCore) null else intent.getStringExtra("tl.demo.screen"))
+                val review = remember { reviewHook((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) }
                 feedbackImage?.let { image ->
-                    FeedbackEditor(image, onDismiss = { feedbackImage = null },
+                    if (review != null) review.Editor(image, CurrentScreen.name, onDismiss = { feedbackImage = null })
+                    else FeedbackEditor(image, onDismiss = { feedbackImage = null },
                         onShare = { crop, comment -> shareFeedback(this, crop, comment) })
                 }
             }
         }
+    }
+
+    /**
+     * The design-loop demo: only in a debuggable build, only when asked for
+     * (`--ez tl.demo true`), and only if the debug-only class is compiled in.
+     */
+    private fun demoCore(): TunlionCore? {
+        val debuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!debuggable || !intent.getBooleanExtra("tl.demo", false)) return null
+        return try { Class.forName("com.tunlion.android.DemoCore").getDeclaredConstructor().newInstance() as TunlionCore }
+            catch (_: ReflectiveOperationException) { null }
     }
 
     override fun onResume() {
