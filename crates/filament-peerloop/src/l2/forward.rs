@@ -208,7 +208,7 @@ pub async fn admit_forward_open(
         let reason = refusal.reason.clone();
         // Settle-then-evaluate eligibility: only a good port and an L2-high-half
         // sid could ever be re-driven.
-        let park = (port_ok && l2::is_peer_sid(t.as_ref(), sid)).then(|| ForwardPark {
+        let park = (port_ok && l2::is_l2_sid(sid)).then(|| ForwardPark {
             sid,
             reason: reason.clone(),
             engine: engine_reason,

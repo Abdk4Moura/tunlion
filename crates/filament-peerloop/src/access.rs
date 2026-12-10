@@ -757,10 +757,12 @@ impl AgreementEngine {
             use crate::shell::standard_account::{ShellAccountError, StandardLocalExecProcess};
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
             let err_sid = request.err_sid;
-            if !mux.is_peer_sid(sid) || !mux.is_peer_sid(err_sid)
+            if !crate::l2::is_l2_sid(sid) || !crate::l2::is_l2_sid(err_sid)
                 || err_sid == sid {
                 return Err(AccessError::InvalidSpec);
             }
+            crate::l2::note_inbound_sid(mux.transport().as_ref(), sid, "agreement shell");
+            crate::l2::note_inbound_sid(mux.transport().as_ref(), err_sid, "agreement shell stderr");
             let now = host.now_secs();
             self.check_veto(host.as_ref(), &peer, Some(tunlion_access::Verb::Shell))?;
             let (cancel, lifetime) = self.admit_shell(id, revision, peer, now)?;
@@ -866,7 +868,8 @@ impl AgreementEngine {
             use crate::recv::servers::shell::attach_pty;
             use crate::shell::standard_account::ShellAccountError;
             if host.delegated_access_for(&peer.0).is_some() { return Err(AccessError::Unsupported); }
-            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            crate::l2::note_inbound_sid(mux.transport().as_ref(), sid, "agreement open");
             let now = host.now_secs();
             self.check_veto(host.as_ref(), &peer, Some(tunlion_access::Verb::Shell))?;
             let (cancel, lifetime) = self.admit_shell(id, revision, peer, now)?;
@@ -973,7 +976,8 @@ impl AgreementEngine {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::OpenOptionsExt;
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
-            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            crate::l2::note_inbound_sid(mux.transport().as_ref(), sid, "agreement open");
             let now=host.now_secs();
             self.check_veto(host.as_ref(),&peer,Some(tunlion_access::Verb::Folders))?;
             let (folder,cancel,lifetime)=self.admit_folder(id,revision,peer,resource,now)?;
@@ -1060,7 +1064,8 @@ impl AgreementEngine {
         #[cfg(all(feature = "mount-server", target_os = "windows"))]
         {
             if host.delegated_access_for(&peer.0).is_some(){return Err(AccessError::Unsupported);}
-            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            crate::l2::note_inbound_sid(mux.transport().as_ref(), sid, "agreement open");
             let now=host.now_secs();
             self.check_veto(host.as_ref(),&peer,Some(tunlion_access::Verb::Folders))?;
             let (folder,cancel,lifetime)=self.admit_folder(id,revision,peer,resource,now)?;
@@ -1162,7 +1167,8 @@ impl AgreementEngine {
         #[cfg(feature = "forward-server")]
         {
             if mux.access_delegated_principal(&peer.0){return Err(AccessError::Unsupported);}
-            if !mux.is_peer_sid(sid) { return Err(AccessError::InvalidSpec); }
+            if !crate::l2::is_l2_sid(sid) { return Err(AccessError::InvalidSpec); }
+            crate::l2::note_inbound_sid(mux.transport().as_ref(), sid, "agreement open");
             let now = host.now_secs();
             self.check_veto(host.as_ref(), &peer, None)?;
             let (service, cancel, lifetime) = self.admit_tcp(id, revision, peer, resource, now)?;
@@ -1557,17 +1563,17 @@ mod tests {
             let s = offer(&e, p);
             let mux = crate::l2::Mux::new(Arc::new(NullTransport), Arc::new(Host));
             let sid = crate::l2::L2_SID_BASE | 61;
-            // A sid (or stderr sid) in THIS end's half is never the peer's to
-            // open: refused before anything else is consulted.
+            // A sid (or stderr sid) in THIS end's half is accepted as before
+            // (a mis-roled link must keep working) and reaches the agreement.
             let ours = sid | 0x4000_0000;
             let result = e.serve_shell(&s.id, 1, p, ours, request(), mux.clone(),
                 Arc::new(Host), Arc::new(NeverProcess), Arc::new(crate::host::NoLog)).await;
-            assert_eq!(result, Err(AccessError::InvalidSpec));
-            let mut bad_err = request();
-            bad_err.err_sid |= 0x4000_0000;
-            let result = e.serve_shell(&s.id, 1, p, sid, bad_err, mux.clone(),
+            assert_eq!(result, Err(AccessError::NotAccepted));
+            let mut our_err = request();
+            our_err.err_sid |= 0x4000_0000;
+            let result = e.serve_shell(&s.id, 1, p, sid, our_err, mux.clone(),
                 Arc::new(Host), Arc::new(NeverProcess), Arc::new(crate::host::NoLog)).await;
-            assert_eq!(result, Err(AccessError::InvalidSpec));
+            assert_eq!(result, Err(AccessError::NotAccepted));
             assert!(!mux.has_stream(ours).await);
             let result = e.serve_shell(&s.id, 1, p, sid, request(), mux.clone(),
                 Arc::new(Host), Arc::new(NeverProcess), Arc::new(crate::host::NoLog)).await;
@@ -1596,7 +1602,7 @@ mod tests {
             let ours = sid | 0x4000_0000;
             let result = e.serve_pty(&s.id, 1, p, ours, request.clone(), mux.clone(),
                 Arc::new(Host), Arc::new(NeverPty)).await;
-            assert_eq!(result, Err(AccessError::InvalidSpec), "a sid in our half is refused");
+            assert_eq!(result, Err(AccessError::NotAccepted), "a sid in our half reaches the agreement");
             assert!(!mux.has_stream(ours).await);
             let result = e.serve_pty(&s.id, 1, p, sid, request.clone(), mux.clone(),
                 Arc::new(Host), Arc::new(NeverPty)).await;
@@ -1610,27 +1616,25 @@ mod tests {
             assert!(!mux.has_stream(sid).await);
         }
 
-        /// Forward and folder serving refuse a sid in THIS end's half before
-        /// the agreement is consulted: the peer cannot name a sid we allocate.
+        /// Forward and folder serving accept a sid in THIS end's half as
+        /// before (it reaches the agreement) and count it.
         #[cfg(feature = "forward-server")]
         #[tokio::test]
-        async fn forward_and_folder_serving_refuse_a_sid_in_our_half() {
+        async fn forward_and_folder_serving_accept_a_sid_in_our_half() {
             let e = engine(); let k = key(); let p = peer(&k);
             let s = offer(&e, p);
             let mux = crate::l2::Mux::new(Arc::new(NullTransport), Arc::new(Host));
             let ours = crate::l2::L2_SID_BASE | 0x4000_0000 | 70;
+            let before = crate::l2::our_half_sid_opens();
             let result = e.serve_forward(&s.id, 1, p, "web", ours, mux.clone(), Arc::new(Host)).await;
-            assert_eq!(result, Err(AccessError::InvalidSpec));
+            assert_eq!(result, Err(AccessError::NotAccepted));
             #[cfg(all(feature = "mount-server", any(target_os = "linux", target_os = "windows")))]
             {
                 let result = e.serve_folder(&s.id, 1, p, "folder", ours, mux.clone(), Arc::new(Host)).await;
-                assert_eq!(result, Err(AccessError::InvalidSpec));
+                assert_eq!(result, Err(AccessError::NotAccepted));
             }
+            assert!(crate::l2::our_half_sid_opens() > before);
             assert!(!mux.has_stream(ours).await);
-            // The same sid in the peer's half gets past the check.
-            let theirs = crate::l2::L2_SID_BASE | 70;
-            let result = e.serve_forward(&s.id, 1, p, "web", theirs, mux.clone(), Arc::new(Host)).await;
-            assert_ne!(result, Err(AccessError::InvalidSpec));
         }
     }
     #[test]

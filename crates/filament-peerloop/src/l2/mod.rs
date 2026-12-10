@@ -50,7 +50,8 @@ pub type MuxMap = HashMap<String, Arc<mux::Mux>>;
 
 pub use mux::{
     ExecCtl, L2_SID_BASE, MAX_STREAMS_PER_LINK, Mux, OpenOutcome, OpenVerdict, PipeItem,
-    StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, serve_stream, wire_sid,
+    StreamRecheck, TreeSignal, is_l2_sid, is_peer_sid, note_inbound_sid, our_half_sid_opens,
+    serve_stream, wire_sid,
 };
 pub use warm::{open_stream, open_stream_verified_reason, WarmOpen};
 #[cfg(unix)]

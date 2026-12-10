@@ -469,8 +469,17 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
         // What each of the owner's own devices last said of its lockdown:
         // information for `tunlion devices`, never an access decision.
         let sibling_lockdown = crate::lockdown_remote::states();
-        req.reply(&json!({ "ok": true, "links": links, "refused": refused, "sibling_lockdown": sibling_lockdown }))
-            .await;
+        // Diagnostics: inbound opens whose sid was in this end's half (a link
+        // whose two ends did not take opposite sid roles). Accepted, counted.
+        let our_half_sid_opens = crate::l2::our_half_sid_opens();
+        req.reply(&json!({
+            "ok": true,
+            "links": links,
+            "refused": refused,
+            "sibling_lockdown": sibling_lockdown,
+            "our_half_sid_opens": our_half_sid_opens,
+        }))
+        .await;
     });
 }
 

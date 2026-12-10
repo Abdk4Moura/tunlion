@@ -396,9 +396,10 @@ pub async fn admit_sync_open(
     let Some(sid) = l2::wire_sid(v) else {
         return SyncAdmission::Ignored;
     };
-    if !l2::is_peer_sid(t.as_ref(), sid) {
+    if !l2::is_l2_sid(sid) {
         return SyncAdmission::Ignored;
     }
+    l2::note_inbound_sid(t.as_ref(), sid, "sync-open");
 
     // Bounds first, as before: an out-of-root request never widens to a
     // grant-only decision it would have failed anyway, and the gate sees the

@@ -1,13 +1,13 @@
-//! Every inbound open refuses a sid in THIS end's half of the L2 sid space.
+//! Inbound opens naming a sid in THIS end's half are accepted, counted, and
+//! can never fence this end's own allocations.
 //!
-//! The two ends allocate from disjoint halves (the answerer sets
-//! `0x4000_0000`), so a peer naming a sid in our half is buggy or hostile.
-//! Admitting it would let that peer raise our PTY watermark (fencing every sid
-//! we could still allocate for the link's life) or collide with our own
-//! streams. Each test drives one ingress twice over a link where this end is
-//! NOT the answerer: once with a sid in our half (`0x8000_00xx`, must be
-//! ignored with nothing registered or sent), once with the same sid in the
-//! peer's half (`0xC000_00xx`, must get past the check to the next rule).
+//! The two ends are meant to allocate from disjoint halves (the answerer sets
+//! `0x4000_0000`), but the WebRTC fallback and the legacy role election can
+//! leave both ends with the same role, so refusing such an open would break
+//! shells and forwards on those links. Each test drives one ingress over a
+//! link where this end is NOT the answerer, with a sid in our half
+//! (`0x8000_00xx`): it must get past the sid check exactly as the peer's
+//! half does, bump `our_half_sid_opens`, and leave our next allocation open.
 
 use crate::l2::{Mux, MuxMap, L2_SID_BASE};
 use crate::shell_gate::link_fixture::{conn_with, link, StoreHost, PID};
@@ -107,47 +107,60 @@ async fn conn(t: Arc<Recording>) -> (crate::conn::Conn, tokio::net::TcpStream, S
     (conn, far, dir)
 }
 
+/// The counter only grows; tests run in parallel, so compare before/after.
+fn counted() -> u64 {
+    crate::l2::our_half_sid_opens()
+}
+
 #[test]
 fn is_peer_sid_names_only_the_other_half() {
     let t = Recording::new();
     assert!(!crate::l2::is_peer_sid(t.as_ref(), ours(1)));
     assert!(crate::l2::is_peer_sid(t.as_ref(), theirs(1)));
     assert!(!crate::l2::is_peer_sid(t.as_ref(), 5), "a low (file) sid is never an L2 open");
+    let before = counted();
+    crate::l2::note_inbound_sid(t.as_ref(), theirs(1), "test");
+    crate::l2::note_inbound_sid(t.as_ref(), 5, "test");
+    crate::l2::note_inbound_sid(t.as_ref(), ours(1), "test");
+    assert!(counted() > before, "only the our-half sid is counted");
 }
 
 #[cfg(feature = "forward-server")]
 #[tokio::test]
-async fn l2_open_in_our_half_is_ignored() {
+async fn l2_open_in_our_half_is_accepted_and_does_not_fence_us() {
     let t = Recording::new();
     let mux = Mux::new(t.clone(), Arc::new(crate::host::NoHost));
     let open = |sid: u32| json!({ "type": "l2-open", "sid": sid, "host": "127.0.0.1", "rport": 9 });
+    let before = counted();
     assert!(matches!(
         mux.accept_control(&open(ours(5)), false).await,
-        crate::l2::OpenVerdict::Ignore
+        crate::l2::OpenVerdict::Accept { .. }
     ));
-    assert!(!mux.has_stream(ours(5)).await);
-    assert!(!matches!(
-        mux.accept_control(&open(theirs(5)), false).await,
-        crate::l2::OpenVerdict::Ignore
-    ));
+    assert!(counted() > before);
+    assert!(mux.has_stream(ours(5)).await);
+    let next = mux.alloc_sid();
+    assert!(!mux.pty_sid_retired(next));
+    assert!(mux.register(next).await.is_some(), "our next allocation still opens");
 }
 
 #[tokio::test]
-async fn pty_open_in_our_half_is_ignored() {
+async fn pty_open_in_our_half_is_accepted_as_before() {
     use crate::shell::admit::{admit_pty_open, ShellAdmission, ShellAdmissionConfig};
     let t = Recording::new();
     let (mut c, _far, _dir) = conn(t.clone()).await;
     let cfg = ShellAdmissionConfig { serving: true };
     let open = |sid: u32| json!({ "type": "pty-open", "sid": sid, "cols": 80, "rows": 24 });
-    let ours_verdict = admit_pty_open(&mut c, PID, &open(ours(9)), &cfg, || false).await;
-    assert!(matches!(ours_verdict, ShellAdmission::Ignored));
-    assert!(t.sent().is_empty());
-    let theirs_verdict = admit_pty_open(&mut c, PID, &open(theirs(9)), &cfg, || false).await;
-    assert!(!matches!(theirs_verdict, ShellAdmission::Ignored), "the peer's half reaches the gate");
+    let before = counted();
+    // No grant on this link: both halves reach the gate and are denied there.
+    let v = admit_pty_open(&mut c, PID, &open(ours(9)), &cfg, || false).await;
+    assert!(matches!(v, ShellAdmission::Denied(_)), "our half reaches the gate");
+    assert!(counted() > before);
+    let v = admit_pty_open(&mut c, PID, &open(theirs(9)), &cfg, || false).await;
+    assert!(matches!(v, ShellAdmission::Denied(_)));
 }
 
 #[tokio::test]
-async fn exec_open_in_our_half_is_ignored() {
+async fn exec_open_in_our_half_is_accepted_as_before() {
     use crate::shell::admit::{admit_exec_open, ShellAdmission, ShellAdmissionConfig};
     let t = Recording::new();
     let (mut c, _far, _dir) = conn(t.clone()).await;
@@ -155,50 +168,46 @@ async fn exec_open_in_our_half_is_ignored() {
     let open = |sid: u32, err_sid: u32| {
         json!({ "type": "exec-open", "sid": sid, "err_sid": err_sid, "argv": ["/bin/true"] })
     };
-    for (sid, err_sid) in [(ours(3), theirs(4)), (theirs(3), ours(4))] {
+    let before = counted();
+    for (sid, err_sid) in [(ours(3), theirs(4)), (theirs(3), ours(4)), (theirs(3), theirs(4))] {
         let v = admit_exec_open(&mut c, PID, &open(sid, err_sid), &cfg).await;
-        assert!(matches!(v, ShellAdmission::Ignored), "sid {sid:#x} err_sid {err_sid:#x}");
+        assert!(matches!(v, ShellAdmission::Denied(_)), "sid {sid:#x} err_sid {err_sid:#x}");
     }
-    assert!(t.sent().is_empty());
-    let v = admit_exec_open(&mut c, PID, &open(theirs(3), theirs(4)), &cfg).await;
-    assert!(!matches!(v, ShellAdmission::Ignored), "the peer's half reaches the gate");
+    assert!(counted() >= before + 2, "both our-half sids are counted");
 }
 
 #[cfg(feature = "mount-server")]
 #[tokio::test]
-async fn mount_open_in_our_half_is_ignored() {
+async fn mount_open_in_our_half_is_accepted_as_before() {
     let t = Recording::new();
     let (mut c, _far, dir) = conn(t.clone()).await;
     let mut muxes = MuxMap::new();
     let open = |sid: u32| json!({ "type": "mount-open", "sid": sid, "root": "." });
+    let before = counted();
     let h = crate::mount::handle_mount_open(&mut c, PID, &open(ours(11)), &mut muxes, dir.path()).await;
     assert!(h.is_none());
-    assert!(t.sent().is_empty(), "nothing is answered for a sid the peer cannot name");
-    assert!(muxes.is_empty(), "nothing is registered");
-    let h = crate::mount::handle_mount_open(&mut c, PID, &open(theirs(11)), &mut muxes, dir.path()).await;
-    assert!(h.is_none());
+    assert!(counted() > before);
     assert!(
-        t.sent().iter().any(|m| m["type"] == "l2-close" && m["sid"] == theirs(11)),
-        "the peer's half reaches the gate, which refuses by name"
+        t.sent().iter().any(|m| m["type"] == "l2-close" && m["sid"] == ours(11)),
+        "our half reaches the gate, which refuses by name"
     );
 }
 
 #[tokio::test]
-async fn sync_open_in_our_half_is_ignored() {
+async fn sync_open_in_our_half_is_accepted_as_before() {
     use crate::sync::{admit_sync_open, SyncAdmission};
     let t = Recording::new();
     let (mut c, _far, dir) = conn(t.clone()).await;
     let mut muxes = MuxMap::new();
     let open = |sid: u32| json!({ "type": "sync-open", "sid": sid, "root": "", "dry_run": true });
+    let before = counted();
     let v = admit_sync_open(&mut c, PID, &open(ours(13)), &mut muxes, dir.path()).await;
-    assert!(matches!(v, SyncAdmission::Ignored));
-    assert!(t.sent().is_empty());
-    let v = admit_sync_open(&mut c, PID, &open(theirs(13)), &mut muxes, dir.path()).await;
-    assert!(!matches!(v, SyncAdmission::Ignored), "the peer's half reaches the next rule");
+    assert!(!matches!(v, SyncAdmission::Ignored), "our half reaches the next rule");
+    assert!(counted() > before);
 }
 
 #[tokio::test]
-async fn forward_open_in_our_half_is_never_parked() {
+async fn forward_open_in_our_half_is_parked_as_before() {
     use crate::l2::forward::{admit_forward_open, ForwardAdmission, ForwardConfig};
     let t = Recording::new();
     let (mut c, _far, _dir) = conn(t.clone()).await;
@@ -206,14 +215,11 @@ async fn forward_open_in_our_half_is_never_parked() {
     let allow = |_: &str, _: &str, _: u16| true;
     let cfg = ForwardConfig { l2_enabled: true, target_allowed: &allow };
     let open = |sid: u32| json!({ "type": "l2-open", "sid": sid, "host": "127.0.0.1", "rport": 9 });
-    // No grant: both are denied by the gate; only the peer's half may be
-    // parked for a later re-drive (it could become a real stream).
-    match admit_forward_open(&mut c, PID, &open(ours(15)), &mut muxes, &cfg).await {
-        ForwardAdmission::Denied(d) => assert!(d.park.is_none()),
-        _ => panic!("expected a denial"),
-    }
-    match admit_forward_open(&mut c, PID, &open(theirs(15)), &mut muxes, &cfg).await {
-        ForwardAdmission::Denied(d) => assert!(d.park.is_some()),
-        _ => panic!("expected a denial"),
+    // No grant: denied by the gate, and eligible for a re-drive either way.
+    for sid in [ours(15), theirs(15)] {
+        match admit_forward_open(&mut c, PID, &open(sid), &mut muxes, &cfg).await {
+            ForwardAdmission::Denied(d) => assert!(d.park.is_some(), "sid {sid:#x}"),
+            _ => panic!("expected a denial"),
+        }
     }
 }
