@@ -107,6 +107,14 @@ leaves on `tunlion down`. `tunlion join-keys --json` lists keys, their uses and 
 devices they joined; `tunlion join-key revoke <key-id>` stops new joins (devices
 already joined stay until removed).
 
+At a terminal, `up` with a key asks whether this device is "One of my
+devices" or "Temporary". Enter, a pipe and `--json` pick Temporary, so a
+script never stops on it. "One of my devices" joins as a temporary member
+and asks the owner, who approves on one of their devices (`tunlion requests
+approve <id>`, entering the number the joining device shows; the owner's
+phone, if they have one, is asked first for the proof). Until then, or after a decline or an
+hour with no answer, it stays temporary. An `--ephemeral` key never asks.
+
 ### Fleet permissions and limits
 
 An ordinary pairing is not fleet enrollment. `add --for device` (also

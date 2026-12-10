@@ -15,6 +15,7 @@ import kotlinx.coroutines.sync.Mutex
 import uniffi.tunlion_core.ActionKind as NativeActionKind
 import uniffi.tunlion_core.CapabilityReceipt as NativeCapabilityReceipt
 import uniffi.tunlion_core.CoreException
+import uniffi.tunlion_core.CoreJoinAs as NativeJoinAs
 import uniffi.tunlion_core.CoreSession
 import uniffi.tunlion_core.DeviceAccess as NativeDeviceAccess
 import uniffi.tunlion_core.DevicePolicy as NativeDevicePolicy
@@ -231,7 +232,7 @@ class NativeTunlionCore private constructor(private val context: Context) : Tunl
             runTransfer {
                 try {
                     val joined = session.joinWithKey(key, name, null,
-                        if (joinAs == JoinAs.OWN_DEVICE) uniffi.tunlion_core.CoreJoinAs.MINE else uniffi.tunlion_core.CoreJoinAs.TEMPORARY)
+                        if (joinAs == JoinAs.OWN_DEVICE) NativeJoinAs.MINE else NativeJoinAs.TEMPORARY)
                     devicePub = joined.devicePub
                     approval = joined.approval?.let(::approvalOf)
                     CoreResult.Success
