@@ -1499,7 +1499,14 @@ device's local settings or switches.
   floor moves (liveness only). Use counts are settled in the order each device first held
   the redemptions, so a redemption held later never displaces a device already
   admitted there (FIRST-SIGHT). Cross-member liveness is not gossiped yet. A key never
-  carries owner powers.
+  carries owner powers. A key-joined device whose person chose "one of my
+  devices" at the join stays a temporary member and signs one `OwnerAsk`
+  carrying exactly `Enrol { itself, until: None }` (a join ask: bound to its
+  own signer, gossiped only to and among owner-enrolled devices, one hour).
+  It becomes one of the owner's devices only by that `Enrol` signed with owner
+  proof after a person approved the open ask on one of the owner's devices; a
+  decline (an owner device's `Answer` with no scope), an expiry or silence
+  leaves it temporary (model: KEYMINE).
 - A11 **Batches** are confirmed on a separate screen that renders the exact
   bytes it signs; they count whole or not at all and never carry credentials.
 - A12 **Requests** grant nothing until answered; the signed answer is

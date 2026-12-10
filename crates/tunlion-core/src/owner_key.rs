@@ -656,6 +656,84 @@ mod tests {
         assert!(chip.prompts.lock().unwrap().is_empty());
     }
 
+    /// Join key, my device (B), on the owner's phone: a key-joined device's
+    /// ask shows as a card; a wrong number or a decline signs nothing and
+    /// leaves it temporary; the right number and one touch sign exactly its
+    /// `Enrol`. The key alone, and the ask, never made it an own device.
+    #[test]
+    fn a_join_ask_becomes_an_own_device_only_by_the_phones_approval() {
+        use crate::join_mine::{answer, asks, JoinAskResult};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let phrase = RecoveryPhrase::generate().unwrap();
+        let (dir, me) = joined_phone(&phrase);
+        let chip = SoftChip::new(9);
+        enrol(dir.path(), &chip.public(), &words(&phrase), &chip).unwrap();
+        let sk = phrase.signing_key();
+        let by_owner = |o: Object| Signed::sign(o, sk.public_key(), |m| sk.sign(m).to_vec());
+        let phone_kp = filament_peerloop::recv::store::OverlayKey::new(dir.path().join("overlay.ed25519")).keypair().unwrap();
+        let rng = ring::rand::SystemRandom::new();
+        let ed = || Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(&rng).unwrap().as_ref()).unwrap();
+        let by_ed = |kp: &Ed25519KeyPair, o: Object| {
+            let pk: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
+            Signed::sign(o, PublicKey::ed25519(pk), |m| kp.sign(m).as_ref().to_vec())
+        };
+        let ak = ed();
+        let ak_pub: [u8; 32] = ak.public_key().as_ref().try_into().unwrap();
+        let key_id = [0x44; 8];
+        let now = filament_id::now_secs();
+        let mut ps = PersistentAccessStore::open(dir.path()).unwrap();
+        ps.insert_signed(&by_owner(Object::AuthKey {
+            key_id, public: ak_pub, uses: None, expires: now + 86_400, ephemeral: false, groups: vec!["lab".into()],
+        }))
+        .unwrap();
+        // Two devices join with the key, each recorded by this phone, and ask.
+        let mut joiners = Vec::new();
+        for n in 1..=2u64 {
+            let kp = ed();
+            let dev: DeviceKey = kp.public_key().as_ref().try_into().unwrap();
+            let proof: [u8; 64] = ak.sign(&tunlion_objects::redeem_bytes(&key_id, &dev, n, now - 10)).as_ref().try_into().unwrap();
+            ps.insert_signed(&by_ed(&phone_kp, Object::Redeem { key_id, device: dev, nonce: n, at: now - 10, proof })).unwrap();
+            let ask = filament_peerloop::join_mine::sign_ask(dev, now - 5, &|m| kp.sign(m).as_ref().to_vec()).unwrap();
+            ps.insert_signed(&ask).unwrap();
+            joiners.push((dev, ask.hash()));
+        }
+        drop(ps);
+        let enrolled = |d: &DeviceKey| {
+            let ps = PersistentAccessStore::open(dir.path()).unwrap();
+            filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), d, filament_id::now_secs())
+        };
+        assert!(!enrolled(&joiners[0].0) && !enrolled(&joiners[1].0), "a key and an ask alone: temporary");
+        let cards = asks(dir.path()).unwrap();
+        assert_eq!(cards.len(), 2);
+        let card = cards.iter().find(|c| c.ask_id == hex::encode(joiners[0].1)).unwrap();
+        assert_eq!(card.title, "Make a device one of your devices");
+        assert!(card.detail[0].contains(&hex::encode(joiners[0].0)[..8]) && card.detail[0].contains("join key for lab"), "{:?}", card.detail);
+        assert_eq!(card.choices.len(), 3);
+        let right = tunlion_access::owner_ask::number(&joiners[0].1);
+        assert!(card.choices.contains(&right));
+        let wrong = *card.choices.iter().find(|c| **c != right).unwrap();
+
+        // A wrong number: declined, no prompt, nothing signed; it stays temporary.
+        let prompts = chip.prompts.lock().unwrap().len();
+        let a = answer(dir.path(), &card.ask_id, wrong, true, &chip).unwrap();
+        assert_eq!(a.result, JoinAskResult::WrongNumber, "{}", a.line);
+        assert_eq!(chip.prompts.lock().unwrap().len(), prompts, "no prompt for a wrong number");
+        assert!(!enrolled(&joiners[0].0));
+        let again = answer(dir.path(), &card.ask_id, right, true, &chip).unwrap();
+        assert_eq!(again.result, JoinAskResult::Gone, "a declined ask is closed for good");
+        assert!(!enrolled(&joiners[0].0));
+
+        // The right number and one touch: exactly that device's Enrol.
+        let id2 = hex::encode(joiners[1].1);
+        let a = answer(dir.path(), &id2, tunlion_access::owner_ask::number(&joiners[1].1), true, &chip).unwrap();
+        assert_eq!(a.result, JoinAskResult::Approved, "{}", a.line);
+        assert_eq!(chip.prompts.lock().unwrap().len(), prompts + 1, "one touch");
+        assert!(chip.prompts.lock().unwrap().last().unwrap().title.starts_with("Add a device ("));
+        assert!(enrolled(&joiners[1].0));
+        assert!(!enrolled(&joiners[0].0), "the declined one stays temporary");
+        assert!(asks(dir.path()).unwrap().is_empty());
+    }
+
     #[test]
     fn enrol_device_signs_one_enrol_with_the_cores_sentence() {
         let phrase = RecoveryPhrase::generate().unwrap();

@@ -676,6 +676,14 @@ its use count and expiry. It is a first-class way to join, alongside the code.
     sessions end.
   - The residual is bounded by the number of owner-enrolled recorders and is
     accepted. Expiry is exact (each recorder's clock).
+- **One of my devices.** At a key join the person chooses "one of my devices"
+  or temporary (Enter, a pipe and `--json` are temporary). "One of my
+  devices" joins as a temporary member, then asks the owner: the device signs
+  one ask carrying exactly its own `Enrol`, which only owner-enrolled devices
+  see. The owner approves it on one of their devices (`tunlion requests`, or
+  the phone's card with number matching) with the usual owner proof, which
+  signs that `Enrol`; a decline or an hour of silence leaves it temporary. A
+  leaked key alone never yields an own device. An ephemeral key never asks.
 - **Lifecycle.** The key is shown once. `tl keys` lists keys, their uses, and
   the devices they enrolled. Revoking a key stops new joins; removing the
   devices already joined is a separate choice. Freezing a device offers to

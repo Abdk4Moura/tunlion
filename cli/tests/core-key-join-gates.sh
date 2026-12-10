@@ -26,6 +26,7 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/core-key-join.XXXXXX")"
 DA="$WORK/owner"
 DJ="$WORK/joiner"
 DX="$WORK/again"
+DM="$WORK/mine"
 export TUNLION_NONINTERACTIVE=1
 export TUNLION_SHUTDOWN_GRACE_MS=1500
 
@@ -55,7 +56,7 @@ fi
 KEYTEXT=$(cat "$WORK/key")
 echo "## made a join key (not printed)"
 
-for d in "$DJ" "$DX"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
+for d in "$DJ" "$DX" "$DM"; do mkdir -p "$d"; printf 'server %s\n' "$SERVER" >"$d/config"; done
 
 # ------------------------------------------------------------------ K0 refusals
 printf 'not-a-key' >"$WORK/bad"
@@ -136,6 +137,86 @@ if printf '%s' "$OUT4" | grep -q 'already belongs to a mesh'; then
 else
   echo "## $OUT4"
   bad "K4: a second join was not refused"
+fi
+
+# ------------------------------------- K6 to K9 join key, "one of my devices"
+# The joiner chooses mine: it joins as a temporary member and asks. The ask
+# reaches the owner by gossip once the joiner serves; the owner sees exactly
+# which device; nothing approves it without a person; a decline leaves it
+# temporary and the joiner sees the decline.
+# A second one-use key: the first is used up by K1.
+KEYJSON2=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  key create --group ci --phrase-file - --json 2>"$WORK/keycreate2.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON2" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key2" \
+  || { cat "$WORK/keycreate2.err"; bad "K6: the second key was not made"; }
+JOINEDM=$(timeout 90 "$CORE_BIN" --config-dir "$DM" --key-file "$WORK/key2" --name lab --timeout 60 --mine 2>"$WORK/joinm.err")
+rcM=$?
+echo "## mine join rc=$rcM $JOINEDM"
+MINE_FACTS=$(JOINEDM="$JOINEDM" "$PYV" - <<'PY' 2>/dev/null
+import json, os
+doc = json.loads(os.environ["JOINEDM"])
+a = doc["approval"]
+assert a["state"] == "Waiting", a
+assert 10 <= a["number"] <= 99 and len(a["ask_id"]) == 64, a
+assert a["device_short"] == doc["device_pub"][:8], a
+assert str(a["number"]) in a["line"] and a["device_short"] in a["line"], a
+print(a["ask_id"][:12], a["number"], a["device_short"], doc["device_pub"])
+PY
+)
+read -r ASK_ID ASK_NUM ASK_DEV MINE_PUB <<<"$MINE_FACTS"
+if [ "$rcM" = 0 ] && [ -n "$ASK_ID" ]; then
+  ok "K6: a key join choosing mine joins as a temporary member and waits for approval, number and key shown"
+else
+  cat "$WORK/joinm.err"
+  bad "K6: the mine join did not report a waiting ask"
+fi
+
+env TUNLION_CONFIG_DIR="$DM" "$BIN" --server "$SERVER" up --dir "$WORK/Mdrop" >"$WORK/upm.log" 2>&1 &
+FIX_PIDS+=($!)
+REQS=""
+for _ in $(seq 1 45); do
+  REQS=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+  grep -qF -- "$ASK_ID" <<<"$REQS" && break
+  sleep 1
+done
+echo "## owner requests: $REQS"
+if grep -qF -- "$ASK_ID  Make a device one of your devices" <<<"$REQS" \
+   && grep -qF -- "Device key $ASK_DEV. It joined with a join key for ci and is temporary now." <<<"$REQS" \
+   && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
+  ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
+else
+  tail -20 "$WORK/upm.log"
+  bad "K7: the ask did not reach the owner, or did not name the device"
+fi
+
+OUT8=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" 2>&1)
+rc8=$?
+REQS8=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1)
+echo "## approve without a terminal rc=$rc8: $OUT8"
+if [ "$rc8" != 0 ] && grep -qF "needs a person" <<<"$OUT8" && grep -qF -- "$ASK_ID  Make a device" <<<"$REQS8"; then
+  ok "K8: no approval without a person at a terminal; nothing signed, still temporary"
+else
+  bad "K8: an approval without a person was not refused"
+fi
+
+OUT9=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests deny "$ASK_ID" 2>&1)
+rc9=$?
+echo "## deny rc=$rc9: $OUT9"
+JREQ=""
+for _ in $(seq 1 45); do
+  JREQ=$(timeout 20 env TUNLION_CONFIG_DIR="$DM" "$BIN" requests 2>&1)
+  grep -qF "The owner declined" <<<"$JREQ" && break
+  sleep 1
+done
+echo "## joiner requests: $JREQ"
+OUT9B=$(timeout 30 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests approve "$ASK_ID" 2>&1)
+rc9b=$?
+if [ "$rc9" = 0 ] && grep -qF "stays temporary" <<<"$OUT9" && grep -qF "The owner declined. This device stays temporary." <<<"$JREQ" \
+   && [ "$rc9b" != 0 ] && grep -qF "declined; nothing was signed" <<<"$OUT9B"; then
+  ok "K9: a decline reaches the joiner, it stays temporary, and the declined ask cannot be approved"
+else
+  echo "## approve after decline rc=$rc9b: $OUT9B"
+  bad "K9: the decline did not close the ask everywhere"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

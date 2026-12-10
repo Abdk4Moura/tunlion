@@ -492,9 +492,18 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
         )?;
         if !json_output {
             ui::say("  already a member of this key's mesh; the auth key is not needed");
+            // A temporary member with no open ask may still ask, once more,
+            // to be one of the owner's devices (after an expiry or a decline).
+            if still_temporary_unasked(&config_dir) && ask_mine()? {
+                file_mine(&config_dir);
+            }
         }
         return Ok(());
     }
+    // The join-time choice: one of my devices, or temporary. Asked only of a
+    // person at a terminal, before anything is sent; Enter, a pipe and
+    // `--json` are temporary, as a key join always was.
+    let mine = !json_output && ask_mine()?;
     let self_key = crate::overlay::overlay_pubkey_bytes().context("this device's key")?;
     // No key, device or mesh ID in this output: `up` runs in CI logs. `status
     // --json` names them for a caller that needs them.
@@ -522,8 +531,41 @@ pub(crate) async fn up_join(server: &str, relay: bool, material: &str, json_outp
             outcome.groups.join(", "),
             if outcome.ephemeral { "; ephemeral: ends on `tunlion down`" } else { "" },
         ));
+        if mine {
+            file_mine(&config_dir);
+        }
     }
     Ok(())
+}
+
+/// The join-time question (`join_mine::words::QUESTION`), only with a person
+/// at the prompt. Default no: temporary.
+fn ask_mine() -> Result<bool> {
+    if !crate::policy::interactive_allowed() {
+        return Ok(false);
+    }
+    crate::owner_proof::confirm_yes_no(&format!("  {} [y/N]: ", filament_peerloop::join_mine::words::QUESTION), false)
+}
+
+/// Whether this device is a temporary member with no join ask waiting.
+fn still_temporary_unasked(config_dir: &std::path::Path) -> bool {
+    use filament_peerloop::join_mine::{mine, AskState};
+    let Ok(me) = crate::overlay::overlay_pubkey_bytes() else { return false };
+    let Ok(ps) = PersistentAccessStore::open(config_dir) else { return false };
+    let now = now_utc_secs();
+    let temporary = !filament_peerloop::access_store::is_owner_enrolled(ps.store(), Some(&me), ps.local_state(), &me, now)
+        && !filament_peerloop::authkey_access::is_self_ephemeral_key_joined(ps.store(), &me, ps.local_state(), now);
+    temporary && !matches!(mine(config_dir, now), Some((_, AskState::Waiting | AskState::Approved)))
+}
+
+/// File the ask to be one of the owner's devices and say what happens next.
+/// The join itself already succeeded, so a refusal here is said, not an
+/// error: the device stays temporary.
+fn file_mine(config_dir: &std::path::Path) {
+    match filament_peerloop::join_mine::file(config_dir, now_utc_secs()) {
+        Ok(filed) => ui::say(&format!("  {}", filament_peerloop::join_mine::words::waiting(&filed))),
+        Err(e) => ui::say(&format!("  {e:#}. This device stays temporary.")),
+    }
 }
 
 #[cfg(test)]

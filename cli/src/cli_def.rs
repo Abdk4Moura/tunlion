@@ -1293,8 +1293,9 @@ pub(crate) enum RequestsAction {
     /// chose. An ask for NO END is never granted by a bare approve: a terminal
     /// asks to confirm, and anything else needs `--for never`.
     Approve {
-        /// Request id (the number `tunlion requests` shows)
-        id: u64,
+        /// Request id (the number `tunlion requests` shows, or the hex id of
+        /// a device asking to be one of your devices)
+        id: String,
         /// Capability to grant (default: the one asked for; must match it)
         #[arg(long)]
         allow: Option<String>,
@@ -1305,8 +1306,8 @@ pub(crate) enum RequestsAction {
     },
     /// Deny a pending request by id.
     Deny {
-        /// Request id
-        id: u64,
+        /// Request id (a number, or the hex id of a device's ask)
+        id: String,
     },
 }
 

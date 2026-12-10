@@ -762,6 +762,9 @@ class Engine:
         e = [o[2] for o in self.of("enrol") if o[1] == d and self.cred_ok(o[-1])]
         if MUTANT == "fleet-counts":
             e += [o[2] for o in self.of("fleetcert") if o[1] == d]
+        if MUTANT == "key-ask-enrols":
+            # a join key plus the device's own ask to be one of the owner's devices
+            e += [FOREVER for o in self.of("join_ask") if o[1] == d and o[3] == d]
         return min(max(e), self.mesh_until()) if e else 0
 
     def owner_enrolled(self, d):
@@ -2800,6 +2803,107 @@ def authkey_check():
                     if any(r[4] < min(x[4] for x in mine) and r[2] != d for r in good):
                         return n, f"KEYJOIN violated: {d} took a use another device claimed earlier"
     return n, None
+
+
+# --- KEYMINE: a join key, and "one of my devices" (option B) ---------------------
+# A join key alone makes a temporary member (a recorded redemption). When the
+# person at the joining device chooses "one of my devices", the device joins
+# as a temporary member and signs an ask ("join_ask", subject, at, signer)
+# carrying exactly the Enrol of itself. One of the owner's devices answers:
+# a decline is its signed ("ask_answer", ask, device); an approval is the
+# asked Enrol signed with owner proof, after a person said yes, only while the
+# ask is open (bound to its own signer, undeclined, within its lifetime) and
+# its device is still a temporary member. Silence is neither.
+#
+# KEYMINE  x1 is one of the owner's devices exactly when an owner credential
+#          signed its Enrol, and that happens only by a person's approval of
+#          x1's own open ask; a decline or silence leaves it a temporary member.
+
+KEYMINE_TTL = 2
+
+
+def keymine_join(objs, dev, mine, at, cred, mutant=None):
+    """A key join recorded by pop; with `mine`, the device files its ask."""
+    out = list(objs) + [("redeem", "k1", dev, 1, at, "sig:pub-k1", "pop")]
+    if mine:
+        if mutant == "recorder-enrols":
+            out.append(("enrol", dev, FOREVER, cred))
+        out.append(("join_ask", dev, at, dev))
+    return out
+
+
+def keymine_answer(objs, local, ask, answer, cred, approver, now, mutant=None):
+    """An owner device's answer to `ask`: "yes" (a person said yes and gave
+    owner proof with `cred`), "no", or None (nobody answered)."""
+    _, subject, at, signer = ask
+    if answer == "no":
+        return objs + [("ask_answer", ask, approver)]
+    if answer is None and mutant != "silence-approves":
+        return objs
+    e = Engine(objs, local, now)
+    if signer != subject and mutant != "approve-unbound":
+        return objs
+    if not e.key_join(subject) or not e.in_mesh(subject) or e.owner_enrolled(subject):
+        return objs
+    if any(o[0] == "ask_answer" and o[1] == ask and e.owner_enrolled(o[2]) for o in objs) \
+            and mutant != "approve-after-decline":
+        return objs
+    if now > at + KEYMINE_TTL and mutant != "approve-expired":
+        return objs
+    return objs + [("enrol", subject, FOREVER, cred)]
+
+
+def keymine_check(mutant=None):
+    """KEYMINE, exhaustive over credential variants, the joiner's choice, a
+    forged ask (another device asking for x1), two rounds of answers (none,
+    a decline, a person's yes) and answering before or after the ask's end."""
+    n = 0
+    for variant in VARIANTS:
+        objs, local = genesis(variant)
+        owner = set(owner_creds(variant))
+        cred = [c for c in owner_creds(variant) if c != "phrase"][0]
+        base = objs + [("authkey", "k1", ("ci",), None, 10, False, "pub-k1", "phrase")]
+        for mine in (False, True):
+            for forged in (False, True):
+                for first in (None, "no", "yes"):
+                    for second in (None, "yes"):
+                        for late in (False, True):
+                            n += 1
+                            o = keymine_join(base, "x1", mine, 1, cred, mutant)
+                            if forged:
+                                o = o + [("join_ask", "x1", 1, "x2")]
+                            asks = [x for x in o if x[0] == "join_ask"]
+                            now = 1 + (KEYMINE_TTL + 1 if late else 1)
+                            for ans in (first, second):
+                                for ask in asks:
+                                    o = keymine_answer(o, local, ask, ans, cred, "mac", now, mutant)
+                            e = Engine(o, local, now)
+                            enrolled = e.owner_enrolled("x1")
+                            proved = any(x[0] == "enrol" and x[1] == "x1" and x[-1] in owner for x in o)
+                            if enrolled != proved:
+                                return n, ("KEYMINE violated: x1 is " + ("" if enrolled else "not ")
+                                           + "one of the owner's devices with" + ("out" if enrolled else "")
+                                           + " an owner-signed Enrol (a key and an ask alone)")
+                            legit = mine and not late and first != "no" and "yes" in (first, second)
+                            if enrolled and not legit:
+                                return n, (f"KEYMINE violated: x1 became one of the owner's devices without a "
+                                           f"person's approval of its own open ask (mine={mine}, forged={forged}, "
+                                           f"answers={first},{second}, late={late})")
+                            if legit and not enrolled:
+                                return n, "KEYMINE violated: an approved ask did not make x1 one of the owner's devices"
+                            if not enrolled and not e.key_join("x1"):
+                                return n, "KEYMINE violated: an unanswered or declined ask cost x1 its temporary membership"
+    return n, None
+
+
+KEYMINE_MUTANTS = [
+    ("key-ask-enrols", "a join key plus the device's own ask makes an own device"),
+    ("recorder-enrols", "the admitting member enrols a device that chose mine, with no approval"),
+    ("silence-approves", "an unanswered ask counts as approved"),
+    ("approve-unbound", "an ask signed by another device is approved for x1"),
+    ("approve-after-decline", "a declined ask is approved later"),
+    ("approve-expired", "an ask is approved after its end"),
+]
 
 
 # --- OWNADD: the owner adds his own device -----------------------------------------
@@ -5304,7 +5408,8 @@ def main(argv):
               ("batch", lambda: (0, batch_check())),
               ("requests", request_check), ("req-life", request_route_check), ("ask", ask_check), ("history", lambda: (0, history_check())),
               ("itemname", item_names_check), ("histview", history_view_check),
-              ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check)]
+              ("histaudit", history_audit_check), ("filter", filter_check), ("ownadd", own_add_check),
+              ("keymine", keymine_check)]
     for name, fn in checks:
         n_cases, e = fn()
         if e:
@@ -5405,6 +5510,8 @@ def main(argv):
             ok &= report(m, "FILTER", what, filter_check(m)[1])
         for m, what in OWNADD_MUTANTS:
             ok &= report(m, "OWNADD|ADOPT", what, with_mutant(m, lambda: own_add_check(m))[1])
+        for m, what in KEYMINE_MUTANTS:
+            ok &= report(m, "KEYMINE", what, with_mutant(m, lambda: keymine_check(m))[1])
     print("ALL PROVEN" if ok else "FAILURES ABOVE")
     return 0 if ok else 1
 
