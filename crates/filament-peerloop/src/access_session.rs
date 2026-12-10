@@ -623,13 +623,14 @@ mod tests {
     struct Fixture(std::path::PathBuf);
     impl Fixture{fn new()->Self{let mut r=[0;16];getrandom::getrandom(&mut r).unwrap();let root=std::env::temp_dir().join(format!("access-session-{}",hex::encode(r)));std::fs::create_dir(&root).unwrap();Self(root)}}
     impl Drop for Fixture{fn drop(&mut self){let _=std::fs::remove_dir_all(&self.0);}}
-    struct Port(mpsc::Sender<AccessInbound>);
+    // The bool is this end's sid role: opposite on the two ends, as on a real link.
+    struct Port(mpsc::Sender<AccessInbound>,bool);
     #[async_trait::async_trait]
     impl filament_transport::net::Transport for Port{
         async fn send_control(&self,v:&Value)->anyhow::Result<()>{self.0.send(AccessInbound::Control(v.clone())).await.map_err(|_|anyhow::anyhow!("peer closed"))}
         async fn send_frame(&self,sid:u32,_:u64,data:&[u8])->anyhow::Result<()>{self.0.send(AccessInbound::Frame{sid,data:Bytes::copy_from_slice(data)}).await.map_err(|_|anyhow::anyhow!("peer closed"))}
         async fn flush(&self)->anyhow::Result<()>{Ok(())}
-        fn max_payload(&self)->usize{65536}fn is_dead(&self)->bool{false}fn is_alive(&self)->bool{true}fn as_any(&self)->&dyn std::any::Any{self}
+        fn max_payload(&self)->usize{65536}fn is_dead(&self)->bool{false}fn is_alive(&self)->bool{true}fn sid_answerer(&self)->bool{self.1}fn as_any(&self)->&dyn std::any::Any{self}
     }
     #[derive(Default)]
     struct Host{delegated:bool}
@@ -660,8 +661,8 @@ mod tests {
         let (htx,hrx)=access_channel();let(rtx,rrx)=access_channel();
         // Test-only construction inside this module; production has only the
         // sealed from_conn constructor, which checks the actual DTLS link.
-        let host_connection=AuthenticatedAccessConnection{ceremony:host,transport:Arc::new(Port(rtx)),incoming:hrx};
-        let recipient_connection=AuthenticatedAccessConnection{ceremony:recipient,transport:Arc::new(Port(htx)),incoming:rrx};
+        let host_connection=AuthenticatedAccessConnection{ceremony:host,transport:Arc::new(Port(rtx,true)),incoming:hrx};
+        let recipient_connection=AuthenticatedAccessConnection{ceremony:recipient,transport:Arc::new(Port(htx,false)),incoming:rrx};
         let draft=AccessOfferDraft{binding,spec,lifetime:Lifetime::UntilEnded,claim_expires_at:50,label:"existing-device".into()};
         let(host,hh)=AccessDispatch::new_with_shell(host_connection,hostkey,Arc::new(Host::default()),Some(draft),vec![],shell).unwrap();
         let(recipient,rh)=AccessDispatch::new(recipient_connection,recipientkey,Arc::new(NoHost),None,vec![]).unwrap();
