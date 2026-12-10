@@ -5521,7 +5521,7 @@ fn the_home_list_keeps_every_action_the_more_page_had() {
     assert_eq!(
         owner,
         vec![
-            "send", "receive", "add", "mount", "devices", "add --for", "add --for runner",
+            "send", "receive", "add", "mount", "devices", "add --for", "join-key create",
             "add --withdraw", "up --install", "set", "id",
         ]
     );
