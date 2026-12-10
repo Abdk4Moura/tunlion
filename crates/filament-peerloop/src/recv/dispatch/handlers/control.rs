@@ -84,7 +84,7 @@ impl RecvLoop<'_> {
                 self.on_path_message(pid, v).await;
                 Step::Proceed
             }
-            #[cfg(feature = "mesh")]
+            #[cfg(any(feature = "mesh", feature = "fleet"))]
             Some("l3-nonce") => {
                 self.on_l3_nonce(pid, v).await;
                 Step::Proceed
