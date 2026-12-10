@@ -848,18 +848,18 @@ pub fn member_by_key_name(members: &[DeviceKey], name: &str) -> Option<DeviceKey
     hits.next().is_none().then_some(first)
 }
 
-/// Whether this device's access mesh vouches for `peer`: both this device and
-/// `peer` are current members (enrolled with owner proof, or admitted by a
-/// join key and in the mesh), and neither is cut. A device in no mesh vouches
-/// for nobody.
-pub fn mesh_vouches(
+/// The devices this device's access mesh vouches for: every current, uncut
+/// member (enrolled with owner proof, or admitted by a join key and in the
+/// mesh) other than this device, when this device is itself a member; else
+/// none. Computed off the event loop and published with the cut snapshot
+/// ([`SharedAccessStore::set_mesh_members`]).
+pub fn mesh_members(
     store: &Store,
     local_device: Option<&DeviceKey>,
     local_state: &LocalState,
-    peer: &DeviceKey,
     clock_now: u64,
-) -> bool {
-    let Some(me) = local_device else { return false };
+) -> BTreeSet<DeviceKey> {
+    let Some(me) = local_device else { return BTreeSet::new() };
     let now = effective_now(clock_now, store, local_device, local_state);
     let b = bridge_store(store, local_device, local_state, BTreeMap::new(), BTreeMap::new(), Vec::new(), now);
     let engine = Engine::new(&b.objects, &b.local, &b.world, now.min(i64::MAX as u64) as i64);
@@ -867,7 +867,37 @@ pub fn mesh_vouches(
         let id = device_id(d);
         engine.device_ok(&id) && (engine.owner_enrolled(&id) || (engine.key_join(&id).is_some() && engine.in_mesh(&id)))
     };
-    member(me) && member(peer)
+    if !member(me) {
+        return BTreeSet::new();
+    }
+    let mut named: BTreeSet<DeviceKey> = BTreeSet::new();
+    for (_, s) in store.iter() {
+        match &s.object {
+            Object::Enrol { device, .. } | Object::Redeem { device, .. } => {
+                named.insert(*device);
+            }
+            Object::Batch { items } => {
+                for i in items {
+                    if let Object::Enrol { device, .. } = &i.object {
+                        named.insert(*device);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    named.into_iter().filter(|d| d != me && member(d)).collect()
+}
+
+/// Whether this device's access mesh vouches for `peer` ([`mesh_members`]).
+pub fn mesh_vouches(
+    store: &Store,
+    local_device: Option<&DeviceKey>,
+    local_state: &LocalState,
+    peer: &DeviceKey,
+    clock_now: u64,
+) -> bool {
+    mesh_members(store, local_device, local_state, clock_now).contains(peer)
 }
 
 /// Whether `peer` is currently enrolled with owner proof (and not cut) in `store`.
@@ -2909,6 +2939,7 @@ pub fn check_peer_admitted(
                 .collect();
         let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
         let held = held_hashes_from_store(ps.store());
+        cache.set_mesh_members(Some(mesh_members(ps.store(), self_key, ps.local_state(), now)));
         let admitted = !cuts.contains(peer);
         Ok((CutSnapshot::Active(cuts), privs, held, ps.revision(), admitted))
     }) {
@@ -2968,11 +2999,33 @@ pub struct SharedAccessStore {
     privileged: Arc<RwLock<BTreeSet<PublicKey>>>,
     held_hashes: Arc<RwLock<BTreeSet<Hash>>>,
     cut_cache_meta: Arc<Mutex<(u64, u64)>>,
+    /// [`mesh_members`], published off the event loop with the cut snapshot;
+    /// `None` until published, and whenever the store is inactive or unread.
+    mesh_members: Arc<RwLock<Option<BTreeSet<DeviceKey>>>>,
 }
 
 impl SharedAccessStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Lock-free read: does the last published snapshot count `peer` as a
+    /// current, uncut member of this device's access mesh (with this device a
+    /// member too)? Never touches the store or its file lock. Unknown is no.
+    pub fn mesh_vouches_now(&self, peer: &DeviceKey) -> bool {
+        matches!(self.cut_snapshot(), CutSnapshot::Active(_))
+            && !self.is_peer_cut(peer)
+            && self
+                .mesh_members
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|m| m.contains(peer))
+    }
+
+    /// Publish [`mesh_members`]; computed where the cut snapshot is.
+    pub fn set_mesh_members(&self, members: Option<BTreeSet<DeviceKey>>) {
+        *self.mesh_members.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = members;
     }
 
     /// Lock-free read of the latest published cut set (never hits disk or waits on store locks).
@@ -3022,6 +3075,7 @@ impl SharedAccessStore {
 
     pub fn set_cut_snapshot(&self, snap: CutSnapshot) {
         if !matches!(snap, CutSnapshot::Active(_)) {
+            self.set_mesh_members(None);
             let mut pguard = self
                 .privileged
                 .write()
@@ -3120,6 +3174,7 @@ impl SharedAccessStore {
                     .collect();
             let privs = privileged_signers(ps.store(), self_key, ps.local_state(), now);
             let held = held_hashes_from_store(ps.store());
+            self.set_mesh_members(Some(mesh_members(ps.store(), self_key, ps.local_state(), now)));
             Ok((CutSnapshot::Active(cuts), privs, held, ps.revision()))
         }) {
             Ok((snap, privs, held, rev)) => {

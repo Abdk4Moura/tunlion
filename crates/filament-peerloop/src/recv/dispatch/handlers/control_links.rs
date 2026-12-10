@@ -453,6 +453,12 @@ impl RecvLoop<'_> {
                         now,
                     );
                     let held = crate::access_store::held_hashes_from_store(ps.store());
+                    cache.set_mesh_members(Some(crate::access_store::mesh_members(
+                        ps.store(),
+                        self_key.as_ref(),
+                        ps.local_state(),
+                        now,
+                    )));
                     cache.set_snapshots_for_rev(
                         crate::access_store::CutSnapshot::Active(
                             cuts.iter().copied().collect(),
@@ -1085,6 +1091,29 @@ mod tests {
         assert_eq!(cut_check_keys(Some(&named), Some(l3)), vec![a, l3]);
         assert_eq!(cut_check_keys(Some(&named), Some(a)), vec![a]);
         assert_eq!(cut_check_keys(None, Some(l3)), vec![l3]);
+    }
+
+    /// Another owner's device kept for the mesh (`RejectedHello::KeepForMesh`)
+    /// on a link with no identity of its own: the key its hello proved is
+    /// recorded on the link, so the cut and lapse sweeps (which read
+    /// `link_named_keys`) close the link once that membership ends.
+    #[test]
+    fn a_link_kept_for_the_mesh_carries_its_proved_key_for_the_cut_sweep() {
+        use super::cut_check_keys;
+        use crate::shell_gate::link_fixture::link;
+        use filament_cap::capability::{BindingStrength, IdentityState};
+        let host: std::sync::Arc<dyn crate::host::HostServices> = std::sync::Arc::new(crate::host::NoHost);
+        let proved = [0x55u8; 32];
+        let mut kept = link(host, None, None);
+        kept.identity_state = IdentityState::Pending;
+        kept.identity_binding = BindingStrength::None;
+        kept.verified_name = None;
+        assert!(crate::access_gate::link_named_keys(&kept).next().is_none(), "no key before the hello");
+        // What the kept-for-mesh arm does (`Conn::note_announced_key`).
+        kept.announced_device_pub = Some(proved);
+        assert_eq!(crate::access_gate::link_named_keys(&kept).collect::<Vec<_>>(), vec![proved]);
+        assert_eq!(cut_check_keys(Some(&kept), None), vec![proved], "the sweep sees it");
+        assert!(!kept.fleet_admitted(), "and it holds no fleet standing");
     }
 
     /// Every cut check in the handlers reads the wide set (`cut_key`), never

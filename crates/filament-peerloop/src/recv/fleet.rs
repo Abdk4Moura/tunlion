@@ -148,9 +148,19 @@ mod rejected_hello_tests {
         let arm = &arm[..arm.find("\n                    // A paired link carries").expect("the ignore arm follows")];
         for effect in [
             "drop_link", "link_mut", "admit", "insert(", "remove(", "fleet_standing", "fleet_verified",
-            "fleet_pending", "set_peer", "identity_", "queue_gossip", "fleet_step",
+            "fleet_pending", "set_peer", "identity_", "queue_gossip", "fleet_step", "with_store", "reload",
         ] {
             assert!(!arm.contains(effect), "the kept-for-mesh arm changes state ({effect}): {arm}");
+        }
+        // Its one effect: the proved key on the link, for the cut sweep.
+        assert_eq!(arm.matches("conn.").count(), 1, "one link effect only: {arm}");
+        assert!(arm.contains("conn.note_announced_key(&pid, proved)"), "{arm}");
+        // The vouching is read from the published snapshot, never the store.
+        let decide = &src[src.find("let vouched_key").expect("the vouching")..];
+        let decide = &decide[..decide.find("let mesh_vouched").expect("its end")];
+        assert!(decide.contains("mesh_vouches_now(") && decide.contains("other_owner_hello("), "{decide}");
+        for blocking in ["with_store", "reload", "PersistentAccessStore", "flock", ".open("] {
+            assert!(!decide.contains(blocking), "the vouching touches the store on the loop ({blocking})");
         }
         assert!(arm.contains("log.say_folded(") && arm.contains("not as one of your devices"), "it says so: {arm}");
         let start = src.find("== crate::recv::fleet::RejectedHello::Unadmit =>").expect("the unadmit arm");

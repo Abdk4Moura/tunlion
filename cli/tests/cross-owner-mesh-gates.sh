@@ -11,8 +11,8 @@
 #       from alpha reaches it
 #   X2  One of my devices: charlie (its own owner) joins choosing mine at a
 #       terminal; its ask reaches alpha's `tunlion requests`
-#   X3  alpha freezes bravo: bravo is no longer a current member, so its
-#       hello is dropped again and it is offline at alpha
+#   X3  alpha freezes bravo while its link is live: the link closes, and
+#       bravo's next hello is dropped again (no longer vouched for)
 #
 # Standalone and hermetic, fixture port 8303.
 #   TUNLION_BIN=... TUNLION_TEST_VENV=... bash cli/tests/cross-owner-mesh-gates.sh
@@ -61,6 +61,21 @@ devs = [d for k in ks for d in k.get("devices", []) if d not in known]
 print(devs[0] if devs else "")' "$1"
 }
 
+warm_entry() { # $1 = config dir, $2 = key: that link's list-warm entry (the daemon's own state)
+  "$PYV" - "$1/control.sock" "$2" <<'PY' 2>/dev/null
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])
+s.sendall(b'{"op":"list-warm"}\n'); buf = b""
+while not buf.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk: break
+    buf += chunk
+links = json.loads(buf).get("links", [])
+hit = [l for l in links if l.get("key") == sys.argv[2]]
+print(json.dumps(hit[0]) if hit else "")
+PY
+}
+
 start_backend
 own_identity "$DA" alpha
 at "$DA" setup --posture files --phrase-out "$WORK/phrase" --yes --json >"$WORK/setup.log" 2>&1 \
@@ -99,10 +114,17 @@ else
   grep -E "fleet pid=|another owner" "$WORK/alpha-up.log" | tail -5
   bad "X1: another owner's Temporary device did not stay connected (stable=$stable, file=${got:-none})"
 fi
-if grep -q "fleet device '.*' joined the mesh" "$WORK/alpha-up.log" || grep -qE "step=verified|step=admitted" "$WORK/alpha-up.log"; then
-  bad "X1: another owner's device was admitted as one of alpha's fleet"
+# The daemon's own state, not its log: alpha's live link to bravo carries
+# bravo's proved key and no fleet admission, and alpha never installed a fleet
+# (overlay) name for it.
+WARM_B=$(warm_entry "$DA" "$PUB_B")
+echo "## alpha's link to bravo: $WARM_B"
+if [ -n "$WARM_B" ] && grep -q '"fleet": false' <<<"$WARM_B" \
+   && ! grep -q "fleet device '.*' joined the mesh" "$WORK/alpha-up.log" \
+   && ! grep -qE "step=(verified|admitted)" "$WORK/alpha-up.log"; then
+  ok "X1b: another owner's hello admitted nothing: alpha's live link to it holds no fleet admission"
 else
-  ok "X1b: another owner's hello admitted nothing: no fleet admission at alpha"
+  bad "X1b: another owner's device was admitted as one of alpha's fleet (or has no live link)"
 fi
 
 # --------------------------------------------------------- X2 One of my devices
@@ -127,32 +149,32 @@ else
   bad "X2: the ask of another owner's device did not reach alpha"
 fi
 
-# ------------------------------------------------- X3 a device the mesh no longer counts
-say "X3 frozen, bravo is no longer vouched for: its hello is dropped again"
+# ------------------------------------------------- X3 a member cut while its link is live
+say "X3 bravo is frozen while its link is live: the link closes, and its hello is dropped again"
 before=$(grep -c "step=dropped reason=verify-failed" "$WORK/alpha-up.log")
 kept_before=$(grep -c "a device of another owner" "$WORK/alpha-up.log")
+[ -n "$(warm_entry "$DA" "$PUB_B")" ] || echo "## (bravo's link was not live before the freeze)"
 fcmd=$(printf '%q ' env -u TUNLION_NONINTERACTIVE TUNLION_CONFIG_DIR="$DA" NO_COLOR=1 "$BIN" --server "$SERVER" freeze "$NAME_B")
 { sleep 4; printf 'y\r'; sleep 4; printf '%s\r' "$(cat "$WORK/phrase")"; sleep 40; } \
   | timeout 40 script -qec "$fcmd; echo EXIT=\$?" /dev/null >"$WORK/freeze.out" 2>&1
 grep -q "EXIT=0" "$WORK/freeze.out" || echo "## freeze: $(tr '\r' '\n' <"$WORK/freeze.out" | grep -v -F "$(head -c 12 "$WORK/phrase")" | grep -vE '^\s*$' | tail -3 | tr '\n' ' ')"
-# Bravo reconnects on its own; the link it gets is no longer vouched for.
-kill "$BPID" 2>/dev/null; sleep 2
-env TUNLION_CONFIG_DIR="$DB" TUNLION_LOG=debug "$BIN" --server "$SERVER" up --dir "$WORK/Bdrop" >>"$WORK/bravo-up.log" 2>&1 &
-FIX_PIDS+=($!)
-ROW3=""; after=$before
+closed=0
+for _ in $(seq 1 30); do [ -z "$(warm_entry "$DA" "$PUB_B")" ] && { closed=1; break; }; sleep 1; done
+# Bravo keeps trying; every new link is no longer vouched for.
+after=$before
 for _ in $(seq 1 60); do
   after=$(grep -c "step=dropped reason=verify-failed" "$WORK/alpha-up.log")
-  ROW3=$(row_of "$(at "$DA" devices --json 2>/dev/null)" "$PUB_B")
   [ "$after" -gt "$before" ] && break
   sleep 1
 done
 kept_after=$(grep -c "a device of another owner" "$WORK/alpha-up.log")
-echo "## after the freeze: drops $before -> $after, kept lines $kept_before -> $kept_after, row: $ROW3"
-if grep -q "EXIT=0" "$WORK/freeze.out" && ! grep -q '"online": true' <<<"$ROW3" \
+ROW3=$(row_of "$(at "$DA" devices --json 2>/dev/null)" "$PUB_B")
+echo "## after the freeze: link closed=$closed, drops $before -> $after, kept lines $kept_before -> $kept_after, row: ${ROW3:-none}"
+if grep -q "EXIT=0" "$WORK/freeze.out" && [ "$closed" = 1 ] && ! grep -q '"online": true' <<<"$ROW3" \
    && [ "$after" -gt "$before" ] && [ "$kept_after" = "$kept_before" ]; then
-  ok "X3: a device the mesh no longer counts gets no vouching: another owner's hello is dropped, as before"
+  ok "X3: a member cut while its link is live loses the link, and its next hello is dropped, as before"
 else
-  bad "X3: a frozen device was still kept for the mesh"
+  bad "X3: a frozen device kept its link, or was kept for the mesh again"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
