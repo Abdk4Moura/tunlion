@@ -116,6 +116,8 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
             if (now != null) approval = now
             if (now?.state == CoreApprovalState.APPROVED) {
                 joinWaiting = false; approval = null; joinedAs = JoinAs.OWN_DEVICE; joinedDone = true
+                // The moment the person was waiting for: show it wherever they are.
+                navigation.navigate(Screen.PAIR.name) { launchSingleTop = true }
                 try { status = core.refresh() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
             }
             if (now != null && now.state != CoreApprovalState.WAITING) break
@@ -501,7 +503,9 @@ fun TunlionApp(core: TunlionCore, feedbackEnabled: Boolean,
                         }
                         Screen.PAIR -> if (joinedDone) JoinedState(joinedAs) { joinedDone = false; joinedAs = null; navigate(Screen.HOME) }
                         else JoinScreen(core, busy, status.enrollmentSupported, status.enrollmentReason, status.codeEnrollmentSupported,
-                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval, onJoinCode = { code, name, joinAs ->
+                            status.deviceName, openedInvitation, waitingForApproval = joinWaiting, approval = approval,
+                            available = enginePhase == EnginePhase.AVAILABLE,
+                            onMakeAvailable = { requestNotifications(); perform({ core.start() }) }, onJoinCode = { code, name, joinAs ->
                                 requestNotifications()
                                 performJoin(joinAs) {
                                     when (val result = core.joinCode(code, true)) {
