@@ -44,13 +44,15 @@ internal object ConnectStrings {
     const val OWN_SUB = "A laptop, a server or another phone of yours."
     const val PERSON = "Share with someone"
     const val PERSON_SUB = "They get only what you choose, until a time you pick."
-    const val KEY = "Make a join key"
-    const val KEY_SUB = "For a device that joins with no one at it."
+    // The CLI's "An unattended device" (add --for runner): an invitation a device claims on its
+    // own. A real join key (tlk_, `join-key create`) is not made on this phone.
+    const val KEY = "An unattended device"
+    const val KEY_SUB = "It claims the invitation on its own, as a temporary member."
     const val HAVE = "I have a code or an invitation"
     const val HAVE_SUB = "Join this phone to someone's devices."
     const val OWN_TITLE = "Add one of your devices"
     const val PERSON_TITLE = "Share with someone"
-    const val KEY_TITLE = "Make a join key"
+    const val KEY_TITLE = "An unattended device"
     fun runThere() = "On the other device, run this, then enter the code or scan the QR:"
     const val COMMAND = "tunlion join"
     fun endsIn(m: Int, s: Int) = "Ends in $m:${s.toString().padStart(2, '0')}"
@@ -89,7 +91,7 @@ internal fun ConnectChooser(canInvite: Boolean, onPick: (CoreInviteKind) -> Unit
             Hairline()
             IntentRow(Icons.Outlined.PersonAdd, ConnectStrings.PERSON, ConnectStrings.PERSON_SUB) { onPick(CoreInviteKind.PERSON) }
             Hairline()
-            IntentRow(Icons.Outlined.Key, ConnectStrings.KEY, ConnectStrings.KEY_SUB) { onPick(CoreInviteKind.JOIN_KEY) }
+            IntentRow(Icons.Outlined.Dns, ConnectStrings.KEY, ConnectStrings.KEY_SUB) { onPick(CoreInviteKind.JOIN_KEY) }
         } else {
             // Said where it can be done instead, with the one command (spec 11: a command only when the fix is elsewhere).
             Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

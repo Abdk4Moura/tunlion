@@ -15,7 +15,7 @@ use serde_json::json;
 use tunlion_core::Core;
 
 fn usage() -> &'static str {
-    "usage: join-key --config-dir DIR --key-file FILE [--name NAME] [--timeout SECS] [--mine] [--serve SECS]"
+    "usage: join-key --config-dir DIR [--key-file FILE [--name NAME] [--timeout SECS] [--mine]] [--serve SECS]"
 }
 
 fn main() -> ExitCode {
@@ -53,6 +53,16 @@ fn run() -> Result<(), String> {
         }
     }
     let config_dir = config_dir.ok_or_else(|| format!("missing --config-dir; {}", usage()))?;
+    // `--serve SECS` with no key: a device that joined earlier starts its
+    // engine now, as the app's availability service does after a join.
+    if key_file.is_none() {
+        let secs = serve.ok_or_else(|| format!("missing --key-file; {}", usage()))?;
+        let core = Core::open(&config_dir).map_err(|e| e.to_string())?;
+        core.start().map_err(|e| format!("start the engine: {e}"))?;
+        println!("{}", json!({ "serving": true }));
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        return core.stop_blocking().map_err(|e| format!("stop the engine: {e}"));
+    }
     let key_file = key_file.ok_or_else(|| format!("missing --key-file; {}", usage()))?;
     let key = std::fs::read(&key_file).map_err(|e| format!("read key file {}: {e}", key_file.display()))?;
     let core = Core::open(&config_dir).map_err(|e| e.to_string())?;
