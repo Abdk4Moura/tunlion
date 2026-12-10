@@ -35,6 +35,10 @@ Options before the command:
   --cranelift   workspace crates on Cranelift (nightly), deps and the CLI on LLVM
   --no-linker   keep the platform default linker (Linux: skip mold)
 
+Prototype:
+  repl [target...]                  evcxr REPL with the targets as dependencies
+  miri <target> [args]              run a pure crate's tests under Miri (nightly)
+
 Other:
   setup [--nightly]                 install the pinned nightly (Cranelift, miri)
   env                               print the flags the loop would use
@@ -157,6 +161,38 @@ case "$CMD" in
       exec cargo check -p "$pkg" --tests --message-format short "$@"
     fi
     exec cargo check --workspace --tests --message-format short
+    ;;
+  repl)
+    # evcxr with the named crates (default tunlion-access) already declared.
+    # Its own config dir, so a personal ~/.config/evcxr is left alone.
+    [ $# -gt 0 ] || set -- access
+    export EVCXR_CONFIG_DIR=${CARGO_TARGET_DIR:-$ROOT/target}/evcxr
+    mkdir -p "$EVCXR_CONFIG_DIR"
+    {
+      echo ":cache 2000"
+      for t in "$@"; do
+        pkg=$(pkg_of "$t")
+        dir=$(cargo metadata --format-version 1 --no-deps --locked | python3 -c '
+import json, sys, os
+m = json.load(sys.stdin)
+for p in m["packages"]:
+    if p["name"] == sys.argv[1]:
+        print(os.path.dirname(p["manifest_path"]))' "$pkg")
+        [ -n "$dir" ] || { echo "dev.sh: no workspace package $pkg" >&2; exit 2; }
+        echo ":dep $pkg = { path = \"$dir\" }"
+      done
+    } > "$EVCXR_CONFIG_DIR/init.evcxr"
+    echo "dev.sh: evcxr with $* (init: $EVCXR_CONFIG_DIR/init.evcxr)" >&2
+    exec evcxr
+    ;;
+  miri)
+    # Interpret a pure crate's tests under Miri (pinned nightly). Crates that
+    # call C or assembly (ring, and so tunlion-objects and the owner-proof
+    # crate) cannot run under Miri; see docs/dev-fast-loop.md.
+    pkg=$(pkg_of "${1:?miri needs a target}"); shift
+    export RUSTUP_TOOLCHAIN=$FASTDEV_NIGHTLY
+    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}/miri
+    exec cargo miri test -p "$pkg" "$@"
     ;;
   setup)
     if [ "${1:-}" = "--nightly" ]; then

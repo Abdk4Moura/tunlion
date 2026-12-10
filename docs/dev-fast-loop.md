@@ -24,6 +24,8 @@ remote builds.
     python3 scripts/ra_diag.py cli/src/main.rs   # rust-analyzer errors, no build
     bacon                                    # re-check on every save
     python3 scripts/dev_prefetch.py --run    # warm what this branch needs
+    scripts/dev.sh repl access               # evcxr with tunlion-access loaded
+    scripts/dev.sh miri access               # tunlion-access tests under Miri
     scripts/dev_bench.sh                     # re-measure the edit-to-run times
 
 With [just](https://just.systems) installed, `just` lists the same commands.
@@ -213,6 +215,19 @@ left is the 119 calls sccache cannot cache: the workspace crates
 (incremental), the test harnesses, the CLI binary, proc-macros and build
 scripts. Run 1 shows the cache matters most when the box is busy.
 
+**Several checkouts on one machine** (lanes, worktrees): sccache keys for
+workspace crates include the checkout's absolute path, so a second clone
+in another directory misses them. sccache 0.21 strips a base directory
+from the key: `SCCACHE_BASEDIRS`, read per compile, so a rustc wrapper
+can set it to the checkout's git root. On build-1 that wrapper is now the
+default (`/work/builder/.local/bin/sccache-basedirs`).
+
+| build-1, `tunlion-peerloop` with `CARGO_INCREMENTAL=0`, second clone in another directory | hits |
+|---|---:|
+| target dirs outside the clones, no wrapper | 87.5% |
+| target dirs outside the clones, wrapper | 96.1% |
+| `target/` inside each clone, wrapper | 100% |
+
 On the Mac, against the R2 bucket under a `tunlion/dev/` prefix, the same
 build took 152 s without a cache, 174 s while filling it, and 166 s on the
 next run from an empty target dir, at a load average of 10 to 19. The hit
@@ -258,6 +273,90 @@ moment you ask. It pays off when the time between `git pull` and the first
 run is longer than the warm, which is usually true for a human reading the
 diff. An agent that tests right after a checkout gains nothing from it.
 
+## 3. Learned compiler decisions (MLGO)
+
+LLVM's MLGO replaces two heuristics with trained models: the inliner when
+optimizing for size (`-enable-ml-inliner=release`) and the register
+allocator's eviction advisor (`-regalloc-enable-advisor=release`). This was
+an experiment on release binaries only. Nothing was switched, and switching
+is an owner decision.
+
+**Stock rustc cannot do it.** On 1.100.1 (LLVM 23.1.5),
+`-Cllvm-args=-enable-ml-inliner=release` fails with `error: Could not
+setup Inlining Advisor for the requested mode and/or options`, and
+`-regalloc-enable-advisor=release` is accepted but changes nothing: the
+output is byte-identical, because no model is compiled in.
+
+**The custom toolchain** (built on build-1 in the background, under
+`/work/builder/agents/fastdev/llvm/`):
+
+- rust-lang/rust at tag 1.100.1 with its own LLVM, built with the released
+  models compiled in: `inlining-Oz-v1.2` and `regalloc-evict-v1.1` from
+  google/ml-compiler-opt.
+- `bootstrap.toml` `[llvm] build-config`:
+  `TENSORFLOW_AOT_PATH`, `LLVM_INLINER_MODEL_PATH`,
+  `LLVM_RAEVICT_MODEL_PATH`, `LLVM_BUILD_LLVM_DYLIB = "ON"`.
+- `[llvm] link-shared = true` and `[rust] compress-debuginfo = "off"`.
+
+Four obstacles, each with a fix:
+
+1. LLVM's cmake has no download URL for the models, so `download` fails.
+   Fetch the release zips and pass the saved-model directories.
+2. TensorFlow 2.22 generates XLA "thunk runtime" code that LLVM's
+   `tf_xla_runtime` cannot link (undefined `absl::...` symbols in
+   `libLTO.so`). Pin `tensorflow-cpu==2.16.2`.
+3. `rustc_llvm` links only the components `llvm-config` lists, and that
+   list leaves out `tf_xla_runtime` (undefined
+   `tensorflow::XlaCompiledCpuFunction::Run`). Linking LLVM as a shared
+   library carries it.
+4. That LLVM has no zlib (no headers on the box), so its `rust-lld`
+   rejects `--compress-debug-sections`. Turn compression off.
+
+All attempts together took about 2 hours of wall time at the lowest CPU
+weight, with LLVM about 15 to 20 minutes per full build. The build tree is
+12 GB. With it, both flags change the output.
+
+**Results**: tunlion CLI, `cargo build --release` (fat LTO, one codegen
+unit, the per-crate `z` levels), x86_64-unknown-linux-gnu, build-1, load
+4 to 7.
+
+| toolchain and flags | release build | binary (stripped) | `.text` | dev rebuild after a `main.rs` edit |
+|---|---:|---:|---:|---:|
+| stock 1.100.1 | 273 s | 28,175,584 B | 21,934,265 B | 2.8 s |
+| MLGO toolchain, no flags | 328 s | 28,178,144 B | 21,935,326 B | 3.3 s |
+| `-enable-ml-inliner=release` | 734 s | **26,231,760 B (-6.9%)** | 19,982,750 B (-8.9%) | 3.8 s |
+| `-regalloc-enable-advisor=release` | 342 s | 28,178,144 B (same size, different code) | 21,935,326 B | 3.2 s |
+| both | 759 s | 26,231,752 B (-6.9%) | 19,982,750 B | 3.3 s |
+
+Notes:
+
+- Compare the flag rows with "no flags", not with stock. The custom rustc
+  is built without the PGO and BOLT that the official one gets, which
+  alone makes the release build 20 percent slower (273 s to 328 s).
+- The flags went through `RUSTFLAGS`, so they also applied to the dev
+  rebuild; in use they would be set for release builds only.
+- **Size**: the ML inliner takes 1.95 MB (6.9 percent) off the stripped
+  CLI. `desktop/weight-budget.json` caps the installed desktop app at
+  50.7 MB on Linux, and the CLI daemon is part of it. The desktop popover
+  binary was not measured.
+- **Compile time**: it more than doubles the fat-LTO release build (328 s
+  to 734 s), which is where CI's slowest required checks already spend
+  their time (`docs/fast-test-loop.md`, section 5.3).
+- **Speed**: no difference measurable here. Peerloop's deterministic
+  simulation (1000 seeded runs, release) took a median of 21.8 to 26.0 s
+  wall per variant, interleaved across six rounds, but the spread within
+  one variant (19.4 to 29.1 s at load 10 to 24) was larger than any gap
+  between variants. A throughput claim needs the two-machine rig at a
+  quiet time.
+
+**Recommendation**: do not adopt now. The size win is real, but it costs
+a custom toolchain to rebuild and patch for every Rust release (the four
+fixes above), and 2.2 times the release link time. Cheaper size levers
+come first, for example more crates at `opt-level = "z"` (measured the
+same way). Revisit if a size budget becomes binding. The other trigger is
+the Rust project shipping MLGO models in its dist LLVM; re-running the
+stock-rustc probe above takes a second.
+
 ## 4. Errors before a build
 
 Time from saving a one-line type error to the first error on screen, Mac,
@@ -290,6 +389,57 @@ load 3 to 15, warm:
   workspace took 44 s.
 - **For agents**: run `ra_diag.py` on the files you just edited (milliseconds),
   then `scripts/dev.sh check <pkg>` (seconds) before any test run.
+
+## 5. Prototyping: a REPL and Miri
+
+### evcxr
+
+`scripts/dev.sh repl access objects` starts
+[evcxr](https://github.com/evcxr/evcxr) with those workspace crates declared
+as path dependencies. Its config dir is `target/evcxr`, so a personal
+`~/.config/evcxr` is left alone. `:cache` is on, so a crate's compile is
+kept across sessions.
+
+    >> use tunlion_access::Prefix;
+    >> let p = Prefix::new("100.64.0.0".parse().unwrap(), 10).unwrap();
+    >> p.contains("100.100.1.2".parse().unwrap())
+    true
+
+On the Mac, a session that loads `tunlion-access` and evaluates two
+expressions took 12.3 to 12.6 s from start to exit, and an empty session
+9.2 s. On build-1, `scripts/dev.sh repl access` with one expression took
+7.5 s (load 18). evcxr compiles every line as a small crate, so expect about a second
+per line after startup. Notebooks: `evcxr_jupyter --install`, then put the
+same `:dep` lines in the first cell. Crates that need a runtime (tokio) or
+files work too, but each `:dep` of a large crate (peerloop, the CLI) is a
+full dependency build, and slow, the first time. The prebuilt Linux evcxr
+0.23 needs glibc 2.43 (Ubuntu 24.04 has 2.39); there,
+`cargo install --locked evcxr_repl` builds it.
+
+### Miri
+
+`scripts/dev.sh miri <target>` runs a crate's tests under
+[Miri](https://github.com/rust-lang/miri) on the pinned nightly, in
+`target/miri`. Miri interprets the code and checks for undefined behaviour.
+It is a checker, not a speed-up. Mac results (on build-1 the same 8 unit
+tests take 2.4 s under Miri, 28 s with the first build):
+
+| | under Miri | natively |
+|---|---:|---:|
+| `tunlion-access` unit tests without `conntrack_is_bounded` (8) | 2.9 s | |
+| `filter::tests::conntrack_is_bounded` alone (65,546 inserts) | over 13 min, stopped | |
+| `tunlion-access` integration tests | `keydecl` 10 of 11 pass in 177 s | 0.22 s for all |
+| `tunlion-objects` unit tests (4) | 4.7 s | |
+| `tunlion-owner-proof` | no unit tests | |
+
+- Skip the loop-heavy test: `scripts/dev.sh miri access -- --skip conntrack_is_bounded`.
+- `keydecl::a_clique_of_declaring_keys_decides_in_bounded_time` asserts a
+  wall-clock bound, so it fails under Miri by design. Add `--no-fail-fast`
+  to run the other integration test binaries after it.
+- `tunlion-access` has no dependencies and is the best Miri target. Crates
+  that call into C or assembly cannot run those paths under Miri. `ring`
+  is one, so any test of `tunlion-objects` or `tunlion-owner-proof` that
+  signs or verifies stops at the first `ring` call.
 
 ## Re-measuring
 
