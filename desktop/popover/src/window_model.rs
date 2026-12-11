@@ -102,12 +102,15 @@ pub fn devices(v: &Value) -> Vec<Device> {
         .into_iter()
         .flatten()
         .filter_map(|d| {
-            let name = d["name"].as_str()?.to_string();
-            if name.is_empty() {
+            let shown = d["name"].as_str()?.to_string();
+            if shown.is_empty() {
                 return None;
             }
-            let label = tunlion_desktop_common::plain_keys(&safe_text(&name));
-            let removed = hidden_chars(&name);
+            // A join-key member is shown by the name it says it has and
+            // addressed by its key name: commands use `keyName`.
+            let name = d["keyName"].as_str().filter(|k| !k.is_empty()).unwrap_or(&shown).to_string();
+            let label = tunlion_desktop_common::plain_keys(&safe_text(&shown));
+            let removed = hidden_chars(&shown);
             let label = if label.is_empty() { "(unnamed)".to_string() } else { label };
             let mut cap_ends: Vec<(String, u64)> =
                 d["capEnds"].as_object().into_iter().flatten().filter_map(|(k, t)| Some((k.clone(), t.as_u64()?))).collect();
@@ -1736,6 +1739,19 @@ mod tests {
             {"name": "dvps", "tier": "FLEET", "online": true, "route": "relay", "caps": [], "state": "active"},
             {"tier": "FLEET"}
         ]}}))
+    }
+
+    /// A join-key member is shown by the name it says it has and addressed
+    /// (every command) by its key name.
+    #[test]
+    fn a_key_member_is_shown_by_its_name_and_addressed_by_its_key_name() {
+        let d = devices(&json!({"data": {"devices": [
+            {"name": "runner", "keyName": "55f00019bc7ae2d2a78b", "tier": "KEY", "online": true},
+            {"name": "studio", "tier": "FLEET", "online": true}
+        ]}}));
+        assert_eq!(d[0].name, "55f00019bc7ae2d2a78b");
+        assert_eq!(d[0].shown(), "runner");
+        assert_eq!((d[1].name.as_str(), d[1].shown()), ("studio", "studio".to_string()));
     }
 
     #[test]

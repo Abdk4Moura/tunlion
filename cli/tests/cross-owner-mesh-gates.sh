@@ -142,7 +142,7 @@ for _ in $(seq 1 90); do
   sleep 1
 done
 echo "## alpha's requests: $(head -3 <<<"$REQS" | tr '\n' '|')"
-if grep -qE "Make .* one of your devices" <<<"$REQS" && grep -qE "Device key [0-9a-f]{8}\. It joined with a join key" <<<"$REQS"; then
+if grep -qE "Make .* one of your devices" <<<"$REQS" && grep -qE "joined with a join key .* It shows the key [0-9a-f]{8}\." <<<"$REQS"; then
   ok "X2: another owner's device choosing One of my devices: its ask reaches alpha"
 else
   tr '\r' '\n' <"$WORK/charlie-up.log" | grep -vE '^\s*$|STALL' | tail -8
