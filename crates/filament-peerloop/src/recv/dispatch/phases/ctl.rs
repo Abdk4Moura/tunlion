@@ -322,7 +322,7 @@ impl RecvLoop<'_> {
                         if let Some(self_key) = host.device_pubkey_bytes() {
                             let now = crate::access_store::now_utc_secs();
                             let is_eph = access_cache
-                                .with_store(&config_dir, |ps| {
+                                .with_store_within(&config_dir, crate::access_store::DECISION_WAIT, |ps| {
                                     Ok(crate::authkey_access::is_self_ephemeral_key_joined(
                                         ps.store(),
                                         &self_key,
