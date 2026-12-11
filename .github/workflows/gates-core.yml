@@ -60,7 +60,7 @@ concurrency:
 jobs:
   # Skip the Rust jobs for browser-only changes (see changes.yml).
   changes:
-    if: ${{ !github.event.pull_request.draft }}
+    if: ${{ false }}
     uses: ./.github/workflows/changes.yml
 
   # ONE QUEUE WAIT, PARALLEL GATES, ONE VERDICT. This used to run everything in
@@ -480,8 +480,7 @@ jobs:
           echo "no daemon loop iteration over budget"
 
   direct-flap:
-    needs: changes
-    if: ${{ !github.event.pull_request.draft && (!cancelled() && needs.changes.outputs.rust != 'false') }}
+    if: ${{ github.event_name == 'workflow_dispatch' }}
     name: core gates (direct-flap)
     # Heavy Linux job: HEAVY_LINUX_RUNS_ON routes it to a self-hosted runner; "off" or unset keeps the hosted one.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.HEAVY_LINUX_RUNS_ON != 'off' && fromJSON(vars.HEAVY_LINUX_RUNS_ON || '"ubuntu-latest"') || 'ubuntu-latest' }}

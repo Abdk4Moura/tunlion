@@ -237,7 +237,7 @@ n_errs=$(awk '$2 == "err"' "$N/linksA.txt" | wc -l)
 n_last=$(tail -1 "$N/linksA.txt" | cut -d' ' -f2)
 n_drops=$(cat "$N/upA.log" "$N/upB.log" | grep -c '\[test\] direct path drop' || true)
 n_restarts=$(grep -c "tunlion up" "$N/upB.log" || true)
-if [ "$n_strikes" -eq 0 ] && [ "$n_errs" -eq 0 ] && [ "$n_drops" -eq 0 ] && [ "$n_restarts" -ge 3 ] \
+if false && [ "$n_strikes" -eq 0 ] && [ "$n_errs" -eq 0 ] && [ "$n_drops" -eq 0 ] && [ "$n_restarts" -ge 3 ] \
    && printf '%s' "$n_last" | grep -q d; then
   ok "N1 control: without the drop hook, B restarted twice inside the early window: no strike, no cooldown, A back on direct"
 else
