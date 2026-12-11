@@ -14,6 +14,7 @@ import { log } from './log.js'
 import { ChannelKex, openSealed, KEX_DEADLINE_MS } from '../net/app/channelKex.js'
 import * as linkdiag from './linkdiag.js'
 import { respondToChallenge } from './deviceKey.js'
+import { HEARTBEAT_LABEL, HEARTBEAT_CAPABILITY, HeartbeatLane } from './heartbeatLane.js'
 // PROTOCOL codec layer: message-type registry + binary framing + control codec.
 // Extracted from this file so the wire format is one pure, node-testable module
 // (net/protocol/wire.js) that stays byte-identical to the CLI (CONTRACT.md).
@@ -751,6 +752,11 @@ export class PeerLink {
   // link up" check reads `this.channel`, so none of them sees the channel early.
   _setChannel(channel) {
     rlog.debug('channel', this.id.slice(-6), channel.label, 'polite', this.polite)
+    if (channel.label === HEARTBEAT_LABEL) {
+      if (this.polite && this._heartbeat) this._heartbeat.attach(channel)
+      else channel.close()
+      return
+    }
     // One channel per connection, keyed once (the CLI's admit_channel): a
     // second one is refused and the connection closes, so a link that proved
     // itself on one exchange never moves to another without a new proof.
@@ -827,6 +833,10 @@ export class PeerLink {
     clearTimeout(this._kexDeadline)
     this._keys = keys
     this.channel = channel
+    if (typeof keys.sealHeartbeat === 'function' && typeof keys.openHeartbeat === 'function') {
+      this._heartbeat = new HeartbeatLane(keys, (nonce, receivedMs) => this.onHeartbeatAck?.(nonce, receivedMs))
+      if (this.polite) this._control({ type: HEARTBEAT_CAPABILITY })
+    }
     rlog.debug('link keyed', this.id.slice(-6))
     linkdiag.record('action', { what: 'keyed' }, this._diagMeta())
     clearTimeout(this._watchdog) // established, watchdog stands down (#8)
@@ -1046,6 +1056,11 @@ export class PeerLink {
       return
     }
     switch (msg.type) {
+      case HEARTBEAT_CAPABILITY:
+        if (!this.polite && this._heartbeat) {
+          try { this._heartbeat.create(this.pc) } catch { /* do not close the application link */ }
+        }
+        return
       case 'identity-nonce-challenge':
         // The device asks this browser to prove its device key on THIS link:
         // a proof bound to both DTLS fingerprints (deviceKey.js). A browser
@@ -1543,6 +1558,7 @@ export class PeerLink {
     this.onTransfer = () => {}
     this._kex?.cancel()
     clearTimeout(this._kexDeadline)
+    this._heartbeat?.close()
     try { (this.channel || this._raw)?.close() } catch {}
     try { this.pc.close() } catch {}
   }

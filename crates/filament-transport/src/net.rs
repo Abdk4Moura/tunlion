@@ -48,6 +48,8 @@ use webrtc::interceptor::registry::Registry;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
+
+mod dc_heartbeat;
 use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
@@ -773,6 +775,20 @@ pub trait Transport: Send + Sync {
     fn is_alive(&self) -> bool {
         true
     }
+    /// The carrier can accept requests on a negotiated heartbeat lane.
+    fn heartbeat_ready(&self) -> bool {
+        false
+    }
+    /// Send a challenge on the heartbeat lane, never the application write
+    /// queue. This is I/O only; failure does not decide reachability.
+    fn send_heartbeat(&self, _nonce: u64) -> Result<()> {
+        anyhow::bail!("transport has no heartbeat lane")
+    }
+    /// Take an ACK stamped at the carrier. The link manager validates its
+    /// nonce, freshness and transport generation.
+    fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
+        None
+    }
     // --- L3 data plane (serve_tun): IP packets over unreliable datagrams ---
     /// Whether this transport can carry L3 datagrams. Direct-QUIC links use real
     /// QUIC datagrams; relay/DataChannel links carry them on a reserved sid (see
@@ -1008,6 +1024,7 @@ where
 
 pub struct DataChannelTransport {
     raw: Arc<RawDataChannel>,
+    heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
     // The immutable SourceId allocated for this build, before its first event
     // was enqueued. Re-armed readiness must carry THIS id, never a fresh one:
     // the exact-source gate accepts a transport only while its build source is
@@ -1116,6 +1133,18 @@ impl DataChannelTransport {
 
 #[async_trait]
 impl Transport for DataChannelTransport {
+    fn heartbeat_ready(&self) -> bool {
+        self.heartbeat.as_ref().is_some_and(|lane| lane.ready())
+    }
+
+    fn send_heartbeat(&self, nonce: u64) -> Result<()> {
+        self.heartbeat.as_ref().context("missing heartbeat lane")?.send(nonce)
+    }
+
+    fn take_heartbeat_ack(&self) -> Option<crate::heartbeat::HeartbeatAck> {
+        self.heartbeat.as_ref()?.take_ack()
+    }
+
     async fn send_control(&self, msg: &Value) -> Result<()> {
         if self.is_dead() {
             return Err(anyhow!("channel closed"));
@@ -1949,6 +1978,15 @@ impl Peer {
                 let weak_pc = weak_pc.clone();
                 let kex = kex.clone();
                 Box::pin(async move {
+                    if dc.label() == dc_heartbeat::LABEL {
+                        let sidecar = kex.lock().expect("kex state").heartbeat.clone();
+                        if let Some(sidecar) = sidecar.filter(|s| s.accept_incoming()) {
+                            sidecar.wire(dc).await;
+                        } else {
+                            let _ = dc.close().await;
+                        }
+                        return;
+                    }
                     wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex).await;
                 })
             }));
@@ -2988,6 +3026,7 @@ struct LinkKex {
     refusal: Option<String>,
     /// Data channels seen on this connection. Both ends open exactly one.
     channels: u32,
+    heartbeat: Option<Arc<dc_heartbeat::Sidecar>>,
 }
 
 /// Admit a data channel onto a connection, or refuse it. A connection carries
@@ -3176,13 +3215,15 @@ async fn open_keyed(
             })
             .await
             .unwrap_or(Err(KexFailure::TimedOut));
-            let (sealer, mut opener) = match keyed {
+            let (sealer, mut opener, heartbeat) = match keyed {
                 Ok(keys) => {
                     let binding = keys.binding();
                     crate::hooks::trace(&format!(
                         "tunlion: CHANNEL-KEYED ({peer_id}: binding {})",
                         binding[..8].iter().map(|b| format!("{b:02x}")).collect::<String>()
                     ));
+                    let (sealer, opener, keys) = keys.split_with_heartbeat();
+                    let heartbeat = Arc::new(dc_heartbeat::Sidecar::new(keys, polite));
                     {
                         // Never re-key: a binding is set once per connection.
                         let mut st = kex_state.lock().expect("kex state");
@@ -3192,8 +3233,9 @@ async fn open_keyed(
                             return;
                         }
                         st.binding = Some(binding);
+                        st.heartbeat = Some(heartbeat.clone());
                     }
-                    keys.split()
+                    (sealer, opener, heartbeat)
                 }
                 Err(why) => {
                     refuse_link(&peer_id, &why, &kex_state, &pc);
@@ -3252,6 +3294,7 @@ async fn open_keyed(
                 let keepalives_heard = keepalives_heard.clone();
                 let peer_id = peer_id.clone();
                 let kex_state = kex_state.clone();
+                let heartbeat = heartbeat.clone();
                 let pc = pc.clone();
                 async move {
                     loop {
@@ -3288,6 +3331,18 @@ async fn open_keyed(
                             Kind::Control => {
                                 if !closed.load(std::sync::atomic::Ordering::Relaxed) {
                                     if let Some(v) = crate::control_limits::decode_control(&body) {
+                                        if v["type"] == dc_heartbeat::CAPABILITY {
+                                            if !polite && heartbeat.claim() {
+                                                let heartbeat = heartbeat.clone();
+                                                let pc = pc.clone();
+                                                tokio::spawn(async move {
+                                                    if let Some(pc) = pc.upgrade() {
+                                                        heartbeat.create(pc).await;
+                                                    }
+                                                });
+                                            }
+                                            continue;
+                                        }
                                         if is_keepalive(&v) {
                                             keepalives_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
@@ -3345,6 +3400,14 @@ async fn open_keyed(
             let mut ready = None;
             let write_gate = Arc::new(WriteGate::new(sealer));
             if !closed.load(std::sync::atomic::Ordering::Relaxed) {
+                if polite {
+                    let raw = raw.clone();
+                    let gate = write_gate.clone();
+                    tokio::spawn(async move {
+                        let cap = json!({ "type": dc_heartbeat::CAPABILITY }).to_string();
+                        let _ = write_within(&gate, DC_WRITE_STALL, Kind::Control, cap.as_bytes(), |m| write_raw(&raw, m)).await;
+                    });
+                }
                 // Relay/DataChannel links have NO QUIC keepalive, so an idle one
                 // on a container/DERP path is silently evicted in ~10s, after which
                 // warm-reuse refuses it (the 8s staleness gate) and falls back to a
@@ -3415,6 +3478,7 @@ async fn open_keyed(
                 }
                 let transport: Arc<dyn Transport> =
                     Arc::new(DataChannelTransport {
+                        heartbeat: Some(heartbeat),
                         raw, source, drained, dead, last_activity, last_heard, first_data,
                         peer_keepalives: keepalives_heard, answerer: polite,
                         write_gate,

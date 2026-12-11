@@ -26,6 +26,7 @@ mod context;
 pub use context::TransportContext;
 #[cfg(feature = "sim")]
 pub use context::{HttpBackend, SignalingConnector};
+pub mod heartbeat;
 pub mod hooks;
 pub mod http;
 pub mod lan;

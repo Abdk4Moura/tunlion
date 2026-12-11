@@ -228,6 +228,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
     let (l3_out_tx, _l3_out_rx) = mpsc::channel(1);
     let (_l3_in_tx, l3_in_rx) = mpsc::channel(1);
     let transport: Arc<dyn Transport> = Arc::new(DataChannelTransport {
+        heartbeat: None,
         raw,
         source,
         drained: Arc::new(Notify::new()),
@@ -559,6 +560,79 @@ async fn the_first_offerer_answers_a_restart_with_its_dtls_role() {
     assert_eq!(setup(&reanswer.sdp), "a=setup:passive", "still the DTLS server");
     let _ = first.close().await;
     let _ = peer.close().await;
+}
+
+#[tokio::test]
+async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        async fn pc(polite: bool) -> Arc<RTCPeerConnection> {
+            let mut se = SettingEngine::default();
+            se.detach_data_channels();
+            se.set_include_loopback_candidate(true);
+            se.set_answering_dtls_role(answering_dtls_role(polite)).unwrap();
+            let api = APIBuilder::new().with_setting_engine(se).build();
+            Arc::new(api.new_peer_connection(RTCConfiguration::default()).await.unwrap())
+        }
+        async fn ready(mut rx: mpsc::UnboundedReceiver<Ev>) -> Arc<dyn Transport> {
+            loop {
+                if let Ev::Sourced { inner, .. } = rx.recv().await.expect("event queue") {
+                    if let Ev::ChannelReady(_, transport) = *inner { return transport; }
+                }
+            }
+        }
+        let a = pc(false).await;
+        let b = pc(true).await;
+        let (a_tx, a_rx) = mpsc::unbounded_channel();
+        let (b_tx, b_rx) = mpsc::unbounded_channel();
+        let b_kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
+        let b_weak = Arc::downgrade(&b);
+        let b_source = SourceId::next();
+        let b_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
+        let b_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        b.on_data_channel(Box::new(move |dc| {
+            let kex = b_kex.clone();
+            let tx = b_tx.clone();
+            let weak = b_weak.clone();
+            let signal = b_signal.clone();
+            let closed = b_closed.clone();
+            Box::pin(async move {
+                if dc.label() == dc_heartbeat::LABEL {
+                    let lane = kex.lock().unwrap().heartbeat.clone().expect("keyed primary first");
+                    assert!(lane.accept_incoming());
+                    lane.wire(dc).await;
+                } else {
+                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, signal, weak, kex).await;
+                }
+            })
+        }));
+        let dc = a.create_data_channel("filament", None).await.unwrap();
+        let a_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
+        wire_channel("b".into(), dc, a_tx.into(), Arc::new(std::sync::atomic::AtomicBool::new(false)), false,
+            SourceId::next(), a_signal, Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default()))).await;
+        let mut gather = a.gathering_complete_promise().await;
+        a.set_local_description(a.create_offer(None).await.unwrap()).await.unwrap();
+        gather.recv().await;
+        b.set_remote_description(a.local_description().await.unwrap()).await.unwrap();
+        let mut gather = b.gathering_complete_promise().await;
+        b.set_local_description(b.create_answer(None).await.unwrap()).await.unwrap();
+        gather.recv().await;
+        a.set_remote_description(b.local_description().await.unwrap()).await.unwrap();
+        let (ta, tb) = tokio::join!(ready(a_rx), ready(b_rx));
+        while !ta.heartbeat_ready() || !tb.heartbeat_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ta.send_heartbeat(42).unwrap();
+        loop {
+            if let Some(ack) = ta.take_heartbeat_ack() {
+                assert_eq!(ack.nonce, 42);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ta.is_alive() && tb.is_alive());
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+    }).await.expect("keyed heartbeat lane did not answer");
 }
 
 /// A restart offer that lands while we still gather is held, not refused:
