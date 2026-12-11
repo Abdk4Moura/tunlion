@@ -226,7 +226,19 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
             }
         }
 
-        let frame = pair_read(&mut link.recv).await.map_err(|e| CeremonyFailure::transport(e.context("pairing frame")))?;
+        let frame = match pair_read(&mut link.recv).await {
+            Ok(frame) => frame,
+            Err(e) => {
+                // Drain once before calling it transport loss: a refusal
+                // frame already in flight can be buffered ahead of the
+                // peer's close, and reading it is what separates a refusal
+                // from a mere reset.
+                match tokio::time::timeout(Duration::from_millis(200), pair_read(&mut link.recv)).await {
+                    Ok(Ok(frame)) => frame,
+                    _ => return Err(CeremonyFailure::transport(e.context("pairing frame"))),
+                }
+            }
+        };
         let kind = ceremony_frame_kind(&frame, cer.secret().is_some()).map_err(|e| CeremonyFailure::new(CeremonyFailureKind::Protocol, e))?;
         match kind {
             "pake-msg" | "pake-confirm" | "pake-refused" => match cer.on_signal(&frame, Some(fps)) {
@@ -238,7 +250,22 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                     // differ. Everything else is a protocol failure.
                     let refusal = cer.take_refusal();
                     if let Some(refusal) = &refusal {
-                        let _ = pair_write(&mut link.send, refusal).await;
+                        if pair_write(&mut link.send, refusal).await.is_ok() {
+                            // Deliver before anything closes: finish queues
+                            // FIN after the frame (a plain drop would RESET
+                            // and can discard it), and a bounded wait for
+                            // the peer's close proves it consumed the frame.
+                            // Without this the peer can read a bare
+                            // connection-lost instead of the refusal when
+                            // both sides abort at once. The bound keeps a
+                            // peer that never closes from hanging us.
+                            let _ = link.send.finish();
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(1),
+                                link.conn.closed(),
+                            )
+                            .await;
+                        }
                     }
                     let kind = if kind == "pake-refused" {
                         CeremonyFailureKind::PeerRefused
