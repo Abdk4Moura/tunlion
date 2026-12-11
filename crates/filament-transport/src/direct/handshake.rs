@@ -302,12 +302,20 @@ pub(crate) fn auth_tag(tkey: &[u8; 32], km: &[u8; 32], who: &str) -> [u8; 32] {
 /// transfer byte. Both sides SEND their tag and VERIFY the peer's; mismatch ⇒
 /// reject. `is_dialer` only decides the two direction tags (so dialer-tag and
 /// acceptor-tag are distinct and can't be reflected). On success the stream is
-/// returned for reuse as the control/data stream.
+/// returned for reuse as the control/data stream, with the far end's instance
+/// nonce. `own_nonce` is this process's instance nonce
+/// ([`crate::instance_nonce`] in production; tests simulating two devices in
+/// one process pass distinct values): the pair secret is symmetric, so it
+/// cannot tell "the other holder" from ourselves -- a far nonce equal to
+/// ours is a dial to our own listener, refused here before admission on
+/// every transport that authenticates this way (direct QUIC and LAN).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn authenticate(
     conn: &quinn::Connection,
     tkey: &[u8; 32],
     is_dialer: bool,
-) -> Result<(SendStream, RecvStream)> {
+    own_nonce: [u8; 32],
+) -> Result<(SendStream, RecvStream, [u8; 32])> {
     let km = keying_material(conn)?;
     let (my_who, their_who) = if is_dialer { ("dialer", "acceptor") } else { ("acceptor", "dialer") };
     let my_tag = auth_tag(tkey, &km, my_who);
@@ -321,15 +329,24 @@ pub(crate) async fn authenticate(
         conn.accept_bi().await.context("accept auth stream")?
     };
 
-    // Exchange tags. 32-byte fixed frame each way; no length prefix needed.
-    send.write_all(&my_tag).await.context("write auth tag")?;
-    let mut peer_tag = [0u8; 32];
-    recv.read_exact(&mut peer_tag).await.context("read auth tag")?;
+    // Exchange tags, each followed by the sender's instance nonce. 64-byte
+    // fixed frame each way; no length prefix needed.
+    let mut frame = [0u8; 64];
+    frame[..32].copy_from_slice(&my_tag);
+    frame[32..].copy_from_slice(&own_nonce);
+    send.write_all(&frame).await.context("write auth tag")?;
+    let mut peer_frame = [0u8; 64];
+    recv.read_exact(&mut peer_frame).await.context("read auth tag")?;
+    let (peer_tag, far_nonce) = peer_frame.split_at(32);
 
-    if !ct_eq(&peer_tag, &their_expected) {
+    if !ct_eq(peer_tag, &their_expected) {
         // Don't leak which byte differed; the log marker is for the gates.
         bail!("DIRECT-AUTH-FAIL: pair-secret MAC mismatch, rejecting peer");
     }
-    Ok((send, recv))
+    let far_nonce: [u8; 32] = far_nonce.try_into().expect("64-byte frame halves");
+    if far_nonce == own_nonce {
+        bail!("DIRECT-AUTH-FAIL: self-link (far instance nonce is ours), rejecting peer");
+    }
+    Ok((send, recv, far_nonce))
 }
 

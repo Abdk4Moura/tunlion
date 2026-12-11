@@ -1980,6 +1980,13 @@ impl Conn {
             t.force_close();
             return DirectAdoption::Rejected;
         };
+        if self.refuse_self_link(pid, &*t) {
+            self.log.debug(&format!(
+                "tunlion: DIRECT-ADOPT-REFUSED peer={pid}: self-link (far instance is this device)"
+            ));
+            t.force_close();
+            return DirectAdoption::Rejected;
+        }
         // Exact already-owned duplicate: same attempt and same transport Arc.
         if let Some(existing) = self.links.get(pid) {
             if existing.attempt == Some(attempt) {

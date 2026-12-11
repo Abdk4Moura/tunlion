@@ -19,6 +19,46 @@
 //! reliability rests on, and a half-verified transport is worse than a coupled
 //! one.
 
+/// This process's instance nonce, generated once and fixed for the
+/// process's life. Every transport handshake carries it, and admission
+/// refuses any link whose far nonce equals it: a shared pair secret proves
+/// "one of the two holders", never "the other holder", so without this a
+/// device dialing its own listener authenticates perfectly as its own
+/// peer. Two processes (even on one machine) generate different nonces;
+/// the proven-device-key check covers that remaining same-device case.
+pub fn instance_nonce() -> [u8; 32] {
+    use std::sync::OnceLock;
+    static NONCE: OnceLock<[u8; 32]> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let mut seed = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let _ = f.read_exact(&mut seed);
+            }
+        }
+        if seed.iter().all(|b| *b == 0) {
+            // No OS randomness reachable: mix process facts (pid, start
+            // time, a randomly-keyed hasher) -- uniqueness across
+            // processes is all the equality check needs.
+            use std::hash::{BuildHasher, Hasher};
+            let mut x = std::process::id() as u64;
+            x ^= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            for slot in seed.chunks_mut(8) {
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u64(x);
+                x = h.finish();
+                slot.copy_from_slice(&x.to_le_bytes()[..slot.len()]);
+            }
+        }
+        seed
+    })
+}
+
 pub mod clock;
 pub mod direct;
 pub mod control_limits;

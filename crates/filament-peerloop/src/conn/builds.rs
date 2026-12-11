@@ -1294,6 +1294,18 @@ impl Conn {
         binding: Option<(String, String)>,
         pending_active: bool,
     ) {
+        // Self-link door: an incumbent that is ourselves (far instance
+        // nonce ours, or its recorded key ours) is dropped, never kept
+        // serving; the candidate's own handshake refusal decides it.
+        if let Some(existing_t) = self.links.get(&built.peer_id).and_then(|l| l.transport.clone()) {
+            if self.refuse_self_link(&built.peer_id, &*existing_t) {
+                self.log.debug(&format!(
+                    "tunlion: SELF-LINK peer={}: incumbent is this device; dropping it",
+                    built.peer_id
+                ));
+                self.drop_link(&built.peer_id);
+            }
+        }
         let webrtc_only = self.direct.webrtc_only.contains(&built.peer_id);
         // A candidate that reached apply with a binding the store still holds
         // is a fresh authorized intent: the old revoked generation stays

@@ -236,6 +236,7 @@ fn dc_transport(raw: Arc<RawDataChannel>, sealer: Sealer) -> (Arc<dyn Transport>
         last_heard: latches.last_heard.clone(),
         first_data: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         peer_keepalives: latches.peer_keepalives.clone(),
+        far_instance_nonce: Arc::new(std::sync::Mutex::new(None)),
         answerer: false,
         write_gate: Arc::new(WriteGate::new(sealer)),
         l3_in: Mutex::new(l3_in_rx),
@@ -878,8 +879,21 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
     );
     let raw_writes: Vec<&str> =
         src.lines().map(str::trim).filter(|l| !l.starts_with("//") && l.contains("write_raw(")).collect();
-    assert_eq!(raw_writes.len(), 5, "write_raw is defined once and called only through the gate: {raw_writes:#?}");
+    assert_eq!(raw_writes.len(), 6, "write_raw is defined once and called only through the gate: {raw_writes:#?}");
     assert!(raw_writes.iter().skip(1).all(|l| l.contains("|m| write_raw(")), "{raw_writes:#?}");
+}
+
+/// The instance-nonce frame round-trips, and only it parses as one: the
+/// demux that intercepts it before forwarding rests on this.
+#[test]
+fn an_instance_nonce_frame_round_trips_and_nothing_else_parses() {
+    let nonce = [0xabu8; 32];
+    let frame = instance_nonce_frame(nonce);
+    assert_eq!(parse_instance_nonce(&frame), Some(nonce));
+    assert_eq!(parse_instance_nonce(&json!({ "type": "ping" })), None);
+    assert_eq!(parse_instance_nonce(&json!({ "type": INSTANCE_NONCE_TYPE, "nonce": "zz" })), None);
+    assert_eq!(parse_instance_nonce(&json!({ "type": INSTANCE_NONCE_TYPE, "nonce": "ab".repeat(31) })), None);
+    assert_eq!(parse_instance_nonce(&json!({ "type": "tunlion-instance-nonce2", "nonce": frame["nonce"] })), None);
 }
 
 /// One data channel per connection, keyed once. A second channel, or keying a

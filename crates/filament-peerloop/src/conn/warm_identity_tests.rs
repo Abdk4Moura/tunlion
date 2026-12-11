@@ -21,6 +21,8 @@ struct FakeQuic {
     /// True for the fixture where `is_alive` is false but the transport has
     /// not reported `is_dead` yet (a QUIC close before the flag latches).
     closed_not_dead: bool,
+    /// The far instance nonce this fixture reports, when set.
+    far_nonce: std::sync::Mutex<Option<[u8; 32]>>,
 }
 impl FakeQuic {
     fn with(
@@ -37,6 +39,7 @@ impl FakeQuic {
             heard,
             dead_flag,
             closed_not_dead,
+            far_nonce: std::sync::Mutex::new(None),
         })
     }
     fn live() -> Arc<Self> {
@@ -54,6 +57,9 @@ impl FakeQuic {
     /// A transport that is actively moving bytes (idle 0ms).
     fn flowing() -> Arc<Self> {
         Self::with(0, None, true, false, false)
+    }
+    fn set_far_nonce(&self, nonce: [u8; 32]) {
+        *self.far_nonce.lock().unwrap() = Some(nonce);
     }
     /// A relay link whose OWN keepalive writes keep `idle_ms` near zero
     /// while the peer has sent nothing (`heard_ms` is old).
@@ -106,6 +112,9 @@ impl Transport for FakeQuic {
     }
     fn heard_ms(&self) -> Option<u64> {
         self.heard
+    }
+    fn far_instance_nonce(&self) -> Option<[u8; 32]> {
+        *self.far_nonce.lock().unwrap()
     }
     fn force_close(&self) {
         self.closes.fetch_add(1, Ordering::Relaxed);
@@ -582,6 +591,23 @@ async fn a_fresh_unproven_daemon_link_is_a_proof_in_flight() {
     );
     conn.note_announced_key(pid, [0x5a; 32]);
     assert!(!crate::conn::proof_in_flight(&conn, now), "its key is known: nothing in flight");
+}
+
+/// The link manager's one self-link check: a transport whose far instance
+/// nonce is this process's own is refused at admission, whatever the pair
+/// secret proved. A different instance, or none reported, is not refused
+/// on this arm (the proven-key arm decides those links later).
+#[tokio::test]
+async fn a_link_whose_far_instance_is_ours_is_refused_at_admission() {
+    let (conn, _far, _rx) = test_conn().await;
+    let ours = FakeQuic::flowing();
+    ours.set_far_nonce(filament_transport::instance_nonce());
+    assert!(conn.refuse_self_link("pid", &*ours), "far instance is us: refuse");
+    let other = FakeQuic::flowing();
+    other.set_far_nonce([0xee; 32]);
+    assert!(!conn.refuse_self_link("pid", &*other), "a different instance is a peer");
+    let unknown = FakeQuic::flowing();
+    assert!(!conn.refuse_self_link("pid", &*unknown), "no nonce reported: nothing to refuse on");
 }
 
 /// Re-adopting an EXISTING link over LAN starts its identity over. A link

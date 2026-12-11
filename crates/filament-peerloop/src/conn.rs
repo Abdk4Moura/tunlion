@@ -1187,6 +1187,25 @@ pub fn warm_link_for(conn: &Conn, peer: &str) -> Option<(String, Arc<dyn Transpo
 }
 
 impl Conn {
+    /// Is this admission a link to ourselves? The one check every door
+    /// into the link table asks: the far instance nonce is this process's
+    /// own (a dial to our own listener, which a symmetric pair secret
+    /// cannot tell from a peer), or the link already recorded this
+    /// device's own key as the far device's (a proven self-link, the
+    /// same-device-other-process arm). Pure over the link record and the
+    /// transport's reported nonce.
+    pub fn refuse_self_link(&self, pid: &str, t: &dyn Transport) -> bool {
+        if t.far_instance_nonce() == Some(filament_transport::instance_nonce()) {
+            return true;
+        }
+        let own = self.host.device_pubkey_bytes();
+        own.is_some()
+            && self
+                .links
+                .get(pid)
+                .is_some_and(|l| l.identity_device_pub.is_some() && l.identity_device_pub == own)
+    }
+
     /// May this link carry a SEND to its target yet? Only a transport that
     /// authenticated itself, or a link that proved the device key:
     ///

@@ -860,6 +860,14 @@ pub trait Transport: Send + Sync {
     fn channel_binding(&self) -> Option<Vec<u8>> {
         None
     }
+    /// The far end's per-process instance nonce, learned in its handshake
+    /// ([`crate::instance_nonce`]). Admission refuses a link whose far
+    /// nonce is our own: that is a dial to ourselves, which a shared pair
+    /// secret cannot tell from a peer. `None` when the transport carries
+    /// no nonce (test doubles, the simulator).
+    fn far_instance_nonce(&self) -> Option<[u8; 32]> {
+        None
+    }
     /// The literal remote socket address the underlying connection is pinned to
     /// (the `IP:port` `tunlion ping` shows for a direct link). `None` for a
     /// transport with no single socket endpoint (a relay/DataChannel link, whose
@@ -1031,6 +1039,8 @@ pub struct DataChannelTransport {
     // `DC_PEER_SILENT` while it owes us an answer means the link is half-open
     // (`Transport::keepalive_silence_ms`).
     peer_keepalives: Arc<std::sync::atomic::AtomicBool>,
+    /// The far end's instance nonce once its first sealed frame arrived.
+    far_instance_nonce: Arc<std::sync::Mutex<Option<[u8; 32]>>>,
     // The `polite` role for this link (opposite on the two ends). Selects which
     // half of the L2 sid space this end allocates from, so the two ends never
     // collide (Transport::sid_answerer).
@@ -1266,6 +1276,10 @@ impl Transport for DataChannelTransport {
 
     fn max_payload(&self) -> usize {
         MAX_DC_PAYLOAD
+    }
+
+    fn far_instance_nonce(&self) -> Option<[u8; 32]> {
+        *self.far_instance_nonce.lock().expect("far instance nonce")
     }
 
     fn heard_ms(&self) -> Option<u64> {
@@ -1915,7 +1929,7 @@ impl Peer {
             let dc = pc.create_data_channel("filament", None).await?;
             wire_channel(
                 peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone(),
-                Arc::downgrade(&pc), kex.clone(),
+                Arc::downgrade(&pc), kex.clone(), crate::instance_nonce(),
             )
             .await;
             let offer = pc.create_offer(None).await?;
@@ -1949,7 +1963,7 @@ impl Peer {
                 let weak_pc = weak_pc.clone();
                 let kex = kex.clone();
                 Box::pin(async move {
-                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex).await;
+                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex, crate::instance_nonce()).await;
                 })
             }));
         }
@@ -3103,6 +3117,34 @@ fn refuse_link(
     }
 }
 
+/// The sealed control frame carrying a process's instance nonce, sent as
+/// the first sealed message after keying on every WebRTC link (native and
+/// browser alike). The pair secret behind the kex proves "one of the two
+/// holders", never "the other holder"; this frame is what tells a dial to
+/// ourselves from a peer. Intercepted by the reader, never forwarded.
+pub(crate) const INSTANCE_NONCE_TYPE: &str = "tunlion-instance-nonce";
+
+/// The instance-nonce frame for `nonce`.
+pub(crate) fn instance_nonce_frame(nonce: [u8; 32]) -> Value {
+    json!({ "type": INSTANCE_NONCE_TYPE, "nonce": nonce.iter().map(|b| format!("{b:02x}")).collect::<String>() })
+}
+
+/// The far instance nonce a control frame carries, if it is one.
+pub(crate) fn parse_instance_nonce(v: &Value) -> Option<[u8; 32]> {
+    if v["type"].as_str() != Some(INSTANCE_NONCE_TYPE) {
+        return None;
+    }
+    let text = v["nonce"].as_str()?;
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
 async fn wire_channel(
     peer_id: String,
     dc: Arc<RTCDataChannel>,
@@ -3113,6 +3155,7 @@ async fn wire_channel(
     signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
+    own_nonce: [u8; 32],
 ) {
     let admitted = admit_channel(&mut kex_state.lock().expect("kex state"));
     if let Err(why) = admitted {
@@ -3132,6 +3175,7 @@ async fn wire_channel(
         let pc = pc.clone();
         let kex_state = kex_state.clone();
         let peer_id = peer_id.clone();
+        let own_nonce = own_nonce;
         Box::pin(async move {
             let raw = match dc2.detach().await {
                 Ok(raw) => raw,
@@ -3142,7 +3186,7 @@ async fn wire_channel(
             };
             // The link carries nothing but the key exchange until it is keyed,
             // and no ChannelReady exists before then, so no caller can write.
-            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state));
+            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state, own_nonce));
         })
     }));
 }
@@ -3160,6 +3204,7 @@ async fn open_keyed(
     signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
+    own_nonce: [u8; 32],
 ) {
     {
         {
@@ -3202,6 +3247,10 @@ async fn open_keyed(
             };
             let drained = Arc::new(Notify::new());
             let dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            // The far end's instance nonce, learned from its first sealed
+            // frame; the transport reports it and admission refuses ours.
+            let far_nonce: Arc<std::sync::Mutex<Option<[u8; 32]>>> =
+                Arc::new(std::sync::Mutex::new(None));
             // Seed activity at open so a link mid-handshake (no bytes yet) is
             // never falsely treated as idle/supersedable (#28 guard).
             let last_activity = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
@@ -3253,6 +3302,7 @@ async fn open_keyed(
                 let peer_id = peer_id.clone();
                 let kex_state = kex_state.clone();
                 let pc = pc.clone();
+                let far_nonce = far_nonce.clone();
                 async move {
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
@@ -3288,6 +3338,25 @@ async fn open_keyed(
                             Kind::Control => {
                                 if !closed.load(std::sync::atomic::Ordering::Relaxed) {
                                     if let Some(v) = crate::control_limits::decode_control(&body) {
+                                        if let Some(far) = parse_instance_nonce(&v) {
+                                            *far_nonce.lock().expect("far instance nonce") = Some(far);
+                                            if far == own_nonce {
+                                                // Ourselves: the symmetric secret cannot
+                                                // tell, this nonce can. Refuse the link
+                                                // before anything from it is forwarded.
+                                                crate::hooks::trace(&format!("tunlion: SELF-LINK refused for {peer_id}: far instance nonce is ours"));
+                                                dead.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                drained.notify_waiters();
+                                                let _ = tx.send(Ev::DropLink(peer_id.clone()));
+                                                if let Some(pc) = pc.upgrade() {
+                                                    tokio::spawn(async move {
+                                                        let _ = pc.close().await;
+                                                    });
+                                                }
+                                                break;
+                                            }
+                                            continue;
+                                        }
                                         if is_keepalive(&v) {
                                             keepalives_heard.store(true, std::sync::atomic::Ordering::Relaxed);
                                         }
@@ -3344,6 +3413,14 @@ async fn open_keyed(
 
             let mut ready = None;
             let write_gate = Arc::new(WriteGate::new(sealer));
+            // Our instance nonce goes out as the first sealed frame, before
+            // ChannelReady is queued, so no frame of ours can precede the
+            // one that lets the far end refuse a self-link. Bounded like
+            // the keepalive write: a wedged association must not wedge us.
+            {
+                let frame = instance_nonce_frame(own_nonce).to_string();
+                let _ = write_within(&write_gate, DC_WRITE_STALL, Kind::Control, frame.as_bytes(), |m| write_raw(&raw, m)).await;
+            }
             if !closed.load(std::sync::atomic::Ordering::Relaxed) {
                 // Relay/DataChannel links have NO QUIC keepalive, so an idle one
                 // on a container/DERP path is silently evicted in ~10s, after which
@@ -3416,7 +3493,7 @@ async fn open_keyed(
                 let transport: Arc<dyn Transport> =
                     Arc::new(DataChannelTransport {
                         raw, source, drained, dead, last_activity, last_heard, first_data,
-                        peer_keepalives: keepalives_heard, answerer: polite,
+                        peer_keepalives: keepalives_heard, far_instance_nonce: far_nonce.clone(), answerer: polite,
                         write_gate,
                         l3_in: tokio::sync::Mutex::new(l3_in_rx),
                         l3_out: l3_out_tx,

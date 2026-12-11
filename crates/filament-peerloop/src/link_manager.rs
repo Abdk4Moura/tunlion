@@ -1199,4 +1199,31 @@ mod tests {
         assert_eq!(decide_upgrade_verify(Some(HOLD * 9), true, IDLE, IDLE, HOLD), VerifyAction::Discard);
         assert_eq!(decide_upgrade_verify(Some(HOLD - 1), true, IDLE - 1, IDLE, HOLD), VerifyAction::Wait);
     }
+
+    /// Every admission path into the link table refuses a self-link through
+    /// the one check: a new way in cannot forget it, because this scan
+    /// names the four doors and fails until the new door is listed here
+    /// and guarded.
+    #[test]
+    fn every_admission_path_refuses_a_self_link() {
+        let doors: &[(&str, &str, &str)] = &[
+            ("src/conn/builds.rs", "fn install_built", "install_built"),
+            ("src/conn/direct.rs", "fn adopt_direct", "adopt_direct"),
+            ("src/recv/dispatch/handlers/channel_ready.rs", "fn on_channel_ready", "on_channel_ready"),
+            ("src/lan_glue.rs", "fn on_linked", "on_linked"),
+        ];
+        for (file, needle, name) in doors {
+            let text = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("{file} unreadable (run from the crate dir): {e}"));
+            let at = text.find(needle).unwrap_or_else(|| panic!("{name} not found in {file}"));
+            let body = &text[at..];
+            let end = body[10..]
+                .find("\n    pub")
+                .map_or(body.len(), |e| e + 10);
+            assert!(
+                body[..end].contains("refuse_self_link"),
+                "{name} in {file} admits without the self-link check"
+            );
+        }
+    }
 }

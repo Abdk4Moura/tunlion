@@ -589,7 +589,7 @@ export function useTunlion() {
               if ((await proofFor(d.secret, theirUid, theirUid, uidRef.current, fps.mine, fps.theirs)) === mac) {
                 updatePeer(id, { verified: d.name, knownId: d.id })
                 provenRef.current.set(id, d.id)
-                link._verified = true // C30 ph3: the link's state ping carries this
+                link.noteProof() // C30 ph3: the link's state ping carries this; also offers the instance nonce
                 tel('proof-ok', { peer: id.slice(-6) })
                 link.sendPairProofAck(true)
                 // The proof is checked asynchronously and a sender's offer can
