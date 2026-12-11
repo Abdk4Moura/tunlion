@@ -24,6 +24,16 @@ export function versionMismatchAction({ peerId, ceremonyPeer, finishedPeer }) {
   return peerId && (peerId === ceremonyPeer || peerId === finishedPeer) ? 'stop' : 'ignore'
 }
 
+/// A legacy pair-keep offer while a v2 ceremony is pending. Only the
+/// ceremony partner (running or just finished) can be named as the older
+/// version; any other peer is refused without touching pairing status.
+/// With nothing pending, the offer queues for the human as before.
+/// Pure: 'refuse-partner' | 'refuse-other' | 'queue'.
+export function legacyKeepDisposition({ peerId, ceremonyPeer, finishedPeer, pending }) {
+  if (!pending) return 'queue'
+  return peerId && (peerId === ceremonyPeer || peerId === finishedPeer) ? 'refuse-partner' : 'refuse-other'
+}
+
 export function pakePartnerFor({ bound, from, isMsg, np, ourNp, haveK }) {
   if (np != null && ourNp != null && np !== ourNp) return 'ignore'
   if (!bound || bound === from) return 'ours'

@@ -31,7 +31,7 @@ import { decideStallEscalation, decideStuckRecovery, applyRotation, shouldRebuil
 import { shouldAutoAccept, offersCoveredNow } from '../net/app/accept.js'
 import { codeStatusAfterTransfer } from '../net/app/codeStatus.js'
 import { localHelperEnabled } from '../net/app/localHelper.js'
-import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js'
+import { pakePartnerFor, versionMismatchAction, legacyKeepDisposition } from '../net/app/pakePartner.js'
 import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
@@ -563,9 +563,19 @@ export function useTunlion() {
         // server-readable secret on the v2 path, so a server stripping v:2
         // cannot force this downgrade.
         onPairKeep: (secret) => {
-          if (pendingPakeRef.current) {
+          const disp = legacyKeepDisposition({
+            peerId: id,
+            ceremonyPeer: pakePeerRef.current,
+            finishedPeer: pakeDoneRef.current?.peerId || null,
+            pending: pendingPakeRef.current,
+          })
+          if (disp === 'refuse-partner') {
             tel('pake-refuse-v1-peer', { peer: id.slice(-6) })
             setPairStatus('the other device uses an older version and cannot pair securely. Update it. Nothing was stored.')
+            link.sendPairKeepAck(false)
+            return
+          }
+          if (disp === 'refuse-other') {
             link.sendPairKeepAck(false)
             return
           }
