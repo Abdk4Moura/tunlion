@@ -78,6 +78,7 @@ pub fn short(key: &DeviceKey) -> String {
     device_id(key)[..8].to_string()
 }
 
+
 /// Where one join ask stands, in one device's view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskState {
@@ -420,10 +421,17 @@ pub mod words {
     }
 
     /// The owner's card detail: which device, how it joined, what it becomes.
-    pub fn detail(a: &OpenAsk) -> Vec<String> {
+    /// `name` is how the card names it, as for [`title`] (`"lab"`, or `a
+    /// device`): words, never key digits. Its key is the one the device
+    /// itself shows, as the caution line names it.
+    pub fn detail(a: &OpenAsk, name: &str) -> Vec<String> {
         let groups = if a.groups.is_empty() { "no groups".to_string() } else { a.groups.join(", ") };
+        let mut subject = name.to_string();
+        if let Some(c) = subject.get(..1) {
+            subject.replace_range(..1, &c.to_uppercase());
+        }
         vec![
-            format!("Device key {}. It joined with a join key for {groups} and is temporary now.", short(&a.device)),
+            format!("{subject} joined with a join key for {groups} and is temporary now. It shows the key {}.", short(&a.device)),
             "As one of your devices it reaches what your devices reach, until you remove it.".into(),
         ]
     }

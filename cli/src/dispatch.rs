@@ -90,7 +90,7 @@ use serde_json::{Value, json};
 use std::io::IsTerminal;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod devices_view;
+pub(crate) mod devices_view;
 mod gating;
 pub(crate) use devices_view::{devices_json_envelope, devices_json_rows_in, silent_names};
 #[cfg(test)]
