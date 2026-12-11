@@ -41,6 +41,10 @@ pub enum Reason {
     OwnerShell,
     /// Refused: the target is in lockdown (everything but files).
     Lockdown,
+    /// Refused, and not by the engine: the device could not read its access
+    /// store in time (another process held it). Never a policy answer; the
+    /// same ask may be allowed a moment later.
+    Busy,
 }
 
 impl Reason {
@@ -59,6 +63,7 @@ impl Reason {
             Reason::Never => "NEVER",
             Reason::OwnerShell => "OWNERSHELL",
             Reason::Lockdown => "LOCKDOWN",
+            Reason::Busy => "BUSY",
         }
     }
 }

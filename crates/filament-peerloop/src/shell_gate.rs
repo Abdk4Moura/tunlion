@@ -369,7 +369,7 @@ mod tests {
         let held = hold_lock(&rig);
         assert_eq!(
             crate::access::agreement_veto(host.as_ref(), &cache, &rig.peer, verb),
-            Some(tunlion_access::Reason::NoChain),
+            Some(tunlion_access::Reason::Busy),
             "an admission refuses on a busy store"
         );
         assert_eq!(
@@ -436,6 +436,57 @@ mod tests {
         rig.mesh.owner(Object::Revoke { grant });
         assert!(scope.withdrawn_off_thread(host.clone()).await.is_some_and(|why| why.contains("not granted")));
         ticker.abort();
+    }
+
+    /// A device in lockdown says so even while its access store is busy:
+    /// lockdown is its own setting, checked before the store is read, never
+    /// "does not know yours" or "busy". Per test thread (LOCKDOWN_T).
+    #[tokio::test(flavor = "current_thread")]
+    async fn lockdown_is_the_refusal_even_while_the_store_is_busy() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let held = hold_lock(&rig);
+        access_gate::set_lockdown(true);
+        let g = rig.gate(Some(rig.peer), None).await;
+        let veto = crate::access::agreement_veto(
+            rig.host().as_ref(),
+            &SharedAccessStore::new(),
+            &rig.peer,
+            Some(Verb::Shell),
+        );
+        access_gate::set_lockdown(false);
+        drop(held);
+        assert!(!g.allowed());
+        assert_eq!(g.verdict.reason, Reason::Lockdown);
+        assert_eq!(g.verdict.text("shell"), "shell refused: this device is in lockdown");
+        assert!(!g.refusal().reason.contains("does not know"), "{}", g.refusal().reason);
+        assert_eq!(veto, Some(Reason::Lockdown));
+    }
+
+    /// A busy store with no lockdown refuses with its own reason and plain
+    /// words, never as an unknown device; its wire code is `busy`, and it
+    /// files no request.
+    #[tokio::test]
+    async fn a_busy_store_refuses_as_busy_never_as_an_unknown_device() {
+        let rig = Rig::new();
+        rig.mesh.grant(rig.peer, tunlion_objects::Verb::Shell);
+        let held = hold_lock(&rig);
+        let g = rig.gate(Some(rig.peer), None).await;
+        let veto = crate::access::agreement_veto(
+            rig.host().as_ref(),
+            &SharedAccessStore::new(),
+            &rig.peer,
+            Some(Verb::Shell),
+        );
+        drop(held);
+        assert_eq!(g.verdict.reason, Reason::Busy);
+        assert_eq!(g.verdict.text("shell"), "shell refused: this device is busy, try again in a moment");
+        let r = g.refusal();
+        assert_eq!(r.code, crate::refusal::Code::Busy);
+        assert!(!r.reason.contains("does not know"), "{}", r.reason);
+        assert_eq!(crate::refusal::code_from_reason(&r.reason), Some(crate::refusal::Code::Busy));
+        assert!(!crate::refusal::files_a_request(Some(Reason::Busy)));
+        assert_eq!(veto, Some(Reason::Busy));
     }
 
     #[tokio::test]
