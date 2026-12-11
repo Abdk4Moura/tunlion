@@ -1665,6 +1665,9 @@ pub const PC_OP_INLINE_BUDGET: Duration = Duration::from_millis(250);
 enum PcOp {
     Signal(Value, Option<tokio::sync::oneshot::Sender<Result<SignalOutcome>>>),
     RestartIce,
+    /// Create the heartbeat sidecar channel and drive its offer, serialized
+    /// with signals and ICE restarts so the three never glare.
+    HeartbeatChannel(Arc<dc_heartbeat::Sidecar>),
 }
 
 /// What the peer's negotiation task needs: shared handles only, so no
@@ -1940,11 +1943,28 @@ impl Peer {
             remote_pc: None,
         }));
         let kex = Arc::new(std::sync::Mutex::new(LinkKex::default()));
+        // The negotiation task starts before any channel is wired, so a
+        // late channel creation (the heartbeat sidecar) can queue its
+        // offer behind signals and ICE restarts instead of racing them.
+        let fps = Arc::new(Mutex::new((None, None)));
+        let worker = PcWorker {
+            id: peer_id.clone(),
+            polite,
+            pc: pc.clone(),
+            state: state.clone(),
+            fps: fps.clone(),
+            sio: sio.clone(),
+            generation,
+            #[cfg(test)]
+            hold: Arc::new(Mutex::new(())),
+        };
+        let ops_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ops = worker.clone().spawn(ops_busy.clone());
         if !polite {
             let dc = pc.create_data_channel("filament", None).await?;
             wire_channel(
                 peer_id.clone(), dc, tx.clone(), closed.clone(), polite, source, state.clone(),
-                Arc::downgrade(&pc), kex.clone(),
+                Arc::downgrade(&pc), kex.clone(), Some(ops.clone()),
             )
             .await;
             let offer = pc.create_offer(None).await?;
@@ -1970,6 +1990,7 @@ impl Peer {
             let state = state.clone();
             let weak_pc = Arc::downgrade(&pc);
             let kex = kex.clone();
+            let ops = ops.clone();
             pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
                 let tx = tx.clone();
                 let closed = closed.clone();
@@ -1977,6 +1998,7 @@ impl Peer {
                 let state = state.clone();
                 let weak_pc = weak_pc.clone();
                 let kex = kex.clone();
+                let ops = ops.clone();
                 Box::pin(async move {
                     if dc.label() == dc_heartbeat::LABEL {
                         let sidecar = kex.lock().expect("kex state").heartbeat.clone();
@@ -1987,7 +2009,7 @@ impl Peer {
                         }
                         return;
                     }
-                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex).await;
+                    wire_channel(pid, dc, tx, closed, polite, source, state, weak_pc, kex, Some(ops)).await;
                 })
             }));
         }
@@ -2023,20 +2045,6 @@ impl Peer {
             });
         }
 
-        let fps = Arc::new(Mutex::new((None, None)));
-        let worker = PcWorker {
-            id: peer_id.clone(),
-            polite,
-            pc: pc.clone(),
-            state: state.clone(),
-            fps: fps.clone(),
-            sio: sio.clone(),
-            generation,
-            #[cfg(test)]
-            hold: Arc::new(Mutex::new(())),
-        };
-        let ops_busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ops = worker.clone().spawn(ops_busy.clone());
         unfinished.1 = None;
         let real = Box::new(RealPeer {
             id: peer_id.clone(),
@@ -2461,6 +2469,10 @@ impl PcWorker {
                         }
                     }
                     PcOp::RestartIce => self.restart_ice().await,
+                    PcOp::HeartbeatChannel(sidecar) => {
+                        sidecar.create(self.pc.clone()).await;
+                        self.emit_offer().await;
+                    }
                 }
                 busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
@@ -2470,8 +2482,13 @@ impl PcWorker {
 
     async fn restart_ice(&self) {
         let _ = self.pc.restart_ice().await;
-        // restart_ice marks negotiation needed; drive the new offer ourselves
-        // (webrtc-rs has no negotiationneeded auto-loop in this setup).
+        self.emit_offer().await;
+    }
+
+    /// Drive one offer ourselves and emit it: restart_ice and a late
+    /// data-channel creation both mark negotiation needed, and webrtc-rs
+    /// has no negotiationneeded auto-loop in this setup.
+    async fn emit_offer(&self) {
         if let Ok(offer) = self.pc.create_offer(None).await {
             if self.pc.set_local_description(offer).await.is_ok() {
                 if let Some(ld) = self.pc.local_description().await {
@@ -3152,6 +3169,7 @@ async fn wire_channel(
     signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
+    ops: Option<mpsc::UnboundedSender<PcOp>>,
 ) {
     let admitted = admit_channel(&mut kex_state.lock().expect("kex state"));
     if let Err(why) = admitted {
@@ -3171,6 +3189,7 @@ async fn wire_channel(
         let pc = pc.clone();
         let kex_state = kex_state.clone();
         let peer_id = peer_id.clone();
+        let ops = ops.clone();
         Box::pin(async move {
             let raw = match dc2.detach().await {
                 Ok(raw) => raw,
@@ -3181,7 +3200,7 @@ async fn wire_channel(
             };
             // The link carries nothing but the key exchange until it is keyed,
             // and no ChannelReady exists before then, so no caller can write.
-            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state));
+            tokio::spawn(open_keyed(peer_id, raw, tx, closed, polite, source, signal, pc, kex_state, ops));
         })
     }));
 }
@@ -3199,6 +3218,7 @@ async fn open_keyed(
     signal: Arc<Mutex<PeerSignalState>>,
     pc: std::sync::Weak<RTCPeerConnection>,
     kex_state: Arc<std::sync::Mutex<LinkKex>>,
+    ops: Option<mpsc::UnboundedSender<PcOp>>,
 ) {
     {
         {
@@ -3296,6 +3316,7 @@ async fn open_keyed(
                 let kex_state = kex_state.clone();
                 let heartbeat = heartbeat.clone();
                 let pc = pc.clone();
+                let ops = ops.clone();
                 async move {
                     loop {
                         let read = raw.read_data_channel(&mut buf).await;
@@ -3333,13 +3354,26 @@ async fn open_keyed(
                                     if let Some(v) = crate::control_limits::decode_control(&body) {
                                         if v["type"] == dc_heartbeat::CAPABILITY {
                                             if !polite && heartbeat.claim() {
-                                                let heartbeat = heartbeat.clone();
-                                                let pc = pc.clone();
-                                                tokio::spawn(async move {
-                                                    if let Some(pc) = pc.upgrade() {
-                                                        heartbeat.create(pc).await;
+                                                match &ops {
+                                                    // Serialized with signals and ICE restarts, with
+                                                    // its offer driven by the negotiation task.
+                                                    Some(ops) => {
+                                                        let _ = ops.send(PcOp::HeartbeatChannel(
+                                                            heartbeat.clone(),
+                                                        ));
                                                     }
-                                                });
+                                                    // No negotiation task (manual wiring in tests):
+                                                    // create directly; the caller drives SDP itself.
+                                                    None => {
+                                                        let heartbeat = heartbeat.clone();
+                                                        let pc = pc.clone();
+                                                        tokio::spawn(async move {
+                                                            if let Some(pc) = pc.upgrade() {
+                                                                heartbeat.create(pc).await;
+                                                            }
+                                                        });
+                                                    }
+                                                }
                                             }
                                             continue;
                                         }
@@ -3639,6 +3673,41 @@ mod negotiation_off_loop_tests {
         })
         .await
         .expect("the queued restart runs once released");
+    }
+
+    /// A heartbeat sidecar created mid-session drives its offer through
+    /// the negotiation task: creating the channel alone never negotiates
+    /// (webrtc-rs has no negotiationneeded auto-loop here), which wedged
+    /// the signaling state against later ICE restarts on relay links.
+    #[tokio::test]
+    async fn a_heartbeat_channel_op_drives_its_offer() {
+        let p = peer(false).await;
+        let fp_o = "SHA-256 0A:0B:0C:0D:0E:0F:10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F:20:21:22:23:24:25:26:27:28:29";
+        let fp_a = "SHA-256 F1:F2:F3:F4:F5:F6:F7:F8:F9:FA:FB:FC:FD:FE:E0:E1:E2:E3:E4:E5:E6:E7:E8:E9:EA:EB:EC:ED:EE:EF:D0:D1";
+        let (o, offer) = kex::Offerer::start();
+        let (answer, _a) = kex::answer(&offer, fp_o, fp_a).expect("an honest offer");
+        let (_sealer, _opener, beat) = o
+            .finish(&answer, fp_o, fp_a)
+            .expect("an honest answer")
+            .split_with_heartbeat();
+        let sidecar = Arc::new(dc_heartbeat::Sidecar::new(beat, false));
+        let real = p.as_real().expect("a real peer");
+        real.ops
+            .send(PcOp::HeartbeatChannel(sidecar))
+            .expect("queue the heartbeat channel op");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while p.negotiation_backlog() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the heartbeat op runs");
+        assert_eq!(
+            real.pc.signaling_state(),
+            RTCSignalingState::HaveLocalOffer,
+            "the op created the channel but never drove its offer"
+        );
+        p.close().await;
     }
 
     /// The inline bound leaves the event loop most of its iteration budget even

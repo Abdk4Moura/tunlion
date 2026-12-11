@@ -601,14 +601,14 @@ async fn keyed_data_channel_negotiates_a_separate_heartbeat_lane() {
                     assert!(lane.accept_incoming());
                     lane.wire(dc).await;
                 } else {
-                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, signal, weak, kex).await;
+                    wire_channel("a".into(), dc, tx.into(), closed, true, b_source, signal, weak, kex, None).await;
                 }
             })
         }));
         let dc = a.create_data_channel("filament", None).await.unwrap();
         let a_signal = Arc::new(Mutex::new(PeerSignalState { pending_candidates: vec![], has_remote: true, remote_pc: Some(1) }));
         wire_channel("b".into(), dc, a_tx.into(), Arc::new(std::sync::atomic::AtomicBool::new(false)), false,
-            SourceId::next(), a_signal, Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default()))).await;
+            SourceId::next(), a_signal, Arc::downgrade(&a), Arc::new(std::sync::Mutex::new(LinkKex::default())), None).await;
         let mut gather = a.gathering_complete_promise().await;
         a.set_local_description(a.create_offer(None).await.unwrap()).await.unwrap();
         gather.recv().await;
@@ -1009,9 +1009,10 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
             .collect();
         (!name.is_empty()).then_some(name)
     }
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let transport_src = std::fs::canonicalize(manifest.join("src"))
-        .unwrap_or_else(|_| manifest.join("src"));
+    // Relative to the crate root (cargo runs tests there): spelling the
+    // manifest dir out would mark this crate "open" to the CI shard picker.
+    let transport_src =
+        std::fs::canonicalize("src").unwrap_or_else(|_| std::path::PathBuf::from("src"));
     let mut files = Vec::new();
     walk(&transport_src, &mut files);
     assert!(
@@ -1086,8 +1087,7 @@ fn only_the_key_exchange_and_the_write_gate_write_to_a_channel() {
     // No other crate references either primitive (comment lines excluded; the
     // terminal `ui::write_raw` and secret-write's own helper are different
     // functions and do not match these needles).
-    let root =
-        std::fs::canonicalize(manifest.join("../..")).unwrap_or_else(|_| manifest.join("../.."));
+    let root = std::fs::canonicalize("../..").unwrap_or_else(|_| std::path::PathBuf::from("../.."));
     let mut all = Vec::new();
     walk(&root, &mut all);
     for path in &all {
