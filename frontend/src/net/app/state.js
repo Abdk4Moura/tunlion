@@ -5,6 +5,15 @@
 // list" transforms live here so they are node-testable. Each returns a NEW list
 // (or the same reference when nothing changed, so React can skip a render).
 
+// Whether any live link for this uid already announced shell capability.
+// A same-uid superseding link seeds its row from this instead of waiting
+// for the new link's caps message.
+export function shellFromSuperseded(links, uid) {
+  if (!uid) return false
+  for (const l of links.values()) if (l.peerUid === uid && l.peerShell) return true
+  return false
+}
+
 // Add a peer iff its id is not already present (never duplicates a tile).
 export function addPeerToList(list, peer) {
   return list.some((x) => x.id === peer.id) ? list : [...list, peer]

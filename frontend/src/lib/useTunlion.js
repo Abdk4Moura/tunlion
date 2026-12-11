@@ -35,7 +35,7 @@ import { pakePartnerFor, versionMismatchAction } from '../net/app/pakePartner.js
 import { TemporaryGuest, terminalMustClose, unhex as unhexBytes } from '../net/app/temporaryAccess.js'
 import { isSamePeerBack, PEER_LEFT_GRACE_MS, rememberClosedLink, closedLinks } from '../net/app/pairRejoin.js'
 // APPLICATION/state-reducer — pure peer/transfer list transforms (Phase 2).
-import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList } from '../net/app/state.js'
+import { addPeerToList, patchPeerInList, removePeerFromList, upsertTransferInList, shellFromSuperseded } from '../net/app/state.js'
 
 // Deterministic hue so a peer keeps the same color everywhere it appears.
 function hueFor(seed) {
@@ -452,6 +452,7 @@ export function useTunlion() {
         addPeer({ id, name, uid, color: colorFor(id), status: 'peer identity is invalid; reload this page', route: null, lastSeen: 'now' })
         return null
       }
+      const inheritedShell = shellFromSuperseded(linksRef.current, uid)
       // Supersede (#10): a tab has exactly ONE live connection. If we already
       // show a tile for this uid under an older sid (zombie registry entry, or
       // peer-joined arriving before peer-left during a reconnect), replace it,
@@ -482,7 +483,7 @@ export function useTunlion() {
         log.warn('politeness identity missing; deferring role election', id.slice(-6), err)
         polite = true
       }
-      addPeer({ id, name, uid: uid || null, color: colorFor(id), status: 'connecting', route: null, lastSeen: 'now' })
+      addPeer({ id, name, uid: uid || null, color: colorFor(id), status: 'connecting', route: null, lastSeen: 'now', shell: inheritedShell || undefined })
       const link = new PeerLink({
         id,
         name,
