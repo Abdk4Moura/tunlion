@@ -56,6 +56,58 @@ pub enum HostEvent {
     Failed { token: u64, why: String },
 }
 
+/// Why a LAN pairing ceremony ended without a pair, stated by the mechanism
+/// that ended it. Only `PeerRefused` (the peer's explicit `pake-refused`
+/// frame, accepted by the ceremony) and `ConfirmFailed` (the peer's
+/// confirmation MAC did not verify against the shared secret, so the codes
+/// provably differ) may be told to a person as "rejected the code". A reset,
+/// a deadline, or a malformed frame is never a refusal by elimination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CeremonyFailureKind {
+    PeerRefused,
+    ConfirmFailed,
+    TimedOut,
+    Transport,
+    Protocol,
+}
+
+/// A ceremony failure with its mechanism attached. The message text is the
+/// same diagnostic the anyhow version carried; the kind is what callers may
+/// act on.
+#[derive(Debug)]
+pub(crate) struct CeremonyFailure {
+    kind: CeremonyFailureKind,
+    source: anyhow::Error,
+}
+
+impl CeremonyFailure {
+    fn new(kind: CeremonyFailureKind, source: anyhow::Error) -> Self {
+        Self { kind, source }
+    }
+
+    fn transport(source: anyhow::Error) -> Self {
+        Self::new(CeremonyFailureKind::Transport, source)
+    }
+
+    fn protocol(message: impl Into<String>) -> Self {
+        Self::new(CeremonyFailureKind::Protocol, anyhow!(message.into()))
+    }
+
+    pub(crate) fn kind(&self) -> CeremonyFailureKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for CeremonyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+
+impl std::error::Error for CeremonyFailure {}
+
+pub(crate) type CeremonyResult<T> = std::result::Result<T, CeremonyFailure>;
+
 fn binding(km: &[u8; 32], role: &str) -> String {
     format!("{}|{role}", hex::encode(km))
 }
@@ -97,7 +149,7 @@ fn ceremony_frame_kind(v: &Value, confirmed: bool) -> Result<&'static str> {
 /// Run the plain-pair ceremony over one pairing link. Returns the peer's
 /// display name (sent only after mutual confirmation) and its certificate when
 /// it presented one that verified. No store happens here.
-pub async fn run_ceremony(link: &mut PairLink, words: &str, nameplate: &str, role: &'static str, local_hello: &Value) -> Result<(String, String, Option<DeviceCert>, Value)> {
+pub async fn run_ceremony(link: &mut PairLink, words: &str, nameplate: &str, role: &'static str, local_hello: &Value) -> CeremonyResult<(String, String, Option<DeviceCert>, Value)> {
     let deadline = Instant::now() + crate::pair_code::CEREMONY_BUDGET;
     run_ceremony_within(link, words, nameplate, role, local_hello, deadline).await
 }
@@ -105,7 +157,7 @@ pub async fn run_ceremony(link: &mut PairLink, words: &str, nameplate: &str, rol
 /// The same ceremony with an explicit deadline. The join path caps this at the
 /// earlier of one ceremony budget and the join's original fixed deadline, so a
 /// rejected candidate can never extend the total join budget.
-pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, nameplate: &str, role: &'static str, local_hello: &Value, deadline: Instant) -> Result<(String, String, Option<DeviceCert>, Value)> {
+pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, nameplate: &str, role: &'static str, local_hello: &Value, deadline: Instant) -> CeremonyResult<(String, String, Option<DeviceCert>, Value)> {
     let caps = pair_v2_caps();
     let scope = crate::identity::IntroScope::Device.to_byte();
     let mut cer = Ceremony::new(words, nameplate, caps.clone(), scope);
@@ -115,8 +167,8 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
     let their_fp = binding(&link.keying_material, opposite(role));
     let fps = (my_fp.as_str(), their_fp.as_str());
 
-    let msg = cer.take_msg_payload().ok_or_else(|| anyhow!("pairing ceremony did not produce an element"))?;
-    pair_write(&mut link.send, &msg).await?;
+    let msg = cer.take_msg_payload().ok_or_else(|| CeremonyFailure::protocol("pairing ceremony did not produce an element"))?;
+    pair_write(&mut link.send, &msg).await.map_err(CeremonyFailure::transport)?;
 
     let mut sent_confirm = false;
     let mut sent_name = false;
@@ -130,21 +182,21 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
 
     loop {
         if Instant::now() >= deadline {
-            bail!("pairing ceremony did not finish in {} s", crate::pair_code::CEREMONY_BUDGET.as_secs());
+            return Err(CeremonyFailure::new(CeremonyFailureKind::TimedOut, anyhow!("pairing ceremony did not finish in {} s", crate::pair_code::CEREMONY_BUDGET.as_secs())));
         }
         if cer.has_k() && !sent_confirm {
             if let Some(payload) = cer.take_confirm_payload(&my_fp, &their_fp) {
-                pair_write(&mut link.send, &payload).await?;
+                pair_write(&mut link.send, &payload).await.map_err(CeremonyFailure::transport)?;
                 sent_confirm = true;
             }
         }
         if cer.secret().is_some() {
             if !sent_name {
-                pair_write(&mut link.send, &json!({"type": "pair-name", "v": 1, "name": crate::display_name()})).await?;
+                pair_write(&mut link.send, &json!({"type": "pair-name", "v": 1, "name": crate::display_name()})).await.map_err(CeremonyFailure::transport)?;
                 sent_name = true;
             }
             if !sent_hello {
-                pair_write(&mut link.send, local_hello).await?;
+                pair_write(&mut link.send, local_hello).await.map_err(CeremonyFailure::transport)?;
                 sent_hello = true;
             }
             if !sent_expose {
@@ -160,7 +212,7 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                         &sign,
                     ) {
                         our_expose_nonce = payload["nonce"].as_str().map(str::to_string);
-                        pair_write(&mut link.send, &payload).await?;
+                        pair_write(&mut link.send, &payload).await.map_err(CeremonyFailure::transport)?;
                     }
                 }
                 sent_expose = true;
@@ -174,43 +226,54 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
             }
         }
 
-        let frame = pair_read(&mut link.recv).await.context("pairing frame")?;
-        let kind = ceremony_frame_kind(&frame, cer.secret().is_some())?;
+        let frame = pair_read(&mut link.recv).await.map_err(|e| CeremonyFailure::transport(e.context("pairing frame")))?;
+        let kind = ceremony_frame_kind(&frame, cer.secret().is_some()).map_err(|e| CeremonyFailure::new(CeremonyFailureKind::Protocol, e))?;
         match kind {
             "pake-msg" | "pake-confirm" | "pake-refused" => match cer.on_signal(&frame, Some(fps)) {
                 PakeInbound::Consumed => {}
                 PakeInbound::Abort(why) => {
-                    // Tell the other side the code did not match.
-                    if let Some(refusal) = cer.take_refusal() {
-                        let _ = pair_write(&mut link.send, &refusal).await;
+                    // The peer's explicit refusal frame is the only abort the
+                    // peer chose. An abort where we send a refusal is our own
+                    // confirmation check failing, which also proves the codes
+                    // differ. Everything else is a protocol failure.
+                    let refusal = cer.take_refusal();
+                    if let Some(refusal) = &refusal {
+                        let _ = pair_write(&mut link.send, refusal).await;
                     }
-                    bail!("pairing REFUSED: {why}")
+                    let kind = if kind == "pake-refused" {
+                        CeremonyFailureKind::PeerRefused
+                    } else if refusal.is_some() {
+                        CeremonyFailureKind::ConfirmFailed
+                    } else {
+                        CeremonyFailureKind::Protocol
+                    };
+                    return Err(CeremonyFailure::new(kind, anyhow!("pairing REFUSED: {why}")));
                 }
-                PakeInbound::Ignored => bail!("pairing REFUSED: unexpected non-PAKE frame"),
-                PakeInbound::Reply(reply) => pair_write(&mut link.send, &reply).await?,
+                PakeInbound::Ignored => return Err(CeremonyFailure::protocol("pairing REFUSED: unexpected non-PAKE frame")),
+                PakeInbound::Reply(reply) => pair_write(&mut link.send, &reply).await.map_err(CeremonyFailure::transport)?,
             },
             "pair-name" => {
                 if cer.secret().is_none() {
-                    bail!("pairing REFUSED: a name arrived before key confirmation");
+                    return Err(CeremonyFailure::protocol("pairing REFUSED: a name arrived before key confirmation"));
                 }
                 let n = frame["name"].as_str().unwrap_or("").trim();
                 if n.is_empty() || n.len() > 128 {
-                    bail!("pairing REFUSED: invalid peer name");
+                    return Err(CeremonyFailure::protocol("pairing REFUSED: invalid peer name"));
                 }
                 peer_name = Some(n.to_string());
             }
             "lan-hello" => {
                 if cer.secret().is_none() {
-                    bail!("pairing REFUSED: a LAN hello arrived before key confirmation");
+                    return Err(CeremonyFailure::protocol("pairing REFUSED: a LAN hello arrived before key confirmation"));
                 }
                 if tunlion_lan::record::Hello::from_json(&frame).is_none() {
-                    bail!("pairing REFUSED: malformed LAN hello");
+                    return Err(CeremonyFailure::protocol("pairing REFUSED: malformed LAN hello"));
                 }
                 peer_hello = Some(frame);
             }
             "identity-expose" => {
                 let Some(k) = cer.k() else {
-                    bail!("pairing REFUSED: a certificate arrived before key confirmation");
+                    return Err(CeremonyFailure::protocol("pairing REFUSED: a certificate arrived before key confirmation"));
                 };
                 let own = crate::overlay::overlay_pubkey_bytes().ok();
                 let cert = crate::pair_cmd::open_identity_expose(
@@ -222,12 +285,12 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
                     own,
                     identity::now_secs(),
                 )
-                .map_err(|why| anyhow!("pairing REFUSED: {why}"))?;
+                .map_err(|why| CeremonyFailure::protocol(format!("pairing REFUSED: {why}")))?;
                 peer_cert = Some(cert);
                 if cer.peer_acks_expose() {
                     if let Some(of) = frame["nonce"].as_str() {
                         if let Some(ack) = crate::pair_cmd::seal_expose_ack(k, of) {
-                            pair_write(&mut link.send, &ack).await?;
+                            pair_write(&mut link.send, &ack).await.map_err(CeremonyFailure::transport)?;
                         }
                     }
                 }
@@ -244,9 +307,9 @@ pub(crate) async fn run_ceremony_within(link: &mut PairLink, words: &str, namepl
         }
     }
 
-    let name = peer_name.ok_or_else(|| anyhow!("pairing REFUSED: the peer sent no name"))?;
-    let secret = cer.secret().cloned().ok_or_else(|| anyhow!("pairing REFUSED: no secret"))?;
-    let hello = peer_hello.ok_or_else(|| anyhow!("pairing REFUSED: the peer sent no LAN hello"))?;
+    let name = peer_name.ok_or_else(|| CeremonyFailure::protocol("pairing REFUSED: the peer sent no name"))?;
+    let secret = cer.secret().cloned().ok_or_else(|| CeremonyFailure::protocol("pairing REFUSED: no secret"))?;
+    let hello = peer_hello.ok_or_else(|| CeremonyFailure::protocol("pairing REFUSED: the peer sent no LAN hello"))?;
     Ok((crate::devices_store::sanitize_device_name(&name), secret, peer_cert, hello))
 }
 
@@ -789,7 +852,38 @@ pub async fn host_standalone(words: String, nameplate: String) -> Result<()> {
 /// moves on, so one bad nearby device cannot hold a stream open.
 enum JoinCandidate {
     Paired { peer_name: String, secret: String, cert: Option<DeviceCert>, hello: Value },
-    Retry(&'static str),
+    Retry(CandidateFailure),
+}
+
+/// How one candidate ended, as the join loop may report it. `Refused` is
+/// built only from `CeremonyFailureKind::PeerRefused` or `ConfirmFailed`;
+/// no clock reading or error elimination can create it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateFailure {
+    Refused,
+    TimedOut,
+    Transport,
+    Protocol,
+}
+
+impl CandidateFailure {
+    fn from_ceremony(kind: CeremonyFailureKind) -> Self {
+        match kind {
+            CeremonyFailureKind::PeerRefused | CeremonyFailureKind::ConfirmFailed => Self::Refused,
+            CeremonyFailureKind::TimedOut => Self::TimedOut,
+            CeremonyFailureKind::Transport => Self::Transport,
+            CeremonyFailureKind::Protocol => Self::Protocol,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Refused => "the peer refused the code",
+            Self::TimedOut => "ceremony timed out",
+            Self::Transport => "connection failed",
+            Self::Protocol => "protocol failure",
+        }
+    }
 }
 
 async fn join_candidate(
@@ -810,24 +904,25 @@ async fn join_candidate(
     .await
     {
         Ok(Ok((peer_name, secret, cert, hello))) => JoinCandidate::Paired { peer_name, secret, cert, hello },
-        Ok(Err(_)) => {
-            // An error that arrives with the budget spent is the ceremony's own
-            // deadline check, not the candidate refusing the code. `timeout`
-            // polls its future once before it looks at the clock, so a
-            // candidate reached with the budget already used up (dialing took
-            // it, as it does on a slow machine) gets here, not to the arm below.
-            if Instant::now() >= deadline {
-                link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate timed out");
-                return JoinCandidate::Retry("ceremony timed out");
-            }
-            // Never log the protocol error or frame: it can carry peer-chosen
-            // material. A fixed category is enough to diagnose a bad candidate.
-            link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate rejected");
-            JoinCandidate::Retry(CANDIDATE_REFUSED)
+        Ok(Err(failure)) => {
+            // The ceremony named its own failure mechanism. Never log the
+            // protocol error or frame: it can carry peer-chosen material.
+            // A candidate reached with the budget spent ends inside the
+            // ceremony as TimedOut; no clock is read here to relabel it.
+            let failure = CandidateFailure::from_ceremony(failure.kind());
+            let close_reason: &[u8] = match failure {
+                CandidateFailure::Refused => b"pairing candidate rejected",
+                CandidateFailure::TimedOut => b"pairing candidate timed out",
+                CandidateFailure::Transport | CandidateFailure::Protocol => {
+                    b"pairing candidate failed"
+                }
+            };
+            link.conn.close(quinn::VarInt::from_u32(0), close_reason);
+            JoinCandidate::Retry(failure)
         }
         Err(_) => {
             link.conn.close(quinn::VarInt::from_u32(0), b"pairing candidate timed out");
-            JoinCandidate::Retry("ceremony timed out")
+            JoinCandidate::Retry(CandidateFailure::TimedOut)
         }
     }
 }
@@ -837,19 +932,17 @@ async fn join_candidate(
 /// search before the right host is heard), but without this line a wrong
 /// code looked like silence until the 10-minute budget ran out. Only a
 /// refusal says so: a candidate that merely timed out did not judge the code.
-fn rejected_code_line(reason: &str, label: &str) -> Option<String> {
-    (reason == CANDIDATE_REFUSED).then(|| {
+fn rejected_code_line(failure: CandidateFailure, label: &str) -> Option<String> {
+    (failure == CandidateFailure::Refused).then(|| {
         format!("{label} rejected the code; check it and try again (still listening for other nearby devices, Ctrl-C to stop)")
     })
 }
 
-/// The retry reason of a candidate whose ceremony failed: the code did not match.
-const CANDIDATE_REFUSED: &str = "ceremony or protocol failure";
-
-fn join_timeout_error(attempts: u32, last: Option<&'static str>) -> anyhow::Error {
+fn join_timeout_error(attempts: u32, last: Option<CandidateFailure>) -> anyhow::Error {
     match last {
-        Some(reason) if attempts > 0 => anyhow!(
-            "no nearby pairing device completed the code within 10 minutes ({attempts} candidate(s) tried; last: {reason})"
+        Some(failure) if attempts > 0 => anyhow!(
+            "no nearby pairing device completed the code within 10 minutes ({attempts} candidate(s) tried; last: {})",
+            failure.reason()
         ),
         _ => anyhow!("no nearby pairing device appeared within 10 minutes"),
     }
@@ -899,7 +992,7 @@ pub async fn join_standalone(code: &str, name: Option<String>, nearby: bool) -> 
         let deadline = Instant::now() + join_code_budget();
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut attempts: u32 = 0;
-        let mut last_retry: Option<&'static str> = None;
+        let mut last_retry: Option<CandidateFailure> = None;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -954,13 +1047,13 @@ pub async fn join_standalone(code: &str, name: Option<String>, nearby: bool) -> 
                 Ok(Ok(link)) => link,
                 Ok(Err(_)) => {
                     attempts = attempts.saturating_add(1);
-                    last_retry = Some("dial failed");
+                    last_retry = Some(CandidateFailure::Transport);
                     ui::debug("lan pairing: candidate dial failed; trying the next nearby device");
                     continue;
                 }
                 Err(_) => {
                     attempts = attempts.saturating_add(1);
-                    last_retry = Some("dial timed out");
+                    last_retry = Some(CandidateFailure::TimedOut);
                     ui::debug("lan pairing: candidate dial timed out; trying the next nearby device");
                     continue;
                 }
@@ -977,11 +1070,15 @@ pub async fn join_standalone(code: &str, name: Option<String>, nearby: bool) -> 
                     ui::say(&ui::paint(ui::Tone::Dim, saved_claim(peer_acked)));
                     return Ok::<(), anyhow::Error>(());
                 }
-                JoinCandidate::Retry(reason) => {
+                JoinCandidate::Retry(failure) => {
                     attempts = attempts.saturating_add(1);
-                    last_retry = Some(reason);
-                    ui::debug("lan pairing: candidate rejected the code; trying the next nearby device");
-                    if let Some(line) = rejected_code_line(reason, &label) {
+                    last_retry = Some(failure);
+                    if failure == CandidateFailure::Refused {
+                        ui::debug("lan pairing: candidate rejected the code; trying the next nearby device");
+                    } else {
+                        ui::debug("lan pairing: candidate failed; trying the next nearby device");
+                    }
+                    if let Some(line) = rejected_code_line(failure, &label) {
                         ui::say(&line);
                     }
                 }
@@ -1003,7 +1100,7 @@ mod tests {
 
     #[test]
     fn a_refused_code_is_said_at_once_and_the_join_keeps_listening() {
-        let line = rejected_code_line(CANDIDATE_REFUSED, "lpa1").expect("a refusal is told to the person");
+        let line = rejected_code_line(CandidateFailure::Refused, "lpa1").expect("a refusal is told to the person");
         assert_eq!(
             line,
             "lpa1 rejected the code; check it and try again (still listening for other nearby devices, Ctrl-C to stop)"
@@ -1011,8 +1108,9 @@ mod tests {
         assert!(!line.contains('\u{2014}') && !line.contains('\u{2013}'), "no em or en dash: {line}");
         assert!(crate::tests::hint_problems(&line).is_empty(), "{:?}", crate::tests::hint_problems(&line));
         // A candidate that only timed out did not judge the code.
-        assert_eq!(rejected_code_line("ceremony timed out", "lpa1"), None);
-        assert_eq!(rejected_code_line("dial failed", "lpa1"), None);
+        assert_eq!(rejected_code_line(CandidateFailure::TimedOut, "lpa1"), None);
+        assert_eq!(rejected_code_line(CandidateFailure::Transport, "lpa1"), None);
+        assert_eq!(rejected_code_line(CandidateFailure::Protocol, "lpa1"), None);
     }
 
     #[test]

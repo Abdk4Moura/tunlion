@@ -785,7 +785,7 @@ async fn a_bad_candidate_is_retried_then_the_right_host_succeeds() {
             // them, so the fixture host may now return and release its link.
             let _ = release_tx.send(());
         }
-        JoinCandidate::Retry(reason) => panic!("the right host was retried away: {reason}"),
+        JoinCandidate::Retry(reason) => panic!("the right host was retried away: {reason:?}"),
     }
     let host_result = tokio::time::timeout(Duration::from_secs(15), host_task)
         .await
@@ -826,7 +826,7 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
     )
     .await;
     assert!(
-        matches!(result, JoinCandidate::Retry("ceremony timed out")),
+        matches!(result, JoinCandidate::Retry(CandidateFailure::TimedOut)),
         "a silent candidate is bounded by the remaining budget"
     );
     assert!(
@@ -834,7 +834,7 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
         "the silent candidate consumed more than its slice"
     );
 
-    let error = join_timeout_error(1, Some("ceremony timed out"));
+    let error = join_timeout_error(1, Some(CandidateFailure::TimedOut));
     let text = error.to_string();
     assert!(text.contains("1 candidate(s) tried"), "got: {text}");
     assert!(text.contains("ceremony timed out"), "got: {text}");
@@ -846,7 +846,7 @@ async fn a_silent_candidate_is_bounded_and_all_invalid_errors_are_honest() {
 /// (dialing took the rest of it, which a slow machine does) ran out of time; it
 /// did not refuse the code. The ceremony's own deadline check used to report it
 /// as a refusal, so a slow dial printed "rejected the code" and the join's last
-/// reason read "ceremony or protocol failure" instead of "ceremony timed out".
+/// reason read as a refusal instead of "ceremony timed out".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_candidate_met_after_the_budget_is_spent_timed_out_it_did_not_refuse() {
     let _guard = lock_test_config();
@@ -862,11 +862,11 @@ async fn a_candidate_met_after_the_budget_is_spent_timed_out_it_did_not_refuse()
     )
     .await;
     assert!(
-        matches!(result, JoinCandidate::Retry("ceremony timed out")),
+        matches!(result, JoinCandidate::Retry(CandidateFailure::TimedOut)),
         "a candidate reached with no budget left timed out; it must not be called a refusal"
     );
     assert_eq!(
-        rejected_code_line("ceremony timed out", "lpa1"),
+        rejected_code_line(CandidateFailure::TimedOut, "lpa1"),
         None,
         "and nothing may tell the person their code was rejected"
     );
@@ -1049,7 +1049,7 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         // returns and releases this connection. Keep this side open until that
         // close: dropping the last handle here can discard the host frames the
         // joiner is still reading, turning its expected store error into a
-        // ceremony or protocol failure. Production hosts hold the link through
+        // ceremony failure. Production hosts hold the link through
         // their store and post-store acknowledgement for the same reason.
         if ceremony.is_ok() {
             let _ = host.conn.closed().await;
@@ -1082,4 +1082,97 @@ async fn a_store_failure_ends_the_join_without_another_candidate() {
         .expect("the host task did not panic");
     assert!(host_result.is_ok(), "host ceremony: {:#}", host_result.err().unwrap());
     let _ = (host_service, host_dir);
+}
+
+/// A candidate that resets the connection mid-ceremony did not judge the
+/// code. The typed outcome is a transport failure: nothing may tell the
+/// person their code was rejected, and the join's last reason must not be a
+/// refusal. Before typed outcomes this was inferred as a refusal by
+/// elimination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_candidate_that_resets_mid_ceremony_is_not_a_refusal() {
+    let _guard = lock_test_config();
+    let _cfg = ConfigDir::new("reset-candidate");
+    let mut pair = connected_pair().await;
+    pair.host.conn.close(quinn::VarInt::from_u32(7), b"reset mid-ceremony");
+    let hello = json!({"role": "joiner-test"});
+    let result = join_candidate(
+        &mut pair.peer,
+        "brave otter",
+        "3141",
+        &hello,
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+    let failure = match result {
+        JoinCandidate::Retry(failure) => failure,
+        JoinCandidate::Paired { .. } => panic!("a reset candidate cannot pair"),
+    };
+    assert_eq!(
+        failure,
+        CandidateFailure::Transport,
+        "a reset mid-ceremony is a transport failure, not a refusal"
+    );
+    assert_eq!(
+        rejected_code_line(failure, "lpa1"),
+        None,
+        "and nothing may tell the person their code was rejected"
+    );
+}
+
+/// A real host running a different code answers with the explicit
+/// `pake-refused` frame. That frame (and the host's own failed confirmation
+/// check) is the mechanism behind a refusal; both sides must name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_code_host_is_a_refusal_via_its_refusal_frame() {
+    let _guard = lock_test_config();
+    let _cfg = ConfigDir::new("wrong-code-host");
+    let pair = connected_pair().await;
+    let LinkedPair { mut host, peer, _host_service, _peer_service, .. } = pair;
+    let mut peer = peer;
+    let host_hello = json!({"role": "host-test"});
+    // connected_pair pre-writes a dummy pake-msg to open the stream;
+    // drain it so the host ceremony starts from the real exchange.
+    let _ = pair_read(&mut host.recv).await;
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let host_task = tokio::spawn(async move {
+        let ceremony = run_ceremony(&mut host, "other-otter", "3141", "host", &host_hello).await;
+        // Keep the host link open until the joiner has read the refusal
+        // frame; dropping it here can discard that frame and turn the
+        // explicit refusal into a transport failure.
+        let _ = release_rx.await;
+        ceremony
+    });
+    let hello = json!({"role": "joiner-test"});
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        join_candidate(
+            &mut peer,
+            "brave otter",
+            "3141",
+            &hello,
+            Instant::now() + Duration::from_secs(10),
+        ),
+    )
+    .await
+    .expect("the wrong-code candidate is bounded");
+    let failure = match result {
+        JoinCandidate::Retry(failure) => failure,
+        JoinCandidate::Paired { .. } => panic!("a wrong-code host cannot pair"),
+    };
+    assert_eq!(failure, CandidateFailure::Refused, "seed: explicit refusal frame");
+    assert!(
+        rejected_code_line(failure, "lpa1").is_some(),
+        "only a real refusal may tell the person their code was rejected"
+    );
+    let _ = release_tx.send(());
+    let host_result = tokio::time::timeout(Duration::from_secs(15), host_task)
+        .await
+        .expect("the host ceremony finished")
+        .expect("the host task did not panic");
+    assert!(
+        matches!(host_result, Err(ref f) if f.kind() == CeremonyFailureKind::ConfirmFailed),
+        "the host's own confirmation check failed: {host_result:?}"
+    );
+    let _ = (_host_service, _peer_service);
 }
