@@ -11,6 +11,24 @@
 name: Touch ID helper
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "cli/macos/touchid/**"
+      - "cli/src/touchid.rs"
+      - "cli/src/touchid_digest.rs"
+      - "cli/src/platform/touchid.rs"
+      - "cli/src/platform/mod.rs"
+      - "cli/src/owner_proof.rs"
+      - "cli/src/main.rs"
+      - "cli/build.rs"
+      - "cli/Cargo.toml"
+      - "Cargo.lock"
+      - "desktop/scripts/stage.sh"
+      - ".github/workflows/cli-release.yml"
+      - ".github/workflows/desktop-release.yml"
+      - ".github/workflows/test.yml"
+      - ".github/workflows/touchid-helper.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
@@ -35,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: touchid-helper-${{ github.ref }}
+  group: touchid-helper-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:

@@ -147,6 +147,33 @@ def check(workflows: dict[str, dict]) -> list[str]:
     for fname, doc in sorted(workflows.items()):
         on = _on(doc) or {}
         jobs = doc.get("jobs") or {}
+        # (d) A draft-guard run must never cancel the ready-for-review run:
+        # when a PR is marked ready in the same second as a push, both runs
+        # start in one concurrency group and cancel-in-progress kills the
+        # ready one, leaving no full run. The group must therefore separate
+        # draft runs (keyed on pull_request.draft) from live runs.
+        conc = doc.get("concurrency")
+        if isinstance(on, dict) and "pull_request" in on and isinstance(conc, dict):
+            cancel = conc.get("cancel-in-progress", False)
+            if cancel not in (False, "false") and "pull_request.draft" not in str(conc.get("group", "")):
+                errors.append(
+                    f"{fname}: concurrency group does not separate draft from ready runs; "
+                    "a draft-guard run can cancel the ready-for-review run "
+                    "(key the group on pull_request.draft)"
+                )
+        # (e) A path-filtered pull_request workflow must also run on main:
+        # on push to main or on a schedule. Without either, a regression
+        # merged to main is never exercised there (turn-stream.yml ran on
+        # PRs only, and main never ran it at all).
+        pr_cfg = on.get("pull_request") if isinstance(on, dict) else None
+        if isinstance(pr_cfg, dict) and "paths" in pr_cfg:
+            push_cfg = on.get("push") if isinstance(on, dict) else None
+            branches = (push_cfg or {}).get("branches") or [] if isinstance(push_cfg, dict) else []
+            if "main" not in branches and "schedule" not in on:
+                errors.append(
+                    f"{fname}: pull_request is path-filtered but the workflow never runs on main "
+                    "(add a push trigger for main or a schedule)"
+                )
         browser_starts = [e for e in ("push", "pull_request") if triggers(on, e, BROWSER_DIFF)]
         for jid, job in jobs.items():
             if not isinstance(job, dict) or "uses" in job:
@@ -278,6 +305,12 @@ def self_test() -> int:
     broken = copy.deepcopy(real)
     _on(broken["browser-gates.yml"])["pull_request"] = {"paths": ["cli/**"]}
     expect(any("browser-gates" in e for e in check(broken)), "browser-gates losing its frontend trigger is reported")
+    broken = copy.deepcopy(real)
+    broken["gates-core.yml"]["concurrency"]["group"] = "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}"
+    expect(any("draft" in e for e in check(broken)), "a concurrency group that cannot separate draft from ready runs is reported")
+    broken = copy.deepcopy(real)
+    _on(broken["turn-stream.yml"]).pop("push", None)
+    expect(any("never runs on main" in e for e in check(broken)), "a path-filtered workflow with no main trigger is reported")
 
     for f in fails:
         print(f"FAIL: {f}")

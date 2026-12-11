@@ -34,6 +34,12 @@ on:
         required: true
         default: 150
         type: number
+  push:
+    branches: [main]
+    paths:
+      - "cli/tests/durability_soak.py"
+      - "scripts/durability-soak.sh"
+      - ".github/workflows/durability-soak.yml"
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     # Deliberately narrow: only a change to the harness itself re-runs the soak.
@@ -47,7 +53,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: durability-soak-${{ github.ref }}
+  group: durability-soak-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

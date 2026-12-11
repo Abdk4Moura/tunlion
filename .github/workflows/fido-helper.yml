@@ -9,6 +9,17 @@
 name: Security key helper
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "cli/fido-helper/**"
+      - "lab/roaming-keys/**"
+      - "cli/src/roaming.rs"
+      - "cli/src/platform/fido.rs"
+      - "cli/src/fido_digest.rs"
+      - "cli/build.rs"
+      - ".github/workflows/cli-release.yml"
+      - ".github/workflows/fido-helper.yml"
   pull_request:
     paths:
       - "cli/fido-helper/**"
@@ -25,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: fido-helper-${{ github.ref }}
+  group: fido-helper-${{ github.ref }}-${{ github.event.pull_request.draft && 'draft' || 'live' }}
   cancel-in-progress: true
 
 jobs:
