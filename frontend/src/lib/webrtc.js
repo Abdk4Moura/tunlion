@@ -329,13 +329,26 @@ export function politeRole({ myUid, peerUid, myId, peerId }) {
   return myUid > peerUid || (myUid === peerUid && myId > peerId)
 }
 
-// Phase-1 compatibility only. Mixed-version peers can still disagree here;
-// this path is measured and must be removed in phase 2.
-export function legacyPoliteRole({ myUid, peerUid, myId, peerId }) {
-  console.warn('politeRole: legacy path', { peerPresent: true, uidAvailable: peerUid != null, myId, peerId })
-  if (myUid && peerUid && myUid !== peerUid) return myUid > peerUid
-  if (myId && peerId) return myId > peerId
-  return true
+// Peers whose link cannot be created yet because role election needs a
+// peer uid or the local sid. Entries are retained (known-peer identity is
+// recorded separately by the hook) and released only when both are known;
+// a guessed role can make both sides polite or both impolite.
+export class PendingLinks {
+  #byId = new Map()
+  defer(id, entry) { this.#byId.set(id, { ...entry, id }) }
+  drop(id) { this.#byId.delete(id) }
+  clear() { this.#byId.clear() }
+  has(id) { return this.#byId.has(id) }
+  ready(myId) {
+    if (!myId) return []
+    const out = []
+    for (const [id, entry] of this.#byId) {
+      if (!entry.uid) continue
+      out.push(entry)
+      this.#byId.delete(id)
+    }
+    return out
+  }
 }
 
 // A browser has no direct-QUIC rung: the native clients race an authenticated
