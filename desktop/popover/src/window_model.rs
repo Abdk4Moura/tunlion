@@ -1108,7 +1108,7 @@ pub fn fleet(owner: Option<&Value>, pending: Option<&Value>, keys: Option<&Value
     let mut lines = vec![("Owner keys".to_string(), String::new(), owner_line)];
     let items = pending.and_then(|p| p["items"].as_array()).map(Vec::as_slice).unwrap_or_default();
     let first = items.first().map(|i| {
-        format!("{} · from {}", i["summary"].as_str().unwrap_or("a change"), i["queued_by_name"].as_str().unwrap_or("another device"))
+        format!("{} · from {}", tunlion_desktop_common::plain_keys(i["summary"].as_str().unwrap_or("a change")), safe_text(i["queued_by_name"].as_str().unwrap_or("another device")))
     });
     lines.push((
         "Waiting for your OK".into(),
@@ -2038,6 +2038,16 @@ mod tests {
         let caps = vec!["transfer".to_string(), "shell".to_string()];
         assert_eq!(ending_what(Some("shell"), &caps), "shell", "only shell ends");
         assert_eq!(ending_what(None, &caps), "files, shell");
+    }
+
+    #[test]
+    fn a_waiting_change_never_shows_a_whole_key() {
+        let owner = json!({"credentials": [{"kind": "device", "label": "macbook", "here": true, "live": true}]});
+        let key = "81eb37bf".repeat(8);
+        let pending = json!({"ok": true, "count": 1, "items": [{"summary": format!("enrol {key} (until revoked)"), "queued_by_name": "studio"}]});
+        let f = fleet(Some(&owner), Some(&pending), None, "This Mac");
+        assert_eq!(f.lines[1].2, "enrol key 81eb 37bf (until revoked) · from studio");
+        assert!(!f.lines[1].2.contains(&key));
     }
 
     #[test]
