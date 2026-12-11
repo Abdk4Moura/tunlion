@@ -90,9 +90,9 @@ separate unordered, expiry-limited DataChannel and a dedicated QUIC datagram
 frame, distinct from IP payloads. Demux before application writes/read
 holds. This avoids application head-of-line and retransmission backoff of
 individual heartbeat frames, but cannot eliminate path or association loss.
-New endpoints must negotiate support; legacy peers must not be severed or
-put into a tight redial loop for not speaking the protocol. Without a fresh
-ACK, display reachability unknown/not confirmed, not inferred online.
+Negotiate the heartbeat lane as part of establishing the path. There is no
+legacy compatibility mode and no fallback reachability signal. An open
+transport without a fresh ACK cannot be Up.
 
 Carrier integration constraints:
 
@@ -122,6 +122,35 @@ server's asserted name and SID. Only the expected peer may consume it;
 duplicate invites for the same attempt coalesce, and old invites cannot
 overwrite a newer generation. Reusing the incumbent session's token would
 retire its SID on a new join and is forbidden.
+
+A queued redial carries the exact peer and generation that requested it.
+Revalidate it against the current registry when the dial starts and before
+starting any fallback. A newer session or explicit retirement invalidates
+the queued work, even if a stale roster entry still exists. Do not select a
+redial target by scanning historical SIDs for the same display name.
+Only a newer session authenticated as the same peer can supersede an
+incumbent by identity. A signaling departure can retire a SID as a dial
+target without closing a still-answering transport. An unsolicited roster
+entry cannot retire another peer's transport by claiming its name or UID.
+
+L3 currently stores the transport in the destination route
+(`peerloop/l3/mod.rs:634,913,931,1546`). Its reader can finish while the
+route stays pointed at that transport, until a fresh announce calls
+`add_peer`. Old PID teardown can also remove the host address after a new
+PID installed it (`l3/mod.rs:1228`). Keep verified overlay destinations and
+subnet grants separate from the selected transport. An Up replacement for
+the same peer must publish its generation to the route and start its
+datagram pump as one update. Only that exact generation can detach its
+route. An explicit device revocation is different: revoke by verified peer
+key, across all generations, before removing its destination or grants.
+The first packet to a verified destination with no selected Up route
+requests the same coalesced redial, without selecting a stale transport.
+Keep the overlay destination while the path is unavailable; loss of a path
+does not revoke the address or change overlay identity. No TUN or daemon
+restart is necessary. Test primary loss during traffic, a new Up within
+the recovery bound, and late cleanup from the old generation. As for exec,
+the recovery bound assumes the replacement can establish and prove itself;
+a heartbeat cannot guarantee network availability.
 
 The candidate does not become a routing target after signaling, open, or
 identity proof alone. Require its own same-generation ACK and the expected

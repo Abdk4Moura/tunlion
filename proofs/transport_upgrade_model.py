@@ -446,6 +446,78 @@ def check_rendezvous(mutant=None):
     return checked
 
 
+def check_redial_generation(mutant=None):
+    # A redial intent can wait for capacity or for an off-loop builder. A
+    # restart can change the registry while that intent waits, even before
+    # known-peer-left arrives. Carry the exact generation across the queue.
+    frontier = {(0, 0, None, None, ())}  # serial, current, queued, fallback, old roster rows
+    checked = 0
+    for _ in range(7):
+        after = set()
+        for (serial, current, queued, fallback, roster), event in product(
+            frontier, ("queue", "appear", "retire", "old-left", "dispatch", "fallback")
+        ):
+            if event == "queue":
+                queued = current
+            elif event == "appear":
+                if current is not None:
+                    roster = (*roster, current)
+                serial += 1
+                current = serial
+            elif event == "retire":
+                current = None
+            elif event == "old-left":
+                roster = roster[1:]
+            elif event == "dispatch" and queued is not None:
+                if queued == current or mutant == "dial-retired-generation":
+                    assert queued == current, ("dial of superseded generation", queued, current, roster)
+                    fallback = queued
+                queued = None
+            elif event == "fallback" and fallback is not None:
+                if fallback == current or mutant == "fall-back-to-retired-generation":
+                    assert fallback == current, ("fallback to superseded generation", fallback, current, roster)
+                fallback = None
+            after.add((serial, current, queued, fallback, roster))
+            checked += 1
+        frontier = after
+    return checked
+
+
+def check_l3_rebind(mutant=None):
+    # One verified overlay destination. Its address stays stable across a
+    # process restart, but its selected transport generation may change.
+    # Keep a packet in flight while generation 0 dies. Generation 1 becomes
+    # Up within the recovery bound; old teardown may arrive alongside it.
+    checked = 0
+    for ready_at, old_close_at, packet_phase in product(range(1, 11), range(12), range(3)):
+        selected, route = 0, 0
+        redial_pending = False
+        deliveries = []
+        for now in range(12):
+            if now == 0:
+                selected = None
+                if mutant != "keep-dead-route":
+                    route = None
+            if now == ready_at:
+                selected = 1
+                if mutant != "never-rebind":
+                    route = selected
+                redial_pending = False
+            if now == old_close_at and (route == 0 or mutant == "old-close-erases-route"):
+                route = None
+            if now % 3 == packet_phase or now >= ready_at:
+                if route is None:
+                    if not redial_pending and mutant != "drop-without-redial":
+                        redial_pending = True
+                    assert redial_pending, ("L3 miss did not request redial", now, ready_at)
+                else:
+                    assert route == selected, ("L3 used an unselected generation", now, selected, route)
+                    deliveries.append(now)
+            checked += 1
+        assert deliveries and deliveries[0] == ready_at, ("L3 did not recover when the replacement reached Up", ready_at, deliveries)
+    return checked
+
+
 if __name__ == '__main__':
     print("=" * 78)
     print("TRANSPORT-UPGRADE PROOF  (two paths; destroy-then-race vs build-alongside)")
@@ -774,6 +846,24 @@ if __name__ == '__main__':
         else:
             raise SystemExit(f"rendezvous mutant survived: {mutant}")
     print(f"\nParallel candidate: {n} transitions, four mutants caught")
+    n = check_redial_generation()
+    for mutant in ("dial-retired-generation", "fall-back-to-retired-generation"):
+        try:
+            check_redial_generation(mutant)
+        except AssertionError:
+            pass
+        else:
+            raise SystemExit(f"redial generation mutant survived: {mutant}")
+    print(f"Redial generation: {n} transitions, two retired-generation mutants caught")
+    n = check_l3_rebind()
+    for mutant in ("keep-dead-route", "never-rebind", "old-close-erases-route", "drop-without-redial"):
+        try:
+            check_l3_rebind(mutant)
+        except AssertionError:
+            pass
+        else:
+            raise SystemExit(f"L3 recovery mutant survived: {mutant}")
+    print(f"L3 rebind: {n} transitions, four mutants caught")
     print("\n" + "=" * 78)
     print("THEOREMS")
     print("=" * 78)
