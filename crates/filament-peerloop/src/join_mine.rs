@@ -78,6 +78,12 @@ pub fn short(key: &DeviceKey) -> String {
     device_id(key)[..8].to_string()
 }
 
+/// [`short`] in two groups of four, as sentences show it: "81eb 37bf".
+pub fn short_spaced(key: &DeviceKey) -> String {
+    let k = short(key);
+    format!("{} {}", &k[..4], &k[4..])
+}
+
 /// Where one join ask stands, in one device's view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AskState {
@@ -423,7 +429,7 @@ pub mod words {
     pub fn detail(a: &OpenAsk) -> Vec<String> {
         let groups = if a.groups.is_empty() { "no groups".to_string() } else { a.groups.join(", ") };
         vec![
-            format!("Device key {}. It joined with a join key for {groups} and is temporary now.", short(&a.device)),
+            format!("Device key {}. It joined with a join key for {groups} and is temporary now.", short_spaced(&a.device)),
             "As one of your devices it reaches what your devices reach, until you remove it.".into(),
         ]
     }

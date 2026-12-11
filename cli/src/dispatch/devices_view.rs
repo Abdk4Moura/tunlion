@@ -193,26 +193,67 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
     let mut arr = arr;
     // The owner's devices known only by their signed Enrol (no record): the
     // row names its key, and how it is a member.
+    // Its row is shown by its label ([`member_labels_here`]); everything
+    // read by name is read by its key name, the name that addresses it.
     let enrolled = crate::device_names::enrolled_members_here();
+    let labels = member_labels_here(warm);
     for row in arr.iter_mut() {
         let Some(n) = row["name"].as_str().map(str::to_string) else { continue };
         if by_name.contains_key(n.as_str()) {
             continue;
         }
-        if let Some(d) = enrolled.iter().find(|d| filament_peerloop::petname::key_name(d) == n) {
+        let label_of = |d: &DeviceKey| labels.get(d).cloned().unwrap_or_else(|| short_key(d));
+        if let Some(d) = enrolled.iter().find(|d| label_of(d) == n) {
+            let kn = filament_peerloop::petname::key_name(d);
             row["key"] = json!(hex::encode(d));
+            row["keyName"] = json!(kn);
             row["membership"] = json!({ "by": "owner" });
+            row["mesh"] = json!(crate::l3::device_host(&kn, mesh_name.as_deref()));
+            row["address"] = json!(filament_overlay::addr_from_pubkey(d).to_string());
+            row["route"] = json!(crate::warm_route_kind(warm, &kn));
+            row["lockdown"] = json!(crate::sibling_lockdown(warm, &kn));
         }
     }
-    arr.extend(key_member_rows(&records, warm));
+    arr.extend(key_member_rows(&records, warm, &labels));
     arr
+}
+
+/// The names this device's own non-key names take: every device it knows by
+/// a name, and its own.
+fn taken_names() -> Vec<String> {
+    let mut taken: Vec<String> = crate::device_names::known_devices()
+        .into_iter()
+        .map(|k| k.name)
+        .filter(|n| !filament_peerloop::petname::is_key_name(n))
+        .collect();
+    taken.push(crate::display_name());
+    taken
+}
+
+/// The labels for the devices known here only by their key: members through
+/// a join key, and the owner's devices known only by their Enrol. Each by
+/// [`key_member_labels`] over the name its link gives ([`name_by_link`]),
+/// all at once, so two of them saying one name are both labelled.
+pub(crate) fn member_labels_here(warm: Option<&Value>) -> std::collections::HashMap<DeviceKey, String> {
+    let mut devices = crate::device_names::enrolled_members_here();
+    for m in crate::device_names::key_members_here() {
+        if !devices.contains(&m.device) {
+            devices.push(m.device);
+        }
+    }
+    let said: Vec<(DeviceKey, Option<String>)> = devices.iter().map(|d| (*d, name_by_link(warm, d))).collect();
+    devices.into_iter().zip(key_member_labels(&said, &taken_names())).collect()
 }
 
 /// The rows for devices that are members of this mesh through a join key and
 /// have no record here (a record's row already lists its device). Shown by
 /// the name the device's live link says it has, labelled with its key where
 /// that name is taken ([`key_member_labels`]); addressed by key name only.
-fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
+fn key_member_rows(
+    records: &[Value],
+    warm: Option<&Value>,
+    labels: &std::collections::HashMap<DeviceKey, String>,
+) -> Vec<Value> {
     let here = crate::warm_device_names(warm);
     let silent = silent_names(warm);
     let members: Vec<_> = crate::device_names::key_members_here()
@@ -222,19 +263,10 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
             !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
         })
         .collect();
-    let mut taken: Vec<String> = crate::device_names::known_devices()
-        .into_iter()
-        .map(|k| k.name)
-        .filter(|n| !filament_peerloop::petname::is_key_name(n))
-        .collect();
-    taken.push(crate::display_name());
-    let said: Vec<(DeviceKey, Option<String>)> =
-        members.iter().map(|m| (m.device, said_by_link(warm, &m.device))).collect();
-    let labels = key_member_labels(&said, &taken);
     members
         .iter()
-        .zip(labels)
-        .map(|(m, label)| {
+        .map(|m| {
+            let label = labels.get(&m.device).cloned().unwrap_or_else(|| short_key(&m.device));
             let name = filament_peerloop::petname::key_name(&m.device);
             let online = key_member_online(&name, warm.is_some(), &here, &silent);
             let mut row = key_member_row(m, &name, online, crate::warm_device_route(warm, &name));
@@ -246,18 +278,20 @@ fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
 
 type DeviceKey = [u8; 32];
 
-/// The name the daemon's link to `device` says the device has (`said` in
-/// `list-warm`): what the device's presence announced for itself. Pure.
-fn said_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
+/// The name the daemon's link to `device` gives it: the name the link
+/// proved (its certificate's), else what the device's presence said of
+/// itself (`said` in `list-warm`). Never its key name. Pure.
+fn name_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
     let hex = hex::encode(device);
-    warm?
+    let link = warm?
         .get("links")?
         .as_array()?
         .iter()
-        .find(|l| l["key"].as_str() == Some(hex.as_str()))?
-        .get("said")?
-        .as_str()
-        .map(str::to_string)
+        .find(|l| l["key"].as_str() == Some(hex.as_str()))?;
+    match link["name"].as_str() {
+        Some(n) if !n.is_empty() && !filament_peerloop::petname::is_key_name(n) => Some(n.to_string()),
+        _ => link["said"].as_str().map(str::to_string),
+    }
 }
 
 /// A key's short form for a label: "key 55f0 0019". Pure.
@@ -308,7 +342,7 @@ pub(crate) fn key_member_labels(said: &[(DeviceKey, Option<String>)], taken: &[S
 /// not listed; `devices --json` lists each one.
 pub(crate) fn key_member_rows_here(warm: Option<&Value>) -> Vec<Value> {
     let records: Vec<Value> = crate::listing_snapshot::device_records();
-    key_member_rows(&records, warm)
+    key_member_rows(&records, warm, &member_labels_here(warm))
 }
 
 fn key_member_groups(r: &Value) -> Vec<&str> {
@@ -627,14 +661,17 @@ mod key_member_label_tests {
 
     /// The name comes from the link to that very key, and only from `said`.
     #[test]
-    fn the_said_name_is_read_from_the_link_that_proved_the_key() {
+    fn the_name_is_read_from_the_link_that_proved_the_key() {
         let a = key([1, 2, 3, 4]);
         let warm = json!({"links": [
             {"name": "x", "key": hex::encode([9u8; 32]), "said": "other"},
             {"name": filament_peerloop::petname::key_name(&a), "key": hex::encode(a), "said": "runner"},
         ]});
-        assert_eq!(said_by_link(Some(&warm), &a).as_deref(), Some("runner"));
-        assert_eq!(said_by_link(Some(&json!({"links": [{"key": hex::encode(a)}]})), &a), None);
-        assert_eq!(said_by_link(None, &a), None);
+        assert_eq!(name_by_link(Some(&warm), &a).as_deref(), Some("runner"));
+        assert_eq!(name_by_link(Some(&json!({"links": [{"key": hex::encode(a)}]})), &a), None);
+        assert_eq!(name_by_link(None, &a), None);
+        // A name the link proved (its certificate's) comes first.
+        let proved = json!({"links": [{"name": "lab", "key": hex::encode(a), "said": "other"}]});
+        assert_eq!(name_by_link(Some(&proved), &a).as_deref(), Some("lab"));
     }
 }

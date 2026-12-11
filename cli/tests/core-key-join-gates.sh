@@ -184,7 +184,7 @@ for _ in $(seq 1 45); do
 done
 echo "## owner requests: $REQS"
 if grep -qF -- "$ASK_ID  Make device key" <<<"$REQS" \
-   && grep -qF -- "Device key $ASK_DEV. It joined with a join key for ci and is temporary now." <<<"$REQS" \
+   && grep -qF -- "Device key ${ASK_DEV:0:4} ${ASK_DEV:4:4}. It joined with a join key for ci and is temporary now." <<<"$REQS" \
    && grep -qF -- "shows $ASK_DEV and the number $ASK_NUM" <<<"$REQS"; then
   ok "K7: the owner sees the ask: which device (its short key), its number, and what it becomes"
 else
@@ -293,7 +293,7 @@ read -r ASK_N NUM_N PUB_N <<<"$(JOINEDN="$JOINEDN" "$PYV" -c '
 import json, os
 d = json.loads(os.environ["JOINEDN"]); a = d["approval"]
 print(a["ask_id"][:12], a["number"], d["device_pub"])' 2>/dev/null)"
-env TUNLION_CONFIG_DIR="$DN" "$BIN" --server "$SERVER" up --dir "$WORK/Ndrop" >"$WORK/upn.log" 2>&1 &
+env TUNLION_CONFIG_DIR="$DN" "$BIN" --server "$SERVER" --name-as lab2 up --dir "$WORK/Ndrop" >"$WORK/upn.log" 2>&1 &
 FIX_PIDS+=($!)
 for _ in $(seq 1 45); do
   timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" requests 2>&1 | grep -qF -- "$ASK_N" && break
@@ -308,29 +308,44 @@ rows = json.loads(os.environ["DEVS"])["data"]["devices"]
 pub = os.environ["PUB"]
 sys.exit(0 if any(r.get("tier") == "FLEET" and (not pub or r.get("key") == pub) for r in rows) else 1)'
 }
-DEVS10=""; JDEVS10=""
+named_row() {  # $1 = devices --json, $2 = key, $3 = name: its row shows that name, its key name in keyName
+  DEVS="$1" PUB="$2" NAME="$3" "$PYV" -c '
+import json, os, re, sys
+rows = [r for r in json.loads(os.environ["DEVS"])["data"]["devices"] if r.get("key") == os.environ["PUB"]]
+sys.exit(0 if len(rows) == 1 and rows[0].get("name") == os.environ["NAME"] and re.fullmatch("[0-9a-f]{20}", rows[0].get("keyName") or "") and os.environ["PUB"].startswith(rows[0]["keyName"]) else 1)'
+}
+no_key_rows() {  # $1 = devices (human): no row is named by a 20-hex run
+  ! grep -qE '^ +[0-9a-f]{20}' <<<"$1"
+}
+DEVS10=""; JDEVS10=""; LIST10=""
 for _ in $(seq 1 45); do
   DEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
   JDEVS10=$(timeout 20 env TUNLION_CONFIG_DIR="$DN" "$BIN" devices --json 2>/dev/null)
-  own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" && break
+  LIST10=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
+  own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" && named_row "$DEVS10" "$PUB_N" lab2 && break
   sleep 1
 done
 JREQ10=$(timeout 20 env TUNLION_CONFIG_DIR="$DN" "$BIN" requests 2>&1)
 if grep -qF "is one of your devices now" <<<"$OUT10" && own_row "$DEVS10" "$PUB_N" && own_row "$JDEVS10" "" \
-   && grep -qF "This is one of your devices now." <<<"$JREQ10"; then
-  ok "K10: after approval the owner lists it as one of its devices, and it lists the owner's as its own"
+   && grep -qF "This is one of your devices now." <<<"$JREQ10" \
+   && named_row "$DEVS10" "$PUB_N" lab2 && grep -qE '^ +lab2 ' <<<"$LIST10" && no_key_rows "$LIST10"; then
+  ok "K10: after approval the owner lists it as one of its devices, by its own name (lab2), and it lists the owner's as its own"
 else
-  echo "## owner devices: $DEVS10"; echo "## joiner devices: $JDEVS10"; echo "## joiner requests: $JREQ10"
+  echo "## owner devices: $DEVS10"; echo "## owner list: $LIST10"; echo "## joiner devices: $JDEVS10"; echo "## joiner requests: $JREQ10"
   bad "K10: an approved device is not listed as one of the owner's devices on both sides"
 fi
 
 # ------------------------------- K11 enrol of a key member lists it the same
 OUT11=$(owner_at_tty 60 y "$(cat "$WORK/phrase")" enrol "$JOIN_PUB" 2>&1)
 DEVS11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
-if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB"; then
-  ok "K11: a key member enrolled with tunlion enrol is listed as one of the owner's devices"
+LIST11=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>/dev/null)
+# It never served, so no link names it: its short key, never its key name.
+SHORT11="key ${JOIN_PUB:0:4} ${JOIN_PUB:4:4}"
+if grep -qF "is enrolled" <<<"$OUT11" && own_row "$DEVS11" "$JOIN_PUB" \
+   && named_row "$DEVS11" "$JOIN_PUB" "$SHORT11" && grep -qF "  $SHORT11 " <<<"$LIST11" && no_key_rows "$LIST11"; then
+  ok "K11: a key member enrolled with tunlion enrol is listed as one of the owner's devices, by its short key"
 else
-  echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"
+  echo "## enrol: $(printf '%s' "$OUT11" | grep -v -F "$(head -c 12 "$WORK/phrase")" | tail -3)"; echo "## owner devices: $DEVS11"; echo "## owner list: $LIST11"
   bad "K11: an enrolled key member is not listed as one of the owner's devices"
 fi
 

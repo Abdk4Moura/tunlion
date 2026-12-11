@@ -303,11 +303,11 @@ pub mod join_ask {
 
         #[test]
         fn rows_come_from_the_report_without_a_number() {
-            let r = json!({"join_asks": [{"id": "abababababab", "device": null, "key": "81eb37bf", "title": "Make device key 81eb 37bf one of your devices", "detail": ["Device key 81eb37bf.", "It reaches what yours reach."], "expires_at": 9}, {"id": "zz"}]});
+            let r = json!({"join_asks": [{"id": "abababababab", "device": null, "key": "81eb37bf", "title": "Make device key 81eb 37bf one of your devices", "detail": ["Device key 81eb 37bf.", "It reaches what yours reach."], "expires_at": 9}, {"id": "zz"}]});
             let got = rows(&r);
             assert_eq!(got.len(), 1, "a row with no good id is skipped");
             assert_eq!(got[0].label, "The device with key 81eb 37bf");
-            assert_eq!(got[0].detail, "Device key 81eb37bf. It reaches what yours reach.");
+            assert_eq!(got[0].detail, "Device key 81eb 37bf. It reaches what yours reach.");
             assert!(rows(&json!({})).is_empty());
         }
 

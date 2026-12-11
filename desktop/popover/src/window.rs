@@ -3146,7 +3146,7 @@ pub fn fixture(ui: &AppWindow, state: &str, preview: bool) -> Result<Rc<RefCell<
         "joinask" => {
             requests["join_asks"] = serde_json::json!([
                 {"id": "3e97ca7c4cf3", "device": "jane-laptop", "key": "81eb37bf", "title": "Make device key 81eb 37bf, named \"jane-laptop\", one of your devices",
-                 "detail": ["Device key 81eb37bf. It joined with a join key for ci and is temporary now.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
+                 "detail": ["Device key 81eb 37bf. It joined with a join key for ci and is temporary now.", "As one of your devices it reaches what your devices reach, until you remove it."], "expires_at": now + 3000}
             ]);
             requests["asks"] = Value::Array(vec![]);
             requests["access_requests"] = Value::Array(vec![]);

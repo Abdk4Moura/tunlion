@@ -41,8 +41,7 @@ pub(crate) fn prompt_title(dev: &DeviceKey) -> String {
 
 /// [`prompt_title`] from the name already looked up. Pure.
 pub(crate) fn title_from(dev: &DeviceKey, name: Option<&str>) -> String {
-    let k = join_mine::short(dev);
-    let key = format!("{} {}", &k[..4], &k[4..]);
+    let key = join_mine::short_spaced(dev);
     match name.map(crate::access_target::prompt_name).filter(|n| !n.is_empty()) {
         Some(n) => format!("Make device key {key}, named \"{n}\", one of your devices"),
         None => format!("Make device key {key} one of your devices"),
@@ -357,6 +356,10 @@ mod tests {
         assert!(named.starts_with("Make device key ") && named.ends_with(", one of your devices"), "{named}");
         let k = join_mine::short(&dev);
         assert!(title.contains(&format!("{} {}", &k[..4], &k[4..])), "{title}");
+        // The detail groups the key the same way.
+        let a = OpenAsk { ask: [0xab; 32], device: dev, groups: vec!["ci".into()], made_at: 100, expires_at: 3700, number: 42 };
+        let detail = words::detail(&a);
+        assert!(detail[0].starts_with(&format!("Device key {} {}. ", &k[..4], &k[4..])), "{detail:?}");
     }
 
     #[test]
