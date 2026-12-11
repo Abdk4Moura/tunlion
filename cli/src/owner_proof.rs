@@ -4959,6 +4959,20 @@ pub(crate) fn pending_lines(
 }
 
 /// The names this device gave the devices in `items`.
+/// One `pending --json` item. `summary` is the short machine description
+/// (it can hold a whole device key); `sentence` is the words a person reads:
+/// names, no whole key. Pure apart from `names`.
+fn pending_item_json(it: &BatchItem, queued_by_name: Option<&str>, note: Option<&str>, names: &crate::pending_view::Names, now: u64, tz: &chrono::FixedOffset) -> Value {
+    json!({
+        "kind": it.object.kind().name(),
+        "summary": describe_object(&it.object),
+        "sentence": crate::pending_view::sentence(&it.object, names, now, tz),
+        "queued_by": device_id(&it.queued_by),
+        "queued_by_name": queued_by_name,
+        "note": note,
+    })
+}
+
 fn pending_names(items: &[BatchItem]) -> crate::pending_view::Names {
     crate::pending_view::Names::for_objects(items.iter().map(|i| &i.object), crate::access_target::petname_of)
 }
@@ -5142,17 +5156,14 @@ pub(crate) async fn pending_cmd(
             let needs_review = !items.is_empty() && batch::needs_review(&raw_items, &self_dev);
 
             if json_output {
+                let names = pending_names(&raw_items);
+                let (now_s, tz) = (now_utc_secs(), crate::pending_view::local_tz());
+                let item_rows: Vec<Value> = items.iter().zip(&notes).map(|((it, name), note)| pending_item_json(it, name.as_deref(), note.as_deref(), &names, now_s, &tz)).collect();
                 ui::json_out(&json!({
                     "ok": true,
                     "count": items.len(),
                     "needs_review": needs_review,
-                    "items": items.iter().zip(&notes).map(|((it, name), note)| json!({
-                        "kind": it.object.kind().name(),
-                        "summary": describe_object(&it.object),
-                        "queued_by": device_id(&it.queued_by),
-                        "queued_by_name": name,
-                        "note": note,
-                    })).collect::<Vec<_>>(),
+                    "items": item_rows,
                 }));
             } else if items.is_empty() {
                 let lines = nothing_queued_here(&config_dir);
@@ -5538,6 +5549,24 @@ mod tests {
         other.insert_signed(&sign_phrase(&phrase, Object::CredRm { key: key.clone(), keep: vec![] })).unwrap();
         drop(other);
         assert!(vet(&approval, &rx).is_err(), "a key removed during the wait still counted");
+    }
+
+    /// `pending --json` items carry `summary` (machine, may hold a whole
+    /// key) and `sentence` (words, names, no whole key).
+    #[test]
+    fn a_pending_item_has_a_sentence_without_the_whole_key() {
+        let dev: DeviceKey = [3; 32];
+        let obj = Object::Enrol { device: dev, until: None };
+        let e = build_pending_entry(&obj, [7; 32], Some("dovm".into())).unwrap();
+        let item = decode_pending_entry(&e).unwrap();
+        let names = crate::pending_view::Names::for_objects([&obj], |_| Some("pixel".to_string()));
+        let v = pending_item_json(&item, Some("dovm"), None, &names, 1_000_000, &crate::pending_view::utc());
+        let key = device_id(&dev);
+        assert!(v["summary"].as_str().unwrap().contains(&key), "the machine summary keeps the key");
+        let said = v["sentence"].as_str().unwrap();
+        assert!(said.contains("pixel"), "{said}");
+        assert!(!said.contains(&key), "{said}");
+        assert_eq!(v["queued_by_name"], "dovm");
     }
 
     /// Every Touch ID prompt names the action it approves: a join key its
