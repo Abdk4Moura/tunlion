@@ -400,6 +400,36 @@ else
   bad "K14: the ask of a Core whose engine started later did not reach the owner"
 fi
 
+# ------------------------- K15 the owner shows a key member by its own name
+# A CLI joiner named runner (`tunlion --name-as runner up --join-key-file`): the
+# owner's `devices` shows it as runner in the KEY-JOINED block, never its key
+# name, and `devices --json` names it runner with its key name in `keyName`.
+DR="$WORK/runner"; mkdir -p "$DR"; printf 'server %s\n' "$SERVER" >"$DR/config"
+KEYJSON6=$(timeout 45 env TUNLION_CONFIG_DIR="$DA" "$BIN" --server "$SERVER" \
+  join-key create --group ci --phrase-file - --json 2>"$WORK/keycreate6.err" <"$WORK/phrase")
+KEYJSON="$KEYJSON6" "$PYV" -c 'import json,os,sys; open(sys.argv[1],"w").write(json.loads(os.environ["KEYJSON"])["token"])' "$WORK/key6" \
+  || { cat "$WORK/keycreate6.err"; bad "K15: the sixth key was not made"; }
+env TUNLION_CONFIG_DIR="$DR" "$BIN" --server "$SERVER" --name-as runner up --join-key-file "$WORK/key6" --dir "$WORK/Rdrop" \
+  >"$WORK/upr.log" 2>&1 &
+FIX_PIDS+=($!)
+LIST15=""; DEVS15=""
+for _ in $(seq 1 60); do
+  LIST15=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices 2>&1)
+  DEVS15=$(timeout 20 env TUNLION_CONFIG_DIR="$DA" "$BIN" devices --json 2>/dev/null)
+  grep -qE '^ +runner +online' <<<"$LIST15" && break
+  sleep 1
+done
+echo "## owner devices: $(sed -n '/KEY-JOINED/,$p' <<<"$LIST15")"
+if grep -qE '^ +runner +online' <<<"$LIST15" && ! sed -n '/KEY-JOINED/,$p' <<<"$LIST15" | grep -qE '^ +[0-9a-f]{20}' && DEVS="$DEVS15" "$PYV" -c '
+import json, os, re, sys
+rows = [r for r in json.loads(os.environ["DEVS"])["data"]["devices"] if r.get("tier") == "KEY" and r.get("name") == "runner"]
+sys.exit(0 if len(rows) == 1 and re.fullmatch("[0-9a-f]{20}", rows[0]["keyName"]) and rows[0]["key"].startswith(rows[0]["keyName"]) else 1)'; then
+  ok "K15: the owner shows a key member by the name it chose (runner), its key name kept in keyName"
+else
+  tail -5 "$WORK/upr.log"; echo "## owner devices --json: $DEVS15"
+  bad "K15: the owner does not show the key member by its own name"
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   echo "FAILED:${FAILED}"
   exit 1

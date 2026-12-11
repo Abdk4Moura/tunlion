@@ -209,21 +209,96 @@ pub(crate) fn devices_json_rows_from(all: &[(String, String)], warm: Option<&Val
 }
 
 /// The rows for devices that are members of this mesh through a join key and
-/// have no record here (a record's row already lists its device). Named by
-/// key name, never by a name the device chose.
+/// have no record here (a record's row already lists its device). Shown by
+/// the name the device's live link says it has, labelled with its key where
+/// that name is taken ([`key_member_labels`]); addressed by key name only.
 fn key_member_rows(records: &[Value], warm: Option<&Value>) -> Vec<Value> {
     let here = crate::warm_device_names(warm);
     let silent = silent_names(warm);
-    crate::device_names::key_members_here()
-        .iter()
+    let members: Vec<_> = crate::device_names::key_members_here()
+        .into_iter()
         .filter(|m| {
             let hex = hex::encode(m.device);
             !records.iter().any(|r| r["deviceCert"]["devicePub"].as_str() == Some(hex.as_str()))
         })
-        .map(|m| {
+        .collect();
+    let mut taken: Vec<String> = crate::device_names::known_devices()
+        .into_iter()
+        .map(|k| k.name)
+        .filter(|n| !filament_peerloop::petname::is_key_name(n))
+        .collect();
+    taken.push(crate::display_name());
+    let said: Vec<(DeviceKey, Option<String>)> =
+        members.iter().map(|m| (m.device, said_by_link(warm, &m.device))).collect();
+    let labels = key_member_labels(&said, &taken);
+    members
+        .iter()
+        .zip(labels)
+        .map(|(m, label)| {
             let name = filament_peerloop::petname::key_name(&m.device);
             let online = key_member_online(&name, warm.is_some(), &here, &silent);
-            key_member_row(m, &name, online, crate::warm_device_route(warm, &name))
+            let mut row = key_member_row(m, &name, online, crate::warm_device_route(warm, &name));
+            row["name"] = json!(label);
+            row
+        })
+        .collect()
+}
+
+type DeviceKey = [u8; 32];
+
+/// The name the daemon's link to `device` says the device has (`said` in
+/// `list-warm`): what the device's presence announced for itself. Pure.
+fn said_by_link(warm: Option<&Value>, device: &DeviceKey) -> Option<String> {
+    let hex = hex::encode(device);
+    warm?
+        .get("links")?
+        .as_array()?
+        .iter()
+        .find(|l| l["key"].as_str() == Some(hex.as_str()))?
+        .get("said")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A key's short form for a label: "key 55f0 0019". Pure.
+pub(crate) fn short_key(device: &DeviceKey) -> String {
+    let h = hex::encode(device);
+    format!("key {} {}", &h[..4], &h[4..8])
+}
+
+/// The name a key member says it has, as it may be shown: the label rule
+/// for typed names (letters, digits and dashes), and never a run of 20 or
+/// more hex characters (which reads as a key). Pure.
+fn usable_said(said: &str) -> Option<String> {
+    let label = crate::device_names::user_label(said)?;
+    let mut run = 0usize;
+    for b in label.bytes() {
+        run = if b.is_ascii_hexdigit() { run + 1 } else { 0 };
+        if run >= filament_peerloop::petname::KEY_NAME_HEX {
+            return None;
+        }
+    }
+    Some(label)
+}
+
+/// The labels for key members, in order: the name each says it has (a
+/// claim about itself, display only), with its short key added where that
+/// name is one of `taken` (this owner's own device names) or another key
+/// member says the same name; "key 55f0 0019" when it says no usable name.
+/// Never a key name. Pure.
+pub(crate) fn key_member_labels(said: &[(DeviceKey, Option<String>)], taken: &[String]) -> Vec<String> {
+    use crate::device_names::match_key;
+    let names: Vec<Option<String>> = said.iter().map(|(_, s)| s.as_deref().and_then(usable_said)).collect();
+    said.iter()
+        .zip(&names)
+        .map(|((key, _), name)| match name {
+            None => short_key(key),
+            Some(n) => {
+                let mk = match_key(n);
+                let clash = taken.iter().any(|t| match_key(t) == mk)
+                    || names.iter().flatten().filter(|o| match_key(o) == mk).count() > 1;
+                if clash { format!("{n} ({})", short_key(key)) } else { n.clone() }
+            }
         })
         .collect()
 }
@@ -505,5 +580,61 @@ mod l3_envelope_tests {
         let v = devices_json_envelope(vec![], l3);
         assert_eq!(v["data"]["l3"]["state"], "ready");
         assert_eq!(v["data"]["l3"]["mode"], "userspace");
+    }
+}
+
+#[cfg(test)]
+mod key_member_label_tests {
+    use super::*;
+
+    fn key(first: [u8; 4]) -> DeviceKey {
+        let mut k = [0x11; 32];
+        k[..4].copy_from_slice(&first);
+        k
+    }
+
+    /// A key member is shown by the name it says it has; where that name is
+    /// taken by one of the owner's devices or by another key member, its
+    /// short key is added; with no usable name, its short key alone. Never
+    /// a key name.
+    #[test]
+    fn a_key_member_is_shown_by_its_said_name_labelled_where_taken() {
+        let a = key([0x55, 0xf0, 0x00, 0x19]);
+        let b = key([0x0c, 0x4f, 0x1a, 0x9e]);
+        let c = key([0xde, 0xad, 0xbe, 0xef]);
+        let taken = vec!["nas".to_string(), "studio".to_string()];
+        let said = |v: &[(DeviceKey, Option<&str>)]| -> Vec<(DeviceKey, Option<String>)> {
+            v.iter().map(|(k, s)| (*k, s.map(str::to_string))).collect()
+        };
+        assert_eq!(key_member_labels(&said(&[(a, Some("runner"))]), &taken), ["runner"]);
+        assert_eq!(key_member_labels(&said(&[(a, None)]), &taken), ["key 55f0 0019"]);
+        // One of the owner's names, in any spelling the lookup forgives.
+        assert_eq!(key_member_labels(&said(&[(a, Some("NAS"))]), &taken), ["nas (key 55f0 0019)"]);
+        assert_eq!(key_member_labels(&said(&[(a, Some("stu-dio"))]), &taken), ["stu-dio (key 55f0 0019)"]);
+        // Two members saying one name: each labelled; a third is not.
+        assert_eq!(
+            key_member_labels(&said(&[(a, Some("runner")), (b, Some("Runner")), (c, Some("lab"))]), &taken),
+            ["runner (key 55f0 0019)", "runner (key 0c4f 1a9e)", "lab"]
+        );
+        // A name that reads as a key, or nothing usable, falls back.
+        let hexname = hex::encode(c);
+        assert_eq!(key_member_labels(&said(&[(a, Some(&hexname[..20]))]), &taken), ["key 55f0 0019"]);
+        assert_eq!(key_member_labels(&said(&[(a, Some(&hexname))]), &taken), ["key 55f0 0019"]);
+        assert_eq!(key_member_labels(&said(&[(a, Some("!!!"))]), &taken), ["key 55f0 0019"]);
+        // Control characters never reach the screen.
+        assert_eq!(key_member_labels(&said(&[(a, Some("run\u{1b}[2Jner"))]), &taken), ["run-2jner"]);
+    }
+
+    /// The name comes from the link to that very key, and only from `said`.
+    #[test]
+    fn the_said_name_is_read_from_the_link_that_proved_the_key() {
+        let a = key([1, 2, 3, 4]);
+        let warm = json!({"links": [
+            {"name": "x", "key": hex::encode([9u8; 32]), "said": "other"},
+            {"name": filament_peerloop::petname::key_name(&a), "key": hex::encode(a), "said": "runner"},
+        ]});
+        assert_eq!(said_by_link(Some(&warm), &a).as_deref(), Some("runner"));
+        assert_eq!(said_by_link(Some(&json!({"links": [{"key": hex::encode(a)}]})), &a), None);
+        assert_eq!(said_by_link(None, &a), None);
     }
 }
