@@ -34,7 +34,11 @@ fn production_text(path: &std::path::Path) -> String {
 }
 
 fn count_in_sources(needles: &[&str]) -> Vec<(String, usize)> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Cargo runs a crate's tests from the crate's own directory: `src` is
+    // this crate's sources and nothing outside it (no path that could make
+    // the crate read the rest of the repository, scripts/ci_impact.py).
+    let root = std::path::PathBuf::from("src");
+    assert!(root.join("access_store.rs").is_file(), "run from the crate directory (cargo test does)");
     let mut out = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
