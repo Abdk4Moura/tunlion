@@ -478,7 +478,12 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
     for (pid, link) in conn.links.iter() {
         let entry = (|| {
             let key = crate::access_gate::peer_device_key(link);
-            let name = listed_link_name(link.verified_name.as_deref(), link.trusted, key.as_ref())?;
+            let name = listed_link_name(
+                link.verified_name.as_deref(),
+                link.trusted,
+                link.fleet_admitted(),
+                key.as_ref(),
+            )?;
             let transport = link.transport.as_ref()?;
             // `devices` renders "online" from this list, so a link is listed
             // only while its peer is demonstrably there (peer_present): a relay
@@ -551,12 +556,24 @@ pub async fn handle_list_warm(conn: &Conn, req: control::Req) {
 }
 
 /// The name `list-warm` lists a link under: the petname a trusted link
-/// proved; else, for a link that proved no name, the key name of the device
-/// key it authenticated (a key-joined device met on an access channel). A
-/// link with neither is not listed. Pure.
-pub fn listed_link_name(verified: Option<&str>, trusted: bool, key: Option<&[u8; 32]>) -> Option<String> {
+/// proved, or the one a fleet sibling's verified hello resolved from its
+/// proven certificate key; else, for a link that proved no name, the key
+/// name of the device key it authenticated (a key-joined device met on an
+/// access channel). A link with neither is not listed. Pure.
+///
+/// A sibling link is not `trusted` (that is the pair-proof flag), so before
+/// `sibling` was a term here every one of the owner's own devices joined
+/// through another device (no pair secret) was left out, and `devices` showed
+/// it offline while its link was up.
+pub fn listed_link_name(
+    verified: Option<&str>,
+    trusted: bool,
+    sibling: bool,
+    key: Option<&[u8; 32]>,
+) -> Option<String> {
     match (verified, key) {
         (Some(n), _) if trusted => Some(n.to_string()),
+        (Some(n), Some(_)) if sibling => Some(n.to_string()),
         (None, Some(k)) => Some(crate::petname::key_name(k)),
         _ => None,
     }
@@ -1530,11 +1547,25 @@ mod listed_name_tests {
     #[test]
     fn a_link_is_listed_by_its_proved_name_else_its_key_name() {
         let k = [0xcd; 32];
-        assert_eq!(listed_link_name(Some("studio"), true, Some(&k)).as_deref(), Some("studio"));
-        assert_eq!(listed_link_name(None, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
-        assert_eq!(listed_link_name(None, true, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
+        assert_eq!(listed_link_name(Some("studio"), true, false, Some(&k)).as_deref(), Some("studio"));
+        assert_eq!(listed_link_name(None, false, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
+        assert_eq!(listed_link_name(None, true, false, Some(&k)).as_deref(), Some("cdcdcdcdcdcdcdcdcdcd"));
         // An untrusted link with a name and no key, or nothing at all: not listed.
-        assert_eq!(listed_link_name(Some("studio"), false, None), None);
-        assert_eq!(listed_link_name(None, false, None), None);
+        assert_eq!(listed_link_name(Some("studio"), false, false, None), None);
+        assert_eq!(listed_link_name(Some("studio"), false, true, None), None);
+        assert_eq!(listed_link_name(None, false, false, None), None);
+    }
+
+    /// One of the owner's devices joined through another one holds no pair
+    /// secret with this device, so its link is a fleet sibling, never
+    /// `trusted`. Its verified hello resolved the name from the proven
+    /// certificate key, so it is listed under that name (it was dropped, and
+    /// the device read offline while its link was up). A name without the
+    /// sibling standing is still not enough.
+    #[test]
+    fn a_verified_fleet_sibling_is_listed_under_its_proved_name() {
+        let k = [0xcd; 32];
+        assert_eq!(listed_link_name(Some("build"), false, true, Some(&k)).as_deref(), Some("build"));
+        assert_eq!(listed_link_name(Some("build"), false, false, Some(&k)), None);
     }
 }
