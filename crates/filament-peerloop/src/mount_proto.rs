@@ -1061,11 +1061,17 @@ fn spawn_mount_server_root(
                             ));
                             Some(cut.reason)
                         }
-                        None => access.as_ref().and_then(|a| a.withdrawn(host.as_ref(), idev)).inspect(|_| {
-                            log.critical(&format!(
-                                "mount: the peer's access to this folder was withdrawn, closing the live session (sid {sid})"
-                            ));
-                        }),
+                        None => {
+                            let withdrawn = match access.as_ref() {
+                                Some(a) => a.withdrawn_off_thread(host.clone(), idev).await,
+                                None => None,
+                            };
+                            withdrawn.inspect(|_| {
+                                log.critical(&format!(
+                                    "mount: the peer's access to this folder was withdrawn, closing the live session (sid {sid})"
+                                ));
+                            })
+                        }
                     }
                 } else {
                     None
