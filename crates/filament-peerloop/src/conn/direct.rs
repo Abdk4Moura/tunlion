@@ -1,6 +1,6 @@
 use super::builds::{MAX_BUILD_SIGNALS, MAX_BUILD_SIGNAL_BYTES};
 use super::{
-    Conn, DROP_CLOSE_GRACE, DirectIntent, LanBinding, Link, MAX_LINKS, Presence,
+    Conn, DROP_CLOSE_GRACE, DirectIntent, DropReason, LanBinding, Link, MAX_LINKS, Presence,
     authenticated_lan_device_name, link_dead_for,
 };
 use crate::holepunch;
@@ -1394,7 +1394,7 @@ impl Conn {
         if link_dead {
             // The link is already dead, so destroying it loses nothing. Its
             // PENDING is a different matter, see `supersede`.
-            self.drop_link(pid);
+            self.drop_link(pid, DropReason::VerdictDown);
         }
         // A stale pending must not BLOCK a fresh attempt, but REMOVING it here
         // would disarm the fallback, and the two are not the same thing.
@@ -2086,7 +2086,7 @@ impl Conn {
             self.log.debug(&format!(
                 "tunlion: DIRECT-ADOPT-REPLACE peer={pid}: a newer authorized attempt supersedes the live binding"
             ));
-            self.drop_link(pid);
+            self.drop_link(pid, DropReason::ReplacementProven);
             if was_active {
                 self.active = Some(pid.to_string());
             }

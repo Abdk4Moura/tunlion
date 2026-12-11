@@ -264,7 +264,7 @@ impl RecvLoop<'_> {
             for pid in channel_gone {
                 let name = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&pid);
+                conn.drop_link(&pid, crate::conn::DropReason::PeerGone);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // A stale duplicate of a peer that is still linked is
                 // housekeeping, not a departure: it printed "ok alpha
@@ -362,7 +362,7 @@ impl RecvLoop<'_> {
             for pid in gone {
                 let name = conn.link(&pid).map(|l| l.name.clone()).unwrap_or_default();
                 // Drop first: its close releases a sync task parked in a write.
-                conn.drop_link(&pid);
+                conn.drop_link(&pid, crate::conn::DropReason::PeerGone);
                 sync_tasks.cancel_sync_for_pid(&pid, log.as_ref()).await;
                 // A stale duplicate of a peer that is still linked is
                 // housekeeping, not a departure: it printed "ok alpha
