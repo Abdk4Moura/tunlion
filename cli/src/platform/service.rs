@@ -868,8 +868,12 @@ mod service_argv_encoding {
     }
 
     #[test]
-    fn a_loaded_but_dead_service_is_kicked_not_rewritten() {
-        assert_eq!(launch_plan(Some("P"), "P", true, false), vec![LaunchStep::Kickstart]);
+    fn a_loaded_but_dead_service_is_reloaded_by_state() {
+        // The owner's case: plist current, loaded, not answering.
+        assert_eq!(
+            launch_plan(Some("P"), "P", true, false),
+            vec![LaunchStep::Bootout, LaunchStep::Bootstrap]
+        );
     }
 }
 
@@ -881,7 +885,6 @@ pub enum LaunchStep {
     WritePlist,
     Bootout,
     Bootstrap,
-    Kickstart,
 }
 
 /// Change only what differs, and never disturb a service that is already
@@ -904,7 +907,9 @@ pub fn launch_plan(
     } else if !loaded {
         vec![LaunchStep::Bootstrap]
     } else if !answering {
-        vec![LaunchStep::Kickstart]
+        // Loaded but not answering: reload it by state, not by kickstart
+        // guesswork and never by a failure-driven retry.
+        vec![LaunchStep::Bootout, LaunchStep::Bootstrap]
     } else {
         Vec::new()
     }
@@ -918,25 +923,21 @@ pub fn launch_plan(
 #[cfg(target_os = "macos")]
 fn converge_launchd(domain: &str, plist: &Path, desired: &str) -> Result<Vec<LaunchStep>> {
     let target = format!("{domain}/{LAUNCHD_LABEL}");
-    let loaded_pid = |target: &str| -> Option<u32> {
-        let out = crate::platform::command("launchctl").arg("print").arg(target).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        crate::platform::launchd_pid(&String::from_utf8_lossy(&out.stdout))
-    };
-    let current = std::fs::read_to_string(plist).ok();
-    let pid_before = loaded_pid(&target);
-    let loaded = pid_before.is_some()
-        || crate::platform::command("launchctl")
+    let is_loaded = |target: &str| -> bool {
+        crate::platform::command("launchctl")
             .arg("print")
-            .arg(&target)
+            .arg(target)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .is_ok_and(|s| s.success());
-    let plan = launch_plan(current.as_deref(), desired, loaded, pid_before.is_some());
+            .is_ok_and(|s| s.success())
+    };
+    let current = std::fs::read_to_string(plist).ok();
+    let loaded_before = is_loaded(&target);
+    let answering_before = daemon_answering_sync();
+    let plan = launch_plan(current.as_deref(), desired, loaded_before, answering_before);
     if plan.is_empty() {
+        // Already converged and answering: touch nothing.
         return Ok(plan);
     }
     let bootout = |target: &str| {
@@ -947,45 +948,59 @@ fn converge_launchd(domain: &str, plist: &Path, desired: &str) -> Result<Vec<Lau
             .stderr(std::process::Stdio::null())
             .status();
     };
-    let bootstrap = |plist: &Path| -> Result<()> {
-        run_checked("launchctl", &["bootstrap", domain, &plist.display().to_string()])
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    };
     for step in &plan {
         match step {
             LaunchStep::WritePlist => std::fs::write(plist, desired)?,
             LaunchStep::Bootout => bootout(&target),
             LaunchStep::Bootstrap => {
-                if let Err(e) = bootstrap(plist) {
-                    // The label may have raced in between print and bootout:
-                    // bootout once more and bootstrap again before failing.
-                    bootout(&target);
-                    bootstrap(plist).map_err(|e2| {
-                        anyhow::anyhow!(
-                            "wrote {path} but {e}; retry also failed ({e2}). Load it by hand: launchctl bootstrap {domain} {path}",
-                            path = plist.display()
-                        )
-                    })?;
+                let path = plist.display().to_string();
+                if let Err(e) = run_checked("launchctl", &["bootstrap", domain, &path]) {
+                    // State, not retry: if the label is loaded now (it raced
+                    // in between our print and bootout), the verify below
+                    // judges it; otherwise report the ended state plainly.
+                    if !is_loaded(&target) {
+                        anyhow::bail!(
+                            "wrote {path} but bootstrap failed ({e}); {target} ended unloaded and not answering (before: loaded={loaded_before}, answering={answering_before}). Load it by hand: launchctl bootstrap {domain} {path}"
+                        );
+                    }
                 }
-            }
-            LaunchStep::Kickstart => {
-                run_checked("launchctl", &["kickstart", "-k", &target])
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
             }
         }
     }
-    // Verify the end state: a pid must be there (launchd can take a
-    // moment to record it after bootstrap/kickstart).
+    // Verify the end state the same way `status` does: the daemon answers
+    // on its control socket, within a bound (launchd can take a moment).
     for _ in 0..25 {
-        if loaded_pid(&target).is_some() {
+        if daemon_answering_sync() {
             return Ok(plan);
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     anyhow::bail!(
-        "converged {target} but no process is running from {path}; check `launchctl print {target}`",
-        path = plist.display()
+        "converged {target} but the daemon does not answer on {} (loaded={}, answering before={answering_before}); check `launchctl print {target}`",
+        crate::ctl::control_sock_path().display(),
+        is_loaded(&target)
     )
+}
+
+/// Does the daemon answer on its control socket right now? The synchronous
+/// twin of `ctl::daemon_responds`: any well-formed reply is an answer.
+#[cfg(target_os = "macos")]
+fn daemon_answering_sync() -> bool {
+    use std::io::{Read, Write};
+    let path = crate::ctl::control_sock_path();
+    let Ok(mut s) = std::os::unix::net::UnixStream::connect(&path) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    if s.write_all(b"{\"op\":\"cap-status\"}\n").is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    match s.read(&mut buf) {
+        Ok(n) if n > 0 => serde_json::from_slice::<serde_json::Value>(&buf[..n]).is_ok(),
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "windows")]
