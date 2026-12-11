@@ -1552,6 +1552,14 @@ pub(crate) fn no_owner_key_here_line(holders: &[String]) -> String {
     line
 }
 
+/// Whether the line before the phrase prompt is shown: a routine change
+/// (not a key's own add or removal) rank 1 may sign, no key at hand here,
+/// and some other device holding one. Pure.
+pub(crate) fn no_key_line_shown(object: &Object, allow_rank1: bool, key_here: bool, holders: &[String]) -> bool {
+    let routine = !matches!(object, Object::CredAdd { .. } | Object::CredRm { .. });
+    routine && allow_rank1 && !key_here && !holders.is_empty()
+}
+
 /// The devices holding a live owner key or passkey, by the names this device
 /// gave them. Pure apart from `name`.
 pub(crate) fn owner_key_holders(creds: &[CredentialSummary], name: impl Fn(&DeviceKey) -> String) -> Vec<String> {
@@ -1719,11 +1727,14 @@ fn sign_with_owner_auth_for(
                 PromptedSigner::Phrase => break,
             }
         }
-        // A routine change with no key here: say why the phrase is asked for.
-        // Adding or removing a key is itself the place keys come from.
-        let routine = !matches!(object, Object::CredAdd { .. } | Object::CredRm { .. });
-        if routine && allow_rank1 && touchid.is_none() && roaming.is_empty() && owner_device.is_none() {
-            ui::say(&no_owner_key_here_line(&owner_key_holders(&creds, crate::access_target::label)));
+        // A routine change with no key here, while another device holds
+        // one: say why the phrase is asked for here and where the keys are.
+        // With the phrase as the only owner proof there is nothing to add,
+        // and the prompt keeps its own clean first row. Adding or removing a
+        // key is itself the place keys come from.
+        let holders = owner_key_holders(&creds, crate::access_target::label);
+        if no_key_line_shown(&object, allow_rank1, touchid.is_some() || !roaming.is_empty() || owner_device.is_some(), &holders) {
+            ui::say(&no_owner_key_here_line(&holders));
         }
         let words = Zeroizing::new(
             crate::prompt_secret("  Enter 12-word recovery phrase: ")?,
@@ -6419,6 +6430,20 @@ mod tests {
             "  This device holds no owner key, so confirming here takes your recovery phrase. Your owner keys are on macs-macbook-pro.\n  To confirm here without the phrase from now on, give this device an owner key once:  tunlion owner add-device"
         );
         assert!(no_owner_key_here_line(&[]).starts_with("  This device holds no owner key, so confirming here takes your recovery phrase.\n"));
+    }
+
+    #[test]
+    fn the_no_key_line_shows_only_when_a_key_is_elsewhere() {
+        let enrol = Object::Enrol { device: [1; 32], until: None };
+        let mac = vec!["macs-macbook-pro".to_string()];
+        assert!(no_key_line_shown(&enrol, true, false, &mac));
+        assert!(!no_key_line_shown(&enrol, true, false, &[]), "phrase only: the prompt keeps its clean first row");
+        assert!(!no_key_line_shown(&enrol, true, true, &mac), "a key here signs");
+        assert!(!no_key_line_shown(&enrol, false, false, &mac), "a phrase-only change");
+        let add = Object::CredAdd {
+            cred: Credential { kind: CredKind::Device, key: PublicKey::ed25519([2; 32]), label: "k".into(), held_on: None },
+        };
+        assert!(!no_key_line_shown(&add, true, false, &mac), "adding a key is where keys come from");
     }
 
     #[test]
