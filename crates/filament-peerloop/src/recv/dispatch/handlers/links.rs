@@ -161,7 +161,7 @@ impl RecvLoop<'_> {
                         Some((name, addr)),
                         ports.identity.fleet_rv(),
                     );
-                    store_lane.run(async move {
+                    store_lane.run("lan dial plan (beacon)", async move {
                         StoreDone::LanDialPlanned { beacon: Some(key), offline, plan: plan.await }
                     });
                 }

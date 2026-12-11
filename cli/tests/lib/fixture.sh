@@ -98,7 +98,7 @@ declare_known_red_summary() {
 
 FIX_PIDS=()
 fixture_cleanup() {
-  local p
+  local rc=$? p
   backend_stop "${BACKEND_PID:-}"
   for p in "${FIX_PIDS[@]:-}"; do kill "$p" 2>/dev/null; done
   for p in "${FIX_PIDS[@]:-}"; do
@@ -106,6 +106,15 @@ fixture_cleanup() {
     kill -9 "$p" 2>/dev/null || true
     wait "$p" 2>/dev/null || true
   done
+  # A passing run leaves nothing behind: $WORK holds the config dirs, logs and
+  # on some gates a copy of the binaries (tens to hundreds of MB), and every run
+  # used to leave one in /tmp. A run with a failed gate or a nonzero exit keeps
+  # it for the post-mortem (KEEP_GATE_WORK=1 keeps it always). Only a directory
+  # `mktemp -d` made under the temp dir is ever removed.
+  if [ "$rc" = 0 ] && [ "${FAIL:-0}" = 0 ] && [ -z "${KEEP_GATE_WORK:-}" ] && [ -n "${WORK:-}" ] \
+     && [ -d "$WORK" ] && [[ "$WORK" == "${TMPDIR:-/tmp}"/*.?????? ]]; then
+    rm -rf -- "$WORK"
+  fi
 }
 
 # Start the fixture signaling backend on $PORT and block until healthy.
