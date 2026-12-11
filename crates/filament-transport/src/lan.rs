@@ -922,6 +922,24 @@ pub async fn dial(ep: Endpoint, key: LanKey, addrs: Vec<SocketAddr>, tx: Unbound
     Some(addr)
 }
 
+/// Is `addr` this device's own LAN listener: our listening `port` on one of
+/// our own interface addresses (or loopback)? Two devices often share an
+/// address that is private to each of them, such as a container bridge's
+/// gateway, and a remembered address of a peer can be one of ours. Dialing
+/// it reaches our own listener, and since a pair secret is held by both
+/// ends, that connection authenticates as the peer: a link to ourselves
+/// under the peer's name, which then stands in for the real one. `port` 0
+/// (no listener) is never our own. Pure.
+pub fn is_own_listener(addr: SocketAddr, port: u16, ifaces: &[Interface]) -> bool {
+    if port == 0 || addr.port() != port {
+        return false;
+    }
+    let ip = addr.ip().to_canonical();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ifaces.iter().any(|i| i.addrs.iter().any(|a| a.ip.to_canonical() == ip))
+}
+
 // ----------------------------------------------------------- the service --
 
 #[derive(Clone, Default)]
@@ -1357,8 +1375,25 @@ impl LanService {
     }
 
     /// Dial `addrs` for `key` in the background. The result arrives as
-    /// `Ev::Lan(Linked)`; a dial that wins also marks the address ok.
+    /// `Ev::Lan(Linked)`; a dial that wins also marks the address ok. An
+    /// address that is this service's own listener is never dialed (see
+    /// [`is_own_listener`]).
     pub fn dial(&self, key: LanKey, addrs: Vec<SocketAddr>) {
+        let addrs = {
+            let g = self.shared.lock().unwrap();
+            let (own, other): (Vec<_>, Vec<_>) =
+                addrs.into_iter().partition(|a| is_own_listener(*a, self.port, &g.ifaces));
+            if !own.is_empty() {
+                crate::hooks::debug(&format!(
+                    "lan: not dialing {} at {own:?}: this device's own listener",
+                    key.name
+                ));
+            }
+            other
+        };
+        if addrs.is_empty() {
+            return;
+        }
         let ep = self.dial_ep.clone();
         let tx = self.tx.clone();
         let store = self.store.clone();
@@ -1573,6 +1608,23 @@ mod tests {
             opted_out,
             public_network,
         }
+    }
+
+    /// A peer's remembered address that is one of our own (a container
+    /// bridge gateway both machines have) on our own listening port is our
+    /// listener: never dialed. The same address on another port, a foreign
+    /// address on our port, or no listener at all is dialed as before.
+    #[test]
+    fn our_own_listener_is_never_a_peer_address() {
+        let ifaces = vec![gate_iface(&["203.0.113.4", "172.17.0.1"], false, false)];
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(is_own_listener(a("172.17.0.1:47821"), 47821, &ifaces));
+        assert!(is_own_listener(a("203.0.113.4:47821"), 47821, &ifaces));
+        assert!(is_own_listener(a("[::ffff:172.17.0.1]:47821"), 47821, &ifaces));
+        assert!(is_own_listener(a("127.0.0.1:47821"), 47821, &ifaces));
+        assert!(!is_own_listener(a("172.17.0.1:47822"), 47821, &ifaces), "another listener on this host");
+        assert!(!is_own_listener(a("198.51.100.9:47821"), 47821, &ifaces), "a peer on the default port");
+        assert!(!is_own_listener(a("172.17.0.1:47821"), 0, &ifaces), "no listener here");
     }
 
     /// With no interface list (where enumeration is unavailable) only loopback
